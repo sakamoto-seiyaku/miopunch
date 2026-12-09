@@ -21,7 +21,12 @@ extern "C" {
         limit: u32,
     ) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = removeFileTask)]
-    async fn remove_file_task(token: u32, scope: &str, id: &str, only_cleared: bool) -> Result<(), JsValue>;
+    async fn remove_file_task(
+        token: u32,
+        scope: &str,
+        id: &str,
+        only_cleared: bool,
+    ) -> Result<(), JsValue>;
 }
 
 pub(super) type Record = TaskRecord<(), String, String>;
@@ -43,15 +48,27 @@ impl Journal {
 
     pub async fn records(&self) -> Result<Vec<(Record, JsValue)>, JsValue> {
         let records = read_file_tasks(self.token, &self.scope).await?;
-        js_sys::Array::from(&records)
+        Ok(js_sys::Array::from(&records)
             .iter()
-            .map(decode)
-            .collect()
+            .enumerate()
+            .filter_map(|(index, entry)| match decode(entry) {
+                Ok(record) => Some(record),
+                Err(_) => {
+                    log_quarantined(&format!("row {}", index + 1), "invalid journal record");
+                    None
+                }
+            })
+            .collect())
     }
 
     pub async fn record(&self, id: &str) -> Result<Option<(Record, JsValue)>, FileError> {
-        let value = read_file_task(self.token, &self.scope, id).await.map_err(|_| FileError::SaveFailed)?;
-        (!value.is_null()).then(|| decode(value)).transpose().map_err(|_| FileError::SaveFailed)
+        let value = read_file_task(self.token, &self.scope, id)
+            .await
+            .map_err(|_| FileError::SaveFailed)?;
+        (!value.is_null())
+            .then(|| decode(value))
+            .transpose()
+            .map_err(|_| FileError::SaveFailed)
     }
 
     pub async fn write(&self, record: Record, handle: &JsValue) -> Result<(), FileError> {
@@ -84,14 +101,34 @@ impl Journal {
     }
 }
 
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = console, js_name = warn)]
+    fn warn(message: &str);
+}
+
+pub(super) fn log_quarantined(task: &str, reason: &str) {
+    warn(&format!(
+        "MioCube file task recovery skipped {task}: {reason}"
+    ));
+}
+
 fn decode(value: JsValue) -> Result<(Record, JsValue), JsValue> {
     let item = js_sys::Reflect::get(&value, &"record".into())?;
-    let record: Record = serde_json::from_str(
-        &item.as_string().ok_or_else(|| JsValue::from_str("invalid file task record"))?,
-    ).map_err(crate::error)?;
-    record.validate().map_err(crate::error)?;
+    let record = decode_record(
+        &item
+            .as_string()
+            .ok_or_else(|| JsValue::from_str("invalid file task record"))?,
+    )
+    .map_err(crate::error)?;
     let handle = js_sys::Reflect::get(&value, &"handle".into())?;
     Ok((record, handle))
+}
+
+fn decode_record(raw: &str) -> Result<Record, FileError> {
+    let record: Record = serde_json::from_str(raw).map_err(|_| FileError::SaveFailed)?;
+    record.validate()?;
+    Ok(record)
 }
 
 pub(super) struct Sending<'a> {
@@ -118,5 +155,37 @@ impl crate::file_transfer::SendJournal for Sending<'_> {
             self.commit_possible.set(commit_possible);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_row_does_not_invalidate_other_records() {
+        let record = Record::Cleared {
+            identity: crate::file_transfer::TaskIdentity {
+                offer: crate::file_transfer::FileOffer {
+                    selected_destination: false,
+                    id: "01".repeat(16),
+                    name: "test.txt".into(),
+                    size: 0,
+                    sha256: "00".repeat(32),
+                    tree_entries: None,
+                },
+                peer: iroh::SecretKey::from_bytes(&[7; 32]).public().to_string(),
+                attempts: 1,
+                guest_grant: None,
+            },
+            staging: None,
+        };
+        let raw = serde_json::to_string(&record).unwrap();
+        let recovered: Vec<_> = ["{broken", raw.as_str(), "{}"]
+            .into_iter()
+            .filter_map(|row| decode_record(row).ok())
+            .collect();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].identity(), record.identity());
     }
 }

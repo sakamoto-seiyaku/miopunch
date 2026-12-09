@@ -254,7 +254,7 @@ STDIN_RUNNER_COMMAND = (
     "$ErrorActionPreference='Stop';"
     "$ProgressPreference='SilentlyContinue';"
     "$b=[Console]::In.ReadLine().Trim();"
-    "$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b));"
+    "$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b)).TrimStart([char]0xFEFF);"
     "& ([scriptblock]::Create($s))"
 )
 
@@ -275,7 +275,7 @@ PERSISTENT_SHELL_COMMAND = (
     "$id=[string]$req.id;$code=0;$outBuf=New-Object Text.StringBuilder;$errBuf=New-Object Text.StringBuilder;"
     "try{"
     "$ErrorActionPreference='Stop';$global:LASTEXITCODE=0;"
-    "$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$req.b64));"
+    "$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$req.b64)).TrimStart([char]0xFEFF);"
     "$sb=[scriptblock]::Create($s);"
     "foreach($it in (& $sb 2>&1)){"
     "if($it -is [Management.Automation.ErrorRecord]){[void]$errBuf.AppendLine(($it|Out-String).TrimEnd())}"
@@ -581,7 +581,6 @@ def run_powershell(
         try:
             proc = sess.run(script, timeout=timeout)
         except (subprocess.TimeoutExpired, RuntimeError):
-            sess.close()
             if attempt + 1 >= attempts:
                 raise
             time.sleep(1.0)
@@ -691,22 +690,30 @@ def stop_host(target: WindowsTarget, install_dir: str | None = None) -> dict:
     filter_clause = ps_quote(install_dir) if install_dir else "$null"
     ps = f"""
 $scopeDir = {filter_clause}
-$stopped = @()
+$targetExe = if ($scopeDir) {{ [IO.Path]::GetFullPath((Join-Path $scopeDir 'MioCube-Onboarding.exe')) }} else {{ $null }}
+$attempted = @()
 Get-CimInstance Win32_Process -Filter "Name = 'MioCube-Onboarding.exe'" | ForEach-Object {{
-    if (-not $scopeDir -or ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($scopeDir, [StringComparison]::OrdinalIgnoreCase))) {{
+    $exe = if ($_.ExecutablePath) {{ try {{ [IO.Path]::GetFullPath($_.ExecutablePath) }} catch {{ $_.ExecutablePath }} }} else {{ $null }}
+    if (-not $targetExe -or ($exe -and [string]::Equals($exe, $targetExe, [StringComparison]::OrdinalIgnoreCase))) {{
         Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-        $stopped += $_.ProcessId
+        $attempted += $_.ProcessId
     }}
 }}
 $deadline = [Diagnostics.Stopwatch]::StartNew()
+$rem = @()
 while ($deadline.Elapsed.TotalSeconds -lt 8) {{
     $rem = @(Get-CimInstance Win32_Process -Filter "Name = 'MioCube-Onboarding.exe'" | Where-Object {{
-        -not $scopeDir -or ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($scopeDir, [StringComparison]::OrdinalIgnoreCase))
+        $exe = if ($_.ExecutablePath) {{ try {{ [IO.Path]::GetFullPath($_.ExecutablePath) }} catch {{ $_.ExecutablePath }} }} else {{ $null }}
+        -not $targetExe -or ($exe -and [string]::Equals($exe, $targetExe, [StringComparison]::OrdinalIgnoreCase))
     }})
     if ($rem.Count -eq 0) {{ break }}
     Start-Sleep -Milliseconds 200
 }}
-[ordered]@{{ host = {ps_quote(target.name)}; stoppedPids = $stopped }} | ConvertTo-Json -Compress
+if ($rem.Count -gt 0) {{
+    $alive = ($rem | ForEach-Object {{ $_.ProcessId }}) -join ','
+    throw "failed to stop MioCube-Onboarding.exe within 8s (remaining PIDs: $alive)"
+}}
+[ordered]@{{ host = {ps_quote(target.name)}; stoppedPids = $attempted }} | ConvertTo-Json -Compress
 """
     return run_powershell_json(target, ps, timeout=30)
 
@@ -718,11 +725,11 @@ def deploy_host(
     media_dir: Path,
     install_dir: str | None,
 ) -> dict:
-    stop_info = stop_host(target, install_dir=install_dir)
     if target.transport == "wsl":
         win_home = detect_wsl_user_home()
         dest_wsl = windows_to_wsl_path(install_dir) if install_dir else (win_home / "AppData/Local/Temp/miocube-manual-live")
         dest_win = install_dir or wsl_to_windows_path(dest_wsl)
+        stop_info = stop_host(target, install_dir=dest_win)
         media_dest = dest_wsl / "media-runtime"
         media_dest.mkdir(parents=True, exist_ok=True)
         exe_dest = dest_wsl / "MioCube-Onboarding.exe"
@@ -752,27 +759,55 @@ def deploy_host(
         }
 
     assert target.ssh_host is not None
-    with tempfile.TemporaryDirectory(prefix="miocube-win-stage-") as tmp:
-        bundle = Path(tmp) / "bundle.zip"
-        with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
-            zf.write(binary, arcname="MioCube-Onboarding.exe")
-            for item in sorted(media_dir.iterdir()):
-                if item.is_file():
-                    zf.write(item, arcname=f"media-runtime/{item.name}")
-        bundle_sha = sha256_file(bundle)
-        prep = run_powershell_json(
-            target,
-            f"""
+    prep = run_powershell_json(
+        target,
+        f"""
 $installDir = if ({ps_quote(install_dir) if install_dir else '$null'}) {{ {ps_quote(install_dir or '')} }} else {{ Join-Path $env:LOCALAPPDATA 'Temp\\miocube-manual-live' }}
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+Remove-Item -Path (Join-Path $env:LOCALAPPDATA 'Temp\\miocube-stage-*.zip') -Force -ErrorAction SilentlyContinue
+$exePath = Join-Path $installDir 'MioCube-Onboarding.exe'
+$existingExeSha = if (Test-Path -LiteralPath $exePath) {{ (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant() }} else {{ '' }}
+$mediaHashes = @{{}}
+$mediaDir = Join-Path $installDir 'media-runtime'
+if (Test-Path -LiteralPath $mediaDir) {{
+    Get-ChildItem -LiteralPath $mediaDir -Filter '*.dll' -File -ErrorAction SilentlyContinue | ForEach-Object {{
+        $mediaHashes[$_.Name] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    }}
+}}
 $zipPath = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-stage-' + [guid]::NewGuid().ToString('N') + '.zip')
-[ordered]@{{ installDir = $installDir; zipPath = $zipPath }} | ConvertTo-Json -Compress
+[ordered]@{{ installDir = $installDir; zipPath = $zipPath; existingExeSha = $existingExeSha; mediaHashes = $mediaHashes }} | ConvertTo-Json -Compress -Depth 4
 """,
-            timeout=30,
-        )
+        timeout=45,
+    )
+    remote_media = prep.get("mediaHashes") or {}
+    if not isinstance(remote_media, dict):
+        remote_media = {}
+    need_exe = prep.get("existingExeSha") != expected_sha
+    missing_dlls = [
+        item
+        for item in sorted(media_dir.iterdir())
+        if item.is_file() and remote_media.get(item.name) != sha256_file(item)
+    ]
+    stop_info = stop_host(target, install_dir=prep["installDir"])
+    if not need_exe and not missing_dlls:
+        return {
+            "host": target.name,
+            "installDir": prep["installDir"],
+            "binarySha256": expected_sha,
+            "mediaDllCount": len(REQUIRED_MEDIA_DLLS),
+            "stoppedPids": stop_info["stoppedPids"],
+        }
+    with tempfile.TemporaryDirectory(prefix="miocube-win-stage-") as tmp:
+        bundle = Path(tmp) / "bundle.zip"
+        with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            if need_exe:
+                zf.write(binary, arcname="MioCube-Onboarding.exe")
+            for item in missing_dlls:
+                zf.write(item, arcname=f"media-runtime/{item.name}")
+        bundle_sha = sha256_file(bundle)
         remote_zip = prep["zipPath"].replace("\\", "/")
         scp_cmd = ["rtk", "proxy", "scp", *SSH_OPTIONS, *ssh_control_options(), str(bundle), f"{target.ssh_host}:{remote_zip}"]
-        scp = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=300)
+        scp = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=600)
         if scp.returncode != 0:
             raise RuntimeError(f"[{target.name}] scp failed: {scp.stderr.strip()}")
         unpack = run_powershell_json(
@@ -1280,7 +1315,7 @@ try {{
             try {{
                 $ErrorActionPreference = 'Stop'
                 $global:LASTEXITCODE = 0
-                $scriptText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$req.b64))
+                $scriptText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$req.b64)).TrimStart([char]0xFEFF)
                 $sb = [scriptblock]::Create($scriptText)
                 foreach ($item in (& $sb 2>&1)) {{
                     if ($item -is [System.Management.Automation.ErrorRecord]) {{
@@ -1471,7 +1506,7 @@ try {{
                 try {{
                     $ErrorActionPreference = 'Stop'
                     $global:LASTEXITCODE = 0
-                    $scriptText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$req.b64))
+                    $scriptText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$req.b64)).TrimStart([char]0xFEFF)
                     $sb = [scriptblock]::Create($scriptText)
                     foreach ($item in (& $sb 2>&1)) {{
                         if ($item -is [System.Management.Automation.ErrorRecord]) {{
@@ -2328,7 +2363,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.action == "exec-ps":
         target = resolve_target(args.host)
-        body = args.code if args.code is not None else args.script.read_text(encoding="utf-8")
+        body = args.code if args.code is not None else args.script.read_text(encoding="utf-8-sig")
         result = exec_ps_on_host(target, body, session1=args.session1, sta=args.sta, timeout=args.timeout)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return int(result.get("exit") or 0)

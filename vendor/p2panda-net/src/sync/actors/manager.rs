@@ -59,12 +59,6 @@ pub enum ToSyncManager<M, E> {
         RpcReplyPort<Option<broadcast::Receiver<FromSync<E>>>>,
     ),
 
-    /// Close all streams for the given topic.
-    ///
-    /// A response can be awaited on the receiver of the provided oneshot channel to ensure that
-    /// state cleanup has been completed for any relevant sync sessions.
-    Close(Topic, oneshot::Sender<()>),
-
     /// Release one stream handle of the given topic manager.
     ///
     /// All streams for the topic are closed once the last handle was released. Releases for a topic
@@ -112,6 +106,15 @@ impl<M, E> Default for TopicManagers<M, E> {
     }
 }
 
+impl<M, E> TopicManagers<M, E> {
+    fn remove_actor(&mut self, actor_id: ActorId) -> Option<Topic> {
+        self.handle_counts.remove(&actor_id);
+        let topic = self.actor_topic_map.remove(&actor_id)?;
+        self.topic_manager_map.remove(&topic);
+        Some(topic)
+    }
+}
+
 pub struct SyncManagerState<S>
 where
     // Builds the protocol of each session, passed on to the topic managers.
@@ -133,38 +136,40 @@ impl<S> SyncManagerState<S>
 where
     S: SessionBuilder,
 {
-    /// Drop all internal state associated with the given topic.
-    fn drop_topic_state(&mut self, topic: &Topic) {
-        self.topic_managers.topic_manager_map.remove(topic);
-        self.sync_receivers.remove(topic);
+    /// Drop all internal state associated with the given topic manager.
+    async fn drop_topic_manager(&mut self, actor_id: ActorId) -> Option<Topic> {
+        let topic = self.topic_managers.remove_actor(actor_id)?;
+        self.sync_receivers.remove(&topic);
 
         // Dropping the gossip handle will unsubscribe us from the gossip topic and remove it from
         // the address book.
-        if let Some((_, handle)) = self.gossip_handles.remove(topic) {
+        if let Some((_, handle)) = self.gossip_handles.remove(&topic) {
             // Close task running HyParView membership logic.
             handle.abort();
+            let _ = handle.await;
         }
+        self.gossip_topics
+            .write()
+            .await
+            .remove(&derive_topic(topic, GOSSIP_TOPIC_MIX_VALUE));
+        Some(topic)
     }
 
     /// Close all sync sessions running over this topic and drop the related topic manager.
     async fn close_topic(&mut self, topic: &Topic) -> Result<(), ActorProcessingErr> {
-        if let Some((sync_manager, _)) = self.topic_managers.topic_manager_map.remove(topic) {
+        let Some((manager, _)) = self.topic_managers.topic_manager_map.get(topic).cloned() else {
+            return Ok(());
+        };
+        let result = async {
             let (reply, reply_rx) = oneshot::channel();
-            sync_manager.send_message(ToTopicManager::CloseAll(reply))?;
-            let _ = reply_rx.await;
-
-            let actor_id = sync_manager.get_id();
-            self.topic_managers.actor_topic_map.remove(&actor_id);
-            self.topic_managers.handle_counts.remove(&actor_id);
-
-            // Finish processing all messages in the queue.
-            sync_manager.drain()?;
+            manager.send_message(ToTopicManager::CloseAll(reply))?;
+            reply_rx.await?;
+            manager.drain_and_wait(None).await?;
+            Ok(())
         }
-
-        // Drop all channels and handles associated with the topic.
-        self.drop_topic_state(topic);
-
-        Ok(())
+        .await;
+        self.drop_topic_manager(manager.get_id()).await;
+        result
     }
 
     /// Join gossip overlay to use HyParView membership algorithm for peer sampling.
@@ -423,11 +428,6 @@ where
 
                 let _ = reply.send(from_sync_rx);
             }
-            ToSyncManager::Close(topic, reply) => {
-                debug!(topic = topic.fmt_short(), "close sync in manager");
-                state.close_topic(&topic).await?;
-                let _ = reply.send(());
-            }
             ToSyncManager::ReleaseHandle(actor_id, reply) => {
                 // Ignore releases for topic managers which have already been closed.
                 let Some(count) = state.topic_managers.handle_counts.get_mut(&actor_id) else {
@@ -445,7 +445,10 @@ where
                         topic = topic.fmt_short(),
                         "last handle released, close sync"
                     );
-                    state.close_topic(&topic).await?;
+                    if let Err(error) = state.close_topic(&topic).await {
+                        warn!(?error, "topic manager did not confirm close");
+                        return Ok(());
+                    }
                 }
 
                 let _ = reply.send(());
@@ -514,7 +517,7 @@ where
 
     async fn handle_supervisor_evt(
         &self,
-        myself: ActorRef<Self::Msg>,
+        _myself: ActorRef<Self::Msg>,
         message: SupervisionEvent,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
@@ -531,16 +534,12 @@ where
             }
             SupervisionEvent::ActorTerminated(actor, _last_state, reason) => {
                 let actor_id = actor.get_id();
-                state.topic_managers.handle_counts.remove(&actor_id);
-                if let Some(topic) = state.topic_managers.actor_topic_map.remove(&actor_id) {
+                if let Some(topic) = state.drop_topic_manager(actor_id).await {
                     debug!(
                         %actor_id,
                         topic = %topic.fmt_short(),
                         "sync manager terminated: {reason:?}",
                     );
-
-                    // Drop all state associated with the terminated sync manager.
-                    state.drop_topic_state(&topic);
                 }
             }
             SupervisionEvent::ActorFailed(actor, panic_msg) => {
@@ -548,16 +547,12 @@ where
                 // state. This means that the user will receive an error if they try to interact
                 // with a handle for the associated stream.
                 let actor_id = actor.get_id();
-                if let Some(topic) = state.topic_managers.actor_topic_map.remove(&actor_id) {
+                if let Some(topic) = state.drop_topic_manager(actor_id).await {
                     warn!(
                         %actor_id,
                         topic = %topic.fmt_short(),
                         "sync manager failed: {panic_msg:#?}",
                     );
-
-                    let (reply, reply_rx) = oneshot::channel();
-                    myself.send_message(ToSyncManager::Close(topic, reply))?;
-                    let _ = reply_rx.await;
                 }
             }
             _ => (),
@@ -643,4 +638,67 @@ where
 /// Hash the concatenation of a topic with a given value to derive new topic.
 fn derive_topic(topic: Topic, value: impl AsRef<[u8]>) -> Topic {
     p2panda_core::Hash::digest([topic.as_bytes(), value.as_ref()].concat()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct IdleTopicManager;
+
+    impl ThreadLocalActor for IdleTopicManager {
+        type Msg = ToTopicManager<(), ()>;
+        type Arguments = ();
+        type State = ();
+
+        async fn pre_start(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            _args: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_actor_clears_its_topic_and_handle_count_only_once() {
+        let pool = ThreadLocalActorSpawner::new();
+        let (first, first_task) = IdleTopicManager::spawn(None, (), pool.clone())
+            .await
+            .unwrap();
+        let (second, second_task) = IdleTopicManager::spawn(None, (), pool).await.unwrap();
+        let first_topic = Topic::from_bytes(&[1; 32]).unwrap();
+        let second_topic = Topic::from_bytes(&[2; 32]).unwrap();
+        let mut managers = TopicManagers::default();
+        for (actor, topic) in [(&first, first_topic), (&second, second_topic)] {
+            managers.actor_topic_map.insert(actor.get_id(), topic);
+            managers
+                .topic_manager_map
+                .insert(topic, (actor.clone(), true));
+            managers.handle_counts.insert(actor.get_id(), 2);
+        }
+
+        let id = first.get_id();
+        assert_eq!(managers.remove_actor(id), Some(first_topic));
+        assert_eq!(managers.remove_actor(id), None);
+        assert!(!managers.actor_topic_map.contains_key(&id));
+        assert!(!managers.handle_counts.contains_key(&id));
+        assert!(!managers.topic_manager_map.contains_key(&first_topic));
+
+        assert_eq!(
+            managers.actor_topic_map.get(&second.get_id()),
+            Some(&second_topic)
+        );
+        assert_eq!(managers.handle_counts.get(&second.get_id()), Some(&2));
+        assert_eq!(
+            managers.topic_manager_map[&second_topic].0.get_id(),
+            second.get_id()
+        );
+
+        first.stop(None);
+        second.stop(None);
+        first_task.await.unwrap();
+        second_task.await.unwrap();
+    }
 }

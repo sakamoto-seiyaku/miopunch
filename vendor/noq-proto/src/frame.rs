@@ -753,7 +753,7 @@ impl MemberCredit {
     }
 
     // Retain this operation and its wire value for the dedicated control pool.
-    pub const CONTROL_CONSUMED: u64 = 4;
+    pub(crate) const CONTROL_CONSUMED: u64 = 4;
 }
 
 impl FrameStruct for MemberCredit {
@@ -1031,12 +1031,23 @@ impl FrameStruct for ApplicationClose {
 
 impl ApplicationClose {
     pub(crate) fn encode<W: BufMut>(&self, out: &mut W, max_len: usize) {
+        let Some(reason_budget) = max_len.checked_sub(1 + self.error_code.size()) else {
+            return;
+        };
+        // Find the longest reason that fits, including its own length prefix.
+        let Some(reason_len) = [8, 4, 2, 1].into_iter().find_map(|width| {
+            let capacity = reason_budget.checked_sub(width)?;
+            let max_value = (1u64 << (width * 8 - 2)) - 1;
+            let len = (self.reason.len().min(capacity) as u64).min(max_value);
+            let len = VarInt::from_u64(len).ok()?;
+            (len.size() == width).then_some(len)
+        }) else {
+            return;
+        };
         out.write(FrameType::ApplicationClose); // 1 byte
         out.write(self.error_code); // <= 8 bytes
-        let max_len = max_len - 3 - VarInt::from_u64(self.reason.len() as u64).unwrap().size();
-        let actual_len = self.reason.len().min(max_len);
-        out.write_var(actual_len as u64); // <= 8 bytes
-        out.put_slice(&self.reason[0..actual_len]); // whatever's left
+        out.write(reason_len);
+        out.put_slice(&self.reason[..reason_len.into_inner() as usize]);
     }
 }
 
@@ -2603,6 +2614,45 @@ mod test {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
+    }
+
+    #[test]
+    fn application_close_fits_budget_at_reason_length_boundaries() {
+        let reason = Bytes::from(vec![b'x'; 17_000]);
+        for code in [0, 64, 16_384, 1 << 30] {
+            let error_code = VarInt::from_u64(code).unwrap();
+            let close = ApplicationClose {
+                error_code,
+                reason: reason.clone(),
+            };
+            for (reason_budget, expected_len) in [
+                (0, None),
+                (1, Some(0)),
+                (64, Some(63)),
+                (65, Some(63)),
+                (66, Some(64)),
+                (16_384, Some(16_382)),
+                (16_387, Some(16_383)),
+                (16_388, Some(16_384)),
+                (20_000, Some(reason.len())),
+            ] {
+                let budget = 1 + error_code.size() + reason_budget;
+                let mut buf = vec![0; budget];
+                let mut out = buf.as_mut_slice();
+                close.encode(&mut out, budget);
+                let written = budget - out.len();
+                if let Some(len) = expected_len {
+                    buf.truncate(written);
+                    assert_matches!(
+                        frames(buf).as_slice(),
+                        [Frame::Close(Close::Application(decoded))]
+                            if decoded.error_code == error_code && decoded.reason == reason.slice(..len)
+                    );
+                } else {
+                    assert_eq!(written, 0);
+                }
+            }
+        }
     }
 
     #[test]

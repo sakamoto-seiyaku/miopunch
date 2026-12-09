@@ -304,10 +304,10 @@ impl IncomingDispatcher {
                     }
                 }
             }
+            cancel.cancel();
             classifications.clear();
             state.waiters.borrow_mut().clear();
             state.pending_tls.set(0);
-            cancel.cancel();
             while state.active_in_flight.get() != 0 {
                 let changed = state.changed.notified();
                 if state.active_in_flight.get() == 0 {
@@ -407,6 +407,10 @@ impl IncomingDispatcher {
         self.cancel.cancel();
     }
 
+    pub(super) fn service_stop_token(&self) -> tokio_util::sync::CancellationToken {
+        self.cancel.child_token()
+    }
+
     pub(super) fn cancellation(&self) -> tokio_util::sync::CancellationToken {
         self.cancel.clone()
     }
@@ -443,5 +447,29 @@ impl IncomingDispatcher {
             "pendingTls":self.state.pending_tls.get(),"activeInFlight":self.state.active_in_flight.get(),
             "rejectedIncoming":self.state.rejected.get(),
             "dispatcherStopped":self.state.stopped.get()})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_dispatcher_synchronously_stops_all_services() {
+        let dispatcher = IncomingDispatcher {
+            state: Rc::new(State::default()),
+            cancel: Default::default(),
+        };
+        let clipboard = dispatcher.service_stop_token();
+        let files = dispatcher.service_stop_token();
+        let services = dispatcher.service_stop_token();
+        clipboard.cancel();
+        assert!(!files.is_cancelled());
+        assert!(!dispatcher.cancellation().is_cancelled());
+
+        dispatcher.cancellation().cancel();
+        assert!(files.is_cancelled());
+        assert!(services.is_cancelled());
+        assert!(dispatcher.service_stop_token().is_cancelled());
     }
 }

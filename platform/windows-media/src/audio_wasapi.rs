@@ -11,6 +11,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio_mute_store::AudioMuteError;
 
+#[cfg(any(windows, test))]
+fn remaining_render_wait(
+    started: std::time::Instant,
+    timeout: std::time::Duration,
+    now: std::time::Instant,
+) -> Option<std::time::Duration> {
+    timeout
+        .checked_sub(now.saturating_duration_since(started))
+        .filter(|remaining| !remaining.is_zero())
+}
+
 /// Canonical MioCube desktop stream audio sample rate (matches Opus 48 kHz).
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 /// Canonical stereo channel count (interleaved L, R).
@@ -257,8 +268,7 @@ pub(crate) fn map_endpoint_mute_error(
             *hresult == (AUDCLNT_E_DEVICE_INVALIDATED_HR as u32)
         }
         AudioWasapiError::Win32 { hresult, .. } => {
-            *hresult == (E_NOTFOUND_HR as u32)
-                || *hresult == (ERROR_DEVICE_NOT_CONNECTED_HR as u32)
+            *hresult == (E_NOTFOUND_HR as u32) || *hresult == (ERROR_DEVICE_NOT_CONNECTED_HR as u32)
         }
         AudioWasapiError::Timeout(_) | AudioWasapiError::InvalidInput(_) => false,
     };
@@ -358,9 +368,7 @@ mod win32 {
                     },
                 },
                 LibraryLoader::{GetModuleHandleW, GetProcAddress},
-                Threading::{
-                    CreateEventW, GetCurrentProcessId, SetEvent, WaitForSingleObject,
-                },
+                Threading::{CreateEventW, GetCurrentProcessId, SetEvent, WaitForSingleObject},
                 Variant::VT_BLOB,
             },
         },
@@ -406,8 +414,9 @@ mod win32 {
         };
         // SAFETY: `RtlGetVersion` in `ntdll.dll` uses the `system` ABI and takes
         // a pointer to `RTL_OSVERSIONINFOW` (layout-identical to `RtlOsVersionInfoW`).
-        let rtl_get_version: RtlGetVersionFn =
-            unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, RtlGetVersionFn>(proc) };
+        let rtl_get_version: RtlGetVersionFn = unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, RtlGetVersionFn>(proc)
+        };
         let mut info = RtlOsVersionInfoW {
             dw_os_version_info_size: size_of::<RtlOsVersionInfoW>() as u32,
             dw_major_version: 0,
@@ -417,11 +426,7 @@ mod win32 {
             sz_csd_version: [0; 128],
         };
         let status = unsafe { rtl_get_version(&mut info) };
-        if status == 0 {
-            info.dw_build_number
-        } else {
-            0
-        }
+        if status == 0 { info.dw_build_number } else { 0 }
     }
 
     /// Scoped COM MTA initializer (`CoInitializeEx(COINIT_MULTITHREADED)`).
@@ -633,8 +638,8 @@ mod win32 {
 
     fn device_id_of(device: &IMMDevice) -> AudioWasapiResult<String> {
         // SAFETY: Valid `IMMDevice` pointer; returned `PWSTR` freed by `CoTaskMemPwstr`.
-        let raw = unsafe { device.GetId() }
-            .map_err(|err| map_wasapi_error("IMMDevice::GetId", err))?;
+        let raw =
+            unsafe { device.GetId() }.map_err(|err| map_wasapi_error("IMMDevice::GetId", err))?;
         CoTaskMemPwstr(raw).to_string_lossy()
     }
 
@@ -745,7 +750,8 @@ mod win32 {
                 // SAFETY: `ActivateCompleted` guarantees `GetActivateResult` is ready.
                 unsafe { operation.GetActivateResult(&mut activate_hr, &mut activated_unknown)? };
                 activate_hr.ok()?;
-                let unknown = activated_unknown.ok_or_else(|| Error::from_hresult(E_NOINTERFACE))?;
+                let unknown =
+                    activated_unknown.ok_or_else(|| Error::from_hresult(E_NOINTERFACE))?;
                 let audio_client: IAudioClient = unknown.cast()?;
                 Ok(MtaAudioClient(audio_client))
             })();
@@ -913,14 +919,7 @@ mod win32 {
             // Loopback virtual `IAudioClient` — Windows returns `E_NOTIMPL`.
             // SAFETY: Valid virtual `IAudioClient` and explicit 48 kHz stereo f32 `WAVEFORMATEX`.
             unsafe {
-                audio_client.Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    stream_flags,
-                    0,
-                    0,
-                    wfx,
-                    None,
-                )
+                audio_client.Initialize(AUDCLNT_SHAREMODE_SHARED, stream_flags, 0, 0, wfx, None)
             }
         }
 
@@ -943,10 +942,10 @@ mod win32 {
                 // virtual process-loopback client with `E_INVALIDARG`, reactivate a clean
                 // client and retry with baseline `LOOPBACK | EVENTCALLBACK`.
                 if err.code() == E_INVALIDARG {
-                    (audio_client, resolved_pid) =
-                        activate_process_loopback_client(exclude_pid)?;
-                    Self::init_process_loopback_client(&audio_client, basic_flags, &wfx)
-                        .map_err(|err| map_wasapi_error("IAudioClient::Initialize(process)", err))?;
+                    (audio_client, resolved_pid) = activate_process_loopback_client(exclude_pid)?;
+                    Self::init_process_loopback_client(&audio_client, basic_flags, &wfx).map_err(
+                        |err| map_wasapi_error("IAudioClient::Initialize(process)", err),
+                    )?;
                 } else {
                     return Err(map_wasapi_error(
                         "IAudioClient::Initialize(process, autoconvert)",
@@ -960,7 +959,9 @@ mod win32 {
             unsafe {
                 audio_client
                     .SetEventHandle(sample_event.raw())
-                    .map_err(|err| map_wasapi_error("IAudioClient::SetEventHandle(process)", err))?;
+                    .map_err(|err| {
+                        map_wasapi_error("IAudioClient::SetEventHandle(process)", err)
+                    })?;
                 let capture_client: IAudioCaptureClient = audio_client
                     .GetService()
                     .map_err(|err| map_wasapi_error("IAudioClient::GetService(capture)", err))?;
@@ -997,7 +998,9 @@ mod win32 {
                     .map_err(|err| map_wasapi_error("IAudioClient::Initialize(endpoint)", err))?;
                 audio_client
                     .SetEventHandle(sample_event.raw())
-                    .map_err(|err| map_wasapi_error("IAudioClient::SetEventHandle(endpoint)", err))?;
+                    .map_err(|err| {
+                        map_wasapi_error("IAudioClient::SetEventHandle(endpoint)", err)
+                    })?;
                 let capture_client: IAudioCaptureClient = audio_client
                     .GetService()
                     .map_err(|err| map_wasapi_error("IAudioClient::GetService(capture)", err))?;
@@ -1031,8 +1034,13 @@ mod win32 {
             // SAFETY: Valid output pointers; `CaptureBufferGuard` guarantees
             // `ReleaseBuffer` whenever `num_frames > 0`.
             unsafe {
-                self.capture_client
-                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                self.capture_client.GetBuffer(
+                    &mut data_ptr,
+                    &mut num_frames,
+                    &mut flags,
+                    None,
+                    None,
+                )
             }
             .map_err(|err| map_wasapi_error("IAudioCaptureClient::GetBuffer", err))?;
 
@@ -1044,8 +1052,7 @@ mod win32 {
 
             let guard = CaptureBufferGuard::new(&self.capture_client, num_frames);
             let sample_count = (num_frames as usize) * usize::from(AUDIO_CHANNELS);
-            let silent =
-                (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
+            let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
             let pcm_f32 = if silent {
                 // CRITICAL: Never dereference `data_ptr` when `AUDCLNT_BUFFERFLAGS_SILENT`
                 // is set — Windows does not guarantee valid initialized memory.
@@ -1292,8 +1299,14 @@ mod win32 {
         /// demanded by the output device (`0` on timeout). Automatically
         /// rebinds on default device change or `AUDCLNT_E_DEVICE_INVALIDATED`.
         pub fn wait_available_frames(&mut self, timeout: Duration) -> AudioWasapiResult<usize> {
+            let started = Instant::now();
             let mut rebind_attempts = 0u32;
             loop {
+                if rebind_attempts != 0
+                    && super::remaining_render_wait(started, timeout, Instant::now()).is_none()
+                {
+                    return Ok(0);
+                }
                 if self.default_changed.load(Ordering::Acquire)
                     || self.audio_client.is_none()
                     || self.render_client.is_none()
@@ -1336,8 +1349,14 @@ mod win32 {
                     return Ok(available);
                 }
 
-                let signaled = self.render_event.wait(timeout)?;
-                if !signaled {
+                let Some(remaining) =
+                    super::remaining_render_wait(started, timeout, Instant::now())
+                else {
+                    return Ok(0);
+                };
+                if !self.render_event.wait(remaining)?
+                    || super::remaining_render_wait(started, timeout, Instant::now()).is_none()
+                {
                     return Ok(0);
                 }
             }
@@ -1395,11 +1414,9 @@ mod win32 {
 
                 // Pre-fill initial buffer with silence before Start() to avoid clicks.
                 if buffer_frames > 0 {
-                    let _ = render_client
-                        .GetBuffer(buffer_frames)
-                        .map_err(|err| {
-                            map_wasapi_error("IAudioRenderClient::GetBuffer(prefill)", err)
-                        })?;
+                    let _ = render_client.GetBuffer(buffer_frames).map_err(|err| {
+                        map_wasapi_error("IAudioRenderClient::GetBuffer(prefill)", err)
+                    })?;
                     let guard = RenderBufferGuard::new(&render_client);
                     guard
                         .commit(buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
@@ -1454,7 +1471,6 @@ mod win32 {
                     }
                     rebind_attempts += 1;
                     self.rebind()?;
-                    stall_waits = 0;
                     continue;
                 }
 
@@ -1472,7 +1488,6 @@ mod win32 {
                         {
                             rebind_attempts += 1;
                             self.rebind()?;
-                            stall_waits = 0;
                             continue;
                         }
                         return Err(mapped);
@@ -1481,28 +1496,24 @@ mod win32 {
 
                 let available_frames = self.buffer_frames.saturating_sub(padding) as usize;
                 if available_frames == 0 {
-                    let signaled = self.render_event.wait(PLAYER_EVENT_WAIT_TIMEOUT)?;
-                    if signaled {
-                        stall_waits = 0;
-                    } else {
-                        stall_waits += 1;
-                        if stall_waits >= PLAYER_MAX_STALL_WAITS {
-                            if rebind_attempts < PLAYER_MAX_REBINDS_PER_WRITE {
-                                rebind_attempts += 1;
-                                self.rebind()?;
-                                stall_waits = 0;
-                                continue;
-                            }
-                            return Err(AudioWasapiError::Timeout(
-                                "WASAPI render buffer remained full across consecutive waits"
-                                    .to_owned(),
-                            ));
+                    self.render_event.wait(PLAYER_EVENT_WAIT_TIMEOUT)?;
+                    // A render event does not guarantee buffer space. Count
+                    // waits without progress even when the event was signaled.
+                    stall_waits += 1;
+                    if stall_waits >= PLAYER_MAX_STALL_WAITS {
+                        if rebind_attempts < PLAYER_MAX_REBINDS_PER_WRITE {
+                            rebind_attempts += 1;
+                            self.rebind()?;
+                            continue;
                         }
+                        return Err(AudioWasapiError::Timeout(
+                            "WASAPI render buffer remained full across consecutive waits"
+                                .to_owned(),
+                        ));
                     }
                     continue;
                 }
 
-                stall_waits = 0;
                 let chunk_frames = (total_frames - frames_written).min(available_frames);
                 let sample_start = frames_written * channels;
                 let sample_end = sample_start + chunk_frames * channels;
@@ -1513,26 +1524,31 @@ mod win32 {
                     // SAFETY: `chunk_frames <= available_frames`; `GetBuffer` returns
                     // `chunk_frames * 8` writable bytes valid until `ReleaseBuffer`.
                     unsafe {
-                        render_client.GetBuffer(chunk_frames as u32).and_then(|ptr| {
-                            let guard = RenderBufferGuard::new(render_client);
-                            let byte_len = chunk_frames * channels * size_of::<f32>();
-                            debug_assert_eq!(samples.len() * size_of::<f32>(), byte_len);
-                            // SAFETY: `GetBuffer` returns `byte_len` writable (possibly
-                            // uninitialized) bytes valid until `ReleaseBuffer`; write via
-                            // raw pointer without constructing a `&mut [u8]` over uninit.
-                            std::ptr::copy_nonoverlapping(
-                                samples.as_ptr().cast::<u8>(),
-                                ptr,
-                                byte_len,
-                            );
-                            guard.commit(chunk_frames as u32, 0)
-                        })
+                        render_client
+                            .GetBuffer(chunk_frames as u32)
+                            .and_then(|ptr| {
+                                let guard = RenderBufferGuard::new(render_client);
+                                let byte_len = chunk_frames * channels * size_of::<f32>();
+                                debug_assert_eq!(samples.len() * size_of::<f32>(), byte_len);
+                                // SAFETY: `GetBuffer` returns `byte_len` writable (possibly
+                                // uninitialized) bytes valid until `ReleaseBuffer`; write via
+                                // raw pointer without constructing a `&mut [u8]` over uninit.
+                                std::ptr::copy_nonoverlapping(
+                                    samples.as_ptr().cast::<u8>(),
+                                    ptr,
+                                    byte_len,
+                                );
+                                guard.commit(chunk_frames as u32, 0)
+                            })
                     }
                 };
 
                 match write_res {
                     Ok(()) => {
                         frames_written += chunk_frames;
+                        // The loop invariant and available buffer space ensure
+                        // this successful write advanced by at least one frame.
+                        stall_waits = 0;
                     }
                     Err(err) => {
                         let mapped = map_wasapi_error("IAudioRenderClient::write", err);
@@ -1620,9 +1636,8 @@ mod win32 {
             let device = unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) }
                 .map_err(|err| map_wasapi_error("IMMDeviceEnumerator::GetDevice", err))?;
             // SAFETY: Valid `IMMDevice`; activates `IAudioEndpointVolume`.
-            unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }.map_err(|err| {
-                map_wasapi_error("IMMDevice::Activate(IAudioEndpointVolume)", err)
-            })
+            unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
+                .map_err(|err| map_wasapi_error("IMMDevice::Activate(IAudioEndpointVolume)", err))
         }
     }
 
@@ -1689,6 +1704,28 @@ mod win32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_wait_keeps_the_original_budget_across_empty_wakes() {
+        use std::time::{Duration, Instant};
+
+        let started = Instant::now();
+        let timeout = Duration::from_millis(50);
+        for (elapsed, remaining) in [(0, 50), (23, 27), (49, 1)] {
+            assert_eq!(
+                remaining_render_wait(started, timeout, started + Duration::from_millis(elapsed)),
+                Some(Duration::from_millis(remaining)),
+            );
+        }
+        assert_eq!(
+            remaining_render_wait(started, timeout, started + timeout),
+            None
+        );
+        assert_eq!(
+            remaining_render_wait(started, Duration::ZERO, started),
+            None
+        );
+    }
 
     #[test]
     fn process_loopback_requires_windows_build_20348_or_newer() {

@@ -158,13 +158,9 @@ impl NativeNetwork {
             self.store.ensure_admissions_open().await?;
         }
         let privileged = action.requires_genesis(current.clone());
-        let elevated = session.elevation_remaining().is_some();
-        if privileged && !elevated {
-            return Err(ManagementError::ElevationRequired);
-        }
         let signed_action = action.group_action(current);
-        let author_id = if elevated {
-            session.elevation.as_ref().unwrap().root.verifying_key()
+        let author_id = if privileged {
+            self.genesis_author(session)?.verifying_key()
         } else {
             self.node_key.verifying_key()
         };
@@ -186,17 +182,15 @@ impl NativeNetwork {
         // Check immediately before signing, after asynchronous recovery and
         // potentially costly graph/log preparation. No root key is borrowed
         // for a signature after this session's window has expired.
-        let author = if elevated {
-            session
-                .elevation_remaining()
-                .ok_or(ManagementError::ElevationRequired)?;
-            &session.elevation.as_ref().unwrap().root
+        let header = if privileged {
+            Header::<ManagementExtension>::builder()
+                .build(self.genesis_author(session)?, extension)
+                .encode()
         } else {
-            &self.node_key
+            Header::<ManagementExtension>::builder()
+                .build(&self.node_key, extension)
+                .encode()
         };
-        let header = Header::<ManagementExtension>::builder()
-            .build(author, extension)
-            .encode();
         self.store
             .validate_local_record(&ManagementRecord::new(header.clone(), None))?;
         let record = self.ingest_management_record(&header, None).await?;
@@ -211,5 +205,42 @@ impl NativeNetwork {
             action,
             effective_access,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elevation_window_remains_reusable_until_expiry_or_exit() {
+        let mut session = ManagementSession {
+            node_instance: [0; 16],
+            ended: false,
+            elevation: Some(Elevation {
+                root: SigningKey::generate(),
+                deadline: Instant::now() + Duration::from_secs(60),
+            }),
+        };
+        assert!(session.elevation_remaining().is_some());
+        assert!(session.elevation_remaining().is_some());
+
+        session.exit_genesis_elevation();
+        assert_eq!(session.elevation_remaining(), None);
+
+        session.elevation = Some(Elevation {
+            root: SigningKey::generate(),
+            deadline: Instant::now(),
+        });
+        assert_eq!(session.elevation_remaining(), None);
+        assert!(session.elevation.is_none());
+
+        session.elevation = Some(Elevation {
+            root: SigningKey::generate(),
+            deadline: Instant::now() + Duration::from_secs(60),
+        });
+        session.end();
+        assert!(session.ended);
+        assert_eq!(session.elevation_remaining(), None);
     }
 }

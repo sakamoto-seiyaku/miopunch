@@ -152,6 +152,13 @@ SSH hosts (`laptop`, `u22sz`) with prefix-matchable command shapes.
   DXGI Desktop Duplication, Win32 low-level input hooks, and UIAutomation cannot
   access the user desktop. Always go through `nsh_windows_ops.py start` or
   `exec-ps --session1`.
+- **Verify `Session 1` is unlocked (`LogonUI.exe` absent) before Clipboard / Stream / Input E2E**:
+  Even with an active `Session 1` user process, an OS lock screen (`LogonUI.exe` running in
+  `Session 1`) blocks `OpenClipboard` (`CLIPBRD_E_CANT_OPEN`) and DXGI `DuplicateOutput`
+  (`DXGI_ERROR_ACCESS_DENIED`) at the Windows kernel boundary. Preflight candidate hosts
+  (`Get-Process LogonUI -ErrorAction SilentlyContinue`); if `main` is locked, run E2E on an
+  unlocked `Session 1` pair (e.g. `laptop` + `u22sz`) rather than treating lock-screen denial
+  as a product bug.
 - **Always keep `-Sta` enabled for Clipboard / OLE `IDataObject`**: MTA PowerShell
   silently fails or returns empty results on `Clipboard::ContainsData`,
   `OleGetClipboard`, and `IStream::CopyTo`.

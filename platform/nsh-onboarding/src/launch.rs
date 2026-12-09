@@ -123,7 +123,7 @@ impl LaunchConfig {
                 let Some(name) = raw.to_str() else {
                     return Err("服务名称必须是有效的 ASCII 字符".into());
                 };
-                miopunch_native_probe::windows_service::validate_service_name(name)
+                miocube_types::host_ipc::validate_service_name(name)
                     .map_err(|err| format!("无效的 --service-name：{err}"))?;
                 config.service_name = Some(name.to_owned());
                 index += 2;
@@ -186,6 +186,7 @@ impl LaunchConfig {
     }
 
     /// Resolves the Windows Host service configuration from this launch config.
+    #[cfg(feature = "host-runtime")]
     pub fn to_service_config(
         &self,
     ) -> Result<miopunch_native_probe::windows_service::ServiceConfig, String> {
@@ -228,7 +229,7 @@ pub fn validate_service_data_dir(path: &Path) -> Result<String, String> {
     {
         return Err("服务数据目录包含无效字符".into());
     }
-    let sanitized = miopunch_native_probe::windows_service::sanitize_pipe_component(basename);
+    let sanitized = miocube_types::host_ipc::sanitize_pipe_component(basename);
     Ok(profile_key_for_path(path, &sanitized, cfg!(windows)))
 }
 
@@ -438,6 +439,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "host-runtime")]
     fn parses_all_windows_service_and_companion_modes() {
         let dir = if cfg!(windows) {
             r"C:\ProgramData\MioCube"
@@ -480,6 +482,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "host-runtime")]
     fn allows_spaced_data_dir_in_service_modes_while_keeping_ui_profiles_strict() {
         let spaced_dir = if cfg!(windows) {
             r"C:\Program Data\MioCube Host Service"

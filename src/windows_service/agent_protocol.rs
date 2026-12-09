@@ -5,7 +5,7 @@
 //! keeping video, audio, cursor, and desktop input binary-encoded without
 //! base64 expansion while preserving strict priority ordering:
 //!
-//! - **P0 (Control / Release / Disconnect)**: never dropped, always sent first.
+//! - **P0 (Control / Release / Disconnect)**: bounded with reserved release capacity, sent first.
 //! - **P1 (Input / Cursor)**: reliable FIFO for discrete key/button/wheel/route
 //!   transitions (never silently evicted — callers fail/release the generation on
 //!   saturation) plus loss-safe coalesced slots for pointer motion and cursor
@@ -43,6 +43,10 @@ use crate::{
         MAX_MEDIA_FRAME_BYTES,
     },
 };
+
+/// Maximum queued ordinary P0 control frames and reserved release frames.
+pub const P0_CONTROL_CAPACITY: usize = 256;
+const P0_RELEASE_CAPACITY: usize = 32;
 
 /// Maximum queued reliable P1 discrete input frames before saturation triggers release.
 pub const P1_INPUT_CAPACITY: usize = 256;
@@ -160,10 +164,7 @@ pub enum AgentInputPacket {
         left_held: bool,
     },
     /// Agent -> Service: captured event routed during an active outgoing DesktopInput generation.
-    DesktopCapturedEvent {
-        generation: u64,
-        input: Input,
-    },
+    DesktopCapturedEvent { generation: u64, input: Input },
 }
 
 /// Subset of [`ViewerEvent`] forwarded from Service -> Agent for session input injection.
@@ -969,16 +970,14 @@ pub fn decode_input_packet(payload: &[u8]) -> Result<AgentInputPacket, IpcError>
                 },
             })
         }
-        INPUT_TAG_DESKTOP_INJECT_WHEEL if body.len() == 11 => {
-            Ok(AgentInputPacket::DesktopInject {
-                focus_generation: u64::from_le_bytes(body[0..8].try_into().unwrap()),
-                motion_seq: 0,
-                input: Input::Wheel {
-                    horizontal: body[8] != 0,
-                    delta: i16::from_le_bytes(body[9..11].try_into().unwrap()),
-                },
-            })
-        }
+        INPUT_TAG_DESKTOP_INJECT_WHEEL if body.len() == 11 => Ok(AgentInputPacket::DesktopInject {
+            focus_generation: u64::from_le_bytes(body[0..8].try_into().unwrap()),
+            motion_seq: 0,
+            input: Input::Wheel {
+                horizontal: body[8] != 0,
+                delta: i16::from_le_bytes(body[9..11].try_into().unwrap()),
+            },
+        }),
         INPUT_TAG_CAPTURED_MOTION if body.len() == 17 => {
             Ok(AgentInputPacket::DesktopCapturedMotion {
                 cursor: Point::new(
@@ -1117,11 +1116,7 @@ pub struct PriorityEgressRx {
 
 /// Creates a 4-priority egress channel (`P0 > P1 > P2 > P3`).
 pub fn priority_egress_channel() -> (PriorityEgressTx, PriorityEgressRx) {
-    priority_egress_channel_with_capacities(
-        P1_INPUT_CAPACITY,
-        P2_AUDIO_CAPACITY,
-        P3_VIDEO_CAPACITY,
-    )
+    priority_egress_channel_with_capacities(P1_INPUT_CAPACITY, P2_AUDIO_CAPACITY, P3_VIDEO_CAPACITY)
 }
 
 /// Creates a 4-priority egress channel with explicit bounded capacities for P1/P2/P3.
@@ -1167,6 +1162,39 @@ pub fn priority_egress_channel_with_capacities(
     )
 }
 
+fn is_p0_release(frame: &IpcFrame) -> bool {
+    matches!(
+        frame,
+        IpcFrame::Control(
+            ControlMessage::StreamInputRelease { .. }
+                | ControlMessage::DesktopInputRelease { .. }
+                | ControlMessage::DesktopInputResumeLocal { .. }
+                | ControlMessage::StreamStop { .. }
+                | ControlMessage::Shutdown { .. }
+        )
+    )
+}
+
+fn p0_coalescing_key(frame: &IpcFrame) -> Option<(u8, u64)> {
+    match frame {
+        IpcFrame::Control(message) => match message {
+            ControlMessage::StreamUpdateSettings { stream_id, .. } => Some((0, *stream_id)),
+            ControlMessage::StreamTelemetry { stream_id, .. } => Some((1, *stream_id)),
+            ControlMessage::StreamDisplaysChanged { stream_id, .. } => Some((2, *stream_id)),
+            ControlMessage::StreamAudioState { stream_id, .. } => Some((3, *stream_id)),
+            ControlMessage::StreamAudioEnabled { stream_id, .. } => Some((4, *stream_id)),
+            ControlMessage::StreamRequestKeyframe { stream_id, .. } => Some((5, *stream_id)),
+            ControlMessage::DesktopInputSnapshot { .. } => Some((6, 0)),
+            ControlMessage::DesktopInputHeldState { .. } => Some((7, 0)),
+            ControlMessage::DesktopInputCapture { .. } => Some((8, 0)),
+            ControlMessage::StreamHostMuteChanged { .. } => Some((9, 0)),
+            ControlMessage::StreamAudioExcludePid { .. } => Some((10, 0)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl PriorityEgressTx {
     /// Attaches an external keyframe request flag that is automatically set to
     /// `true` whenever a P3 video frame is dropped under backpressure.
@@ -1197,12 +1225,12 @@ impl PriorityEgressTx {
         }
     }
 
-    /// Enqueues a P0 control / release / disconnect message. Never drops.
+    /// Enqueues a bounded P0 control / release / disconnect message.
     pub fn send_p0_control(&self, msg: ControlMessage) -> bool {
         self.send_p0_frame(IpcFrame::Control(msg))
     }
 
-    /// Enqueues a raw P0 frame. Never drops.
+    /// Returns false and closes the queue if its corresponding capacity is exhausted.
     pub fn send_p0_frame(&self, frame: IpcFrame) -> bool {
         let mut q = self
             .shared
@@ -1210,6 +1238,46 @@ impl PriorityEgressTx {
             .lock()
             .expect("priority egress lock poisoned");
         if q.closed {
+            return false;
+        }
+        if let Some(key) = p0_coalescing_key(&frame)
+            && let Some(index) = q
+                .p0_control
+                .iter()
+                .position(|old| p0_coalescing_key(old) == Some(key))
+        {
+            q.p0_control.remove(index);
+        }
+        let release = is_p0_release(&frame);
+        let used = q
+            .p0_control
+            .iter()
+            .filter(|queued| is_p0_release(queued) == release)
+            .count();
+        let capacity = if release {
+            P0_RELEASE_CAPACITY
+        } else {
+            P0_CONTROL_CAPACITY
+        };
+        if used >= capacity {
+            // End the generation promptly instead of silently losing a control
+            // transition or draining stale input after saturation.
+            q.p0_control.clear();
+            q.p1_reliable.clear();
+            q.p1_stream_pointer = None;
+            q.p1_captured_motion = None;
+            q.p1_cursor_echo = None;
+            q.p1_cursor_update = None;
+            q.p2_audio.clear();
+            q.p3_pending_fragments.clear();
+            q.p3_video.clear();
+            q.p0_control
+                .push_back(IpcFrame::Control(ControlMessage::Shutdown {
+                    reason: Some("priority control queue capacity exceeded".to_owned()),
+                }));
+            q.closed = true;
+            drop(q);
+            self.shared.notify.notify_one();
             return false;
         }
         q.p0_control.push_back(frame);
@@ -1227,8 +1295,28 @@ impl PriorityEgressTx {
             .queues
             .lock()
             .expect("priority egress lock poisoned");
-        if q.closed || q.p1_reliable.len() >= q.p1_cap {
+        let pending_motion = usize::from(q.p1_stream_pointer.is_some())
+            + usize::from(q.p1_captured_motion.is_some());
+        if q.closed || q.p1_reliable.len() + pending_motion + 1 > q.p1_cap {
             return false;
+        }
+        // A discrete event is an ordering barrier for earlier coalesced motion.
+        if let Some((stream_id, input_generation, x, y)) = q.p1_stream_pointer.take() {
+            q.p1_reliable
+                .push_back(encode_input_packet(&AgentInputPacket::StreamViewer {
+                    stream_id,
+                    input_generation,
+                    event: StreamInputWireEvent::Pointer { x, y },
+                }));
+        }
+        if let Some((cursor, delta, left_held)) = q.p1_captured_motion.take() {
+            q.p1_reliable.push_back(encode_input_packet(
+                &AgentInputPacket::DesktopCapturedMotion {
+                    cursor,
+                    delta,
+                    left_held,
+                },
+            ));
         }
         q.p1_reliable.push_back(frame);
         drop(q);
@@ -1252,7 +1340,10 @@ impl PriorityEgressTx {
         if q.closed {
             return false;
         }
-        if q.p1_stream_pointer.replace((stream_id, input_generation, x, y)).is_some() {
+        if q.p1_stream_pointer
+            .replace((stream_id, input_generation, x, y))
+            .is_some()
+        {
             self.shared.p1_dropped.fetch_add(1, Ordering::Relaxed);
         }
         drop(q);
@@ -1292,13 +1383,10 @@ impl PriorityEgressTx {
         if q.closed {
             return false;
         }
-        if let Some(prev) = q.p1_cursor_update.take() {
-            if prev.stream_id == next.stream_id
-                && next.update.shape.is_none()
-                && !next.update.clear_shape
-                && prev.update.shape.is_some()
-            {
-                next.update.shape = prev.update.shape;
+        if let Some(mut prev) = q.p1_cursor_update.take() {
+            if prev.stream_id == next.stream_id {
+                prev.update.merge(next.update);
+                next.update = prev.update;
             }
             self.shared.p1_dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -1388,9 +1476,9 @@ impl PriorityEgressTx {
                 return Ok(false);
             }
             if video.reconfigured {
-                let replace = q.sticky_reconfigured.is_none_or(|(sid, ep)| {
-                    sid != video.stream_id || video.reconfig_epoch >= ep
-                });
+                let replace = q
+                    .sticky_reconfigured
+                    .is_none_or(|(sid, ep)| sid != video.stream_id || video.reconfig_epoch >= ep);
                 if replace {
                     q.sticky_reconfigured = Some((video.stream_id, video.reconfig_epoch));
                 }
@@ -1672,5 +1760,143 @@ impl PriorityEgressRx {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod priority_queue_tests {
+    use super::*;
+
+    fn input_packet(frame: IpcFrame) -> AgentInputPacket {
+        let IpcFrame::Binary(frame) = frame else {
+            panic!("expected input frame")
+        };
+        decode_input_packet(&frame.payload).unwrap()
+    }
+
+    #[test]
+    fn pointer_motion_stays_before_its_button_barrier() {
+        let (tx, rx) = priority_egress_channel();
+        let button = AgentInputPacket::StreamViewer {
+            stream_id: 1,
+            input_generation: 2,
+            event: StreamInputWireEvent::Button {
+                button: MouseButton::Left,
+                down: true,
+            },
+        };
+        assert!(tx.send_p1_stream_pointer(1, 2, 100, 200));
+        assert!(tx.send_p1_reliable(encode_input_packet(&button)));
+        assert!(tx.send_p1_stream_pointer(1, 2, 300, 400));
+        assert_eq!(
+            input_packet(rx.pop_next().unwrap().1),
+            AgentInputPacket::StreamViewer {
+                stream_id: 1,
+                input_generation: 2,
+                event: StreamInputWireEvent::Pointer { x: 100, y: 200 },
+            }
+        );
+        assert_eq!(input_packet(rx.pop_next().unwrap().1), button);
+        assert_eq!(
+            input_packet(rx.pop_next().unwrap().1),
+            AgentInputPacket::StreamViewer {
+                stream_id: 1,
+                input_generation: 2,
+                event: StreamInputWireEvent::Pointer { x: 300, y: 400 },
+            }
+        );
+    }
+
+    #[test]
+    fn captured_motion_is_flushed_before_button_transition() {
+        let (tx, rx) = priority_egress_channel();
+        let button = AgentInputPacket::DesktopCapturedEvent {
+            generation: 1,
+            input: Input::Button {
+                button: Button::Left,
+                down: true,
+            },
+        };
+        assert!(tx.send_p1_captured_motion(Point::new(4, 5), Point::new(1, 2), false));
+        assert!(tx.send_p1_reliable(encode_input_packet(&button)));
+        assert!(matches!(
+            input_packet(rx.pop_next().unwrap().1),
+            AgentInputPacket::DesktopCapturedMotion { .. }
+        ));
+        assert_eq!(input_packet(rx.pop_next().unwrap().1), button);
+    }
+
+    #[test]
+    fn cursor_coalescing_preserves_clear_shape() {
+        let (tx, rx) = priority_egress_channel();
+        assert!(tx.send_p1_cursor_update(AgentCursorUpdate {
+            stream_id: 1,
+            update: CursorUpdate {
+                visible: true,
+                shape: None,
+                clear_shape: true
+            },
+        }));
+        assert!(tx.send_p1_cursor_update(AgentCursorUpdate {
+            stream_id: 1,
+            update: CursorUpdate {
+                visible: false,
+                shape: None,
+                clear_shape: false
+            },
+        }));
+        let IpcFrame::Binary(frame) = rx.pop_next().unwrap().1 else {
+            panic!("expected cursor frame")
+        };
+        let update = decode_cursor_update(&frame.payload).unwrap().update;
+        assert!(!update.visible);
+        assert!(update.clear_shape);
+    }
+
+    #[test]
+    fn ordinary_p0_capacity_leaves_independent_release_capacity() {
+        let (tx, _rx) = priority_egress_channel();
+        for seq in 0..P0_CONTROL_CAPACITY {
+            assert!(tx.send_p0_control(ControlMessage::Ping { seq: seq as u64 }));
+        }
+        assert!(tx.send_p0_control(ControlMessage::StreamInputRelease {
+            stream_id: 1,
+            input_generation: 2
+        }));
+        let q = tx.shared.queues.lock().unwrap();
+        assert_eq!(q.p0_control.len(), P0_CONTROL_CAPACITY + 1);
+    }
+
+    #[test]
+    fn p0_overflow_closes_generation_before_stale_input_is_drained() {
+        let (tx, rx) = priority_egress_channel();
+        for seq in 0..P0_CONTROL_CAPACITY {
+            assert!(tx.send_p0_control(ControlMessage::Ping { seq: seq as u64 }));
+        }
+        assert!(tx.send_p1_stream_pointer(1, 1, 10, 20));
+        assert!(!tx.send_p0_control(ControlMessage::Ping { seq: 1000 }));
+        assert!(matches!(
+            rx.pop_next(),
+            Some((
+                PriorityLane::P0,
+                IpcFrame::Control(ControlMessage::Shutdown { .. })
+            ))
+        ));
+        assert!(rx.pop_next().is_none());
+    }
+
+    #[test]
+    fn replaceable_p0_state_keeps_only_the_latest_value() {
+        let (tx, rx) = priority_egress_channel();
+        assert!(tx.send_p0_control(ControlMessage::DesktopInputCapture { enabled: false }));
+        assert!(tx.send_p0_control(ControlMessage::DesktopInputCapture { enabled: true }));
+        assert!(matches!(
+            rx.pop_next(),
+            Some((
+                PriorityLane::P0,
+                IpcFrame::Control(ControlMessage::DesktopInputCapture { enabled: true })
+            ))
+        ));
+        assert!(rx.pop_next().is_none());
     }
 }

@@ -6,7 +6,11 @@ impl Socket {
     /// Observe the real relay transport without keeping the shared sender locked.
     #[cfg(not(wasm_browser))]
     pub(crate) async fn wait_relay_unavailable(&self, url: RelayUrl, remote: EndpointId) {
-        let unavailable = self.udp_probe_sender.lock().await.wait_relay_unavailable(url, remote);
+        let unavailable = self
+            .udp_probe_sender
+            .lock()
+            .await
+            .wait_relay_unavailable(url, remote);
         unavailable.await;
     }
 
@@ -116,18 +120,18 @@ impl Socket {
             UdpObservation::from_report(report, self.observation_generation.clone(), *generation);
         self.udp_observation.set(state).ok();
     }
+
+    pub(crate) async fn shutdown_custom_transports(&self) {
+        for handler in &self.custom_shutdown {
+            let _ = time::timeout(Duration::from_secs(1), handler.close()).await;
+        }
+    }
 }
 
 impl EndpointInner {
     #[cfg(not(wasm_browser))]
     pub(crate) fn interface_state(&self) -> n0_watcher::Direct<netmon::State> {
         self.local_interfaces_watcher.clone()
-    }
-
-    pub(crate) async fn shutdown_custom_transports(&self) {
-        for handler in &self.sock.custom_shutdown {
-            let _ = time::timeout(Duration::from_secs(1), handler.close()).await;
-        }
     }
 
     #[cfg(feature = "miopunch-test-hooks")]
@@ -1877,23 +1881,32 @@ impl EndpointInner {
         relay: RelayUrl,
         endpoint: Arc<RelayConfig>,
     ) -> Option<Arc<RelayConfig>> {
-        if !self.explicit_qad_servers {
-            if self
-                .static_config
-                .relay_resource_policy
-                .allows(&relay, crate::endpoint::RelayResourceUse::Observation)
-            {
+        if relay != endpoint.url {
+            return None;
+        }
+        let policy = &self.static_config.relay_resource_policy;
+        let observation_changed = !self.explicit_qad_servers && {
+            if policy.allows(
+                &endpoint.url,
+                crate::endpoint::RelayResourceUse::Observation,
+            ) {
                 self.observation_servers
                     .insert(relay.clone(), endpoint.clone());
+                true
             } else {
-                self.observation_servers.remove(&relay);
+                self.observation_servers.remove(&relay).is_some()
             }
+        };
+        let data_allowed =
+            policy.allows(&endpoint.url, crate::endpoint::RelayResourceUse::DataRelay);
+        let res = if data_allowed {
+            self.relay_map.insert(relay, endpoint)
+        } else {
+            None
+        };
+        if data_allowed || observation_changed {
+            let _ = self.actor_sender.send(ActorMessage::RelayMapChange).await;
         }
-        let res = self.relay_map.insert(relay, endpoint);
-        self.actor_sender
-            .send(ActorMessage::RelayMapChange)
-            .await
-            .ok();
         res
     }
 }
@@ -2078,7 +2091,10 @@ impl Actor {
                 }
                 #[cfg(wasm_browser)]
                 {
-                    true
+                    !matches!(
+                        MultipathMappedAddr::from(network_path.remote()),
+                        MultipathMappedAddr::Relay(_)
+                    )
                 }
             }
             fn local_ip_for_recovery(&self, network_path: noq_proto::FourTuple) -> Option<IpAddr> {

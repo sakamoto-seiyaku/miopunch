@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use futures_util::future::{FutureExt, Shared};
 use futures_util::{Stream, StreamExt};
 use p2panda_core::Topic;
 use p2panda_sync::FromSync;
@@ -13,6 +14,9 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
 use crate::sync::actors::{ToSyncManager, ToTopicManager};
+
+type CloseRequest<M, E> =
+    Result<Shared<oneshot::Receiver<()>>, Arc<ractor::MessagingErr<ToSyncManager<M, E>>>>;
 
 /// Handle to a sync stream.
 ///
@@ -26,7 +30,7 @@ where
     topic: Topic,
     manager_ref: ActorRef<ToSyncManager<M, E>>,
     topic_manager_ref: ActorRef<ToTopicManager<M, E>>,
-    has_closed: AtomicBool,
+    close_request: OnceLock<CloseRequest<M, E>>,
 }
 
 impl<M, E> SyncHandle<M, E>
@@ -43,12 +47,12 @@ where
             topic,
             manager_ref,
             topic_manager_ref,
-            has_closed: AtomicBool::new(false),
+            close_request: OnceLock::new(),
         }
     }
 
     fn ensure_open(&self) -> Result<(), SyncHandleError<M, E>> {
-        if self.has_closed.load(Ordering::Relaxed) {
+        if self.close_request.get().is_some() {
             return Err(SyncHandleError::Closed);
         }
         Ok(())
@@ -109,22 +113,21 @@ where
     /// This is the same as dropping the handle, except that it can be awaited to ensure that all
     /// sync-related state has been cleaned up.
     pub async fn close(&self) -> Result<(), SyncHandleError<M, E>> {
-        if self.has_closed.swap(true, Ordering::Relaxed) {
-            return Ok(());
-        }
-
-        let (reply, reply_rx) = oneshot::channel();
-
-        self.manager_ref
-            .send_message(ToSyncManager::ReleaseHandle(
-                self.topic_manager_ref.get_id(),
-                reply,
-            ))
-            .map_err(Box::new)?;
-
-        // Await the termination completion signal.
-        let _ = reply_rx.await;
-
+        // Keep the receiver even if the caller that sent the request stops waiting.
+        // Shared retains the completion result for concurrent and later callers.
+        self.close_request
+            .get_or_init(|| {
+                let (reply, reply_rx) = oneshot::channel();
+                self.manager_ref
+                    .send_message(ToSyncManager::ReleaseHandle(
+                        self.topic_manager_ref.get_id(),
+                        reply,
+                    ))
+                    .map_err(Arc::new)?;
+                Ok(reply_rx.shared())
+            })
+            .clone()?
+            .await?;
         Ok(())
     }
 }
@@ -135,7 +138,7 @@ where
     E: Clone + Send + 'static,
 {
     fn drop(&mut self) {
-        if !self.has_closed.swap(true, Ordering::Relaxed) {
+        if self.close_request.get_mut().is_none() {
             let (reply, _reply_rx) = oneshot::channel();
 
             // Ignore error here as the actor might already be dropped.
@@ -203,5 +206,98 @@ pub enum SyncHandleError<M, E> {
     Closed,
 
     #[error(transparent)]
-    Close(#[from] Box<ractor::MessagingErr<ToSyncManager<M, E>>>),
+    Close(#[from] Arc<ractor::MessagingErr<ToSyncManager<M, E>>>),
+
+    #[error("sync manager stopped before confirming close")]
+    CloseUnconfirmed(#[from] oneshot::error::RecvError),
+}
+
+#[cfg(test)]
+mod tests {
+    use ractor::thread_local::{ThreadLocalActor, ThreadLocalActorSpawner};
+    use ractor::{ActorCell, ActorId, ActorProcessingErr};
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct CaptureRelease;
+
+    impl ThreadLocalActor for CaptureRelease {
+        type Msg = ToSyncManager<(), ()>;
+        type Arguments = mpsc::UnboundedSender<(ActorId, oneshot::Sender<()>)>;
+        type State = Self::Arguments;
+
+        async fn pre_start(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            args: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(args)
+        }
+
+        async fn handle(
+            &self,
+            _myself: ActorRef<Self::Msg>,
+            message: Self::Msg,
+            releases: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            if let ToSyncManager::ReleaseHandle(id, reply) = message {
+                releases.send((id, reply)).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_close_shares_confirmation_even_if_the_first_caller_cancels() {
+        for confirm in [true, false] {
+            let (releases, mut requests) = mpsc::unbounded_channel();
+            let (manager, task) =
+                CaptureRelease::spawn(None, releases, ThreadLocalActorSpawner::new())
+                    .await
+                    .unwrap();
+
+            let topic_manager: ActorRef<ToTopicManager<(), ()>> =
+                ActorCell::from(manager.clone()).into();
+            let topic_manager_id = topic_manager.get_id();
+            let handle = SyncHandle::new(Topic::random(), manager.clone(), topic_manager);
+            let mut first = Box::pin(handle.close());
+            let mut second = Box::pin(handle.close());
+            let mut third = Box::pin(handle.close());
+
+            assert!(futures_util::poll!(&mut first).is_pending());
+            let (id, reply) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(id, topic_manager_id);
+            assert!(futures_util::poll!(&mut second).is_pending());
+            assert!(futures_util::poll!(&mut third).is_pending());
+            drop(first);
+
+            if confirm {
+                reply.send(()).unwrap();
+            } else {
+                drop(reply);
+            }
+
+            for result in [second.await, third.await, handle.close().await] {
+                if confirm {
+                    result.unwrap();
+                } else {
+                    assert!(matches!(result, Err(SyncHandleError::CloseUnconfirmed(_))));
+                }
+            }
+
+            drop(handle);
+            manager.drain_and_wait(None).await.unwrap();
+            task.await.unwrap();
+            assert!(
+                requests.try_recv().is_err(),
+                "close sent more than one release"
+            );
+        }
+    }
 }

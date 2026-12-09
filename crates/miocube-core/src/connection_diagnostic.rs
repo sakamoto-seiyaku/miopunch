@@ -19,19 +19,37 @@ mod link_log {
         fs::{File, OpenOptions},
         io::{self, Write},
         path::Path,
-        sync::{Arc, Mutex, mpsc},
+        sync::{
+            Arc, Mutex, OnceLock,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
         thread::{self, JoinHandle},
         time::{SystemTime, UNIX_EPOCH},
     };
 
     use serde_json::{Value, json};
 
-    static SENDER: Mutex<Option<mpsc::Sender<Value>>> = Mutex::new(None);
+    const QUEUE_CAPACITY: usize = 1024;
+    struct Sender {
+        channel: mpsc::SyncSender<Value>,
+        dropped: Arc<AtomicUsize>,
+    }
+    static SENDER: Mutex<Option<Sender>> = Mutex::new(None);
+    static STDERR_SENDER: OnceLock<Option<mpsc::SyncSender<String>>> = OnceLock::new();
+    static STDERR_DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+    fn enqueue<T>(sender: &mpsc::SyncSender<T>, record: T, dropped: &AtomicUsize) {
+        if sender.try_send(record).is_err() {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 
     /// Receives this process's member diagnostics for the lifetime of the host.
     pub struct LinkLog {
         worker: Option<JoinHandle<io::Result<()>>>,
         error: Arc<Mutex<Option<String>>>,
+        dropped: Arc<AtomicUsize>,
     }
 
     impl LinkLog {
@@ -46,8 +64,9 @@ mod link_log {
             }
             let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
             write_record(&mut file, timestamp(json!({"event": "link-log-started"})))?;
-            let (sender, receiver) = mpsc::channel();
+            let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
             let error = Arc::new(Mutex::new(None));
+            let dropped = Arc::new(AtomicUsize::new(0));
             let status = error.clone();
             let worker = thread::Builder::new()
                 .name("miocube-link-log".into())
@@ -60,16 +79,25 @@ mod link_log {
                     }
                     result
                 })?;
-            *active = Some(sender);
+            *active = Some(Sender {
+                channel: sender,
+                dropped: dropped.clone(),
+            });
             Ok(Self {
                 worker: Some(worker),
                 error,
+                dropped,
             })
         }
 
         /// The write error, if the writer has stopped.
         pub fn error(&self) -> Option<String> {
             self.error.lock().expect("link log error").clone()
+        }
+
+        /// Records omitted because the writer could not accept them.
+        pub fn dropped_records(&self) -> usize {
+            self.dropped.load(Ordering::Relaxed)
         }
 
         /// Close the file after draining the records already submitted.
@@ -100,8 +128,32 @@ mod link_log {
 
     pub(super) fn emit(report: &Value) {
         if let Some(sender) = &*SENDER.lock().expect("link log sender") {
-            let _ = sender.send(timestamp(report.clone()));
+            enqueue(&sender.channel, timestamp(report.clone()), &sender.dropped);
         }
+    }
+
+    pub(super) fn emit_stderr(report: &Value) {
+        let sender = STDERR_SENDER.get_or_init(|| {
+            let (sender, receiver) = mpsc::sync_channel::<String>(QUEUE_CAPACITY);
+            thread::Builder::new()
+                .name("miocube-diagnostic-stderr".into())
+                .spawn(move || {
+                    for line in receiver {
+                        let _ = io::stderr().lock().write_all(line.as_bytes());
+                    }
+                })
+                .ok()?;
+            Some(sender)
+        });
+        if let Some(sender) = sender {
+            enqueue(sender, format!("{report}\n"), &STDERR_DROPPED);
+        } else {
+            STDERR_DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn stderr_dropped() -> usize {
+        STDERR_DROPPED.load(Ordering::Relaxed)
     }
 
     fn timestamp(mut report: Value) -> Value {
@@ -122,6 +174,21 @@ mod link_log {
         line.push(b'\n');
         file.write_all(&line)
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn full_queue_drops_without_blocking_and_counts_records() {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let dropped = AtomicUsize::new(0);
+            enqueue(&sender, 1, &dropped);
+            enqueue(&sender, 2, &dropped);
+            assert_eq!(dropped.load(Ordering::Relaxed), 1);
+            assert_eq!(receiver.try_recv().unwrap(), 1);
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -135,6 +202,11 @@ pub fn link_log_enabled() -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn emit_link(report: Value) {
     link_log::emit(&report);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn stderr_dropped_records() -> usize {
+    link_log::stderr_dropped()
 }
 
 /// Local clock shared by connection diagnostics in this process.
@@ -170,17 +242,13 @@ pub fn close_origin(reason: Option<&ConnectionError>) -> &'static str {
 pub(crate) fn emit(report: Value) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use std::io::Write;
         if matches!(
             report["source"].as_str(),
             Some("member_fusion" | "member_fusion_repair" | "member_fusion_tcp")
         ) {
             link_log::emit(&report);
         }
-        // Keep a whole record together when stdout and stderr share a pipe.
-        let _ = std::io::stderr()
-            .lock()
-            .write_all(format!("{report}\n").as_bytes());
+        link_log::emit_stderr(&report);
     }
     #[cfg(target_arch = "wasm32")]
     {

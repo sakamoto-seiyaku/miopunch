@@ -21,19 +21,23 @@ impl Builder {
         self
     }
 
-    pub async fn spawn(self) -> Result<AddressBook, AddressBookError> {
+    pub(super) async fn into_store(self) -> Result<SqliteStore, AddressBookError> {
         // Use in-memory address book store by default.
-        let store = match self.store {
+        Ok(match self.store {
             Some(store) => store,
             None => SqliteStoreBuilder::new().build().await?,
-        };
+        })
+    }
+
+    pub async fn spawn(self) -> Result<AddressBook, AddressBookError> {
+        let store = self.into_store().await?;
 
         let (actor_ref, _) = {
             let thread_pool = ThreadLocalActorSpawner::new();
-            let args = (store,);
+            let args = (store.clone(),);
             AddressBookActor::spawn(None, args, thread_pool).await?
         };
 
-        Ok(AddressBook::new(Some(actor_ref)))
+        Ok(AddressBook::new(Some(actor_ref), store))
     }
 }

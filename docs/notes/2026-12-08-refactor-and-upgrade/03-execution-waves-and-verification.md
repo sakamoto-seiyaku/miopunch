@@ -29,15 +29,16 @@
 | W5 | 拒绝连接的 MQTT 来源抢占健康来源时的网络恢复，以及并行业务流与缓存路径的转发排障。 |
 | W6 | 验证器默认测试栈与 L2 分片并发度；L3 NAT worker 接到 `management_it`，确认 Headless Chromium 与本地 Docker 实验室入口可用。 |
 
-## 自动化验收收口
+## 自动化与真机验收收口
 
 | 入口 | 结果 |
 | :--- | :--- |
 | `verify.py manifest` | 通过；`errors: []`。 |
-| `cargo_cache.py gate --with-windows` | **7/7 通过**：Linux `workspace`、`rtc-probe`、`rtc-probe-tools`、NSH host、Browser WASM、Windows x64 NSH 和 Windows x64 share-shell。 |
-| `verify.py l1` | **1,607 条单元测试，0 失败**：15 个 Rust 库包 1,546 条，`nsh-onboarding` 53 条，Node JS 8 条。修复后 `iroh` 与 `miocube-core` 的增量复验通过。 |
-| `verify.py l2` | **20/20 分片通过（513 条集成测试）**；额外运行的 `offline-replica` 全部通过。隔离用例见 [`tests/QUARANTINE.md`](../../../tests/QUARANTINE.md)。 |
+| `cargo_cache.py gate --with-windows` | **8/8 通过**：Linux `workspace`、`rtc-probe`、`rtc-probe-tools`、NSH host、NSH 纯 UI（`--no-default-features`）、Browser WASM、Windows x64 NSH 和 Windows x64 share-shell。 |
+| `verify.py l1` | **4/4 全绿（0 失败）**：15 个 Rust 库包、`nsh-onboarding` 默认宿主单测、`nsh-onboarding --no-default-features` 纯 UI 单测、Node JS 8 套单测；L2 修复后增量单测复验全部通过。 |
+| `verify.py l2` | **26/26 分片 + `offline-replica` + `browser-wasm` 全部通过**；原 11 条历史隔离用例（2 条 B 类 + 9 条 A 类）已 100% 解封回归并移除 `tests/QUARANTINE.md`。 |
 | Python 工具链回归 | **65/65 通过**。 |
-| `verify.py l3` | **3/3 通过**：Headless Chromium `153.0.8010.12` 覆盖准入、同步、PONG 和撤权；Docker `--network none` 下的 `nat` 双 NAT 穿透与 `bootstrap` 冷启动升级烟测通过。 |
+| `verify.py l3` | **3/3 通过**：Headless Chromium `153.0.8010.12` 覆盖准入、同步、PONG 和撤权（配合 `.cargo/config.toml` `wasm32` 8 MiB 影子栈）；Docker `--network none` 下的 `nat` 双 NAT 穿透与 `bootstrap` 冷启动升级烟测通过。 |
+| `nsh_windows_e2e.py` (L4 真机) | **5/5 场景通过**：交互式 `Session 1` 双机真机 `laptop` ↔ `u22sz` 公网 UDP 直连打洞通过 `link`、`clipboard`、`files`、`input`、`stream` 全部场景，`preDoctor` / `postDoctor` 均 `healthy: true, newPanic: false`（回执 `.artifacts/runs/win-e2e-20261209T041541Z-e087f7/summary.json`）。 |
 
-L3 首轮的 `bootstrap` 卡在 `iroh-relay` 入口构建：该 bin 需要显式启用 `server` feature。补齐后，三路并行复验的最终回执为 `.artifacts/receipts/1796772504117-2841429-verify-l3/receipt.json`（`exit: 0`）。本轮收口覆盖上述自动化门禁；原计划的 L4 物理真机终验与缓存稳态目标不计入这些结果。
+此外已建立 `vendor-upstream` 纯净孤儿基线分支（`055ab0b6`，11 个 vendored crate 与官方 crates.io 发布包 SHA-256 100% 对齐），并完成全仓 12 路深度代码审查与缺陷修复收口。

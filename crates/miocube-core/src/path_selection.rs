@@ -424,42 +424,56 @@ fn baseline_upgrade_margin(current_baseline: Duration) -> Duration {
     BASELINE_UPGRADE_MIN_DIFF.max(pct_30)
 }
 
-fn compare_initial_candidates(a: &MemberCandidate, b: &MemberCandidate) -> std::cmp::Ordering {
-    if a.tier != b.tier {
-        return a.tier.cmp(&b.tier);
+struct InitialRanking {
+    degraded: BTreeSet<u32>,
+    minima: HashMap<(bool, u8), i128>,
+}
+
+impl InitialRanking {
+    fn new(candidates: &[MemberCandidate], degraded: BTreeSet<u32>) -> Self {
+        let mut minima: HashMap<(bool, u8), i128> = HashMap::new();
+        for candidate in candidates.iter().filter(|candidate| !candidate.is_suspect) {
+            let group = (degraded.contains(&candidate.path_id), candidate.tier);
+            minima
+                .entry(group)
+                .and_modify(|min| *min = (*min).min(candidate.biased_baseline_ns))
+                .or_insert(candidate.biased_baseline_ns);
+        }
+        Self { degraded, minima }
     }
-    if a.is_direct && b.is_direct {
-        // Prefer narrower address scopes (PrivateLan < Public < Overlay) within the tie window.
-        if a.address_scope != b.address_scope {
-            let diff = (a.biased_baseline_ns - b.biased_baseline_ns).abs();
-            if diff <= PRIVATE_SCOPE_TIE_NS
-                && let (Some(sa), Some(sb)) = (a.address_scope, b.address_scope)
-            {
-                return sa.cmp(&sb);
-            }
-        }
-        // Prefer non-hairpin over NAT hairpin within the same scope and tie window.
-        if a.address_scope == b.address_scope && a.is_hairpin != b.is_hairpin {
-            let diff = (a.biased_baseline_ns - b.biased_baseline_ns).abs();
-            if diff <= PRIVATE_SCOPE_TIE_NS {
-                return a.is_hairpin.cmp(&b.is_hairpin);
-            }
-        }
-        // Within the same address scope, prefer healthy native UDP over TCP when UDP baseline
-        // is within tolerance (no bias toward TCP on ties).
-        if a.address_scope == b.address_scope && a.is_tcp != b.is_tcp {
-            let (udp, tcp) = if !a.is_tcp { (a, b) } else { (b, a) };
-            if udp.biased_baseline_ns
-                <= tcp.biased_baseline_ns.saturating_add(SAME_SCOPE_UDP_TOLERANCE_NS)
-            {
-                return a.is_tcp.cmp(&b.is_tcp);
-            }
-        }
+
+    fn compare(&self, a: &MemberCandidate, b: &MemberCandidate) -> std::cmp::Ordering {
+        let group_a = (self.degraded.contains(&a.path_id), a.tier);
+        let group_b = (self.degraded.contains(&b.path_id), b.tier);
+        let within = |candidate: &MemberCandidate, group| {
+            let min = self
+                .minima
+                .get(&group)
+                .copied()
+                .unwrap_or(candidate.biased_baseline_ns);
+            candidate.biased_baseline_ns <= min.saturating_add(PRIVATE_SCOPE_TIE_NS)
+        };
+        let in_a = within(a, group_a);
+        let in_b = within(b, group_b);
+        let scope_a = a.is_direct.then_some(a.address_scope).flatten();
+        let scope_b = b.is_direct.then_some(b.address_scope).flatten();
+        group_a
+            .cmp(&group_b)
+            .then_with(|| in_b.cmp(&in_a))
+            .then_with(|| {
+                if in_a && in_b {
+                    std::cmp::Ordering::Equal
+                } else {
+                    a.biased_baseline_ns.cmp(&b.biased_baseline_ns)
+                }
+            })
+            .then_with(|| scope_a.is_none().cmp(&scope_b.is_none()))
+            .then_with(|| scope_a.cmp(&scope_b))
+            .then_with(|| a.is_hairpin.cmp(&b.is_hairpin))
+            .then_with(|| a.is_tcp.cmp(&b.is_tcp))
+            .then_with(|| a.biased_baseline_ns.cmp(&b.biased_baseline_ns))
+            .then_with(|| a.path_id.cmp(&b.path_id))
     }
-    a.biased_baseline_ns
-        .cmp(&b.biased_baseline_ns)
-        .then_with(|| a.is_tcp.cmp(&b.is_tcp))
-        .then_with(|| a.path_id.cmp(&b.path_id))
 }
 
 fn evaluate_member_fusion(
@@ -590,8 +604,7 @@ fn evaluate_member_fusion(
                     let extreme_bloat = best_direct_peer_rtt.is_some_and(|peer_rtt| {
                         current.rtt >= DEGRADATION_BLOAT_FLOOR
                             && current.rtt >= current.baseline_rtt.saturating_mul(4)
-                            && peer_rtt.saturating_add(DEGRADATION_BLOAT_PEER_MARGIN)
-                                <= current.rtt
+                            && peer_rtt.saturating_add(DEGRADATION_BLOAT_PEER_MARGIN) <= current.rtt
                     });
 
                     if severe_loss || pto_stall || extreme_bloat {
@@ -615,6 +628,13 @@ fn evaluate_member_fusion(
         }
     }
 
+    let ranking = InitialRanking::new(
+        candidates,
+        conn.paths
+            .iter()
+            .filter_map(|(&id, entry)| entry.is_degraded(now).then_some(id))
+            .collect(),
+    );
     let mut deferred_veto_path: Option<u32> = None;
     // Bidirectional health veto via peer PATH_STATUS_BACKUP edge on the active primary path.
     if let Some(current) = candidates.iter().find(|c| c.is_current && !c.is_suspect)
@@ -644,12 +664,13 @@ fn evaluate_member_fusion(
                             .clamp(PEER_VETO_INFLIGHT_MIN, PEER_VETO_INFLIGHT_MAX);
                         let recently_switched = conn.last_selected_path == Some(current.path_id)
                             && !conn.peer_confirmed_current_avail
-                            && conn
-                                .selected_since
-                                .is_some_and(|since| now.saturating_duration_since(since) <= in_flight_window);
+                            && conn.selected_since.is_some_and(|since| {
+                                now.saturating_duration_since(since) <= in_flight_window
+                            });
                         let server_still_on_prev = conn.prev_selected_path.is_some_and(|prev_id| {
                             candidates.iter().any(|c| {
-                                c.path_id == prev_id && c.remote_status == Some(PathStatus::Available)
+                                c.path_id == prev_id
+                                    && c.remote_status == Some(PathStatus::Available)
                             })
                         });
                         if !(recently_switched && server_still_on_prev)
@@ -676,7 +697,7 @@ fn evaluate_member_fusion(
                             .max_by(|a, b| {
                                 a.remote_status_seq
                                     .cmp(&b.remote_status_seq)
-                                    .then_with(|| compare_initial_candidates(b, a))
+                                    .then_with(|| ranking.compare(b, a))
                             });
                         if let Some(adv) = client_adv {
                             let same_scope_udp_replacement = adv.is_direct
@@ -687,7 +708,7 @@ fn evaluate_member_fusion(
                             let is_normal_upgrade = adv.tier < current.tier
                                 || same_scope_udp_replacement
                                 || (adv.tier == current.tier
-                                    && compare_initial_candidates(adv, current).is_lt());
+                                    && ranking.compare(adv, current).is_lt());
                             if let Some(entry) = conn.paths.get_mut(&current.path_id) {
                                 entry.pending_peer_veto = None;
                                 if !is_normal_upgrade {
@@ -744,6 +765,7 @@ fn evaluate_member_fusion(
         .filter_map(|(&id, entry)| entry.is_degraded(now).then_some(id))
         .collect();
     let is_degraded = |c: &MemberCandidate| degraded_ids.contains(&c.path_id);
+    let ranking = InitialRanking::new(candidates, degraded_ids.clone());
 
     // Non-degraded paths strictly outrank degraded paths even across tiers so a degraded
     // sole direct path escapes with zero cooldown to a healthy data relay.
@@ -754,7 +776,7 @@ fn evaluate_member_fusion(
             is_degraded(a)
                 .cmp(&is_degraded(b))
                 .then_with(|| a.tier.cmp(&b.tier))
-                .then_with(|| compare_initial_candidates(a, b))
+                .then_with(|| ranking.compare(a, b))
         })
         .expect("healthy is non-empty");
 
@@ -772,7 +794,7 @@ fn evaluate_member_fusion(
             .max_by(|a, b| {
                 a.remote_status_seq
                     .cmp(&b.remote_status_seq)
-                    .then_with(|| compare_initial_candidates(b, a))
+                    .then_with(|| ranking.compare(b, a))
             });
         if let Some(adv) = client_adv {
             let blocked_by_prefer_relay =
@@ -805,7 +827,9 @@ fn evaluate_member_fusion(
             // Case 3: current path is degraded and any non-degraded path exists (direct or relay)
             // -> 0-cooldown immediate escape.
             Some(current)
-                if is_degraded(current) && !is_degraded(best) && best.path_id != current.path_id =>
+                if is_degraded(current)
+                    && !is_degraded(best)
+                    && best.path_id != current.path_id =>
             {
                 conn.upgrade_candidate = None;
                 conn.udp_takeover = None;
@@ -822,7 +846,7 @@ fn evaluate_member_fusion(
                         .max_by(|a, b| {
                             a.remote_status_seq
                                 .cmp(&b.remote_status_seq)
-                                .then_with(|| compare_initial_candidates(b, a))
+                                .then_with(|| ranking.compare(b, a))
                         })
                 } else {
                     None
@@ -966,11 +990,11 @@ fn evaluate_member_fusion(
                 eligible.clear();
             }
 
-            eligible.sort_unstable_by(|a, b| compare_initial_candidates(a, b));
+            eligible.sort_unstable_by(|a, b| ranking.compare(a, b));
             if let Some(anchor) = eligible.first().copied() {
                 let best_baseline_ns = anchor.biased_baseline_ns;
-                let margin_ns = (STREAM_PATH_MIN_MARGIN.as_nanos() as i128)
-                    .max(best_baseline_ns.max(0) / 2);
+                let margin_ns =
+                    (STREAM_PATH_MIN_MARGIN.as_nanos() as i128).max(best_baseline_ns.max(0) / 2);
                 let mut seen_keys: Vec<(IpAddr, bool)> = Vec::new();
                 let dedup_key = |c: &MemberCandidate| {
                     c.remote_ip.map(|ip| {
@@ -1038,8 +1062,11 @@ impl QualityPathSelector {
                 .map_or((None, 0), |(status, seq)| (Some(status), seq));
             let is_direct = !self.carriers.is_relay(network_path);
             let baseline_rtt = stats.min_rtt.unwrap_or(stats.rtt);
-            let biased_baseline_ns = (baseline_rtt.as_nanos() as i128)
-                .saturating_sub(if is_ipv6 { IPV6_RTT_ADVANTAGE_NS } else { 0 });
+            let biased_baseline_ns = (baseline_rtt.as_nanos() as i128).saturating_sub(if is_ipv6 {
+                IPV6_RTT_ADVANTAGE_NS
+            } else {
+                0
+            });
             let (cid, path_id) = psd
                 .member_path_key()
                 .unwrap_or((0, candidates.len() as u32));
@@ -1111,6 +1138,38 @@ mod member_fusion_selector_tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    #[test]
+    fn initial_ranking_is_transitive_for_overlapping_tolerance_windows() {
+        let ips = ["8.8.8.8", "192.168.1.1", "192.168.1.2"];
+        let candidates: Vec<_> = ips
+            .into_iter()
+            .enumerate()
+            .map(|(index, ip)| {
+                make_candidate(
+                    index,
+                    index as u32,
+                    ip.parse().unwrap(),
+                    index == 1,
+                    5 + 7 * index as u64,
+                    5 + 7 * index as u64,
+                )
+            })
+            .collect();
+        let ranking = InitialRanking::new(&candidates, BTreeSet::new());
+        for a in &candidates {
+            for b in &candidates {
+                for c in &candidates {
+                    if !ranking.compare(a, b).is_gt() && !ranking.compare(b, c).is_gt() {
+                        assert!(!ranking.compare(a, c).is_gt());
+                    }
+                    assert_eq!(ranking.compare(a, b), ranking.compare(b, a).reverse());
+                }
+            }
+        }
+        assert!(ranking.compare(&candidates[1], &candidates[0]).is_lt());
+        assert!(ranking.compare(&candidates[0], &candidates[2]).is_lt());
+    }
+
     fn make_candidate(
         index: usize,
         path_id: u32,
@@ -1135,8 +1194,11 @@ mod member_fusion_selector_tests {
             remote_status_seq: 0,
             rtt: Duration::from_millis(rtt_ms),
             baseline_rtt: baseline,
-            biased_baseline_ns: (baseline.as_nanos() as i128)
-                .saturating_sub(if ip.is_ipv6() { IPV6_RTT_ADVANTAGE_NS } else { 0 }),
+            biased_baseline_ns: (baseline.as_nanos() as i128).saturating_sub(if ip.is_ipv6() {
+                IPV6_RTT_ADVANTAGE_NS
+            } else {
+                0
+            }),
             tx_datagrams: 0,
             lost_packets: 0,
             genuine_congestion_events: 0,
@@ -1446,7 +1508,10 @@ mod member_fusion_selector_tests {
                 t0 + Duration::from_secs(sec),
                 &[udp_idle.clone(), tcp_active_idx1.clone()],
             );
-            assert_eq!(d.switch_to, None, "backoff must survive idle absence at sec {sec}");
+            assert_eq!(
+                d.switch_to, None,
+                "backoff must survive idle absence at sec {sec}"
+            );
             assert_eq!(d.stream_indices, vec![1]);
         }
 
@@ -1508,15 +1573,8 @@ mod member_fusion_selector_tests {
         // Exact tie in the same address scope prefers native UDP over TCP (ADR 0026).
         let udp_tie = make_candidate(0, 1, v4, false, 10, 10);
         let tcp_tie = make_candidate(1, 2, v4, true, 10, 10);
-        let d_tie = evaluate_member_fusion(
-            &mut mem,
-            31,
-            0,
-            Some(true),
-            false,
-            t0,
-            &[udp_tie, tcp_tie],
-        );
+        let d_tie =
+            evaluate_member_fusion(&mut mem, 31, 0, Some(true), false, t0, &[udp_tie, tcp_tie]);
         assert_eq!(d_tie.switch_to, Some(0));
 
         // Public scope: same-IP healthy native UDP and healthy direct TCP ARE allowed to split
@@ -1526,15 +1584,8 @@ mod member_fusion_selector_tests {
         pub_udp.is_current = true;
         let pub_tcp = make_candidate(1, 11, pub_ip, true, 24, 24);
         assert_eq!(pub_tcp.address_scope, Some(iroh::AddressScope::Public));
-        let d_pub = evaluate_member_fusion(
-            &mut mem,
-            32,
-            0,
-            Some(true),
-            false,
-            t0,
-            &[pub_udp, pub_tcp],
-        );
+        let d_pub =
+            evaluate_member_fusion(&mut mem, 32, 0, Some(true), false, t0, &[pub_udp, pub_tcp]);
         assert_eq!(d_pub.switch_to, None);
         assert_eq!(d_pub.stream_indices, vec![0, 1]);
     }
@@ -1654,15 +1705,8 @@ mod member_fusion_selector_tests {
         relay.is_current = true;
         let mut direct_adv = cli_tcp;
         direct_adv.tier = 1;
-        let d_relay = evaluate_member_fusion(
-            &mut mem,
-            51,
-            0,
-            Some(false),
-            true,
-            t0,
-            &[relay, direct_adv],
-        );
+        let d_relay =
+            evaluate_member_fusion(&mut mem, 51, 0, Some(false), true, t0, &[relay, direct_adv]);
         assert_eq!(d_relay.switch_to, None);
     }
 
@@ -1775,7 +1819,10 @@ mod member_fusion_selector_tests {
             t0 + UDP_TAKEOVER_STABLE_DELAY + Duration::from_millis(50),
             &[sh_tcp, sh_udp],
         );
-        assert_eq!(d_shield.switch_to, None, "stale in-flight Backup must not trigger ping-pong");
+        assert_eq!(
+            d_shield.switch_to, None,
+            "stale in-flight Backup must not trigger ping-pong"
+        );
 
         // Server side: Client escapes degraded direct UDP(10) to Relay(1) via Backup(10) + Available(1).
         // Server must BOTH mirror Relay(1) AND back off degraded UDP(10).
@@ -1872,7 +1919,11 @@ mod member_fusion_selector_tests {
             t0 + Duration::from_secs(1),
             &[n_tcp, n_udp],
         );
-        assert_eq!(d_norm.switch_to, Some(1), "Server must mirror Client's UDP upgrade");
+        assert_eq!(
+            d_norm.switch_to,
+            Some(1),
+            "Server must mirror Client's UDP upgrade"
+        );
         assert!(
             !mem_norm.connections[&64].paths[&30].is_degraded(t0 + Duration::from_secs(2)),
             "healthy TCP demoted by normal same-scope UDP upgrade must NOT be marked degraded"
@@ -1998,7 +2049,10 @@ mod member_fusion_selector_tests {
             &[p1, p2, hairpin, p3, p4, p5],
         );
         assert_eq!(d.stream_indices.len(), MAX_STREAM_PATHS);
-        assert!(!d.stream_indices.contains(&2), "NAT hairpin must be excluded");
+        assert!(
+            !d.stream_indices.contains(&2),
+            "NAT hairpin must be excluded"
+        );
         // All 3 healthy non-hairpin native UDP paths rank ahead of TCP within tolerance,
         // followed by the fastest healthy public TCP path to fill Top-4.
         assert_eq!(d.stream_indices, vec![0, 3, 5, 1]);
@@ -2224,8 +2278,16 @@ mod member_fusion_selector_tests {
         let tcp = make_candidate(1, 51, pub_ip, true, 30, 30);
 
         assert_eq!(
-            evaluate_member_fusion(&mut mem, 92, 0, Some(true), false, t0, &[udp.clone(), tcp.clone()])
-                .switch_to,
+            evaluate_member_fusion(
+                &mut mem,
+                92,
+                0,
+                Some(true),
+                false,
+                t0,
+                &[udp.clone(), tcp.clone()]
+            )
+            .switch_to,
             None
         );
 
@@ -2312,7 +2374,14 @@ mod member_fusion_selector_tests {
         let mut udp = make_candidate(0, 1, pub_ip, false, 20, 20);
         udp.is_current = true;
         udp.tx_datagrams = 100;
-        let overlay = make_candidate(1, 7, IpAddr::V4(Ipv4Addr::new(100, 64, 10, 8)), false, 35, 35);
+        let overlay = make_candidate(
+            1,
+            7,
+            IpAddr::V4(Ipv4Addr::new(100, 64, 10, 8)),
+            false,
+            35,
+            35,
+        );
         let mut relay = make_candidate(2, 0, pub_ip, false, 350, 350);
         relay.is_direct = false;
 
@@ -2377,11 +2446,13 @@ mod unified_path_selection_tests {
     //! no synthetic iroh PathSelectionContext grants a path to a connection.
 
     // The source's existing native selector defaults refer to actual carriers.
+    use super::{CarrierClasses, PathPreference, PathScore, PathSelectionPolicy};
     #[cfg(feature = "rtc-probe")]
     use crate::rtc_transport;
+    use crate::transport_ids::{
+        MEMBER_DATA_TRANSPORT_ID, MEMBER_SIGNALING_TRANSPORT_ID, TCP_DATA_TRANSPORT_ID, tcp_address,
+    };
     use crate::{irc_datagram as irc_transport, mqtt_datagram as mqtt_transport};
-    use crate::transport_ids::{MEMBER_DATA_TRANSPORT_ID, MEMBER_SIGNALING_TRANSPORT_ID, TCP_DATA_TRANSPORT_ID, tcp_address};
-    use super::{CarrierClasses, PathPreference, PathScore, PathSelectionPolicy};
 
     use iroh::endpoint::transports::FourTuple;
     use std::time::Duration;
@@ -2411,10 +2482,7 @@ mod unified_path_selection_tests {
     }
 
     fn classes() -> CarrierClasses {
-        CarrierClasses::new(
-            [TCP_DATA_TRANSPORT_ID, RTC],
-            [MEMBER_DATA_TRANSPORT_ID],
-        )
+        CarrierClasses::new([TCP_DATA_TRANSPORT_ID, RTC], [MEMBER_DATA_TRANSPORT_ID])
     }
 
     fn score(path: &FourTuple, millis: u64, preference: PathPreference) -> PathScore {
@@ -2448,7 +2516,9 @@ mod unified_path_selection_tests {
     fn direct_preference_includes_installed_rtc_ip_and_legacy_tcp() {
         let current_relay = score(&relay(), 1, PathPreference::PreferDirect);
         for path in [ip(), custom(RTC), custom(TCP_DATA_TRANSPORT_ID)] {
-            assert!(score(&path, 90, PathPreference::PreferDirect).should_replace(Some(current_relay)));
+            assert!(
+                score(&path, 90, PathPreference::PreferDirect).should_replace(Some(current_relay))
+            );
             assert!(
                 !score(&relay(), 1, PathPreference::PreferDirect).should_replace(Some(score(
                     &path,
@@ -2461,14 +2531,18 @@ mod unified_path_selection_tests {
         assert!(
             !score(&custom(RTC), 16, PathPreference::PreferDirect).should_replace(Some(current_ip))
         );
-        assert!(score(&custom(RTC), 15, PathPreference::PreferDirect).should_replace(Some(current_ip)));
+        assert!(
+            score(&custom(RTC), 15, PathPreference::PreferDirect).should_replace(Some(current_ip))
+        );
     }
 
     #[test]
     fn relay_preference_preserves_ordinary_and_explicit_member_data_classes() {
         let current_direct = score(&custom(RTC), 1, PathPreference::PreferRelay);
         for path in [relay(), custom(MEMBER_DATA_TRANSPORT_ID)] {
-            assert!(score(&path, 90, PathPreference::PreferRelay).should_replace(Some(current_direct)));
+            assert!(
+                score(&path, 90, PathPreference::PreferRelay).should_replace(Some(current_direct))
+            );
             assert!(
                 !score(&custom(RTC), 1, PathPreference::PreferRelay).should_replace(Some(score(
                     &path,
@@ -2479,8 +2553,12 @@ mod unified_path_selection_tests {
         }
         let current_relay = score(&relay(), 20, PathPreference::PreferRelay);
         let member = custom(MEMBER_DATA_TRANSPORT_ID);
-        assert!(!score(&member, 16, PathPreference::PreferRelay).should_replace(Some(current_relay)));
-        assert!(score(&member, 15, PathPreference::PreferRelay).should_replace(Some(current_relay)));
+        assert!(
+            !score(&member, 16, PathPreference::PreferRelay).should_replace(Some(current_relay))
+        );
+        assert!(
+            score(&member, 15, PathPreference::PreferRelay).should_replace(Some(current_relay))
+        );
     }
 
     #[test]
@@ -2529,7 +2607,10 @@ mod unified_path_selection_tests {
         let policy = PathSelectionPolicy::default();
         assert_eq!(policy.preference, PathPreference::Quality);
         assert_eq!(
-            policy.selector_with_native_rtc(false).unwrap().reevaluation_interval(),
+            policy
+                .selector_with_native_rtc(false)
+                .unwrap()
+                .reevaluation_interval(),
             Some(Duration::from_secs(1))
         );
         assert_eq!(
@@ -2577,18 +2658,17 @@ mod unified_path_selection_tests {
             score(&installed, &rtc, 90, PathPreference::PreferDirect).should_replace(Some(current))
         );
         assert!(
-            !score(&uninstalled, &rtc, 90, PathPreference::PreferDirect).should_replace(Some(current))
+            !score(&uninstalled, &rtc, 90, PathPreference::PreferDirect)
+                .should_replace(Some(current))
         );
         assert!(
-            !score(&installed, &member, 90, PathPreference::PreferDirect).should_replace(Some(current))
+            !score(&installed, &member, 90, PathPreference::PreferDirect)
+                .should_replace(Some(current))
         );
         assert!(
-            score(&installed, &member, 90, PathPreference::PreferRelay).should_replace(Some(score(
-                &installed,
-                &rtc,
-                1,
-                PathPreference::PreferRelay
-            )))
+            score(&installed, &member, 90, PathPreference::PreferRelay).should_replace(Some(
+                score(&installed, &rtc, 1, PathPreference::PreferRelay)
+            ))
         );
         for signal in [
             MEMBER_SIGNALING_TRANSPORT_ID,
@@ -2606,7 +2686,9 @@ mod unified_path_selection_tests {
             );
         }
         let quality = score(&installed, &relay(), 20, PathPreference::Quality);
-        assert!(!score(&installed, &rtc, 16, PathPreference::Quality).should_replace(Some(quality)));
+        assert!(
+            !score(&installed, &rtc, 16, PathPreference::Quality).should_replace(Some(quality))
+        );
         assert!(score(&installed, &rtc, 15, PathPreference::Quality).should_replace(Some(quality)));
     }
 
@@ -2615,18 +2697,28 @@ mod unified_path_selection_tests {
         use iroh::endpoint::transports::PathSelectionContext;
         for address in ["127.0.0.1:5000", "[::1]:5000"] {
             let remote = address.parse::<std::net::SocketAddr>().unwrap();
-            let udp = FourTuple::Ip { remote, local: None };
-            let tcp = FourTuple::Custom { remote: tcp_address(remote), local: None };
+            let udp = FourTuple::Ip {
+                remote,
+                local: None,
+            };
+            let tcp = FourTuple::Custom {
+                remote: tcp_address(remote),
+                local: None,
+            };
             let select = |current, udp_rtt, tcp_rtt, prefer_udp| {
-                let stats = |rtt: Option<u64>| rtt.map(|millis| {
-                    let mut stats = noq::PathStats::default();
-                    stats.rtt = Duration::from_millis(millis);
-                    stats
-                });
-                PathSelectionContext::test_select_biased_rtt_with_tcp(current,
+                let stats = |rtt: Option<u64>| {
+                    rtt.map(|millis| {
+                        let mut stats = noq::PathStats::default();
+                        stats.rtt = Duration::from_millis(millis);
+                        stats
+                    })
+                };
+                PathSelectionContext::test_select_biased_rtt_with_tcp(
+                    current,
                     vec![(&udp, stats(udp_rtt)), (&tcp, stats(tcp_rtt))],
                     |path| Some(u8::from(prefer_udp && path == &tcp)),
-                    |path| (path == &tcp).then_some(remote))
+                    |path| (path == &tcp).then_some(remote),
+                )
             };
             assert_eq!(select(None, Some(20), Some(20), false), Some(udp.clone()));
             assert_eq!(select(None, Some(19), Some(20), false), Some(udp.clone()));
@@ -2635,7 +2727,10 @@ mod unified_path_selection_tests {
             assert_eq!(select(None, Some(20), None, false), Some(udp.clone()));
             assert_eq!(select(Some(&udp), Some(20), Some(20), false), None);
             assert_eq!(select(Some(&udp), Some(20), Some(16), false), None);
-            assert_eq!(select(Some(&udp), Some(20), Some(15), false), Some(tcp.clone()));
+            assert_eq!(
+                select(Some(&udp), Some(20), Some(15), false),
+                Some(tcp.clone())
+            );
             assert_eq!(select(Some(&tcp), Some(15), Some(20), false), Some(udp));
         }
     }

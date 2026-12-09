@@ -93,14 +93,47 @@ impl Building {
     }
     pub(crate) async fn acquire(&self, peer: EndpointId) -> BuildPermit {
         let mut changed = self.changed.subscribe();
+        let permit = self.positions.clone().acquire_owned();
+        tokio::pin!(permit);
         loop {
             if let Some(existing) = self.existing(peer) {
                 return existing;
             }
             tokio::select! {
-                permit=self.positions.clone().acquire_owned() => return self.install(peer,permit.expect("building positions stay open")),
+                permit = &mut permit => return self.install(peer,permit.expect("building positions stay open")),
                 _=changed.changed() => {},
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    use super::*;
+
+    #[test]
+    fn unrelated_change_preserves_a_waiting_peers_position() {
+        let building = Building {
+            positions: Arc::new(Semaphore::new(1)),
+            ..Building::default()
+        };
+        let peer = |byte| crate::SecretKey::from_bytes(&[byte; 32]).public();
+        let held = building.try_acquire(peer(1)).unwrap();
+        let mut first = std::pin::pin!(building.acquire(peer(2)));
+        let mut second = std::pin::pin!(building.acquire(peer(3)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+
+        building.changed.send_modify(|_| {});
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        drop(held);
+
+        assert!(matches!(first.as_mut().poll(&mut cx), Poll::Ready(_)));
     }
 }

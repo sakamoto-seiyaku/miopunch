@@ -415,3 +415,209 @@ pub enum ViewerEvent {
     SendCtrlAltDel,
     KeepAlive,
 }
+
+use crate::links::MemberPathKind;
+
+/// Clamps any volume percentage to the discrete UI steps `{25, 50, 75, 100}`.
+pub fn clamp_audio_volume_percent(percent: u8) -> u8 {
+    match percent {
+        0..=37 => 25,
+        38..=62 => 50,
+        63..=87 => 75,
+        _ => 100,
+    }
+}
+
+/// Viewer control values, independent of preference storage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ViewerPrefs {
+    pub codec: Codec,
+    pub resolution_cap: EncodeResolutionCap,
+    pub target_fps: TargetFps,
+    pub max_bitrate: MaxBitrate,
+    pub vsync: bool,
+    pub hide_floating_button: bool,
+    /// Host display resolution policy (`保持主机` / `跟随观看端`), independent
+    /// of the encode-resolution cap.
+    pub host_display_mode: HostDisplayMode,
+    /// Last viewer-picked host display (`None` = host primary). The host
+    /// falls back to its primary display when this one is gone.
+    pub display_id: Option<u32>,
+    /// Optional immersive system-key passthrough: while the viewer window is
+    /// focused, `Win`, `Alt+Tab` and `Alt+Esc` go to the remote host.
+    pub immersive_keys: bool,
+    /// Parsec-style constant FPS (`恒定帧率`): the host repeats the last
+    /// desktop frame (GPU-only) so the encoder keeps the target cadence on a
+    /// static desktop. Off by default.
+    pub constant_fps: bool,
+    /// Whether viewer requests desktop audio from the host (`true` by default).
+    pub audio_enabled: bool,
+    /// Viewer local playback volume clamped to `{25, 50, 75, 100}` (`100` by default).
+    pub audio_volume_percent: u8,
+    /// Host-side preference: mute host local playback while a viewer is connected (`true` by default).
+    pub host_mute_enabled: bool,
+}
+
+impl Default for ViewerPrefs {
+    fn default() -> Self {
+        Self {
+            codec: Codec::Av1,
+            resolution_cap: EncodeResolutionCap::Original,
+            target_fps: TargetFps::Fps60,
+            max_bitrate: MaxBitrate::Mbps10,
+            vsync: true,
+            hide_floating_button: false,
+            host_display_mode: HostDisplayMode::KeepHost,
+            display_id: None,
+            immersive_keys: false,
+            constant_fps: false,
+            audio_enabled: true,
+            audio_volume_percent: 100,
+            host_mute_enabled: true,
+        }
+    }
+}
+
+/// Field-level preference patch so concurrent edits from the NSH panel and
+/// the viewer overlay merge cleanly without overwriting unrelated fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ViewerPrefsPatch {
+    Codec(Codec),
+    ResolutionCap(EncodeResolutionCap),
+    TargetFps(TargetFps),
+    MaxBitrate(MaxBitrate),
+    HostDisplayMode(HostDisplayMode),
+    DisplayId(Option<u32>),
+    Vsync(bool),
+    HideFloatingButton(bool),
+    ImmersiveKeys(bool),
+    ConstantFps(bool),
+    AudioEnabled(bool),
+    AudioVolumePercent(u8),
+    HostMuteEnabled(bool),
+}
+
+impl ViewerPrefsPatch {
+    pub fn apply(self, prefs: &mut ViewerPrefs) {
+        match self {
+            Self::Codec(codec) => prefs.codec = codec,
+            Self::ResolutionCap(cap) => prefs.resolution_cap = cap,
+            Self::TargetFps(fps) => prefs.target_fps = fps,
+            Self::MaxBitrate(bitrate) => prefs.max_bitrate = bitrate,
+            Self::HostDisplayMode(mode) => prefs.host_display_mode = mode,
+            Self::DisplayId(id) => prefs.display_id = id,
+            Self::Vsync(vsync) => prefs.vsync = vsync,
+            Self::HideFloatingButton(hide) => prefs.hide_floating_button = hide,
+            Self::ImmersiveKeys(enabled) => prefs.immersive_keys = enabled,
+            Self::ConstantFps(enabled) => prefs.constant_fps = enabled,
+            Self::AudioEnabled(enabled) => prefs.audio_enabled = enabled,
+            Self::AudioVolumePercent(percent) => {
+                prefs.audio_volume_percent = clamp_audio_volume_percent(percent);
+            }
+            Self::HostMuteEnabled(enabled) => prefs.host_mute_enabled = enabled,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ViewerPhase {
+    #[default]
+    Closed,
+    Connecting,
+    WaitingForKeyframe,
+    Live,
+    Reconnecting,
+    Switching,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CtrlAltDelFeedback {
+    pub outcome: CtrlAltDelOutcome,
+    pub detail: Option<String>,
+    pub at: std::time::Instant,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ViewerStatus {
+    pub phase: ViewerPhase,
+    pub codec: Option<Codec>,
+    pub encoder: Option<Codec>,
+    pub encoder_backend: Option<EncoderBackend>,
+    pub decoder: Option<Codec>,
+    pub fps: usize,
+    pub kbps: usize,
+    pub decode_present_ms: Option<u64>,
+    pub route: Option<MemberPathKind>,
+    pub rtt_ms: Option<u64>,
+    pub last_issue: Option<StreamIssue>,
+    pub last_issue_at: Option<std::time::Instant>,
+    /// Host displays advertised by the connected session (empty when not connected).
+    pub displays: DisplayTopology,
+    /// Media-stream resets caused by `SendBacklog` or `KeyframeRequested`
+    /// received in the current session (each one drops frames until the next IDR).
+    pub media_resets: u64,
+    /// Host audio capability / live state reported via `HostReady` / `HostControl::AudioState`.
+    pub audio_state: AudioHostState,
+    /// Rolling 1-second received audio payload bitrate (kbps).
+    pub audio_bitrate_kbps: u32,
+    /// Estimated audio jitter buffer jitter in milliseconds.
+    pub audio_jitter_ms: u32,
+    /// Real current audio playback jitter-buffer fill in milliseconds.
+    pub audio_buffer_ms: u16,
+    /// Cumulative decoded non-silent 20 ms PCM frames rendered on the viewer.
+    pub audio_non_silent_frames: u64,
+    /// Local viewer audio playback degradation reason, strictly independent of
+    /// remote host `audio_state` so video and input stay uninterrupted.
+    pub audio_playback_error: Option<String>,
+    /// Cumulative audio jitter buffer underrun frame count.
+    pub audio_underruns: u64,
+    /// Cumulative independent audio stream epoch resets.
+    pub audio_resets: u64,
+    /// Whether the host currently has its local speaker muted.
+    pub host_muted: bool,
+    /// Viewer local audio enabled preference.
+    pub audio_enabled: bool,
+    /// Viewer local playback volume clamped to `{25, 50, 75, 100}`.
+    pub audio_volume_percent: u8,
+    /// Latest non-fatal host response to a viewer `SendCtrlAltDel` request.
+    pub ctrl_alt_del_feedback: Option<CtrlAltDelFeedback>,
+}
+
+impl Default for ViewerStatus {
+    fn default() -> Self {
+        Self {
+            phase: ViewerPhase::default(),
+            codec: None,
+            encoder: None,
+            encoder_backend: None,
+            decoder: None,
+            fps: 0,
+            kbps: 0,
+            decode_present_ms: None,
+            route: None,
+            rtt_ms: None,
+            last_issue: None,
+            last_issue_at: None,
+            displays: DisplayTopology::default(),
+            media_resets: 0,
+            audio_state: AudioHostState::Unavailable,
+            audio_bitrate_kbps: 0,
+            audio_jitter_ms: 0,
+            audio_buffer_ms: 0,
+            audio_non_silent_frames: 0,
+            audio_playback_error: None,
+            audio_underruns: 0,
+            audio_resets: 0,
+            host_muted: false,
+            audio_enabled: true,
+            audio_volume_percent: 100,
+            ctrl_alt_del_feedback: None,
+        }
+    }
+}
+
+impl ViewerStatus {
+    pub fn encoder_name(&self) -> Option<&'static str> {
+        Some(self.encoder_backend?.implementation_name(self.encoder?))
+    }
+}

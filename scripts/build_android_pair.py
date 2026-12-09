@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build selected formal SDK Android actors using the shared Cargo cache."""
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -12,7 +13,7 @@ import tempfile
 import time
 
 import cargo_cache
-from pin_artifact import pin_artifact
+from pin_artifact import create_artifact_directory, pin_artifact
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,7 +28,7 @@ def sources(extra=()):
              ROOT / "scripts/cargo_cache.py", ROOT / "scripts/pin_artifact.py",
              ROOT / ".cargo/config", ROOT / ".cargo/config.toml", Path(__file__).resolve(),
              ROOT / "scripts/android/MioPublicShell.java", *map(Path, extra)}
-    for directory in (ROOT / "src", ROOT / "vendor"):
+    for directory in (ROOT / "src", ROOT / "crates", ROOT / "vendor"):
         paths.update(path for path in directory.rglob("*")
                      if not {".git", "target", "node_modules", "__pycache__"}.intersection(path.parts))
     return {str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else "external:" + str(path):
@@ -165,13 +166,30 @@ def main(arguments=None):
         environment = cargo_cache.build_environment(target)
     except cargo_cache.CacheError as error:
         parser.error(str(error))
-    with cargo_cache.cache_lease(target):
-        return build(args, target, environment)
+    return build(args, target, environment)
 
 
 def build(args, target, environment):
     output, ndk = args.output.resolve(), args.ndk.resolve()
-    output.mkdir(parents=True, mode=0o700)
+    report = {"scope": "formal SDK Android build only; no device/NAT/SDK story pass",
+              "targetDirectory": str(target), "isolationReason": args.isolation_reason, "exit": 1}
+    with ExitStack() as active:
+        create_artifact_directory(output, active, store=ROOT / ".artifacts", mode=0o700)
+        try:
+            with cargo_cache.cache_lease(target):
+                build_pair(args, target, environment, output, ndk, report)
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
+            report["failure"] = str(error)
+            report["exit"] = report["exit"] or 1
+        report["qualifiedForFrozenRun"] = report["exit"] == 0 and report["sourceFrozenDuringBuild"]
+        (output / "build.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps({"event": "android-build-ended", "exit": report["exit"],
+                          "qualifiedForFrozenRun": report["qualifiedForFrozenRun"],
+                          "receipt": str(output / "build.json")}), flush=True)
+        return report["exit"]
+
+
+def build_pair(args, target, environment, output, ndk, report):
     clang, archiver = compiler(ndk, output)
     environment.update(CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=str(clang),
                        CC_aarch64_linux_android=str(clang), AR_aarch64_linux_android=str(archiver),
@@ -193,27 +211,17 @@ def build(args, target, environment):
         input_tools.append(Path(shutil.which("llvm-strip")))
     before = sources(input_tools)
     (output / "sources-before.json").write_text(json.dumps(before, indent=2) + "\n")
-    report = {"scope": "formal SDK Android build only; no device/NAT/SDK story pass",
-              "head": capture(["git", "rev-parse", "HEAD"]), "command": command,
-              "targetDirectory": str(target), "isolationReason": args.isolation_reason,
-              "rust": capture(["rustc", "-vV"]),
-              "compiler": capture([str(clang), "--version"]),
-              "ndk": (ndk / "source.properties").read_text(), "sourceDigestBefore": digest(before),
-              "builderSha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+    report.update(head=capture(["git", "rev-parse", "HEAD"]), command=command,
+                  rust=capture(["rustc", "-vV"]), compiler=capture([str(clang), "--version"]),
+                  ndk=(ndk / "source.properties").read_text(), sourceDigestBefore=digest(before),
+                  builderSha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
     print(json.dumps({"event": "android-build-started", "output": str(output), "target": str(target), "bins": bins}), flush=True)
     started = time.monotonic()
     with (output / "build.log").open("w") as log:
         result = subprocess.run(command, cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT)
     report.update(exit=result.returncode, cargoExit=result.returncode,
                   callerElapsedMs=round((time.monotonic() - started) * 1000, 3))
-    entries = []
-    for line in (output / "build.log").read_text().splitlines():
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            continue
-        if entry.get("reason") == "compiler-artifact":
-            entries.append(entry)
+    entries = list(cargo_cache.cargo_artifacts(output / "build.log"))
     report.update(freshArtifacts=sum(e.get("fresh") is True for e in entries),
                   rebuiltArtifacts=sum(e.get("fresh") is False for e in entries))
     artifacts = [target / "aarch64-linux-android/debug" / binary for binary in bins]
@@ -257,6 +265,10 @@ def build(args, target, environment):
                     break
         if report["exit"] == 0:
             artifacts.append(output / "android-shell.jar")
+    if report["exit"] == 0:
+        missing = [str(path) for path in artifacts if not path.is_file()]
+        if missing:
+            raise RuntimeError("expected Android outputs missing: " + ", ".join(missing))
     report["artifacts"] = {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
                            for path in artifacts if path.is_file() and result.returncode == 0}
     report["compiledArtifacts"] = report["artifacts"]
@@ -282,11 +294,8 @@ def build(args, target, environment):
     after = sources(input_tools)
     report.update(sourceDigestAfter=digest(after), sourceFrozenDuringBuild=before == after)
     (output / "sources-after.json").write_text(json.dumps(after, indent=2) + "\n")
-    report["qualifiedForFrozenRun"] = report["exit"] == 0 and report["sourceFrozenDuringBuild"]
-    (output / "build.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps({"event": "android-build-ended", "exit": report["exit"],
-                      "qualifiedForFrozenRun": report["qualifiedForFrozenRun"], "receipt": str(output / "build.json")}), flush=True)
-    return report["exit"]
+    if before != after:
+        raise RuntimeError("Android build inputs changed during the build")
 
 
 if __name__ == "__main__":

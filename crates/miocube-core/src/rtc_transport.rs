@@ -3,7 +3,7 @@
 //! fresh original-path qualification. Limits are experimental application budgets.
 use crate::control_protocol::AuthenticatedControl;
 use crate::rtc_association::{DatagramQueue, QUEUE_BYTES};
-use futures_util::{FutureExt, future::poll_fn, task::AtomicWaker};
+use futures_util::{FutureExt, task::AtomicWaker};
 use iroh::endpoint::{
     Connection,
     transports::{
@@ -22,6 +22,7 @@ use std::{
     },
     task::{Context, Poll},
 };
+use tokio_util::sync::CancellationToken;
 
 pub const TRANSPORT_ID: u64 = 0x6d696f727463; // "miortc", data only after a fresh original-M ACK.
 pub const MAX_DATAGRAM: usize = 2048;
@@ -55,6 +56,7 @@ struct Registry {
     addresses: Watchable<Vec<CustomAddr>>,
     retired: AtomicBool,
     receiver: AtomicWaker,
+    receive_cursor: AtomicUsize,
     resource_allowed: AtomicBool,
     resource_revision: AtomicU64,
     #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
@@ -71,10 +73,8 @@ struct Registry {
 }
 impl Registry {
     fn refresh(&self) {
-        let addresses = self
-            .routes
-            .lock()
-            .unwrap()
+        let routes = self.routes.lock().unwrap();
+        let addresses = routes
             .values()
             .filter(|route| {
                 route.ready.load(Ordering::Acquire) && !route.retired.load(Ordering::Acquire)
@@ -82,21 +82,30 @@ impl Registry {
             .map(|route| route.local.clone())
             .collect();
         let _ = self.addresses.set(addresses);
+        drop(routes);
         self.receiver.wake();
     }
-    fn matching(&self, remote: &CustomAddr) -> Option<Arc<Route>> {
+    fn matching(
+        &self,
+        remote: &CustomAddr,
+        matches: impl Fn(&Route) -> bool,
+    ) -> Option<Arc<Route>> {
         let routes: Vec<_> = self.routes.lock().unwrap().values().cloned().collect();
-        routes
-            .into_iter()
-            .find(|route| route.remote.lock().unwrap().as_ref() == Some(remote))
+        routes.into_iter().find(|route| {
+            let address_matches = route.remote.lock().unwrap().as_ref() == Some(remote);
+            address_matches && matches(route)
+        })
     }
     fn close(&self) {
-        self.retired.store(true, Ordering::Release);
+        let routes: Vec<_> = {
+            let routes = self.routes.lock().unwrap();
+            self.retired.store(true, Ordering::Release);
+            routes.values().cloned().collect()
+        };
         #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
         if let Some(fixture) = self.ready_input_fixture.lock().unwrap().take() {
             fixture.release();
         }
-        let routes: Vec<_> = self.routes.lock().unwrap().values().cloned().collect();
         for route in routes {
             route.close_with_reason("registry-shutdown");
         }
@@ -129,7 +138,7 @@ struct Route {
     received_bytes: AtomicU64,
     resource_revision: u64,
     pumps: AtomicUsize,
-    retirement: AtomicWaker,
+    retirement: CancellationToken,
     qualification_updates: Option<Direct<u64>>,
     #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
     diagnostic_retirement: Mutex<Option<(&'static str, u64)>>,
@@ -140,7 +149,8 @@ impl Route {
             return false;
         }
         let resource_current = self.registry.upgrade().is_some_and(|registry| {
-            registry.resource_allowed.load(Ordering::Acquire)
+            !registry.retired.load(Ordering::Acquire)
+                && registry.resource_allowed.load(Ordering::Acquire)
                 && registry.resource_revision.load(Ordering::Acquire) == self.resource_revision
         });
         if !resource_current {
@@ -232,7 +242,7 @@ impl Route {
         }
         self.tx.close();
         self.rx.close();
-        self.retirement.wake();
+        self.retirement.cancel();
     }
 }
 
@@ -263,6 +273,7 @@ impl RtcTransport {
             addresses: Watchable::new(Vec::new()),
             retired: AtomicBool::new(false),
             receiver: AtomicWaker::new(),
+            receive_cursor: AtomicUsize::new(0),
             resource_allowed: AtomicBool::new(true),
             resource_revision: AtomicU64::new(0),
             #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
@@ -370,6 +381,11 @@ impl RtcTransport {
             return Err(invalid("RTC original M or qualification is unavailable"));
         }
         let mut routes = self.0.routes.lock().unwrap();
+        if self.0.retired.load(Ordering::Acquire)
+            || !self.0.resource_allowed.load(Ordering::Acquire)
+        {
+            return Err(invalid("RTC original M or qualification is unavailable"));
+        }
         if routes.contains_key(&connection.stable_id()) || routes.len() >= MAX_ASSOCIATIONS {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -399,7 +415,7 @@ impl RtcTransport {
             received_bytes: AtomicU64::new(0),
             resource_revision: self.0.resource_revision.load(Ordering::Acquire),
             pumps: AtomicUsize::new(0),
-            retirement: AtomicWaker::new(),
+            retirement: CancellationToken::new(),
             qualification_updates,
             #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
             diagnostic_retirement: Mutex::new(None),
@@ -805,6 +821,38 @@ impl RtcRouteLease {
         if !self.0.current() {
             return Err(invalid("RTC lease retired"));
         }
+        let registry = self
+            .0
+            .registry
+            .upgrade()
+            .ok_or_else(|| invalid("RTC lease retired"))?;
+        let routes = registry
+            .routes
+            .lock()
+            .map_err(|_| io::Error::other("RTC routes lock poisoned"))?;
+        if registry.retired.load(Ordering::Acquire)
+            || self.0.retired.load(Ordering::Acquire)
+            || !routes
+                .get(&self.0.connection_id)
+                .is_some_and(|route| Arc::ptr_eq(route, &self.0))
+        {
+            return Err(invalid("RTC lease retired"));
+        }
+        for route in routes.values() {
+            if Arc::ptr_eq(route, &self.0) || route.retired.load(Ordering::Acquire) {
+                continue;
+            }
+            let address = route
+                .remote
+                .lock()
+                .map_err(|_| io::Error::other("RTC remote address lock poisoned"))?;
+            if address.as_ref() == Some(&remote) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "RTC peer route already bound",
+                ));
+            }
+        }
         let mut address = self.0.remote.lock().unwrap();
         if address.is_some() {
             return Err(io::Error::new(
@@ -1080,14 +1128,11 @@ impl RtcDatagramIo {
 
     async fn while_live<F: Future>(&self, work: F, require_ready: bool) -> io::Result<F::Output> {
         let live = || self.0.current() && (!require_ready || self.0.ready.load(Ordering::Acquire));
-        let retired = poll_fn(|cx| {
-            self.0.retirement.register(cx.waker());
+        let retired = async {
             if live() {
-                Poll::Pending
-            } else {
-                Poll::Ready(())
+                self.0.retirement.cancelled().await;
             }
-        })
+        }
         .fuse();
         let closed = self.0.original.closed().fuse();
         let qualification = async {
@@ -1225,7 +1270,10 @@ impl CustomEndpoint for RtcTransport {
             return Poll::Ready(Ok(0));
         }
         let routes: Vec<_> = self.0.routes.lock().unwrap().values().cloned().collect();
-        for route in routes {
+        let start = self.0.receive_cursor.load(Ordering::Relaxed) % routes.len().max(1);
+        for offset in 0..routes.len() {
+            let index = (start + offset) % routes.len();
+            let route = &routes[index];
             if !route.active() {
                 continue;
             }
@@ -1241,6 +1289,9 @@ impl CustomEndpoint for RtcTransport {
                     route.remote.lock().unwrap().clone().unwrap(),
                     Some(route.local.clone()),
                 );
+                self.0
+                    .receive_cursor
+                    .store((index + 1) % routes.len(), Ordering::Relaxed);
                 return Poll::Ready(Ok(1));
             }
         }
@@ -1249,7 +1300,7 @@ impl CustomEndpoint for RtcTransport {
 }
 impl CustomSender for RtcTransport {
     fn is_valid_send_addr(&self, address: &CustomAddr) -> bool {
-        self.0.matching(address).is_some_and(|route| route.active())
+        self.0.matching(address, |route| route.active()).is_some()
     }
     fn guards_application_data(&self, address: &CustomAddr) -> bool {
         address.id() == TRANSPORT_ID
@@ -1259,15 +1310,19 @@ impl CustomSender for RtcTransport {
     }
     fn is_valid_connection_addr(&self, address: &CustomAddr, connection_id: usize) -> bool {
         self.0
-            .matching(address)
-            .is_some_and(|route| route.connection_id == connection_id && route.active())
+            .matching(address, |route| {
+                route.connection_id == connection_id && route.active()
+            })
+            .is_some()
     }
     fn is_data_path_qualified(&self, address: &CustomAddr, connection_id: usize) -> bool {
-        self.0.matching(address).is_some_and(|route| {
-            route.connection_id == connection_id
-                && route.active()
-                && route.qualified.load(Ordering::Acquire)
-        })
+        self.0
+            .matching(address, |route| {
+                route.connection_id == connection_id
+                    && route.active()
+                    && route.qualified.load(Ordering::Acquire)
+            })
+            .is_some()
     }
     fn poll_send(
         &self,
@@ -1276,11 +1331,9 @@ impl CustomSender for RtcTransport {
         source: Option<&CustomAddr>,
         transmit: &Transmit<'_>,
     ) -> Poll<io::Result<()>> {
-        let Some(route) = self
-            .0
-            .matching(destination)
-            .filter(|route| route.active() && source.is_none_or(|source| source == &route.local))
-        else {
+        let Some(route) = self.0.matching(destination, |route| {
+            route.active() && source.is_none_or(|source| source == &route.local)
+        }) else {
             return Poll::Ready(Err(invalid("RTC send route unavailable")));
         };
         if transmit.segment_size.is_some() {
@@ -1312,5 +1365,32 @@ impl CustomEndpointShutdown for RtcTransport {
     fn close(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         self.0.close();
         Box::pin(std::future::ready(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_registry_records_its_terminal_state() {
+        let transport = RtcTransport::new();
+        transport.0.close();
+        assert!(transport.0.retired.load(Ordering::Acquire));
+        assert!(transport.0.routes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn retirement_notification_wakes_all_waiters_and_remembers_completion() {
+        let retirement = CancellationToken::new();
+        let mut first = Box::pin(retirement.cancelled());
+        let mut second = Box::pin(retirement.cancelled());
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        retirement.cancel();
+        assert!(futures_util::poll!(first.as_mut()).is_ready());
+        assert!(futures_util::poll!(second.as_mut()).is_ready());
+        let mut later = Box::pin(retirement.cancelled());
+        assert!(futures_util::poll!(later.as_mut()).is_ready());
     }
 }

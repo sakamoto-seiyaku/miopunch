@@ -13,9 +13,9 @@ use crate::addrs::{AuthenticatedTransportInfo, NodeInfo, NodeTransportInfo, Tran
 use crate::iroh_endpoint::Endpoint;
 use crate::iroh_endpoint::user_data::UserDataTransportInfo;
 use crate::iroh_mdns::MdnsDiscoveryMode;
-use miocube_mdns::{DiscoveryEvent, MdnsAddressLookup};
 use crate::utils::{from_verifying_key, to_verifying_key};
 use crate::{NetworkId, NodeId};
+use miocube_mdns::{DiscoveryEvent, MdnsAddressLookup};
 
 const MDNS_SERVICE_NAME: &str = "p2pandav1";
 
@@ -173,8 +173,8 @@ impl ThreadLocalActor for MdnsActor {
                                             // nothing.
                                         }
                                         None => {
-                                            // The stream has seized, close actor.
                                             myself.stop(Some("mdns stream stopped".into()));
+                                            break;
                                         }
                                     }
                                 },

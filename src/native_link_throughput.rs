@@ -20,7 +20,9 @@ use bytes::Bytes;
 use futures_util::{StreamExt, future::try_join_all, stream::FuturesUnordered};
 use iroh::{
     EndpointAddr, EndpointId, TransportAddr,
-    endpoint::{LocalTransportAddr, MemberConnection, MemberStream, RecvStream, SendStream, StreamControl},
+    endpoint::{
+        LocalTransportAddr, MemberConnection, MemberStream, RecvStream, SendStream, StreamControl,
+    },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
@@ -204,6 +206,11 @@ enum ControlEvent {
         received_bytes: u64,
         elapsed_ms: u64,
     },
+}
+
+fn valid_final_sample(summary: (u64, u64), previous: (u64, u64)) -> bool {
+    let (bytes, elapsed_ms) = summary;
+    bytes >= previous.0 && elapsed_ms >= previous.1 && (bytes == 0 || elapsed_ms > 0)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -672,7 +679,8 @@ impl Probes {
         let Ok(Some(mut pair)) = transport.take_channel() else {
             return;
         };
-        let Ok(Ok(open)) = timeout(SETUP, pair.control.read_control::<ThroughputChannelOpen>()).await
+        let Ok(Ok(open)) =
+            timeout(SETUP, pair.control.read_control::<ThroughputChannelOpen>()).await
         else {
             return;
         };
@@ -936,7 +944,8 @@ impl PathTracker {
             .iter()
             .find(|p| p.is_selected())
             .map(|p| p.id().to_string());
-        let end_paths = path_details_snapshot_with_interfaces(connection, classify, Some(interfaces));
+        let end_paths =
+            path_details_snapshot_with_interfaces(connection, classify, Some(interfaces));
         let mut selected_at_end = BTreeSet::new();
         let mut present_at_end = BTreeSet::new();
         for p in paths.iter() {
@@ -1011,8 +1020,7 @@ impl NativeClient {
         sample_interval: Duration,
         on_sample: impl FnMut(LinkThroughputSample) + Send,
     ) -> LinkThroughputResult {
-        let treat_deadline_as_safety_cap =
-            max_duration.as_millis() >= u128::from(MAX_DURATION_MS);
+        let treat_deadline_as_safety_cap = max_duration.as_millis() >= u128::from(MAX_DURATION_MS);
         self.run_link_throughput_inner(
             peer,
             mode,
@@ -1050,11 +1058,13 @@ impl NativeClient {
             failure: None,
             detail: None,
         };
-        let max_duration_ms = max_duration.as_millis().clamp(1, u128::from(MAX_DURATION_MS)) as u32;
-        let sample_interval_ms = sample_interval
+        let max_duration_ms = max_duration
             .as_millis()
-            .clamp(u128::from(MIN_SAMPLE_INTERVAL_MS), u128::from(MAX_SAMPLE_INTERVAL_MS))
-            as u32;
+            .clamp(1, u128::from(MAX_DURATION_MS)) as u32;
+        let sample_interval_ms = sample_interval.as_millis().clamp(
+            u128::from(MIN_SAMPLE_INTERVAL_MS),
+            u128::from(MAX_SAMPLE_INTERVAL_MS),
+        ) as u32;
         let request = ControlRequest {
             mode,
             max_duration_ms,
@@ -1221,8 +1231,6 @@ impl NativeClient {
             // Continuous 1Hz loop driven by receiver-side authoritative ticks.
             let mut prev_bytes = 0u64;
             let mut prev_elapsed_ms = 0u64;
-            let mut last_bytes = 0u64;
-            let mut last_elapsed_ms = 0u64;
             let mut stop_reason = LinkThroughputStopReason::Completed;
 
             let worker_failure = |detail: String| {
@@ -1234,42 +1242,23 @@ impl NativeClient {
                 (failure, Some(format!("测速发送流中断：{detail}")))
             };
 
-            let mut stop_sent = false;
-            loop {
+            let mut summary_deadline = None;
+            let summary = loop {
                 tokio::select! {
                     biased;
-                    _ = connection.closed() => {
-                        senders.abort_all();
-                        return Err((
-                            Failure::NotConnected,
-                            Some("测速期间成员会话已断开".into()),
-                        ));
-                    }
-                    worker = senders.join_next(), if !stop_sent && !senders.is_empty() => {
-                        match worker {
-                            Some(Ok(Ok(()))) => {}
-                            Some(Ok(Err(detail))) => {
-                                senders.abort_all();
-                                return Err(worker_failure(detail));
-                            }
-                            Some(Err(join_err)) => {
-                                senders.abort_all();
-                                return Err(worker_failure(format!("任务异常终止：{join_err}")));
-                            }
-                            None => {}
-                        }
-                    }
-                    _ = cancel.cancelled(), if !stop_sent => {
-                        stop_sent = true;
+                    _ = cancel.cancelled(), if summary_deadline.is_none() => {
                         stop_reason = LinkThroughputStopReason::ManualStop;
-                        if let Err(detail) = senders.stop_and_drain().await {
-                            return Err(worker_failure(detail));
-                        }
+                        let _ = senders.stop_and_drain().await;
                         let _ = timeout(SETUP, write_msg(ctrl_send, &ControlCommand::Stop)).await;
                         let _ = ctrl_send.finish();
+                        summary_deadline = Some(Instant::now() + request.sample_interval() + SETUP);
                     }
-                    _ = tokio::time::sleep_until(run_deadline), if !stop_sent => {
-                        stop_sent = true;
+                    _ = tokio::time::sleep_until(summary_deadline.unwrap_or_else(Instant::now)),
+                        if summary_deadline.is_some() =>
+                    {
+                        break Err((Failure::TimedOut, "等待对端测速汇总超时"));
+                    }
+                    _ = tokio::time::sleep_until(run_deadline), if summary_deadline.is_none() => {
                         stop_reason = if safety_cap_hit_is_cap {
                             LinkThroughputStopReason::SafetyCapReached
                         } else {
@@ -1280,17 +1269,25 @@ impl NativeClient {
                         }
                         let _ = timeout(SETUP, write_msg(ctrl_send, &ControlCommand::Stop)).await;
                         let _ = ctrl_send.finish();
+                        summary_deadline = Some(Instant::now() + request.sample_interval() + SETUP);
+                    }
+                    worker = senders.join_next(), if summary_deadline.is_none() && !senders.is_empty() => {
+                        match worker {
+                            Some(Ok(Ok(()))) | None => {}
+                            Some(Ok(Err(detail))) => return Err(worker_failure(detail)),
+                            Some(Err(join_err)) => return Err(worker_failure(format!("任务异常终止：{join_err}"))),
+                        }
                     }
                     event = timeout(request.sample_interval() + SETUP, ctrl_reader.read::<ControlEvent>(ctrl_recv)) => {
                         match event {
                             Ok(Ok(ControlEvent::Tick { received_bytes, elapsed_ms })) => {
-                                let elapsed_ms = elapsed_ms.max(prev_elapsed_ms);
-                                let interval_bytes = received_bytes.saturating_sub(prev_bytes);
+                                if received_bytes < prev_bytes || elapsed_ms < prev_elapsed_ms {
+                                    continue;
+                                }
+                                let interval_bytes = received_bytes - prev_bytes;
                                 let interval_ms = elapsed_ms.saturating_sub(prev_elapsed_ms).max(1);
                                 prev_bytes = received_bytes;
                                 prev_elapsed_ms = elapsed_ms;
-                                last_bytes = received_bytes;
-                                last_elapsed_ms = elapsed_ms;
 
                                 let (obs_kind, obs_rtt, obs_lost) = tracker
                                     .as_mut()
@@ -1353,40 +1350,42 @@ impl NativeClient {
                                 on_sample(sample);
                             }
                             Ok(Ok(ControlEvent::Summary { received_bytes, elapsed_ms })) => {
-                                last_bytes = received_bytes.max(last_bytes);
-                                last_elapsed_ms = elapsed_ms.max(last_elapsed_ms);
-                                break;
+                                let actual = (received_bytes, elapsed_ms);
+                                if valid_final_sample(actual, (prev_bytes, prev_elapsed_ms)) {
+                                    break Ok(actual);
+                                }
+                                break Err((Failure::PeerUnavailable, "对端测速汇总与已确认数据不一致"));
                             }
                             Ok(Err(_)) => {
-                                if stop_sent {
-                                    break;
-                                }
-                                senders.abort_all();
-                                return Err((
-                                    Failure::PeerUnavailable,
-                                    Some("对端测速控制流意外关闭".into()),
-                                ));
+                                break Err((Failure::PeerUnavailable, "对端测速控制流关闭，未收到有效汇总"));
                             }
                             Err(_) => {
-                                senders.abort_all();
-                                if stop_sent {
-                                    break;
-                                }
-                                return Err((
-                                    Failure::TimedOut,
-                                    Some("等待对端 1Hz 采样心跳超时".into()),
-                                ));
+                                break Err((Failure::TimedOut, "等待对端测速采样超时"));
                             }
                         }
                     }
+                    _ = connection.closed() => {
+                        break Err((Failure::NotConnected, "测速期间成员会话已断开，未收到有效汇总"));
+                    }
                 }
-            }
+            };
 
-            if let Err(detail) = senders.stop_and_drain().await {
-                return Err(worker_failure(detail));
+            match summary {
+                Ok((bytes, elapsed_ms)) => {
+                    if let Err(detail) = senders.stop_and_drain().await
+                        && stop_reason != LinkThroughputStopReason::ManualStop
+                    {
+                        return Err(worker_failure(detail));
+                    }
+                    control_pending.0 = None;
+                    Ok((bytes, elapsed_ms, stop_reason))
+                }
+                Err((_, detail)) if stop_reason == LinkThroughputStopReason::ManualStop => {
+                    result.detail = Some(format!("已手动停止，最终结果未确认：{detail}"));
+                    Ok((prev_bytes, prev_elapsed_ms, stop_reason))
+                }
+                Err((failure, detail)) => Err((failure, Some(detail.into()))),
             }
-            control_pending.0 = None;
-            Ok((last_bytes, last_elapsed_ms, stop_reason))
         }
         .await;
 
@@ -1494,7 +1493,10 @@ async fn open_throughput_channels(
             let budget = budget.clone();
             async move {
                 let contact = resources
-                    .dial_service(EndpointAddr::new(peer), MemberService::LinkThroughputChannel)
+                    .dial_service(
+                        EndpointAddr::new(peer),
+                        MemberService::LinkThroughputChannel,
+                    )
                     .await
                     .map_err(io::Error::other)?;
                 let (transport, channel_stream, request) = contact
@@ -1598,6 +1600,27 @@ async fn open_raw_tcp_streams(
     connect_raw_tcp_candidates(&candidate_addrs, token, streams).await
 }
 
+async fn confirm_raw_tcp(
+    mut socket: TcpStream,
+    addr: SocketAddr,
+    token: [u8; 16],
+) -> Result<TcpStream, String> {
+    let _ = socket.set_nodelay(true);
+    socket
+        .write_all(&token)
+        .await
+        .map_err(|error| format!("{addr} 写入握手失败：{error}"))?;
+    if socket
+        .read_u8()
+        .await
+        .map_err(|error| format!("{addr} 读取应答失败：{error}"))?
+        != OK
+    {
+        return Err(format!("{addr} 对端拒绝了裸 TCP 测速令牌"));
+    }
+    Ok(socket)
+}
+
 async fn connect_raw_tcp_candidates(
     candidate_addrs: &[SocketAddr],
     token: [u8; 16],
@@ -1606,65 +1629,61 @@ async fn connect_raw_tcp_candidates(
     if candidate_addrs.is_empty() {
         return Err("当前会话无可用直连 IP（仅中继路径），无法建立裸 TCP 基线".into());
     }
+    let deadline = Instant::now() + SETUP;
     let connect = async {
         let mut errors = Vec::new();
-        let mut attempts = candidate_addrs
-            .iter()
-            .copied()
-            .map(|addr| async move { (addr, TcpStream::connect(addr).await) })
-            .collect::<FuturesUnordered<_>>();
-        let first = loop {
-            match attempts.next().await {
-                Some((_, Ok(socket))) => break socket,
-                Some((addr, Err(error))) => errors.push(format!("{addr}: {error}")),
-                None => {
-                    let detail = if errors.is_empty() {
-                        "所有直连候选地址均无法建立 TCP 连接".into()
-                    } else {
-                        format!("直连裸 TCP 端口不可达（{}）", errors.join("; "))
-                    };
-                    return Err(detail);
+        let mut winning = None;
+        for (idx, &addr) in candidate_addrs.iter().enumerate() {
+            // Different addresses can lead to the same receiver, and once a
+            // receiver accepts a TCP socket its token authentication timeout
+            // starts ticking immediately. Dial and confirm one candidate at a
+            // time in priority order so an idle pre-connected socket is never
+            // left waiting behind a silent candidate and never wastes a stream
+            // slot.
+            let now = Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
+            let remaining_candidates =
+                u32::try_from(candidate_addrs.len() - idx).unwrap_or(u32::MAX);
+            let probe_deadline = deadline.min(now + remaining / remaining_candidates);
+            let socket = match timeout_at(probe_deadline, TcpStream::connect(addr)).await {
+                Ok(Ok(socket)) => socket,
+                Ok(Err(error)) => {
+                    errors.push(format!("{addr}: {error}"));
+                    continue;
                 }
+                Err(_) => {
+                    errors.push(format!("{addr} 建连超时"));
+                    continue;
+                }
+            };
+            match timeout_at(probe_deadline, confirm_raw_tcp(socket, addr, token)).await {
+                Ok(Ok(socket)) => {
+                    winning = Some((addr, socket));
+                    break;
+                }
+                Ok(Err(error)) => errors.push(error),
+                Err(_) => errors.push(format!("{addr} 等待测速应答超时")),
             }
+        }
+        let Some((addr, first)) = winning else {
+            return Err(format!("直连裸 TCP 端口不可达（{}）", errors.join("; ")));
         };
-        drop(attempts);
-        let addr = first
-            .peer_addr()
-            .map_err(|error| format!("读取裸 TCP 对端地址失败：{error}"))?;
-        try_join_all(
-            std::iter::once(Some(first))
-                .chain(std::iter::repeat_with(|| None).take(usize::from(streams - 1)))
-                .map(|existing| async move {
-                    let mut socket = match existing {
-                        Some(socket) => socket,
-                        None => TcpStream::connect(addr)
-                            .await
-                            .map_err(|error| format!("{addr}: {error}"))?,
-                    };
-                    let _ = socket.set_nodelay(true);
-                    socket
-                        .write_all(&token)
-                        .await
-                        .map_err(|error| format!("{addr} 写入握手失败：{error}"))?;
-                    if socket
-                        .read_u8()
-                        .await
-                        .map_err(|error| format!("{addr} 读取应答失败：{error}"))?
-                        != OK
-                    {
-                        return Err(format!("{addr} 对端拒绝了裸 TCP 测速令牌"));
-                    }
-                    Ok::<_, String>(socket)
-                }),
-        )
-        .await
+        let mut confirmed = vec![first];
+        confirmed.extend(
+            try_join_all((1..streams).map(|_| async {
+                let socket = TcpStream::connect(addr)
+                    .await
+                    .map_err(|error| format!("{addr}: {error}"))?;
+                confirm_raw_tcp(socket, addr, token).await
+            }))
+            .await?,
+        );
+        Ok(confirmed)
     };
-    timeout(SETUP, connect)
-        .await
-        .map_err(|_| {
-            let tried: Vec<String> = candidate_addrs.iter().map(ToString::to_string).collect();
-            format!("裸 TCP 建连超时（候选：{}）", tried.join(", "))
-        })?
+    timeout_at(deadline, connect).await.map_err(|_| {
+        let tried: Vec<String> = candidate_addrs.iter().map(ToString::to_string).collect();
+        format!("裸 TCP 建连超时（候选：{}）", tried.join(", "))
+    })?
 }
 
 async fn drive_sender_tcp(
@@ -1730,9 +1749,8 @@ fn local_ips(connection: &MemberConnection, resources: &ResourceEndpoint) -> Vec
         }
     }
     // Keep interface-aware AddressScope priority (PrivateLan -> Public -> Overlay).
-    ordered.sort_by_key(|&ip| {
-        iroh::AddressScope::option_rank(interfaces.classify_local_ip_scope(ip))
-    });
+    ordered
+        .sort_by_key(|&ip| iroh::AddressScope::option_rank(interfaces.classify_local_ip_scope(ip)));
     ordered.truncate(MAX_IPS);
     ordered
 }
@@ -1760,11 +1778,7 @@ fn tcp_candidates(
         if (iroh::address_scope::is_advertisable_ip(ip) || ip.is_loopback())
             && !candidates.iter().any(|&(addr, _, _)| addr == address)
         {
-            candidates.push((
-                address,
-                path.is_selected(),
-                local_direct_ips.contains(&ip),
-            ));
+            candidates.push((address, path.is_selected(), local_direct_ips.contains(&ip)));
         }
     }
     candidates.sort_by_key(|&(addr, selected, advertised)| {
@@ -1976,7 +1990,11 @@ mod tests {
                     |sample| samples.push(sample),
                 )
                 .await;
-            assert_eq!(result.failure, None, "mode={mode:?} detail={:?}", result.detail);
+            assert_eq!(
+                result.failure, None,
+                "mode={mode:?} detail={:?}",
+                result.detail
+            );
             assert_eq!(result.mode, mode);
             assert_eq!(result.streams, mode.streams());
             assert!(result.bytes > 0, "mode={mode:?} received 0 bytes");
@@ -2181,8 +2199,70 @@ mod tests {
         assert!(cap_result.bytes > 0);
         assert!(!cap_samples.is_empty());
 
-        Arc::try_unwrap(consumer).ok().unwrap().close().await.unwrap();
-        Arc::try_unwrap(provider).ok().unwrap().close().await.unwrap();
+        Arc::try_unwrap(consumer)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        Arc::try_unwrap(provider)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn final_sample_must_confirm_previous_ticks() {
+        assert!(valid_final_sample((0, 0), (0, 0)));
+        assert!(valid_final_sample((128, 30), (64, 20)));
+        assert!(!valid_final_sample((63, 30), (64, 20)));
+        assert!(!valid_final_sample((128, 19), (64, 20)));
+        assert!(!valid_final_sample((128, 0), (0, 0)));
+    }
+
+    #[tokio::test]
+    async fn raw_tcp_candidate_requires_token_ack() {
+        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let ready = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let ready_addr = ready.local_addr().unwrap();
+        let token = [7; 16];
+        let silent_server = async {
+            let (mut socket, _) = silent.accept().await.unwrap();
+            if authenticate(&mut socket, token).await.is_ok() {
+                let mut unused = [0; 1];
+                assert_eq!(socket.read(&mut unused).await.unwrap(), 0);
+            }
+            std::future::pending::<()>().await;
+        };
+        let ready_server = async {
+            for _ in 0..2 {
+                let (mut socket, _) = ready.accept().await.unwrap();
+                authenticate(&mut socket, token).await.unwrap();
+                socket.write_u8(OK).await.unwrap();
+            }
+        };
+        let connect = async {
+            let sockets = connect_raw_tcp_candidates(&[silent_addr, ready_addr], token, 2)
+                .await
+                .unwrap();
+            assert_eq!(sockets.len(), 2);
+            assert!(
+                sockets
+                    .iter()
+                    .all(|socket| socket.peer_addr().unwrap() == ready_addr)
+            );
+        };
+        timeout(SETUP + Duration::from_secs(1), async {
+            tokio::select! {
+                _ = silent_server => {}
+                _ = async { tokio::join!(ready_server, connect); } => {}
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -2248,7 +2328,9 @@ mod tests {
         );
 
         let mut guard = SenderGuard::new(CancellationToken::new());
-        guard.tasks.spawn(async { Err("stream reset during throughput".into()) });
+        guard
+            .tasks
+            .spawn(async { Err("stream reset during throughput".into()) });
         guard.tasks.spawn(async { Ok(()) });
         let worker_err = guard
             .stop_and_drain()
@@ -2295,7 +2377,11 @@ mod tests {
 
         let empty = BTreeSet::new();
         let deltas = tracker.build_deltas(&empty, &empty);
-        assert_eq!(deltas.len(), 2, "closed start and mid-run paths must be preserved");
+        assert_eq!(
+            deltas.len(),
+            2,
+            "closed start and mid-run paths must be preserved"
+        );
         let by_id: BTreeMap<&str, &serde_json::Value> = deltas
             .iter()
             .map(|entry| (entry["pathId"].as_str().unwrap(), entry))
@@ -2334,10 +2420,12 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             trigger.cancel();
         });
-        let connected =
-            await_raw_tcp_connect(&cancel, std::future::pending::<Result<Vec<TcpStream>, String>>())
-                .await
-                .expect("manual stop during hanging raw TCP connect must preserve ManualStop");
+        let connected = await_raw_tcp_connect(
+            &cancel,
+            std::future::pending::<Result<Vec<TcpStream>, String>>(),
+        )
+        .await
+        .expect("manual stop during hanging raw TCP connect must preserve ManualStop");
         assert!(
             connected.is_none(),
             "expected None sentinel so caller records ManualStop with diagnostic detail"

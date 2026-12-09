@@ -50,10 +50,10 @@ use core::ops::{Add, BitAnd, BitOr, BitXor, Div, Mul, Neg, Not, Rem, Shl, Shr, S
 use core::str;
 use core::str::FromStr;
 pub use wasm_bindgen;
+use wasm_bindgen::JsError;
 use wasm_bindgen::closure::{ScopedClosure, WasmClosure};
 use wasm_bindgen::convert::{FromWasmAbi, IntoWasmAbi, Upcast, UpcastFrom};
 use wasm_bindgen::prelude::*;
-use wasm_bindgen::JsError;
 
 // Re-export sys types as js-sys types
 pub use wasm_bindgen::sys::{JsNullable, JsOption, Null, Promising, Undefined};
@@ -982,7 +982,7 @@ extern "C" {
     /// [MDN documentation](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Array/map)
     #[wasm_bindgen(method)]
     pub fn map<T, U>(this: &Array<T>, predicate: &mut dyn FnMut(T, u32, Array<T>) -> U)
-        -> Array<U>;
+    -> Array<U>;
 
     /// `map()` calls a provided callback function once for each element in an array,
     /// in order, and constructs a new array from the results. callback is invoked
@@ -1393,7 +1393,7 @@ extern "C" {
     /// Creates a new JS array typed as a 4-tuple.
     #[wasm_bindgen(js_class = Array, static_method_of = ArrayTuple, js_name = of)]
     pub fn new4<T1, T2, T3, T4>(t1: &T1, t2: &T2, t3: &T3, t4: &T4)
-        -> ArrayTuple<(T1, T2, T3, T4)>;
+    -> ArrayTuple<(T1, T2, T3, T4)>;
 
     /// Creates a new JS array typed as a 5-tuple.
     #[wasm_bindgen(js_class = Array, static_method_of = ArrayTuple, js_name = of)]
@@ -5047,7 +5047,7 @@ extern "C" {
     #[cfg(js_sys_unstable_apis)]
     #[wasm_bindgen(method, catch, js_name = next)]
     pub fn next<T: FromWasmAbi>(this: &Generator<T>, value: &T)
-        -> Result<IteratorNext<T>, JsValue>;
+    -> Result<IteratorNext<T>, JsValue>;
 
     // Next major: deprecate
     /// The `next()` method returns an object with two properties done and value.
@@ -5202,7 +5202,7 @@ extern "C" {
     /// [MDN documentation](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Map)
     #[wasm_bindgen(constructor, js_name = new)]
     pub fn new_from_entries<K, V, I: Iterable<Item = ArrayTuple<(K, V)>>>(entries: &I)
-        -> Map<K, V>;
+    -> Map<K, V>;
 
     /// The `clear()` method removes all elements from a Map object.
     ///
@@ -9600,7 +9600,7 @@ extern "C" {
 
     #[wasm_bindgen(method, js_class = "String", js_name = replaceAll)]
     pub fn replace_all_by_pattern(this: &JsString, pattern: &RegExp, replacement: &str)
-        -> JsString;
+    -> JsString;
 
     /// [MDN documentation](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String/replaceAll)
     #[cfg(not(js_sys_unstable_apis))]
@@ -11449,7 +11449,7 @@ pub mod Intl {
 
         #[wasm_bindgen(method, getter = trailingZeroDisplay)]
         pub fn get_trailing_zero_display(this: &NumberFormatOptions)
-            -> Option<TrailingZeroDisplay>;
+        -> Option<TrailingZeroDisplay>;
         #[wasm_bindgen(method, setter = trailingZeroDisplay)]
         pub fn set_trailing_zero_display(this: &NumberFormatOptions, value: TrailingZeroDisplay);
     }
@@ -12907,7 +12907,7 @@ pub mod Intl {
 
         #[wasm_bindgen(method, getter = nanosecondsDisplay)]
         pub fn get_nanoseconds_display(this: &DurationFormatOptions)
-            -> Option<DurationUnitDisplay>;
+        -> Option<DurationUnitDisplay>;
         #[wasm_bindgen(method, setter = nanosecondsDisplay)]
         pub fn set_nanoseconds_display(this: &DurationFormatOptions, value: DurationUnitDisplay);
 
@@ -13127,6 +13127,12 @@ extern "C" {
     /// Only present if status is "rejected". The reason that the promise was rejected with.
     #[wasm_bindgen(method, getter = reason)]
     pub fn get_reason<T>(this: &PromiseState<T>) -> Option<JsValue>;
+
+    #[wasm_bindgen(method, getter = value)]
+    fn fulfilled_value<T>(this: &PromiseState<T>) -> T;
+
+    #[wasm_bindgen(method, getter = reason)]
+    fn rejection_reason<T>(this: &PromiseState<T>) -> JsValue;
 }
 
 impl<T> PromiseState<T> {
@@ -13141,13 +13147,14 @@ impl<T> PromiseState<T> {
 
 /// Converts a `PromiseState<T>` into a `Result<T, JsValue>`, matching the
 /// spec invariant that exactly one of the fulfilled value or the rejection
-/// reason is populated per slot.
+/// reason is populated per slot. JavaScript `undefined` and `null` are returned
+/// as values, not treated as missing properties.
 impl<T: JsGeneric + FromWasmAbi> From<PromiseState<T>> for Result<T, JsValue> {
     fn from(state: PromiseState<T>) -> Result<T, JsValue> {
         if state.is_fulfilled() {
-            Ok(state.get_value().unwrap())
+            Ok(state.fulfilled_value())
         } else {
-            Err(state.get_reason().unwrap())
+            Err(state.rejection_reason())
         }
     }
 }
@@ -13421,7 +13428,7 @@ extern "C" {
     #[cfg(not(js_sys_unstable_apis))]
     #[wasm_bindgen(method)]
     pub fn then<'a, T>(this: &Promise<T>, cb: &ScopedClosure<'a, dyn FnMut(T)>)
-        -> Promise<JsValue>;
+    -> Promise<JsValue>;
 
     /// The `then()` method returns a `Promise`. It takes up to two arguments:
     /// callback functions for the success and failure cases of the `Promise`.
@@ -14035,8 +14042,7 @@ macro_rules! arrays {
 
             /// Copies this TypedArray's data to Rust slice;
             ///
-            /// This method is not expected to be public. It requires the length of the
-            /// TypedArray to be the same as the slice, use `self.copy_to(slice)` instead.
+            /// The JS `set` method bounds the copy by the length of the destination slice.
             ///
             /// # Workaround
             ///
@@ -14103,11 +14109,21 @@ macro_rules! arrays {
             ///
             /// # Safety
             ///
-            /// This function requires `dst` to point to a buffer
-            /// large enough to fit this array's contents.
+            /// This function requires `dst` to be valid for writes of the array's
+            /// length in elements as measured at the start of this call. In particular,
+            /// the caller must account for arrays that can grow before this call.
             pub unsafe fn raw_copy_to_ptr(&self, dst: *mut $ty) {
-                let slice = core::slice::from_raw_parts_mut(dst, self.length() as usize);
-                self.copy_to(slice);
+                let len = self.length() as usize;
+                unsafe { self.raw_copy_to_ptr_with_len(dst, len) };
+            }
+
+            /// Copies into exactly the caller-provided extent, even if the JS array resizes.
+            unsafe fn raw_copy_to_ptr_with_len(&self, dst: *mut $ty, len: usize) {
+                // Initialize the destination before forming a Rust slice. If the
+                // source shrinks, the part it no longer covers remains initialized.
+                let dst = unsafe { initialize_copy_destination(dst, len) };
+                let source = self.subarray(0, len as u32);
+                $name::copy_to_slice(dst, &source);
             }
 
             /// Copy the contents of this JS typed array into the destination
@@ -14123,7 +14139,8 @@ macro_rules! arrays {
             /// different than the length of the provided `dst` array.
             pub fn copy_to(&self, dst: &mut [$ty]) {
                 core::assert_eq!(self.length() as usize, dst.len());
-                $name::copy_to_slice(dst, self);
+                let source = self.subarray(0, dst.len() as u32);
+                $name::copy_to_slice(dst, &source);
             }
 
             /// Copy the contents of this JS typed array into the destination
@@ -14139,8 +14156,9 @@ macro_rules! arrays {
             /// different than the length of the provided `dst` array.
             pub fn copy_to_uninit<'dst>(&self, dst: &'dst mut [MaybeUninit<$ty>]) -> &'dst mut [$ty] {
                 core::assert_eq!(self.length() as usize, dst.len());
-                let dst = unsafe { &mut *(dst as *mut [MaybeUninit<$ty>] as *mut [$ty]) };
-                self.copy_to(dst);
+                let source = self.subarray(0, dst.len() as u32);
+                let dst = unsafe { initialize_copy_destination(dst.as_mut_ptr().cast(), dst.len()) };
+                $name::copy_to_slice(dst, &source);
                 dst
             }
 
@@ -14163,9 +14181,10 @@ macro_rules! arrays {
             pub fn to_vec(&self) -> Vec<$ty> {
                 let len = self.length() as usize;
                 let mut output = Vec::with_capacity(len);
-                // Safety: the capacity has been set
+                // SAFETY: the allocation holds at least len elements, and the copy
+                // initializes that exact extent.
                 unsafe {
-                    self.raw_copy_to_ptr(output.as_mut_ptr());
+                    self.raw_copy_to_ptr_with_len(output.as_mut_ptr(), len);
                     output.set_len(len);
                 }
                 output
@@ -14190,6 +14209,28 @@ macro_rules! arrays {
 
 
     )*);
+}
+
+// Only called with the numeric primitives used by arrays!, for which zero is valid.
+unsafe fn initialize_copy_destination<'a, T>(dst: *mut T, len: usize) -> &'a mut [T] {
+    unsafe {
+        dst.write_bytes(0, len);
+        core::slice::from_raw_parts_mut(dst, len)
+    }
+}
+
+#[cfg(test)]
+mod typed_array_copy_tests {
+    use super::*;
+
+    #[test]
+    fn copy_initializes_only_the_destination_extent() {
+        let mut output = [MaybeUninit::uninit(), MaybeUninit::new(73_u32)];
+        let initialized =
+            unsafe { initialize_copy_destination(output.as_mut_ptr().cast::<u32>(), 1) };
+        assert_eq!(initialized, [0_u32]);
+        assert_eq!(unsafe { output[1].assume_init() }, 73);
+    }
 }
 
 arrays! {

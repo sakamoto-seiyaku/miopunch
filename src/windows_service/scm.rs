@@ -313,7 +313,10 @@ fn append_durable_service_log(logs_dir: &Path, level: &str, message: &str) {
         .unwrap_or_default()
         .as_millis();
     let path = logs_dir.join(format!("service-runtime-{}.log", std::process::id()));
-    let line = format!("[ts={millis} pid={} level={level}] {message}\n", std::process::id());
+    let line = format!(
+        "[ts={millis} pid={} level={level}] {message}\n",
+        std::process::id()
+    );
     let _ = fs::create_dir_all(logs_dir)
         .and_then(|()| fs::OpenOptions::new().create(true).append(true).open(path))
         .and_then(|mut file| file.write_all(line.as_bytes()));
@@ -613,7 +616,10 @@ fn register_tray_autostart(exe_path: &Path) -> Result<(), String> {
         )
     };
     if err != NO_ERROR {
-        return Err(format!("RegCreateKeyExW({RUN_KEY}) failed: error {}", err.0));
+        return Err(format!(
+            "RegCreateKeyExW({RUN_KEY}) failed: error {}",
+            err.0
+        ));
     }
     let key = RegKeyGuard(hkey);
     let bytes: Vec<u8> = wide_cmd.iter().flat_map(|u| u.to_le_bytes()).collect();
@@ -856,9 +862,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
 
     let reporter = ServiceStatusReporter::new(status_handle);
     {
-        let mut active = ACTIVE_HANDLER
-            .lock()
-            .expect("active handler lock poisoned");
+        let mut active = ACTIVE_HANDLER.lock().expect("active handler lock poisoned");
         *active = Some(Arc::new(HandlerState {
             reporter: reporter.clone(),
             event_tx,
@@ -884,9 +888,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     reporter.report_stop_pending(5_000);
 
     {
-        let mut active = ACTIVE_HANDLER
-            .lock()
-            .expect("active handler lock poisoned");
+        let mut active = ACTIVE_HANDLER.lock().expect("active handler lock poisoned");
         *active = None;
     }
 
@@ -908,10 +910,7 @@ unsafe extern "system" fn service_ctrl_handler_ex(
     event_data: *mut c_void,
     _context: *mut c_void,
 ) -> u32 {
-    let state = ACTIVE_HANDLER
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone());
+    let state = ACTIVE_HANDLER.lock().ok().and_then(|guard| guard.clone());
     let Some(state) = state else {
         return NO_ERROR.0;
     };
@@ -1126,8 +1125,7 @@ pub fn send_sas_as_service() -> Result<(), String> {
     let result = match proc {
         Some(symbol) => {
             // SAFETY: `SendSAS` in `sas.dll` has exact signature `extern "system" fn(BOOL)`.
-            let send_sas: unsafe extern "system" fn(BOOL) =
-                unsafe { std::mem::transmute(symbol) };
+            let send_sas: unsafe extern "system" fn(BOOL) = unsafe { std::mem::transmute(symbol) };
             // SAFETY: Calling `SendSAS(FALSE)` from a LocalSystem service after verifying policy.
             unsafe {
                 send_sas(BOOL(0));
@@ -1421,8 +1419,8 @@ async fn host_service_async_main(
             cleanup_errors.push(msg);
         }
         Err(_) => {
-            let msg = "ServiceClientCoordinator did not finish NativeClient::close within 10s"
-                .to_owned();
+            let msg =
+                "ServiceClientCoordinator did not finish NativeClient::close within 10s".to_owned();
             append_durable_service_log(&logs_dir, "ERROR", &msg);
             cleanup_errors.push(msg);
         }
@@ -1549,7 +1547,8 @@ async fn execute_supervisor_commands(
                                 "generation={generation} session={session_id} CreateJobObjectW failed: {err}"
                             ),
                         );
-                        let follow_up = supervisor.record_agent_spawn_failed(generation, session_id);
+                        let follow_up =
+                            supervisor.record_agent_spawn_failed(generation, session_id);
                         queue.extend(follow_up);
                         continue;
                     }
@@ -1582,7 +1581,8 @@ async fn execute_supervisor_commands(
                             },
                         );
                         *expected_agent.lock().unwrap() = Some((generation, pid, session_id));
-                        let follow_up = supervisor.record_agent_started(generation, session_id, pid);
+                        let follow_up =
+                            supervisor.record_agent_started(generation, session_id, pid);
                         queue.extend(follow_up);
                         let exit_tx = internal_tx.clone();
                         std::thread::Builder::new()
@@ -1608,7 +1608,8 @@ async fn execute_supervisor_commands(
                                 "failed to spawn Desktop agent generation={generation} session={session_id}: {err}"
                             ),
                         );
-                        let follow_up = supervisor.record_agent_spawn_failed(generation, session_id);
+                        let follow_up =
+                            supervisor.record_agent_spawn_failed(generation, session_id);
                         queue.extend(follow_up);
                     }
                 }
@@ -1757,8 +1758,8 @@ async fn run_agent_pipe_accept_loop(
                         client,
                         &svc,
                         &cancel,
-                        WRITE_TIMEOUT,
                         HANDSHAKE_TIMEOUT,
+                        WRITE_TIMEOUT,
                         current_active_console_session,
                     )
                     .await
@@ -1884,9 +1885,8 @@ impl ServiceProcessStatus {
 pub fn query_service_process_status(service_name: &str) -> ServiceProcessStatus {
     let wide_name = encode_wide(service_name);
     // SAFETY: Read-only SCM query; returned handles are closed by ScHandleGuard.
-    let Ok(scm) =
-        unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
-            .map(ScHandleGuard)
+    let Ok(scm) = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+        .map(ScHandleGuard)
     else {
         return ServiceProcessStatus::Indeterminate;
     };
@@ -2032,7 +2032,9 @@ async fn run_user_pipe_accept_loop(
     shutdown: CancellationToken,
     user_session_cancel: Arc<Mutex<CancellationToken>>,
 ) {
-    let admission = Arc::new(tokio::sync::Semaphore::new(MAX_USER_PIPE_ACCEPT_CONCURRENCY));
+    let admission = Arc::new(tokio::sync::Semaphore::new(
+        MAX_USER_PIPE_ACCEPT_CONCURRENCY,
+    ));
     let mut active_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
     loop {
@@ -2132,7 +2134,10 @@ fn run_session_n_startup_recovery(data_dir: &Path, session_id: u32) -> ControlMe
         match crate::desktop_stream_experiment::recover_display_modes(data_dir) {
             Ok(count) => {
                 if count > 0 {
-                    info!(count, "recovered persisted host display modes in Session N agent");
+                    info!(
+                        count,
+                        "recovered persisted host display modes in Session N agent"
+                    );
                 }
                 (count, None)
             }

@@ -64,6 +64,8 @@ use crate::watchers::{UpdatesOnly, WatcherReceiver};
 #[derive(Clone, Debug)]
 pub struct AddressBook {
     pub(super) inner: Arc<RwLock<Inner>>,
+    #[cfg(feature = "supervisor")]
+    pub(super) startup_store: SqliteStore,
 }
 
 #[derive(Debug)]
@@ -72,9 +74,14 @@ pub(super) struct Inner {
 }
 
 impl AddressBook {
-    pub(crate) fn new(actor_ref: Option<ActorRef<ToAddressBookActor>>) -> Self {
+    pub(crate) fn new(
+        actor_ref: Option<ActorRef<ToAddressBookActor>>,
+        _store: SqliteStore,
+    ) -> Self {
         Self {
             inner: Arc::new(RwLock::new(Inner { actor_ref })),
+            #[cfg(feature = "supervisor")]
+            startup_store: _store,
         }
     }
 

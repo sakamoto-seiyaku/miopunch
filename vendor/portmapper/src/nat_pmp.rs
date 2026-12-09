@@ -1,6 +1,10 @@
 //! Definitions and utilities to interact with a NAT-PMP server.
 
-use std::{net::Ipv4Addr, num::NonZeroU16, time::Duration};
+use std::{
+    net::Ipv4Addr,
+    num::{NonZeroU16, NonZeroU32},
+    time::Duration,
+};
 
 use n0_error::{e, stack_error};
 use netwatch::UdpSocket;
@@ -32,7 +36,7 @@ pub struct Mapping {
     /// External address of the mapping.
     external_addr: Ipv4Addr,
     /// Allowed time for this mapping as informed by the server.
-    lifetime_seconds: u32,
+    lifetime_seconds: NonZeroU32,
 }
 
 #[allow(missing_docs)]
@@ -43,6 +47,8 @@ pub enum Error {
     UnexpectedServerResponse {},
     #[error("received 0 port from server as external port")]
     ZeroExternalPort {},
+    #[error("server returned a zero mapping lifetime")]
+    ZeroLifetime {},
     #[error(transparent)]
     Io {
         #[error(std_err)]
@@ -58,7 +64,7 @@ impl super::mapping::PortMapped for Mapping {
     }
 
     fn half_lifetime(&self) -> Duration {
-        Duration::from_secs((self.lifetime_seconds / 2).into())
+        Duration::from_secs(u64::from(self.lifetime_seconds.get())) / 2
     }
 }
 
@@ -99,6 +105,27 @@ impl Drop for PendingAllocation {
     }
 }
 
+fn mapping_response(
+    response: Response,
+    protocol: MapProtocol,
+    local_port: NonZeroU16,
+) -> Result<(u16, NonZeroU32), Error> {
+    match response {
+        Response::PortMap {
+            proto,
+            private_port,
+            external_port,
+            lifetime_seconds,
+            ..
+        } if private_port == local_port.get() && proto == protocol => {
+            let lifetime =
+                NonZeroU32::new(lifetime_seconds).ok_or_else(|| e!(Error::ZeroLifetime))?;
+            Ok((external_port, lifetime))
+        }
+        _ => Err(e!(Error::UnexpectedServerResponse)),
+    }
+}
+
 impl Mapping {
     /// Attempt to register a new mapping with the NAT-PMP server on the provided gateway.
     pub async fn new(
@@ -134,25 +161,14 @@ impl Mapping {
             })??;
         let response = Response::decode(&buffer[..read])?;
 
-        let (external_port, lifetime_seconds) = match response {
-            Response::PortMap {
-                proto: proto_rcvd,
-                epoch_time: _,
-                private_port,
-                external_port,
-                lifetime_seconds,
-            } if private_port == Into::<u16>::into(local_port) && proto == proto_rcvd => {
-                (external_port, lifetime_seconds)
-            }
-            _ => return Err(e!(Error::UnexpectedServerResponse)),
-        };
+        let (external_port, lifetime_seconds) = mapping_response(response, proto, local_port)?;
 
         let mut allocation = PendingAllocation {
             local_ip,
             local_port,
             gateway,
             protocol: proto,
-            armed: lifetime_seconds != 0,
+            armed: true,
         };
 
         let external_port = external_port
@@ -265,4 +281,47 @@ async fn probe_available_fallible(
     let response = Response::decode(&buffer[..read])?;
 
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mapping::PortMapped;
+
+    fn response(lifetime_seconds: u32) -> Response {
+        Response::PortMap {
+            proto: MapProtocol::Udp,
+            epoch_time: 0,
+            private_port: 12345,
+            external_port: 54321,
+            lifetime_seconds,
+        }
+    }
+
+    #[test]
+    fn zero_lifetime_does_not_confirm_a_mapping() {
+        let port = NonZeroU16::new(12345).unwrap();
+        let err = mapping_response(response(0), MapProtocol::Udp, port).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("server returned a zero mapping lifetime")
+        );
+    }
+
+    #[test]
+    fn one_second_lease_renews_after_half_a_second() {
+        let local_port = NonZeroU16::new(12345).unwrap();
+        let (external_port, lifetime_seconds) =
+            mapping_response(response(1), MapProtocol::Udp, local_port).unwrap();
+        let mapping = Mapping {
+            protocol: MapProtocol::Udp,
+            local_ip: Ipv4Addr::LOCALHOST,
+            local_port,
+            gateway: Ipv4Addr::LOCALHOST,
+            external_port: NonZeroU16::new(external_port).unwrap(),
+            external_addr: Ipv4Addr::new(192, 0, 2, 1),
+            lifetime_seconds,
+        };
+        assert_eq!(mapping.half_lifetime(), Duration::from_millis(500));
+    }
 }

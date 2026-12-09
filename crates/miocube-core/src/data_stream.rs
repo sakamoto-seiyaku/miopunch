@@ -20,7 +20,10 @@ pub struct DataStream {
     recv: DataReader,
 }
 
-pub struct DataWriter(Writer);
+pub struct DataWriter {
+    inner: Option<Writer>,
+    terminated: bool,
+}
 pub struct DataReader(Reader, ReadRecord);
 #[derive(Default)]
 struct ReadRecord {
@@ -35,7 +38,30 @@ enum Writer {
 }
 enum Reader {
     Quic(RecvStream),
-    Local(tokio::io::DuplexStream),
+    Local(Option<tokio::io::DuplexStream>),
+}
+
+impl Writer {
+    fn cancel(&mut self) {
+        match self {
+            Self::Quic(stream) => {
+                let _ = stream.reset(1u32.into());
+            }
+            Self::Local(stream) => {
+                drop(stream.take());
+            }
+        }
+    }
+}
+
+struct InFlightWriter(Option<Writer>);
+
+impl Drop for InFlightWriter {
+    fn drop(&mut self) {
+        if let Some(mut writer) = self.0.take() {
+            writer.cancel();
+        }
+    }
 }
 
 fn transport(error: impl std::fmt::Display) -> io::Error {
@@ -45,44 +71,48 @@ fn transport(error: impl std::fmt::Display) -> io::Error {
 impl DataStream {
     pub fn from_parts(send: SendStream, recv: RecvStream) -> Self {
         Self {
-            send: DataWriter(Writer::Quic(send)),
+            send: DataWriter {
+                inner: Some(Writer::Quic(send)),
+                terminated: false,
+            },
             recv: DataReader(Reader::Quic(recv), ReadRecord::default()),
         }
     }
 
     pub(crate) fn into_quic_parts(self) -> (SendStream, RecvStream) {
-        match (self.send.0, self.recv.0) {
-            (Writer::Quic(send), Reader::Quic(recv)) => (send, recv),
+        match (self.send.inner, self.recv.0) {
+            (Some(Writer::Quic(send)), Reader::Quic(recv)) => (send, recv),
             _ => unreachable!("a carrier control stream is QUIC-backed"),
         }
     }
 
     pub(crate) fn quic_control(&self) -> iroh::endpoint::StreamControl {
-        match &self.send.0 {
-            Writer::Quic(send) => send.control(),
-            Writer::Local(_) => unreachable!("a carrier control stream is QUIC-backed"),
+        match &self.send.inner {
+            Some(Writer::Quic(send)) => send.control(),
+            _ => unreachable!("a carrier control stream is QUIC-backed"),
         }
     }
 
     /// The application-facing record stream on a retained byte channel.
-    pub fn local(
-        capacity: usize,
-    ) -> (Self, tokio::io::DuplexStream, tokio::io::DuplexStream) {
+    pub fn local(capacity: usize) -> (Self, tokio::io::DuplexStream, tokio::io::DuplexStream) {
         let (send, read) = tokio::io::duplex(capacity);
         let (write, recv) = tokio::io::duplex(capacity);
         (
             Self {
-                send: DataWriter(Writer::Local(Some(send))),
-                recv: DataReader(Reader::Local(recv), ReadRecord::default()),
+                send: DataWriter {
+                    inner: Some(Writer::Local(Some(send))),
+                    terminated: false,
+                },
+                recv: DataReader(Reader::Local(Some(recv)), ReadRecord::default()),
             },
             read,
             write,
         )
     }
     pub(crate) fn stream_id(&self) -> Option<u64> {
-        match &self.send.0 {
-            Writer::Quic(stream) => Some(stream.id().into()),
-            Writer::Local(_) => None,
+        match &self.send.inner {
+            Some(Writer::Quic(stream)) => Some(stream.id().into()),
+            _ => None,
         }
     }
 
@@ -121,9 +151,10 @@ impl DataStream {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn wait_until_sent(&self) -> io::Result<()> {
-        match &self.send.0 {
-            Writer::Quic(stream) if stream.stopped().await.map_err(transport)?.is_some() =>
-                Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+        match &self.send.inner {
+            Some(Writer::Quic(stream)) if stream.stopped().await.map_err(transport)?.is_some() => {
+                Err(io::Error::from(io::ErrorKind::ConnectionAborted))
+            }
             _ => Ok(()),
         }
     }
@@ -180,6 +211,9 @@ impl DataWriter {
         value: &impl Serialize,
         limit: usize,
     ) -> io::Result<()> {
+        if self.terminated {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let limit = limit.min(CONTROL_LIMITED_MAX_BYTES);
         let bytes = serde_json::to_vec(value)?;
         if bytes.len() > limit {
@@ -188,7 +222,7 @@ impl DataWriter {
                 "control record too large",
             ));
         }
-        if matches!(self.0, Writer::Local(_)) {
+        if matches!(self.inner, Some(Writer::Local(_))) {
             return self.write_record_without_timeout(&bytes, limit).await;
         }
         n0_future::time::timeout(IDLE, self.write_record_without_timeout(&bytes, limit))
@@ -197,7 +231,10 @@ impl DataWriter {
     }
 
     pub async fn write_chunk(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if matches!(self.0, Writer::Local(_)) {
+        if self.terminated {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if matches!(self.inner, Some(Writer::Local(_))) {
             return self.write_chunk_without_timeout(bytes).await;
         }
         n0_future::time::timeout(IDLE, self.write_chunk_without_timeout(bytes))
@@ -213,6 +250,9 @@ impl DataWriter {
         bytes: &[u8],
         max_record: usize,
     ) -> io::Result<()> {
+        if self.terminated {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         if bytes.len() > max_record {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -222,57 +262,69 @@ impl DataWriter {
         let mut frame = Vec::with_capacity(4 + bytes.len());
         frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
         frame.extend_from_slice(bytes);
-        match &mut self.0 {
-            Writer::Quic(stream) => stream.write_all(&frame).await.map_err(Into::into),
-            Writer::Local(Some(stream)) => {
+        self.terminated = true;
+        let mut guard = InFlightWriter(self.inner.take());
+        let result = match &mut guard.0 {
+            Some(Writer::Quic(stream)) => stream.write_all(&frame).await.map_err(Into::into),
+            Some(Writer::Local(Some(stream))) => {
                 use tokio::io::AsyncWriteExt;
                 stream.write_all(&frame).await
             }
-            Writer::Local(None) => Err(io::ErrorKind::BrokenPipe.into()),
+            Some(Writer::Local(None)) | None => Err(io::ErrorKind::BrokenPipe.into()),
+        };
+        if result.is_ok() {
+            self.inner = guard.0.take();
+            self.terminated = false;
         }
+        result
     }
 
     pub fn finish(&mut self) -> io::Result<()> {
-        match &mut self.0 {
-            Writer::Quic(stream) => stream.finish().map_err(transport),
-            Writer::Local(stream) => {
-                stream.take();
+        let result = match self.inner.take() {
+            Some(Writer::Quic(mut stream)) => stream.finish().map_err(transport),
+            Some(Writer::Local(mut stream)) => {
+                drop(stream.take());
                 Ok(())
             }
-        }
+            None => Err(io::ErrorKind::BrokenPipe.into()),
+        };
+        self.terminated = true;
+        result
     }
     pub fn cancel(&mut self) {
-        match &mut self.0 {
-            Writer::Quic(stream) => {
-                let _ = stream.reset(1u32.into());
-            }
-            Writer::Local(stream) => {
-                stream.take();
-            }
+        self.terminated = true;
+        if let Some(mut writer) = self.inner.take() {
+            writer.cancel();
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn reset(&mut self, code: u32) {
-        match &mut self.0 {
-            Writer::Quic(stream) => {
-                let _ = stream.reset(code.into());
-            }
-            Writer::Local(stream) => {
-                stream.take();
+        self.terminated = true;
+        if let Some(writer) = self.inner.take() {
+            match writer {
+                Writer::Quic(mut stream) => {
+                    let _ = stream.reset(code.into());
+                }
+                Writer::Local(mut stream) => {
+                    drop(stream.take());
+                }
             }
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn write_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match &mut self.0 {
-            Writer::Quic(stream) => stream.write_all(bytes).await.map_err(Into::into),
-            Writer::Local(Some(stream)) => {
+        if self.terminated {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        match &mut self.inner {
+            Some(Writer::Quic(stream)) => stream.write_all(bytes).await.map_err(Into::into),
+            Some(Writer::Local(Some(stream))) => {
                 use tokio::io::AsyncWriteExt;
                 stream.write_all(bytes).await
             }
-            Writer::Local(None) => Err(io::ErrorKind::BrokenPipe.into()),
+            Some(Writer::Local(None)) | None => Err(io::ErrorKind::BrokenPipe.into()),
         }
     }
 }
@@ -285,10 +337,11 @@ impl Reader {
                 .await
                 .map(|n| n.unwrap_or(0))
                 .map_err(Into::into),
-            Reader::Local(stream) => {
+            Reader::Local(Some(stream)) => {
                 use tokio::io::AsyncReadExt;
                 stream.read(bytes).await
             }
+            Reader::Local(None) => Ok(0),
         }
     }
 }
@@ -315,7 +368,9 @@ impl DataReader {
         let bytes = self
             .read_record_or_end(CONTROL_BYTES)
             .await?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "application stream ended"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "application stream ended")
+            })?;
         decode_control(&bytes)
     }
 
@@ -324,16 +379,13 @@ impl DataReader {
         limit: usize,
     ) -> io::Result<T> {
         let limit = limit.min(CONTROL_LIMITED_MAX_BYTES);
-        let bytes = self
-            .read_record_or_end(limit)
-            .await?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "application stream ended"))?;
+        let bytes = self.read_record_or_end(limit).await?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "application stream ended")
+        })?;
         decode_control_limited(&bytes, limit)
     }
 
-    pub async fn read_control_or_end<T: DeserializeOwned>(
-        &mut self,
-    ) -> io::Result<Option<T>> {
+    pub async fn read_control_or_end<T: DeserializeOwned>(&mut self) -> io::Result<Option<T>> {
         let Some(bytes) = self.read_record_or_end(CONTROL_BYTES).await? else {
             return Ok(None);
         };
@@ -411,16 +463,28 @@ impl DataReader {
     }
 
     pub fn cancel(&mut self) {
-        if let Reader::Quic(stream) = &mut self.0 {
-            let _ = stream.stop(1u32.into());
+        match &mut self.0 {
+            Reader::Quic(stream) => {
+                let _ = stream.stop(1u32.into());
+            }
+            Reader::Local(stream) => {
+                drop(stream.take());
+            }
         }
+        self.1 = ReadRecord::default();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn stop(&mut self, code: u32) {
-        if let Reader::Quic(stream) = &mut self.0 {
-            let _ = stream.stop(code.into());
+        match &mut self.0 {
+            Reader::Quic(stream) => {
+                let _ = stream.stop(code.into());
+            }
+            Reader::Local(stream) => {
+                drop(stream.take());
+            }
         }
+        self.1 = ReadRecord::default();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -443,7 +507,10 @@ impl DataReader {
 
     /// Reads an exact `buf.len()` prefix; returns `Ok(false)` on clean EOF at
     /// byte 0, `Ok(true)` when filled, or `UnexpectedEof` on a truncated read.
-    #[cfg(all(any(test, feature = "miopunch-test-hooks"), not(target_arch = "wasm32")))]
+    #[cfg(all(
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pub async fn read_raw_or_eof(&mut self, buf: &mut [u8]) -> io::Result<bool> {
         let mut read = 0;
         while read < buf.len() {
@@ -464,23 +531,90 @@ impl DataReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn cancelled_partial_record_closes_the_writer() {
+        for control in [false, true] {
+            let (stream, mut outbound, _peer) = DataStream::local(5);
+            let (mut writer, _) = stream.split();
+            {
+                let writing = async {
+                    if control {
+                        writer.write_control(&"payload").await
+                    } else {
+                        writer.write_chunk(b"payload").await
+                    }
+                };
+                tokio::pin!(writing);
+                assert!(futures_util::poll!(&mut writing).is_pending());
+            }
+            let mut partial = Vec::new();
+            outbound.read_to_end(&mut partial).await.unwrap();
+            assert_eq!(partial.len(), 5);
+            assert_eq!(
+                writer.write_chunk(b"next").await.unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            assert_eq!(
+                writer.write_control(&"next").await.unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_local_reader_releases_peer_and_partial_record() {
+        let (stream, _outbound, mut peer) = DataStream::local(4);
+        let (_, mut reader) = stream.split();
+        peer.write_all(&8u32.to_be_bytes()).await.unwrap();
+        {
+            let reading = reader.read_chunk();
+            tokio::pin!(reading);
+            assert!(futures_util::poll!(&mut reading).is_pending());
+        }
+        assert_eq!(reader.1.bytes.as_ref().map(Vec::len), Some(8));
+        let writing = peer.write_all(b"12345678");
+        tokio::pin!(writing);
+        assert!(futures_util::poll!(&mut writing).is_pending());
+        reader.cancel();
+        assert!(reader.1.bytes.is_none());
+        assert_eq!(reader.1.length_read, 0);
+        assert_eq!(writing.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(reader.read_chunk_or_end().await.unwrap().is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn stopping_local_reader_releases_peer_without_dropping_reader() {
+        let (stream, _outbound, mut peer) = DataStream::local(4);
+        let (_, mut reader) = stream.split();
+        let writing = peer.write_all(b"12345678");
+        tokio::pin!(writing);
+        assert!(futures_util::poll!(&mut writing).is_pending());
+        reader.stop(3);
+        assert_eq!(writing.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(reader.read_chunk_or_end().await.unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn limited_control_carries_records_above_chunk_but_defaults_stay_bounded() {
         let big = vec!["x".repeat(CHUNK_BYTES + 1024)];
         let (mut stream, mut outbound, _peer) = DataStream::local(CONTROL_LIMITED_MAX_BYTES * 2);
         assert!(stream.write_control(&big).await.is_err());
-        assert!(stream
-            .write_control_limited(&big, CONTROL_LIMITED_MAX_BYTES + 1)
-            .await
-            .is_ok());
+        assert!(
+            stream
+                .write_control_limited(&big, CONTROL_LIMITED_MAX_BYTES + 1)
+                .await
+                .is_ok()
+        );
         let too_big = vec!["x".repeat(CONTROL_LIMITED_MAX_BYTES)];
-        assert!(stream
-            .write_control_limited(&too_big, usize::MAX)
-            .await
-            .is_err());
-        use tokio::io::AsyncReadExt;
+        assert!(
+            stream
+                .write_control_limited(&too_big, usize::MAX)
+                .await
+                .is_err()
+        );
         let mut len = [0u8; 4];
         outbound.read_exact(&mut len).await.unwrap();
         let mut body = vec![0; u32::from_be_bytes(len) as usize];
@@ -526,13 +660,10 @@ mod tests {
         let (stream, _outbound, mut peer) = DataStream::local(64);
         let (_, mut reader) = stream.split();
         peer.write_all(&header).await.unwrap();
-        let err = tokio::time::timeout(
-            Duration::from_millis(200),
-            reader.read_control::<String>(),
-        )
-        .await
-        .expect("read_control must reject oversized length header without waiting for payload")
-        .unwrap_err();
+        let err = tokio::time::timeout(Duration::from_millis(200), reader.read_control::<String>())
+            .await
+            .expect("read_control must reject oversized length header without waiting for payload")
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         let (stream, _outbound, mut peer) = DataStream::local(64);
@@ -543,7 +674,9 @@ mod tests {
             reader.read_control_or_end::<String>(),
         )
         .await
-        .expect("read_control_or_end must reject oversized length header without waiting for payload")
+        .expect(
+            "read_control_or_end must reject oversized length header without waiting for payload",
+        )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }

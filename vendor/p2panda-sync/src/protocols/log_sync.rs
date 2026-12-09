@@ -19,6 +19,7 @@ use tracing::{Instrument, debug, trace};
 
 use crate::api::{LogEntry, log_heights, log_ranges};
 use crate::dedup::{DEFAULT_BUFFER_CAPACITY, DeduplicationBuffer};
+use crate::protocols::PendingSend;
 use crate::traits::Protocol;
 
 /// Sync session life-cycle states.
@@ -28,22 +29,12 @@ enum State<L> {
     #[default]
     Start,
 
-    /// Calculate local log heights and send Have message to remote.
-    SendHave,
+    /// Exchange log heights and calculate the operation diff.
+    ExchangeHave,
 
-    /// Receive have message from remote and calculate operation diff.
-    ReceiveHave { local: LogHeights<VerifyingKey, L> },
-
-    /// Send PreSync message to remote or Done if we have nothing to send.
-    SendPreSync {
+    /// Exchange PreSync metrics or Done where there are no operations to send.
+    ExchangePreSync {
         remote_needs: LogRanges<VerifyingKey, L>,
-    },
-
-    /// Receive PreSync message from remote or Done if they have nothing to send.
-    ReceivePreSyncOrDone {
-        remote_needs: LogRanges<VerifyingKey, L>,
-        outbound_operations: u32,
-        outbound_bytes: u32,
     },
 
     /// Enter sync loop where we exchange operations with the remote, moves onto next state when
@@ -51,6 +42,8 @@ enum State<L> {
     Sync {
         remote_needs: LogRanges<VerifyingKey, L>,
         metrics: LogSyncMetrics,
+        done_sent: bool,
+        done_received: bool,
     },
 
     /// Announce on the event stream that the sync session successfully completed.
@@ -106,64 +99,50 @@ where
         sink: &mut (impl Sink<Self::Message, Error = impl Debug> + Unpin),
         stream: &mut (impl Stream<Item = Result<Self::Message, impl Debug>> + Unpin),
     ) -> Result<Self::Output, Self::Error> {
-        let mut sync_done_received = false;
-        let mut sync_done_sent = false;
         let mut dedup = DeduplicationBuffer::new(self.buffer_capacity);
         let state_machine_span = tracing::error_span!("log-sync");
 
         let metrics = loop {
             match self.state {
                 State::Start => {
-                    self.state = State::SendHave;
+                    self.state = State::ExchangeHave;
                     trace!(parent: &state_machine_span, state = ?self.state, "Updated state");
                 }
-                State::SendHave => {
-                    let span = tracing::error_span!(parent: &state_machine_span, "send-have");
+                State::ExchangeHave => {
+                    let span = tracing::error_span!(parent: &state_machine_span, "exchange-have");
                     let local = log_heights(&self.store, &self.logs)
                         .instrument(span.clone())
                         .await
                         .map_err(|err| LogSyncError::LogStore(format!("{err}")))?;
 
-                    sink.send(LogSyncMessage::<L>::Have(local.clone()))
-                        .instrument(span.clone())
-                        .await
-                        .inspect_err(|error| debug!(parent: &span, ?error, "Failed to send LogSyncMessage::Have"))
-                        .map_err(|err| LogSyncError::MessageSink(format!("{err:?}")))?;
+                    let (_, remote) = tokio::try_join!(
+                        send_message(sink, LogSyncMessage::Have(local.clone()))
+                            .instrument(span.clone()),
+                        async {
+                            match receive_message(stream).await? {
+                                LogSyncMessage::Have(remote) => Ok(remote),
+                                message => {
+                                    Err(LogSyncError::UnexpectedMessage(message.to_string()))
+                                }
+                            }
+                        }
+                        .instrument(span.clone()),
+                    )?;
 
-                    self.state = State::ReceiveHave { local };
+                    self.state = State::ExchangePreSync {
+                        remote_needs: compare_logs(&local, &remote),
+                    };
                     trace!(parent: &state_machine_span, state = ?self.state, "Updated state");
                 }
-                State::ReceiveHave { local } => {
-                    let span = tracing::error_span!(parent: &state_machine_span, "receive-have");
-                    let Some(message) = stream.next().instrument(span.clone()).await else {
-                        debug!(parent: &span, "Stream unexpectedly closed");
-                        return Err(LogSyncError::UnexpectedStreamClosure);
-                    };
-                    let message = message
-                        .inspect_err(
-                            |error| debug!(parent: &span, ?error, "Message stream errored"),
-                        )
-                        .map_err(|err| LogSyncError::MessageStream(format!("{err:?}")))?;
-
-                    let LogSyncMessage::Have(remote) = message else {
-                        debug!(parent: &span, ?message, "Unexpected message type");
-                        return Err(LogSyncError::UnexpectedMessage(message.to_string()));
-                    };
-
-                    let remote_needs = compare_logs(&local, &remote);
-
-                    self.state = State::SendPreSync { remote_needs };
-                    trace!(parent: &state_machine_span, state = ?self.state, "Updated state");
-                }
-                State::SendPreSync { remote_needs } => {
+                State::ExchangePreSync { remote_needs } => {
                     let span = tracing::error_span!(
                         parent: &state_machine_span,
-                        "send-pre-sync",
+                        "exchange-pre-sync",
                         total_operations = tracing::field::Empty,
                         total_bytes = tracing::field::Empty
                     );
-                    let mut outbound_operations = 0;
-                    let mut outbound_bytes = 0;
+                    let mut outbound_operations = 0_u32;
+                    let mut outbound_bytes = 0_u64;
                     for (verifying_key, log_range) in remote_needs.iter() {
                         for (log_id, (after, until)) in log_range.iter() {
                             if let Some((inner_outbound_operations, inner_outbound_bytes)) = self
@@ -176,8 +155,10 @@ where
                                 )
                                 .map_err(|err| LogSyncError::OperationStore(format!("{err}")))?
                             {
-                                outbound_operations += inner_outbound_operations;
-                                outbound_bytes += inner_outbound_bytes;
+                                outbound_operations =
+                                    outbound_operations.saturating_add(inner_outbound_operations);
+                                outbound_bytes =
+                                    outbound_bytes.saturating_add(u64::from(inner_outbound_bytes));
                             };
                         }
                     }
@@ -185,74 +166,30 @@ where
                     span.record("total_operations", outbound_operations);
                     span.record("total_bytes", outbound_bytes);
 
-                    let message = if outbound_bytes > 0 {
-                        LogSyncMessage::PreSync {
-                            total_operations: outbound_operations,
-                            total_bytes: outbound_bytes,
+                    // Keep the existing wire and public metrics types.
+                    let message = pre_sync_message(outbound_operations, outbound_bytes);
+                    let done_sent = matches!(message, LogSyncMessage::Done);
+                    let outbound_bytes = u32::try_from(outbound_bytes).unwrap_or(u32::MAX);
+
+                    let (_, inbound) = tokio::try_join!(
+                        send_message(sink, message).instrument(span.clone()),
+                        async {
+                            match receive_message(stream).await? {
+                                LogSyncMessage::PreSync {
+                                    total_operations,
+                                    total_bytes,
+                                } => Ok(Some((total_operations, total_bytes))),
+                                LogSyncMessage::Done => Ok(None),
+                                message => {
+                                    Err(LogSyncError::UnexpectedMessage(message.to_string()))
+                                }
+                            }
                         }
-                    } else {
-                        sync_done_sent = true;
-                        LogSyncMessage::Done
-                    };
-
-                    sink.send(message)
-                        .instrument(span.clone())
-                        .await
-                        .inspect_err(|error| debug!(parent: &span, ?error, "Failed to send LogSyncMessage::PreSync"))
-                        .map_err(|err| LogSyncError::MessageSink(format!("{err:?}")))?;
-
-                    self.state = State::ReceivePreSyncOrDone {
-                        remote_needs,
-                        outbound_operations,
-                        outbound_bytes,
-                    };
-                    trace!(parent: &state_machine_span, state = ?self.state, "Updated state");
-                }
-                State::ReceivePreSyncOrDone {
-                    remote_needs,
-                    outbound_operations,
-                    outbound_bytes,
-                } => {
-                    let span = tracing::error_span!(
-                        parent: &state_machine_span,
-                        "receive-pre-sync-or-done",
-                        outbound_operations,
-                        outbound_bytes,
-                        local_ops = tracing::field::Empty,
-                        remote_ops = tracing::field::Empty,
-                        local_bytes = tracing::field::Empty,
-                        remote_bytes = tracing::field::Empty,
-
-                    );
-                    let Some(message) = stream.next().instrument(span.clone()).await else {
-                        debug!(parent: &span, "Stream closed unexpectedly");
-                        return Err(LogSyncError::UnexpectedStreamClosure);
-                    };
-                    let entered = span.enter();
-                    let message = message
-                        .inspect_err(|error| debug!(?error, "Log sync error"))
-                        .map_err(|err| LogSyncError::MessageStream(format!("{err:?}")))?;
-
-                    let (inbound_operations, inbound_bytes) = match message {
-                        LogSyncMessage::PreSync {
-                            total_operations,
-                            total_bytes,
-                        } => (total_operations, total_bytes),
-                        LogSyncMessage::Done => {
-                            sync_done_received = true;
-                            (0, 0)
-                        }
-                        message => {
-                            debug!(?message, "Unexpected message type");
-                            return Err(LogSyncError::UnexpectedMessage(message.to_string()));
-                        }
-                    };
-
-                    span.record("local_ops", outbound_operations);
-                    span.record("remote_ops", inbound_operations);
-                    span.record("local_bytes", outbound_bytes);
-                    span.record("remote_bytes", inbound_bytes);
-                    debug!("sync metrics exchanged");
+                        .instrument(span.clone()),
+                    )?;
+                    let (inbound_operations, inbound_bytes) = inbound.unwrap_or_default();
+                    let done_received = inbound.is_none();
+                    debug!(parent: &span, inbound_operations, inbound_bytes, "sync metrics exchanged");
 
                     let metrics = LogSyncMetrics {
                         outbound_operations,
@@ -274,41 +211,40 @@ where
                         )
                         .await
                         .inspect_err(|error| {
-                            debug!(?error, "Failed to send LogSyncEvent::MetricsExchanged")
+                            debug!(parent: &span, ?error, "Failed to send LogSyncEvent::MetricsExchanged")
                         })
                         .map_err(|_| LogSyncError::BroadcastSend)?;
 
                     self.state = State::Sync {
                         remote_needs,
                         metrics,
+                        done_sent,
+                        done_received,
                     };
-                    drop(entered);
                     trace!(parent: &state_machine_span, state = ?self.state, "Updated state");
                 }
                 State::Sync {
                     remote_needs,
                     mut metrics,
+                    mut done_sent,
+                    mut done_received,
                 } => {
                     let span = tracing::error_span!(parent: &state_machine_span, "sync");
                     let mut operations = log_ranges(&self.store, remote_needs);
 
-                    // We perform a loop awaiting futures on both the receiving and sending
-                    // stream. This means that processing of both streams is done concurrently.
+                    // Keep at most one outbound frame pending and poll the read side even
+                    // when the transport cannot flush the write side.
+                    let mut outbound = PendingSend::new();
                     loop {
                         select! {
-                            Some(message) = stream.next().instrument(span.clone()), if !sync_done_received => {
-                                let message =
-                                    message
-                                    .inspect_err(|error| debug!(parent: &span, ?error, "Log sync error"))
-                                    .map_err(|err| LogSyncError::MessageStream(format!("{err:?}")))?;
+                            message = receive_message(stream).instrument(span.clone()), if !done_received => {
+                                let message = message?;
 
                                 match message {
                                     LogSyncMessage::Operation((header, body)) => {
-                                        metrics.received_bytes += {
-                                            header.len()
-                                                + body.as_ref().map(|bytes| bytes.len()).unwrap_or_default()
-                                        } as u32;
-                                        metrics.received_operations += 1;
+                                        let bytes = payload_size(header.len(), body.as_ref().map_or(0, |bytes| bytes.len()));
+                                        metrics.received_bytes = metrics.received_bytes.saturating_add(bytes);
+                                        metrics.received_operations = metrics.received_operations.saturating_add(1);
 
                                         let header = Header::<E>::decode(&header)?;
                                         let body = body.map(|ref bytes| Body::from_bytes(bytes));
@@ -348,62 +284,51 @@ where
                                     }
                                     LogSyncMessage::Done => {
                                         trace!(parent: &span, "received done message");
-                                        sync_done_received = true;
+                                        done_received = true;
                                     }
                                     message => {
                                         return Err(LogSyncError::UnexpectedMessage(message.to_string()));
                                     }
                                 }
                             },
-                            result = operations.next().instrument(span.clone()), if !sync_done_sent => {
+                            result = outbound.flush(sink).instrument(span.clone()), if outbound.is_pending() => {
+                                match result.map_err(|err| LogSyncError::MessageSink(format!("{err:?}")))? {
+                                    Some(bytes) => {
+                                        metrics.sent_bytes = metrics.sent_bytes.saturating_add(bytes);
+                                        metrics.sent_operations = metrics.sent_operations.saturating_add(1);
+                                    }
+                                    None => done_sent = true,
+                                }
+                            },
+                            result = operations.next().instrument(span.clone()), if !done_sent && !outbound.is_pending() => {
                                 let Some(result) = result else {
-                                    trace!(
-                                        parent: &span,
-                                        "send sync done message",
-                                    );
-                                    sink.send(LogSyncMessage::Done)
-                                        .instrument(span.clone())
-                                        .await
-                                        .inspect_err(|error| debug!(parent: &span, ?error, "Failed to send LogSyncMessage::Done"))
-                                        .map_err(|err| LogSyncError::MessageSink(format!("{err:?}")))?;
-                                    sync_done_sent = true;
+                                    trace!(parent: &span, "send sync done message");
+                                    outbound.queue(LogSyncMessage::Done, None);
                                     continue;
                                 };
 
                                 let LogEntry { entry: operation, bytes: header_bytes, .. } = result.map_err(|err| LogSyncError::LogStore(format!("{err}")))?;
 
                                 let header = operation.header;
-                                let body = operation.body;
+                                let body = operation.body.map(|body| body.to_bytes());
                                 let hash = operation.hash;
-                                let author = header.verifying_key;
-
-                                metrics.sent_bytes += (header_bytes.len()
-                                    + body.as_ref().map_or(0, |body| body.as_bytes().len())) as u32;
-                                metrics.sent_operations += 1;
+                                let bytes = payload_size(header_bytes.len(), body.as_ref().map_or(0, |bytes| bytes.len()));
 
                                 trace!(
                                     parent: &span,
-                                    verifying_key = %author.fmt_short(),
+                                    verifying_key = %header.verifying_key.fmt_short(),
                                     seq_num = header.seq_num,
                                     id = %hash.fmt_short(),
-                                    sent_ops = metrics.sent_operations,
-                                    sent_bytes = metrics.sent_bytes,
-                                    "send operation",
+                                    "queue operation",
                                 );
 
-                                sink.send(LogSyncMessage::Operation((header_bytes, body.as_ref().map(|body|
-                                    body.to_bytes()))))
-                                    .instrument(span.clone())
-                                    .await
-                                    .inspect_err(|error| debug!(parent: &span, ?error, "Failed to send operation"))
-                                    .map_err(|err| LogSyncError::MessageSink(format!("{err:?}")))?;
-
                                 dedup.insert(hash);
+                                outbound.queue(LogSyncMessage::Operation((header_bytes, body)), Some(bytes));
                             },
                             else => {
                                 trace!(parent: &span, "sync session gracefully closed");
                                 break;
-                        }
+                            }
                         }
                     }
                     self.state = State::End { metrics };
@@ -418,6 +343,40 @@ where
 
         Ok((dedup, metrics))
     }
+}
+
+fn pre_sync_message<L: LogId>(total_operations: u32, total_bytes: u64) -> LogSyncMessage<L> {
+    if total_operations == 0 {
+        LogSyncMessage::Done
+    } else {
+        LogSyncMessage::PreSync {
+            total_operations,
+            total_bytes: u32::try_from(total_bytes).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+async fn send_message<L: LogId>(
+    sink: &mut (impl Sink<LogSyncMessage<L>, Error = impl Debug> + Unpin),
+    message: LogSyncMessage<L>,
+) -> Result<(), LogSyncError> {
+    sink.send(message)
+        .await
+        .map_err(|err| LogSyncError::MessageSink(format!("{err:?}")))
+}
+
+async fn receive_message<L: LogId>(
+    stream: &mut (impl Stream<Item = Result<LogSyncMessage<L>, impl Debug>> + Unpin),
+) -> Result<LogSyncMessage<L>, LogSyncError> {
+    stream
+        .next()
+        .await
+        .ok_or(LogSyncError::UnexpectedStreamClosure)?
+        .map_err(|err| LogSyncError::MessageStream(format!("{err:?}")))
+}
+
+fn payload_size(header: usize, body: usize) -> u32 {
+    u32::try_from(header.saturating_add(body)).unwrap_or(u32::MAX)
 }
 
 /// Protocol messages.
@@ -532,15 +491,53 @@ mod tests {
     use std::collections::BTreeMap;
 
     use futures_channel::mpsc;
-    use futures_util::StreamExt;
+    use futures_util::{Sink, SinkExt, Stream, StreamExt};
     use p2panda_core::test_utils::setup_logging;
     use p2panda_core::{Body, Hash};
     use p2panda_store::operations::OperationStore;
     use p2panda_store::{SqliteStore, tx_unwrap};
+    use tokio::sync::oneshot;
+    use tokio::time::{Duration, timeout};
 
     use crate::protocols::log_sync::{LogSyncError, LogSyncEvent, Logs, Operation};
-    use crate::test_utils::{Peer, TestLogId, TestLogSyncMessage, run_protocol, run_protocol_uni};
+    use crate::test_utils::{Peer, TestLogId, TestLogSyncMessage, run_protocol_uni};
     use crate::traits::Protocol;
+
+    #[test]
+    fn pre_sync_keeps_operations_when_bytes_are_zero_or_exceed_the_wire_range() {
+        for (total_bytes, wire_bytes) in [(0, 0), (u64::from(u32::MAX) + 1, u32::MAX)] {
+            assert_eq!(
+                super::pre_sync_message::<TestLogId>(1, total_bytes),
+                TestLogSyncMessage::PreSync {
+                    total_operations: 1,
+                    total_bytes: wire_bytes
+                }
+            );
+        }
+        assert_eq!(
+            super::pre_sync_message::<TestLogId>(0, 0),
+            TestLogSyncMessage::Done
+        );
+    }
+
+    // A flush cannot finish until the remote stream consumes the frame.
+    fn rendezvous_channel() -> (
+        impl Sink<TestLogSyncMessage, Error = oneshot::error::RecvError> + Unpin,
+        impl Stream<Item = Result<TestLogSyncMessage, ()>> + Unpin,
+    ) {
+        let (tx, rx) = mpsc::channel::<(TestLogSyncMessage, oneshot::Sender<()>)>(1);
+        let sink = futures_util::sink::unfold(tx, |mut tx, message| async move {
+            let (ack, done) = oneshot::channel();
+            tx.send((message, ack)).await.unwrap();
+            done.await?;
+            Ok(tx)
+        });
+        let stream = rx.map(|(message, ack)| {
+            ack.send(()).unwrap();
+            Ok(message)
+        });
+        (Box::pin(sink), stream)
+    }
 
     #[tokio::test]
     #[test_log::test]
@@ -698,8 +695,17 @@ mod tests {
         let (a_session, mut peer_a_event_rx) = peer_a.log_sync_protocol(&logs);
         let (b_session, mut peer_b_event_rx) = peer_b.log_sync_protocol(&logs);
 
-        let ((_, local_metrics), (_, remote_metrics)) =
-            run_protocol(a_session, b_session).await.unwrap();
+        let (mut a_to_b, mut b_inbound) = rendezvous_channel();
+        let (mut b_to_a, mut a_inbound) = rendezvous_channel();
+        let ((_, local_metrics), (_, remote_metrics)) = timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                a_session.run(&mut a_to_b, &mut a_inbound),
+                b_session.run(&mut b_to_a, &mut b_inbound),
+            )
+        })
+        .await
+        .expect("both sides must make progress under write backpressure")
+        .unwrap();
 
         std::assert_matches!(
             peer_a_event_rx.recv().await.unwrap(),

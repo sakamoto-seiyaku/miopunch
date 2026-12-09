@@ -1,9 +1,14 @@
 //! Real native sockets behind the existing identity, admission and service ACL.
 use crate::{
-    business_channel::{BusinessChannel, ChannelContext, ChannelClass, ChannelError, OpenBusy, OpenOutcomeUnknown, RecoveryExpired},
+    business_channel::{
+        BusinessChannel, ChannelClass, ChannelContext, ChannelError, OpenBusy, OpenOutcomeUnknown,
+        RecoveryExpired,
+    },
     channel_stream::{ChannelStream, MemberPair, unavailable_replacement},
     data_stream::DataStream,
-    forwarding::{self, ChannelOrigin, ChannelReady, ChannelRequest, MemberTcpOpen, Protocol, TcpMode},
+    forwarding::{
+        self, ChannelOrigin, ChannelReady, ChannelRequest, MemberTcpOpen, Protocol, TcpMode,
+    },
     native_client::{ClientError, NativeClient, allocate_service_handle},
     native_member_services::{MemberService, ServiceTransport},
     service_policy::ServiceAccess,
@@ -13,6 +18,7 @@ use p2panda_core::VerifyingKey;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -21,6 +27,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     task::{JoinHandle, JoinSet},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -57,6 +64,12 @@ struct Listener {
     join: JoinHandle<()>,
     counters: Arc<Mutex<ListenerCounters>>,
 }
+impl Listener {
+    fn active(&self) -> bool {
+        !self.cancel.is_cancelled() && !self.join.is_finished()
+    }
+}
+
 #[derive(Default, serde::Serialize)]
 struct ListenerCounters {
     accepted: u64,
@@ -102,6 +115,23 @@ struct State {
     channels: BTreeMap<String, ChannelAttachment>,
     closed: bool,
 }
+
+impl State {
+    fn can_start_listener(&self, peer: VerifyingKey, protocol: Protocol) -> bool {
+        !self.closed
+            && self
+                .listeners
+                .values()
+                .filter(|listener| listener.active())
+                .count()
+                < MAX_LISTENERS
+            && self
+                .access
+                .as_ref()
+                .is_some_and(|access| forwarding::peer_permitted(access, peer, protocol))
+    }
+}
+
 const MAX_OPEN_HANDSHAKES: usize = MAX_FLOWS * 2;
 
 #[derive(Default)]
@@ -179,15 +209,17 @@ impl Drop for ReceiverOwner {
             .receivers
             .remove(&self.id);
         if let Some(receiver) = receiver {
-            receiver
-                .connection
-                .end(b"forward receiver ended");
+            receiver.connection.end(b"forward receiver ended");
         }
         self.runtime.joined.notify_waiters();
     }
 }
 impl NativeForwarding {
-    pub fn new(gate: crate::admission_gate::AdmissionGate, policy: forwarding::ChannelPolicy, handles: Arc<std::sync::atomic::AtomicU64>) -> Result<Arc<Self>, std::io::Error> {
+    pub fn new(
+        gate: crate::admission_gate::AdmissionGate,
+        policy: forwarding::ChannelPolicy,
+        handles: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<Arc<Self>, std::io::Error> {
         Ok(Arc::new(Self {
             handles,
             channel_budget: ChannelContext::new(policy)?,
@@ -480,7 +512,11 @@ impl NativeForwarding {
             return Err("forward unavailable or denied".into());
         }
         if state.flows.len() >= MAX_FLOWS {
-            return Err(if provider { OpenBusy.into() } else { "local forward capacity reached".into() });
+            return Err(if provider {
+                OpenBusy.into()
+            } else {
+                "local forward capacity reached".into()
+            });
         }
         let id = allocate_service_handle(&self.handles)?;
         state.flows.insert(id, flow);
@@ -519,9 +555,7 @@ impl NativeForwarding {
         }
         for receiver in state.receivers.values() {
             receiver.cancel.cancel();
-            receiver
-                .connection
-                .abort(0, b"forward receiver stopped");
+            receiver.connection.abort(0, b"forward receiver stopped");
         }
     }
     pub async fn close(&self) -> Result<(), ClientError> {
@@ -574,7 +608,7 @@ impl NativeForwarding {
             "flows":state.flows.iter().map(|(id,flow)|json!({"id":id.to_string(),"protocol":flow.protocol,"peer":flow.peer,
                 "target":flow.target,"provider":flow.provider,"channel":flow.channel,"dropped_datagrams":flow.dropped_datagrams,"transport":flow.connection.as_ref().map(ServiceTransport::status)})).collect::<Vec<_>>(),
             "listeners":state.listeners.iter().map(|(id,l)|json!({"id":id.to_string(),"protocol":l.protocol,"peer":l.peer,
-                "target":l.target,"listen":l.listen,"running":!l.join.is_finished() && !l.cancel.is_cancelled(),
+                "target":l.target,"listen":l.listen,"running":l.active(),
                 "counters":*l.counters.lock().unwrap()})).collect::<Vec<_>>()})
     }
     pub(crate) fn provider_enabled(&self, protocol: Protocol) -> bool {
@@ -650,12 +684,19 @@ impl NativeForwarding {
             let mut state = self.state.lock().unwrap();
             if !state.access.as_ref().is_some_and(|access| {
                 Self::provides(&state, access, peer, Protocol::Tcp)
-                    && state.scopes.get(&Protocol::Tcp).is_some_and(|targets| targets.contains(&target))
+                    && state
+                        .scopes
+                        .get(&Protocol::Tcp)
+                        .is_some_and(|targets| targets.contains(&target))
             }) {
                 return Ok(ChannelOpen::Decline(ChannelReady::Rejected));
             }
             if let Some(retained) = state.channels.get_mut(&request.id) {
-                if retained.peer != peer || retained.target != target || retained.mode != open.mode || retained.origin != request.origin {
+                if retained.peer != peer
+                    || retained.target != target
+                    || retained.mode != open.mode
+                    || retained.origin != request.origin
+                {
                     return Err("business channel identity mismatch".into());
                 }
                 if request.generation <= retained.generation {
@@ -670,20 +711,44 @@ impl NativeForwarding {
                 });
             }
         }
-        let member = transport.member_connection().ok_or("member channel required")?;
+        let member = transport
+            .member_connection()
+            .ok_or("member channel required")?;
         let data_stream = transport.flow_id().1.ok_or("member stream required")?;
-        if request.resume || request.origin != MemberPair::origin(&member, MemberService::TcpChannel, data_stream)? {
+        if request.resume
+            || request.origin
+                != MemberPair::origin(&member, MemberService::TcpChannel, data_stream)?
+        {
             return Ok(ChannelOpen::Decline(ChannelReady::OpenOutcomeUnknown));
         }
-        let owner = self.claim(peer, Protocol::Tcp, target, true, receiver.cancel.child_token())?;
+        let owner = self.claim(
+            peer,
+            Protocol::Tcp,
+            target,
+            true,
+            receiver.cancel.child_token(),
+        )?;
         let (incoming, replacements) = tokio::sync::mpsc::channel(1);
         let (connected, outcome) = tokio::sync::watch::channel(false);
         let mut state = self.state.lock().unwrap();
         state.flows.get_mut(&owner.id).unwrap().channel = Some(request.id.clone());
-        state.channels.insert(request.id.clone(), ChannelAttachment {
-            origin: request.origin.clone(), peer, target, mode: open.mode, incoming, connected: outcome, generation: request.generation,
-        });
-        Ok(ChannelOpen::New { owner, replacements, connected })
+        state.channels.insert(
+            request.id.clone(),
+            ChannelAttachment {
+                origin: request.origin.clone(),
+                peer,
+                target,
+                mode: open.mode,
+                incoming,
+                connected: outcome,
+                generation: request.generation,
+            },
+        );
+        Ok(ChannelOpen::New {
+            owner,
+            replacements,
+            connected,
+        })
     }
 
     async fn serve_channel(
@@ -694,45 +759,53 @@ impl NativeForwarding {
         peer: VerifyingKey,
         open: MemberTcpOpen,
     ) -> Result<(), ClientError> {
-        let reservation = self.reserve_channel(receiver, peer, &open, &transport).await;
+        let reservation = self
+            .reserve_channel(receiver, peer, &open, &transport)
+            .await;
         let target = open.target;
         let (owner, mut replacements, connected) = match reservation {
             Err(error) => {
-                let ready = if error.is::<OpenBusy>() { ChannelReady::Busy } else { ChannelReady::Rejected };
+                let ready = if error.is::<OpenBusy>() {
+                    ChannelReady::Busy
+                } else {
+                    ChannelReady::Rejected
+                };
                 stream.finish_open(ready).await?;
                 return Err(error);
             }
             Ok(reserv) => match reserv {
-            ChannelOpen::New {
-                owner,
-                replacements,
-                connected,
-            } => (owner, replacements, connected),
-            ChannelOpen::Replace(slot) => {
-                slot.send((transport, stream));
-                return Ok(());
-            }
-            ChannelOpen::Duplicate(mut connected) => {
-                let available = tokio::time::timeout(Duration::from_secs(10), async {
-                    while !*connected.borrow_and_update() {
-                        if connected.changed().await.is_err() {
-                            return false;
+                ChannelOpen::New {
+                    owner,
+                    replacements,
+                    connected,
+                } => (owner, replacements, connected),
+                ChannelOpen::Replace(slot) => {
+                    slot.send((transport, stream));
+                    return Ok(());
+                }
+                ChannelOpen::Duplicate(mut connected) => {
+                    let available = tokio::time::timeout(Duration::from_secs(10), async {
+                        while !*connected.borrow_and_update() {
+                            if connected.changed().await.is_err() {
+                                return false;
+                            }
                         }
-                    }
-                    true
-                })
-                .await?;
-                stream.finish_open(if available {
-                    ChannelReady::Connected { attached: false }
-                } else {
-                    ChannelReady::Ended
-                }).await?;
-                return Ok(());
-            }
-            ChannelOpen::Decline(ready) => {
-                stream.finish_open(ready).await?;
-                return Ok(());
-            }
+                        true
+                    })
+                    .await?;
+                    stream
+                        .finish_open(if available {
+                            ChannelReady::Connected { attached: false }
+                        } else {
+                            ChannelReady::Ended
+                        })
+                        .await?;
+                    return Ok(());
+                }
+                ChannelOpen::Decline(ready) => {
+                    stream.finish_open(ready).await?;
+                    return Ok(());
+                }
             },
         };
         self.attach(&owner, transport.clone())?;
@@ -793,10 +866,20 @@ impl NativeForwarding {
         }
     }
 
-    fn outgoing_channel(&self, owner: &FlowOwner, request: &ChannelRequest) -> Result<BusinessChannel, ClientError> {
-        self.state.lock().unwrap().flows.get_mut(&owner.id).ok_or("forward ended")?
+    fn outgoing_channel(
+        &self,
+        owner: &FlowOwner,
+        request: &ChannelRequest,
+    ) -> Result<BusinessChannel, ClientError> {
+        self.state
+            .lock()
+            .unwrap()
+            .flows
+            .get_mut(&owner.id)
+            .ok_or("forward ended")?
             .channel = Some(request.id.clone());
-        let mut channel = BusinessChannel::new(self.channel_budget.clone(), ChannelClass::Forwarding);
+        let mut channel =
+            BusinessChannel::new(self.channel_budget.clone(), ChannelClass::Forwarding);
         #[cfg(feature = "nat-lab-test-hooks")]
         channel.set_test_hooks(self.channel_hooks.clone());
         Ok(channel)
@@ -812,18 +895,19 @@ impl NativeForwarding {
         mode: TcpMode,
         owner: &FlowOwner,
     ) -> Result<(), ClientError> {
-        channel.carry_tcp(target, mode, transport, stream, request, |at, previous| {
-            let address = address.clone();
-            async move {
-                let (next, stream, request) = resources.reconnect_channel(
-                    address, MemberService::TcpChannel, at, &previous,
-                ).await?;
-                self.attach(owner, next.clone())?;
-                Ok((next, stream, request))
-            }
-        }).await
+        channel
+            .carry_tcp(target, mode, transport, stream, request, |at, previous| {
+                let address = address.clone();
+                async move {
+                    let (next, stream, request) = resources
+                        .reconnect_channel(address, MemberService::TcpChannel, at, &previous)
+                        .await?;
+                    self.attach(owner, next.clone())?;
+                    Ok((next, stream, request))
+                }
+            })
+            .await
     }
-
 }
 
 fn wildcard(target: SocketAddr) -> SocketAddr {
@@ -890,15 +974,51 @@ async fn receive_udp_datagram(
     }
 }
 
-async fn udp_bridge(socket: UdpSocket, stream: DataStream, owner: &FlowOwner) -> Result<(), ClientError> {
+struct UdpActivity(tokio::sync::watch::Sender<Instant>);
+
+impl UdpActivity {
+    fn new(now: Instant) -> Self {
+        Self(tokio::sync::watch::channel(now).0)
+    }
+
+    fn record(&self, now: Instant) {
+        self.0.send_replace(now);
+    }
+
+    fn deadline(&self) -> Instant {
+        *self.0.borrow() + IDLE
+    }
+
+    async fn wait_for_idle(&self) {
+        loop {
+            let deadline = self.deadline();
+            if Instant::now() >= deadline {
+                return;
+            }
+            // Activity can only move the deadline later. Recheck when the old
+            // deadline fires, without waking the timer for every datagram.
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+}
+
+async fn udp_bridge(
+    socket: UdpSocket,
+    stream: DataStream,
+    owner: &FlowOwner,
+) -> Result<(), ClientError> {
     let (mut write, mut read) = stream.split();
+    let activity = UdpActivity::new(Instant::now());
     let upload = async {
         loop {
-            let bytes = read.read_chunk().await?;
+            let bytes = read.read_chunk_without_timeout().await?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "application stream ended")
+            })?;
             if bytes.len() > forwarding::MAX_DATAGRAM {
                 return Err("UDP datagram too large".into());
             }
-            tokio::time::timeout(IDLE, socket.send(&bytes)).await??;
+            socket.send(&bytes).await?;
+            activity.record(Instant::now());
         }
         #[allow(unreachable_code)]
         Ok::<_, ClientError>(())
@@ -906,17 +1026,21 @@ async fn udp_bridge(socket: UdpSocket, stream: DataStream, owner: &FlowOwner) ->
     let download = async {
         let mut bytes = vec![0u8; UDP_RECEIVE_BYTES];
         loop {
-            let Some((count, _)) = tokio::time::timeout(IDLE, receive_udp_datagram(&socket, &mut bytes)).await?? else {
+            let Some((count, _)) = receive_udp_datagram(&socket, &mut bytes).await? else {
                 owner.datagram_dropped();
                 continue;
             };
             write.write_chunk(&bytes[..count]).await?;
+            activity.record(Instant::now());
         }
         #[allow(unreachable_code)]
         Ok::<_, ClientError>(())
     };
-    tokio::try_join!(upload, download)?;
-    Ok(())
+    tokio::select! {
+        biased;
+        _ = activity.wait_for_idle() => Ok(()),
+        result = async { tokio::try_join!(upload, download).map(|_| ()) } => result,
+    }
 }
 
 async fn udp_consumer(
@@ -927,26 +1051,35 @@ async fn udp_consumer(
     stream: DataStream,
 ) -> Result<(), ClientError> {
     let (mut write, mut read) = stream.split();
+    let activity = UdpActivity::new(Instant::now());
     let upload = async {
         write.write_chunk(&first).await?;
-        while let Some(bytes) = tokio::time::timeout(IDLE, pending.recv()).await? {
+        activity.record(Instant::now());
+        while let Some(bytes) = pending.recv().await {
             write.write_chunk(&bytes).await?;
+            activity.record(Instant::now());
         }
         Ok::<_, ClientError>(())
     };
     let download = async {
         loop {
-            let bytes = read.read_chunk().await?;
+            let bytes = read.read_chunk_without_timeout().await?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "application stream ended")
+            })?;
             if bytes.len() > forwarding::MAX_DATAGRAM {
                 return Err("UDP datagram too large".into());
             }
-            tokio::time::timeout(IDLE, socket.send_to(&bytes, source)).await??;
+            socket.send_to(&bytes, source).await?;
+            activity.record(Instant::now());
         }
         #[allow(unreachable_code)]
         Ok::<_, ClientError>(())
     };
-    tokio::try_join!(upload, download)?;
-    Ok(())
+    tokio::select! {
+        biased;
+        _ = activity.wait_for_idle() => Ok(()),
+        result = async { tokio::try_join!(upload, download).map(|_| ()) } => result,
+    }
 }
 
 impl NativeClient {
@@ -954,20 +1087,35 @@ impl NativeClient {
     #[cfg(feature = "nat-lab-test-hooks")]
     #[doc(hidden)]
     pub fn test_forwarding_target_send_buffer(&self, bytes: usize) {
-        self.runtime().forwarding.target_send_buffer.store(bytes, std::sync::atomic::Ordering::Relaxed);
+        self.runtime()
+            .forwarding
+            .target_send_buffer
+            .store(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(feature = "nat-lab-test-hooks")]
     #[doc(hidden)]
     pub fn test_forwarding_target_write_waits(&self) -> u64 {
-        self.runtime().forwarding.channel_hooks.write_waits.load(std::sync::atomic::Ordering::Relaxed)
+        self.runtime()
+            .forwarding
+            .channel_hooks
+            .write_waits
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_pause_forward_ready(&self, paused: bool) {
         let client_runtime = self.runtime();
-        client_runtime.forwarding.ready_hook.paused.store(paused, std::sync::atomic::Ordering::SeqCst);
-        client_runtime.forwarding.ready_hook.changed.notify_waiters();
+        client_runtime
+            .forwarding
+            .ready_hook
+            .paused
+            .store(paused, std::sync::atomic::Ordering::SeqCst);
+        client_runtime
+            .forwarding
+            .ready_hook
+            .changed
+            .notify_waiters();
     }
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_channel_buffers(&self) -> Value {
@@ -978,15 +1126,27 @@ impl NativeClient {
     pub fn test_pause_channel_progress(&self, paused: bool) -> u64 {
         let client_runtime = self.runtime();
         use std::sync::atomic::Ordering;
-        client_runtime.forwarding.channel_hooks.paused.store(paused, Ordering::SeqCst);
+        client_runtime
+            .forwarding
+            .channel_hooks
+            .paused
+            .store(paused, Ordering::SeqCst);
         client_runtime.forwarding.channel_budget.notify();
-        client_runtime.forwarding.channel_hooks.suppressed.load(Ordering::SeqCst)
+        client_runtime
+            .forwarding
+            .channel_hooks
+            .suppressed
+            .load(Ordering::SeqCst)
     }
 
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_pause_forward_reconciliation(&self, paused: bool) {
         let runtime = self.runtime();
-        runtime.forwarding.channel_hooks.reconciliation_paused.store(paused, std::sync::atomic::Ordering::SeqCst);
+        runtime
+            .forwarding
+            .channel_hooks
+            .reconciliation_paused
+            .store(paused, std::sync::atomic::Ordering::SeqCst);
         runtime.forwarding.channel_budget.notify();
     }
 
@@ -995,7 +1155,10 @@ impl NativeClient {
         use std::sync::atomic::Ordering::SeqCst;
         let runtime = self.runtime();
         let hooks = &runtime.forwarding.channel_hooks;
-        (hooks.reconciliation_snapshots.load(SeqCst), hooks.recovery_windows.load(SeqCst))
+        (
+            hooks.reconciliation_snapshots.load(SeqCst),
+            hooks.recovery_windows.load(SeqCst),
+        )
     }
 
     #[cfg(feature = "nat-lab-test-hooks")]
@@ -1003,7 +1166,9 @@ impl NativeClient {
         let Ok(id) = id.parse() else { return false };
         let runtime = self.runtime();
         let state = runtime.forwarding.state.lock().unwrap();
-        state.flows.get(&id)
+        state
+            .flows
+            .get(&id)
             .and_then(|flow| flow.connection.as_ref())
             .is_some_and(ServiceTransport::test_interrupt_channel_control)
     }
@@ -1011,14 +1176,24 @@ impl NativeClient {
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_limit_channel_delivery(&self, bytes: u64) {
         let client_runtime = self.runtime();
-        client_runtime.forwarding.channel_hooks.delivery_limit.store(bytes, std::sync::atomic::Ordering::SeqCst);
+        client_runtime
+            .forwarding
+            .channel_hooks
+            .delivery_limit
+            .store(bytes, std::sync::atomic::Ordering::SeqCst);
         client_runtime.forwarding.channel_budget.notify();
     }
 
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_forget_forward_open(&self, id: &str) {
         let client_runtime = self.runtime();
-        client_runtime.forwarding.state.lock().unwrap().channels.remove(id);
+        client_runtime
+            .forwarding
+            .state
+            .lock()
+            .unwrap()
+            .channels
+            .remove(id);
     }
 
     /// One bounded request/response, using the same provider and wire as the
@@ -1037,9 +1212,13 @@ impl NativeClient {
             return Err("forward exchange too large".into());
         }
         let peer = VerifyingKey::from_bytes(address.id.as_bytes())?;
-        let owner =
-            client_runtime.forwarding
-                .claim(peer, protocol, target, false, CancellationToken::new())?;
+        let owner = client_runtime.forwarding.claim(
+            peer,
+            protocol,
+            target,
+            false,
+            CancellationToken::new(),
+        )?;
         tokio::select! {
             biased;
             _ = owner.cancel.cancelled() => Err("forward stopped".into()),
@@ -1119,13 +1298,15 @@ impl NativeClient {
         if let Some(change) = access.declaration_change(protocol.service(), true, true) {
             services.apply(&node, &client_runtime.files, change).await?;
         }
-        client_runtime.forwarding
+        client_runtime
+            .forwarding
             .state
             .lock()
             .unwrap()
             .scopes
             .insert(protocol, targets.into_iter().collect());
-        client_runtime.forwarding
+        client_runtime
+            .forwarding
             .enforce_access(&services.access(&node).await?);
         client_runtime.forwarding.join_retired(protocol).await?;
         Ok(client_runtime.forwarding.status())
@@ -1133,7 +1314,8 @@ impl NativeClient {
     pub async fn disable_forwarding(&self, protocol: Protocol) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
         let _setup = client_runtime.forwarding.setup.lock().await;
-        client_runtime.forwarding
+        client_runtime
+            .forwarding
             .state
             .lock()
             .unwrap()
@@ -1184,13 +1366,7 @@ impl NativeClient {
         let peer = VerifyingKey::from_bytes(address.id.as_bytes())?;
         {
             let state = client_runtime.forwarding.state.lock().unwrap();
-            if state.closed
-                || state.listeners.len() >= MAX_LISTENERS
-                || !state
-                    .access
-                    .as_ref()
-                    .is_some_and(|a| forwarding::peer_permitted(a, peer, protocol))
-            {
+            if !state.can_start_listener(peer, protocol) {
                 return Err("forward unavailable or denied".into());
             }
         }
@@ -1205,6 +1381,11 @@ impl NativeClient {
         let child_cancel = cancel.clone();
         let counters = Arc::new(Mutex::new(ListenerCounters::default()));
         let worker_counters = counters.clone();
+        let mut state = client_runtime.forwarding.state.lock().unwrap();
+        if !state.can_start_listener(peer, protocol) {
+            return Err("forward unavailable or denied".into());
+        }
+        let id = allocate_service_handle(&client_runtime.forwarding.handles)?;
         let join = tokio::spawn(async move {
             let mut tasks = JoinSet::new();
             let mut udp_peers = BTreeMap::<SocketAddr, tokio::sync::mpsc::Sender<Vec<u8>>>::new();
@@ -1303,8 +1484,6 @@ impl NativeClient {
             child_cancel.cancel();
             while tasks.join_next().await.is_some() {}
         });
-        let mut state = client_runtime.forwarding.state.lock().unwrap();
-        let id = allocate_service_handle(&client_runtime.forwarding.handles)?;
         state.listeners.insert(
             id,
             Listener {
@@ -1348,5 +1527,45 @@ impl BoundSocket {
                 Ok(Input::Udp(s.clone(), peer, payload))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_idle_deadline_moves_after_activity_in_either_direction() {
+        let start = Instant::now();
+        let activity = UdpActivity::new(start);
+        assert_eq!(activity.deadline(), start + IDLE);
+        let upload = start + Duration::from_secs(30);
+        activity.record(upload);
+        assert_eq!(activity.deadline(), upload + IDLE);
+        let download = start + Duration::from_secs(75);
+        assert!(download < activity.deadline());
+        activity.record(download);
+        assert_eq!(activity.deadline(), download + IDLE);
+    }
+
+    #[tokio::test]
+    async fn listener_activity_excludes_cancelled_and_finished_workers() {
+        let mut listener = Listener {
+            peer: VerifyingKey::from_bytes(iroh::SecretKey::generate().public().as_bytes())
+                .unwrap(),
+            protocol: Protocol::Udp,
+            target: "127.0.0.1:1234".parse().unwrap(),
+            listen: "127.0.0.1:1235".parse().unwrap(),
+            cancel: CancellationToken::new(),
+            join: tokio::spawn(std::future::pending()),
+            counters: Arc::new(Mutex::new(ListenerCounters::default())),
+        };
+        assert!(listener.active());
+        listener.cancel.cancel();
+        assert!(!listener.active());
+        listener.join.abort();
+        let _ = (&mut listener.join).await;
+        listener.cancel = CancellationToken::new();
+        assert!(!listener.active());
     }
 }

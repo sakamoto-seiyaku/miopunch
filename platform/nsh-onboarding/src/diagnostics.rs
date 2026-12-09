@@ -1,17 +1,19 @@
+#[cfg(any(test, feature = "host-runtime"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nsh_base::theme;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 use nsh_core::element::when;
 use nsh_core::{
     element::{self, AnyElement},
     prelude::*,
 };
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 use crate::shell_path;
 use crate::{Ui, control, node};
 
+#[cfg(any(test, feature = "host-runtime"))]
 static NEXT_ERROR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -20,10 +22,12 @@ pub(crate) struct DiagnosticError {
     pub(crate) text: String,
 }
 
+#[cfg(any(test, feature = "host-runtime"))]
 pub(crate) fn next_error_seq() -> u64 {
     NEXT_ERROR_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
+#[cfg(any(test, feature = "host-runtime"))]
 pub(crate) fn record_error(raw: impl AsRef<str>) -> Option<DiagnosticError> {
     let text = sanitize_diagnostic_text(raw.as_ref());
     if text.is_empty() {
@@ -38,6 +42,7 @@ pub(crate) fn record_error(raw: impl AsRef<str>) -> Option<DiagnosticError> {
 /// Keeps the existing sequence number when an unchanged error persists across
 /// periodic refreshes, allocates a newer sequence when a new/changed error
 /// appears, and clears to `None` when the error resolves.
+#[cfg(any(test, feature = "host-runtime"))]
 pub(crate) fn sync_error(
     prev: Option<&DiagnosticError>,
     raw: Option<String>,
@@ -68,7 +73,7 @@ pub(crate) struct ServiceDiagnostic {
     pub(crate) error: Option<DiagnosticError>,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PeerDiagnostic {
     pub(crate) label: String,
@@ -80,7 +85,7 @@ pub(crate) struct PeerDiagnostic {
     pub(crate) ping_note: String,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 impl PeerDiagnostic {
     pub(crate) fn compact_connected(&self) -> String {
         format!(
@@ -115,7 +120,7 @@ pub(crate) struct LinkDiagnostic {
 }
 
 impl LinkDiagnostic {
-    #[cfg(not(any(windows, test)))]
+    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
     fn fallback(total_peers: usize) -> Self {
         Self {
             link_line: format!("链路：会话 0/{total_peers} · 当前无连接 · 未就绪"),
@@ -139,9 +144,9 @@ pub(crate) struct Summary {
 
 impl Summary {
     pub(crate) fn from_snapshot(state: &node::Snapshot) -> Self {
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         let links = state.links.diagnostic(&state.devices);
-        #[cfg(not(any(windows, test)))]
+        #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
         let links = LinkDiagnostic::fallback(state.devices.iter().filter(|device| !device.own).count());
 
         let mut services = Vec::new();
@@ -150,7 +155,7 @@ impl Summary {
             errors.push(error);
         }
 
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         {
             let files = state.files.diagnostic();
             services.push(files.slot);
@@ -159,7 +164,7 @@ impl Summary {
             }
         }
 
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         {
             let desktop_input = state.desktop_input.diagnostic();
             services.push(desktop_input.slot);
@@ -168,7 +173,7 @@ impl Summary {
             }
         }
 
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         {
             let stream = state.desktop_stream.diagnostic();
             services.push(stream.slot);
@@ -699,7 +704,7 @@ pub(crate) fn strip(ui: Ui) -> AnyElement {
             ui.message.set("已复制诊断摘要（不含敏感信息）。".into());
         }));
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
     {
         let has_log = computed(move || ui.state.with(|state| state.links.has_log()));
         header = header.child(when(

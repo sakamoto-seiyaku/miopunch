@@ -199,10 +199,15 @@ impl RemoteStateActor {
                         .upgrade()
                         .filter(|conn| conn.close_reason().is_none())
                     {
-                        if let Some((id, _)) = state.paths.iter().find(|(_, path)| matches!(&path.address, transports::FourTuple::Custom { remote: actual, .. } if actual == &remote)) {
-                            if let Some(path) = conn.path(*id) { let _ = path.ping(); }
-                            Ok(())
-                        } else { Err("qualified data path not established on original connection") }
+                        state.paths.iter()
+                            .filter(|(_, path)| matches!(
+                                &path.address,
+                                transports::FourTuple::Custom { remote: actual, .. } if actual == &remote
+                            ))
+                            .filter_map(|(id, _)| conn.path(*id))
+                            .find(|path| path.ping().is_ok() && path.status().is_ok())
+                            .map(|_| ())
+                            .ok_or("qualified data path not established on original connection")
                     } else {
                         Err("original connection closed")
                     }
@@ -1431,10 +1436,16 @@ impl State {
                 Ok(if owned {
                     conn.path(path_id).map(|path| {
                         let lease = Arc::new(());
-                        let mut leases = conn_state.candidate_leases.lock().expect("candidate leases");
+                        let mut leases = conn_state
+                            .candidate_leases
+                            .lock()
+                            .expect("candidate leases");
                         leases.retain(|_, lease| lease.strong_count() > 0);
                         leases.insert(path_id, Arc::downgrade(&lease));
-                        crate::endpoint::DataCandidatePath { path: Some(path), _lease: lease }
+                        crate::endpoint::DataCandidatePath {
+                            path: Some(path),
+                            _lease: lease,
+                        }
                     })
                 } else {
                     None
@@ -2583,12 +2594,14 @@ impl RemoteStateActor {
         tx.send(path_state_receiver).ok();
     }
 
-    /// Handles [`RemoteStateMessage::NetworkChange`].
+    /// Applies a coalesced network change to the live connections.
     pub(super) fn handle_msg_network_change(
         &mut self,
         is_major: bool,
         families: [bool; 2],
-        unaffected_ips: Option<Arc<std::collections::HashSet<std::net::IpAddr>>>,
+        #[cfg_attr(wasm_browser, allow(unused_variables))] unaffected_ips: Option<
+            Arc<std::collections::HashSet<std::net::IpAddr>>,
+        >,
     ) {
         // Ping all the paths so loss-detection starts ASAP.
         for conn in self.connections.values() {
@@ -2635,7 +2648,12 @@ impl RemoteStateActor {
                                 unaffected_ips.as_deref(),
                             );
                             #[cfg(wasm_browser)]
-                            let affected = true;
+                            let affected = !matches!(
+                                crate::socket::mapped_addrs::MultipathMappedAddr::from(
+                                    path.remote()
+                                ),
+                                crate::socket::mapped_addrs::MultipathMappedAddr::Relay(_)
+                            );
                             if affected {
                                 member.network_changed_at.insert(id, now);
                                 affected_paths.insert(id);
@@ -2695,12 +2713,6 @@ impl RemoteStateActor {
         conn_id: ConnId,
         event: Result<NoqPathEvent, noq::Lagged>,
     ) {
-        let Ok(event) = event else {
-            warn!("missed a PathEvent, RemoteStateActor lagging");
-            // TODO: Is it possible to recover using the sync APIs to figure out what the
-            //    state of the connection and it's paths are?
-            return;
-        };
         let Some(conn_state) = self.connections.get_mut(&conn_id) else {
             trace!("event for removed connection");
             return;
@@ -2709,87 +2721,27 @@ impl RemoteStateActor {
             trace!("event for closed connection");
             return;
         };
+        let Ok(event) = event else {
+            warn!("missed path events; reconciling live connection paths");
+            self.reconcile_path_events(conn_id, &conn);
+            return;
+        };
         trace!("path event");
         match event {
-            NoqPathEvent::Established { id: path_id, .. } => {
-                let Some(path) = conn.path(path_id) else {
-                    trace!("path open event for unknown path");
-                    return;
-                };
-
-                let binding = self
-                    .state
-                    .register_and_configure_path(conn_id, conn_state, &path);
-                if std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()
-                    && let Some(binding) = &binding
-                    && matches!(binding.remote(), transports::Addr::Ip(addr) if addr.ip().to_canonical().is_ipv6())
+            NoqPathEvent::Established { id, .. } => {
+                if let Some(path) = conn.path(id)
+                    && Self::register_established_path(&mut self.state, conn_id, conn_state, &path)
                 {
-                    eprintln!(
-                        "PEER_IPV6 actor-path-established stable_id={} purpose={:?} path_id={path_id} binding={binding:?}",
-                        conn_id.0, conn_state.purpose,
-                    );
+                    self.select_path();
+                    self.update_member_udp(conn_id, false);
                 }
-                let member_return_path = binding
-                    .as_ref()
-                    .is_some_and(|binding| conn_state.is_native_member_path(binding));
-                if let (Some(member), Some(binding)) = (&mut conn_state.member_paths, binding) {
-                    if member_return_path {
-                        // Keep the new carrier's qualification ACKs on its own binding.
-                        // Either side can release when its new path becomes Available.
-                        if let Ok(probe) = path.start_return_path_probe() {
-                            let interval = self
-                                .state
-                                .reevaluation_interval
-                                .unwrap_or(MEMBER_REEVALUATION_INTERVAL);
-                            let budget = new_path_probe_budget(
-                                binding.is_ip(),
-                                interval,
-                                path.stats().probe_timeout,
-                            );
-                            member
-                                .new_path_probes
-                                .insert(path_id, (Instant::now() + budget, probe));
-                        }
-                    } else {
-                        let _ = path.ping();
-                    }
-                }
-                self.select_path();
-                self.update_member_udp(conn_id, false);
             }
             NoqPathEvent::Abandoned { id, reason, .. } => {
-                if let Some(member) = &mut conn_state.member_paths {
-                    for (path_id, network) in conn
-                        .network_paths()
-                        .into_iter()
-                        .filter(|(path_id, _)| *path_id == id)
-                    {
-                        let _ = path_id;
-                        if let Some(binding) = self.state.mapped_addrs.to_transport_tuple(&network)
-                            && let transports::Addr::Ip(remote) = binding.remote()
-                        {
-                            member.response_deadlines.remove(&remote);
-                        }
-                    }
-                }
-                // Remove abandoned path from the conn state.
-                let Some(network_path) = conn_state.remove_path(&id, &conn) else {
+                let Some(network_path) = Self::remove_tracked_path(conn_state, id, &conn) else {
                     debug!(%id, "path not in path_id_map");
                     return;
                 };
-
-                // We track all known remote addresses for the peer in `State::paths`. The
-                // paths are tracked by remote address only (we ignore the local
-                // IP). Therefore, we mark a remote addr as abandoned in the remote-global
-                // state only once no connections have any path to that remote addr.
-                if !conn_state
-                    .paths
-                    .values()
-                    .any(|tuple| tuple.remote() == network_path.remote())
-                {
-                    self.state.paths.abandoned_path(&network_path.remote());
-                }
-                self.notify_abandoned_custom_if_unused(&network_path.remote());
+                self.mark_remote_path_unused(&network_path.remote());
 
                 event!(
                     target: "iroh::_events::path::abandoned",
@@ -2801,35 +2753,25 @@ impl RemoteStateActor {
                     ?reason
                 );
 
-                // If the remote closed our selected path, select a new one.
                 self.select_path();
                 self.update_member_udp(conn_id, false);
             }
             NoqPathEvent::Discarded { id, path_stats, .. } => {
                 trace!(%id, ?path_stats, "path discarded");
                 #[cfg(not(wasm_browser))]
-                {
-                    let network_paths = conn.network_paths();
-                    let live_bindings = network_paths
-                        .into_iter()
-                        .filter_map(|(_, path)| {
-                            path.local_socket_id()
-                                .map(transports::LocalSocketId::from_noq)
-                        })
-                        .collect::<BTreeSet<_>>();
-                    conn_state.udp_sockets.retain(|socket| {
-                        !socket.has_used_path() || live_bindings.contains(&socket.id)
-                    });
-                }
+                Self::release_discarded_sockets(conn_state, &conn.network_paths());
             }
             NoqPathEvent::ReturnConfirmed { .. } => {
                 self.select_path();
                 self.update_member_udp(conn_id, false);
             }
             NoqPathEvent::RemoteStatus { id, status, .. } => {
-                conn_state.record_remote_status(id, status);
-                if conn_state.member_paths.is_some() {
-                    self.select_path();
+                // After a lag the remaining events can predate our live snapshot.
+                if conn.path(id).and_then(|path| path.remote_status()) == Some(status) {
+                    conn_state.record_remote_status(id, status);
+                    if conn_state.member_paths.is_some() {
+                        self.select_path();
+                    }
                 }
             }
             NoqPathEvent::ObservedAddr { .. } => {
@@ -2843,6 +2785,158 @@ impl RemoteStateActor {
                 panic!("Unhandled path event: {event:?}");
             }
         }
+    }
+
+    fn register_established_path(
+        state: &mut State,
+        conn_id: ConnId,
+        conn_state: &mut ConnectionState,
+        path: &noq::Path,
+    ) -> bool {
+        let path_id = path.id();
+        if conn_state.paths.contains_key(&path_id) {
+            return false;
+        }
+        let binding = state.register_and_configure_path(conn_id, conn_state, path);
+        if std::env::var_os("MIOPUNCH_TRACE_PEER_IPV6").is_some()
+            && let Some(binding) = &binding
+            && matches!(binding.remote(), transports::Addr::Ip(addr) if addr.ip().to_canonical().is_ipv6())
+        {
+            eprintln!(
+                "PEER_IPV6 actor-path-established stable_id={} purpose={:?} path_id={path_id} binding={binding:?}",
+                conn_id.0, conn_state.purpose,
+            );
+        }
+        let member_return_path = binding
+            .as_ref()
+            .is_some_and(|binding| conn_state.is_native_member_path(binding));
+        if let (Some(member), Some(binding)) = (&mut conn_state.member_paths, binding) {
+            if member_return_path {
+                // Keep the new carrier's qualification ACKs on its own binding.
+                // Either side can release when its new path becomes Available.
+                if let Ok(probe) = path.start_return_path_probe() {
+                    let interval = state
+                        .reevaluation_interval
+                        .unwrap_or(MEMBER_REEVALUATION_INTERVAL);
+                    let budget = new_path_probe_budget(
+                        binding.is_ip(),
+                        interval,
+                        path.stats().probe_timeout,
+                    );
+                    member
+                        .new_path_probes
+                        .insert(path_id, (Instant::now() + budget, probe));
+                }
+            } else {
+                let _ = path.ping();
+            }
+        }
+        conn_state.paths.contains_key(&path_id)
+    }
+
+    fn remove_tracked_path(
+        conn_state: &mut ConnectionState,
+        id: PathId,
+        conn: &noq::Connection,
+    ) -> Option<transports::PathBinding> {
+        let binding = conn_state.remove_path(&id, conn)?;
+        if let Some(member) = &mut conn_state.member_paths
+            && let transports::Addr::Ip(remote) = binding.remote()
+        {
+            member.response_deadlines.remove(&remote);
+        }
+        Some(binding)
+    }
+
+    fn mark_remote_path_unused(&mut self, remote: &transports::Addr) {
+        if !self
+            .connections
+            .values()
+            .any(|state| state.paths.values().any(|tuple| tuple.remote() == *remote))
+        {
+            self.state.paths.abandoned_path(remote);
+            self.notify_abandoned_custom_if_unused(remote);
+        }
+    }
+
+    fn reconcile_path_events(&mut self, conn_id: ConnId, conn: &noq::Connection) {
+        let Some(conn_state) = self.connections.get_mut(&conn_id) else {
+            return;
+        };
+        let network_paths = conn.network_paths();
+        let unavailable = conn_state
+            .paths
+            .keys()
+            .copied()
+            .filter(|id| conn.path(*id).is_none())
+            .collect::<Vec<_>>();
+        let mut abandoned = Vec::new();
+        for id in unavailable {
+            if let Some(binding) = Self::remove_tracked_path(conn_state, id, conn) {
+                let remote = binding.remote();
+                if !abandoned.contains(&remote) {
+                    abandoned.push(remote);
+                }
+            }
+        }
+        for &(id, binding) in &network_paths {
+            let Some(path) = conn.path(id) else {
+                continue;
+            };
+            if !conn_state.paths.contains_key(&id) {
+                // network_paths also includes paths still opening. A fresh
+                // confirmation can be queued only for a validated live binding.
+                if path
+                    .start_confirmation(
+                        binding,
+                        new_path_probe_budget(
+                            self.state
+                                .mapped_addrs
+                                .to_transport_tuple(&binding)
+                                .is_some_and(|binding| binding.is_ip()),
+                            self.state
+                                .reevaluation_interval
+                                .unwrap_or(MEMBER_REEVALUATION_INTERVAL),
+                            path.stats().probe_timeout,
+                        ),
+                    )
+                    .is_ok()
+                {
+                    Self::register_established_path(&mut self.state, conn_id, conn_state, &path);
+                }
+            } else if let Some(status) = path.remote_status()
+                && conn_state.remote_path_status.get(&id).map(|(old, _)| *old) != Some(status)
+            {
+                conn_state.record_remote_status(id, status);
+            }
+        }
+
+        #[cfg(not(wasm_browser))]
+        Self::release_discarded_sockets(conn_state, &network_paths);
+        for remote in abandoned {
+            self.mark_remote_path_unused(&remote);
+        }
+        // ReturnConfirmed can also be one of the missed events.
+        self.select_path();
+        self.update_member_udp(conn_id, false);
+    }
+
+    #[cfg(not(wasm_browser))]
+    fn release_discarded_sockets(
+        conn_state: &mut ConnectionState,
+        network_paths: &[(PathId, noq_proto::FourTuple)],
+    ) {
+        // Draining paths still own their physical binding until discarded.
+        let live_bindings = network_paths
+            .iter()
+            .filter_map(|(_, path)| {
+                path.local_socket_id()
+                    .map(transports::LocalSocketId::from_noq)
+            })
+            .collect::<BTreeSet<_>>();
+        conn_state
+            .udp_sockets
+            .retain(|socket| !socket.has_used_path() || live_bindings.contains(&socket.id));
     }
 
     /// Selects the preferred path by invoking the configured [`PathSelector`].
@@ -3000,8 +3094,12 @@ impl RemoteStateActor {
                 if conn.side().is_client()
                     && (close_secondary_ip || close_idle_direct_custom)
                     && !keep_member_path
-                    && !conn_state.candidate_leases.lock().expect("candidate leases")
-                        .get(path_id).is_some_and(|lease| lease.strong_count() > 0)
+                    && !conn_state
+                        .candidate_leases
+                        .lock()
+                        .expect("candidate leases")
+                        .get(path_id)
+                        .is_some_and(|lease| lease.strong_count() > 0)
                     && handoff != Some(*path_id)
                     && !conn_state
                         .suspect_paths

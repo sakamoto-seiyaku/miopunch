@@ -55,6 +55,15 @@ async fn read(exchange: &ControlExchange) -> io::Result<Frame> {
     serde_json::from_slice(&exchange.recv_message(FORMAT).await?).map_err(io::Error::other)
 }
 
+fn merge_candidates(current: &mut EndpointAddr, incoming: EndpointAddr) {
+    for address in incoming.addrs {
+        if current.addrs.len() >= MAX_ROUND_CANDIDATES {
+            break;
+        }
+        current.addrs.insert(address);
+    }
+}
+
 pub async fn exchange<E: RecoveryEndpoint + ?Sized, C: AuthenticatedControl + ?Sized>(
     endpoint: &E,
     original: &Connection,
@@ -69,7 +78,9 @@ pub async fn exchange<E: RecoveryEndpoint + ?Sized, C: AuthenticatedControl + ?S
     if first.id != original.remote_id() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let (updates, receiver) = tokio::sync::watch::channel(first);
+    let mut initial = EndpointAddr::new(first.id);
+    merge_candidates(&mut initial, first);
+    let (updates, receiver) = tokio::sync::watch::channel(initial);
     let send = async {
         let send_candidates = async {
             for batch in offers(&offer)? {
@@ -101,7 +112,7 @@ pub async fn exchange<E: RecoveryEndpoint + ?Sized, C: AuthenticatedControl + ?S
                     if batch.id != original.remote_id() || batch.addrs.len() > MAX_CANDIDATES {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
-                    updates.send_modify(|current| current.addrs.extend(batch.addrs));
+                    updates.send_modify(|current| merge_candidates(current, batch));
                 }
                 Frame::Ready(confirmation) => {
                     if !confirmation.fresh_ack
@@ -125,14 +136,17 @@ pub async fn exchange<E: RecoveryEndpoint + ?Sized, C: AuthenticatedControl + ?S
     if !matches!(read(exchange).await?, Frame::Committed) {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    // Peer COMMITTED ends the private contact's protocol role. Its owner can
-    // now close C, while the original's authorization and path proof remain live.
+    // Both sides confirm stream closure before retaining the validated path.
+    check_original(original)?;
+    if !permits(&path.address) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    futures_util::try_join!(exchange.finish_send_confirmed(), exchange.recv_finished())?;
     check_original(original)?;
     if !permits(&path.address) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     path.retain_candidate()?;
-    let _ = futures_util::join!(exchange.finish_send_confirmed(), exchange.recv_finished());
     Ok(ConnectionPathRecovery {
         stable_id: original.stable_id(),
         path: path.address,
@@ -141,4 +155,21 @@ pub async fn exchange<E: RecoveryEndpoint + ?Sized, C: AuthenticatedControl + ?S
         control_stable_id: control.stable_id(),
         peer_confirmed: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_updates_are_deduplicated_and_bounded() {
+        let id = iroh::SecretKey::generate().public();
+        let mut current = EndpointAddr::new(id);
+        for port in 1..=MAX_ROUND_CANDIDATES + 10 {
+            let address = TransportAddr::Ip(format!("127.0.0.1:{port}").parse().unwrap());
+            let batch = EndpointAddr::new(id).with_addrs([address.clone(), address]);
+            merge_candidates(&mut current, batch);
+        }
+        assert_eq!(current.addrs.len(), MAX_ROUND_CANDIDATES);
+    }
 }

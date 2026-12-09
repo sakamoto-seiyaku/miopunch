@@ -15,6 +15,64 @@ GIB = 1024 ** 3
 DEFAULT_KEEP_RUNS = 3
 
 
+def directory_is_active(path):
+    try:
+        marker = (path / ".active").open("rb")
+    except FileNotFoundError:
+        return False
+    with marker:
+        try:
+            fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def create_active_directory(path, collection, stack, *, mode=0o777):
+    """Create an output and hold its top-level rotation slot; caller holds the collection lock."""
+    path.mkdir(parents=True, mode=mode, exist_ok=False)
+    slot = collection / path.relative_to(collection).parts[0]
+    marker = stack.enter_context((slot / ".active").open("a"))
+    fcntl.flock(marker, fcntl.LOCK_SH)
+
+
+def create_artifact_directory(path, stack, *, store=STORE, mode=0o777):
+    path, store = Path(path).resolve(), Path(store).resolve()
+    for name, lock_name in (("runs", ".pin.lock"), ("receipts", ".receipts.lock")):
+        collection = store / name
+        if collection in path.parents:
+            store.mkdir(parents=True, exist_ok=True)
+            with (store / lock_name).open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                create_active_directory(path, collection, stack, mode=mode)
+            return
+    path.mkdir(parents=True, mode=mode, exist_ok=False)
+
+
+def artifact_bytes(store):
+    """Count allocated blocks once per inode across the whole artifact tree."""
+    used, seen = 0, set()
+    pending = [Path(store)]
+    while pending:
+        path = pending.pop()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            # A concurrent receipt rotation may have removed it.
+            continue
+        key = info.st_dev, info.st_ino
+        if key in seen:
+            continue
+        used += info.st_blocks * 512
+        seen.add(key)
+        if stat.S_ISDIR(info.st_mode):
+            try:
+                pending.extend(path.iterdir())
+            except FileNotFoundError:
+                continue
+    return used
+
+
 def prune_runs_unlocked(store=STORE, keep_runs=DEFAULT_KEEP_RUNS, preserve=None):
     """Keep at most keep_runs newest non-empty run dirs under store/runs and GC unlinked sha256 blobs."""
     store = Path(store)
@@ -34,9 +92,9 @@ def prune_runs_unlocked(store=STORE, keep_runs=DEFAULT_KEEP_RUNS, preserve=None)
         for entry in runs_dir.iterdir():
             if not entry.is_dir():
                 continue
-            if preserve_run is not None and entry == preserve_run:
+            if entry == preserve_run or directory_is_active(entry):
                 continue
-            has_files = any(p.is_file() for p in entry.rglob("*"))
+            has_files = any(p.name != ".active" and p.is_file() for p in entry.rglob("*"))
             if has_files:
                 non_empty.append((entry.stat().st_mtime, entry))
             else:
@@ -114,7 +172,7 @@ def pin_artifact(source, destination, *, store=STORE, min_free=10 * GIB, max_byt
             free = shutil.disk_usage(store).free
             if free - before.st_size < min_free:
                 raise RuntimeError("artifact pin would leave less than the minimum free space")
-            stored = sum(p.stat().st_blocks * 512 for p in (store / "sha256").rglob("*") if p.is_file())
+            stored = artifact_bytes(store)
             if stored + before.st_size > max_bytes:
                 raise RuntimeError("immutable artifact store budget exceeded; review retained graphs before pinning")
             object_path.parent.mkdir(parents=True, exist_ok=True)
@@ -126,6 +184,8 @@ def pin_artifact(source, destination, *, store=STORE, min_free=10 * GIB, max_byt
                     os.fchmod(output.fileno(), mode)
                 if sha256(temporary) != digest or identity(regular_file(source)) != identity(before):
                     raise RuntimeError("source artifact changed while pinning")
+                if stored + temporary.stat().st_blocks * 512 > max_bytes:
+                    raise RuntimeError("immutable artifact store budget exceeded; review retained graphs before pinning")
                 os.replace(temporary, object_path)
             finally:
                 temporary.unlink(missing_ok=True)

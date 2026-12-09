@@ -103,8 +103,10 @@ wait "$server_pid"
 if [[ $case_name == control_cut || $case_name == blocked ]]; then
   grep -q CONTROL_UNAVAILABLE "$evidence/client.log"
   grep -q CONTROL_UNAVAILABLE "$evidence/server.log"
-  ! grep -q DATA_OK "$evidence/client.log"
-  ! grep -q DATA_OK "$evidence/server.log"
+  if grep -q DATA_OK "$evidence/client.log" || grep -q DATA_OK "$evidence/server.log"; then
+    echo "Unexpected DATA_OK for ${case_name}" >&2
+    exit 1
+  fi
 else
   grep -q DATA_OK "$evidence/client.log"
   grep -q DATA_OK "$evidence/server.log"

@@ -8,7 +8,7 @@ use crate::{native_client::MemberAcquisition, resources::ResourceConfig, service
 
 use super::{presentation::Presentation, *};
 
-fn sample_keyframe(codec: Codec) -> Vec<u8> {
+pub(super) fn sample_keyframe(codec: Codec) -> Vec<u8> {
     match codec {
         Codec::Av1 => vec![0x0a, 1, 4, 0x32, 1, 0x10],
         Codec::H264 => vec![0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1],
@@ -16,6 +16,96 @@ fn sample_keyframe(codec: Codec) -> Vec<u8> {
             0, 0, 1, 0x40, 1, 1, 0, 0, 1, 0x42, 1, 1, 0, 0, 1, 0x44, 1, 1, 0, 0, 1, 0x28, 1, 1,
         ],
     }
+}
+
+#[test]
+fn viewer_frame_chain_waits_for_a_valid_idr_after_a_gap() {
+    let now = Instant::now();
+    let mut chain = VideoFrameChain::new(now);
+    let codec = Codec::H264;
+    let frame = |sequence, random_access| Frame {
+        sequence,
+        capture_us: 0,
+        random_access,
+        data: if random_access {
+            sample_keyframe(codec)
+        } else {
+            Vec::new()
+        },
+    };
+    assert!(chain.push(codec, 3, frame(1, false)).unwrap().is_none());
+    chain.invalidate(); // a replacement stream in the same epoch does not extend the deadline
+    assert_eq!(chain.first_frame_deadline, Some(now + VIDEO_IDLE));
+    assert!(matches!(
+        chain.push(codec, 3, frame(2, true)).unwrap(),
+        Some(ViewerMediaEvent::Frame { media_epoch: 3, .. })
+    ));
+    assert_eq!(chain.first_frame_deadline, None);
+    assert!(matches!(
+        chain.push(codec, 3, frame(4, false)).unwrap(),
+        Some(ViewerMediaEvent::SequenceGap {
+            expected: 3,
+            got: 4,
+            ..
+        })
+    ));
+    assert!(chain.push(codec, 3, frame(5, false)).unwrap().is_none());
+    assert!(matches!(
+        chain.push(codec, 3, frame(6, true)).unwrap(),
+        Some(ViewerMediaEvent::Frame { media_epoch: 3, .. })
+    ));
+
+    assert!(matches!(
+        chain.push(codec, 3, frame(8, true)).unwrap(),
+        Some(ViewerMediaEvent::SequenceGap {
+            expected: 7,
+            got: 8,
+            ..
+        })
+    ));
+    let pending = chain.pending_keyframe.take().unwrap();
+    assert!(matches!(chain.push(codec, 3, pending).unwrap(),
+        Some(ViewerMediaEvent::Frame { frame, .. }) if frame.sequence == 8));
+}
+
+#[tokio::test]
+async fn control_mailbox_visibility_preserves_pending_cursor_shape_and_clear() {
+    use cursor_sync::{CursorShape, CursorShapeKind};
+
+    let mailbox = VideoControlMailbox::new();
+    let shape = CursorShape {
+        kind: CursorShapeKind::Color,
+        width: 1,
+        height: 1,
+        pitch: 4,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        data: vec![1, 2, 3, 4],
+    };
+    mailbox.push_control(HostControl::cursor(CursorUpdate::new(
+        true,
+        Some(shape.clone()),
+    )));
+    mailbox.push_control(HostControl::cursor(CursorUpdate::new(false, None)));
+    assert_eq!(
+        mailbox.recv().await.unwrap().unwrap(),
+        HostControl::cursor(CursorUpdate::new(false, Some(shape)))
+    );
+
+    mailbox.push_control(HostControl::cursor(CursorUpdate {
+        visible: false,
+        shape: None,
+        clear_shape: true,
+    }));
+    mailbox.push_control(HostControl::cursor(CursorUpdate::new(true, None)));
+    assert_eq!(
+        mailbox.recv().await.unwrap().unwrap(),
+        HostControl::cursor(CursorUpdate {
+            visible: true,
+            shape: None,
+            clear_shape: true
+        })
+    );
 }
 
 fn local_test_config() -> ResourceConfig {
@@ -1187,7 +1277,8 @@ async fn desktop_stream_revocation_before_initial_frame_never_emits_frame_zero()
 
     // Start opening the stream; host will wait for initial frame #0 before Ready.
     let host_id = host.address().id;
-    let open_task = tokio::spawn(async move { viewer.open_desktop_stream(host_id, Codec::Av1).await });
+    let open_task =
+        tokio::spawn(async move { viewer.open_desktop_stream(host_id, Codec::Av1).await });
 
     // Wait until HostSession::serve has started, then revoke access BEFORE frame #0 arrives.
     tokio::time::timeout(Duration::from_secs(5), started_rx)
@@ -1199,13 +1290,12 @@ async fn desktop_stream_revocation_before_initial_frame_never_emits_frame_zero()
         .unwrap();
 
     // Try sending frame #0 right as revocation races with initial open/write.
-    let _ = frame_tx
-        .try_send(Ok(HostStreamItem::Frame(Frame {
-            sequence: 0,
-            capture_us: 0,
-            random_access: true,
-            data: sample_keyframe(Codec::Av1),
-        })));
+    let _ = frame_tx.try_send(Ok(HostStreamItem::Frame(Frame {
+        sequence: 0,
+        capture_us: 0,
+        random_access: true,
+        data: sample_keyframe(Codec::Av1),
+    })));
 
     // Host must release promptly and viewer must never receive a live frame #0.
     tokio::time::timeout(Duration::from_secs(5), released_rx.recv())

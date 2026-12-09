@@ -109,6 +109,18 @@ fn publish(topic: &str, bytes: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(bytes);
     frame
 }
+async fn until_stopped(
+    stop: &CancellationToken,
+    session: impl std::future::Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    // All session I/O (including writes and channel sends) shares this lifetime.
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => Ok(()),
+        result = session => result,
+    }
+}
+
 async fn serve(
     socket: TcpStream,
     id: usize,
@@ -120,7 +132,8 @@ async fn serve(
     let (decoded, mut packets) = mpsc::channel(64);
     // A publish to this connection must never cancel read_exact half-way
     // through another incoming MQTT frame. Only complete packets enter select.
-    let read_task = tokio::spawn(async move {
+    let mut readers = JoinSet::new();
+    readers.spawn(async move {
         loop {
             let value = packet(&mut reader).await;
             let failed = value.is_err();
@@ -134,83 +147,82 @@ async fn serve(
         id,
         routes: routes.clone(),
     };
-    let result = async {
+    let result = until_stopped(&stop, async {
         loop {
             let (kind, body) = tokio::select! {
                 biased;
-                _ = stop.cancelled() => return Ok(()),
                 frame = incoming.recv() => { writer.write_all(&frame.ok_or_else(|| io::Error::other("owned subscriber stopped"))?).await?; continue; },
                 value = packets.recv() => value.ok_or_else(|| io::Error::other("owned packet reader stopped"))??,
             };
-        match kind >> 4 {
-            1 => writer.write_all(&[0x20, 2, 0, 0]).await?,
-            8 => {
-                let identifier = body
-                    .get(..2)
-                    .ok_or_else(|| io::Error::other("owned subscribe ID"))?;
-                let (name, end) = topic(&body[2..])?;
-                if body.get(2 + end) != Some(&0) {
-                    return Err(io::Error::other("owned fixture requires QoS0"));
+            match kind >> 4 {
+                1 => writer.write_all(&[0x20, 2, 0, 0]).await?,
+                8 => {
+                    let identifier = body
+                        .get(..2)
+                        .ok_or_else(|| io::Error::other("owned subscribe ID"))?;
+                    let (name, end) = topic(&body[2..])?;
+                    if body.get(2 + end) != Some(&0) {
+                        return Err(io::Error::other("owned fixture requires QoS0"));
+                    }
+                    routes
+                        .lock()
+                        .unwrap()
+                        .entry(name)
+                        .or_default()
+                        .push((id, outgoing.clone()));
+                    writer
+                        .write_all(&[0x90, 3, identifier[0], identifier[1], 0])
+                        .await?;
                 }
-                routes
-                    .lock()
-                    .unwrap()
-                    .entry(name)
-                    .or_default()
-                    .push((id, outgoing.clone()));
-                writer
-                    .write_all(&[0x90, 3, identifier[0], identifier[1], 0])
-                    .await?;
-            }
-            3 => {
-                if kind & 6 != 0 {
-                    return Err(io::Error::other("owned publish QoS0 only"));
-                }
-                let (name, start) = topic(&body)?;
-                if body[start..].starts_with(b"MIO1") {
-                    delivery.publishes.fetch_add(1, Ordering::SeqCst);
-                    if let Some((destination, source)) = initial_connection_ids(&body[start..]) {
-                        let mut initials = delivery.initials.lock().unwrap();
-                        // A server Initial targets the earlier client's source ID.
-                        // Retransmissions preserve the initiator's source ID.
-                        if !initials.iter().any(|(_, earlier)| earlier == destination) {
-                            initials.insert((name.clone(), source.to_vec()));
+                3 => {
+                    if kind & 6 != 0 {
+                        return Err(io::Error::other("owned publish QoS0 only"));
+                    }
+                    let (name, start) = topic(&body)?;
+                    if body[start..].starts_with(b"MIO1") {
+                        delivery.publishes.fetch_add(1, Ordering::SeqCst);
+                        if let Some((destination, source)) = initial_connection_ids(&body[start..]) {
+                            let mut initials = delivery.initials.lock().unwrap();
+                            // A server Initial targets the earlier client's source ID.
+                            // Retransmissions preserve the initiator's source ID.
+                            if !initials.iter().any(|(_, earlier)| earlier == destination) {
+                                initials.insert((name.clone(), source.to_vec()));
+                            }
+                        }
+                        if delivery.muted.load(Ordering::SeqCst) {
+                            continue;
                         }
                     }
-                    if delivery.muted.load(Ordering::SeqCst) {
-                        continue;
+                    let subscribers = routes
+                        .lock()
+                        .unwrap()
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (_, subscriber) in subscribers {
+                        let _ = subscriber.send(publish(&name, &body[start..])).await;
                     }
                 }
-                let subscribers = routes
-                    .lock()
-                    .unwrap()
-                    .get(&name)
-                    .cloned()
-                    .unwrap_or_default();
-                for (_, subscriber) in subscribers {
-                    let _ = subscriber.send(publish(&name, &body[start..])).await;
+                10 => {
+                    let identifier = body
+                        .get(..2)
+                        .ok_or_else(|| io::Error::other("owned unsubscribe ID"))?;
+                    let (name, _) = topic(&body[2..])?;
+                    if let Some(subscribers) = routes.lock().unwrap().get_mut(&name) {
+                        subscribers.retain(|(owner, _)| *owner != id);
+                    }
+                    writer
+                        .write_all(&[0xb0, 2, identifier[0], identifier[1]])
+                        .await?;
                 }
+                12 => writer.write_all(&[0xd0, 0]).await?,
+                14 => return Ok(()),
+                _ => return Err(io::Error::other("unexpected owned MQTT packet")),
             }
-            10 => {
-                let identifier = body
-                    .get(..2)
-                    .ok_or_else(|| io::Error::other("owned unsubscribe ID"))?;
-                let (name, _) = topic(&body[2..])?;
-                if let Some(subscribers) = routes.lock().unwrap().get_mut(&name) {
-                    subscribers.retain(|(owner, _)| *owner != id);
-                }
-                writer
-                    .write_all(&[0xb0, 2, identifier[0], identifier[1]])
-                    .await?;
-            }
-            12 => writer.write_all(&[0xd0, 0]).await?,
-            14 => return Ok(()),
-            _ => return Err(io::Error::other("unexpected owned MQTT packet")),
         }
-        }
-    }.await;
-    read_task.abort();
-    let _ = read_task.await;
+    })
+    .await;
+    readers.shutdown().await;
     result
 }
 
@@ -401,4 +413,53 @@ pub async fn retired(broker: &Broker, gate: &RelayGate) -> (bool, u128, bool) {
         settled,
         broker.active() == 0 && gate.active() == 0,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_releases_a_session_with_backpressured_io() {
+        let (sender, _receiver) = mpsc::channel(1);
+        sender.try_send(vec![1]).unwrap();
+        let stop = CancellationToken::new();
+        let cancel = stop.clone();
+        let (started, pending) = tokio::sync::oneshot::channel();
+        let session = tokio::spawn(async move {
+            until_stopped(&stop, async {
+                let _ = started.send(());
+                sender.send(vec![2]).await.map_err(io::Error::other)
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            pending.await.unwrap();
+            cancel.cancel();
+            session.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancellation_releases_a_session_with_a_stalled_writer() {
+        let (mut writer, _reader) = tokio::io::duplex(1);
+        writer.write_all(&[1]).await.unwrap();
+        let stop = CancellationToken::new();
+        let (started, pending) = tokio::sync::oneshot::channel();
+        let write = until_stopped(&stop, async {
+            let _ = started.send(());
+            writer.write_all(&[2]).await
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let (result, ()) = tokio::join!(write, async {
+                pending.await.unwrap();
+                stop.cancel();
+            });
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 }

@@ -8,6 +8,7 @@ pub use access::{MemberAccess, MemberAccessLevel};
 pub use address::{AddressHint, EndpointAddress};
 pub use identity::{DigestId, IdParseError, NetworkId, NodeId, VerifyingKeyId};
 
+pub mod clipboard;
 pub mod desktop_input;
 pub mod desktop_stream;
 pub mod device;

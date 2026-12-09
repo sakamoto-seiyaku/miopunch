@@ -10,7 +10,7 @@ use time::{Date, OffsetDateTime};
 use tokio::{
     sync::{
         mpsc::{self, error::TrySendError},
-        watch,
+        oneshot, watch,
     },
     time::MissedTickBehavior,
 };
@@ -114,14 +114,17 @@ pub(super) struct Client {
 }
 
 impl Client {
-    /// Creates a client from a connection & starts a read and write loop to handle io to and from
-    /// the client
+    /// Prepares a client whose read and write loop waits for registration.
     ///
     /// The `guard` is moved into the connection actor and reports the disconnect to access
     /// control once the connection ends.
     ///
     /// Call [`Client::shutdown`] to close the read and write loops before dropping the [`Client`]
-    pub(super) fn new<S>(config: Config<S>, clients: &Clients, metrics: Arc<Metrics>) -> Client
+    pub(super) fn new<S>(
+        config: Config<S>,
+        clients: &Clients,
+        metrics: Arc<Metrics>,
+    ) -> (Client, oneshot::Sender<()>)
     where
         S: BytesStreamSink + Send + 'static,
     {
@@ -154,23 +157,33 @@ impl Client {
             metrics,
         };
 
-        // start io loop
         let io_done = done.clone();
-        let handle = tokio::task::spawn(actor.run(io_done).instrument(tracing::info_span!(
-            "client-connection-actor",
-            remote_endpoint = %endpoint_id.fmt_short(),
-            connection_id = %connection_id
-        )));
+        let (registered, start) = oneshot::channel();
+        let handle = tokio::task::spawn(
+            async move {
+                if start.await.is_ok() {
+                    actor.run(io_done).await;
+                }
+            }
+            .instrument(tracing::info_span!(
+                "client-connection-actor",
+                remote_endpoint = %endpoint_id.fmt_short(),
+                connection_id = %connection_id
+            )),
+        );
 
-        Client {
-            endpoint_id,
-            connection_id,
-            handle: AbortOnDropHandle::new(handle),
-            done,
-            packet_queue: packet_send_queue_s,
-            message_queue: message_send_queue_s,
-            protocol_version,
-        }
+        (
+            Client {
+                endpoint_id,
+                connection_id,
+                handle: AbortOnDropHandle::new(handle),
+                done,
+                packet_queue: packet_send_queue_s,
+                message_queue: message_send_queue_s,
+                protocol_version,
+            },
+            registered,
+        )
     }
 
     pub(super) fn connection_id(&self) -> ConnectionId {

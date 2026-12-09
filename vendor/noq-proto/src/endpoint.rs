@@ -218,7 +218,7 @@ impl Endpoint {
             match route_to {
                 RouteDatagramTo::Incoming(incoming_idx) => {
                     let incoming_buffer = &mut self.incoming_buffers[incoming_idx];
-                    let config = &self.server_config.as_ref().unwrap();
+                    let config = &incoming_buffer.server_config;
 
                     if incoming_buffer
                         .total_bytes
@@ -358,9 +358,16 @@ impl Endpoint {
             None,
             &mut self.rng,
         );
-        let tls = config
+        let tls = match config
             .crypto
-            .start_session(config.version, server_name, &params)?;
+            .start_session(config.version, server_name, &params)
+        {
+            Ok(tls) => tls,
+            Err(error) => {
+                self.index.retire(local_cid);
+                return Err(error);
+            }
+        };
 
         let conn = self.add_connection(
             ch,
@@ -442,7 +449,7 @@ impl Endpoint {
         let dst_cid = event.first_decode.dst_cid();
         let header = event.first_decode.initial_header().unwrap();
 
-        let Some(server_config) = &self.server_config else {
+        let Some(server_config) = self.server_config.clone() else {
             debug!("packet for unrecognized connection {}", dst_cid);
             return self
                 .stateless_reset(event.now, datagram_len, network_path, dst_cid, buf)
@@ -505,8 +512,6 @@ impl Endpoint {
             panic!("non-initial packet in handle_first_packet()");
         };
 
-        let server_config = self.server_config.as_ref().unwrap().clone();
-
         let token = match IncomingToken::from_header(&header, &server_config, network_path.remote) {
             Ok(token) => token,
             Err(InvalidRetryTokenError) => {
@@ -522,7 +527,11 @@ impl Endpoint {
             }
         };
 
-        let incoming_idx = self.incoming_buffers.insert(IncomingBuffer::default());
+        let incoming_idx = self.incoming_buffers.insert(IncomingBuffer {
+            server_config: server_config.clone(),
+            datagrams: Vec::new(),
+            total_bytes: 0,
+        });
         self.index
             .insert_initial_incoming(header.dst_cid, incoming_idx);
 
@@ -538,6 +547,7 @@ impl Endpoint {
             rest: event.remaining,
             crypto,
             token,
+            server_config,
             incoming_idx,
             improper_drop_warner: IncomingImproperDropWarner,
         }))
@@ -564,8 +574,7 @@ impl Endpoint {
             version,
             ..
         } = incoming.packet.header;
-        let server_config =
-            server_config.unwrap_or_else(|| self.server_config.as_ref().unwrap().clone());
+        let server_config = server_config.unwrap_or(incoming.server_config);
 
         if server_config
             .transport
@@ -764,7 +773,7 @@ impl Endpoint {
         self.clean_up_incoming(&incoming);
         incoming.improper_drop_warner.dismiss();
 
-        let server_config = self.server_config.as_ref().unwrap();
+        let server_config = &incoming.server_config;
 
         // First Initial
         // The peer will use this as the DCID of its following Initials. Initial DCIDs are
@@ -1010,8 +1019,8 @@ impl fmt::Debug for Endpoint {
 }
 
 /// Buffered Initial and 0-RTT messages for a pending incoming connection
-#[derive(Default)]
 struct IncomingBuffer {
+    server_config: Arc<ServerConfig>,
     datagrams: Vec<DatagramConnectionEvent>,
     total_bytes: u64,
 }
@@ -1260,6 +1269,8 @@ pub struct Incoming {
     #[debug(skip)]
     crypto: Keys,
     token: IncomingToken,
+    #[debug(skip)]
+    server_config: Arc<ServerConfig>,
     incoming_idx: usize,
     #[debug(skip)]
     improper_drop_warner: IncomingImproperDropWarner,

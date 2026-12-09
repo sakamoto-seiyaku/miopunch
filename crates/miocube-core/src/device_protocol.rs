@@ -101,7 +101,10 @@ impl DepartureDelivery {
     }
 }
 
-fn causal_dependencies(decision: &[u8], records: &ManagementRecords) -> io::Result<ManagementRecords> {
+fn causal_dependencies(
+    decision: &[u8],
+    records: &ManagementRecords,
+) -> io::Result<ManagementRecords> {
     let decision = Header::<ManagementExtension>::decode(decision).map_err(io::Error::other)?;
     let mut needed: HashSet<_> = decision.extensions.group.dependencies.into_iter().collect();
     let mut dependencies = Vec::new();
@@ -113,7 +116,10 @@ fn causal_dependencies(decision: &[u8], records: &ManagementRecords) -> io::Resu
         }
     }
     if !needed.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "missing decision dependencies"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing decision dependencies",
+        ));
     }
     dependencies.reverse();
     Ok(dependencies)
@@ -124,16 +130,20 @@ fn causal_dependencies(decision: &[u8], records: &ManagementRecords) -> io::Resu
 #[derive(Serialize, Deserialize)]
 pub struct RemovalNotice {
     decision: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body: Option<Vec<u8>>,
     dependencies: ManagementRecords,
 }
 
 impl RemovalNotice {
     pub fn new(decision: Hash, records: &ManagementRecords) -> io::Result<Self> {
-        let (decision, _) = records.iter()
+        let (decision, body) = records
+            .iter()
             .find(|(header, _)| Hash::digest(header) == decision)
             .ok_or_else(invalid_removal)?;
         Ok(Self {
             decision: decision.clone(),
+            body: body.clone(),
             dependencies: causal_dependencies(decision, records)?,
         })
     }
@@ -148,24 +158,29 @@ impl RemovalNotice {
         if self.dependencies.len() >= crate::service_policy::MAX_RECORDS
             || !current.membership_authorization_valid(grant, local)
             || current.known_removed(holder)
-            || causal_dependencies(&self.decision, &self.dependencies)?.len() != self.dependencies.len()
+            || causal_dependencies(&self.decision, &self.dependencies)?.len()
+                != self.dependencies.len()
         {
             return Err(invalid_removal());
         }
         let mut preview = current.clone();
         for (header, body) in &self.dependencies {
             if !preview.contains_operation(Hash::digest(header)) {
-                preview.accept_record(header, body.as_deref()).map_err(io::Error::other)?;
+                preview
+                    .accept_record(header, body.as_deref())
+                    .map_err(io::Error::other)?;
             }
         }
-        let decision = preview.accept(&self.decision).map_err(io::Error::other)?;
+        let decision = preview
+            .accept_record(&self.decision, self.body.as_deref())
+            .map_err(io::Error::other)?;
         if !preview.removal_applies_to(decision, grant, local)
             || !preview.known_removed(local)
             || !preview.nodes().iter().any(|(id, _)| *id == holder)
         {
             return Err(invalid_removal());
         }
-        self.dependencies.push((self.decision, None));
+        self.dependencies.push((self.decision, self.body));
         Ok(self.dependencies)
     }
 
@@ -181,7 +196,10 @@ impl RemovalNotice {
 }
 
 fn invalid_removal() -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, "invalid membership removal notice")
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "invalid membership removal notice",
+    )
 }
 
 fn invalid_departure() -> io::Error {
@@ -231,4 +249,140 @@ pub async fn write_exchange(
 ) -> io::Result<()> {
     write_message(stream, value).await?;
     history.write(stream).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p2panda_auth::{
+        Access, GroupsExtensionArgs,
+        group::{GroupAction, GroupMember},
+    };
+    use p2panda_core::SigningKey;
+
+    #[test]
+    fn removal_notice_preserves_and_checks_the_complete_decision() {
+        let root = SigningKey::generate();
+        let holder = SigningKey::generate();
+        let local = SigningKey::generate();
+        let create = Header::<ManagementExtension>::builder()
+            .build(
+                &root,
+                ManagementExtension {
+                    version: 1,
+                    log_id: [1; 16],
+                    group: GroupsExtensionArgs {
+                        group_id: root.verifying_key(),
+                        action: GroupAction::Create {
+                            initial_members: vec![
+                                (
+                                    GroupMember::Individual(root.verifying_key()),
+                                    Access::manage(),
+                                ),
+                                (
+                                    GroupMember::Individual(holder.verifying_key()),
+                                    Access::manage(),
+                                ),
+                            ],
+                        },
+                        dependencies: vec![],
+                    },
+                },
+            )
+            .encode();
+        let anchor = NetworkAnchor {
+            root: root.verifying_key(),
+            genesis: Hash::digest(&create),
+        };
+        let mut current = ManagementAuth::replay(anchor, &[create.clone()]).unwrap();
+        let add = Header::<ManagementExtension>::builder()
+            .build(
+                &holder,
+                ManagementExtension {
+                    version: 1,
+                    log_id: [2; 16],
+                    group: GroupsExtensionArgs {
+                        group_id: anchor.root,
+                        action: GroupAction::Add {
+                            member: GroupMember::Individual(local.verifying_key()),
+                            access: Access::read(),
+                        },
+                        dependencies: current.tips(),
+                    },
+                },
+            )
+            .encode();
+        let grant = current.accept(&add).unwrap();
+
+        for body in [None, Some(b"original decision body".to_vec())] {
+            let mut builder = Header::<ManagementExtension>::builder();
+            if let Some(body) = &body {
+                builder = builder.body(body);
+            }
+            let decision = builder
+                .build(
+                    &holder,
+                    ManagementExtension {
+                        version: 1,
+                        log_id: [3; 16],
+                        group: GroupsExtensionArgs {
+                            group_id: anchor.root,
+                            action: GroupAction::Remove {
+                                member: GroupMember::Individual(local.verifying_key()),
+                            },
+                            dependencies: current.tips(),
+                        },
+                    },
+                )
+                .encode();
+            let records = vec![
+                (create.clone(), None),
+                (add.clone(), None),
+                (decision.clone(), body.clone()),
+            ];
+            let notice = RemovalNotice::new(Hash::digest(&decision), &records).unwrap();
+            let serialized = serde_json::to_value(notice).unwrap();
+            assert_eq!(serialized.get("body").is_some(), body.is_some());
+            let decoded: RemovalNotice = serde_json::from_value(serialized.clone()).unwrap();
+            let verified = decoded
+                .verify(
+                    &current,
+                    grant,
+                    local.verifying_key(),
+                    holder.verifying_key(),
+                )
+                .unwrap();
+            assert_eq!(verified, records);
+
+            if body.is_some() {
+                let mut missing = serialized.clone();
+                missing.as_object_mut().unwrap().remove("body");
+                let notice: RemovalNotice = serde_json::from_value(missing).unwrap();
+                assert!(
+                    notice
+                        .verify(
+                            &current,
+                            grant,
+                            local.verifying_key(),
+                            holder.verifying_key()
+                        )
+                        .is_err()
+                );
+
+                let mut changed = serialized;
+                changed["body"] = serde_json::json!([1, 2, 3]);
+                let notice: RemovalNotice = serde_json::from_value(changed).unwrap();
+                assert!(
+                    notice
+                        .verify(
+                            &current,
+                            grant,
+                            local.verifying_key(),
+                            holder.verifying_key()
+                        )
+                        .is_err()
+                );
+            }
+        }
+    }
 }

@@ -7,6 +7,21 @@ pub fn pipe_name(sid: &str, profile: Option<&str>) -> String {
     }
 }
 
+#[cfg(any(windows, test))]
+fn finish_submission(
+    accepted: bool,
+    error: Option<&str>,
+    restore: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if !accepted {
+        return Err(error.unwrap_or("MioCube 未接管分享").to_owned());
+    }
+    // The host has already accepted the selection; restoring its window is
+    // independent of the handoff result.
+    let _ = restore();
+    Ok(())
+}
+
 #[cfg(windows)]
 mod imp {
     use serde_json::{Value, json};
@@ -287,19 +302,19 @@ mod imp {
         let handle = HANDLE(file.as_raw_handle());
         write_frame(handle, &payload, deadline)?;
         let response = read_frame(handle, deadline)?;
-        if response["accepted"] == true {
-            if !started && let Some(host) = launch {
-                // NSH's ordinary second-instance path restores a hidden window.
-                // This launch deliberately skips WinRT share activation processing.
-                spawn_host(host, "无法显示 MioCube")?;
-            }
-            Ok(())
-        } else {
-            Err(response["error"]
-                .as_str()
-                .unwrap_or("MioCube 未接管分享")
-                .to_owned())
-        }
+        super::finish_submission(
+            response["accepted"] == true,
+            response["error"].as_str(),
+            || {
+                if !started && let Some(host) = launch {
+                    // NSH's ordinary second-instance path restores a hidden window.
+                    // This launch deliberately skips WinRT share activation processing.
+                    spawn_host(host, "无法显示 MioCube")
+                } else {
+                    Ok(())
+                }
+            },
+        )
     }
 
     fn decode_request(value: Value) -> Result<Request, String> {
@@ -367,7 +382,9 @@ mod imp {
         // GetOverlappedResult drain, even if `deadline` has already expired.
         let timeout_ms = deadline
             .checked_duration_since(Instant::now())
-            .map_or(0, |remaining| remaining.as_millis().min(u32::MAX as u128 - 1) as u32);
+            .map_or(0, |remaining| {
+                remaining.as_millis().min(u32::MAX as u128 - 1) as u32
+            });
         // SAFETY: event belongs to the active overlapped operation on handle.
         let wait = unsafe { WaitForSingleObject(event.0, timeout_ms) };
         let mut transferred = 0u32;
@@ -399,18 +416,19 @@ mod imp {
             };
             // SAFETY: handle is overlapped; buf and overlapped stay pinned on the
             // stack until GetOverlappedResult returns.
-            let transferred = match unsafe { ReadFile(handle, Some(buf), None, Some(&mut overlapped)) } {
-                Ok(()) => {
-                    let mut transferred = 0u32;
-                    unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, true) }
-                        .map_err(|e| format!("{label}：{e}"))?;
-                    transferred
-                }
-                Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
-                    wait_overlapped(handle, &event, &overlapped, deadline, label)?
-                }
-                Err(error) => return Err(format!("{label}：{error}")),
-            } as usize;
+            let transferred =
+                match unsafe { ReadFile(handle, Some(buf), None, Some(&mut overlapped)) } {
+                    Ok(()) => {
+                        let mut transferred = 0u32;
+                        unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, true) }
+                            .map_err(|e| format!("{label}：{e}"))?;
+                        transferred
+                    }
+                    Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
+                        wait_overlapped(handle, &event, &overlapped, deadline, label)?
+                    }
+                    Err(error) => return Err(format!("{label}：{error}")),
+                } as usize;
             if transferred == 0 {
                 return Err(format!("{label}：对端已关闭"));
             }
@@ -419,11 +437,7 @@ mod imp {
         Ok(())
     }
 
-    fn write_all_deadline(
-        handle: HANDLE,
-        mut buf: &[u8],
-        deadline: Instant,
-    ) -> Result<(), String> {
+    fn write_all_deadline(handle: HANDLE, mut buf: &[u8], deadline: Instant) -> Result<(), String> {
         let label = "分享交接写入失败";
         while !buf.is_empty() {
             if Instant::now() >= deadline {
@@ -436,18 +450,19 @@ mod imp {
             };
             // SAFETY: handle is overlapped; buf and overlapped stay alive until
             // GetOverlappedResult returns.
-            let transferred = match unsafe { WriteFile(handle, Some(buf), None, Some(&mut overlapped)) } {
-                Ok(()) => {
-                    let mut transferred = 0u32;
-                    unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, true) }
-                        .map_err(|e| format!("{label}：{e}"))?;
-                    transferred
-                }
-                Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
-                    wait_overlapped(handle, &event, &overlapped, deadline, label)?
-                }
-                Err(error) => return Err(format!("{label}：{error}")),
-            } as usize;
+            let transferred =
+                match unsafe { WriteFile(handle, Some(buf), None, Some(&mut overlapped)) } {
+                    Ok(()) => {
+                        let mut transferred = 0u32;
+                        unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, true) }
+                            .map_err(|e| format!("{label}：{e}"))?;
+                        transferred
+                    }
+                    Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
+                        wait_overlapped(handle, &event, &overlapped, deadline, label)?
+                    }
+                    Err(error) => return Err(format!("{label}：{error}")),
+                } as usize;
             if transferred == 0 {
                 return Err(format!("{label}：写入长度为 0"));
             }
@@ -488,7 +503,21 @@ pub use imp::*;
 
 #[cfg(test)]
 mod tests {
-    use super::pipe_name;
+    use super::{finish_submission, pipe_name};
+
+    #[test]
+    fn accepted_handoff_survives_window_restore_failure() {
+        assert!(finish_submission(true, None, || Err("restore failed".into())).is_ok());
+        assert_eq!(
+            finish_submission(false, Some("not accepted"), || panic!("must not restore"))
+                .unwrap_err(),
+            "not accepted"
+        );
+        assert_eq!(
+            finish_submission(false, None, || panic!("must not restore")).unwrap_err(),
+            "MioCube 未接管分享"
+        );
+    }
 
     #[test]
     fn formats_default_and_profile_scoped_pipe_names() {

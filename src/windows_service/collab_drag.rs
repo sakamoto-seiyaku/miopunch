@@ -36,7 +36,7 @@ use crate::{
     native_file_transfer::DragSelection,
     windows_service::{
         collab_bridge::{CollabAttachment, CollabConn, CollabHub, CollabSubsystemHandler},
-        collab_proto::{CollabControl, CollabDragSelection},
+        collab_proto::{CAP_FILE_DRAG_V1, CollabControl, CollabDragSelection},
     },
 };
 
@@ -215,11 +215,9 @@ impl IncomingDrag for RemoteIncomingDrag {
 impl Drop for RemoteIncomingDrag {
     fn drop(&mut self) {
         if !self.finished.load(Ordering::Acquire) && !self.release_pending.load(Ordering::Acquire) {
-            let _ = self
-                .conn
-                .try_send_control(CollabControl::DragCancelDrop {
-                    drop_id: self.drop_id,
-                });
+            let _ = self.conn.try_send_control(CollabControl::DragCancelDrop {
+                drop_id: self.drop_id,
+            });
             finish_service_drop(&self.state, self.drop_id, false);
         }
     }
@@ -360,6 +358,10 @@ impl DesktopDragHost for CompanionDesktopDragHost {
 }
 
 impl CollabSubsystemHandler for CompanionDesktopDragHost {
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[CAP_FILE_DRAG_V1]
+    }
+
     fn on_attach(&self, attachment: &CollabAttachment) {
         let mut state = self.state.lock().unwrap();
         state.attached_bridge_id = Some(attachment.bridge_id);
@@ -374,8 +376,11 @@ impl CollabSubsystemHandler for CompanionDesktopDragHost {
             }
             state.attached_bridge_id = None;
             let desktop_input = state.desktop_input.clone();
-            let outgoing: Vec<CancellationToken> =
-                state.outgoing_drags.drain().map(|(_, token)| token).collect();
+            let outgoing: Vec<CancellationToken> = state
+                .outgoing_drags
+                .drain()
+                .map(|(_, token)| token)
+                .collect();
             let drops: Vec<ActiveServiceDrop> =
                 state.active_drops.drain().map(|(_, drop)| drop).collect();
             (desktop_input, outgoing, drops)
@@ -431,9 +436,7 @@ impl CollabSubsystemHandler for CompanionDesktopDragHost {
                         live.clone(),
                     );
                 }
-                if !pushed
-                    && let Some(capture) = outgoing_capture
-                {
+                if !pushed && let Some(capture) = outgoing_capture {
                     let _ = capture.push(Capture::FileDrag {
                         cursor: *cursor,
                         delta: *delta,
@@ -565,6 +568,10 @@ impl DragHostAttachAdapter {
 }
 
 impl CollabSubsystemHandler for DragHostAttachAdapter {
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[CAP_FILE_DRAG_V1]
+    }
+
     fn on_attach(&self, attachment: &CollabAttachment) {
         self.host.on_attach(attachment);
         self.desktop_input.set_drag_host(Some(self.host.clone()));
@@ -667,10 +674,7 @@ pub(crate) struct CompanionDragRunner {
 }
 
 impl CompanionDragRunner {
-    pub(crate) fn new(
-        conn: Arc<CollabConn>,
-        backend: Arc<dyn CompanionDragBackend>,
-    ) -> Arc<Self> {
+    pub(crate) fn new(conn: Arc<CollabConn>, backend: Arc<dyn CompanionDragBackend>) -> Arc<Self> {
         Arc::new(Self {
             conn,
             backend,
@@ -882,12 +886,10 @@ impl CompanionDragRunner {
                             .end(crate::desktop_input::DesktopInputEndReason::Disconnected);
                     }
                     drop(drops);
-                    let _ = self
-                        .conn
-                        .try_send_control(CollabControl::DragDropEnded {
-                            drop_id,
-                            accepted: false,
-                        });
+                    let _ = self.conn.try_send_control(CollabControl::DragDropEnded {
+                        drop_id,
+                        accepted: false,
+                    });
                 }
                 true
             }

@@ -37,7 +37,7 @@ pub use self::{
     path_watcher::{Path, PathEvent, PathEventStream, PathList, PathListIter, PathListStream},
     remote_info::{RemoteInfo, TransportAddrInfo, TransportAddrUsage},
 };
-use super::{MappedAddrs, Source};
+use super::{MappedAddrs, NetworkChange, NetworkChanges, Source};
 use crate::{
     address_lookup::{AddressLookupFailed, AddressLookupServices, Item as AddressLookupItem},
     endpoint::DirectAddr,
@@ -298,6 +298,7 @@ impl RemoteStateActor {
     pub(super) fn start(
         self,
         initial_msgs: Vec<RemoteStateMessage>,
+        network_changes: Arc<NetworkChanges>,
         tasks: &mut JoinSet<(EndpointId, Vec<RemoteStateMessage>)>,
         shutdown_token: CancellationToken,
         parent_span: Span,
@@ -311,7 +312,7 @@ impl RemoteStateActor {
         // first create the actor, which is often very confusing as it then keeps those
         // spans for all logging of the actor.
         tasks.spawn(
-            self.run(initial_msgs, rx, shutdown_token)
+            self.run(initial_msgs, rx, network_changes, shutdown_token)
                 .instrument(info_span!(
                     parent: parent_span,
                     "RemoteStateActor",
@@ -326,6 +327,7 @@ impl RemoteStateActor {
         mut self,
         initial_msgs: Vec<RemoteStateMessage>,
         mut inbox: mpsc::Receiver<RemoteStateMessage>,
+        network_changes: Arc<NetworkChanges>,
         shutdown_token: CancellationToken,
     ) -> (EndpointId, Vec<RemoteStateMessage>) {
         trace!("actor started");
@@ -391,6 +393,10 @@ impl RemoteStateActor {
                 _ = shutdown_token.cancelled() => {
                     trace!("actor cancelled");
                     break;
+                }
+                change = network_changes.next() => {
+                    let NetworkChange { is_major, families, unaffected_ips } = change;
+                    self.handle_msg_network_change(is_major, families, unaffected_ips);
                 }
                 _ = std::future::poll_fn(|cx| poll_bootstrap_sends(
                     &mut self.bootstrap_sends, &bootstrap_paths, cx,
@@ -564,13 +570,6 @@ impl RemoteStateActor {
                     addrs,
                 };
                 tx.send(info).ok();
-            }
-            RemoteStateMessage::NetworkChange {
-                is_major,
-                families,
-                unaffected_ips,
-            } => {
-                self.handle_msg_network_change(is_major, families, unaffected_ips);
             }
         }
     }
@@ -1070,12 +1069,6 @@ pub(crate) enum RemoteStateMessage {
     ///
     /// This currently only includes a list of all known transport addresses for the remote.
     RemoteInfo(oneshot::Sender<RemoteInfo>),
-    /// The network status has changed in some way
-    NetworkChange {
-        is_major: bool,
-        families: [bool; 2],
-        unaffected_ips: Option<Arc<std::collections::HashSet<std::net::IpAddr>>>,
-    },
 }
 
 /// Information about a holepunch attempt.

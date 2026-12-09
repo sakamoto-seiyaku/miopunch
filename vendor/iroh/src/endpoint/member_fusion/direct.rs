@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     io,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
@@ -24,6 +24,8 @@ use crate::{
 
 const PREFACE: &[u8] = b"iroh/member-direct/2\0";
 const MAX_CANDIDATES: usize = 2;
+const MAX_PENDING_CANDIDATES: usize = 32;
+const MAX_ADDRESS_HISTORY: usize = 128;
 const MAX_VERIFIED_DIRECT_HINTS: usize = 16;
 const MAX_DIRECT_ADDRESS: usize = 32;
 const MAX_OFFER_ADDRESS: usize = 64;
@@ -33,7 +35,8 @@ const VALIDATION_LIMIT: Duration = Duration::from_secs(6);
 const TRAVERSAL_DEFERRED_RETRY_INTERVAL: Duration = Duration::from_millis(333);
 const TRAVERSAL_STATUS: ControlMessageFormat = ControlMessageFormat::Fixed { length: 1 };
 enum PeerOffer {
-    Candidate(TransportAddr),
+    Candidate(ObservationValidity, TransportAddr),
+    // Traversal support is a capability of the connection, not a local route.
     Traversal,
 }
 
@@ -87,6 +90,48 @@ impl TraversalPriority {
     }
 }
 
+#[derive(Debug, Default)]
+struct AddressHistory(VecDeque<TransportAddr>);
+
+impl AddressHistory {
+    fn insert(&mut self, address: TransportAddr) -> bool {
+        if self.0.contains(&address) {
+            return false;
+        }
+        if self.0.len() == MAX_ADDRESS_HISTORY {
+            self.0.pop_front();
+        }
+        self.0.push_back(address);
+        true
+    }
+
+    fn remove(&mut self, address: &TransportAddr) {
+        self.0.retain(|known| known != address);
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingCandidates {
+    queue: VecDeque<TransportAddr>,
+    learned: AddressHistory,
+}
+
+impl PendingCandidates {
+    fn push(&mut self, address: TransportAddr) -> bool {
+        if !self.learned.insert(address.clone()) {
+            return false;
+        }
+        if self.queue.len() == MAX_PENDING_CANDIDATES
+            && let Some(old) = self.queue.pop_front()
+        {
+            // Eviction is not a validation attempt. A later update can retry it.
+            self.learned.remove(&old);
+        }
+        self.queue.push_back(address);
+        true
+    }
+}
+
 #[derive(Debug)]
 pub(in crate::endpoint) struct PathCandidates {
     endpoint: Endpoint,
@@ -94,15 +139,20 @@ pub(in crate::endpoint) struct PathCandidates {
     member_relay: Option<u64>,
     native_relay: bool,
     dialer: bool,
-    sender: mpsc::UnboundedSender<TransportAddr>,
-    learned: Mutex<(ObservationValidity, BTreeSet<TransportAddr>)>,
+    pending: Mutex<(ObservationValidity, PendingCandidates)>,
+    pending_changed: Notify,
     traversal: Option<(Duration, Duration)>,
     activity: Arc<super::Activity>,
     last_traversal: Mutex<[Option<(ObservationValidity, time::Instant)>; 2]>,
     healthy_direct: watch::Receiver<bool>,
     traversal_priority: TraversalPriority,
     #[cfg(feature = "miopunch-test-hooks")]
-    pub(super) delay_ready: Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
+    pub(super) delay_ready: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     #[cfg(feature = "miopunch-test-hooks")]
     pub(super) relay_failures: std::sync::atomic::AtomicUsize,
 }
@@ -110,7 +160,11 @@ pub(in crate::endpoint) struct PathCandidates {
 impl PathCandidates {
     #[cfg(feature = "miopunch-test-hooks")]
     pub(super) fn tcp_held(&self, peer: super::EndpointId, ipv6: bool) -> bool {
-        self.endpoint.inner.static_config.admission.as_ref()
+        self.endpoint
+            .inner
+            .static_config
+            .admission
+            .as_ref()
             .and_then(|policy| policy.member_fusion())
             .is_some_and(|fusion| fusion.building.physical.tcp_held(peer, ipv6))
     }
@@ -138,13 +192,42 @@ impl PathCandidates {
     }
 
     fn enqueue(&self, address: TransportAddr) {
-        let now = self.endpoint.udp_network_generation();
-        let mut learned = self.learned.lock().expect("member path candidates");
-        if learned.0 != now {
-            *learned = (now.clone(), BTreeSet::new());
+        let added = self.pending_for_current_generation().1.push(address);
+        if added {
+            self.pending_changed.notify_one();
         }
-        if learned.1.insert(address.clone()) {
-            let _ = self.sender.send(address);
+    }
+
+    fn refresh_generation(&self) -> ObservationValidity {
+        self.pending_for_current_generation().0.clone()
+    }
+
+    fn pending_for_current_generation(
+        &self,
+    ) -> MutexGuard<'_, (ObservationValidity, PendingCandidates)> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.endpoint.udp_network_generation();
+        if pending.0 != current {
+            *pending = (current, PendingCandidates::default());
+        }
+        pending
+    }
+
+    async fn next_local(&self, generation: &ObservationValidity) -> PeerOffer {
+        loop {
+            let changed = self.pending_changed.notified();
+            {
+                let mut pending = self.pending_for_current_generation();
+                if &pending.0 == generation
+                    && let Some(address) = pending.1.queue.pop_front()
+                {
+                    return PeerOffer::Candidate(generation.clone(), address);
+                }
+            }
+            changed.await;
         }
     }
 
@@ -154,7 +237,9 @@ impl PathCandidates {
         match address {
             TransportAddr::Custom(custom) if Some(custom.id()) == self.direct => {
                 config.relay_resource_policy.allows_custom(custom)
-                    && policy.member_direct().is_some_and(|paths| paths.permits_candidate(custom))
+                    && policy
+                        .member_direct()
+                        .is_some_and(|paths| paths.permits_candidate(custom))
             }
             TransportAddr::Custom(custom) => {
                 Some(custom.id()) == self.member_relay
@@ -205,7 +290,8 @@ impl PathCandidates {
     }
 
     pub(super) fn is_direct(&self, address: &TransportAddr) -> bool {
-        address.is_ip() || matches!(address, TransportAddr::Custom(address) if self.direct == Some(address.id()))
+        address.is_ip()
+            || matches!(address, TransportAddr::Custom(address) if self.direct == Some(address.id()))
     }
 
     async fn initiate(&self, connection: &Connection) -> io::Result<()> {
@@ -217,7 +303,8 @@ impl PathCandidates {
             .as_ref()
             .expect("member policy");
         let mut families = policy
-            .member_direct().ok_or(io::ErrorKind::Unsupported)?
+            .member_direct()
+            .ok_or(io::ErrorKind::Unsupported)?
             .bindings()
             .into_iter()
             .map(|binding| binding.is_ipv6())
@@ -239,7 +326,12 @@ impl PathCandidates {
         Err(error)
     }
 
-    pub(super) async fn respond(&self, connection: &Connection, exchange: ControlExchange, ipv6: bool) {
+    pub(super) async fn respond(
+        &self,
+        connection: &Connection,
+        exchange: ControlExchange,
+        ipv6: bool,
+    ) {
         if !self.dialer {
             #[cfg(feature = "miopunch-test-hooks")]
             {
@@ -269,8 +361,14 @@ impl PathCandidates {
             .expect("member policy");
         let direct = policy.member_direct().ok_or(io::ErrorKind::Unsupported)?;
         let bindings = direct.bindings();
-        let Some(configured) = bindings.iter().copied().find(|binding| binding.is_ipv6() == ipv6) else {
-            return Ok(bindings.is_empty().then(super::physical::MemberPunching::untracked));
+        let Some(configured) = bindings
+            .iter()
+            .copied()
+            .find(|binding| binding.is_ipv6() == ipv6)
+        else {
+            return Ok(bindings
+                .is_empty()
+                .then(super::physical::MemberPunching::untracked));
         };
         let observers = direct.observers();
         if observers.is_empty() {
@@ -290,7 +388,9 @@ impl PathCandidates {
         )
         .await?;
         let scope = self.endpoint.inner.punching_scope(binding, true)?;
-        let validity = self.endpoint.binding_route_generation(binding, destination)?;
+        let validity = self
+            .endpoint
+            .binding_route_generation(binding, destination)?;
         let pool = &policy
             .member_fusion()
             .expect("member fusion")
@@ -469,7 +569,8 @@ impl PathCandidates {
         let reservation = physical.clone();
         let qualify = async {
             let prepared = policy
-                .member_direct().ok_or(io::ErrorKind::Unsupported)?
+                .member_direct()
+                .ok_or(io::ErrorKind::Unsupported)?
                 .prepare(&control, &exchange, physical)
                 .await?;
             verify_direct(&control, prepared).await
@@ -503,7 +604,9 @@ impl VerifiedDirect {
             && config
                 .relay_resource_policy
                 .allows_custom(&self.prepared.remote)
-            && policy.member_direct().is_some_and(|paths| paths.permits_candidate(&self.prepared.remote))
+            && policy
+                .member_direct()
+                .is_some_and(|paths| paths.permits_candidate(&self.prepared.remote))
         {
             Ok(())
         } else {
@@ -554,7 +657,10 @@ pub(super) async fn verify_direct(
     prepared: super::MemberDirectCandidate,
 ) -> io::Result<VerifiedDirect> {
     let remote = TransportAddr::Custom(prepared.remote.clone());
-    let generation = prepared.network_validity.clone().unwrap_or_else(|| control.udp_network_generation());
+    let generation = prepared
+        .network_validity
+        .clone()
+        .unwrap_or_else(|| control.udp_network_generation());
     let probe = control
         .paths()
         .iter()
@@ -590,7 +696,6 @@ pub(in crate::endpoint) fn watch_path_candidates(
     }
     // Contact inputs can arrive before any business stream. Queue each
     // permitted route once and bound the number of simultaneous QUIC probes.
-    let (sender, receiver) = mpsc::unbounded_channel();
     let generation = endpoint.udp_network_generation();
     let traversal = direct.and_then(|_| {
         endpoint
@@ -607,8 +712,8 @@ pub(in crate::endpoint) fn watch_path_candidates(
         member_relay,
         native_relay,
         dialer: connection.side().is_client(),
-        sender,
-        learned: Mutex::new((generation, BTreeSet::new())),
+        pending: Mutex::new((generation, PendingCandidates::default())),
+        pending_changed: Notify::new(),
         traversal,
         activity: activity.clone(),
         last_traversal: Default::default(),
@@ -623,7 +728,6 @@ pub(in crate::endpoint) fn watch_path_candidates(
         connection,
         activity.path_activity(),
         candidates.clone(),
-        receiver,
     ));
     Some(candidates)
 }
@@ -632,7 +736,6 @@ async fn watch(
     connection: Connection,
     mut activity: watch::Receiver<bool>,
     candidates: Arc<PathCandidates>,
-    receiver: mpsc::UnboundedReceiver<TransportAddr>,
 ) {
     let direct_offer_received = Notify::new();
     let mut offer_activity = activity.clone();
@@ -657,7 +760,12 @@ async fn watch(
                 .filter(|address| candidates.permits(&TransportAddr::Custom(address.clone())))
                 .collect();
             #[cfg(feature = "miopunch-test-hooks")]
-            let current_ordered = if candidates.endpoint.inner.static_config.suppress_member_direct_announcements {
+            let current_ordered = if candidates
+                .endpoint
+                .inner
+                .static_config
+                .suppress_member_direct_announcements
+            {
                 Vec::new()
             } else {
                 current_ordered
@@ -687,6 +795,7 @@ async fn watch(
     let receive = async {
         let mut received_direct = false;
         while let Ok(stream) = connection.accept_uni().await {
+            let generation = candidates.endpoint.udp_network_generation();
             let Ok(Ok((addresses, traversal))) =
                 time::timeout(EXCHANGE_LIMIT, read_offer(stream)).await
             else {
@@ -712,7 +821,7 @@ async fn watch(
                 if accepted
                     && candidates.permits(&address)
                     && peer_offers
-                        .send(PeerOffer::Candidate(address))
+                        .send(PeerOffer::Candidate(generation.clone(), address))
                         .await
                         .is_err()
                 {
@@ -729,10 +838,9 @@ async fn watch(
         }
     };
     let known = async {
-        let mut receiver = receiver;
         let mut paths = connection.paths_stream();
         let mut generation = candidates.endpoint.udp_network_generation();
-        let mut attempted = BTreeSet::new();
+        let mut attempted = AddressHistory::default();
         let mut verified_direct_hints: VecDeque<TransportAddr> = VecDeque::new();
         let mut in_flight_addrs = BTreeSet::new();
         let mut redial_queue = VecDeque::new();
@@ -753,16 +861,18 @@ async fn watch(
         let mut previously_concurrent = *concurrent_business.borrow();
         let mut previously_healthy_direct = *healthy_direct.borrow();
         loop {
-            let has_slot = in_flight.len() < MAX_CANDIDATES;
             let active = *activity.borrow_and_update();
             let business_now = *business_activity.borrow_and_update();
             let concurrent_now = *concurrent_business.borrow_and_update();
             let healthy_now = *healthy_direct.borrow_and_update();
             let now = time::Instant::now();
-            let current = candidates.endpoint.udp_network_generation();
+            let current = candidates.refresh_generation();
             if generation != current {
                 generation = current;
-                attempted.clear();
+                attempted = AddressHistory::default();
+                in_flight.clear();
+                in_flight_addrs.clear();
+                traversal_running = false;
                 verified_direct_hints.clear();
                 redial_queue.clear();
                 redial_backoff.clear();
@@ -770,6 +880,7 @@ async fn watch(
                 traversal_failures = 0;
                 next_traversal = traversal_interval.map(|_| now);
             }
+            let has_slot = in_flight.len() < MAX_CANDIDATES;
             let business_reopened = business_now && !previously_business;
             let concurrent_started = concurrent_now && !previously_concurrent;
             let healthy_dropped = previously_healthy_direct && !healthy_now;
@@ -805,9 +916,9 @@ async fn watch(
                 now,
                 |hint| {
                     candidates.permits(hint)
-                        && !open_paths
-                            .as_ref()
-                            .is_some_and(|paths| paths.iter().any(|path| path.remote_addr() == hint))
+                        && !open_paths.as_ref().is_some_and(|paths| {
+                            paths.iter().any(|path| path.remote_addr() == hint)
+                        })
                 },
                 &in_flight_addrs,
                 &mut redial_queue,
@@ -821,9 +932,14 @@ async fn watch(
                 (retry.deadline > now || in_flight_addrs.contains(address))
                     && candidates.permits(address)
             });
-            if candidates.dialer && has_slot && active
-                && let Some((address, deadline)) = relay_retries.iter()
-                    .filter(|(address, retry)| retry.retry_at <= now && !in_flight_addrs.contains(*address))
+            if candidates.dialer
+                && has_slot
+                && active
+                && let Some((address, deadline)) = relay_retries
+                    .iter()
+                    .filter(|(address, retry)| {
+                        retry.retry_at <= now && !in_flight_addrs.contains(*address)
+                    })
                     .map(|(address, retry)| (address.clone(), retry.deadline))
                     .next()
             {
@@ -834,23 +950,27 @@ async fn watch(
                     let paths = &candidates;
                     in_flight.push(
                         async move {
-                            let result = process_candidate(
-                                original, paths, address.clone(), Some(deadline),
-                            ).await;
+                            let result =
+                                process_candidate(original, paths, address.clone(), Some(deadline))
+                                    .await;
                             CandidateCompletion::Address { address, result }
-                        }.boxed(),
+                        }
+                        .boxed(),
                     );
                     continue;
                 }
             }
             if has_slot && let Some(address) = redial_queue.pop_front() {
-                if candidates.permits(&address) && attempted.insert(address.clone()) {
+                if !in_flight_addrs.contains(&address)
+                    && candidates.permits(&address)
+                    && attempted.insert(address.clone())
+                {
                     in_flight_addrs.insert(address.clone());
                     in_flight.push(
                         async {
-                            let result = process_candidate(
-                                &connection, &candidates, address.clone(), None,
-                            ).await;
+                            let result =
+                                process_candidate(&connection, &candidates, address.clone(), None)
+                                    .await;
                             CandidateCompletion::Address { address, result }
                         }
                         .boxed(),
@@ -889,8 +1009,11 @@ async fn watch(
                     continue;
                 }
             }
-            if candidates.dialer && has_slot && active
-                && let Some(relay_due) = relay_retries.iter()
+            if candidates.dialer
+                && has_slot
+                && active
+                && let Some(relay_due) = relay_retries
+                    .iter()
                     .filter(|(address, _)| !in_flight_addrs.contains(*address))
                     .map(|(_, retry)| retry.retry_at)
                     .min()
@@ -919,6 +1042,14 @@ async fn watch(
                                 #[cfg(feature = "miopunch-test-hooks")]
                                 candidates.relay_failures.fetch_add(1, std::sync::atomic::Ordering::Release);
                                 let completed_at = time::Instant::now();
+                                if relay_retries.len() == MAX_ADDRESS_HISTORY
+                                    && !relay_retries.contains_key(&address)
+                                    && let Some(oldest) = relay_retries.iter()
+                                        .min_by_key(|(_, retry)| retry.deadline)
+                                        .map(|(addr, _)| addr.clone())
+                                {
+                                    relay_retries.remove(&oldest);
+                                }
                                 let retry = relay_retries.entry(address.clone()).or_insert(RelayRetry {
                                     deadline,
                                     retry_at: completed_at,
@@ -976,28 +1107,36 @@ async fn watch(
                     continue;
                 },
                 Some(address) = peer_receiver.recv(), if has_slot => address,
-                Some(address) = receiver.recv(), if has_slot && active => PeerOffer::Candidate(address),
+                offer = candidates.next_local(&generation), if has_slot && active => offer,
                 _ = async { time::sleep_until(wake_at.expect("scheduled direct traversal")).await }, if wake_at.is_some() => continue,
                 else => break,
             };
             let address = match offer {
-                PeerOffer::Candidate(hint) => hint,
+                PeerOffer::Candidate(received, hint)
+                    if received == generation && received.is_current() =>
+                {
+                    hint
+                }
+                PeerOffer::Candidate(..) => continue,
                 PeerOffer::Traversal => {
                     traversal_interval = candidates.traversal.map(|(_, interval)| interval);
                     next_traversal.get_or_insert(now);
                     continue;
                 }
             };
-            if candidates.permits(&address) && attempted.insert(address.clone()) {
+            if !in_flight_addrs.contains(&address)
+                && candidates.permits(&address)
+                && attempted.insert(address.clone())
+            {
                 if traversal_interval.is_some() {
                     next_traversal.get_or_insert(now);
                 }
                 in_flight_addrs.insert(address.clone());
                 in_flight.push(
                     async {
-                        let result = process_candidate(
-                            &connection, &candidates, address.clone(), None,
-                        ).await;
+                        let result =
+                            process_candidate(&connection, &candidates, address.clone(), None)
+                                .await;
                         CandidateCompletion::Address { address, result }
                     }
                     .boxed(),
@@ -1182,9 +1321,10 @@ async fn validate(
         )
         .await?
     else {
-        return Ok(connection.paths().iter().any(|path| {
-            path.remote_addr() == &remote && path.stats().acknowledgment.is_some()
-        }));
+        return Ok(connection
+            .paths()
+            .iter()
+            .any(|path| path.remote_addr() == &remote && path.stats().acknowledgment.is_some()));
     };
     let mut paths = connection.paths_stream();
     let probe = loop {
@@ -1249,7 +1389,7 @@ fn schedule_verified_direct_redials(
     in_flight_addrs: &BTreeSet<TransportAddr>,
     redial_queue: &mut VecDeque<TransportAddr>,
     redial_backoff: &mut HashMap<TransportAddr, (u32, time::Instant)>,
-    attempted: &mut BTreeSet<TransportAddr>,
+    attempted: &mut AddressHistory,
 ) -> Option<time::Instant> {
     let mut next_redial_wake: Option<time::Instant> = None;
     if dialer
@@ -1257,10 +1397,7 @@ fn schedule_verified_direct_redials(
         && (business_reopened || concurrent_now || !healthy_now)
     {
         for hint in verified_direct_hints {
-            if !can_redial(hint)
-                || in_flight_addrs.contains(hint)
-                || redial_queue.contains(hint)
-            {
+            if !can_redial(hint) || in_flight_addrs.contains(hint) || redial_queue.contains(hint) {
                 continue;
             }
             if business_reopened || concurrent_started || healthy_dropped {
@@ -1276,6 +1413,9 @@ fn schedule_verified_direct_redials(
                 continue;
             }
             attempted.remove(hint);
+            if redial_queue.len() == MAX_VERIFIED_DIRECT_HINTS {
+                redial_queue.pop_front();
+            }
             redial_queue.push_back(hint.clone());
         }
     }
@@ -1285,6 +1425,29 @@ fn schedule_verified_direct_redials(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_candidates_and_history_evict_oldest_entries() {
+        let address = |id| TransportAddr::Custom(CustomAddr::from_parts(id, &[]));
+        let mut pending = PendingCandidates::default();
+        for index in 0..=MAX_ADDRESS_HISTORY {
+            assert!(pending.push(address(index as u64)));
+        }
+        assert_eq!(pending.queue.len(), MAX_PENDING_CANDIDATES);
+        assert_eq!(
+            pending.queue.back(),
+            Some(&address(MAX_ADDRESS_HISTORY as u64))
+        );
+        assert!(!pending.push(address(MAX_ADDRESS_HISTORY as u64)));
+        assert!(pending.push(address(0)));
+
+        let mut history = AddressHistory::default();
+        for index in 0..=MAX_ADDRESS_HISTORY {
+            assert!(history.insert(address(index as u64)));
+        }
+        assert_eq!(history.0.len(), MAX_ADDRESS_HISTORY);
+        assert_eq!(history.0.front(), Some(&address(1)));
+    }
 
     #[tokio::test]
     async fn separate_repair_preempts_traversal_before_taking_its_socket() {
@@ -1343,13 +1506,16 @@ mod tests {
 
     #[test]
     fn concurrent_business_retries_verified_direct_hint_after_transient_backoff() {
-        let hint = TransportAddr::Custom(iroh_base::CustomAddr::from_parts(0x6d696f746370, &[127, 0, 0, 1, 0x10, 0x00]));
+        let hint = TransportAddr::Custom(iroh_base::CustomAddr::from_parts(
+            0x6d696f746370,
+            &[127, 0, 0, 1, 0x10, 0x00],
+        ));
         let mut verified = VecDeque::new();
         verified.push_back(hint.clone());
         let in_flight = BTreeSet::new();
         let mut redial_queue = VecDeque::new();
         let mut redial_backoff = HashMap::new();
-        let mut attempted = BTreeSet::new();
+        let mut attempted = AddressHistory::default();
         attempted.insert(hint.clone());
 
         let t0 = time::Instant::now();
@@ -1375,7 +1541,7 @@ mod tests {
         );
         assert_eq!(wake, Some(due));
         assert!(redial_queue.is_empty());
-        assert!(attempted.contains(&hint));
+        assert!(attempted.0.contains(&hint));
 
         // Once the backoff deadline passes, the hint is cleared from `attempted` and queued.
         let wake_after = schedule_verified_direct_redials(
@@ -1394,7 +1560,7 @@ mod tests {
             &mut attempted,
         );
         assert_eq!(wake_after, None);
-        assert!(!attempted.contains(&hint));
+        assert!(!attempted.0.contains(&hint));
         assert_eq!(redial_queue.pop_front(), Some(hint));
     }
 }

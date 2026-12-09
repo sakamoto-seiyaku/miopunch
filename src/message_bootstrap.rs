@@ -1,7 +1,10 @@
 //! Private relay candidate preparation for the common coordinator.
 use crate::admission_gate::AdmissionGate;
 use iroh::TransportAddr;
-use std::{io, time::Duration};
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
 
 fn debug_relay_check(
     connection: &iroh::endpoint::ControlHandle,
@@ -55,7 +58,7 @@ fn debug_relay_check(
         .as_object_mut()
         .unwrap()
         .retain(|_, value| !value.is_null());
-    eprintln!("[DEBUG-mio76-relay] {details}");
+    let _ = writeln!(std::io::stderr(), "[DEBUG-mio76-relay] {details}");
 }
 
 fn relay_probe_debug_details(
@@ -217,7 +220,8 @@ pub(crate) async fn prepare_relay_control(
         serde_json::json!({"localCandidateCount":local_snapshot_count,"validationOk":validation.is_ok(),"errorKind":validation.as_ref().err().map(|error|format!("{:?}",error.kind()))}),
     );
     if let Err(error) = &validation {
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr(),
             "MESSAGE_RELAY_VALIDATION_FAILED stable_id={} error={error}",
             connection.stable_id()
         );
@@ -233,13 +237,15 @@ pub(crate) async fn prepare_relay_control(
     );
     let continuity = finished?;
     check()?;
-    println!(
+    let _ = writeln!(
+        std::io::stderr(),
         "{}",
         serde_json::json!({"event":"relay-path", "stableId":connection.stable_id(),"privateStreamId":stream_id,
             "stableUnchanged":continuity.stable_unchanged,"bindingUnchanged":continuity.binding_unchanged,"probe":observation,
             "relayFramesAfterConfirmation":connection.paths().iter().filter(|path|path.is_relay()).map(|path|serde_json::json!({"pathId":path.id().to_string(),"selected":path.is_selected(),"streamSent":path.stats().frame_tx.stream,"streamReceived":path.stats().frame_rx.stream})).collect::<Vec<_>>()})
     );
-    println!(
+    let _ = writeln!(
+        std::io::stderr(),
         "MESSAGE_RELAY_VALIDATED stable_id={} peer={} paths={:?}",
         connection.stable_id(),
         connection.remote_id(),

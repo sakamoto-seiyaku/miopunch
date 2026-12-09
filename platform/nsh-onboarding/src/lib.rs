@@ -1,25 +1,25 @@
 mod clipboard;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 mod desktop_input;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 mod desktop_stream;
 mod diagnostics;
 pub use diagnostics::sanitize_diagnostic_text;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 mod file_picker;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 pub mod launch;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 mod links;
 mod node;
 pub use node::{RuntimeMode, WorkerOptions, configure_worker_options};
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 mod shares;
 #[cfg(test)]
 mod ui_refresh_tests;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "host-runtime"))]
 pub mod windows_share;
-#[cfg(any(windows, test))]
+#[cfg(any(test, all(windows, feature = "host-runtime")))]
 pub(crate) use miocube_share_ipc as windows_share_ipc;
 
 use miocube_types::device::DeviceAction;
@@ -48,6 +48,11 @@ fn control(label: impl IntoReactive<SharedString>, action: impl Fn() + 'static) 
 }
 
 fn code_image(code: &str) -> Option<ImageSrc> {
+    let (size, rgba) = code_pixels(code)?;
+    Some(ImageSrc::rgba(size, size, rgba))
+}
+
+fn code_pixels(code: &str) -> Option<(u32, Vec<u8>)> {
     let qr = QrCode::encode_text(code, QrCodeEcc::Low).ok()?;
     let pixels = ((qr.size() + 8) * 3) as u32;
     let mut rgba = Vec::with_capacity((pixels * pixels * 4) as usize);
@@ -61,7 +66,7 @@ fn code_image(code: &str) -> Option<ImageSrc> {
             rgba.extend_from_slice(&[color, color, color, 255]);
         }
     }
-    Some(ImageSrc::rgba(pixels, pixels, rgba))
+    Some((pixels, rgba))
 }
 
 fn decode_qr(width: usize, height: usize, gray: &[u8]) -> Option<String> {
@@ -76,7 +81,7 @@ fn decode_qr(width: usize, height: usize, gray: &[u8]) -> Option<String> {
 #[derive(Clone, Copy)]
 struct Ui {
     worker: &'static Worker,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
     owner: Owner,
     state: Signal<Snapshot>,
     draft: Signal<String>,
@@ -85,11 +90,11 @@ struct Ui {
     message: Signal<String>,
     tab: Signal<Tab>,
     confirmation: Signal<Option<(String, DeviceAction)>>,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
     desktop_input: desktop_input::Panel,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
     desktop_stream: desktop_stream::Panel,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
     links: links::Panel,
     #[cfg(target_os = "android")]
     recovery_exported: Signal<bool>,
@@ -100,14 +105,14 @@ enum Tab {
     #[default]
     Devices,
     Add,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
     Share,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
     DesktopInput,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
     DesktopStream,
     Clipboard,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
     Links,
 }
 
@@ -311,20 +316,20 @@ impl Ui {
                 move || self.state.with(|state| state.administrator),
                 move || control("添加设备", move || self.tab.set(Tab::Add)),
             ));
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         let tabs = tabs.child(control("分享文件", move || self.tab.set(Tab::Share)));
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         let tabs = tabs.child(control("键鼠共享", move || {
             self.tab.set(Tab::DesktopInput);
             self.state
                 .with(|state| self.desktop_input.open(self, state));
         }));
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         let tabs = tabs.child(control("桌面串流", move || self.tab.set(Tab::DesktopStream)));
         let tabs = tabs
             .flex_wrap()
             .child(control("剪贴板", move || self.tab.set(Tab::Clipboard)));
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         let tabs = tabs.child(control("链路信息", move || self.tab.set(Tab::Links)));
         let active_tab = computed(move || {
             let tab = self.tab.get();
@@ -362,14 +367,14 @@ impl Ui {
                     .child(self.edit_code(true))
                     .into_element()
             }
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
             Tab::Share => shares::panel(self),
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
             Tab::DesktopInput => self.desktop_input.render(self),
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
             Tab::DesktopStream => self.desktop_stream.render(self),
             Tab::Clipboard => clipboard::panel(self),
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
             Tab::Links => self.links.render(self),
         }
     }
@@ -629,12 +634,16 @@ fn peer_label(devices: &[node::Device], id: &str) -> String {
 
 #[component]
 pub fn App() -> impl IntoElement {
+    #[cfg(feature = "host-runtime")]
     let Some(base) = element::data_dir().or_else(platform_data) else {
         return view().child(text("应用数据目录不可用。"));
     };
     let ui = Ui {
+        #[cfg(feature = "host-runtime")]
         worker: worker(base),
-        #[cfg(any(windows, test))]
+        #[cfg(not(feature = "host-runtime"))]
+        worker: worker(),
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         owner: Owner::current(),
         state: signal(Snapshot::default()),
         draft: signal(String::new()),
@@ -643,16 +652,16 @@ pub fn App() -> impl IntoElement {
         message: signal(String::new()),
         tab: signal(Tab::Devices),
         confirmation: signal(None),
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         desktop_input: desktop_input::Panel::new(),
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         desktop_stream: desktop_stream::Panel::new(),
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         links: links::Panel::new(),
         #[cfg(target_os = "android")]
         recovery_exported: signal(false),
     };
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "host-runtime"))]
     if let Err(error) = windows_share::start_receiver(ui.worker.sender.clone()) {
         ui.message.set(error);
     }
@@ -772,17 +781,17 @@ pub fn App() -> impl IntoElement {
         .child(content)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TrayMenuAction {
+pub enum TrayMenuAction {
     Open,
     StartService,
     StopService,
     Quit,
 }
 
-#[cfg(any(windows, test))]
-pub(crate) fn tray_menu_descriptors(service_attached: bool) -> Vec<(&'static str, TrayMenuAction)> {
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
+pub fn tray_menu_descriptors(service_attached: bool) -> Vec<(&'static str, TrayMenuAction)> {
     if service_attached {
         vec![
             ("打开 MioCube", TrayMenuAction::Open),
@@ -798,8 +807,8 @@ pub(crate) fn tray_menu_descriptors(service_attached: bool) -> Vec<(&'static str
     }
 }
 
-#[cfg(any(windows, test))]
-pub(crate) fn tray_menu_labels(service_attached: bool) -> Vec<&'static str> {
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
+pub fn tray_menu_labels(service_attached: bool) -> Vec<&'static str> {
     tray_menu_descriptors(service_attached)
         .into_iter()
         .map(|(label, _)| label)
@@ -885,11 +894,12 @@ fn shell_path(path: &std::path::Path) -> PathBuf {
     spelling.into()
 }
 
-#[cfg(all(not(windows), test))]
+#[cfg(all(not(windows), any(test, not(feature = "host-runtime"))))]
 fn shell_path(path: &std::path::Path) -> PathBuf {
     path.to_owned()
 }
 
+#[cfg(any(feature = "host-runtime", target_os = "android"))]
 fn platform_data() -> Option<PathBuf> {
     #[cfg(target_os = "android")]
     return Some(PathBuf::from("/data/user/0/org.miocube.onboarding/files"));

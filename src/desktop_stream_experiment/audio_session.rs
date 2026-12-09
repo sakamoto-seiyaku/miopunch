@@ -292,6 +292,63 @@ pub(super) enum AudioControlEvent {
     },
 }
 
+/// Keep the latest reset and the latest transition of each state class in
+/// arrival order. In particular, a live update cannot erase a pending retirement.
+#[derive(Default)]
+pub(super) struct AudioControlMailbox {
+    pending: Mutex<VecDeque<AudioControlEvent>>,
+    notify: Notify,
+}
+
+impl AudioControlEvent {
+    fn class(self) -> u8 {
+        match self {
+            Self::Reset { .. } => 0,
+            Self::State {
+                state: AudioHostState::DisabledByViewer,
+                ..
+            } => 1,
+            Self::State {
+                state: AudioHostState::Unavailable,
+                ..
+            } => 2,
+            Self::State { .. } => 3,
+        }
+    }
+}
+
+impl AudioControlMailbox {
+    pub(super) fn push(&self, event: AudioControlEvent) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let AudioControlEvent::Reset { audio_epoch, .. } = event
+            && pending.iter().any(|previous| {
+                matches!(previous,
+                AudioControlEvent::Reset { audio_epoch: epoch, .. } if *epoch >= audio_epoch)
+            })
+        {
+            return;
+        }
+        pending.retain(|previous| previous.class() != event.class());
+        pending.push_back(event);
+        drop(pending);
+        self.notify.notify_one();
+    }
+
+    async fn recv(&self) -> AudioControlEvent {
+        loop {
+            if let Some(event) = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+            {
+                return event;
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
 /// Outcome of attempting to send one `AudioFrame` on [`AudioStreamSender`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AudioSendOutcome {
@@ -495,7 +552,11 @@ impl Default for AudioFrameQueue {
 }
 
 impl AudioFrameQueue {
-    fn push(&self, item: QueuedAudioFrame, backlog_signal: &BacklogSignal) -> Option<QueuedAudioFrame> {
+    fn push(
+        &self,
+        item: QueuedAudioFrame,
+        backlog_signal: &BacklogSignal,
+    ) -> Option<QueuedAudioFrame> {
         if self.closed.load(Ordering::Acquire) {
             if let Some(reply) = item.reply {
                 let _ = reply.send(Ok(AudioSendOutcome::Cancelled));
@@ -791,7 +852,11 @@ impl AudioSenderWorker {
         let prev = self.host_state;
         self.host_state = state;
         self.host_muted = host_muted;
-        *self.shared.host_state.lock().unwrap_or_else(|e| e.into_inner()) = state;
+        *self
+            .shared
+            .host_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = state;
         self.shared.host_muted.store(host_muted, Ordering::Release);
         *self.host_status.lock().unwrap_or_else(|e| e.into_inner()) = Some((
             if self.enabled {
@@ -870,11 +935,9 @@ impl AudioSenderWorker {
             .store(self.audio_epoch, Ordering::Release);
         self.needs_discontinuity = true;
         self.shared.resets.fetch_add(1, Ordering::Release);
-        let dropped = self
-            .queue
-            .drain_with(AudioSendOutcome::ResetBacklog {
-                new_epoch: self.audio_epoch,
-            });
+        let dropped = self.queue.drain_with(AudioSendOutcome::ResetBacklog {
+            new_epoch: self.audio_epoch,
+        });
         if dropped > 0 {
             self.shared
                 .dropped_stale_frames
@@ -1080,9 +1143,7 @@ impl AudioSenderWorker {
                     .await
                     .map(|_| AudioSendOutcome::Paused)
                 } else {
-                    self.sync_settings()
-                        .await
-                        .map(|_| AudioSendOutcome::Paused)
+                    self.sync_settings().await.map(|_| AudioSendOutcome::Paused)
                 };
                 send_reply(reply, res);
             }
@@ -1228,7 +1289,11 @@ impl AudioStreamSender {
     /// `Ok(false)` if the session was cancelled/revoked).
     pub async fn wait_ready(&mut self) -> io::Result<bool> {
         let (tx, rx) = oneshot::channel();
-        if self.cmd_tx.send(SenderCommand::WaitReady { reply: tx }).is_err() {
+        if self
+            .cmd_tx
+            .send(SenderCommand::WaitReady { reply: tx })
+            .is_err()
+        {
             return Ok(false);
         }
         rx.await.unwrap_or(Ok(false))
@@ -1366,7 +1431,7 @@ impl AudioStreamSender {
 pub struct AudioStreamReceiver {
     session_id: u64,
     audio_slot: Arc<LatestAudioSlot>,
-    control_rx: mpsc::UnboundedReceiver<AudioControlEvent>,
+    control: Arc<AudioControlMailbox>,
     viewer_enabled_rx: watch::Receiver<bool>,
     viewer_enabled_open: bool,
     cancel: CancellationToken,
@@ -1393,7 +1458,7 @@ impl AudioStreamReceiver {
         initial_host_state: AudioHostState,
         initial_host_muted: bool,
         audio_slot: Arc<LatestAudioSlot>,
-        control_rx: mpsc::UnboundedReceiver<AudioControlEvent>,
+        control: Arc<AudioControlMailbox>,
         viewer_enabled_rx: watch::Receiver<bool>,
         cancel: CancellationToken,
         cancel_error: Arc<Mutex<Option<io::ErrorKind>>>,
@@ -1409,7 +1474,7 @@ impl AudioStreamReceiver {
         Self {
             session_id,
             audio_slot,
-            control_rx,
+            control,
             viewer_enabled_rx,
             viewer_enabled_open: true,
             cancel,
@@ -1458,8 +1523,13 @@ impl AudioStreamReceiver {
     }
 
     pub fn stale_streams_rejected(&self) -> u64 {
-        self.stale_streams_rejected
-            .saturating_add(self.audio_slot.state.lock().map(|g| g.rejected_at_admission).unwrap_or(0))
+        self.stale_streams_rejected.saturating_add(
+            self.audio_slot
+                .state
+                .lock()
+                .map(|g| g.rejected_at_admission)
+                .unwrap_or(0),
+        )
     }
 
     fn closed_error(&self) -> io::Error {
@@ -1519,9 +1589,9 @@ impl AudioStreamReceiver {
                         self.viewer_enabled_open = false;
                     }
                 }
-                control = self.control_rx.recv() => {
+                control = self.control.recv() => {
                     match control {
-                        Some(AudioControlEvent::Reset { audio_epoch, reason }) => {
+                        AudioControlEvent::Reset { audio_epoch, reason } => {
                             if audio_epoch > self.active_epoch {
                                 if let Some(mut old) = self.current_audio.take() {
                                     old.stop(AUDIO_RESET_STOPPED);
@@ -1549,7 +1619,7 @@ impl AudioStreamReceiver {
                                 }
                             }
                         }
-                        Some(AudioControlEvent::State { state, host_muted }) => {
+                        AudioControlEvent::State { state, host_muted } => {
                             self.host_state = state;
                             self.host_muted = host_muted;
                             match state {
@@ -1570,12 +1640,6 @@ impl AudioStreamReceiver {
                                 }
                             }
                             return Ok(ViewerAudioEvent::StateChanged { state, host_muted });
-                        }
-                        None => {
-                            if let Some(mut old) = self.current_audio.take() {
-                                old.stop(AUDIO_RESET_STOPPED);
-                            }
-                            return Err(self.closed_error());
                         }
                     }
                 }
@@ -1816,16 +1880,18 @@ mod tests {
         let mut rxs = Vec::new();
         for seq in 0..AUDIO_QUEUE_CAPACITY {
             let (tx, rx) = oneshot::channel();
-            assert!(queue
-                .push(
-                    QueuedAudioFrame {
-                        frame: AudioFrame::opus(seq as u32, seq as u64 * 20_000, vec![1; 32]),
-                        enqueued_at: Instant::now(),
-                        reply: Some(tx),
-                    },
-                    &signal,
-                )
-                .is_none());
+            assert!(
+                queue
+                    .push(
+                        QueuedAudioFrame {
+                            frame: AudioFrame::opus(seq as u32, seq as u64 * 20_000, vec![1; 32]),
+                            enqueued_at: Instant::now(),
+                            reply: Some(tx),
+                        },
+                        &signal,
+                    )
+                    .is_none()
+            );
             rxs.push(rx);
         }
         assert!(!signal.take());
@@ -1865,5 +1931,66 @@ mod tests {
         assert_eq!(bridge.received_bytes.len(), 50);
         let final_at = start + Duration::from_millis(499 * 20);
         assert_eq!(bridge.bitrate_kbps(final_at), 128);
+    }
+}
+
+#[cfg(test)]
+mod control_mailbox_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn control_mailbox_coalesces_unpolled_updates_without_losing_retirement() {
+        let mailbox = AudioControlMailbox::default();
+        for audio_epoch in 2..4096 {
+            mailbox.push(AudioControlEvent::Reset {
+                audio_epoch,
+                reason: AudioResetReason::SendBacklog,
+            });
+            mailbox.push(AudioControlEvent::State {
+                state: AudioHostState::Unavailable,
+                host_muted: false,
+            });
+            mailbox.push(AudioControlEvent::State {
+                state: AudioHostState::DisabledByViewer,
+                host_muted: false,
+            });
+            mailbox.push(AudioControlEvent::State {
+                state: AudioHostState::ProcessLoopback,
+                host_muted: true,
+            });
+        }
+        mailbox.push(AudioControlEvent::Reset {
+            audio_epoch: 2,
+            reason: AudioResetReason::ViewerResumed,
+        });
+        assert_eq!(mailbox.pending.lock().unwrap().len(), 4);
+        assert!(matches!(
+            mailbox.recv().await,
+            AudioControlEvent::Reset {
+                audio_epoch: 4095,
+                ..
+            }
+        ));
+        assert!(matches!(
+            mailbox.recv().await,
+            AudioControlEvent::State {
+                state: AudioHostState::Unavailable,
+                ..
+            }
+        ));
+        assert!(matches!(
+            mailbox.recv().await,
+            AudioControlEvent::State {
+                state: AudioHostState::DisabledByViewer,
+                ..
+            }
+        ));
+        assert_eq!(
+            mailbox.recv().await,
+            AudioControlEvent::State {
+                state: AudioHostState::ProcessLoopback,
+                host_muted: true
+            }
+        );
     }
 }

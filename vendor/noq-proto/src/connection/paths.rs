@@ -448,10 +448,11 @@ impl PathData {
         }
     }
 
-    /// A changed or unknown local binding invalidates earlier return-path evidence.
+    /// A changed or unknown local binding invalidates earlier delivery and return-path evidence.
     pub(super) fn set_local_ip(&mut self, local_ip: Option<IpAddr>) {
         if local_ip.is_none() || self.network_path.local_ip != local_ip {
             self.local_binding_epoch += 1;
+            self.acknowledgment = None;
             self.same_path_acked = None;
             self.return_confirmation = None;
         }
@@ -610,7 +611,7 @@ impl PathData {
                     .retain(|_token, i| i.network_path == self.network_path);
 
                 // If there are no challenges for the current path, schedule one
-                if !self.unconfirmed_challenges.is_empty() {
+                if self.unconfirmed_challenges.is_empty() {
                     self.pending_challenge = true;
                 }
                 OnPathResponseReceived::Ignored {
@@ -1333,6 +1334,28 @@ impl core::ops::BitOrAssign for PathRetransmits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_response_schedules_challenge_only_when_current_path_has_none() {
+        let before = FourTuple::from_remote("192.0.2.1:42000".parse().unwrap());
+        let after = FourTuple::from_remote("192.0.2.2:42000".parse().unwrap());
+        let now = Instant::now();
+        for already_sent in [false, true] {
+            let mut path = PathData::new(before, false, None, 0, now, &TransportConfig::default());
+            path.record_path_challenge_sent(now, 1, before);
+            path.network_path = after;
+            if already_sent {
+                path.record_path_challenge_sent(now, 2, after);
+            }
+            assert!(matches!(
+                path.on_path_response_received(now, 1),
+                OnPathResponseReceived::Ignored { sent_on, current_path }
+                    if sent_on == before && current_path == after
+            ));
+            assert_eq!(path.pending_challenge, !already_sent);
+            assert!(!path.validated);
+        }
+    }
 
     #[test]
     fn blocked_off_path_tail_preserves_on_path_and_other_family_responses() {

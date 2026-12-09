@@ -19,6 +19,7 @@ use iroh::endpoint::{Connection, ControlExchange, ControlHandle, RecvStream, Sen
 use iroh_base::CustomAddr;
 use serde_json::{Value, json};
 use std::{
+    io::Write,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -98,7 +99,8 @@ pub async fn serve_stream(
         send.write_all(&request).await?;
         send.finish()?;
     }
-    println!(
+    let _ = writeln!(
+        std::io::stderr(),
         "{}",
         json!({"event":"business","bytes":request.len(),"stableId":connection.stable_id(),
             "alpn":String::from_utf8_lossy(connection.alpn()),"streamId":send.id().to_string(),
@@ -616,7 +618,8 @@ async fn upgrade(
                 pump_fault_rx,
             )
             .await;
-            println!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "{}",
                 json!({"event":"rtc-pump-ended","stableId":stable,"active":io.is_active(),"qualified":io.report().qualified,"failure":result.as_ref().err().map(ToString::to_string),
                     "retirementDiagnostic":io.retirement_diagnostic(),
@@ -686,7 +689,8 @@ async fn upgrade(
                         "datagramSent":path.stats().frame_tx.datagram,
                         "datagramReceived":path.stats().frame_rx.datagram})
                         });
-                    println!(
+                    let _ = writeln!(
+                        std::io::stderr(),
                         "{}",
                         json!({"event":"rtc-active-progress","stage":"probe-created",
                     "stableId":connection.stable_id(),"pathId":probe.path_id(),
@@ -706,7 +710,8 @@ async fn upgrade(
             })
             .await?;
         if active {
-            println!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "{}",
                 json!({"event":"rtc-active-progress","stage":"probe-acknowledged",
                     "stableId":connection.stable_id(),"pathId":probe.path_id(),
@@ -880,7 +885,7 @@ async fn upgrade(
                 {
                     return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
                 }
-                println!("{}", json!({"event":"rtc-path","report":report}));
+                let _ = writeln!(std::io::stderr(), "{}", json!({"event":"rtc-path","report":report}));
                 drop(current);
                 let mut task = owned_pump.take();
                 cancellation_cleanup.pc = None;
@@ -902,7 +907,7 @@ async fn upgrade(
                     let closed = pc.close().await.is_ok();
                     drop(pc);
                     tokio::task::yield_now().await;
-                    println!("{}", json!({"event":"rtc-path-cleanup","stableId":stable_before,
+                    let _ = writeln!(std::io::stderr(), "{}", json!({"event":"rtc-path-cleanup","stableId":stable_before,
                         "switched":true,"cleanup":{"pcClosed":closed,"ownedPumpTasks":lease.report().owned_pump_tasks,
                         "txBytes":lease.report().tx_bytes,"rxBytes":lease.report().rx_bytes,
                         "activePumpTasks":transport.active_pumps(),"activeAssociations":transport.active_associations(),
@@ -930,7 +935,8 @@ async fn upgrade(
                 "sctpState":sctp_state,"originalOpen":connection.weak_handle().is_open(),
                 "route":lease.report(),"socketCount":rtc_probe::sockets()});
             transport.record_cleanup_details_fixture(stable_before, details.clone());
-            println!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "{}",
                 json!({"event":"rtc-native-cleanup-retired","stableId":stable_before,"details":details})
             );
@@ -952,7 +958,8 @@ async fn upgrade(
     drop(pc);
     tokio::task::yield_now().await;
     let cleanup = json!({"pcClosed":closed,"txBytes":lease.report().tx_bytes,"rxBytes":lease.report().rx_bytes,"ownedPumpTasks":lease.report().owned_pump_tasks,"activePumpTasks":transport.active_pumps(),"socketBefore":socket_before,"socketAfter":rtc_probe::sockets(),"activeAssociations":transport.active_associations(),"dataChannel":pump_stats.report()});
-    println!(
+    let _ = writeln!(
+        std::io::stderr(),
         "{}",
         json!({"event":"rtc-path-cleanup","stableId":stable_before,"peer":connection.remote_id(),
             "cleanup":cleanup,"failure":outcome.as_ref().err().map(ToString::to_string),
@@ -980,28 +987,41 @@ impl Drop for CancelRtc {
         // retirement. Normal cleanup already retired the route before emptying it.
         if let Some(pc) = self.pc.take() {
             self.live.store(false, Ordering::Release);
-            self.io.retire_with_reason("candidate-cancellation-cleanup");
             if let Some(pump) = self.pump.take() {
                 pump.abort();
+            }
+            // Arrange closure before retirement or diagnostics, even if a
+            // shared diagnostic lock was poisoned by an earlier unwind.
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = pc.close().await;
+                });
+            }
+            let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.io.retire_with_reason("candidate-cancellation-cleanup");
+            }));
+            if retired.is_err() {
+                let _ = writeln!(std::io::stderr(), "RTC route retirement failed");
             }
             // The enclosing deadline/control cancellation may drop `upgrade`
             // before its normal error tail. Preserve the last real ICE states
             // synchronously without delaying route retirement or PC closure.
-            let events = self
-                .events
-                .lock()
-                .map(|events| events.clone())
-                .unwrap_or_default();
-            println!(
-                "{}",
-                json!({"event":"rtc-candidate-cancelled",
-                "stableId":self.io.report().original_stable_id,"peer":self.peer,
-                "events":events,"route":self.io.report(),
-                "monotonicMs":crate::rtc_transport::diagnostic_monotonic_ms()})
-            );
-            tokio::spawn(async move {
-                let _ = pc.close().await;
-            });
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let events = self
+                    .events
+                    .lock()
+                    .map(|events| events.clone())
+                    .unwrap_or_default();
+                let route = self.io.report();
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{}",
+                    json!({"event":"rtc-candidate-cancelled",
+                    "stableId":route.original_stable_id,"peer":self.peer,
+                    "events":events,"route":route,
+                    "monotonicMs":crate::rtc_transport::diagnostic_monotonic_ms()})
+                );
+            }));
         }
     }
 }
@@ -1050,7 +1070,10 @@ pub(crate) async fn bootstrap_control_unified_handle(
     )
     .await
     .map_err(|error| {
-        match error.downcast_ref::<std::io::Error>().and_then(ControlFailure::from_io) {
+        match error
+            .downcast_ref::<std::io::Error>()
+            .and_then(ControlFailure::from_io)
+        {
             Some(cause) => std::io::Error::other(cause),
             None => ControlFailure::DataPathUnavailable.into_io(),
         }
@@ -1112,7 +1135,10 @@ pub(crate) async fn bootstrap_control_active_handles(
     )
     .await
     .map_err(|error| {
-        match error.downcast_ref::<std::io::Error>().and_then(ControlFailure::from_io) {
+        match error
+            .downcast_ref::<std::io::Error>()
+            .and_then(ControlFailure::from_io)
+        {
             Some(cause) => std::io::Error::other(cause),
             None => std::io::Error::other(error),
         }

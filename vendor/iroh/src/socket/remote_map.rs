@@ -1,16 +1,16 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
     future::poll_fn,
     hash::Hash,
-    net::SocketAddr,
-    sync::Arc,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
     task::{Context, Poll, Waker, ready},
 };
 
 use iroh_base::{CustomAddr, EndpointAddr, EndpointId, RelayUrl};
 use n0_future::task::JoinSet;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{Span, error, trace};
 
@@ -274,6 +274,73 @@ fn to_transport_addr(
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct NetworkChange {
+    is_major: bool,
+    families: [bool; 2],
+    unaffected_ips: Option<Arc<HashSet<IpAddr>>>,
+}
+
+impl NetworkChange {
+    fn merge(&mut self, newer: Self) {
+        self.is_major |= newer.is_major;
+        for (pending, new) in self.families.iter_mut().zip(newer.families) {
+            *pending |= new;
+        }
+        // An IP is unaffected only if every coalesced change kept it intact.
+        // None means there is no reliable per-IP exemption.
+        self.unaffected_ips =
+            self.unaffected_ips
+                .take()
+                .zip(newer.unaffected_ips)
+                .map(|(mut old, new)| {
+                    if !Arc::ptr_eq(&old, &new) {
+                        Arc::make_mut(&mut old).retain(|ip| new.contains(ip));
+                    }
+                    old
+                });
+    }
+}
+
+/// One per actor, separate from the ordinary bounded message inbox.
+#[derive(Debug, Default)]
+pub(super) struct NetworkChanges {
+    pending: Mutex<Option<NetworkChange>>,
+    ready: Notify,
+}
+
+impl NetworkChanges {
+    fn publish(&self, change: NetworkChange) {
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pending) = pending.as_mut() {
+                pending.merge(change);
+            } else {
+                *pending = Some(change);
+            }
+        }
+        self.ready.notify_one();
+    }
+
+    pub(super) async fn next(&self) -> NetworkChange {
+        loop {
+            let ready = self.ready.notified();
+            let change = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(change) = change {
+                return change;
+            }
+            ready.await;
+        }
+    }
+}
+
 /// Stores the state required for starting and cleaning up the `RemoteStateActor`s.
 ///
 /// When this is dropped, this will abort all tasks.
@@ -298,6 +365,7 @@ struct Tasks {
     /// These tasks return their endpoint ID and the list of messages they didn't get to handle
     /// when they shut down.
     tasks: JoinSet<(EndpointId, Vec<RemoteStateMessage>)>,
+    network_changes: HashMap<EndpointId, Arc<NetworkChanges>>,
     /// The waker that notifies `poll_cleanup` when the join set is populated with another task.
     poll_cleanup_waker: Option<Waker>,
     /// The path selector used by all [`RemoteStateActor`]s spawned by this map.
@@ -329,6 +397,7 @@ impl RemoteMap {
                 address_lookup,
                 shutdown_token,
                 tasks: Default::default(),
+                network_changes: Default::default(),
                 poll_cleanup_waker: None,
                 path_selector,
                 connection_path_selector,
@@ -396,6 +465,7 @@ impl RemoteMap {
         if leftover_msgs.is_empty() {
             // the actor shut down cleanly
             self.senders.remove(&remote_id);
+            self.tasks.network_changes.remove(&remote_id);
             trace!(%remote_id, "cleaned up RemoteStateActor");
             true
         } else {
@@ -416,16 +486,13 @@ impl RemoteMap {
         families: [bool; 2],
         unaffected_ips: Option<Arc<std::collections::HashSet<std::net::IpAddr>>>,
     ) {
-        let read = self.senders.read_only();
-        let guard = read.guard();
-        for sender in read.values(&guard) {
-            sender
-                .try_send(RemoteStateMessage::NetworkChange {
-                    is_major,
-                    families,
-                    unaffected_ips: unaffected_ips.clone(),
-                })
-                .ok();
+        let change = NetworkChange {
+            is_major,
+            families,
+            unaffected_ips,
+        };
+        for pending in self.tasks.network_changes.values() {
+            pending.publish(change.clone());
         }
     }
 
@@ -500,6 +567,7 @@ impl Tasks {
     ) -> mpsc::Sender<RemoteStateMessage> {
         // Ensure there is a RemoteMappedAddr for this EndpointId.
         mapped_addrs.endpoint_addrs.get(&eid);
+        let network_changes = self.network_changes.entry(eid).or_default().clone();
         let sender = RemoteStateActor::new(
             eid,
             self.local_direct_addrs.clone(),
@@ -512,6 +580,7 @@ impl Tasks {
         )
         .start(
             initial_msgs,
+            network_changes,
             &mut self.tasks,
             self.shutdown_token.clone(),
             self.span.clone(),
@@ -568,6 +637,32 @@ mod tests {
         biased_rtt_path_selector::BiasedRttPathSelector,
         transports::{OwnedTransmit, Transmit},
     };
+
+    #[test]
+    fn pending_network_changes_merge_families_and_intersect_exempt_ips() {
+        let changes = NetworkChanges::default();
+        let same = "192.0.2.1".parse::<IpAddr>().unwrap();
+        let removed = "192.0.2.2".parse::<IpAddr>().unwrap();
+        changes.publish(NetworkChange {
+            is_major: true,
+            families: [true, false],
+            unaffected_ips: Some(Arc::new(HashSet::from([same, removed]))),
+        });
+        changes.publish(NetworkChange {
+            is_major: false,
+            families: [false, true],
+            unaffected_ips: Some(Arc::new(HashSet::from([same]))),
+        });
+
+        let merged = now_or_never(changes.next()).unwrap();
+        assert!(merged.is_major);
+        assert_eq!(merged.families, [true, true]);
+        assert_eq!(
+            merged.unaffected_ips.as_deref(),
+            Some(&HashSet::from([same]))
+        );
+        assert!(now_or_never(changes.next()).is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn pending_initial_send_does_not_block_remote_actor_inbox() {

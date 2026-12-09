@@ -199,3 +199,119 @@ impl Edge {
         self.point(sign * distance, 0)
     }
 }
+
+use crate::VerifyingKeyId;
+use std::collections::{BTreeMap, BTreeSet};
+pub use crate::host_ipc::PlacementDto as Placement;
+const MAX_MONITORS: usize = 16;
+
+impl Placement {
+    /// Monitor rectangles in the shared arrangement coordinate space.
+    pub fn physical_monitors(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.monitors
+            .iter()
+            .map(|rect| rect.translated(self.offset))
+    }
+
+    /// Shared lines in arrangement coordinates. The edge axis has zero width
+    /// or height so the editor can render the seam independently of its scale.
+    pub fn shared_edges(&self, other: &Self) -> Vec<Rect> {
+        let mut segments = Vec::new();
+        for local in self.physical_monitors() {
+            for remote in other.physical_monitors() {
+                for edge in Edge::ALL {
+                    if let Some((start, end)) = overlap(edge, local, remote) {
+                        let a = edge.point(edge.line(local), start);
+                        let b = edge.point(edge.line(local), end);
+                        segments.push(Rect::new(a.x, a.y, b.x, b.y));
+                    }
+                }
+            }
+        }
+        segments
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Arrangement(Vec<Placement>);
+
+impl Arrangement {
+    pub fn new(mut placements: Vec<Placement>) -> Result<Self, &'static str> {
+        placements.sort_by_key(|placement| placement.node);
+        if placements.len() < 2
+            || placements.len() > 8
+            || placements.iter().any(|p| {
+                !p.offset.valid()
+                    || !valid_monitors(&p.monitors)
+                    || p.physical_monitors().any(|rect| !rect.valid())
+            })
+            || placements
+                .windows(2)
+                .any(|pair| pair[0].node == pair[1].node)
+            || placements.iter().enumerate().any(|(index, a)| {
+                placements[index + 1..].iter().any(|b| {
+                    a.physical_monitors()
+                        .any(|x| b.physical_monitors().any(|y| x.overlaps(y)))
+                })
+            })
+        {
+            return Err("invalid desktop arrangement");
+        }
+        Ok(Self(placements))
+    }
+
+    pub fn placements(&self) -> &[Placement] {
+        &self.0
+    }
+
+    pub fn desktop(&self, node: VerifyingKeyId) -> Option<&Placement> {
+        self.0.iter().find(|placement| placement.node == node)
+    }
+}
+
+fn overlap(side: Edge, source: Rect, target: Rect) -> Option<(i32, i32)> {
+    if side.line(source) != side.opposite().line(target) {
+        return None;
+    }
+    let (a, b) = side.span(source);
+    let (c, d) = side.span(target);
+    let (start, end) = (a.max(c), b.min(d));
+    (start < end).then_some((start, end))
+}
+
+fn valid_monitors(monitors: &[Rect]) -> bool {
+    !monitors.is_empty()
+        && monitors.len() <= MAX_MONITORS
+        && monitors.iter().all(|rect| rect.valid())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopInputStatus {
+    pub capable: bool,
+    pub enabled: bool,
+    pub available: bool,
+    pub drop_error: Option<String>,
+    pub standby: BTreeSet<VerifyingKeyId>,
+    pub suspended_for_stream: BTreeSet<VerifyingKeyId>,
+    pub last_reason: Option<DesktopInputEndReason>,
+    pub drag: DesktopDragStatus,
+    pub arrangement: Option<Arrangement>,
+    pub layout_version: Option<DesktopLayoutVersion>,
+    /// Peers still awaiting confirmation of a layout authored here.
+    pub layout_pending_peers: Option<usize>,
+    pub controlling: Option<VerifyingKeyId>,
+    pub controlled_by: Option<VerifyingKeyId>,
+    pub permitted_members: BTreeSet<VerifyingKeyId>,
+    pub display_sizes: BTreeMap<VerifyingKeyId, Vec<Rect>>,
+    pub handoff_issue: Option<(VerifyingKeyId, DesktopInputIssue)>,
+}
+
+pub type DesktopLayoutVersion = (u64, VerifyingKeyId);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DesktopDragStatus {
+    #[default]
+    Idle,
+    Hovering,
+    Transferring(usize),
+}

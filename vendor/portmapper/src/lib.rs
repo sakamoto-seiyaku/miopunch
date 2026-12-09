@@ -670,6 +670,11 @@ impl Service {
     }
 
     fn get_mapping(&mut self, external_addr: Option<(Ipv4Addr, NonZeroU16)>) {
+        // Same-port requests share the in-progress acquisition or renewal. A
+        // different port takes the cancellation and release path first.
+        if self.mapping_task.is_some() {
+            return;
+        }
         if let Some(local_port) = self.local_port {
             self.metrics.mapping_attempts.inc();
 
@@ -831,4 +836,35 @@ fn ip_and_gateway() -> Result<(Ipv4Addr, Ipv4Addr), ProbeError> {
     };
 
     Ok((local_ip, gateway))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn repeated_procure_and_expiry_keep_the_pending_mapping_task() {
+        let (_tx, rx) = mpsc::channel(1);
+        let metrics = Arc::new(Metrics::default());
+        let (mut service, _watcher) = Service::new(Config::default(), rx, metrics.clone());
+        let port = NonZeroU16::new(12345).unwrap();
+        service.local_port = Some(port);
+        let task = tokio::spawn(std::future::pending());
+        let id = task.id();
+        service.mapping_task = Some(AbortOnDropHandle::new(task));
+
+        service.handle_msg(Message::ProcureMapping).await;
+        assert_eq!(
+            service.mapping_task.as_ref().unwrap().abort_handle().id(),
+            id
+        );
+
+        // Renewal and expiry both request a mapping with the old external address.
+        service.get_mapping(Some((Ipv4Addr::LOCALHOST, port)));
+        assert_eq!(
+            service.mapping_task.as_ref().unwrap().abort_handle().id(),
+            id
+        );
+        assert_eq!(metrics.mapping_attempts.get(), 0);
+    }
 }

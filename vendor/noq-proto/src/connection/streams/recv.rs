@@ -198,6 +198,7 @@ impl Recv {
         if matches!(self.state, RecvState::ResetRecvd { .. }) {
             return Ok(false);
         }
+        self.end = final_offset.into();
         self.state = RecvState::ResetRecvd {
             size: final_offset.into(),
             error_code,
@@ -219,13 +220,18 @@ impl Recv {
     pub(super) fn take_unread_credit(&mut self) -> u64 {
         let bytes_read = self.assembler.bytes_read();
         let total = match self.state {
-            _ if self.stopped => self.end.max(self.final_offset().unwrap_or(0)),
+            _ if self.stopped => self.end,
             RecvState::ResetRecvd { size, .. } => size,
             RecvState::Recv { .. } => bytes_read,
         };
-        let owed = total.saturating_sub(bytes_read + self.unread_credit);
+        let owed = total.saturating_sub(self.credited_bytes());
         self.unread_credit += owed;
         owed
+    }
+
+    /// Connection credit already returned through reads or discards.
+    pub(super) fn credited_bytes(&self) -> u64 {
+        self.assembler.bytes_read() + self.unread_credit
     }
 
     pub(super) fn reset_code(&self) -> Option<VarInt> {

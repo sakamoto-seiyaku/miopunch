@@ -191,16 +191,16 @@ impl ActiveViewerInput {
 
 fn proxy_open_failure_to_client_error(err: UserViewerOpenFailure) -> ClientError {
     match err.issue {
-        Some(StreamIssue::Denied) => {
-            Box::new(super::RemoteIssue(StreamIssue::Denied, "desktop stream denied"))
-        }
+        Some(StreamIssue::Denied) => Box::new(super::RemoteIssue(
+            StreamIssue::Denied,
+            "desktop stream denied",
+        )),
         Some(StreamIssue::Busy) => {
             Box::new(super::RemoteIssue(StreamIssue::Busy, "desktop stream busy"))
         }
-        Some(StreamIssue::Interrupted) => Box::new(io::Error::new(
-            io::ErrorKind::ConnectionReset,
-            err.message,
-        )),
+        Some(StreamIssue::Interrupted) => {
+            Box::new(io::Error::new(io::ErrorKind::ConnectionReset, err.message))
+        }
         Some(StreamIssue::Hardware) => Box::new(super::RemoteIssue(
             StreamIssue::Hardware,
             "desktop stream hardware unavailable",
@@ -492,7 +492,10 @@ async fn play<P: WindowsVideoPresenter>(
     let (mut last_prefs_rev, initial_prefs) = *prefs_rx.borrow_and_update();
     let vsync_flag = Arc::new(AtomicBool::new(initial_prefs.vsync));
     let audio_controls = ViewerAudioControls::from_prefs(initial_prefs);
-    status.set_audio_prefs(initial_prefs.audio_enabled, initial_prefs.audio_volume_percent);
+    status.set_audio_prefs(
+        initial_prefs.audio_enabled,
+        initial_prefs.audio_volume_percent,
+    );
 
     let (window, mut signals) =
         ViewerWindow::spawn(title, status.clone(), initial_prefs, product, suspension).map_err(
@@ -530,10 +533,11 @@ async fn play<P: WindowsVideoPresenter>(
         ViewerOpenSource::Direct(client) => Some(client.runtime()),
         ViewerOpenSource::ServicePipe { .. } => None,
     };
-    let classify: Option<Box<dyn Fn(&iroh::TransportAddr) -> Option<MemberPathKind> + Send + Sync>> =
-        direct_runtime
-            .as_ref()
-            .map(|resource| Box::new(resource.resources.member_path_classifier()) as _);
+    let classify: Option<
+        Box<dyn Fn(&iroh::TransportAddr) -> Option<MemberPathKind> + Send + Sync>,
+    > = direct_runtime
+        .as_ref()
+        .map(|resource| Box::new(resource.resources.member_path_classifier()) as _);
     let mut settings = session_settings(initial_prefs, window.monitor_size());
 
     let result = 'watch: loop {
@@ -891,9 +895,11 @@ enum NextDecodeWork {
     Closed,
 }
 
-#[derive(Default)]
 struct DecodeQueueState {
     closed: bool,
+    generation: u64,
+    codec: Codec,
+    awaiting_keyframe: bool,
     pending_reset: Option<PendingReset>,
     pending_resize: Option<(u32, u32)>,
     frames: VecDeque<QueuedFrame>,
@@ -907,12 +913,44 @@ struct DecodeQueueState {
 /// `Resize` coalesces to the latest dimensions, and intermediate burst frames
 /// are marked `catch_up_only = true` so the worker decodes them without calling
 /// `Present` and presents only the latest frame in the burst.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct DecodeMailbox {
     inner: Arc<(Mutex<DecodeQueueState>, Condvar)>,
 }
 
 impl DecodeMailbox {
+    fn new(generation: u64, codec: Codec) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(DecodeQueueState {
+                    closed: false,
+                    generation,
+                    codec,
+                    awaiting_keyframe: true,
+                    pending_reset: None,
+                    pending_resize: None,
+                    frames: VecDeque::new(),
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn require_keyframe(&self, generation: u64, keep_queued_keyframe: bool) {
+        let (lock, _) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation != generation
+            || (keep_queued_keyframe
+                && state.frames.front().is_some_and(|queued| {
+                    super::wire::validate_first(state.codec, &queued.frame).is_ok()
+                }))
+        {
+            return;
+        }
+        state.frames.clear();
+        state.awaiting_keyframe = true;
+    }
+
     fn push_reset(
         &self,
         generation: u64,
@@ -925,6 +963,9 @@ impl DecodeMailbox {
         if state.closed {
             return false;
         }
+        state.generation = generation;
+        state.codec = codec;
+        state.awaiting_keyframe = true;
         state.frames.clear();
         state.pending_reset = Some(PendingReset {
             generation,
@@ -954,14 +995,21 @@ impl DecodeMailbox {
         if state.closed {
             return (false, false);
         }
+        if generation != state.generation || (state.awaiting_keyframe && !frame.random_access) {
+            return (true, false);
+        }
+        if state.awaiting_keyframe && super::wire::validate_first(state.codec, &frame).is_err() {
+            return (true, true);
+        }
         if frame.random_access {
+            state.awaiting_keyframe = false;
             // A fresh IDR starts a new GOP and supersedes any older queued frames.
             state.frames.clear();
         } else if state.frames.len() >= MAX_DECODE_QUEUE_FRAMES {
             // Pathological stall: drop stale frames and ask host for a recovery IDR
             // rather than blocking `receive` or silently breaking P-frame references.
             state.frames.clear();
-            cv.notify_one();
+            state.awaiting_keyframe = true;
             return (true, true);
         }
         state.frames.push_back(QueuedFrame {
@@ -1012,6 +1060,36 @@ impl DecodeMailbox {
     }
 }
 
+#[derive(Default)]
+struct KeyframeRequestSlot {
+    pending: Mutex<Option<(u64, KeyframeReason)>>,
+    notify: tokio::sync::Notify,
+}
+
+impl KeyframeRequestSlot {
+    fn put(&self, epoch: u64, reason: KeyframeReason) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_none_or(|(previous, _)| epoch > previous) {
+            *pending = Some((epoch, reason));
+            self.notify.notify_one();
+        }
+    }
+
+    async fn recv(&self) -> (u64, KeyframeReason) {
+        loop {
+            if let Some(request) = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                return request;
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
 struct CloseMailboxOnDrop(DecodeMailbox);
 
 impl Drop for CloseMailboxOnDrop {
@@ -1055,10 +1133,10 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     if let Some(evidence) = &evidence {
         window.start_paint_trace(evidence.watch_started);
     }
-    let mailbox = DecodeMailbox::default();
+    let mailbox = DecodeMailbox::new(*generation, initial_codec);
     let _close_mailbox = CloseMailboxOnDrop(mailbox.clone());
     let worker_mailbox = mailbox.clone();
-    let (keyframe_tx, mut keyframe_rx) = mpsc::channel::<(u64, KeyframeReason)>(4);
+    let keyframes = Arc::new(KeyframeRequestSlot::default());
     let (presented_tx, mut presented_rx) = mpsc::channel::<(u64, u64)>(64);
     let presentation = window.presentation();
     let stop = CancellationToken::new();
@@ -1067,7 +1145,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     let decode_evidence = evidence.clone();
     let decode_status = status.clone();
     let worker_vsync = vsync_flag.clone();
-    let worker_keyframe_tx = keyframe_tx.clone();
+    let worker_keyframes = keyframes.clone();
     let initial_expected_size = viewer.frame_size();
     let initial_generation = *generation;
 
@@ -1173,8 +1251,9 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                     if product {
                                         decode_status.decoder(active_codec, &worker_stop);
                                     }
-                                    let _ = worker_keyframe_tx
-                                        .try_send((current_epoch, KeyframeReason::DecoderError));
+                                    worker_mailbox.require_keyframe(current_generation, true);
+                                    worker_keyframes
+                                        .put(current_epoch, KeyframeReason::DecoderError);
                                     last_client_size = (w, h);
                                     skipped_present_in_burst = false;
                                     continue;
@@ -1192,8 +1271,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                 if product {
                                     decode_status.decoder(active_codec, &worker_stop);
                                 }
-                                let _ = worker_keyframe_tx
-                                    .try_send((current_epoch, KeyframeReason::DecoderError));
+                                worker_mailbox.require_keyframe(current_generation, true);
+                                worker_keyframes.put(current_epoch, KeyframeReason::DecoderError);
                             }
                         }
                         continue;
@@ -1222,8 +1301,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             if product {
                                 decode_status.decoder(active_codec, &worker_stop);
                             }
-                            let _ = worker_keyframe_tx
-                                .try_send((current_epoch, KeyframeReason::DecoderError));
+                            worker_mailbox.require_keyframe(current_generation, true);
+                            worker_keyframes.put(current_epoch, KeyframeReason::DecoderError);
                             last_client_size = latest_size;
                             continue;
                         }
@@ -1258,44 +1337,43 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 } else {
                     decoder.decode_and_present(&mut presenter, frame, vsync)
                 };
-                let presented_frames =
-                    match decode_result {
-                        Ok(frames) => frames,
-                        Err(err) if is_device_lost(&err) => {
-                            let (w, h) = presentation.client_size();
-                            drop(decoder);
-                            presenter.recover(w.max(1), h.max(1))?;
-                            decoder = open_dec(&presenter, active_codec)?;
-                            if product {
-                                let info = decoder.hardware_session();
-                                super::wire::validate_decoder(
-                                    active_codec,
-                                    stream_codec(info.codec),
-                                    &info.implementation,
-                                    &info.hardware_frame_format,
-                                )?;
-                                decode_status.decoder(active_codec, &worker_stop);
-                            }
-                            last_client_size = (w.max(1), h.max(1));
-                            decode_timings.clear();
-                            first_input = None;
-                            first_output = true;
-                            skipped_present_in_burst = false;
-                            let _ = worker_keyframe_tx
-                                .try_send((current_epoch, KeyframeReason::DecoderError));
-                            continue;
+                let presented_frames = match decode_result {
+                    Ok(frames) => frames,
+                    Err(err) if is_device_lost(&err) => {
+                        let (w, h) = presentation.client_size();
+                        drop(decoder);
+                        presenter.recover(w.max(1), h.max(1))?;
+                        decoder = open_dec(&presenter, active_codec)?;
+                        if product {
+                            let info = decoder.hardware_session();
+                            super::wire::validate_decoder(
+                                active_codec,
+                                stream_codec(info.codec),
+                                &info.implementation,
+                                &info.hardware_frame_format,
+                            )?;
+                            decode_status.decoder(active_codec, &worker_stop);
                         }
-                        Err(error) => {
-                            return Err(if product && error.kind() == io::ErrorKind::Other {
-                                io::Error::new(
-                                    io::ErrorKind::Unsupported,
-                                    format!("{} hardware decode: {error}", active_codec.label()),
-                                )
-                            } else {
-                                error
-                            });
-                        }
-                    };
+                        last_client_size = (w.max(1), h.max(1));
+                        decode_timings.clear();
+                        first_input = None;
+                        first_output = true;
+                        skipped_present_in_burst = false;
+                        worker_mailbox.require_keyframe(current_generation, true);
+                        worker_keyframes.put(current_epoch, KeyframeReason::DecoderError);
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(if product && error.kind() == io::ErrorKind::Other {
+                            io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                format!("{} hardware decode: {error}", active_codec.label()),
+                            )
+                        } else {
+                            error
+                        });
+                    }
+                };
                 let mut any_presented = false;
                 if catch_up_only && !presented_frames.is_empty() {
                     skipped_present_in_burst = true;
@@ -1406,8 +1484,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         decode_timings.clear();
                         first_input = None;
                         first_output = true;
-                        let _ = worker_keyframe_tx
-                            .try_send((current_epoch, KeyframeReason::DecoderError));
+                        worker_mailbox.require_keyframe(current_generation, true);
+                        worker_keyframes.put(current_epoch, KeyframeReason::DecoderError);
                     }
                 }
             }
@@ -1428,9 +1506,11 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     let closed = window.closed();
     let mut path_trace = evidence.as_ref().map(|_| Timeline::new());
     let transport = viewer.direct_transport();
-    let path_evidence = evidence
-        .as_ref()
-        .and_then(|evidence| transport.as_ref().map(|t| (t.clone(), evidence.watch_started)));
+    let path_evidence = evidence.as_ref().and_then(|evidence| {
+        transport
+            .as_ref()
+            .map(|t| (t.clone(), evidence.watch_started))
+    });
     let paths = &mut path_trace;
     let (mut video, mut controls, audio_rx, mut route_monitor) = viewer.into_parts();
     let monitor_path = async {
@@ -1481,10 +1561,16 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     let receive = async {
         let mut receive_epoch = initial_epoch;
         let mut next_path_sample = Instant::now();
-        let mut first = true;
+        let mut first_frame_deadline = product.then(|| Instant::now() + Duration::from_secs(3));
         loop {
-            let event = if first && product {
-                tokio::time::timeout(Duration::from_secs(3), video.next_event()).await??
+            let event = if let Some(deadline) = first_frame_deadline {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "desktop video first frame timed out"));
+                    }
+                    event = video.next_event() => event?,
+                }
             } else {
                 video.next_event().await?
             };
@@ -1497,11 +1583,17 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     width,
                     height,
                 } => {
+                    if media_epoch < receive_epoch {
+                        continue;
+                    }
                     if product {
                         status.media_reset(reason);
                     }
                     let next_gen = window.restart_epoch()?;
                     receive_generation.store(next_gen, Ordering::Release);
+                    if product && media_epoch > receive_epoch {
+                        first_frame_deadline = Some(Instant::now() + Duration::from_secs(3));
+                    }
                     receive_epoch = media_epoch;
                     if product {
                         status.epoch_ready(next_codec, Some(next_backend));
@@ -1533,18 +1625,22 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     });
                 }
                 ViewerMediaEvent::SequenceGap { media_epoch, .. } => {
-                    let _ = keyframe_tx.try_send((media_epoch, KeyframeReason::SequenceGap));
+                    if media_epoch == receive_epoch {
+                        let frame_gen = receive_generation.load(Ordering::Acquire);
+                        receive_mailbox.require_keyframe(frame_gen, false);
+                        keyframes.put(media_epoch, KeyframeReason::SequenceGap);
+                    }
                 }
                 ViewerMediaEvent::Cursor(update) => window.apply_cursor(update),
                 ViewerMediaEvent::CtrlAltDelResult { outcome, detail } => {
                     status.set_ctrl_alt_del_result(outcome, detail);
                 }
                 ViewerMediaEvent::Frame { media_epoch, frame } => {
-                    if media_epoch < receive_epoch {
+                    if media_epoch != receive_epoch {
                         continue;
                     }
                     let received = Instant::now();
-                    first = false;
+                    let random_access = frame.random_access;
                     status.received(frame.data.len());
                     if received >= next_path_sample
                         && let (Some((transport, started)), Some(paths)) =
@@ -1565,8 +1661,9 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         return std::future::pending::<io::Result<()>>().await;
                     }
                     if overflowed {
-                        let _ =
-                            keyframe_tx.try_send((receive_epoch, KeyframeReason::DecoderError));
+                        keyframes.put(receive_epoch, KeyframeReason::DecoderError);
+                    } else if random_access {
+                        first_frame_deadline = None;
                     }
                 }
             }
@@ -1643,10 +1740,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     }
                 }
                 _ = heartbeat.tick() => Outgoing::Event(ViewerEvent::KeepAlive, Instant::now()),
-                request = keyframe_rx.recv() => {
-                    let Some((media_epoch, reason)) = request else { continue };
-                    Outgoing::Keyframe(media_epoch, reason)
-                }
+                (media_epoch, reason) = keyframes.recv() => Outgoing::Keyframe(media_epoch, reason),
                 pres = presented_rx.recv() => {
                     let Some((media_epoch, sequence)) = pres else { continue };
                     Outgoing::Event(
@@ -1753,8 +1847,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     let releases = sent.releases();
                     writing = true;
                     for release in releases {
-                        tokio::time::timeout(CONTROL_BUDGET, controls.send(release))
-                            .await??;
+                        tokio::time::timeout(CONTROL_BUDGET, controls.send(release)).await??;
                         sent.record(release);
                     }
                     tokio::time::timeout(
@@ -1963,17 +2056,30 @@ mod tests {
             sequence,
             capture_us: sequence * 8_333,
             random_access,
-            data: vec![0xAA; 16],
+            data: if random_access {
+                super::super::session_tests::sample_keyframe(Codec::H264)
+            } else {
+                vec![0xAA; 16]
+            },
         }
     }
 
     #[test]
     fn decode_mailbox_marks_burst_intermediate_frames_catch_up_only() {
-        let mailbox = DecodeMailbox::default();
+        let mailbox = DecodeMailbox::new(1, Codec::H264);
         let now = Instant::now();
-        assert_eq!(mailbox.push_frame(1, test_frame(1, true), now), (true, false));
-        assert_eq!(mailbox.push_frame(1, test_frame(2, false), now), (true, false));
-        assert_eq!(mailbox.push_frame(1, test_frame(3, false), now), (true, false));
+        assert_eq!(
+            mailbox.push_frame(1, test_frame(1, true), now),
+            (true, false)
+        );
+        assert_eq!(
+            mailbox.push_frame(1, test_frame(2, false), now),
+            (true, false)
+        );
+        assert_eq!(
+            mailbox.push_frame(1, test_frame(3, false), now),
+            (true, false)
+        );
 
         match mailbox.recv_blocking() {
             NextDecodeWork::Frame {
@@ -2012,12 +2118,14 @@ mod tests {
 
     #[test]
     fn decode_mailbox_reset_preempts_and_discards_stale_frames() {
-        let mailbox = DecodeMailbox::default();
+        let mailbox = DecodeMailbox::new(1, Codec::H264);
         let now = Instant::now();
-        mailbox.push_frame(1, test_frame(10, false), now);
+        mailbox.push_frame(1, test_frame(10, true), now);
         mailbox.push_frame(1, test_frame(11, false), now);
         assert!(mailbox.push_reset(2, 7, Codec::Hevc, (2560, 1440)));
-        mailbox.push_frame(2, test_frame(0, true), now);
+        let mut keyframe = test_frame(0, true);
+        keyframe.data = super::super::session_tests::sample_keyframe(Codec::Hevc);
+        mailbox.push_frame(2, keyframe, now);
 
         match mailbox.recv_blocking() {
             NextDecodeWork::ResetEpoch(reset) => {
@@ -2045,12 +2153,14 @@ mod tests {
 
     #[test]
     fn decode_mailbox_coalesces_back_to_back_epoch_transitions_to_latest_epoch() {
-        let mailbox = DecodeMailbox::default();
+        let mailbox = DecodeMailbox::new(1, Codec::H264);
         let now = Instant::now();
         mailbox.push_frame(1, test_frame(1, true), now);
         // Simulate worker already having popped epoch 1 frame while epochs 2 and 3 arrive.
         match mailbox.recv_blocking() {
-            NextDecodeWork::Frame { generation, frame, .. } => {
+            NextDecodeWork::Frame {
+                generation, frame, ..
+            } => {
                 assert_eq!(generation, 1);
                 assert_eq!(frame.sequence, 1);
             }
@@ -2059,7 +2169,9 @@ mod tests {
         assert!(mailbox.push_reset(2, 2, Codec::H264, (1920, 1080)));
         mailbox.push_frame(2, test_frame(0, true), now);
         assert!(mailbox.push_reset(3, 3, Codec::Av1, (2560, 1440)));
-        mailbox.push_frame(3, test_frame(0, true), now);
+        let mut keyframe = test_frame(0, true);
+        keyframe.data = super::super::session_tests::sample_keyframe(Codec::Av1);
+        mailbox.push_frame(3, keyframe, now);
 
         match mailbox.recv_blocking() {
             NextDecodeWork::ResetEpoch(reset) => {
@@ -2071,7 +2183,9 @@ mod tests {
             _ => panic!("expected coalesced ResetEpoch for epoch 3"),
         }
         match mailbox.recv_blocking() {
-            NextDecodeWork::Frame { generation, frame, .. } => {
+            NextDecodeWork::Frame {
+                generation, frame, ..
+            } => {
                 assert_eq!(generation, 3);
                 assert_eq!(frame.sequence, 0);
             }
@@ -2104,7 +2218,10 @@ mod tests {
             active_display_id: Some(2),
             display_ids: vec![1, 2],
         });
-        assert_eq!(guard.next_adoptable(t0 + Duration::from_millis(50)), Some(2));
+        assert_eq!(
+            guard.next_adoptable(t0 + Duration::from_millis(50)),
+            Some(2)
+        );
 
         // Requested display removed from topology immediately clears the guard and adopts 1.
         guard.request(3, t0);
@@ -2112,18 +2229,24 @@ mod tests {
             active_display_id: Some(1),
             display_ids: vec![1, 2],
         });
-        assert_eq!(guard.next_adoptable(t0 + Duration::from_millis(50)), Some(1));
+        assert_eq!(
+            guard.next_adoptable(t0 + Duration::from_millis(50)),
+            Some(1)
+        );
     }
 
     #[test]
     fn decode_mailbox_idr_supersedes_older_queued_frames_and_overflow_signals_keyframe() {
-        let mailbox = DecodeMailbox::default();
+        let mailbox = DecodeMailbox::new(1, Codec::H264);
         let now = Instant::now();
         for seq in 0..5 {
-            mailbox.push_frame(1, test_frame(seq, false), now);
+            mailbox.push_frame(1, test_frame(seq, seq == 0), now);
         }
         // New IDR clears stale queued frames cleanly.
-        assert_eq!(mailbox.push_frame(1, test_frame(100, true), now), (true, false));
+        assert_eq!(
+            mailbox.push_frame(1, test_frame(100, true), now),
+            (true, false)
+        );
         match mailbox.recv_blocking() {
             NextDecodeWork::Frame {
                 frame,
@@ -2138,11 +2261,66 @@ mod tests {
 
         // Non-IDR overflow signals recovery keyframe without blocking.
         for seq in 0..MAX_DECODE_QUEUE_FRAMES as u64 {
-            assert_eq!(mailbox.push_frame(1, test_frame(seq, false), now), (true, false));
+            assert_eq!(
+                mailbox.push_frame(1, test_frame(seq, false), now),
+                (true, false)
+            );
         }
         assert_eq!(
             mailbox.push_frame(1, test_frame(999, false), now),
             (true, true)
         );
+        mailbox.push_frame(1, test_frame(1_000, false), now);
+        assert!(mailbox.inner.0.lock().unwrap().frames.is_empty());
+        mailbox.push_frame(2, test_frame(1_001, true), now);
+        assert!(mailbox.inner.0.lock().unwrap().frames.is_empty());
+        let mut invalid = test_frame(1_002, true);
+        invalid.data.clear();
+        assert_eq!(mailbox.push_frame(1, invalid, now), (true, true));
+        assert!(mailbox.inner.0.lock().unwrap().frames.is_empty());
+        mailbox.push_frame(1, test_frame(1_003, true), now);
+        assert!(
+            matches!(mailbox.recv_blocking(), NextDecodeWork::Frame { frame, .. } if frame.sequence == 1_003)
+        );
+    }
+
+    #[test]
+    fn decoder_reopen_drops_dependents_without_discarding_an_already_queued_idr() {
+        let mailbox = DecodeMailbox::new(1, Codec::H264);
+        let now = Instant::now();
+        mailbox.push_frame(1, test_frame(1, true), now);
+        mailbox.recv_blocking();
+        mailbox.push_frame(1, test_frame(2, false), now);
+        mailbox.require_keyframe(1, true);
+        mailbox.push_frame(1, test_frame(3, false), now);
+        assert!(mailbox.inner.0.lock().unwrap().frames.is_empty());
+        mailbox.push_frame(1, test_frame(4, true), now);
+        mailbox.push_frame(1, test_frame(5, false), now);
+        mailbox.require_keyframe(1, true);
+        assert!(
+            matches!(mailbox.recv_blocking(), NextDecodeWork::Frame { frame, .. } if frame.sequence == 4)
+        );
+        assert!(
+            matches!(mailbox.recv_blocking(), NextDecodeWork::Frame { frame, .. } if frame.sequence == 5)
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_keyframe_request_is_not_evicted_by_older_epochs() {
+        let slot = KeyframeRequestSlot::default();
+        slot.put(7, KeyframeReason::SequenceGap);
+        for _ in 0..10 {
+            slot.put(6, KeyframeReason::DecoderError);
+        }
+        assert!(matches!(
+            slot.recv().await,
+            (7, KeyframeReason::SequenceGap)
+        ));
+        slot.put(7, KeyframeReason::DecoderError);
+        slot.put(8, KeyframeReason::SequenceGap);
+        assert!(matches!(
+            slot.recv().await,
+            (8, KeyframeReason::SequenceGap)
+        ));
     }
 }

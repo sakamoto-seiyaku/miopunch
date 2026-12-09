@@ -8,13 +8,14 @@ use std::{
     task::Poll,
 };
 
-use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
+#[cfg(feature = "nat-lab-test-hooks")]
+use tokio::sync::watch;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::Notify,
 };
-#[cfg(feature = "nat-lab-test-hooks")]
-use tokio::sync::watch;
+use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     channel_stream::{ChannelStream, END_CHANNEL, RECOVERY_EXPIRED, REPLACE_CARRIER},
@@ -174,7 +175,11 @@ impl std::fmt::Display for OpenOutcomeUnknown {
 impl std::error::Error for OpenOutcomeUnknown {}
 
 pub fn first_open_failure(error: ChannelFailure) -> ChannelFailure {
-    if error.is::<RecoveryExpired>() { OpenOutcomeUnknown.into() } else { error }
+    if error.is::<RecoveryExpired>() {
+        OpenOutcomeUnknown.into()
+    } else {
+        error
+    }
 }
 
 #[derive(Debug)]
@@ -200,7 +205,8 @@ pub(crate) fn opening_io(error: io::Error) -> ChannelFailure {
     if stop == Some(u64::from(RECOVERY_EXPIRED)) {
         return RecoveryExpired.into();
     }
-    if stop == Some(u64::from(END_CHANNEL)) || matches!(
+    if stop == Some(u64::from(END_CHANNEL))
+        || matches!(
             error.kind(),
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
         )
@@ -261,16 +267,25 @@ pub fn carrier_error(transport: &impl ChannelTransport, error: io::Error) -> Cha
         return match u32::try_from(code.into_inner()) {
             Ok(END_CHANNEL) => ChannelError::Business(error),
             Ok(RECOVERY_EXPIRED) => ChannelError::RecoveryExpired,
-            Ok(code) if transport.application_stop(u64::from(code)) => ChannelError::Business(error),
+            Ok(code) if transport.application_stop(u64::from(code)) => {
+                ChannelError::Business(error)
+            }
             _ => ChannelError::NetworkInterrupted,
         };
     }
     let local_stream_closed = error.get_ref().is_some_and(|cause| {
-        matches!(cause.downcast_ref::<ReadError>(), Some(ReadError::ClosedStream))
-            || matches!(cause.downcast_ref::<WriteError>(), Some(WriteError::ClosedStream))
-            || cause.is::<iroh::endpoint::ClosedStream>()
+        matches!(
+            cause.downcast_ref::<ReadError>(),
+            Some(ReadError::ClosedStream)
+        ) || matches!(
+            cause.downcast_ref::<WriteError>(),
+            Some(WriteError::ClosedStream)
+        ) || cause.is::<iroh::endpoint::ClosedStream>()
     });
-    if local_stream_closed || error.kind() == io::ErrorKind::UnexpectedEof || transport.network_interrupted() {
+    if local_stream_closed
+        || error.kind() == io::ErrorKind::UnexpectedEof
+        || transport.network_interrupted()
+    {
         ChannelError::NetworkInterrupted
     } else {
         ChannelError::Business(error)
@@ -517,6 +532,7 @@ struct Signals {
     download: Notify,
     deliver: Notify,
     progress: Notify,
+    send_abort: CancellationToken,
 }
 
 /// Local IO stays alive while the carrier future waits for another stream.
@@ -567,6 +583,118 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn abort_interrupts_a_pending_carrier_write() {
+        struct BlockedSink;
+        impl ChunkSink for BlockedSink {
+            async fn write_many<'a>(&'a mut self, _bufs: &'a mut [Bytes]) -> io::Result<usize> {
+                std::future::pending().await
+            }
+        }
+        let channel = Arc::new(BusinessChannel::new(
+            ChannelContext::new(Default::default()).unwrap(),
+            ChannelClass::Forwarding,
+        ));
+        channel
+            .state
+            .lock()
+            .unwrap()
+            .pending
+            .push(Bytes::from_static(b"pending"));
+        channel.budget.usage.lock().unwrap().send = 7;
+        let (mut writer, _reader) = BusinessChannel::direct_io(channel.clone());
+        let mut sink = BlockedSink;
+        let mut pending = Box::pin(channel.write_pending(&mut sink));
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        writer.abort();
+        assert_eq!(pending.await.unwrap(), UploadStep::Abort);
+        assert_eq!(channel.state.lock().unwrap().sent, 0);
+        assert!(channel.signals.send_abort.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn recovery_expiry_closes_request_before_draining_response() {
+        use tokio::io::AsyncReadExt;
+        let channel = BusinessChannel::new(
+            ChannelContext::new(Default::default()).unwrap(),
+            ChannelClass::Forwarding,
+        );
+        channel.test_push_received(Bytes::from_static(b"accepted"), false);
+        let (mut request, read) = tokio::io::duplex(1);
+        let (write, mut response) = tokio::io::duplex(1);
+        let mut upload = Box::pin(request.write_all(b"request"));
+        assert!(futures_util::poll!(upload.as_mut()).is_pending());
+        let mut run = Box::pin(channel.run(read, write, async { Err(RecoveryExpired.into()) }));
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        let error = upload.await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        let mut received = Vec::new();
+        let (outcome, result) = tokio::join!(run, response.read_to_end(&mut received));
+        assert!(outcome.unwrap_err().is::<RecoveryExpired>());
+        result.unwrap();
+        assert_eq!(received, b"accepted");
+    }
+
+    #[tokio::test]
+    async fn tcp_exchange_handles_zero_response_and_truncates_extra_bytes() {
+        async fn carrier(
+            channel: &BusinessChannel,
+            response: &'static [u8],
+        ) -> Result<(), ChannelFailure> {
+            {
+                let mut state = channel.state.lock().unwrap();
+                state.uploading = true;
+                state.replay_capacity = CHUNK_BYTES * 2;
+            }
+            channel.signals.read.notify_waiters();
+            if !response.is_empty() {
+                channel.test_push_received(Bytes::from_static(response), false);
+            }
+            loop {
+                let notified = channel.signals.upload.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let finished = {
+                    let mut state = channel.state.lock().unwrap();
+                    state.sent = state.end();
+                    state.local_fin
+                };
+                channel.signals.read.notify_waiters();
+                if finished {
+                    break;
+                }
+                notified.await;
+            }
+            channel.test_push_received(Bytes::new(), true);
+            loop {
+                let notified = channel.signals.progress.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if channel.state.lock().unwrap().delivered_fin {
+                    break;
+                }
+                notified.await;
+            }
+            Ok(())
+        }
+
+        for (expected, sent, wanted) in [(0, &b""[..], &b""[..]), (3, &b"abcdef"[..], &b"abc"[..])]
+        {
+            let channel = BusinessChannel::new(
+                ChannelContext::new(Default::default()).unwrap(),
+                ChannelClass::Forwarding,
+            );
+            let received = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                channel.exchange_tcp(b"request", expected, carrier(&channel, sent)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(received, wanted);
+        }
+    }
+
+    #[tokio::test]
     async fn upload_borrows_wrapped_tail_across_short_writes_ack_and_replay() {
         struct ShortSink {
             observed: Vec<u8>,
@@ -609,7 +737,9 @@ mod tests {
             ChannelContext::new(Default::default()).unwrap(),
             ChannelClass::Forwarding,
         );
-        let payload: Vec<u8> = (0..(2 * CHUNK_BYTES + 257)).map(|n| (n % 251) as u8).collect();
+        let payload: Vec<u8> = (0..(2 * CHUNK_BYTES + 257))
+            .map(|n| (n % 251) as u8)
+            .collect();
         let ranges = {
             let mut state = channel.state.lock().unwrap();
             for chunk in payload.chunks(4093) {
@@ -635,12 +765,14 @@ mod tests {
         }
         assert!(write.observed.is_empty());
         // Unsent read-ahead cannot be released while the stream is blocked.
-        assert!(channel
-            .acknowledge(Progress {
-                accepted: 1,
-                ..Progress::default()
-            })
-            .is_err());
+        assert!(
+            channel
+                .acknowledge(Progress {
+                    accepted: 1,
+                    ..Progress::default()
+                })
+                .is_err()
+        );
         let mut accepted = 0;
         loop {
             match channel.write_pending(&mut write).await.unwrap() {
@@ -651,12 +783,14 @@ mod tests {
             }
             if accepted == 0 && write.observed.len() > payload.len() / 3 {
                 accepted = write.observed.len() as u64 / 2;
-                assert!(channel
-                    .acknowledge(Progress {
-                        accepted,
-                        ..Progress::default()
-                    })
-                    .is_ok());
+                assert!(
+                    channel
+                        .acknowledge(Progress {
+                            accepted,
+                            ..Progress::default()
+                        })
+                        .is_ok()
+                );
             }
         }
         assert_eq!(write.observed, payload);
@@ -665,13 +799,15 @@ mod tests {
         channel.state.lock().unwrap().sent = accepted;
         while channel.write_pending(&mut write).await.unwrap() == UploadStep::Wrote {}
         assert_eq!(write.observed, payload[accepted as usize..]);
-        assert!(channel
-            .acknowledge(Progress {
-                accepted: payload.len() as u64,
-                fin: true,
-                ..Progress::default()
-            })
-            .is_ok());
+        assert!(
+            channel
+                .acknowledge(Progress {
+                    accepted: payload.len() as u64,
+                    fin: true,
+                    ..Progress::default()
+                })
+                .is_ok()
+        );
         assert!(channel.state.lock().unwrap().fin_acknowledged);
     }
 
@@ -804,7 +940,10 @@ mod tests {
                 payload.len() as u64
             );
             if vectored {
-                assert!(write.vectored_polls > 0, "must exercise poll_write_vectored");
+                assert!(
+                    write.vectored_polls > 0,
+                    "must exercise poll_write_vectored"
+                );
             }
             eprintln!(
                 "SHORT_WRITE vectored={} bytes={} polls={} receive_snapshot_copies=0 elapsed_us={}",
@@ -824,24 +963,54 @@ mod tests {
         assert_eq!(progress_watermark(4 * 1024 * 1024), 256 * 1024);
         assert_eq!(progress_watermark(16 * 1024 * 1024), 256 * 1024);
 
-        let sent = Progress { accepted: 1000, delivered: 0, fin: false };
+        let sent = Progress {
+            accepted: 1000,
+            delivered: 0,
+            fin: false,
+        };
         let watermark = progress_watermark(4 * 1024 * 1024);
         // Delivered-only change must not trigger a Progress frame.
-        let delivered_only = Progress { accepted: 1000, delivered: 1000, fin: false };
-        assert!(!should_flush_progress(delivered_only, sent, watermark, false));
-        assert!(!should_flush_progress(delivered_only, sent, watermark, true));
+        let delivered_only = Progress {
+            accepted: 1000,
+            delivered: 1000,
+            fin: false,
+        };
+        assert!(!should_flush_progress(
+            delivered_only,
+            sent,
+            watermark,
+            false
+        ));
+        assert!(!should_flush_progress(
+            delivered_only,
+            sent,
+            watermark,
+            true
+        ));
 
         // Sub-watermark accepted bytes wait for the 5ms tail timer.
-        let small = Progress { accepted: 1064, delivered: 0, fin: false };
+        let small = Progress {
+            accepted: 1064,
+            delivered: 0,
+            fin: false,
+        };
         assert!(!should_flush_progress(small, sent, watermark, false));
         assert!(should_flush_progress(small, sent, watermark, true));
 
         // Reaching watermark flushes immediately without waiting for the tail timer.
-        let at_watermark = Progress { accepted: 1000 + watermark, delivered: 0, fin: false };
+        let at_watermark = Progress {
+            accepted: 1000 + watermark,
+            delivered: 0,
+            fin: false,
+        };
         assert!(should_flush_progress(at_watermark, sent, watermark, false));
 
         // FIN flushes immediately even with zero new accepted bytes.
-        let fin_only = Progress { accepted: 1000, delivered: 1000, fin: true };
+        let fin_only = Progress {
+            accepted: 1000,
+            delivered: 1000,
+            fin: true,
+        };
         assert!(should_flush_progress(fin_only, sent, watermark, false));
     }
 
@@ -882,8 +1051,14 @@ mod tests {
         assert!(outcome.unwrap_err().is::<RecoveryExpired>());
         {
             let state = channel.state.lock().unwrap();
-            assert!(!state.progress.fin, "RecoveryExpired must not forge peer FIN");
-            assert!(state.receive_aborted, "RecoveryExpired must mark receive_aborted");
+            assert!(
+                !state.progress.fin,
+                "RecoveryExpired must not forge peer FIN"
+            );
+            assert!(
+                state.receive_aborted,
+                "RecoveryExpired must mark receive_aborted"
+            );
         }
         let mut reader = ChannelReader {
             channel: channel.clone(),
@@ -997,7 +1172,9 @@ mod tests {
         drop(reader);
         let mut late = [Bytes::from_static(b"late-tail")];
         let err = channel.accept_downloaded_chunks(&mut late).unwrap_err();
-        assert!(matches!(err, ChannelError::Business(ref e) if e.kind() == io::ErrorKind::BrokenPipe));
+        assert!(
+            matches!(err, ChannelError::Business(ref e) if e.kind() == io::ErrorKind::BrokenPipe)
+        );
         {
             let state = channel.state.lock().unwrap();
             assert_eq!(
@@ -1009,14 +1186,18 @@ mod tests {
         }
         assert_eq!(channel.budget.status()["receive_bytes"], 0);
     }
-
 }
 
 fn progress_watermark(replay_capacity: usize) -> u64 {
     (replay_capacity / 16).clamp(CHUNK_BYTES, 4 * CHUNK_BYTES) as u64
 }
 
-fn should_flush_progress(current: Progress, sent: Progress, watermark: u64, tail_expired: bool) -> bool {
+fn should_flush_progress(
+    current: Progress,
+    sent: Progress,
+    watermark: u64,
+    tail_expired: bool,
+) -> bool {
     let unreported = current.accepted.saturating_sub(sent.accepted);
     let fin_changed = current.fin != sent.fin;
     fin_changed || unreported >= watermark || (unreported > 0 && tail_expired)
@@ -1077,6 +1258,7 @@ impl BusinessChannel {
         {
             // Authorized callers keep all accepted bytes. Stop upload and drain
             // the receive queue in order without forging a peer FIN.
+            drop(read);
             self.state.lock().unwrap().receive_aborted = true;
             self.deliver(&mut write, true).await?;
         }
@@ -1244,7 +1426,9 @@ impl BusinessChannel {
             .recovery_deadline
             .get_or_insert_with(|| {
                 #[cfg(feature = "nat-lab-test-hooks")]
-                self.hooks.recovery_windows.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.hooks
+                    .recovery_windows
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 n0_future::time::Instant::now()
                     + std::time::Duration::from_millis(self.budget.policy.recovery_ms)
             })
@@ -1266,7 +1450,9 @@ impl BusinessChannel {
     {
         let mut opening = true;
         loop {
-            let result = stream.open_tcp(target, mode, &request, self.recovery_deadline()).await;
+            let result = stream
+                .open_tcp(target, mode, &request, self.recovery_deadline())
+                .await;
             match result {
                 Ok(pair) => {
                     opening = false;
@@ -1278,17 +1464,28 @@ impl BusinessChannel {
                     }
                 }
                 Err(error) if error.is::<OpenReceiptLost>() => {}
-                Err(error) if opening && error.is::<RecoveryExpired>() => return Err(OpenOutcomeUnknown.into()),
-                Err(error) if !opening && error.is::<OpenOutcomeUnknown>() =>
-                    return Err("original business channel ended".into()),
+                Err(error) if opening && error.is::<RecoveryExpired>() => {
+                    return Err(OpenOutcomeUnknown.into());
+                }
+                Err(error) if !opening && error.is::<OpenOutcomeUnknown>() => {
+                    return Err("original business channel ended".into());
+                }
                 Err(error) => return Err(error),
             }
             let at = self.begin_recovery();
             (transport, stream, request) = n0_future::time::timeout(
                 at.saturating_duration_since(n0_future::time::Instant::now()),
                 reconnect(at, request),
-            ).await.unwrap_or_else(|_| Err(RecoveryExpired.into()))
-                .map_err(|error| if opening { first_open_failure(error) } else { error })?;
+            )
+            .await
+            .unwrap_or_else(|_| Err(RecoveryExpired.into()))
+            .map_err(|error| {
+                if opening {
+                    first_open_failure(error)
+                } else {
+                    error
+                }
+            })?;
         }
     }
 
@@ -1301,31 +1498,77 @@ impl BusinessChannel {
         network: impl Future<Output = Result<(), ChannelFailure>>,
     ) -> Result<Vec<u8>, ChannelFailure> {
         use tokio::io::AsyncReadExt;
-        let (mut application, socket) = tokio::io::duplex(CHUNK_BYTES);
-        let (read, write) = tokio::io::split(socket);
+        if payload.len() > crate::forwarding::MAX_EXCHANGE
+            || expected > crate::forwarding::MAX_EXCHANGE
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "exchange too large").into());
+        }
+        // The directions have independent lifetimes: stopping local request
+        // reads must release a blocked writer while responses are drained.
+        let (mut request, read) = tokio::io::duplex(CHUNK_BYTES);
+        let (write, mut response_stream) = tokio::io::duplex(CHUNK_BYTES);
         let run = self.run(read, write, network);
         let exchange = async {
-            application.write_all(payload).await?;
-            let mut response = Vec::new();
-            let mut bytes = [0; 8192];
-            loop {
-                let count = n0_future::time::timeout(std::time::Duration::from_secs(60), application.read(&mut bytes))
-                    .await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-                if count == 0 { return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()); }
-                if response.len() + count > crate::forwarding::MAX_EXCHANGE {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "response too large").into());
+            let (response_ready, ready) = tokio::sync::oneshot::channel();
+            let read_failed = CancellationToken::new();
+            let upload = async {
+                tokio::select! {
+                    result = request.write_all(payload) => result?,
+                    _ = read_failed.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
                 }
-                response.extend_from_slice(&bytes[..count]);
-                if response.len() >= expected { break; }
-            }
-            application.shutdown().await?;
-            // Bytes already sent beyond the requested reply must not stall the
-            // peer's FIN. The provider sends it after delivering our request EOF.
-            tokio::io::copy(&mut application, &mut tokio::io::sink()).await?;
-            Ok::<_, ChannelFailure>(response)
+                ready
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::Interrupted))?;
+                request.shutdown().await
+            };
+            let download = async {
+                let result = async {
+                    let mut response = Vec::with_capacity(expected);
+                    let mut bytes = [0; 8192];
+                    while response.len() < expected {
+                        let remaining = expected - response.len();
+                        let count = n0_future::time::timeout(
+                            std::time::Duration::from_secs(60),
+                            response_stream.read(&mut bytes[..remaining.min(8192)]),
+                        )
+                        .await
+                        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+                        if count == 0 {
+                            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                        }
+                        response.extend_from_slice(&bytes[..count]);
+                    }
+                    let _ = response_ready.send(());
+                    // Continue draining while upload completes, so neither side
+                    // can block the other when both buffers are full.
+                    tokio::io::copy(&mut response_stream, &mut tokio::io::sink()).await?;
+                    Ok(response)
+                }
+                .await;
+                if result.is_err() {
+                    read_failed.cancel();
+                }
+                result
+            };
+            let (sent, received) = tokio::join!(upload, download);
+            sent?;
+            Ok::<_, io::Error>(received?)
         };
-        let ((), response) = tokio::try_join!(run, exchange)?;
-        Ok(response)
+        tokio::pin!(run, exchange);
+        tokio::select! {
+            result = &mut run => {
+                if let Err(error) = result {
+                    let _ = exchange.await;
+                    return Err(error);
+                }
+                Ok(exchange.await?)
+            }
+            result = &mut exchange => {
+                let response = result?;
+                run.await?;
+                Ok(response)
+            }
+        }
     }
 
     /// Run an established carrier to completion, or recover its original
@@ -1358,12 +1601,19 @@ impl BusinessChannel {
     ) -> Result<(), ChannelError> {
         let ready = async {
             before_ready.await?;
-            stream.control.write_control(&crate::forwarding::ChannelReady::Connected { attached: true })
-                .await.map_err(|error| carrier_error(transport, error))
+            stream
+                .control
+                .write_control(&crate::forwarding::ChannelReady::Connected { attached: true })
+                .await
+                .map_err(|error| carrier_error(transport, error))
         };
         let result = match self.recovery_deadline() {
-            Some(deadline) => n0_future::time::timeout(deadline.saturating_duration_since(n0_future::time::Instant::now()), ready).await
-                .unwrap_or(Err(ChannelError::RecoveryExpired)),
+            Some(deadline) => n0_future::time::timeout(
+                deadline.saturating_duration_since(n0_future::time::Instant::now()),
+                ready,
+            )
+            .await
+            .unwrap_or(Err(ChannelError::RecoveryExpired)),
             None => ready.await,
         };
         if let Err(error) = result {
@@ -1408,18 +1658,25 @@ impl BusinessChannel {
                         .map_err(|error| carrier_error(transport, read_exact_error(error)))?;
                     self.acknowledge(Progress::decode(record).map_err(ChannelError::Business)?)?;
                     #[cfg(feature = "nat-lab-test-hooks")]
-                    self.hooks.reconciliation_snapshots.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    control_send.write_all(&[APPLIED]).await
+                    self.hooks
+                        .reconciliation_snapshots
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    control_send
+                        .write_all(&[APPLIED])
+                        .await
                         .map_err(|error| carrier_error(transport, error.into()))?;
                     let mut confirmation = [0];
-                    control_recv.read_exact(&mut confirmation).await
+                    control_recv
+                        .read_exact(&mut confirmation)
+                        .await
                         .map_err(|error| carrier_error(transport, read_exact_error(error)))?;
                     if confirmation != [APPLIED] {
                         return Err(ChannelError::Business(invalid()));
                     }
                     Ok(())
                 };
-                let remaining = self.begin_recovery()
+                let remaining = self
+                    .begin_recovery()
                     .saturating_duration_since(n0_future::time::Instant::now());
                 tokio::select! {
                     result = n0_future::time::timeout(remaining, reconcile) =>
@@ -1491,7 +1748,11 @@ impl BusinessChannel {
         {
             let mut state = self.state.lock().unwrap();
             state.sent = state.acknowledged;
-            state.replay_capacity = send.control().send_window().try_into().unwrap_or(usize::MAX);
+            state.replay_capacity = send
+                .control()
+                .send_window()
+                .try_into()
+                .unwrap_or(usize::MAX);
             state.uploading = true;
         }
         let _active = ActiveUpload(self);
@@ -1500,16 +1761,23 @@ impl BusinessChannel {
             let notified = self.signals.upload.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            match self.write_pending(send).await.map_err(|error| carrier_error(transport, error))? {
+            match self
+                .write_pending(send)
+                .await
+                .map_err(|error| carrier_error(transport, error))?
+            {
                 UploadStep::Wrote => self.signals.read.notify_waiters(),
                 UploadStep::AwaitLocalRead => notified.await,
                 UploadStep::Finish => {
-                    send.finish().map_err(|error| carrier_error(transport, error.into()))?;
+                    send.finish()
+                        .map_err(|error| carrier_error(transport, error.into()))?;
                     return Ok(());
                 }
                 UploadStep::Abort => {
                     let _ = send.reset(END_CHANNEL.into());
-                    return Err(ChannelError::Business(io::ErrorKind::ConnectionAborted.into()));
+                    return Err(ChannelError::Business(
+                        io::ErrorKind::ConnectionAborted.into(),
+                    ));
                 }
             }
         }
@@ -1536,7 +1804,11 @@ impl BusinessChannel {
                 .pending
                 .clone_from_offset(offset, &mut chunks, self.class.upload_batch_bytes())
         };
-        let written = sink.write_many(&mut chunks[..count]).await?;
+        let written = tokio::select! {
+            biased;
+            _ = self.signals.send_abort.cancelled() => return Ok(UploadStep::Abort),
+            result = sink.write_many(&mut chunks[..count]) => result?,
+        };
         if written == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
@@ -1882,7 +2154,9 @@ impl BusinessChannel {
                 let count = match write_poll {
                     Poll::Pending => {
                         #[cfg(feature = "nat-lab-test-hooks")]
-                        self.hooks.write_waits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.hooks
+                            .write_waits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return Poll::Pending;
                     }
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -2000,6 +2274,7 @@ impl ChannelWriter {
             if !state.local_fin && !state.send_aborted {
                 state.send_aborted = true;
                 drop(state);
+                self.channel.signals.send_abort.cancel();
                 self.channel.signals.upload.notify_waiters();
                 self.channel.signals.read.notify_waiters();
             }

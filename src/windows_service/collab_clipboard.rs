@@ -44,8 +44,8 @@ use crate::{
             CollabAttachment, CollabConn, CollabHub, CollabSubsystemHandler, IncomingCollabStream,
         },
         collab_proto::{
-            COLLAB_CHUNK_MAX_PAYLOAD, COLLAB_INLINE_CLIPBOARD_LIMIT, ClipboardChunkSubkind,
-            ClipboardPayloadRef, CollabControl,
+            CAP_CLIPBOARD_V1, COLLAB_CHUNK_MAX_PAYLOAD, COLLAB_INLINE_CLIPBOARD_LIMIT,
+            ClipboardChunkSubkind, ClipboardPayloadRef, CollabControl,
         },
         ipc::{BinaryChannelKind, IpcError},
     },
@@ -123,9 +123,7 @@ async fn send_payload_bytes(
             let end = (offset + COLLAB_CHUNK_MAX_PAYLOAD).min(bytes.len());
             let chunk = &bytes[offset..end];
             if outgoing.send_chunk(offset as u64, chunk).await.is_err() {
-                let _ = outgoing
-                    .finish_err("clipboard stream send failed")
-                    .await;
+                let _ = outgoing.finish_err("clipboard stream send failed").await;
                 return;
             }
             offset = end;
@@ -232,7 +230,10 @@ impl ServiceClipboardHost {
         Ok((conn.bridge_id(), conn))
     }
 
-    fn clear_session_state(&self, expected_bridge_id: Option<u64>) -> Option<Arc<dyn Fn() + Send + Sync>> {
+    fn clear_session_state(
+        &self,
+        expected_bridge_id: Option<u64>,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
         let mut state = self.state.lock().unwrap();
         if let Some(expected) = expected_bridge_id
             && state.attached_bridge_id != Some(expected)
@@ -245,7 +246,8 @@ impl ServiceClipboardHost {
             formats: Vec::new(),
             owned: false,
         };
-        let entries: Vec<ServiceRemoteEntry> = state.remote_entries.drain().map(|(_, v)| v).collect();
+        let entries: Vec<ServiceRemoteEntry> =
+            state.remote_entries.drain().map(|(_, v)| v).collect();
         state.remote_entry_order.clear();
         let leases: Vec<ActiveServiceLease> = state.active_leases.drain().map(|(_, v)| v).collect();
         let on_detach = state.on_detach.clone();
@@ -486,20 +488,28 @@ impl ClipboardHost for ServiceClipboardHost {
                 .await;
             match reply {
                 Ok(CollabControl::ClipboardInstallDelayedResponse { result: Ok(()), .. }) => Ok(()),
-                Ok(CollabControl::ClipboardInstallDelayedResponse { result: Err(err), .. }) => {
-                    if let Some(removed) = self.state.lock().unwrap().remote_entries.remove(&entry_id) {
+                Ok(CollabControl::ClipboardInstallDelayedResponse {
+                    result: Err(err), ..
+                }) => {
+                    if let Some(removed) =
+                        self.state.lock().unwrap().remote_entries.remove(&entry_id)
+                    {
                         removed.entry.retire();
                     }
                     Err(err)
                 }
                 Ok(_) => {
-                    if let Some(removed) = self.state.lock().unwrap().remote_entries.remove(&entry_id) {
+                    if let Some(removed) =
+                        self.state.lock().unwrap().remote_entries.remove(&entry_id)
+                    {
                         removed.entry.retire();
                     }
                     Err(ClipboardError::Protocol)
                 }
                 Err(err) => {
-                    if let Some(removed) = self.state.lock().unwrap().remote_entries.remove(&entry_id) {
+                    if let Some(removed) =
+                        self.state.lock().unwrap().remote_entries.remove(&entry_id)
+                    {
                         removed.entry.retire();
                     }
                     Err(ipc_err_to_clipboard(err))
@@ -527,6 +537,10 @@ impl ClipboardHost for ServiceClipboardHost {
 }
 
 impl CollabSubsystemHandler for ServiceClipboardHost {
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[CAP_CLIPBOARD_V1]
+    }
+
     fn on_attach(&self, attachment: &CollabAttachment) {
         let mut state = self.state.lock().unwrap();
         state.attached_bridge_id = Some(attachment.bridge_id);
@@ -802,10 +816,7 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                         }
                     };
                     let _ = conn
-                        .send_control(CollabControl::ClipboardBeginPasteResponse {
-                            req_id,
-                            result,
-                        })
+                        .send_control(CollabControl::ClipboardBeginPasteResponse { req_id, result })
                         .await;
                 });
                 true
@@ -834,20 +845,16 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                     }
                 };
                 let Some((entry_id, entry, lease)) = lease_info else {
-                    let _ = conn.try_send_control(
-                        CollabControl::ClipboardVirtualFileOpenResponse {
+                    let _ =
+                        conn.try_send_control(CollabControl::ClipboardVirtualFileOpenResponse {
                             req_id,
                             result: Err(ClipboardError::Gone),
-                        },
-                    );
+                        });
                     return true;
                 };
                 let this = self.clone();
                 tokio::spawn(async move {
-                    let manifest = match this
-                        .fetch_or_get_manifest(entry_id, entry.clone())
-                        .await
-                    {
+                    let manifest = match this.fetch_or_get_manifest(entry_id, entry.clone()).await {
                         Ok(manifest) => manifest,
                         Err(err) => {
                             let _ = conn
@@ -950,18 +957,21 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                             match chunk {
                                 FileChunk::Data(data) => {
                                     let chunk_start = seen;
-                                    let chunk_end = seen.saturating_add(data.len() as u64);
+                                    let chunk_end = seen
+                                        .checked_add(data.len() as u64)
+                                        .filter(|end| *end <= file_size)
+                                        .ok_or_else(|| {
+                                            "clipboard file exceeds its declared size".to_owned()
+                                        })?;
                                     seen = chunk_end;
                                     if chunk_end <= offset {
                                         continue;
                                     }
-                                    let slice_start =
-                                        offset.saturating_sub(chunk_start) as usize;
+                                    let slice_start = offset.saturating_sub(chunk_start) as usize;
                                     let mut pos = slice_start;
                                     let mut wire_offset = chunk_start + slice_start as u64;
                                     while pos < data.len() {
-                                        let end =
-                                            (pos + COLLAB_CHUNK_MAX_PAYLOAD).min(data.len());
+                                        let end = (pos + COLLAB_CHUNK_MAX_PAYLOAD).min(data.len());
                                         outgoing
                                             .send_chunk(wire_offset, &data[pos..end])
                                             .await
@@ -983,6 +993,10 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                                 .unwrap_or(ClipboardError::SourceUnavailable);
                             return Err(err.to_string());
                         }
+                        if seen != file_size {
+                            return Err("clipboard file ended before its declared size".to_owned());
+                        }
+                        access.check().map_err(|err| err.to_string())?;
                         let _ = verified_tx.send(());
                         Ok(())
                     }
@@ -1030,9 +1044,11 @@ impl Drop for ServicePinnedFileSelection {
         if let Some(attachment) = self.hub.active()
             && attachment.bridge_id == self.bridge_id
         {
-            let _ = attachment.conn.try_send_control(CollabControl::ClipboardUnpinFiles {
-                selection_id: self.selection_id,
-            });
+            let _ = attachment
+                .conn
+                .try_send_control(CollabControl::ClipboardUnpinFiles {
+                    selection_id: self.selection_id,
+                });
         }
     }
 }
@@ -1253,107 +1269,140 @@ impl ClipboardFileReader {
                 self.cursor = pos;
                 return Ok(pos);
             }
-            self.buffered.clear();
-            let (_size, stream) =
+            let (size, stream) =
                 open_remote_vfile_stream(&self.conn, self.lease_id, self.file_index, pos).await?;
+            if size != self.size {
+                return Err(ClipboardError::Protocol);
+            }
+            self.buffered.clear();
             self.stream = Some(stream);
             self.cursor = pos;
             return Ok(pos);
         }
         // Backward seek: lazily allocate %TEMP% spool and reopen stream from offset 0.
-        self.buffered.clear();
-        self.stream = None;
-        let spool = SpoolFile::create_temp()?;
-        let (_size, stream) =
+        let (size, stream) =
             open_remote_vfile_stream(&self.conn, self.lease_id, self.file_index, 0).await?;
+        if size != self.size {
+            return Err(ClipboardError::Protocol);
+        }
+        let spool = SpoolFile::create_temp()?;
+        self.buffered.clear();
         self.spool = Some(spool);
         self.stream = Some(stream);
         self.cursor = pos;
         Ok(pos)
     }
 
-    pub async fn read(&mut self, buf: &mut [u8]) -> Result<usize, ClipboardError> {
-        if buf.is_empty() || self.cursor >= self.size {
+    /// Reads the next bytes, reporting `UnexpectedEof` for a truncated stream
+    /// and `InvalidData` for a noncontiguous or out-of-range chunk. After the
+    /// advertised bytes have been read, the next read confirms stream termination.
+    pub async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.cursor >= self.size {
+            // Seeking to the end of a partially populated spool is still an
+            // ordinary EOF. Otherwise confirm the source ended successfully
+            // and did not send data beyond its advertised length.
+            if self
+                .spool
+                .as_ref()
+                .is_some_and(|spool| spool.written_len < self.size)
+            {
+                return Ok(0);
+            }
+            if let Some(stream) = self.stream.as_mut() {
+                match tokio::time::timeout(STREAM_CHUNK_READ_TIMEOUT, stream.next_chunk())
+                    .await
+                    .map_err(|_| clipboard_io_error(ClipboardError::Gone))?
+                    .map_err(|err| clipboard_io_error(ipc_err_to_clipboard(err)))?
+                {
+                    Some(packet) => {
+                        validate_vfile_chunk(
+                            packet.offset_or_seq,
+                            packet.payload.len(),
+                            self.size,
+                            self.size,
+                        )?;
+                    }
+                    None => self.stream = None,
+                }
+            }
             return Ok(0);
         }
         let max_want = (self.size - self.cursor).min(buf.len() as u64) as usize;
-        if self.spool.is_some() {
-            let need_end = self.cursor.saturating_add(max_want as u64);
-            while self.spool.as_ref().unwrap().written_len < need_end {
-                let Some(stream) = self.stream.as_mut() else {
-                    return Err(ClipboardError::SourceUnavailable);
-                };
+        if let Some(spool) = self.spool.as_mut() {
+            let need_end = self.cursor + max_want as u64;
+            while spool.written_len < need_end {
+                let stream = self.stream.as_mut().ok_or_else(unexpected_vfile_eof)?;
                 match tokio::time::timeout(STREAM_CHUNK_READ_TIMEOUT, stream.next_chunk())
                     .await
-                    .map_err(|_| ClipboardError::Gone)?
-                    .map_err(ipc_err_to_clipboard)?
+                    .map_err(|_| clipboard_io_error(ClipboardError::Gone))?
+                    .map_err(|err| clipboard_io_error(ipc_err_to_clipboard(err)))?
                 {
                     Some(packet) => {
-                        self.spool.as_mut().unwrap().append(&packet.payload)?;
+                        validate_vfile_chunk(
+                            packet.offset_or_seq,
+                            packet.payload.len(),
+                            spool.written_len,
+                            self.size,
+                        )?;
+                        spool.append(&packet.payload).map_err(clipboard_io_error)?;
                     }
                     None => {
                         self.stream = None;
-                        break;
+                        return Err(unexpected_vfile_eof());
                     }
                 }
             }
-            let available = self
-                .spool
-                .as_ref()
-                .unwrap()
-                .written_len
-                .saturating_sub(self.cursor);
-            if available == 0 {
-                return Ok(0);
+            let n = spool
+                .read_at(self.cursor, &mut buf[..max_want])
+                .map_err(clipboard_io_error)?;
+            if n == 0 {
+                return Err(unexpected_vfile_eof());
             }
-            let to_read = (available.min(max_want as u64)) as usize;
-            let n = self
-                .spool
-                .as_mut()
-                .unwrap()
-                .read_at(self.cursor, &mut buf[..to_read])?;
-            self.cursor = self.cursor.saturating_add(n as u64);
+            self.cursor += n as u64;
             return Ok(n);
         }
 
-        // Sequential zero-spool path.
         if self.buffered.is_empty() {
-            let Some(stream) = self.stream.as_mut() else {
-                return Ok(0);
-            };
+            let stream = self.stream.as_mut().ok_or_else(unexpected_vfile_eof)?;
             match tokio::time::timeout(STREAM_CHUNK_READ_TIMEOUT, stream.next_chunk())
                 .await
-                .map_err(|_| ClipboardError::Gone)?
-                .map_err(ipc_err_to_clipboard)?
+                .map_err(|_| clipboard_io_error(ClipboardError::Gone))?
+                .map_err(|err| clipboard_io_error(ipc_err_to_clipboard(err)))?
             {
                 Some(packet) => {
+                    validate_vfile_chunk(
+                        packet.offset_or_seq,
+                        packet.payload.len(),
+                        self.cursor,
+                        self.size,
+                    )?;
                     let chunk = packet.payload;
-                    if chunk.len() <= max_want {
-                        buf[..chunk.len()].copy_from_slice(&chunk);
-                        self.cursor = self.cursor.saturating_add(chunk.len() as u64);
-                        return Ok(chunk.len());
-                    }
-                    buf[..max_want].copy_from_slice(&chunk[..max_want]);
-                    self.buffered.extend(&chunk[max_want..]);
-                    self.cursor = self.cursor.saturating_add(max_want as u64);
-                    return Ok(max_want);
+                    let take = chunk.len().min(max_want);
+                    buf[..take].copy_from_slice(&chunk[..take]);
+                    self.buffered.extend(&chunk[take..]);
+                    self.cursor += take as u64;
+                    return Ok(take);
                 }
                 None => {
                     self.stream = None;
-                    return Ok(0);
+                    return Err(unexpected_vfile_eof());
                 }
             }
         }
 
         let take = self.buffered.len().min(max_want);
-        for slot in &mut buf[..take] {
-            *slot = self.buffered.pop_front().unwrap();
+        for (slot, byte) in buf[..take].iter_mut().zip(self.buffered.drain(..take)) {
+            *slot = byte;
         }
-        self.cursor = self.cursor.saturating_add(take as u64);
+        self.cursor += take as u64;
         Ok(take)
     }
 
-    pub async fn read_all(&mut self) -> Result<Vec<u8>, ClipboardError> {
+    /// Reads the remaining advertised bytes, propagating the same errors as `read`.
+    pub async fn read_all(&mut self) -> std::io::Result<Vec<u8>> {
         let remaining = self.size.saturating_sub(self.cursor) as usize;
         let mut out = Vec::with_capacity(remaining);
         let mut scratch = vec![0u8; 64 * 1024];
@@ -1365,6 +1414,42 @@ impl ClipboardFileReader {
             out.extend_from_slice(&scratch[..n]);
         }
         Ok(out)
+    }
+}
+
+fn clipboard_io_error(error: ClipboardError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Other, error)
+}
+
+fn unexpected_vfile_eof() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "clipboard file ended before its declared size",
+    )
+}
+
+fn validate_vfile_chunk(offset: u64, len: usize, expected: u64, size: u64) -> std::io::Result<()> {
+    if offset != expected || len == 0 || offset.checked_add(len as u64).is_none_or(|end| end > size)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid clipboard file chunk range",
+        ));
+    }
+    Ok(())
+}
+
+fn vfile_io_to_clipboard(error: std::io::Error) -> ClipboardError {
+    if let Some(error) = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<ClipboardError>())
+    {
+        return *error;
+    }
+    match error.kind() {
+        std::io::ErrorKind::UnexpectedEof => ClipboardError::SourceUnavailable,
+        std::io::ErrorKind::InvalidData => ClipboardError::Protocol,
+        _ => ClipboardError::Read,
     }
 }
 
@@ -1686,7 +1771,10 @@ impl RelayHostCompanionBackend {
                                     let lease_id = remote_lease.lease_id();
                                     lease.set_id(lease_id.to_string());
                                     entry.set_paste(lease);
-                                    leases_map.lock().unwrap().insert(lease_id, Arc::new(remote_lease));
+                                    leases_map
+                                        .lock()
+                                        .unwrap()
+                                        .insert(lease_id, Arc::new(remote_lease));
                                     let _ = reply.send(Ok(()));
                                 }
                                 Err(err) => {
@@ -1707,8 +1795,8 @@ impl RelayHostCompanionBackend {
                             .paste_id
                             .as_deref()
                             .and_then(|s| s.parse::<u64>().ok());
-                        let remote_lease = lease_id
-                            .and_then(|id| task_leases.lock().unwrap().get(&id).cloned());
+                        let remote_lease =
+                            lease_id.and_then(|id| task_leases.lock().unwrap().get(&id).cloned());
                         let Some(remote_lease) = remote_lease else {
                             access.fail(ClipboardError::Gone);
                             continue;
@@ -1735,7 +1823,7 @@ impl RelayHostCompanionBackend {
                             loop {
                                 let read_res = tokio::select! {
                                     biased;
-                                    _ = stream_cancel.cancelled() => Err(ClipboardError::Gone),
+                                    _ = stream_cancel.cancelled() => Err(clipboard_io_error(ClipboardError::Gone)),
                                     res = reader.read(&mut buf) => res,
                                 };
                                 match read_res {
@@ -1745,12 +1833,16 @@ impl RelayHostCompanionBackend {
                                         return;
                                     }
                                     Ok(n) => {
-                                        if chunks.send(FileChunk::Data(buf[..n].to_vec())).await.is_err() {
+                                        if chunks
+                                            .send(FileChunk::Data(buf[..n].to_vec()))
+                                            .await
+                                            .is_err()
+                                        {
                                             return;
                                         }
                                     }
                                     Err(err) => {
-                                        access.fail(err);
+                                        access.fail(vfile_io_to_clipboard(err));
                                         return;
                                     }
                                 }
@@ -1977,7 +2069,8 @@ impl CompanionClipboardRunner {
                         let selection_id = {
                             let mut state = this.pinned.lock().unwrap();
                             let id = state.next_selection_id;
-                            state.next_selection_id = state.next_selection_id.wrapping_add(1).max(1);
+                            state.next_selection_id =
+                                state.next_selection_id.wrapping_add(1).max(1);
                             while state.order.len() >= MAX_PINNED_COMPANION_SELECTIONS {
                                 if let Some(oldest) = state.order.pop_front() {
                                     state.selections.remove(&oldest);
@@ -2032,10 +2125,12 @@ impl CompanionClipboardRunner {
                         Err(err) => {
                             let _ = this
                                 .conn
-                                .send_control(CollabControl::ClipboardPinnedFileStreamOpenResponse {
-                                    req_id,
-                                    result: Err(err),
-                                })
+                                .send_control(
+                                    CollabControl::ClipboardPinnedFileStreamOpenResponse {
+                                        req_id,
+                                        result: Err(err),
+                                    },
+                                )
                                 .await;
                             return;
                         }
@@ -2050,10 +2145,12 @@ impl CompanionClipboardRunner {
                         Err(err) => {
                             let _ = this
                                 .conn
-                                .send_control(CollabControl::ClipboardPinnedFileStreamOpenResponse {
-                                    req_id,
-                                    result: Err(ipc_err_to_clipboard(err)),
-                                })
+                                .send_control(
+                                    CollabControl::ClipboardPinnedFileStreamOpenResponse {
+                                        req_id,
+                                        result: Err(ipc_err_to_clipboard(err)),
+                                    },
+                                )
                                 .await;
                             return;
                         }
@@ -2081,9 +2178,8 @@ impl CompanionClipboardRunner {
                                         .await
                                         .is_err()
                                     {
-                                        let _ = outgoing
-                                            .finish_err("pinned stream write failed")
-                                            .await;
+                                        let _ =
+                                            outgoing.finish_err("pinned stream write failed").await;
                                         return;
                                     }
                                     wire_offset += (end - pos) as u64;
@@ -2143,5 +2239,31 @@ impl CompanionClipboardRunner {
         let mut state = self.pinned.lock().unwrap();
         state.selections.clear();
         state.order.clear();
+    }
+}
+
+#[cfg(test)]
+mod vfile_integrity_tests {
+    use super::*;
+
+    #[test]
+    fn validates_chunk_offsets_and_declared_size() {
+        assert!(validate_vfile_chunk(4, 3, 4, 7).is_ok());
+        assert_eq!(
+            validate_vfile_chunk(5, 2, 4, 7).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            validate_vfile_chunk(4, 4, 4, 7).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            validate_vfile_chunk(4, 0, 4, 7).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            unexpected_vfile_eof().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
     }
 }

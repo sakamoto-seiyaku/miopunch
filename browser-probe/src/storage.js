@@ -163,7 +163,8 @@ const fileTasksKey = scope => ['file-tasks-v1', scope];
 
 export async function readFileTasks(token, scope) {
   const tasks = await readNode(token, fileTasksKey(scope));
-  return Object.values(tasks ?? {}).sort((a, b) => Number(b.saved) - Number(a.saved) || a.updated - b.updated);
+  return Object.values(tasks ?? {}).sort((a, b) => Number(!!b?.saved) - Number(!!a?.saved)
+    || (a?.updated ?? 0) - (b?.updated ?? 0));
 }
 
 export async function readFileTask(token, scope, id) {

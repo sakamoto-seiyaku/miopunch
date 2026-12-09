@@ -219,12 +219,24 @@ impl Planner {
     }
 
     pub(super) fn business_changed(&self, active: bool) {
-        self.slot.business_changed(active);
-        if active {
-            for slot in self.slots.lock().expect("UDP interface slots").values() {
-                slot.preempt_unspent();
-            }
+        let slots = self.slots.lock().expect("UDP interface slots");
+        let business = self.slot.business_changed(active);
+        for slot in slots.values() {
+            slot.set_business(business);
         }
+    }
+
+    fn slot_for(&self, exit: crate::socket::binding_scope::BindingScope) -> Arc<Slot> {
+        self.slots
+            .lock()
+            .expect("UDP interface slots")
+            .entry(exit)
+            .or_insert_with(|| {
+                let slot = Arc::new(Slot::default());
+                slot.set_business(self.slot.business_count());
+                slot
+            })
+            .clone()
     }
 
     #[cfg(feature = "miopunch-test-hooks")]
@@ -335,7 +347,10 @@ impl Planning {
         self.families.iter().find_map(|planning| planning.current())
     }
     #[cfg(feature = "miopunch-test-hooks")]
-    pub(super) fn current_family(&self, family: iroh_relay::ObservationFamily) -> Option<MemberUdpPlan> {
+    pub(super) fn current_family(
+        &self,
+        family: iroh_relay::ObservationFamily,
+    ) -> Option<MemberUdpPlan> {
         self.family(family).ok()?.current()
     }
     pub(super) fn traversal(&self) -> Option<MemberUdpTraversalReport> {
@@ -529,10 +544,16 @@ impl FamilyPlanning {
         let mut failures = 0u32;
         let mut last_check = None;
         let standby = matches!(self.retention, super::MemberRetention::Standby(_));
-        let mut generation = self.endpoint.inner.family_network_generation(self.family == iroh_relay::ObservationFamily::Ipv6);
+        let mut generation = self
+            .endpoint
+            .inner
+            .family_network_generation(self.family == iroh_relay::ObservationFamily::Ipv6);
         loop {
             if standby && !generation.is_current() {
-                generation = self.endpoint.inner.family_network_generation(self.family == iroh_relay::ObservationFamily::Ipv6);
+                generation = self
+                    .endpoint
+                    .inner
+                    .family_network_generation(self.family == iroh_relay::ObservationFamily::Ipv6);
                 failures = 0;
                 automatic_at = Instant::now();
                 maintenance_at = automatic_at;
@@ -678,7 +699,9 @@ impl FamilyPlanning {
         Ok(RoundScope {
             binding,
             authorization,
-            generation: self.endpoint.binding_route_generation(binding, destination)?,
+            generation: self
+                .endpoint
+                .binding_route_generation(binding, destination)?,
             sources,
         })
     }
@@ -787,14 +810,7 @@ impl FamilyPlanning {
             .physical
             .try_acquire(exit.clone(), self.connection.remote_id())
             .ok_or_else(busy)?;
-        let slot_owner = self
-            .owner
-            .slots
-            .lock()
-            .expect("UDP interface slots")
-            .entry(exit)
-            .or_default()
-            .clone();
+        let slot_owner = self.owner.slot_for(exit);
         let slot = slot_owner.reserve(
             physical,
             &scope.authorization,
@@ -837,15 +853,17 @@ impl FamilyPlanning {
                 }
             }
             if exchange.is_none() {
-                exchange = Some(self.guarded(deadline, &scope, async {
-                    let (mut send, recv) =
-                        self.connection.open_bi().await.map_err(io::Error::other)?;
-                    send.write_all(&[kind as u8])
-                        .await
-                        .map_err(io::Error::other)?;
-                    Ok(ControlExchange::from_streams(send, recv))
-                })
-                .await?);
+                exchange = Some(
+                    self.guarded(deadline, &scope, async {
+                        let (mut send, recv) =
+                            self.connection.open_bi().await.map_err(io::Error::other)?;
+                        send.write_all(&[kind as u8])
+                            .await
+                            .map_err(io::Error::other)?;
+                        Ok(ControlExchange::from_streams(send, recv))
+                    })
+                    .await?,
+                );
             }
             let stream = exchange.as_ref().expect("open UDP exchange");
             let plan = self
@@ -961,14 +979,7 @@ impl FamilyPlanning {
                 .physical
                 .try_acquire(exit.clone(), self.connection.remote_id())
                 .ok_or_else(busy)?;
-            let slot_owner = self
-                .owner
-                .slots
-                .lock()
-                .expect("UDP interface slots")
-                .entry(exit)
-                .or_default()
-                .clone();
+            let slot_owner = self.owner.slot_for(exit);
             let slot = slot_owner.reserve(
                 physical,
                 &scope.authorization,
@@ -1072,7 +1083,11 @@ impl FamilyPlanning {
         let round = Round::decode(&challenge, wire::CHALLENGE)?;
         trace.start(round);
         slot.commit()?;
-        send(stream, &round.with_budget(wire::OBSERVE, remaining(deadline)?)?).await?;
+        send(
+            stream,
+            &round.with_budget(wire::OBSERVE, remaining(deadline)?)?,
+        )
+        .await?;
         round.check(&receive(stream).await?, wire::OBSERVE)?;
         *running = self.start_probes(kind)?;
         let traverse = kind != StreamKind::UdpPlan;
@@ -1153,9 +1168,10 @@ impl FamilyPlanning {
         // Dropping or cancelling the visitor's stream stops even a pending observation.
         let (local, remote) = tokio::try_join!(
             async {
-                let local = time::timeout_at(deadline, self.observe(scope, traverse, trace, deadline))
-                    .await
-                    .map_err(|_| io::ErrorKind::TimedOut)??;
+                let local =
+                    time::timeout_at(deadline, self.observe(scope, traverse, trace, deadline))
+                        .await
+                        .map_err(|_| io::ErrorKind::TimedOut)??;
                 trace.step("peer-samples");
                 Ok::<_, io::Error>(local)
             },
@@ -1277,8 +1293,7 @@ impl FamilyPlanning {
         let generation = scope.generation.clone();
         let qad_submission = crate::socket::transports::QadSubmission::new(move || {
             if traverse {
-                *last_work.lock().expect("peer UDP pacing") =
-                    Some((generation, Instant::now()));
+                *last_work.lock().expect("peer UDP pacing") = Some((generation, Instant::now()));
             }
         });
         let endpoint = &self.endpoint;

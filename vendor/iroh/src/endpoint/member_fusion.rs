@@ -26,16 +26,16 @@ mod stream;
 pub use stream::{MemberStream, MemberStreamLease};
 use stream::{OpeningFence, StreamKind, read_stream_kind};
 mod session;
+pub use session::MemberFusionEvent;
 use session::*;
 pub(super) use session::{MEMBER_ADMISSION_DENIED, SUPERSEDED_REASON};
-pub use session::MemberFusionEvent;
 mod activity;
 pub use activity::MemberRetention;
 use activity::{Activity, StandbyPool};
 mod bootstrap;
+pub(crate) mod building;
 #[cfg(feature = "miopunch-test-hooks")]
 pub(super) mod commit_fixture;
-pub(crate) mod building;
 pub(crate) mod physical;
 pub use physical::MemberPunching;
 mod dial;
@@ -110,8 +110,11 @@ async fn confirm_member_path<T>(
     let mut hold = gate.take();
     #[cfg(feature = "miopunch-test-hooks")]
     if let Some(hold) = &mut hold {
-        hold.pause(commit_fixture::PathCommitPoint::BeforeConfirmation, exchange)
-            .await?;
+        hold.pause(
+            commit_fixture::PathCommitPoint::BeforeConfirmation,
+            exchange,
+        )
+        .await?;
     }
     let (_, received) = tokio::try_join!(send, receive)?;
     if received != expected {
@@ -174,14 +177,7 @@ async fn repair_original(
 ) -> io::Result<(TransportAddr, u64)> {
     let work = async {
         let stream = open_repair_exchange(original).await?;
-        (exchange.run)(
-            original.clone(),
-            stream,
-            true,
-            deadline,
-            cancel.clone(),
-        )
-        .await
+        (exchange.run)(original.clone(), stream, true, deadline, cancel.clone()).await
     };
     tokio::select! { biased;
         _ = original.closed() => Err(io::ErrorKind::NotConnected.into()),
@@ -192,7 +188,9 @@ async fn repair_original(
 
 async fn open_repair_exchange(original: &Connection) -> io::Result<ControlExchange> {
     let (mut send, recv) = original.open_bi().await.map_err(io::Error::other)?;
-    send.write_all(&[StreamKind::PathRepair as u8]).await.map_err(io::Error::other)?;
+    send.write_all(&[StreamKind::PathRepair as u8])
+        .await
+        .map_err(io::Error::other)?;
     Ok(ControlExchange::from_streams(send, recv))
 }
 
@@ -563,7 +561,7 @@ impl MemberFusionBuilder {
             .set(self.standby_recycle_grace)
             .expect("new owner");
         let endpoint = self.inner.bind().await?;
-        let (incoming_tx, incoming) = mpsc::unbounded_channel();
+        let (incoming_tx, incoming) = mpsc::channel(INCOMING_NOTIFICATIONS);
         tokio::spawn(accept_connections(
             endpoint.clone(),
             self.owner.clone(),
@@ -583,7 +581,7 @@ impl MemberFusionBuilder {
 
 pub(super) struct SharedOwner {
     fusion: Arc<Fusion>,
-    incoming: mpsc::UnboundedReceiver<IncomingResult>,
+    incoming: mpsc::Receiver<IncomingResult>,
 }
 
 pub(super) fn shared_policy(
@@ -595,7 +593,7 @@ pub(super) fn shared_policy(
     retention: MemberRetention,
     setup: Duration,
 ) -> (Arc<dyn DynEndpointAdmission>, SharedOwner) {
-    let (selected, incoming) = mpsc::unbounded_channel();
+    let (selected, incoming) = mpsc::channel(INCOMING_NOTIFICATIONS);
     let fusion = Arc::new(Fusion {
         selected: Some(selected),
         retention: retention.into(),
@@ -645,7 +643,7 @@ struct EndpointOwner {
     fusion: Arc<Fusion>,
     alpn: Vec<u8>,
     setup: Duration,
-    incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<IncomingResult>>,
+    incoming: tokio::sync::Mutex<mpsc::Receiver<IncomingResult>>,
 }
 
 impl Drop for EndpointOwner {
@@ -713,8 +711,13 @@ impl MemberFusionEndpoint {
     #[cfg(feature = "miopunch-test-hooks")]
     #[doc(hidden)]
     pub fn test_member_dial_pending(&self, id: EndpointId) -> bool {
-        self.inner.fusion.peers.lock().expect("member peers lock")
-            .get(&id).and_then(Weak::upgrade)
+        self.inner
+            .fusion
+            .peers
+            .lock()
+            .expect("member peers lock")
+            .get(&id)
+            .and_then(Weak::upgrade)
             .is_some_and(|peer| peer.state.lock().expect("member peer lock").dial.is_some())
     }
 
@@ -767,10 +770,17 @@ impl MemberFusionEndpoint {
     }
     /// Whether this exact selected original supports protected TCP repair.
     pub fn supports_direct_repair(&self, original: &Connection) -> bool {
-        self.inner.fusion.selected(original.remote_id()).is_some_and(|live| {
-            live.stable_id() == original.stable_id()
-                && live.0.path_candidates.as_ref().is_some_and(|paths| paths.supports_traversal())
-        })
+        self.inner
+            .fusion
+            .selected(original.remote_id())
+            .is_some_and(|live| {
+                live.stable_id() == original.stable_id()
+                    && live
+                        .0
+                        .path_candidates
+                        .as_ref()
+                        .is_some_and(|paths| paths.supports_traversal())
+            })
     }
 
     /// Coordinate a replacement carrier over an independently authenticated
@@ -784,10 +794,17 @@ impl MemberFusionEndpoint {
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> io::Result<(TransportAddr, u64)> {
-        let live = self.inner.fusion.selected(original.remote_id())
+        let live = self
+            .inner
+            .fusion
+            .selected(original.remote_id())
             .filter(|live| live.stable_id() == original.stable_id())
             .ok_or(io::ErrorKind::NotConnected)?;
-        let paths = live.0.path_candidates.as_ref().ok_or(io::ErrorKind::Unsupported)?;
+        let paths = live
+            .0
+            .path_candidates
+            .as_ref()
+            .ok_or(io::ErrorKind::Unsupported)?;
         paths.repair(original, exchange, deadline, cancel).await
     }
 
@@ -871,9 +888,17 @@ impl MemberFusionEndpoint {
         allowed: Vec<TransportAddr>,
         released: Arc<std::sync::atomic::AtomicBool>,
     ) -> io::Result<()> {
-        self.inner.endpoint.inner.inner.test_hold_transport_paths(
-            connection.remote_id(), connection.stable_id(), allowed, Some(released),
-        ).await
+        self.inner
+            .endpoint
+            .inner
+            .inner
+            .test_hold_transport_paths(
+                connection.remote_id(),
+                connection.stable_id(),
+                allowed,
+                Some(released),
+            )
+            .await
     }
 
     /// Expose the test barriers for preferred qualification, release of READY,
@@ -1071,59 +1096,59 @@ impl MemberFusionEndpoint {
     ) -> io::Result<MemberConnection> {
         let owner = &self.inner;
         let peer = owner.fusion.peer(target.id);
-        let acquisition = peer.reuse_or_dial(|state| {
-            if let Some(waiter) = state.dial.as_ref().and_then(Dial::join) {
-                let acquisition = MemberAcquisition::Joined {
-                    local_attempt_id: waiter.0.local_attempt_id,
-                    incoming_attempt_id: state.incoming_attempt_id,
-                };
-                (waiter, acquisition)
-            } else {
-                let mut dial = Dial::new(
-                    owner.fusion.shutdown.child_token(),
-                    routes.is_some(),
-                );
-                dial.local_attempt_id = routes.as_ref().and_then(|routes| routes.local_attempt_id);
-                let acquisition = MemberAcquisition::Started {
-                    local_attempt_id: dial.local_attempt_id,
-                };
-                let dial = Arc::new(dial);
-                let waiter = dial.first_waiter();
-                state.dial = Some(dial.clone());
-                let endpoint = owner.endpoint.clone();
-                let alpn = owner.alpn.clone();
-                let peer = peer.clone();
-                let building = owner.fusion.building.clone();
-                tokio::spawn(async move {
-                    let work = dial::Dial {
-                        endpoint: &endpoint,
-                        alpn: &alpn,
-                        deadline,
-                        cancel: &dial.cancel,
+        let acquisition = peer
+            .reuse_or_dial(|state| {
+                if let Some(waiter) = state.dial.as_ref().and_then(Dial::join) {
+                    let acquisition = MemberAcquisition::Joined {
+                        local_attempt_id: waiter.0.local_attempt_id,
+                        incoming_attempt_id: state.incoming_attempt_id,
                     };
-                    let result = tokio::select! { biased;
-                        _ = dial.cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
-                        _ = time::sleep_until(deadline) => Err(io::ErrorKind::TimedOut.into()),
-                        result = async {
-                            let _position = building.acquire(target.id).await;
-                            work.run(target, routes).await
-                        } => result,
+                    (waiter, acquisition)
+                } else {
+                    let mut dial = Dial::new(owner.fusion.shutdown.child_token(), routes.is_some());
+                    dial.local_attempt_id =
+                        routes.as_ref().and_then(|routes| routes.local_attempt_id);
+                    let acquisition = MemberAcquisition::Started {
+                        local_attempt_id: dial.local_attempt_id,
                     };
-                    let mut state = peer.state.lock().expect("member peer lock");
-                    dial.state.lock().expect("member dial lock").result =
-                        Some(result.map_err(Arc::new));
-                    if state
-                        .dial
-                        .as_ref()
-                        .is_some_and(|current| Arc::ptr_eq(current, &dial))
-                    {
-                        state.dial = None;
-                    }
-                    peer.changed.send_modify(|_| {});
-                });
-                (waiter, acquisition)
-            }
-        }).await;
+                    let dial = Arc::new(dial);
+                    let waiter = dial.first_waiter();
+                    state.dial = Some(dial.clone());
+                    let endpoint = owner.endpoint.clone();
+                    let alpn = owner.alpn.clone();
+                    let peer = peer.clone();
+                    let building = owner.fusion.building.clone();
+                    tokio::spawn(async move {
+                        let work = dial::Dial {
+                            endpoint: &endpoint,
+                            alpn: &alpn,
+                            deadline,
+                            cancel: &dial.cancel,
+                        };
+                        let result = tokio::select! { biased;
+                            _ = dial.cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
+                            _ = time::sleep_until(deadline) => Err(io::ErrorKind::TimedOut.into()),
+                            result = async {
+                                let _position = building.acquire(target.id).await;
+                                work.run(target, routes).await
+                            } => result,
+                        };
+                        let mut state = peer.state.lock().expect("member peer lock");
+                        dial.state.lock().expect("member dial lock").result =
+                            Some(result.map_err(Arc::new));
+                        if state
+                            .dial
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &dial))
+                        {
+                            state.dial = None;
+                        }
+                        peer.changed.send_modify(|_| {});
+                    });
+                    (waiter, acquisition)
+                }
+            })
+            .await;
         let (waiter, acquisition) = match acquisition {
             Acquisition::Reused(connection) => {
                 if let Some(observe) = observe {
@@ -1142,8 +1167,9 @@ impl MemberFusionEndpoint {
     }
 
     /// Receive an admitted peer's selected connection. A standalone endpoint
-    /// reports incoming selection and setup errors. A shared endpoint reports
-    /// successful selection in either direction exactly once.
+    /// reports incoming selection and setup errors, applying backpressure when
+    /// the queue is full. A shared endpoint reports selection in either
+    /// direction and drops new notifications when the queue is full.
     pub async fn accept(&self) -> Option<Result<MemberConnection, ConnectingError>> {
         let mut incoming = self.inner.incoming.lock().await;
         loop {
@@ -1185,7 +1211,11 @@ async fn await_selected(
                 if let Some(waiter) = &waiter {
                     waiter.0.satisfy();
                 }
-                (Some(Ok(Some(connection))), Some(MemberAcquisition::Reused), AvailableSession::Absent)
+                (
+                    Some(Ok(Some(connection))),
+                    Some(MemberAcquisition::Reused),
+                    AvailableSession::Absent,
+                )
             } else {
                 let dial = waiter
                     .as_ref()
@@ -1197,18 +1227,17 @@ async fn await_selected(
                     {
                         Some(Err(io::Error::new(error.kind(), error.clone())))
                     }
-                    Some(Ok(())) if !pending => {
-                        Some(Err(io::ErrorKind::NotConnected.into()))
-                    }
+                    Some(Ok(())) if !pending => Some(Err(io::ErrorKind::NotConnected.into())),
                     None if !pending && waiter.is_none() => Some(Ok(None)),
                     _ => None,
                 };
-                let acquisition = (pending || waiter.is_some()).then(|| {
-                    MemberAcquisition::Joined {
-                        local_attempt_id: waiter.as_ref().and_then(|waiter| waiter.0.local_attempt_id),
+                let acquisition =
+                    (pending || waiter.is_some()).then(|| MemberAcquisition::Joined {
+                        local_attempt_id: waiter
+                            .as_ref()
+                            .and_then(|waiter| waiter.0.local_attempt_id),
                         incoming_attempt_id: state.incoming_attempt_id,
-                    }
-                });
+                    });
                 (result, acquisition, availability)
             }
         };
@@ -1227,41 +1256,46 @@ async fn await_selected(
     }
 }
 
+const INCOMING_NOTIFICATIONS: usize = 128;
+const MAX_INCOMING_ADMISSIONS: usize = 64;
+
 // A pending incoming notification cannot extend the connection's idle lifetime.
 type IncomingResult = Result<Weak<Live>, ConnectingError>;
 
 async fn accept_connections(
     endpoint: RestrictedEndpoint,
     fusion: Arc<Fusion>,
-    accepted: mpsc::UnboundedSender<IncomingResult>,
+    accepted: mpsc::Sender<IncomingResult>,
 ) {
     let mut attempts = tokio::task::JoinSet::new();
     loop {
         tokio::select! { biased;
             _ = fusion.shutdown.cancelled() => break,
             _ = attempts.join_next(), if !attempts.is_empty() => {},
-            incoming = endpoint.accept() => {
+            incoming = endpoint.accept(), if attempts.len() < MAX_INCOMING_ADMISSIONS => {
                 let Some(incoming) = incoming else { break };
                 let fusion = fusion.clone();
                 let accepted = accepted.clone();
                 attempts.spawn(async move {
-                    match incoming.await {
+                    let notification = match incoming.await {
                         Ok(connection) => {
                             let peer = fusion.peer(connection.remote_id());
                             let state = peer.state.lock().expect("member peer lock");
-                            if let Some(selected) = state.incumbent()
-                                && selected.stable_id() == connection.stable_id()
-                            {
-                                let _ = accepted.send(Ok(Arc::downgrade(&selected.0)));
-                            }
+                            state.incumbent()
+                                .filter(|selected| selected.stable_id() == connection.stable_id())
+                                .map(|selected| Ok(Arc::downgrade(&selected.0)))
                         }
-                        Err(error) if was_superseded(&error) => {},
-                        Err(error) => { let _ = accepted.send(Err(error)); }
+                        Err(error) if was_superseded(&error) => None,
+                        Err(error) => Some(Err(error)),
+                    };
+                    if let Some(notification) = notification {
+                        let _ = accepted.send(notification).await;
                     }
                 });
             }
         }
     }
+    drop(attempts);
     endpoint.close().await;
 }
 
@@ -1274,7 +1308,7 @@ pub(super) struct Fusion {
     standby: Arc<StandbyPool>,
     handoff_timeout: std::sync::OnceLock<Duration>,
     standby_recycle_grace: std::sync::OnceLock<Duration>,
-    selected: Option<mpsc::UnboundedSender<IncomingResult>>,
+    selected: Option<mpsc::Sender<IncomingResult>>,
     repair_contact: std::sync::OnceLock<RepairContact>,
     repair_exchange: std::sync::OnceLock<RepairExchange>,
     udp_planner: Arc<udp::Planner>,
@@ -1362,10 +1396,7 @@ impl Fusion {
                     }
             },
         )
-        .with_business_activity(
-            activity.business_activity(),
-            activity.concurrent_business(),
-        )
+        .with_business_activity(activity.business_activity(), activity.concurrent_business())
         .with_required_path_acks([direct_transport, member_relay], started_on_member_relay)
         .with_standby_recycle_grace(
             *self
@@ -1407,7 +1438,8 @@ impl Fusion {
             repair.as_ref().map(|repair| repair.health.subscribe()),
         );
         let repair_exchange = self.repair_exchange.get().cloned();
-        let incoming = (repair_exchange.is_some() || udp.is_some()
+        let incoming = (repair_exchange.is_some()
+            || udp.is_some()
             || path_candidates
                 .as_ref()
                 .is_some_and(|paths| paths.supports_traversal()))
@@ -1435,7 +1467,7 @@ impl Fusion {
             policy.fusion_event(control, MemberFusionEvent::OriginalReplaced { previous });
         }
         if let Some(selected) = &self.selected {
-            let _ = selected.send(Ok(live));
+            let _ = selected.try_send(Ok(live));
         }
         Ok(())
     }
@@ -1483,7 +1515,9 @@ impl Fusion {
                 use std::sync::atomic::{AtomicUsize, Ordering};
                 static NEXT: AtomicUsize = AtomicUsize::new(1);
                 state.incoming += 1;
-                *state.incoming_attempt_id.get_or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
+                *state
+                    .incoming_attempt_id
+                    .get_or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
             })
         };
         peer.changed.send_modify(|_| {});
@@ -1610,9 +1644,11 @@ async fn repair_path(
                         let mut current_contacts = learned.clone();
                         let contact_available = async {
                             if current_contacts
-                                .wait_for(|routes| routes.iter().any(|route| {
-                                    endpoint.inner.permits_custom_bootstrap(route)
-                                }))
+                                .wait_for(|routes| {
+                                    routes
+                                        .iter()
+                                        .any(|route| endpoint.inner.permits_custom_bootstrap(route))
+                                })
                                 .await
                                 .is_err()
                             {
@@ -1620,7 +1656,10 @@ async fn repair_path(
                             }
                         };
                         let stalled_with_contact = async {
-                            tokio::join!(contact_available, wait_for_stalled_repair_control(&original));
+                            tokio::join!(
+                                contact_available,
+                                wait_for_stalled_repair_control(&original)
+                            );
                         };
                         let result = tokio::select! { biased;
                             _ = active.wait_for(|active| !*active) => Err(io::ErrorKind::Interrupted.into()),
@@ -1731,22 +1770,38 @@ pub struct MemberConnection(Arc<Live>);
 
 impl MemberConnection {
     /// Authenticated metadata for a platform adapter. Business operations use leased streams.
-    pub fn connection(&self) -> &Connection { &self.0.connection }
+    pub fn connection(&self) -> &Connection {
+        &self.0.connection
+    }
     /// Inspect the actual TCP reservation while the peer withholds its readiness reply.
     #[doc(hidden)]
     #[cfg(feature = "miopunch-test-hooks")]
     pub fn test_tcp_reservation_held(&self, ipv6: bool) -> bool {
-        self.0.path_candidates.as_ref().is_some_and(|paths| paths.tcp_held(self.remote_id(), ipv6))
+        self.0
+            .path_candidates
+            .as_ref()
+            .is_some_and(|paths| paths.tcp_held(self.remote_id(), ipv6))
     }
 
     /// Hold the peer's next TCP readiness reply after the dialer has sent its request.
     #[doc(hidden)]
     #[cfg(feature = "miopunch-test-hooks")]
-    pub fn test_delay_tcp_ready(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+    pub fn test_delay_tcp_ready(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let (entered, reached) = tokio::sync::oneshot::channel();
         let (release, wait) = tokio::sync::oneshot::channel();
-        *self.0.path_candidates.as_ref().expect("TCP candidates").delay_ready.lock().expect("TCP ready fixture") =
-            Some((entered, wait));
+        *self
+            .0
+            .path_candidates
+            .as_ref()
+            .expect("TCP candidates")
+            .delay_ready
+            .lock()
+            .expect("TCP ready fixture") = Some((entered, wait));
         (reached, release)
     }
 
@@ -1770,7 +1825,10 @@ impl MemberConnection {
     /// Read an actual family's accepted observation during namespace acceptance.
     #[cfg(feature = "miopunch-test-hooks")]
     #[doc(hidden)]
-    pub fn test_udp_plan_for_family(&self, family: iroh_relay::ObservationFamily) -> Option<MemberUdpPlan> {
+    pub fn test_udp_plan_for_family(
+        &self,
+        family: iroh_relay::ObservationFamily,
+    ) -> Option<MemberUdpPlan> {
         self.0.udp.as_ref()?.current_family(family)
     }
 
@@ -1934,7 +1992,9 @@ impl MemberConnection {
     #[doc(hidden)]
     pub fn test_relay_candidate_failures(&self) -> usize {
         self.0.path_candidates.as_ref().map_or(0, |paths| {
-            paths.relay_failures.load(std::sync::atomic::Ordering::Acquire)
+            paths
+                .relay_failures
+                .load(std::sync::atomic::Ordering::Acquire)
         })
     }
 
@@ -1978,8 +2038,16 @@ impl MemberConnection {
     /// Hold ACKs for this carrier from its first packet, including on replacement path IDs.
     #[cfg(feature = "miopunch-test-hooks")]
     #[doc(hidden)]
-    pub fn test_suppress_custom_acks(&self, endpoint: &super::RestrictedEndpoint, remote: &iroh_base::CustomAddr, suppressed: Arc<std::sync::atomic::AtomicBool>) {
-        self.0.connection.test_suppress_remote_acks(endpoint.inner.inner.test_mapped_custom_addr(remote), suppressed);
+    pub fn test_suppress_custom_acks(
+        &self,
+        endpoint: &super::RestrictedEndpoint,
+        remote: &iroh_base::CustomAddr,
+        suppressed: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.0.connection.test_suppress_remote_acks(
+            endpoint.inner.inner.test_mapped_custom_addr(remote),
+            suppressed,
+        );
     }
 
     /// Observe real application bytes on an exact path in an owned fixture.
@@ -2089,15 +2157,16 @@ impl MemberConnection {
         self.open(StreamKind::Relay, 0, false).await
     }
 
-    async fn open(&self, kind: StreamKind, priority: i32, defer_business: bool) -> io::Result<MemberStream> {
-        let (send, recv) = self
-            .0
-            .connection
-            .open_member_bi()
-            .await
-            .map_err(io::Error::other)?;
+    async fn open(
+        &self,
+        kind: StreamKind,
+        priority: i32,
+        defer_business: bool,
+    ) -> io::Result<MemberStream> {
+        let (send, recv) = kind.open_bi(&self.0.connection).await?;
         let opening = OpeningFence::new(&send);
-        let mut stream = MemberStream::new(opening, send, recv, kind, &self.0.activity, defer_business)?;
+        let mut stream =
+            MemberStream::new(opening, send, recv, kind, &self.0.activity, defer_business)?;
         kind.write_prefix(stream.streams().0, priority).await?;
         stream.finish_opening();
         Ok(stream)
@@ -2168,7 +2237,14 @@ impl IncomingMemberStream {
                 (kind, activity)
             }
         };
-        let mut stream = MemberStream::new(self.opening, self.send, self.recv, kind, &activity, defer_business)?;
+        let mut stream = MemberStream::new(
+            self.opening,
+            self.send,
+            self.recv,
+            kind,
+            &activity,
+            defer_business,
+        )?;
         if !defer_business || !matches!(kind, StreamKind::Business | StreamKind::BusinessControl) {
             stream.finish_opening();
         }
@@ -2186,6 +2262,7 @@ fn watch_streams(
 ) -> mpsc::Receiver<IncomingMemberStream> {
     const MAX_PENDING: usize = 100;
     const STREAM_KIND_TIMEOUT: Duration = Duration::from_secs(60);
+    const STREAM_DELIVERY_TIMEOUT: Duration = Duration::from_millis(250);
     let (outgoing, incoming) = mpsc::channel(MAX_PENDING);
     tokio::spawn(async move {
         let mut pending = FuturesUnordered::new();
@@ -2217,11 +2294,17 @@ fn watch_streams(
                             return;
                         };
                         if let Ok(known) = StreamKind::dispatched_kind(kind) {
-                            if !matches!(known, StreamKind::Business | StreamKind::BusinessControl) {
-                                incoming.opening.disarm();
+                            // A full application queue must not hold classifiers
+                            // indefinitely while repair streams wait to be accepted.
+                            if let Ok(Ok(permit)) =
+                                time::timeout(STREAM_DELIVERY_TIMEOUT, outgoing.reserve()).await
+                            {
+                                if !matches!(known, StreamKind::Business | StreamKind::BusinessControl) {
+                                    incoming.opening.disarm();
+                                }
+                                incoming.activity = IncomingActivity::Ready(Ok(known), activity);
+                                permit.send(incoming);
                             }
-                            incoming.activity = IncomingActivity::Ready(Ok(known), activity);
-                            let _ = outgoing.send(incoming).await;
                             return;
                         }
                         if kind == StreamKind::PathRepair as u8 {
@@ -2246,7 +2329,7 @@ fn watch_streams(
                             }
                         } else {
                             incoming.activity = IncomingActivity::Ready(Err(io::ErrorKind::InvalidData.into()), activity);
-                            let _ = outgoing.send(incoming).await;
+                            let _ = outgoing.try_send(incoming);
                         }
                     });
                 }

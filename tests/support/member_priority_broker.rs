@@ -19,6 +19,16 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 type Topics = Arc<Mutex<BTreeMap<Vec<u8>, mpsc::Sender<Vec<u8>>>>>;
+fn remove_subscription(topics: &Topics, topic: &[u8], owner: &mpsc::Sender<Vec<u8>>) {
+    let mut topics = topics.lock().unwrap();
+    if topics
+        .get(topic)
+        .is_some_and(|sender| sender.same_channel(owner))
+    {
+        topics.remove(topic);
+    }
+}
+
 pub struct Broker {
     pub address: SocketAddr,
     pub active: Arc<AtomicUsize>,
@@ -120,7 +130,7 @@ impl Broker {
                                     if ended || sent.is_err() { break; }
                                 }
                             });
-                            let mut own_topics = vec![];
+                            let mut own_topics = std::collections::BTreeSet::new();
                             let result = async {
                                 loop {
                                     tokio::select! {
@@ -135,7 +145,7 @@ impl Broker {
                                                     let destination = topic(&body, 2)?.to_vec();
                                                     if body.last() != Some(&0) { return Err(io::Error::other("only owned QoS0 subscription supported")); }
                                                     topics.lock().unwrap().insert(destination.clone(), sender.clone());
-                                                    own_topics.push(destination);
+                                                    own_topics.insert(destination);
                                                     write.write_all(&[0x90,3,body[0],body[1],0]).await?;
                                                 }
                                                 3 => {
@@ -149,7 +159,9 @@ impl Broker {
                                                     }
                                                 }
                                                 10 => {
-                                                    topics.lock().unwrap().remove(topic(&body, 2)?);
+                                                    let destination = topic(&body, 2)?;
+                                                    remove_subscription(&topics, destination, &sender);
+                                                    own_topics.remove(destination);
                                                     write.write_all(&[0xb0,2,body[0],body[1]]).await?;
                                                 }
                                                 12 => write.write_all(&[0xd0,0]).await?,
@@ -162,7 +174,9 @@ impl Broker {
                             }.await;
                             session_stop.cancel();
                             reader.await.unwrap();
-                            for destination in own_topics { topics.lock().unwrap().remove(&destination); }
+                            for destination in own_topics {
+                                remove_subscription(&topics, &destination, &sender);
+                            }
                             if let Err(error) = result {
                                 if !matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset) {
                                     eprintln!("owned MQTT session failed: {error}");
@@ -203,5 +217,26 @@ impl Broker {
     pub async fn close(self) {
         self.stop.cancel();
         self.task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_current_subscription_owner_can_remove_a_topic() {
+        let topics = Topics::default();
+        let (previous, _previous_rx) = mpsc::channel(1);
+        let (current, _current_rx) = mpsc::channel(1);
+        let topic = b"fixture/topic";
+        topics
+            .lock()
+            .unwrap()
+            .insert(topic.to_vec(), current.clone());
+        remove_subscription(&topics, topic, &previous);
+        assert!(topics.lock().unwrap()[topic.as_slice()].same_channel(&current));
+        remove_subscription(&topics, topic, &current);
+        assert!(topics.lock().unwrap().is_empty());
     }
 }

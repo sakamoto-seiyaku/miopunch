@@ -2,7 +2,7 @@
 """Verify MioCube manifests, local tests, and cross-environment scenarios."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 import json
 import os
 from pathlib import Path
@@ -29,6 +29,7 @@ ROOT_MANIFEST = "Cargo.toml"
 NSH_MANIFEST = "platform/nsh-onboarding/Cargo.toml"
 NATIVE_MANIFEST = "tools/native/Cargo.toml"
 DEFAULT_RUST_TEST_STACK = "16777216"
+INTEGRATION_TIMEOUT = 600
 HARNESS = ROOT / "browser-probe/harness"
 L3_DRIVERS = {
     "browser": HARNESS / "client-onboarding.mjs",
@@ -110,7 +111,7 @@ def set_test_stack_defaults(environment):
     environment.setdefault("RUST_MIN_STACK", environment["RUST_TEST_STACK"])
 
 
-def cargo_run(args, action, selection, *, label, output=None, test_args=()):
+def cargo_run(args, action, selection, *, label, output=None, test_args=(), timeout=None):
     arguments = [action, "--locked", "--offline", *selection]
     if args.jobs is not None:
         arguments.extend(["--jobs", str(args.jobs)])
@@ -120,7 +121,8 @@ def cargo_run(args, action, selection, *, label, output=None, test_args=()):
     # run_cargo takes its subprocess environment from the current process.
     set_test_stack_defaults(os.environ)
     # Keep compiler/test logs and executable retention on the shared runner.
-    return run_cargo(arguments, (ROOT / "target").resolve(), output=output, max_cache=max_cache, label=label)
+    return run_cargo(arguments, (ROOT / "target").resolve(), output=output, max_cache=max_cache,
+                     label=label, timeout=timeout)
 
 
 def cargo_test(args, selection, label, *, threads=4, test_filter=None):
@@ -143,14 +145,16 @@ def l1(args):
         selection.extend(["-p", package])
     rust = cargo_test(args, selection, "verify-l1", threads=8)
     nsh = cargo_test(args, ["--manifest-path", NSH_MANIFEST, "--lib"], "verify-l1-nsh", threads=8)
+    nsh_pure = cargo_test(args, ["--manifest-path", NSH_MANIFEST, "--lib", "--no-default-features"],
+                          "verify-l1-nsh-ui-pure", threads=8)
     tests = sorted(HARNESS.glob("*.test.mjs"))
     if not tests:
         raise RuntimeError(f"No Node unit tests found in {HARNESS}")
     node = command(["node", "--test", *map(str, tests)])
-    code = rust or nsh or node
+    code = rust or nsh or nsh_pure or node
     print(json.dumps({"layer": "l1", "exit": code,
-                      "passedSteps": sum(result == 0 for result in (rust, nsh, node)),
-                      "totalSteps": 3, "seconds": round(time.monotonic() - started, 3)}))
+                      "passedSteps": sum(result == 0 for result in (rust, nsh, nsh_pure, node)),
+                      "totalSteps": 4, "seconds": round(time.monotonic() - started, 3)}))
     return code
 
 
@@ -205,9 +209,16 @@ def run_shard(name, binary, tests, logs):
 
     def run():
         with stdout.open("w") as out, stderr.open("w") as err:
-            return subprocess.run(argv, cwd=ROOT, env=environment, stdout=out, stderr=err).returncode
+            try:
+                return subprocess.run(argv, cwd=ROOT, env=environment, stdout=out, stderr=err,
+                                      timeout=INTEGRATION_TIMEOUT).returncode
+            except subprocess.TimeoutExpired:
+                print(f"{name} timed out after {INTEGRATION_TIMEOUT}s", file=err)
+                return 124
 
     step = timed(name, run)
+    if step["exit"] == 124:
+        step["timeoutSeconds"] = INTEGRATION_TIMEOUT
     lines = stdout.read_text(errors="replace").splitlines() if stdout.is_file() else []
     failed = [line.removeprefix("test ").removesuffix(" ... FAILED") for line in lines
               if line.startswith("test ") and line.endswith(" ... FAILED")]
@@ -222,64 +233,68 @@ def l2(args):
     ensure_worktree_allowed(allow_worktree=args.allow_worktree_build)
     regular, rtc = integration_suites(args.all_targets)
     require(regular or rtc, "No integration suites found in tests/")
-    output = allocate_receipt_directory(label="verify-l2")
-    output.mkdir()
+    with ExitStack() as active:
+        output = allocate_receipt_directory(label="verify-l2", active=active)
+        output.mkdir(exist_ok=True)
 
-    steps = [timed("browser-wasm", lambda: browser_package(args, "--if-needed", output / "browser-wasm"))]
-    binaries = {}
+        steps = [timed("browser-wasm", lambda: browser_package(args, "--if-needed", output / "browser-wasm"))]
+        binaries = {}
 
-    def build(label, selection, features):
-        binaries.update(build_executables(args, output / label, "test",
-                                          ["--no-run", *features, *selection],
-                                          "test", selection[1::2]))
-        return 0
+        def build(label, selection, features):
+            binaries.update(build_executables(args, output / label, "test",
+                                              ["--no-run", *features, *selection],
+                                              "test", selection[1::2]))
+            return 0
 
-    # Integration fixtures enable scoped fault hooks via dev-dependencies; RTC adds its own feature.
-    for label, selection, features in (("regular", regular, ()),
-                                       ("rtc", rtc, ("--features", "rtc-probe"))):
-        if selection:
-            steps.append(timed(f"build-{label}", lambda: build(label, selection, features)))
+        # Integration fixtures enable scoped fault hooks via dev-dependencies; RTC adds its own feature.
+        for label, selection, features in (("regular", regular, ()),
+                                           ("rtc", rtc, ("--features", "rtc-probe"))):
+            if selection:
+                steps.append(timed(f"build-{label}", lambda: build(label, selection, features)))
 
-    shards = []
-    for suite, binary in binaries.items():
-        try:
-            shards.extend(integration_shards(suite, binary, output))
-        except (OSError, RuntimeError) as error:
-            print(f"{suite}: {error}", file=sys.stderr)
-            steps.append({"name": f"list-{suite}", "passed": False, "exit": 1, "error": str(error)})
+        shards = []
+        for suite, binary in binaries.items():
+            try:
+                shards.extend(integration_shards(suite, binary, output))
+            except (OSError, RuntimeError) as error:
+                print(f"{suite}: {error}", file=sys.stderr)
+                steps.append({"name": f"list-{suite}", "passed": False, "exit": 1, "error": str(error)})
 
-    # Each libtest process runs two multi-node tests with Tokio/QUIC/SQLite I/O tasks;
-    # keep ~3 vCPUs per active multi-node test so 150-250ms protocol timers do not starve.
-    workers = args.jobs if args.jobs is not None else min(4, max(1, (os.cpu_count() or 1) // 6))
-    sweep_started = time.monotonic()
-    print(f"L2: {len(shards)} shards, up to {workers} processes, 2 test threads each", flush=True)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        # Start larger shards first so they don't dominate the tail of the sweep.
-        futures = [pool.submit(run_shard, *shard) for shard in sorted(shards, key=lambda shard: -len(shard[2]))]
-        for future in as_completed(futures):
-            step = future.result()
-            status = step["summary"] or f"exit {step['exit']}"
-            print(f"{step['name']}: {status} ({step['seconds']:.1f}s)", flush=True)
-            if not step["passed"]:
-                for name in step["failedTests"]:
-                    print(f"  FAILED: {name}")
-                print(f"  Logs: {step['stdout']}, {step['stderr']}", flush=True)
-        steps.extend(future.result() for future in futures)
-    sweep_seconds = round(time.monotonic() - sweep_started, 3)
+        # Each libtest process runs two multi-node tests with Tokio/QUIC/SQLite I/O tasks;
+        # keep ~3 vCPUs per active multi-node test so 150-250ms protocol timers do not starve.
+        workers = args.jobs if args.jobs is not None else min(4, max(1, (os.cpu_count() or 1) // 6))
+        sweep_started = time.monotonic()
+        print(f"L2: {len(shards)} shards, up to {workers} processes, 2 test threads each", flush=True)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            # Start larger shards first so they don't dominate the tail of the sweep.
+            futures = [pool.submit(run_shard, *shard) for shard in sorted(shards, key=lambda shard: -len(shard[2]))]
+            for future in as_completed(futures):
+                step = future.result()
+                status = step["summary"] or f"exit {step['exit']}"
+                print(f"{step['name']}: {status} ({step['seconds']:.1f}s)", flush=True)
+                if not step["passed"]:
+                    for name in step["failedTests"]:
+                        print(f"  FAILED: {name}")
+                    print(f"  Logs: {step['stdout']}, {step['stderr']}", flush=True)
+            steps.extend(future.result() for future in futures)
+        sweep_seconds = round(time.monotonic() - sweep_started, 3)
 
-    steps.append(timed("offline-replica", lambda: cargo_run(
-        args, "test", ["--features", "replica-test-hooks", "--test", "management_it"],
-        label="verify-l2-offline-replica", output=output / "offline-replica",
-        test_args=["offline_replica", "--test-threads=6"],
-    )))
-    code = next((step["exit"] for step in steps if not step["passed"]), 0)
-    receipt = output / "receipt.json"
-    receipt.write_text(json.dumps({
-        "layer": "l2", "exit": code, "seconds": round(time.monotonic() - started, 3),
-        "shardSeconds": sweep_seconds, "steps": steps,
-    }, indent=2) + "\n")
-    print(f"L2 receipt: {receipt}")
-    return code
+        offline = timed("offline-replica", lambda: cargo_run(
+            args, "test", ["--features", "replica-test-hooks", "--test", "management_it"],
+            label="verify-l2-offline-replica", output=output / "offline-replica",
+            test_args=["offline_replica", "--test-threads=6"], timeout=INTEGRATION_TIMEOUT,
+        ))
+        if offline["exit"] == 124:
+            offline["timeoutSeconds"] = INTEGRATION_TIMEOUT
+        steps.append(offline)
+        code = next((step["exit"] for step in steps if not step["passed"]), 0)
+        receipt = output / "receipt.json"
+        receipt.write_text(json.dumps({
+            "layer": "l2", "exit": code, "seconds": round(time.monotonic() - started, 3),
+            "shardSeconds": sweep_seconds, "steps": steps,
+        }, indent=2) + "\n")
+        print(f"L2 receipt: {receipt}")
+        return code
 
 
 def executable(value, hint):
@@ -349,17 +364,21 @@ class ProcessPipe:
     def receive(self, operation, *, deadline=None):
         if deadline is None:
             deadline = time.monotonic() + 60
-        while (end := self.pending.find(b"\n")) == -1:
-            timeout = max(0, deadline - time.monotonic())
-            if not select.select([self.process.stdout], [], [], timeout)[0]:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"{self.name} timed out during {operation}")
+            end = self.pending.find(b"\n")
+            if end != -1:
+                line = bytes(self.pending[:end])
+                del self.pending[:end + 1]
+                return line
+            if not select.select([self.process.stdout], [], [], remaining)[0]:
                 raise RuntimeError(f"{self.name} timed out during {operation}")
             chunk = os.read(self.process.stdout.fileno(), 8192)
             if not chunk:
                 raise RuntimeError(f"{self.name} exited during {operation}; see stderr")
             self.pending.extend(chunk)
-        line = bytes(self.pending[:end])
-        del self.pending[:end + 1]
-        return line
 
     def json_message(self, operation, *, deadline=None):
         try:
@@ -376,8 +395,6 @@ class ProcessPipe:
         self.process.stdin.flush()
         deadline = time.monotonic() + 60
         while True:
-            if time.monotonic() >= deadline:
-                raise RuntimeError(f"{self.name} timed out during {op}")
             reply = self.json_message(op, deadline=deadline)
             # Native SDK events can arrive between a request and its reply.
             if reply.get("event") and reply["event"] != "ready" and "id" not in reply:
@@ -544,29 +561,30 @@ def timed(name, run):
 
 def l3(args):
     started = time.monotonic()
-    output = allocate_receipt_directory(label="verify-l3")
-    output.mkdir()
+    with ExitStack() as active:
+        output = allocate_receipt_directory(label="verify-l3", active=active)
+        output.mkdir(exist_ok=True)
 
-    def run_driver(name, driver):
-        require(driver.is_file(), f"missing L3 {name} driver: {driver}")
-        driver_output = output / name
-        driver_output.mkdir(exist_ok=True)
-        if name == "browser":
-            return browser_e2e(args, driver, driver_output)
-        return container_smoke(args, name, driver, driver_output)
+        def run_driver(name, driver):
+            require(driver.is_file(), f"missing L3 {name} driver: {driver}")
+            driver_output = output / name
+            driver_output.mkdir(exist_ok=True)
+            if name == "browser":
+                return browser_e2e(args, driver, driver_output)
+            return container_smoke(args, name, driver, driver_output)
 
-    selected = [(name, driver) for name, driver in L3_DRIVERS.items() if args.only in (None, name)]
-    with ThreadPoolExecutor(max_workers=max(1, len(selected))) as pool:
-        futures = [(name, pool.submit(timed, name, lambda n=name, d=driver: run_driver(n, d)))
-                   for name, driver in selected]
-        steps = [future.result() for _, future in futures]
-    code = next((step["exit"] for step in steps if not step["passed"]), 0)
-    receipt = output / "receipt.json"
-    report = {"layer": "l3", "exit": code, "seconds": round(time.monotonic() - started, 3),
-              "steps": steps, "receipt": str(receipt)}
-    receipt.write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps(report))
-    return code
+        selected = [(name, driver) for name, driver in L3_DRIVERS.items() if args.only in (None, name)]
+        with ThreadPoolExecutor(max_workers=max(1, len(selected))) as pool:
+            futures = [(name, pool.submit(timed, name, lambda n=name, d=driver: run_driver(n, d)))
+                       for name, driver in selected]
+            steps = [future.result() for _, future in futures]
+        code = next((step["exit"] for step in steps if not step["passed"]), 0)
+        receipt = output / "receipt.json"
+        report = {"layer": "l3", "exit": code, "seconds": round(time.monotonic() - started, 3),
+                  "steps": steps, "receipt": str(receipt)}
+        receipt.write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report))
+        return code
 
 
 def main():

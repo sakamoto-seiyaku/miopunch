@@ -121,9 +121,9 @@ impl<M: Mapping> CurrentMapping<M> {
 
     fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Event> {
         // grab the waker if needed
-        if let Some(waker) = &self.waker {
-            if waker.will_wake(cx.waker()) {
-                self.waker = Some(cx.waker().clone());
+        if let Some(waker) = &mut self.waker {
+            if !waker.will_wake(cx.waker()) {
+                waker.clone_from(cx.waker());
             }
         } else {
             self.waker = Some(cx.waker().clone());
@@ -196,6 +196,41 @@ mod tests {
         fn half_lifetime(&self) -> Duration {
             Duration::from_secs(HALF_LIFETIME_SECS)
         }
+    }
+
+    #[test]
+    fn mapping_change_wakes_the_latest_poller() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Wake, Waker};
+
+        #[derive(Default)]
+        struct WakeCount(AtomicUsize);
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let (mut mapping, _) = CurrentMapping::<M>::new(Default::default());
+        let first = Arc::new(WakeCount::default());
+        let latest = Arc::new(WakeCount::default());
+        let first_waker = Waker::from(first.clone());
+        let latest_waker = Waker::from(latest.clone());
+
+        assert!(
+            mapping
+                .poll(&mut Context::from_waker(&first_waker))
+                .is_pending()
+        );
+        assert!(
+            mapping
+                .poll(&mut Context::from_waker(&latest_waker))
+                .is_pending()
+        );
+        mapping.update(None);
+
+        assert_eq!(first.0.load(Ordering::Relaxed), 0);
+        assert_eq!(latest.0.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

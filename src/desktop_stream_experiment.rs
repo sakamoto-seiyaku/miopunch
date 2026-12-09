@@ -32,12 +32,12 @@ use std::{
 };
 
 use bytes::Bytes;
-use serde::{Deserialize, Serialize};
 use iroh::{
     EndpointAddr, EndpointId,
     endpoint::{MemberConnection, MemberStreamLease, ReadError, WriteError},
 };
 use p2panda_core::VerifyingKey;
+use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Notify, mpsc, watch},
     time::Instant,
@@ -103,8 +103,8 @@ mod presentation;
 #[cfg(test)]
 mod session_tests;
 mod viewer_input;
-pub(crate) use viewer_input::HeldControls;
 pub use playback_status::{PlaybackSnapshot, PlaybackStatus};
+pub(crate) use viewer_input::HeldControls;
 #[cfg(windows)]
 mod windows_audio_host;
 #[cfg(windows)]
@@ -122,9 +122,9 @@ mod windows_player;
 #[cfg(windows)]
 pub mod windows_view;
 #[cfg(windows)]
-pub(crate) use windows_audio_host::{AudioHostSink, HostAudioWorker, start_host_audio_with_sink};
-#[cfg(windows)]
 pub use windows_audio_host::recover_host_audio_mute;
+#[cfg(windows)]
+pub(crate) use windows_audio_host::{AudioHostSink, HostAudioWorker, start_host_audio_with_sink};
 #[cfg(not(windows))]
 pub fn recover_host_audio_mute(_directory: &std::path::Path) -> io::Result<bool> {
     Ok(false)
@@ -789,10 +789,7 @@ impl HostSession {
     pub fn set_initial_audio_state(&mut self, state: AudioHostState, host_muted: bool) {
         self.initial_audio_state = state;
         self.initial_host_muted = host_muted;
-        *self
-            .audio_status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((state, host_muted));
+        *self.audio_status.lock().unwrap_or_else(|e| e.into_inner()) = Some((state, host_muted));
     }
 
     /// Creates a decoupled resettable [`AudioStreamSender`] bound to this session's
@@ -971,37 +968,38 @@ impl HostSession {
         *self.encoder.lock().unwrap() = Some((self.codec, Some(initial_ready.backend)));
         let mut topology = std::mem::take(&mut self.topology);
         let mut pending_cursor: Option<CursorUpdate> = None;
+        let first_frame_deadline = Instant::now() + OPEN_TIMEOUT;
         let first_item = loop {
             let item = tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => return Ok(()),
-            control = recv_control(&mut controls) => {
-                match control {
-                    Some(HostControlItem::Displays(next)) => topology = next,
-                    Some(HostControlItem::Cursor(update)) => match pending_cursor.as_mut() {
-                        Some(pending) => pending.merge(update),
-                        None => pending_cursor = Some(update),
-                    },
-                    None => controls = None,
-                }
-                continue;
-            }
-            received = tokio::time::timeout(OPEN_TIMEOUT, frames.recv()) => match received {
-                Ok(Some(Ok(item))) => item,
-                Ok(Some(Err(error))) => return Err(error),
-                Ok(None) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "desktop encoder stopped before producing a keyframe",
-                    ));
-                }
-                Err(_) => {
+                biased;
+                _ = self.cancel.cancelled() => return Ok(()),
+                _ = tokio::time::sleep_until(first_frame_deadline) => {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "desktop encoder timed out before producing a keyframe",
                     ));
                 }
-            },
+                received = frames.recv() => match received {
+                    Some(Ok(item)) => item,
+                    Some(Err(error)) => return Err(error),
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "desktop encoder stopped before producing a keyframe",
+                        ));
+                    }
+                },
+                control = recv_control(&mut controls) => {
+                    match control {
+                        Some(HostControlItem::Displays(next)) => topology = next,
+                        Some(HostControlItem::Cursor(update)) => match pending_cursor.as_mut() {
+                            Some(pending) => pending.merge(update),
+                            None => pending_cursor = Some(update),
+                        },
+                        None => controls = None,
+                    }
+                    continue;
+                }
             };
             break item;
         };
@@ -1422,14 +1420,14 @@ impl HostSession {
         let media_loop = async {
             let mut media_writer: Option<MediaStreamWriter> = Some(initial_writer);
             let mut media_epoch: u64 = 1;
-            let mut awaiting_idr = false;
+            let mut first_frame_deadline: Option<Instant> = None;
             let mut last_sent_sequence: Option<u64> = Some(first_frame.sequence);
             let mut heartbeat = tokio::time::interval(CONTROL_HEARTBEAT);
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             let reset_media = |writer: &mut Option<MediaStreamWriter>,
                                epoch: &mut u64,
-                               awaiting: &mut bool,
+                               deadline: &mut Option<Instant>,
                                last_seq: &mut Option<u64>,
                                code: u32,
                                request_keyframe: bool| {
@@ -1442,7 +1440,7 @@ impl HostSession {
                 if request_keyframe {
                     keyframe_requested.store(true, Ordering::Release);
                 }
-                *awaiting = request_keyframe;
+                *deadline = request_keyframe.then(|| Instant::now() + OPEN_TIMEOUT);
                 *last_seq = None;
                 *epoch
             };
@@ -1452,6 +1450,14 @@ impl HostSession {
                     biased;
                     _ = media_cancel.cancelled() => break Ok(()),
                     _ = media_done.cancelled() => break Ok(()),
+                    _ = tokio::time::sleep_until(first_frame_deadline.unwrap_or_else(Instant::now)),
+                        if first_frame_deadline.is_some() =>
+                    {
+                        break Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "desktop encoder timed out before producing a keyframe",
+                        ));
+                    }
                     _ = heartbeat.tick() => {
                         match write_host_control(
                             &control_tx,
@@ -1466,12 +1472,12 @@ impl HostSession {
                             Err(error) => break Err(error),
                         }
                     }
-                    _ = backlog_signal.notified(), if !awaiting_idr => {
+                    _ = backlog_signal.notified(), if first_frame_deadline.is_none() => {
                         if backlog_signal.take() {
                             let new_epoch = reset_media(
                                 &mut media_writer,
                                 &mut media_epoch,
-                                &mut awaiting_idr,
+                                &mut first_frame_deadline,
                                 &mut last_sent_sequence,
                                 MEDIA_RESET_BACKLOG,
                                 true,
@@ -1500,12 +1506,12 @@ impl HostSession {
                     reset = reset_rx.recv() => {
                         if let Some((req_epoch, reason)) = reset
                             && req_epoch == media_epoch
-                            && !awaiting_idr
+                            && first_frame_deadline.is_none()
                         {
                             let new_epoch = reset_media(
                                 &mut media_writer,
                                 &mut media_epoch,
-                                &mut awaiting_idr,
+                                &mut first_frame_deadline,
                                 &mut last_sent_sequence,
                                 MEDIA_RESET_KEYFRAME,
                                 true,
@@ -1588,7 +1594,7 @@ impl HostSession {
                                 let new_epoch = reset_media(
                                     &mut media_writer,
                                     &mut media_epoch,
-                                    &mut awaiting_idr,
+                                    &mut first_frame_deadline,
                                     &mut last_sent_sequence,
                                     MEDIA_RESET_SETTINGS,
                                     false,
@@ -1663,7 +1669,7 @@ impl HostSession {
                                 };
                                 if write_ok {
                                     media_writer = Some(fresh);
-                                    awaiting_idr = false;
+                                    first_frame_deadline = None;
                                     last_sent_sequence = Some(first_frame.sequence);
                                     media_fence.mark_first_frame_sent(media_epoch);
                                 } else {
@@ -1672,7 +1678,7 @@ impl HostSession {
                                     let retry_epoch = reset_media(
                                         &mut media_writer,
                                         &mut media_epoch,
-                                        &mut awaiting_idr,
+                                        &mut first_frame_deadline,
                                         &mut last_sent_sequence,
                                         MEDIA_RESET_BACKLOG,
                                         true,
@@ -1699,7 +1705,7 @@ impl HostSession {
                                 }
                             }
                             HostStreamItem::Frame(frame) => {
-                                if !awaiting_idr
+                                if first_frame_deadline.is_none()
                                     && let Some(prev) = last_sent_sequence
                                     && frame.sequence > prev.saturating_add(1)
                                 {
@@ -1708,7 +1714,7 @@ impl HostSession {
                                     let new_epoch = reset_media(
                                         &mut media_writer,
                                         &mut media_epoch,
-                                        &mut awaiting_idr,
+                                        &mut first_frame_deadline,
                                         &mut last_sent_sequence,
                                         MEDIA_RESET_BACKLOG,
                                         true,
@@ -1733,7 +1739,7 @@ impl HostSession {
                                         Err(error) => break Err(error),
                                     }
                                 }
-                                if awaiting_idr {
+                                if first_frame_deadline.is_some() {
                                     if !frame.random_access {
                                         continue;
                                     }
@@ -1778,7 +1784,7 @@ impl HostSession {
                                     if write_ok {
                                         let _ = backlog_signal.take();
                                         media_writer = Some(fresh);
-                                        awaiting_idr = false;
+                                        first_frame_deadline = None;
                                         last_sent_sequence = Some(frame.sequence);
                                         media_fence.mark_first_frame_sent(media_epoch);
                                     } else {
@@ -1787,7 +1793,7 @@ impl HostSession {
                                         let new_epoch = reset_media(
                                             &mut media_writer,
                                             &mut media_epoch,
-                                            &mut awaiting_idr,
+                                            &mut first_frame_deadline,
                                             &mut last_sent_sequence,
                                             MEDIA_RESET_BACKLOG,
                                             true,
@@ -1863,7 +1869,7 @@ impl HostSession {
                                         let new_epoch = reset_media(
                                             &mut media_writer,
                                             &mut media_epoch,
-                                            &mut awaiting_idr,
+                                            &mut first_frame_deadline,
                                             &mut last_sent_sequence,
                                             MEDIA_RESET_BACKLOG,
                                             true,
@@ -1892,7 +1898,7 @@ impl HostSession {
                                         let new_epoch = reset_media(
                                             &mut media_writer,
                                             &mut media_epoch,
-                                            &mut awaiting_idr,
+                                            &mut first_frame_deadline,
                                             &mut last_sent_sequence,
                                             MEDIA_RESET_KEYFRAME,
                                             true,
@@ -2217,13 +2223,29 @@ impl Viewer {
         (self.video, self.input)
     }
 
+    /// If audio was already taken, the returned receiver is closed and does
+    /// not own or affect the live audio stream.
     pub fn into_parts_with_audio(self) -> (ViewerVideo, ViewerInput, AudioStreamReceiver) {
-        (
-            self.video,
-            self.input,
-            self.audio
-                .expect("audio receiver was already taken via take_audio()"),
-        )
+        let audio = self.audio.unwrap_or_else(|| {
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let (_, enabled) = watch::channel(false);
+            AudioStreamReceiver::new(
+                self.session_id,
+                self.audio_epoch,
+                self.audio_state,
+                self.host_muted,
+                Arc::new(audio_session::LatestAudioSlot::new()),
+                Arc::new(audio_session::AudioControlMailbox::default()),
+                enabled,
+                cancel,
+                Arc::new(Mutex::new(None)),
+                self.transport,
+                self.video._session_guard.clone(),
+                self.video._registration.clone(),
+            )
+        });
+        (self.video, self.input, audio)
     }
 
     pub async fn next(&mut self) -> io::Result<Frame> {
@@ -2248,7 +2270,7 @@ struct VideoControlMailboxState {
     activity: bool,
     media_reset: Option<HostControl>,
     displays: Option<HostControl>,
-    cursor: Option<HostControl>,
+    cursor: Option<CursorUpdate>,
     ctrl_alt_del_result: Option<HostControl>,
     terminal_error: Option<io::Error>,
     closed: bool,
@@ -2299,8 +2321,25 @@ impl VideoControlMailbox {
             msg @ HostControl::DisplaysUpdated { .. } => {
                 guard.displays = Some(msg);
             }
-            msg @ HostControl::CursorUpdate { .. } => {
-                guard.cursor = Some(msg);
+            HostControl::CursorUpdate {
+                visible,
+                shape,
+                clear_shape,
+            } => {
+                let mut update = CursorUpdate {
+                    visible,
+                    shape,
+                    clear_shape,
+                };
+                if update.validate().is_err() {
+                    update.shape = None;
+                    update.clear_shape = true;
+                }
+                if let Some(pending) = &mut guard.cursor {
+                    pending.merge(update);
+                } else {
+                    guard.cursor = Some(update);
+                }
             }
             msg @ HostControl::CtrlAltDelResult { .. } => {
                 guard.ctrl_alt_del_result = Some(msg);
@@ -2350,7 +2389,7 @@ impl VideoControlMailbox {
                 }
                 if let Some(msg) = guard.cursor.take() {
                     guard.activity = false;
-                    return Some(Ok(msg));
+                    return Some(Ok(HostControl::cursor(msg)));
                 }
                 if let Some(msg) = guard.ctrl_alt_del_result.take() {
                     guard.activity = false;
@@ -2372,6 +2411,58 @@ impl VideoControlMailbox {
     }
 }
 
+struct VideoFrameChain {
+    last_sequence: Option<u64>,
+    pending_keyframe: Option<Frame>,
+    first_frame_deadline: Option<Instant>,
+}
+
+impl VideoFrameChain {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_sequence: None,
+            pending_keyframe: None,
+            first_frame_deadline: Some(now + VIDEO_IDLE),
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.last_sequence = None;
+        self.pending_keyframe = None;
+    }
+
+    fn push(
+        &mut self,
+        codec: Codec,
+        media_epoch: u64,
+        frame: Frame,
+    ) -> io::Result<Option<ViewerMediaEvent>> {
+        if let Some(previous) = self.last_sequence {
+            let expected = previous.saturating_add(1);
+            if frame.sequence != expected {
+                self.last_sequence = None;
+                let got = frame.sequence;
+                if frame.random_access {
+                    self.pending_keyframe = Some(frame);
+                }
+                return Ok(Some(ViewerMediaEvent::SequenceGap {
+                    media_epoch,
+                    expected,
+                    got,
+                }));
+            }
+        } else {
+            if !frame.random_access {
+                return Ok(None);
+            }
+            wire::validate_first(codec, &frame)?;
+        }
+        self.last_sequence = Some(frame.sequence);
+        self.first_frame_deadline = None;
+        Ok(Some(ViewerMediaEvent::Frame { media_epoch, frame }))
+    }
+}
+
 pub struct ViewerVideo {
     control_mailbox: Arc<VideoControlMailbox>,
     media_rx: mpsc::Receiver<IncomingMedia>,
@@ -2383,8 +2474,7 @@ pub struct ViewerVideo {
     backend: EncoderBackend,
     width: u32,
     height: u32,
-    awaiting_idr: bool,
-    last_sequence: Option<u64>,
+    frame_chain: VideoFrameChain,
     displays: DisplayTopology,
     _session_guard: Arc<tokio_util::sync::DropGuard>,
     _registration: Arc<ViewerRegistration>,
@@ -2419,9 +2509,10 @@ impl ViewerVideo {
     pub async fn next_event(&mut self) -> io::Result<ViewerMediaEvent> {
         let mut deadline = Instant::now() + VIDEO_IDLE;
         loop {
+            let wait_until = self.frame_chain.first_frame_deadline.unwrap_or(deadline);
             tokio::select! {
                 biased;
-                _ = tokio::time::sleep_until(deadline) => {
+                _ = tokio::time::sleep_until(wait_until) => {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "desktop video stream timed out",
@@ -2464,8 +2555,7 @@ impl ViewerVideo {
                                     self.width = width;
                                     self.height = height;
                                 }
-                                self.awaiting_idr = true;
-                                self.last_sequence = None;
+                                self.frame_chain = VideoFrameChain::new(Instant::now());
                                 if media_epoch > self.emitted_reset_epoch {
                                     self.emitted_reset_epoch = media_epoch;
                                     return Ok(ViewerMediaEvent::EpochReset {
@@ -2489,17 +2579,7 @@ impl ViewerVideo {
                             shape,
                             clear_shape,
                         }) => {
-                            let mut update = CursorUpdate {
-                                visible,
-                                shape,
-                                clear_shape,
-                            };
-                            if update.validate().is_err() {
-                                // Never trust peer geometry: fall back to the local cursor.
-                                update.shape = None;
-                                update.clear_shape = true;
-                            }
-                            return Ok(ViewerMediaEvent::Cursor(update));
+                            return Ok(ViewerMediaEvent::Cursor(CursorUpdate { visible, shape, clear_shape }));
                         }
                         Ok(HostControl::DisplaysUpdated {
                             displays,
@@ -2553,8 +2633,7 @@ impl ViewerVideo {
                             incoming.reader,
                             incoming._transport,
                         ));
-                        self.awaiting_idr = true;
-                        self.last_sequence = None;
+                        self.frame_chain = VideoFrameChain::new(Instant::now());
                         if self.active_epoch > self.emitted_reset_epoch {
                             self.emitted_reset_epoch = self.active_epoch;
                             return Ok(ViewerMediaEvent::EpochReset {
@@ -2595,6 +2674,15 @@ impl ViewerVideo {
                         incoming.reader.stop(MEDIA_RESET_STOPPED);
                     }
                 }
+                frame = async { self.frame_chain.pending_keyframe.take() },
+                    if self.frame_chain.pending_keyframe.is_some() =>
+                {
+                    if let Some(frame) = frame
+                        && let Some(event) = self.frame_chain.push(self.codec, self.active_epoch, frame)?
+                    {
+                        return Ok(event);
+                    }
+                }
                 frame = async {
                     self.current_media
                         .as_mut()
@@ -2604,36 +2692,15 @@ impl ViewerVideo {
                 }, if self.current_media.is_some() => {
                     match frame {
                         Ok(Some(frame)) => {
-                            if self.awaiting_idr {
-                                wire::validate_first(self.codec, &frame)?;
-                                self.awaiting_idr = false;
-                                self.last_sequence = Some(frame.sequence);
-                                return Ok(ViewerMediaEvent::Frame {
-                                    media_epoch: self.active_epoch,
-                                    frame,
-                                });
+                            if let Some(event) = self.frame_chain.push(self.codec, self.active_epoch, frame)? {
+                                return Ok(event);
                             }
-                            if let Some(prev) = self.last_sequence
-                                && frame.sequence != prev.saturating_add(1)
-                            {
-                                let expected = prev.saturating_add(1);
-                                self.last_sequence = Some(frame.sequence);
-                                return Ok(ViewerMediaEvent::SequenceGap {
-                                    media_epoch: self.active_epoch,
-                                    expected,
-                                    got: frame.sequence,
-                                });
-                            }
-                            self.last_sequence = Some(frame.sequence);
-                            return Ok(ViewerMediaEvent::Frame {
-                                media_epoch: self.active_epoch,
-                                frame,
-                            });
                         }
                         Ok(None) | Err(_) => {
                             // Media stream ended or was reset by host; wait for
                             // MediaReset / replacement DesktopStreamMedia or control EOF.
                             self.current_media = None;
+                            self.frame_chain.invalidate();
                         }
                     }
                 }
@@ -3258,12 +3325,12 @@ impl Provider {
         };
         let (host, cancel, encoder, audio_status, _lease) =
             match self.claim_or_handoff(peer, &transport).await {
-            Ok(session) => session,
-            Err(code) => {
-                transport.abort(code, b"desktop stream unauthorized or unavailable");
-                return;
-            }
-        };
+                Ok(session) => session,
+                Err(code) => {
+                    transport.abort(code, b"desktop stream unauthorized or unavailable");
+                    return;
+                }
+            };
         let request = async {
             let data = transport.stream(false).await?;
             let (mut control_tx, mut control_rx) = data.split();
@@ -3652,7 +3719,7 @@ impl NativeClient {
             mode_notice: ready.mode_notice.clone(),
         };
         let video_control_mailbox = VideoControlMailbox::new();
-        let (audio_control_tx, audio_control_rx) = mpsc::unbounded_channel();
+        let audio_control = Arc::new(audio_session::AudioControlMailbox::default());
         let (viewer_audio_enabled_tx, viewer_audio_enabled_rx) =
             watch::channel(settings.audio_enabled);
         let session_alive = CancellationToken::new();
@@ -3668,7 +3735,7 @@ impl NativeClient {
             let demux_audio_cancel = audio_cancel.clone();
             let demux_audio_error = audio_cancel_error.clone();
             let demux_video_mailbox = video_control_mailbox.clone();
-            let demux_audio_tx = audio_control_tx;
+            let demux_audio_control = audio_control.clone();
             let demux_audio_slot = audio_slot.clone();
             tokio::spawn(async move {
                 loop {
@@ -3686,7 +3753,7 @@ impl NativeClient {
                             reason,
                         }) => {
                             demux_audio_slot.set_min_epoch(audio_epoch);
-                            let _ = demux_audio_tx.send(audio_session::AudioControlEvent::Reset {
+                            demux_audio_control.push(audio_session::AudioControlEvent::Reset {
                                 audio_epoch,
                                 reason,
                             });
@@ -3696,7 +3763,7 @@ impl NativeClient {
                             if state == AudioHostState::DisabledByViewer {
                                 demux_audio_slot.set_paused(true);
                             }
-                            let _ = demux_audio_tx.send(audio_session::AudioControlEvent::State {
+                            demux_audio_control.push(audio_session::AudioControlEvent::State {
                                 state,
                                 host_muted,
                             });
@@ -3734,7 +3801,7 @@ impl NativeClient {
             ready.audio_state,
             ready.host_muted,
             audio_slot.clone(),
-            audio_control_rx,
+            audio_control,
             viewer_audio_enabled_rx,
             audio_cancel,
             audio_cancel_error.clone(),
@@ -3753,8 +3820,7 @@ impl NativeClient {
             backend: ready.backend,
             width: ready.width,
             height: ready.height,
-            awaiting_idr: true,
-            last_sequence: None,
+            frame_chain: VideoFrameChain::new(Instant::now()),
             displays: displays.clone(),
             _session_guard: session_guard,
             _registration: registration,
@@ -3811,7 +3877,12 @@ impl SasResultSlot {
 
     async fn recv(&self) -> HostControl {
         loop {
-            if let Some(msg) = self.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
+            if let Some(msg) = self
+                .queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+            {
                 return msg;
             }
             self.notify.notified().await;

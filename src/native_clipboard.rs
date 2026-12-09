@@ -1,4 +1,6 @@
 //! Current-entry clipboard relay on node-owned member streams.
+#[cfg(test)]
+use crate::channel_stream::REPLACE_CARRIER;
 use crate::{
     business_channel::{
         BusinessChannel, ChannelContext, ChannelError, ChannelFailure, ChannelReader,
@@ -24,8 +26,6 @@ use crate::{
         PeerPermit, PinnedFileSelection, RenderRequest, Snapshot, SourceRead,
     },
 };
-#[cfg(test)]
-use crate::channel_stream::REPLACE_CARRIER;
 use futures_util::{StreamExt, stream};
 use iroh::{EndpointAddr, EndpointId};
 use p2panda_core::VerifyingKey;
@@ -46,9 +46,29 @@ const FILE_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 const CLIPBOARD_FILE_CHUNK_BYTES: usize = 4 * CHUNK_BYTES;
 const MAX_PASTE_LEASES: usize = 4;
 const MAX_FILE_STREAMS: usize = 8;
+const MAX_FILE_RENDERS: usize = 16;
 const CLIPBOARD_STOP_BASE: u64 = 16;
 const PASTE_RATE_WINDOW: Duration = Duration::from_secs(2);
 const PASTE_RATE_IDLE_DECAY: Duration = Duration::from_secs(2);
+
+fn admit_file_render(active: usize, cancel: &CancellationToken) -> bool {
+    if active < MAX_FILE_RENDERS {
+        return true;
+    }
+    cancel.cancel();
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn file_render_capacity_cancels_only_refused_request() {
+    let accepted = CancellationToken::new();
+    assert!(admit_file_render(MAX_FILE_RENDERS - 1, &accepted));
+    let refused = CancellationToken::new();
+    assert!(!admit_file_render(MAX_FILE_RENDERS, &refused));
+    assert!(refused.is_cancelled());
+    assert!(!accepted.is_cancelled());
+}
 
 struct PublishedSelection {
     key: EntryRef,
@@ -619,8 +639,7 @@ impl NativeClipboard {
             let _ = task.await;
             session.host.close().await;
         }
-        let mut file_tasks =
-            std::mem::take(&mut self.file_channel_runtime.lock().unwrap().tasks);
+        let mut file_tasks = std::mem::take(&mut self.file_channel_runtime.lock().unwrap().tasks);
         while file_tasks.join_next().await.is_some() {}
     }
 
@@ -642,8 +661,10 @@ impl NativeClipboard {
                 current.local != candidate.local
                     || (candidate.auth.headers().len() >= current.auth.headers().len()
                         && candidate.ledger.records().len() >= current.ledger.records().len()
-                        && (candidate.auth.headers().len(), candidate.ledger.records().len())
-                            != (current.auth.headers().len(), current.ledger.records().len()))
+                        && (
+                            candidate.auth.headers().len(),
+                            candidate.ledger.records().len(),
+                        ) != (current.auth.headers().len(), current.ledger.records().len()))
             }
         };
         if replace {
@@ -730,17 +751,24 @@ impl NativeClipboard {
         mut renders: mpsc::Receiver<RenderRequest>,
     ) {
         let mut tasks = JoinSet::new();
+        let mut file_renders = JoinSet::new();
         let mut notification: Option<tokio::task::AbortHandle> = None;
         let mut expiry = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
                 biased;
                 _ = session.cancel.cancelled() => break,
-                Some(render) = renders.recv() => {
-                    let relay = self.clone();
-                    let session = session.clone();
-                    tasks.spawn(async move { relay.render(&session, render).await; });
+                _ = expiry.tick() => {
+                    let now = Instant::now();
+                    let mut state = self.state.lock().unwrap();
+                    if state.local.offer(now).is_none() {
+                        state.current_files = None;
+                        state.enforced_pullable_peers.clear();
+                    }
+                    Self::prune_paste_leases(&mut state, now);
                 }
+                _ = file_renders.join_next(), if !file_renders.is_empty() => {}
+                _ = tasks.join_next(), if !tasks.is_empty() => {}
                 updated = changes.changed() => {
                     if updated.is_err() { break; }
                     let change = changes.borrow_and_update().clone();
@@ -765,15 +793,6 @@ impl NativeClipboard {
                         }
                     }));
                 }
-                _ = expiry.tick() => {
-                    let now = Instant::now();
-                    let mut state = self.state.lock().unwrap();
-                    if state.local.offer(now).is_none() {
-                        state.current_files = None;
-        state.enforced_pullable_peers.clear();
-                    }
-                    Self::prune_paste_leases(&mut state, now);
-                }
                 _ = session.wake.notified() => {
                     let relay = self.clone();
                     let session = session.clone();
@@ -784,10 +803,26 @@ impl NativeClipboard {
                         }).await;
                     });
                 }
-                _ = tasks.join_next(), if !tasks.is_empty() => {}
+                Some(render) = renders.recv() => {
+                    let queue = if let RenderRequest::FileStream { access, cancel, .. } = &render {
+                        if !admit_file_render(file_renders.len(), cancel) {
+                            access.fail(ClipboardError::Busy);
+                            if let Ok(mut state) = self.state.lock() {
+                                state.record_failure(ClipboardError::Busy);
+                            }
+                            continue;
+                        }
+                        &mut file_renders
+                    } else {
+                        &mut tasks
+                    };
+                    let relay = self.clone();
+                    let session = session.clone();
+                    queue.spawn(async move { relay.render(&session, render).await; });
+                }
             }
         }
-        tasks.shutdown().await;
+        tokio::join!(tasks.shutdown(), file_renders.shutdown());
     }
 
     fn local_changed(
@@ -831,9 +866,9 @@ impl NativeClipboard {
         let published = state
             .local
             .publish(snapshot.revision, snapshot.formats, now);
-        state.current_files = published.zip(pinned).map(|(key, pinned)| {
-            Arc::new(PublishedSelection { key, pinned })
-        });
+        state.current_files = published
+            .zip(pinned)
+            .map(|(key, pinned)| Arc::new(PublishedSelection { key, pinned }));
         published
     }
 
@@ -1325,7 +1360,9 @@ impl NativeClipboard {
                 let lease = state
                     .paste_leases
                     .get_mut(paste_id)
-                    .filter(|lease| Arc::ptr_eq(&lease.permit, permit) && lease.selection.key == key)
+                    .filter(|lease| {
+                        Arc::ptr_eq(&lease.permit, permit) && lease.selection.key == key
+                    })
                     .ok_or(ClipboardError::Gone)?;
                 lease.expires = (now + ttl).min(lease.hard_deadline);
                 lease.selection.clone()
@@ -1597,21 +1634,23 @@ impl NativeClipboard {
             }
             let key = (remote, open.channel.id.clone());
             let authorized_permit = match self.session() {
-                Some(session) if session.host.is_available() => match self.authority(&session, peer).await {
-                    Ok(permit) => {
-                        let allowed = self.state.lock().unwrap().status.enabled
-                            && permit
-                                .apply_files(|| {
-                                    self.files
-                                        .enabled()
-                                        .then_some(())
-                                        .ok_or(ClipboardError::FilesDisabled)
-                                })
-                                .is_ok();
-                        allowed.then_some(permit)
+                Some(session) if session.host.is_available() => {
+                    match self.authority(&session, peer).await {
+                        Ok(permit) => {
+                            let allowed = self.state.lock().unwrap().status.enabled
+                                && permit
+                                    .apply_files(|| {
+                                        self.files
+                                            .enabled()
+                                            .then_some(())
+                                            .ok_or(ClipboardError::FilesDisabled)
+                                    })
+                                    .is_ok();
+                            allowed.then_some(permit)
+                        }
+                        Err(_) => None,
                     }
-                    Err(_) => None,
-                },
+                }
                 _ => None,
             };
             let Some(permit) = authorized_permit else {
@@ -2162,7 +2201,7 @@ impl NativeClipboard {
             if let Ok(installed_formats) = result {
                 state.local.retire();
                 state.current_files = None;
-        state.enforced_pullable_peers.clear();
+                state.enforced_pullable_peers.clear();
                 state.source_cancel.cancel();
                 state.status.installed += 1;
                 state.status.current_formats = installed_formats;
@@ -4033,10 +4072,20 @@ mod tests {
 
         // Configure a short recovery window so the expiry path runs deterministically in <2s.
         let short_policy = crate::forwarding::ChannelPolicy { recovery_ms: 400 };
-        *pair.source.runtime().clipboard.channel_budget.lock().unwrap() =
-            ChannelContext::new(short_policy.clone()).unwrap();
-        *pair.target.runtime().clipboard.channel_budget.lock().unwrap() =
-            ChannelContext::new(short_policy).unwrap();
+        *pair
+            .source
+            .runtime()
+            .clipboard
+            .channel_budget
+            .lock()
+            .unwrap() = ChannelContext::new(short_policy.clone()).unwrap();
+        *pair
+            .target
+            .runtime()
+            .clipboard
+            .channel_budget
+            .lock()
+            .unwrap() = ChannelContext::new(short_policy).unwrap();
 
         let payload_dir = tempfile::tempdir().unwrap();
         let file_path = payload_dir.path().join("expire-16m.bin");
@@ -4539,8 +4588,10 @@ mod tests {
         .await;
 
         // Source copies while target still denies source: announce is rejected/skipped.
-        pair.source_host
-            .set_local(vec![(Format::PlainUtf8, b"first-copy-after-reallow".to_vec())]);
+        pair.source_host.set_local(vec![(
+            Format::PlainUtf8,
+            b"first-copy-after-reallow".to_vec(),
+        )]);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(pair.target_host.installed_entry().is_none());
 
@@ -4557,7 +4608,12 @@ mod tests {
         let source_key = VerifyingKey::from_bytes(pair.source.address().id.as_bytes()).unwrap();
         policy.rule.denied.remove(&source_key);
         pair.target
-            .set_service_rule(policy.provider, Service::Clipboard, policy.revision, policy.rule)
+            .set_service_rule(
+                policy.provider,
+                Service::Clipboard,
+                policy.revision,
+                policy.rule,
+            )
             .await
             .unwrap();
 

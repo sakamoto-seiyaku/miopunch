@@ -61,7 +61,8 @@ and retains the deployment files and MioCube node data.
 
 将 [Windows 媒体构建](../../windows-media/README.md)输出的整个 `runtime/` 目录
 放在 `MioCube-Onboarding.exe` 旁并命名为 `media-runtime/`。两端都需要该目录。
-被控端需要支持所选编码的 AMD AMF 显卡；观看端需要所选编码的 D3D11 硬解。
+被控端需要支持所选编码的 AMD AMF、NVIDIA NVENC 或 Intel QSV 硬件编码；
+观看端需要支持所选编码的 D3D11 硬件解码。
 媒体组件或驱动不可用时，「桌面串流」会报告错误，不回退软件编解码。
 
 两台已入网的 Windows 设备打开「桌面串流」。在被控端为观看设备点

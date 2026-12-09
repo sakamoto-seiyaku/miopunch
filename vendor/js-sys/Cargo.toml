@@ -55,7 +55,6 @@ unsafe-eval = []
 [lib]
 name = "js_sys"
 path = "src/lib.rs"
-test = false
 doctest = false
 
 [dependencies.cfg-if]

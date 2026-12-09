@@ -60,6 +60,8 @@ use super::{
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const STREAM_START_CANCEL_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_QUEUED_DESKTOP_P0_OPS: usize = 128;
+const MAX_QUEUED_DESKTOP_RELEASE_OPS: usize = 32;
 const MAX_QUEUED_DESKTOP_P1_OPS: usize = 512;
 
 /// Identity and session configuration for one Desktop Agent IPC connection.
@@ -165,11 +167,9 @@ impl AgentDesktopEvents {
     }
 
     pub fn send_captured_event(&self, generation: u64, input: Input) -> bool {
-        self.egress
-            .send_p1_reliable(encode_input_packet(&AgentInputPacket::DesktopCapturedEvent {
-                generation,
-                input,
-            }))
+        self.egress.send_p1_reliable(encode_input_packet(
+            &AgentInputPacket::DesktopCapturedEvent { generation, input },
+        ))
     }
 
     pub fn send_stream_ready(
@@ -401,6 +401,60 @@ struct DesktopOpsQueueState {
     closed: bool,
 }
 
+fn is_desktop_release(op: &DesktopP0Op) -> bool {
+    matches!(
+        op,
+        DesktopP0Op::ResumeLocal { .. } | DesktopP0Op::Release { .. } | DesktopP0Op::ReleaseAll
+    )
+}
+
+fn enqueue_desktop_p0(q: &mut DesktopOpsQueueState, mut op: DesktopP0Op) -> bool {
+    if matches!(op, DesktopP0Op::SetCapture(_)) {
+        q.p0.retain(|pending| !matches!(pending, DesktopP0Op::SetCapture(_)));
+    }
+    if let DesktopP0Op::ResumeLocal { generation } = &op {
+        q.p0.retain(|pending| {
+            !matches!(pending, DesktopP0Op::ResumeLocal { generation: old } if old == generation)
+        });
+    }
+    let release_count =
+        q.p0.iter()
+            .filter(|pending| is_desktop_release(pending))
+            .count();
+    if matches!(op, DesktopP0Op::ReleaseAll)
+        || (matches!(op, DesktopP0Op::Release { .. })
+            && release_count >= MAX_QUEUED_DESKTOP_RELEASE_OPS)
+    {
+        q.p0.retain(|pending| {
+            !matches!(
+                pending,
+                DesktopP0Op::Release { .. } | DesktopP0Op::ReleaseAll
+            )
+        });
+        op = DesktopP0Op::ReleaseAll;
+    }
+    let release = is_desktop_release(&op);
+    let release_count =
+        q.p0.iter()
+            .filter(|pending| is_desktop_release(pending))
+            .count();
+    let room = if release {
+        release_count < MAX_QUEUED_DESKTOP_RELEASE_OPS
+    } else {
+        q.p0.len() - release_count < MAX_QUEUED_DESKTOP_P0_OPS
+    };
+    if room {
+        q.p0.push_back(op);
+    } else {
+        q.p0.clear();
+        q.p1.clear();
+        q.p0.push_back(DesktopP0Op::ReleaseAllAndStop);
+        q.closed = true;
+        return false;
+    }
+    true
+}
+
 /// Off-runtime single-worker dispatcher for all potentially blocking
 /// `AgentBackend` desktop-input & snapshot calls (Win32 `SendInput`,
 /// `GetCursorPos`, `EnumDisplayMonitors`, `OpenInputDesktop`), keeping the
@@ -409,6 +463,7 @@ struct DesktopOpsQueueState {
 struct DesktopOpsWorker {
     state: Arc<(Mutex<DesktopOpsQueueState>, Condvar)>,
     focus_generation: Arc<AtomicU64>,
+    cancel: CancellationToken,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -417,6 +472,7 @@ impl DesktopOpsWorker {
         backend: Arc<B>,
         events: AgentDesktopEvents,
         focus_generation: Arc<AtomicU64>,
+        cancel: CancellationToken,
     ) -> io::Result<Self> {
         let state = Arc::new((
             Mutex::new(DesktopOpsQueueState {
@@ -537,6 +593,7 @@ impl DesktopOpsWorker {
         Ok(Self {
             state,
             focus_generation,
+            cancel,
             thread: Some(thread),
         })
     }
@@ -547,7 +604,10 @@ impl DesktopOpsWorker {
         if q.closed {
             return;
         }
-        q.p0.push_back(op);
+        if !enqueue_desktop_p0(&mut q, op) {
+            self.focus_generation.fetch_add(1, Ordering::AcqRel);
+            self.cancel.cancel();
+        }
         cvar.notify_one();
     }
 
@@ -558,12 +618,12 @@ impl DesktopOpsWorker {
             return;
         }
         if q.p1.len() >= MAX_QUEUED_DESKTOP_P1_OPS {
-            // Never drop discrete key/button transitions silently: bump the
-            // focus generation fence, drop stale queued P1 ops, and immediately
-            // schedule a P0 full release so no injected key/button stays stuck.
+            // Fence stale events and schedule a full release in reserved capacity.
             self.focus_generation.fetch_add(1, Ordering::AcqRel);
             q.p1.clear();
-            q.p0.push_back(DesktopP0Op::ReleaseAll);
+            if !enqueue_desktop_p0(&mut q, DesktopP0Op::ReleaseAll) {
+                self.cancel.cancel();
+            }
             cvar.notify_one();
             return;
         }
@@ -585,6 +645,7 @@ impl DesktopOpsWorker {
             let (lock, cvar) = &*self.state;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
             q.p1.clear();
+            q.p0.clear();
             q.p0.push_back(DesktopP0Op::ReleaseAllAndStop);
             q.closed = true;
             cvar.notify_one();
@@ -676,6 +737,7 @@ where
         Arc::clone(&backend),
         events.clone(),
         Arc::clone(&desktop_focus_generation),
+        session_cancel.clone(),
     )?;
     backend.start_desktop_input_forwarding(events.clone(), session_cancel.clone());
 
@@ -940,8 +1002,11 @@ where
                                 {
                                     active.input_generation =
                                         active.input_generation.max(input_generation);
-                                    if let Some(handle) = active.handle.as_mut() {
-                                        let _ = handle.release_inputs();
+                                    if let Some(handle) = active.handle.as_mut()
+                                        && let Err(err) = handle.release_inputs()
+                                    {
+                                        loop_result = Err(err);
+                                        break;
                                     }
                                 }
                             }
@@ -1011,9 +1076,11 @@ where
                                         if input_generation < active.input_generation {
                                             continue;
                                         }
-                                        if let Some(handle) = active.handle.as_mut() {
-                                            let _ =
-                                                handle.apply_viewer_event(event.into_viewer_event());
+                                        if let Some(handle) = active.handle.as_mut()
+                                            && let Err(err) = handle.apply_viewer_event(event.into_viewer_event())
+                                        {
+                                            loop_result = Err(err);
+                                            break;
                                         }
                                     }
                                 }
@@ -1081,12 +1148,13 @@ where
 #[cfg(windows)]
 mod windows_backend {
     use std::{
+        collections::VecDeque,
         future::Future,
         io,
         path::PathBuf,
         pin::Pin,
         sync::{
-            Arc,
+            Arc, Condvar, Mutex,
             atomic::{AtomicBool, Ordering},
         },
         thread::{self, JoinHandle},
@@ -1115,10 +1183,59 @@ mod windows_backend {
         AgentStreamStartRequest,
     };
 
+    const MAX_QUEUED_STREAM_INPUTS: usize = 512;
+
     enum StreamInputCmd {
         Apply(u64, ViewerEvent),
         Release,
         Shutdown,
+    }
+
+    #[derive(Default)]
+    struct StreamInputQueue {
+        inputs: VecDeque<(u64, ViewerEvent)>,
+        release_pending: bool,
+        shutdown: bool,
+    }
+
+    impl StreamInputQueue {
+        fn enqueue(&mut self, fence: u64, event: ViewerEvent) -> bool {
+            if matches!(event, ViewerEvent::Pointer { .. }) {
+                if let Some((last_fence, last_event @ ViewerEvent::Pointer { .. })) =
+                    self.inputs.back_mut()
+                {
+                    if *last_fence == fence {
+                        *last_event = event;
+                        return true;
+                    }
+                }
+            }
+            if self.inputs.len() >= MAX_QUEUED_STREAM_INPUTS {
+                return false;
+            }
+            self.inputs.push_back((fence, event));
+            true
+        }
+    }
+
+    type SharedStreamInputQueue = Arc<(Mutex<StreamInputQueue>, Condvar)>;
+
+    fn next_stream_input(queue: &SharedStreamInputQueue) -> StreamInputCmd {
+        let (lock, ready) = &**queue;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if state.release_pending {
+                state.release_pending = false;
+                return StreamInputCmd::Release;
+            }
+            if state.shutdown {
+                return StreamInputCmd::Shutdown;
+            }
+            if let Some((generation, event)) = state.inputs.pop_front() {
+                return StreamInputCmd::Apply(generation, event);
+            }
+            state = ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     struct AgentAudioSink {
@@ -1152,9 +1269,7 @@ mod windows_backend {
             _rt_handle: &tokio::runtime::Handle,
             reason: AudioResetReason,
         ) {
-            let _ = self
-                .events
-                .send_stream_audio_reset(self.stream_id, reason);
+            let _ = self.events.send_stream_audio_reset(self.stream_id, reason);
         }
     }
 
@@ -1196,10 +1311,7 @@ mod windows_backend {
 
         fn replace_route_cancel(&self) -> CancellationToken {
             let next = CancellationToken::new();
-            let mut slot = self
-                .route_cancel
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut slot = self.route_cancel.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = slot.replace(next.clone()) {
                 prev.cancel();
             }
@@ -1207,10 +1319,7 @@ mod windows_backend {
         }
 
         fn cancel_route_waiter(&self) {
-            let mut slot = self
-                .route_cancel
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut slot = self.route_cancel.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = slot.take() {
                 prev.cancel();
             }
@@ -1220,7 +1329,7 @@ mod windows_backend {
     struct WindowsAgentStreamHandle {
         cancel: CancellationToken,
         input_fence: Arc<std::sync::atomic::AtomicU64>,
-        input_tx: std::sync::mpsc::Sender<StreamInputCmd>,
+        input_queue: SharedStreamInputQueue,
         input_thread: Option<JoinHandle<()>>,
         audio_worker: Option<HostAudioWorker>,
         forward_task: Option<tokio::task::JoinHandle<()>>,
@@ -1229,27 +1338,49 @@ mod windows_backend {
 
     impl AgentStreamHandle for WindowsAgentStreamHandle {
         fn apply_viewer_event(&mut self, event: ViewerEvent) -> io::Result<()> {
+            let (lock, ready) = &*self.input_queue;
+            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.shutdown {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "stream input worker closed",
+                ));
+            }
             let fence = self.input_fence.load(Ordering::Acquire);
-            self.input_tx
-                .send(StreamInputCmd::Apply(fence, event))
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stream input worker closed"))
+            if !queue.enqueue(fence, event) {
+                self.input_fence.fetch_add(1, Ordering::AcqRel);
+                queue.inputs.clear();
+                queue.release_pending = true;
+                ready.notify_one();
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "stream input queue full",
+                ));
+            }
+            ready.notify_one();
+            Ok(())
         }
 
         fn release_inputs(&mut self) -> io::Result<()> {
-            // Bump fence BEFORE queueing Release so any already-buffered stale
-            // inputs ahead of Release in the worker FIFO are skipped immediately.
+            let (lock, ready) = &*self.input_queue;
+            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.shutdown {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "stream input worker closed",
+                ));
+            }
             self.input_fence.fetch_add(1, Ordering::AcqRel);
-            self.input_tx
-                .send(StreamInputCmd::Release)
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "stream input worker closed"))
+            queue.inputs.clear();
+            queue.release_pending = true;
+            ready.notify_one();
+            Ok(())
         }
 
         fn shutdown(mut self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
             Box::pin(async move {
                 self.cancel.cancel();
-                self.input_fence.fetch_add(1, Ordering::AcqRel);
-                let _ = self.input_tx.send(StreamInputCmd::Release);
-                let _ = self.input_tx.send(StreamInputCmd::Shutdown);
+                self.stop_input_worker();
                 if let Some(audio) = self.audio_worker.take() {
                     audio.cancel_now();
                     audio.stop_async().await;
@@ -1267,6 +1398,24 @@ mod windows_backend {
                     .await;
                 }
             })
+        }
+    }
+
+    impl WindowsAgentStreamHandle {
+        fn stop_input_worker(&self) {
+            let (lock, ready) = &*self.input_queue;
+            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.input_fence.fetch_add(1, Ordering::AcqRel);
+            queue.inputs.clear();
+            queue.release_pending = true;
+            queue.shutdown = true;
+            ready.notify_one();
+        }
+    }
+
+    impl Drop for WindowsAgentStreamHandle {
+        fn drop(&mut self) {
+            self.stop_input_worker();
         }
     }
 
@@ -1370,7 +1519,9 @@ mod windows_backend {
                 // with `DesktopSwitchPolicy::service_agent()`.
                 let input_fence = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let worker_input_fence = Arc::clone(&input_fence);
-                let (input_tx, input_rx) = std::sync::mpsc::channel::<StreamInputCmd>();
+                let input_queue: SharedStreamInputQueue =
+                    Arc::new((Mutex::new(StreamInputQueue::default()), Condvar::new()));
+                let worker_input_queue = Arc::clone(&input_queue);
                 let input_thread = match thread::Builder::new()
                     .name("miocube-agent-stream-input".to_owned())
                     .spawn(move || {
@@ -1378,8 +1529,8 @@ mod windows_backend {
                             active_monitor,
                             desktop_policy,
                         );
-                        while let Ok(cmd) = input_rx.recv() {
-                            match cmd {
+                        loop {
+                            match next_stream_input(&worker_input_queue) {
                                 StreamInputCmd::Apply(gen_id, event) => {
                                     if gen_id < worker_input_fence.load(Ordering::Acquire) {
                                         continue;
@@ -1401,11 +1552,9 @@ mod windows_backend {
                         stream_cancel.cancel();
                         audio_worker.cancel_now();
                         audio_worker.stop_async().await;
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(3),
-                            worker_done,
-                        )
-                        .await;
+                        let _ =
+                            tokio::time::timeout(std::time::Duration::from_secs(3), worker_done)
+                                .await;
                         return Err(err);
                     }
                 };
@@ -1495,7 +1644,7 @@ mod windows_backend {
                 Ok(Box::new(WindowsAgentStreamHandle {
                     cancel: stream_cancel,
                     input_fence,
-                    input_tx,
+                    input_queue,
                     input_thread: Some(input_thread),
                     audio_worker: Some(audio_worker),
                     forward_task: Some(forward_task),
@@ -1628,12 +1777,8 @@ mod windows_backend {
         fn release_all_inputs(&self) {
             self.cancel_route_waiter();
             self.input.capture(false);
-            let mut to_release = std::mem::take(
-                &mut *self
-                    .injected_held
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            );
+            let mut to_release =
+                std::mem::take(&mut *self.injected_held.lock().unwrap_or_else(|e| e.into_inner()));
             let (_, hook_held) = self.input.held_input();
             to_release.keys.extend(hook_held.keys);
             to_release.buttons.extend(hook_held.buttons);
@@ -1678,12 +1823,18 @@ mod windows_backend {
                                     delta,
                                     left_held,
                                 } => {
-                                    let _ = events.send_captured_motion(cursor, delta, left_held);
+                                    if !events.send_captured_motion(cursor, delta, left_held) {
+                                        cancel.cancel();
+                                        break;
+                                    }
                                 }
                                 Capture::Event {
                                     generation, input, ..
                                 } => {
-                                    let _ = events.send_captured_event(generation, input);
+                                    if !events.send_captured_event(generation, input) {
+                                        cancel.cancel();
+                                        break;
+                                    }
                                 }
                                 Capture::FileDrag { .. } => {
                                     // Local file drag initiation is owned by UserCompanion (T5).
@@ -1695,7 +1846,159 @@ mod windows_backend {
             });
         }
     }
+
+    #[cfg(test)]
+    mod stream_input_queue_tests {
+        use super::*;
+        use crate::desktop_stream_experiment::MouseButton;
+
+        #[test]
+        fn pointer_coalescing_stops_at_button_transitions() {
+            let mut queue = StreamInputQueue::default();
+            assert!(queue.enqueue(1, ViewerEvent::Pointer { x: 1, y: 1 }));
+            assert!(queue.enqueue(1, ViewerEvent::Pointer { x: 2, y: 2 }));
+            assert!(queue.enqueue(
+                1,
+                ViewerEvent::Button {
+                    button: MouseButton::Left,
+                    down: true
+                }
+            ));
+            assert!(queue.enqueue(1, ViewerEvent::Pointer { x: 3, y: 3 }));
+            assert_eq!(queue.inputs.len(), 3);
+            assert_eq!(queue.inputs[0].1, ViewerEvent::Pointer { x: 2, y: 2 });
+            assert!(matches!(
+                queue.inputs[1].1,
+                ViewerEvent::Button { down: true, .. }
+            ));
+            assert_eq!(queue.inputs[2].1, ViewerEvent::Pointer { x: 3, y: 3 });
+        }
+
+        #[test]
+        fn release_has_independent_capacity_and_precedes_shutdown() {
+            let mut state = StreamInputQueue::default();
+            for usage in 0..MAX_QUEUED_STREAM_INPUTS {
+                assert!(state.enqueue(
+                    1,
+                    ViewerEvent::Key {
+                        usage: usage as u16,
+                        down: true
+                    }
+                ));
+            }
+            assert!(!state.enqueue(
+                1,
+                ViewerEvent::Key {
+                    usage: 1,
+                    down: false
+                }
+            ));
+            state.inputs.clear();
+            state.release_pending = true;
+            state.shutdown = true;
+            let queue = Arc::new((Mutex::new(state), Condvar::new()));
+            assert!(matches!(next_stream_input(&queue), StreamInputCmd::Release));
+            assert!(matches!(
+                next_stream_input(&queue),
+                StreamInputCmd::Shutdown
+            ));
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use windows_backend::WindowsAgentBackend;
+
+#[cfg(test)]
+mod desktop_queue_tests {
+    use super::*;
+    use crate::desktop_input::Button;
+
+    fn queue() -> DesktopOpsQueueState {
+        DesktopOpsQueueState {
+            p0: VecDeque::new(),
+            p1: VecDeque::new(),
+            snapshot_requested: false,
+            closed: false,
+        }
+    }
+
+    #[test]
+    fn release_capacity_is_reserved_and_collapses_to_release_all() {
+        let mut q = queue();
+        for generation in 0..MAX_QUEUED_DESKTOP_P0_OPS {
+            assert!(enqueue_desktop_p0(
+                &mut q,
+                DesktopP0Op::Route {
+                    generation: generation as u64,
+                    dragging: false,
+                }
+            ));
+        }
+        for _ in 0..MAX_QUEUED_DESKTOP_RELEASE_OPS + 1 {
+            assert!(enqueue_desktop_p0(
+                &mut q,
+                DesktopP0Op::Release {
+                    input: Input::Button {
+                        button: Button::Left,
+                        down: false
+                    },
+                }
+            ));
+        }
+        assert_eq!(q.p0.len(), MAX_QUEUED_DESKTOP_P0_OPS + 1);
+        assert!(matches!(q.p0.back(), Some(DesktopP0Op::ReleaseAll)));
+        assert!(!q.closed);
+    }
+
+    #[test]
+    fn resume_local_uses_reserved_capacity_when_ordinary_queue_is_full() {
+        let mut q = queue();
+        for generation in 0..MAX_QUEUED_DESKTOP_P0_OPS {
+            assert!(enqueue_desktop_p0(
+                &mut q,
+                DesktopP0Op::Route {
+                    generation: generation as u64,
+                    dragging: false
+                }
+            ));
+        }
+        assert!(enqueue_desktop_p0(
+            &mut q,
+            DesktopP0Op::ResumeLocal { generation: 200 }
+        ));
+        assert!(enqueue_desktop_p0(
+            &mut q,
+            DesktopP0Op::ResumeLocal { generation: 200 }
+        ));
+        assert_eq!(q.p0.len(), MAX_QUEUED_DESKTOP_P0_OPS + 1);
+        assert!(matches!(
+            q.p0.back(),
+            Some(DesktopP0Op::ResumeLocal { generation: 200 })
+        ));
+    }
+
+    #[test]
+    fn capture_setting_coalesces_and_overflow_schedules_release() {
+        let mut q = queue();
+        assert!(enqueue_desktop_p0(&mut q, DesktopP0Op::SetCapture(false)));
+        assert!(enqueue_desktop_p0(&mut q, DesktopP0Op::SetCapture(true)));
+        assert_eq!(q.p0.len(), 1);
+        assert!(matches!(q.p0.front(), Some(DesktopP0Op::SetCapture(true))));
+        for generation in 1..MAX_QUEUED_DESKTOP_P0_OPS {
+            assert!(enqueue_desktop_p0(
+                &mut q,
+                DesktopP0Op::Route {
+                    generation: generation as u64,
+                    dragging: false,
+                }
+            ));
+        }
+        assert!(!enqueue_desktop_p0(
+            &mut q,
+            DesktopP0Op::ReceiveRoute { generation: 200 }
+        ));
+        assert!(q.closed);
+        assert!(matches!(q.p0.front(), Some(DesktopP0Op::ReleaseAllAndStop)));
+    }
+}

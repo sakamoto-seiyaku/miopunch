@@ -24,7 +24,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{Notify, Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -33,8 +33,8 @@ use tracing::{debug, info, warn};
 use super::{
     collab_proto::{
         CAP_CLIPBOARD_V1, CAP_FILE_DRAG_V1, COLLAB_CHUNK_MAX_PAYLOAD, COLLAB_INBOX_QUEUE_CAP,
-        COLLAB_MAX_INFLIGHT_RPCS, COLLAB_OUTBOUND_QUEUE_CAP, COLLAB_REPLENISH_THRESHOLD,
-        COLLAB_WINDOW_CHUNKS, CollabChunkHeader, CollabControl,
+        COLLAB_MAX_INFLIGHT_RPCS, COLLAB_OUTBOUND_QUEUE_CAP, COLLAB_WINDOW_CHUNKS,
+        CollabChunkHeader, CollabControl,
     },
     ipc::{
         BinaryChannelKind, BinaryFrame, ControlMessage, FrameReader, HANDSHAKE_TIMEOUT,
@@ -66,6 +66,7 @@ struct IncomingStreamSink {
     tx: mpsc::Sender<Result<CollabChunkPacket, IpcError>>,
     expected_channel: BinaryChannelKind,
     expected_subkind: u8,
+    terminal: Arc<Mutex<Option<IpcError>>>,
 }
 
 struct OutgoingStreamState {
@@ -78,6 +79,8 @@ struct ConnSharedState {
     pending_rpcs: Mutex<HashMap<u64, oneshot::Sender<Result<CollabControl, IpcError>>>>,
     incoming_streams: Mutex<HashMap<u64, IncomingStreamSink>>,
     outgoing_streams: Mutex<HashMap<u64, Arc<OutgoingStreamState>>>,
+    pending_credits: Mutex<HashMap<u64, u32>>,
+    credit_notify: Notify,
 }
 
 impl ConnSharedState {
@@ -87,11 +90,44 @@ impl ConnSharedState {
             pending_rpcs: Mutex::new(HashMap::new()),
             incoming_streams: Mutex::new(HashMap::new()),
             outgoing_streams: Mutex::new(HashMap::new()),
+            pending_credits: Mutex::new(HashMap::new()),
+            credit_notify: Notify::new(),
         }
     }
 
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    fn add_credit(&self, stream_id: u64, chunks: u32) {
+        let mut pending = self
+            .pending_credits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = pending.entry(stream_id).or_default();
+        *entry = entry.saturating_add(chunks);
+        drop(pending);
+        self.credit_notify.notify_one();
+    }
+
+    fn take_credit(&self) -> Option<CollabControl> {
+        let mut pending = self
+            .pending_credits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stream_id = pending.keys().next().copied()?;
+        let chunks = pending.remove(&stream_id)?;
+        if !pending.is_empty() {
+            self.credit_notify.notify_one();
+        }
+        Some(CollabControl::StreamCredit { stream_id, chunks })
+    }
+
+    fn remove_credit(&self, stream_id: u64) {
+        self.pending_credits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&stream_id);
     }
 
     /// Marks the connection closed and fails every pending RPC waiter, incoming
@@ -100,10 +136,7 @@ impl ConnSharedState {
         self.closed.store(true, Ordering::Release);
 
         let rpcs: Vec<_> = {
-            let mut map = self
-                .pending_rpcs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut map = self.pending_rpcs.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().collect()
         };
         for (_, tx) in rpcs {
@@ -118,7 +151,7 @@ impl ConnSharedState {
             map.drain().collect()
         };
         for (_, sink) in incoming {
-            let _ = sink.tx.try_send(Err(closed_err()));
+            *sink.terminal.lock().unwrap_or_else(|e| e.into_inner()) = Some(closed_err());
         }
 
         let outgoing: Vec<_> = {
@@ -189,7 +222,13 @@ impl CollabConn {
         let writer_cancel = cancel.clone();
         let writer_shared = Arc::clone(&shared);
         let writer_task = tokio::spawn(async move {
-            let res = run_writer_loop(write_half, outbound_rx, writer_cancel.clone()).await;
+            let res = run_writer_loop(
+                write_half,
+                outbound_rx,
+                Arc::clone(&writer_shared),
+                writer_cancel.clone(),
+            )
+            .await;
             writer_cancel.cancel();
             writer_shared.fail_all_pending("writer_exited");
             res
@@ -265,6 +304,31 @@ impl CollabConn {
         self.outbound_tx
             .try_send(IpcFrame::Control(ControlMessage::CollabMessage { message }))
             .map_err(|_| closed_err())
+    }
+
+    fn send_control_on_drop(&self, message: CollabControl) {
+        if !self.is_open() {
+            return;
+        }
+        let frame = IpcFrame::Control(ControlMessage::CollabMessage { message });
+        match self.outbound_tx.try_send(frame) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => self.close("outbound_closed"),
+            Err(mpsc::error::TrySendError::Full(frame)) => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let tx = self.outbound_tx.clone();
+                    let cancel = self.cancel.clone();
+                    handle.spawn(async move {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {}
+                            _ = tx.send(frame) => {}
+                        }
+                    });
+                } else {
+                    self.close("outbound_unavailable");
+                }
+            }
+        }
     }
 
     /// Sends an RPC request and awaits the matching `req_id` response, enforcing
@@ -361,6 +425,7 @@ impl CollabConn {
         subkind: u8,
     ) -> Result<IncomingCollabStream, IpcError> {
         let (tx, rx) = mpsc::channel(COLLAB_WINDOW_CHUNKS as usize);
+        let terminal = Arc::new(Mutex::new(None));
         {
             let mut map = self
                 .shared
@@ -381,6 +446,7 @@ impl CollabConn {
                     tx,
                     expected_channel: channel,
                     expected_subkind: subkind,
+                    terminal: Arc::clone(&terminal),
                 },
             );
         }
@@ -388,7 +454,7 @@ impl CollabConn {
             conn: Arc::clone(self),
             stream_id,
             rx,
-            consumed_since_replenish: 0,
+            terminal,
             finished: false,
         })
     }
@@ -427,14 +493,17 @@ impl CollabConn {
             subkind,
             state,
             finished: false,
+            terminal_error: Some("sender_dropped".to_owned()),
         })
     }
 
     /// Requests immediate teardown of this connection.
     pub fn close(&self, reason: &str) {
-        let _ = self.outbound_tx.try_send(IpcFrame::Control(ControlMessage::Shutdown {
-            reason: Some(reason.to_owned()),
-        }));
+        let _ = self
+            .outbound_tx
+            .try_send(IpcFrame::Control(ControlMessage::Shutdown {
+                reason: Some(reason.to_owned()),
+            }));
         self.cancel.cancel();
         self.shared.fail_all_pending(reason);
     }
@@ -445,7 +514,7 @@ pub struct IncomingCollabStream {
     conn: Arc<CollabConn>,
     stream_id: u64,
     rx: mpsc::Receiver<Result<CollabChunkPacket, IpcError>>,
-    consumed_since_replenish: u32,
+    terminal: Arc<Mutex<Option<IpcError>>>,
     finished: bool,
 }
 
@@ -455,7 +524,7 @@ impl IncomingCollabStream {
     }
 
     /// Reads the next chunk (`Ok(Some(packet))`), clean EOF (`Ok(None)`), or error.
-    /// Automatically replenishes `COLLAB_REPLENISH_THRESHOLD` (4) credits.
+    /// Records returned credit synchronously before yielding the chunk.
     pub async fn next_chunk(&mut self) -> Result<Option<CollabChunkPacket>, IpcError> {
         if self.finished {
             return Ok(None);
@@ -470,18 +539,7 @@ impl IncomingCollabStream {
         };
         match item {
             Some(Ok(packet)) => {
-                self.consumed_since_replenish += 1;
-                if self.consumed_since_replenish >= COLLAB_REPLENISH_THRESHOLD {
-                    let grant = self.consumed_since_replenish;
-                    self.consumed_since_replenish = 0;
-                    let _ = self
-                        .conn
-                        .send_control(CollabControl::StreamCredit {
-                            stream_id: self.stream_id,
-                            chunks: grant,
-                        })
-                        .await;
-                }
+                self.conn.shared.add_credit(self.stream_id, 1);
                 Ok(Some(packet))
             }
             Some(Err(err)) => {
@@ -490,7 +548,15 @@ impl IncomingCollabStream {
             }
             None => {
                 self.finished = true;
-                Ok(None)
+                match self
+                    .terminal
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    Some(err) => Err(err),
+                    None => Ok(None),
+                }
             }
         }
     }
@@ -504,7 +570,7 @@ impl IncomingCollabStream {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.stream_id);
-        let _ = self.conn.try_send_control(CollabControl::StreamCancel {
+        self.conn.send_control_on_drop(CollabControl::StreamCancel {
             stream_id: self.stream_id,
             reason: reason.to_owned(),
         });
@@ -513,6 +579,7 @@ impl IncomingCollabStream {
 
 impl Drop for IncomingCollabStream {
     fn drop(&mut self) {
+        self.conn.shared.remove_credit(self.stream_id);
         self.conn
             .shared
             .incoming_streams
@@ -520,7 +587,7 @@ impl Drop for IncomingCollabStream {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.stream_id);
         if !self.finished && self.conn.is_open() {
-            let _ = self.conn.try_send_control(CollabControl::StreamCancel {
+            self.conn.send_control_on_drop(CollabControl::StreamCancel {
                 stream_id: self.stream_id,
                 reason: "receiver_dropped".to_owned(),
             });
@@ -536,6 +603,7 @@ pub struct OutgoingCollabStream {
     subkind: u8,
     state: Arc<OutgoingStreamState>,
     finished: bool,
+    terminal_error: Option<String>,
 }
 
 impl OutgoingCollabStream {
@@ -555,13 +623,6 @@ impl OutgoingCollabStream {
                 limit: COLLAB_CHUNK_MAX_PAYLOAD,
             });
         }
-        let permit = tokio::select! {
-            biased;
-            _ = self.state.cancel.cancelled() => return Err(closed_err()),
-            res = self.state.credits.acquire() => res.map_err(|_| closed_err())?,
-        };
-        permit.forget();
-
         let encoded = CollabChunkHeader {
             subkind: self.subkind,
             stream_id: self.stream_id,
@@ -574,10 +635,31 @@ impl OutgoingCollabStream {
             payload: encoded,
         });
 
-        tokio::select! {
-            biased;
-            _ = self.state.cancel.cancelled() => Err(closed_err()),
-            res = self.conn.outbound_tx.send(frame) => res.map_err(|_| closed_err()),
+        loop {
+            let outbound = tokio::select! {
+                biased;
+                _ = self.state.cancel.cancelled() => return Err(closed_err()),
+                res = self.conn.outbound_tx.reserve() => res.map_err(|_| closed_err())?,
+            };
+            match self.state.credits.try_acquire() {
+                Ok(credit) => {
+                    outbound.send(frame);
+                    credit.forget();
+                    return Ok(());
+                }
+                Err(tokio::sync::TryAcquireError::Closed) => return Err(closed_err()),
+                Err(tokio::sync::TryAcquireError::NoPermits) => {
+                    // A credit-starved stream must not occupy an outbound slot
+                    // needed by unrelated control frames or other streams.
+                    drop(outbound);
+                    let credit = tokio::select! {
+                        biased;
+                        _ = self.state.cancel.cancelled() => return Err(closed_err()),
+                        res = self.state.credits.acquire() => res.map_err(|_| closed_err())?,
+                    };
+                    drop(credit);
+                }
+            }
         }
     }
 
@@ -596,19 +678,20 @@ impl OutgoingCollabStream {
 
     /// Terminates the stream cleanly (`error: None`) or with an error string.
     pub async fn finish(mut self, error: Option<String>) -> Result<(), IpcError> {
-        self.finished = true;
-        self.conn
-            .shared
-            .outgoing_streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.stream_id);
-        self.conn
-            .send_control(CollabControl::StreamEnd {
+        self.terminal_error = error;
+        let permit = tokio::select! {
+            biased;
+            _ = self.state.cancel.cancelled() => return Err(closed_err()),
+            res = self.conn.outbound_tx.reserve() => res.map_err(|_| closed_err())?,
+        };
+        permit.send(IpcFrame::Control(ControlMessage::CollabMessage {
+            message: CollabControl::StreamEnd {
                 stream_id: self.stream_id,
-                error,
-            })
-            .await
+                error: self.terminal_error.take(),
+            },
+        }));
+        self.finished = true;
+        Ok(())
     }
 
     /// Terminates the stream cleanly (`error: None`).
@@ -631,9 +714,9 @@ impl Drop for OutgoingCollabStream {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.stream_id);
         if !self.finished && self.conn.is_open() {
-            let _ = self.conn.try_send_control(CollabControl::StreamEnd {
+            self.conn.send_control_on_drop(CollabControl::StreamEnd {
                 stream_id: self.stream_id,
-                error: Some("sender_dropped".to_owned()),
+                error: self.terminal_error.take(),
             });
         }
     }
@@ -642,6 +725,7 @@ impl Drop for OutgoingCollabStream {
 async fn run_writer_loop<W>(
     mut writer: W,
     mut outbound_rx: mpsc::Receiver<IpcFrame>,
+    shared: Arc<ConnSharedState>,
     cancel: CancellationToken,
 ) -> Result<(), IpcError>
 where
@@ -649,11 +733,14 @@ where
 {
     loop {
         let frame = tokio::select! {
-            biased;
             _ = cancel.cancelled() => return Ok(()),
             frame = outbound_rx.recv() => match frame {
                 Some(f) => f,
                 None => return Ok(()),
+            },
+            _ = shared.credit_notify.notified() => match shared.take_credit() {
+                Some(message) => IpcFrame::Control(ControlMessage::CollabMessage { message }),
+                None => continue,
             },
         };
         let res = write_frame_with_timeout(&mut writer, &frame, WRITE_TIMEOUT).await;
@@ -745,12 +832,10 @@ where
                             .remove(&stream_id);
                         if let Some(sink) = sink {
                             if let Some(err_msg) = error {
-                                let _ = sink
-                                    .tx
-                                    .send(Err(IpcError::ProtocolViolation(err_msg)))
-                                    .await;
+                                *sink.terminal.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(IpcError::ProtocolViolation(err_msg));
                             }
-                            // Dropping `sink` closes `tx`, signaling clean EOF to receiver.
+                            // Dropping the sender closes the data channel after queued chunks.
                         }
                     }
                     CollabControl::StreamCancel { stream_id, .. } => {
@@ -815,32 +900,51 @@ where
                         offset_or_seq: header.offset_or_seq,
                         payload: payload.to_vec(),
                     };
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Ok(()),
-                        res = tx.send(Ok(packet)) => {
-                            if res.is_err() {
-                                // Receiver dropped; tell peer to stop streaming.
-                                let _ = outbound_tx.try_send(IpcFrame::Control(
-                                    ControlMessage::CollabMessage {
-                                        message: CollabControl::StreamCancel {
-                                            stream_id: header.stream_id,
-                                            reason: "receiver_closed".to_owned(),
-                                        },
+                    match tx.try_send(Ok(packet)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            let _ = outbound_tx.try_send(IpcFrame::Control(
+                                ControlMessage::CollabMessage {
+                                    message: CollabControl::StreamCancel {
+                                        stream_id: header.stream_id,
+                                        reason: "receiver_closed".to_owned(),
                                     },
-                                ));
+                                },
+                            ));
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            let sink = shared
+                                .incoming_streams
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&header.stream_id);
+                            if let Some(sink) = sink {
+                                *sink.terminal.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(IpcError::ProtocolViolation(
+                                        "collab stream exceeded its receive window".to_owned(),
+                                    ));
                             }
+                            let _ = outbound_tx.try_send(IpcFrame::Control(
+                                ControlMessage::CollabMessage {
+                                    message: CollabControl::StreamCancel {
+                                        stream_id: header.stream_id,
+                                        reason: "receive_window_exceeded".to_owned(),
+                                    },
+                                },
+                            ));
                         }
                     }
                 } else {
                     // Late chunk after receiver cancelled/dropped: ignore cleanly.
-                    debug!(stream_id = header.stream_id, "dropping chunk for closed collab stream");
+                    debug!(
+                        stream_id = header.stream_id,
+                        "dropping chunk for closed collab stream"
+                    );
                 }
             }
             unexpected => {
-                let reason = format!(
-                    "disallowed frame on PipeRole::UserCollab connection: {unexpected:?}"
-                );
+                let reason =
+                    format!("disallowed frame on PipeRole::UserCollab connection: {unexpected:?}");
                 let _ = outbound_tx.try_send(IpcFrame::Control(ControlMessage::Shutdown {
                     reason: Some(reason.clone()),
                 }));
@@ -864,6 +968,11 @@ pub struct CollabAttachment {
 /// Synchronous lifecycle + message dispatch hook registered on [`CollabHub`] by
 /// Service subsystems (`ServiceClipboardHost`, `CompanionDesktopDragHost`, etc.).
 pub trait CollabSubsystemHandler: Send + Sync {
+    /// Protocol capabilities provided by this registered handler.
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Invoked immediately when a new Conn #3 generation attaches.
     fn on_attach(&self, attachment: &CollabAttachment);
     /// Invoked immediately when `bridge_id` detaches (generation-fenced).
@@ -885,6 +994,7 @@ struct ActiveCollabBridge {
 
 #[derive(Default)]
 struct CollabHubState {
+    highest_bridge_id: u64,
     active: Option<ActiveCollabBridge>,
     handlers: Vec<Arc<dyn CollabSubsystemHandler>>,
 }
@@ -894,6 +1004,7 @@ struct CollabHubState {
 pub struct CollabHub {
     next_bridge_id: AtomicU64,
     state: Mutex<CollabHubState>,
+    lifecycle: Mutex<()>,
     attachment_tx: watch::Sender<Option<CollabAttachment>>,
 }
 
@@ -909,6 +1020,7 @@ impl CollabHub {
         Self {
             next_bridge_id: AtomicU64::new(1),
             state: Mutex::new(CollabHubState::default()),
+            lifecycle: Mutex::new(()),
             attachment_tx,
         }
     }
@@ -916,6 +1028,7 @@ impl CollabHub {
     /// Registers a subsystem handler (`ServiceClipboardHost`, `CompanionDesktopDragHost`, etc.).
     /// If a Conn #3 bridge is already attached, immediately invokes `on_attach`.
     pub fn register_handler(&self, handler: Arc<dyn CollabSubsystemHandler>) {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let current = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.handlers.push(Arc::clone(&handler));
@@ -943,13 +1056,21 @@ impl CollabHub {
     }
 
     fn attach(&self, attachment: CollabAttachment, cancel: CancellationToken) {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let (superseded, handlers) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if attachment.bridge_id <= state.highest_bridge_id {
+                cancel.cancel();
+                attachment.conn.close("obsolete_collab_generation");
+                return;
+            }
+            state.highest_bridge_id = attachment.bridge_id;
             let prev = state.active.replace(ActiveCollabBridge {
                 attachment: attachment.clone(),
                 cancel,
             });
             let handlers = state.handlers.clone();
+            self.attachment_tx.send_replace(Some(attachment.clone()));
             (prev, handlers)
         };
 
@@ -961,7 +1082,6 @@ impl CollabHub {
             }
         }
 
-        let _ = self.attachment_tx.send(Some(attachment.clone()));
         for h in &handlers {
             h.on_attach(&attachment);
         }
@@ -970,6 +1090,7 @@ impl CollabHub {
     /// Generation-fenced detach: only tears down if `bridge_id` is still the
     /// active generation, guaranteeing a stale teardown never clobbers a fresh reattach.
     pub fn detach(&self, bridge_id: u64, reason: &str) -> bool {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let (removed, handlers) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let is_current = state
@@ -981,13 +1102,13 @@ impl CollabHub {
             }
             let removed = state.active.take();
             let handlers = state.handlers.clone();
+            self.attachment_tx.send_replace(None);
             (removed, handlers)
         };
 
         if let Some(active) = removed {
             active.cancel.cancel();
             active.attachment.conn.close(reason);
-            let _ = self.attachment_tx.send(None);
             for h in &handlers {
                 h.on_detach(bridge_id, reason);
             }
@@ -1070,7 +1191,18 @@ impl CollabHub {
         };
 
         let bridge_id = self.next_bridge_id.fetch_add(1, Ordering::AcqRel);
-        let negotiated_caps = capabilities;
+        let negotiated_caps = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            capabilities
+                .into_iter()
+                .filter(|capability| {
+                    state
+                        .handlers
+                        .iter()
+                        .any(|handler| handler.capabilities().contains(&capability.as_str()))
+                })
+                .collect::<Vec<_>>()
+        };
         let attached_msg = ControlMessage::CollabAttached {
             bridge_id,
             session_id: client.session_id,
@@ -1285,9 +1417,9 @@ impl CollabClient {
                 capabilities,
             }) => (bridge_id, session_id, capabilities),
             IpcFrame::Control(ControlMessage::Shutdown { reason }) => {
-                return Err(IpcError::UnauthorizedClient(
-                    reason.unwrap_or_else(|| "UserCollab rejected during CollabAttach".to_owned()),
-                ));
+                return Err(IpcError::UnauthorizedClient(reason.unwrap_or_else(|| {
+                    "UserCollab rejected during CollabAttach".to_owned()
+                })));
             }
             other => {
                 return Err(IpcError::ProtocolViolation(format!(
@@ -1349,17 +1481,12 @@ impl CollabClient {
         }
 
         let session_id = super::user_bridge::current_windows_session_id().ok_or_else(|| {
-            IpcError::UnauthorizedClient("unable to determine current Windows session ID".to_owned())
+            IpcError::UnauthorizedClient(
+                "unable to determine current Windows session ID".to_owned(),
+            )
         })?;
 
-        Self::connect_stream(
-            pipe,
-            std::process::id(),
-            session_id,
-            capabilities,
-            cancel,
-        )
-        .await
+        Self::connect_stream(pipe, std::process::id(), session_id, capabilities, cancel).await
     }
 
     pub fn conn(&self) -> &Arc<CollabConn> {
@@ -1386,5 +1513,279 @@ impl CollabClient {
             r.abort();
             w.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_conn(capacity: usize) -> (Arc<CollabConn>, mpsc::Receiver<IpcFrame>) {
+        let (outbound_tx, outbound_rx) = mpsc::channel(capacity);
+        let conn = Arc::new(CollabConn {
+            bridge_id: 1,
+            session_id: 1,
+            capabilities: Vec::new(),
+            outbound_tx,
+            cancel: CancellationToken::new(),
+            rpc_permits: Arc::new(Semaphore::new(COLLAB_MAX_INFLIGHT_RPCS)),
+            next_req_id: AtomicU64::new(1),
+            next_stream_id: AtomicU64::new(1),
+            shared: Arc::new(ConnSharedState::new()),
+        });
+        (conn, outbound_rx)
+    }
+
+    #[test]
+    fn stale_attach_and_detach_cannot_replace_the_latest_snapshot() {
+        let hub = CollabHub::new();
+        let (mut newer, _newer_outbound) = test_conn(1);
+        Arc::get_mut(&mut newer).unwrap().bridge_id = 2;
+        let attachment = |bridge_id, conn| CollabAttachment {
+            bridge_id,
+            pid: 1,
+            session_id: 1,
+            companion_generation: 1,
+            conn,
+        };
+        hub.attach(attachment(2, Arc::clone(&newer)), CancellationToken::new());
+        let (older, _older_outbound) = test_conn(1);
+        hub.attach(attachment(1, Arc::clone(&older)), CancellationToken::new());
+        assert!(older.cancel.is_cancelled());
+        assert_eq!(hub.active().unwrap().bridge_id, 2);
+        let receiver = hub.subscribe();
+        assert_eq!(
+            receiver.borrow().as_ref().map(|active| active.bridge_id),
+            Some(2)
+        );
+        assert!(!hub.detach(1, "stale"));
+        assert_eq!(
+            receiver.borrow().as_ref().map(|active| active.bridge_id),
+            Some(2)
+        );
+        assert!(hub.detach(2, "done"));
+        assert!(receiver.borrow().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancellation_waiting_for_outbound_preserves_stream_credit() {
+        let (conn, mut outbound) = test_conn(1);
+        conn.outbound_tx
+            .try_send(IpcFrame::Control(ControlMessage::Ping { seq: 1 }))
+            .unwrap();
+        let stream = conn
+            .open_outgoing_stream(7, BinaryChannelKind::FileChunk, 1)
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), stream.send_chunk(0, b"a"))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            stream.state.credits.available_permits(),
+            COLLAB_WINDOW_CHUNKS as usize
+        );
+        assert!(matches!(
+            outbound.recv().await,
+            Some(IpcFrame::Control(ControlMessage::Ping { seq: 1 }))
+        ));
+        stream.send_chunk(0, b"a").await.unwrap();
+        assert_eq!(
+            stream.state.credits.available_permits(),
+            COLLAB_WINDOW_CHUNKS as usize - 1
+        );
+        conn.close("test_complete");
+    }
+
+    #[tokio::test]
+    async fn credit_starved_stream_does_not_reserve_outbound_capacity() {
+        let (conn, mut outbound) = test_conn(1);
+        let stream = conn
+            .open_outgoing_stream(8, BinaryChannelKind::FileChunk, 1)
+            .unwrap();
+        let held = stream
+            .state
+            .credits
+            .try_acquire_many(COLLAB_WINDOW_CHUNKS)
+            .unwrap();
+        let send = stream.send_chunk(0, b"a");
+        tokio::pin!(send);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut send)
+                .await
+                .is_err()
+        );
+        assert!(
+            conn.outbound_tx
+                .try_send(IpcFrame::Control(ControlMessage::Ping { seq: 2 }))
+                .is_ok()
+        );
+        drop(held);
+        assert!(matches!(
+            outbound.recv().await,
+            Some(IpcFrame::Control(ControlMessage::Ping { seq: 2 }))
+        ));
+        tokio::time::timeout(Duration::from_secs(1), &mut send)
+            .await
+            .unwrap()
+            .unwrap();
+        conn.close("test_complete");
+    }
+
+    #[tokio::test]
+    async fn receive_timeout_does_not_consume_a_later_chunk_or_its_credit() {
+        let (conn, _outbound) = test_conn(1);
+        conn.outbound_tx
+            .try_send(IpcFrame::Control(ControlMessage::Ping { seq: 1 }))
+            .unwrap();
+        let mut incoming = conn
+            .register_incoming_stream(9, BinaryChannelKind::FileChunk, 1)
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), incoming.next_chunk())
+                .await
+                .is_err()
+        );
+        let sender = conn
+            .shared
+            .incoming_streams
+            .lock()
+            .unwrap()
+            .get(&9)
+            .unwrap()
+            .tx
+            .clone();
+        sender
+            .try_send(Ok(CollabChunkPacket {
+                offset_or_seq: 0,
+                payload: vec![42],
+            }))
+            .unwrap();
+        let packet = tokio::time::timeout(Duration::from_secs(1), incoming.next_chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.payload, vec![42]);
+        assert_eq!(
+            conn.shared.pending_credits.lock().unwrap().get(&9),
+            Some(&1)
+        );
+        conn.close("test_complete");
+    }
+
+    #[tokio::test]
+    async fn cancelled_finish_still_sends_its_terminal_frame() {
+        let (conn, mut outbound) = test_conn(1);
+        conn.outbound_tx
+            .try_send(IpcFrame::Control(ControlMessage::Ping { seq: 1 }))
+            .unwrap();
+        let stream = conn
+            .open_outgoing_stream(11, BinaryChannelKind::FileChunk, 1)
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                stream.finish(Some("incomplete".to_owned()))
+            )
+            .await
+            .is_err()
+        );
+        assert!(matches!(
+            outbound.recv().await,
+            Some(IpcFrame::Control(ControlMessage::Ping { .. }))
+        ));
+        let frame = tokio::time::timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(frame, Some(IpcFrame::Control(ControlMessage::CollabMessage {
+            message: CollabControl::StreamEnd { stream_id: 11, error: Some(reason) }
+        })) if reason == "incomplete")
+        );
+        conn.close("test_complete");
+    }
+
+    #[tokio::test]
+    async fn full_stream_error_does_not_block_other_connection_frames() {
+        let (conn, mut outbound) = test_conn(8);
+        let mut incoming = conn
+            .register_incoming_stream(13, BinaryChannelKind::FileChunk, 1)
+            .unwrap();
+        let (mut peer, input) = tokio::io::duplex(8192);
+        let (inbox_tx, _inbox_rx) = mpsc::channel(8);
+        let reader_conn = Arc::clone(&conn);
+        let task = tokio::spawn(async move {
+            let mut reader = FrameReader::new();
+            run_reader_loop(
+                input,
+                &mut reader,
+                reader_conn.outbound_tx.clone(),
+                inbox_tx,
+                Arc::clone(&reader_conn.shared),
+                reader_conn.cancel.clone(),
+            )
+            .await
+        });
+        for offset in 0..COLLAB_WINDOW_CHUNKS {
+            let payload = CollabChunkHeader {
+                subkind: 1,
+                stream_id: 13,
+                offset_or_seq: u64::from(offset),
+            }
+            .encode(&[offset as u8])
+            .unwrap();
+            write_frame_with_timeout(
+                &mut peer,
+                &IpcFrame::Binary(BinaryFrame {
+                    channel: BinaryChannelKind::FileChunk,
+                    payload,
+                }),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        }
+        write_frame_with_timeout(
+            &mut peer,
+            &IpcFrame::Control(ControlMessage::CollabMessage {
+                message: CollabControl::StreamEnd {
+                    stream_id: 13,
+                    error: Some("incomplete".to_owned()),
+                },
+            }),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        write_frame_with_timeout(
+            &mut peer,
+            &IpcFrame::Control(ControlMessage::Ping { seq: 99 }),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            pong,
+            Some(IpcFrame::Control(ControlMessage::Pong { seq: 99 }))
+        ));
+        for offset in 0..COLLAB_WINDOW_CHUNKS {
+            let packet = incoming.next_chunk().await.unwrap().unwrap();
+            assert_eq!(packet.offset_or_seq, u64::from(offset));
+            assert_eq!(packet.payload, vec![offset as u8]);
+        }
+        assert!(
+            incoming
+                .next_chunk()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete")
+        );
+        conn.close("test_complete");
+        task.await.unwrap().unwrap();
     }
 }

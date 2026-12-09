@@ -92,10 +92,9 @@ pub(crate) mod binding_scope;
 mod metrics;
 mod miocube_ext;
 #[cfg(not(wasm_browser))]
-use miocube_ext::UdpTraversalRegistration;
-#[cfg(not(wasm_browser))]
 pub use miocube_ext::ObservationValidity;
-pub use miocube_ext::{UdpObservation, UdpObservationFailure};
+#[cfg(not(wasm_browser))]
+use miocube_ext::UdpTraversalRegistration;
 #[cfg(not(wasm_browser))]
 pub use miocube_ext::{
     UdpDatagramSendError, UdpListenerReport, UdpSocketPathLease, UdpTraversalLease,
@@ -103,6 +102,7 @@ pub use miocube_ext::{
 };
 #[cfg(not(wasm_browser))]
 pub use miocube_ext::{UdpMappingSample, UdpMappingSequence};
+pub use miocube_ext::{UdpObservation, UdpObservationFailure};
 
 pub(crate) mod biased_rtt_path_selector;
 pub(crate) mod concurrent_read_map;
@@ -235,7 +235,8 @@ pub(crate) struct EndpointInner {
     #[deref(forward)]
     sock: Arc<Socket>,
     // empty when shutdown
-    actor_task: Mutex<Option<AbortOnDropHandle<()>>>,
+    actor_task: Arc<Mutex<Option<AbortOnDropHandle<()>>>>,
+    close_task: Mutex<Option<task::AbortHandle>>,
     /// Channel to send to the internal actor.
     actor_sender: mpsc::Sender<ActorMessage>,
     // noq endpoint
@@ -256,7 +257,8 @@ pub(crate) struct EndpointInner {
 
 impl Drop for EndpointInner {
     fn drop(&mut self) {
-        if self.sock.is_closed() {
+        // A started graceful close owns its resources independently of this handle.
+        if self.sock.is_closing() {
             return;
         }
         tracing::error!(
@@ -329,11 +331,8 @@ struct ShutdownState {
     /// Only 100ms after this is cancelled will the [`Actor`] task be cancelled, it should
     /// have exited already by then as it is considered an error if it was still running.
     at_endpoint_closed: CancellationToken,
-    /// Set if the endpoint is closed and all tasks are stopped.
-    ///
-    /// This is only set once both [`Self::at_close_start`] and [`Self::at_endpoint_closed`]
-    /// are cancelled **and** the [`Actor`] task is no longer running.
-    closed: AtomicBool,
+    /// Cancelled when endpoint cleanup is complete, or after forced shutdown.
+    closed: CancellationToken,
 }
 
 impl Default for ShutdownState {
@@ -341,7 +340,7 @@ impl Default for ShutdownState {
         Self {
             at_close_start: CancellationToken::new(),
             at_endpoint_closed: CancellationToken::new(),
-            closed: AtomicBool::new(false),
+            closed: CancellationToken::new(),
         }
     }
 }
@@ -359,7 +358,7 @@ impl ShutdownState {
     ///
     /// The endpoint will be drained, all transports and sockets will be closed.
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Relaxed)
+        self.closed.is_cancelled()
     }
 }
 
@@ -1197,12 +1196,13 @@ impl EndpointInner {
                 .instrument(info_span!(parent: span, "actor")),
         );
 
-        let actor_task = Mutex::new(Some(AbortOnDropHandle::new(actor_task)));
+        let actor_task = Arc::new(Mutex::new(Some(AbortOnDropHandle::new(actor_task))));
 
         Ok(EndpointInner {
             sock,
             actor_sender,
             actor_task,
+            close_task: Mutex::default(),
             endpoint,
             #[cfg(not(wasm_browser))]
             qad_client,
@@ -1222,27 +1222,40 @@ impl EndpointInner {
 
     /// Closes the iroh endpoint.
     ///
-    /// Only the first close does anything. Any later closes return nil.  Polling the socket
-    /// ([`noq::AsyncUdpSocket::poll_recv`]) will return [`Poll::Pending`] indefinitely
-    /// after this call.
-    ///
-    /// [`Poll::Pending`]: std::task::Poll::Pending
+    /// One task performs shutdown; all callers wait for the same completion.
+    /// Cancelling a caller's wait does not cancel the shutdown.
     #[instrument(skip_all, parent = self.sock.span.clone())]
     pub(crate) async fn close(&self) {
-        if self.sock.is_closed() || self.sock.is_closing() {
-            return;
+        {
+            let mut task = self
+                .close_task
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.sock.is_closing() {
+                trace!("socket closing...");
+                self.sock.shutdown.at_close_start.cancel();
+                self.sock.address_lookup().clear();
+                self.noq_endpoint().close(0u16.into(), b"");
+
+                let cleanup = Self::finish_close(
+                    self.sock.clone(),
+                    self.endpoint.clone(),
+                    self.actor_task.clone(),
+                    self.runtime.clone(),
+                )
+                .in_current_span();
+                *task = Some(task::spawn(cleanup).abort_handle());
+            }
         }
-        trace!("socket closing...");
+        self.sock.shutdown.closed.cancelled().await;
+    }
 
-        // Cancel at_close_start token, which cancels running netreports.
-        self.sock.shutdown.at_close_start.cancel();
-
-        // Remove address lookup services
-        self.sock.address_lookup().clear();
-
-        // Initiate closing all connections, and refuse future connections.
-        self.noq_endpoint().close(0u16.into(), b"");
-
+    async fn finish_close(
+        sock: Arc<Socket>,
+        endpoint: noq::Endpoint,
+        actor_task: Arc<Mutex<Option<AbortOnDropHandle<()>>>>,
+        runtime: Arc<Runtime>,
+    ) {
         // In the history of this code, this call had been
         // - removed: https://github.com/n0-computer/iroh/pull/1753
         // - then added back in: https://github.com/n0-computer/iroh/pull/2227/files#diff-ba27e40e2986a3919b20f6b412ad4fe63154af648610ea5d9ed0b5d5b0e2d780R573
@@ -1259,24 +1272,24 @@ impl EndpointInner {
         // If this call is skipped, then connections that protocols close just shortly before the
         // call to `Endpoint::close` will in most cases cause connection time-outs on remote ends.
         trace!("wait_all_draining start");
-        self.noq_endpoint().wait_all_draining().await;
+        endpoint.wait_all_draining().await;
         trace!("wait_all_draining done");
 
-        self.shutdown_custom_transports().await;
+        sock.shutdown_custom_transports().await;
 
         // Release only this endpoint's mapping before cancelling its service.
         // An unavailable gateway must not hold endpoint shutdown indefinitely.
         let _ = time::timeout(
             Duration::from_secs(1),
-            self.sock.port_mapper.deactivate_and_wait(),
+            sock.port_mapper.deactivate_and_wait(),
         )
         .await;
 
         // Start cancellation of all actors.
-        self.sock.shutdown.at_endpoint_closed.cancel();
+        sock.shutdown.at_endpoint_closed.cancel();
 
         // MutexGuard is not held across await points
-        let task = self.actor_task.lock().expect("poisoned").take();
+        let task = actor_task.lock().expect("poisoned").take();
         if let Some(task) = task {
             // give the tasks a moment to shutdown cleanly
             let shutdown_done = time::timeout(Duration::from_millis(100), async move {
@@ -1297,9 +1310,9 @@ impl EndpointInner {
         // Waits for the EndpointDriver and all ConnectionDrivers to shut down
         // Expects that the `noq::Endpoint` has been closed before this call,
         // otherwise, the runtime will never shutdown.
-        self.runtime.shutdown().await;
+        runtime.shutdown().await;
 
-        self.sock.shutdown.closed.store(true, Ordering::SeqCst);
+        sock.shutdown.closed.cancel();
 
         trace!("socket closed");
     }
@@ -1315,18 +1328,24 @@ impl EndpointInner {
     ///
     /// This does not wait for any current connections or tasks to close gracefully.
     ///
-    /// This should only be called in the `iroh::Endpoint` `Drop` impl when the
-    /// `iroh::Endpoint` is dropped without first calling `Endpoint::close`.
+    /// Dropping an endpoint without closing it uses this path. It can also
+    /// take over from an in-progress graceful close.
     #[instrument(skip_all, parent = self.sock.span.clone())]
     pub(crate) fn abort(&self) {
-        if self.sock.is_closed() || self.sock.is_closing() {
+        let mut close_task = self
+            .close_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.sock.is_closed() {
             return;
         }
         trace!("socket aborting...");
-        self.sock.port_mapper.deactivate();
-
-        // Cancel at_close_start token, which cancels running netreports.
         self.sock.shutdown.at_close_start.cancel();
+        if let Some(task) = close_task.take() {
+            task.abort();
+        }
+        self.sock.port_mapper.deactivate();
+        self.noq_endpoint().close(0u16.into(), b"");
 
         self.sock.address_lookup().clear();
 
@@ -1338,7 +1357,7 @@ impl EndpointInner {
 
         self.actor_task.lock().expect("poisoned").take();
 
-        self.sock.shutdown.closed.store(true, Ordering::SeqCst);
+        self.sock.shutdown.closed.cancel();
         trace!("socket closed");
     }
 
@@ -2768,9 +2787,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_the_first_close_wait_keeps_shutdown_running() -> Result<()> {
+        let endpoint = EndpointInner::bind(default_options(&mut rand::rng())).await?;
+        {
+            let close = endpoint.close();
+            tokio::pin!(close);
+            assert!(futures_util::poll!(close.as_mut()).is_pending());
+            assert!(endpoint.is_closing());
+            assert!(!endpoint.is_closed());
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), endpoint.shutdown.closed.cancelled())
+            .await
+            .expect("shutdown continues after the first wait is cancelled");
+        assert!(endpoint.is_closed());
+        assert!(futures_util::poll!(std::pin::pin!(endpoint.close())).is_ready());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn abort_completes_an_in_progress_close() -> Result<()> {
+        let endpoint = EndpointInner::bind(default_options(&mut rand::rng())).await?;
+        let close = endpoint.close();
+        tokio::pin!(close);
+        assert!(futures_util::poll!(close.as_mut()).is_pending());
+
+        endpoint.abort();
+        assert!(endpoint.is_closed());
+        assert!(futures_util::poll!(close.as_mut()).is_ready());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn dynamic_relay_updates_sync_implicit_observation_servers_only() -> Result<()> {
         let allowed_url: RelayUrl = "https://allowed-qad.example.com".parse().unwrap();
         let denied_url: RelayUrl = "https://denied-qad.example.com".parse().unwrap();
+        let observation_only: RelayUrl = "https://observation-only.example.com".parse().unwrap();
         let explicit_url: RelayUrl = "https://explicit-qad.example.com".parse().unwrap();
 
         let make_ep = |observation_servers: Option<RelayMap>,
@@ -2827,13 +2879,42 @@ mod tests {
 
         // Case 1: Implicit observation servers mirror insert_relay / remove_relay subject to policy.
         let denied_for_policy = denied_url.clone();
+        let observation_only_for_policy = observation_only.clone();
         let implicit_policy = crate::endpoint::RelayResourcePolicy::new(move |url, use_kind| {
-            !(matches!(use_kind, crate::endpoint::RelayResourceUse::Observation)
-                && *url == denied_for_policy)
+            use crate::endpoint::RelayResourceUse;
+            match use_kind {
+                RelayResourceUse::Observation => *url != denied_for_policy,
+                RelayResourceUse::DataRelay => *url != observation_only_for_policy,
+                _ => true,
+            }
         });
         let implicit_ep = make_ep(None, implicit_policy).await?;
         assert!(!implicit_ep.explicit_qad_servers);
         assert!(implicit_ep.observation_servers.is_empty());
+
+        assert!(
+            implicit_ep
+                .insert_relay(
+                    allowed_url.clone(),
+                    Arc::new(observation_only.clone().into())
+                )
+                .await
+                .is_none()
+        );
+        assert!(!implicit_ep.relay_map.contains(&allowed_url));
+        assert!(implicit_ep.observation_servers.is_empty());
+
+        assert!(
+            implicit_ep
+                .insert_relay(
+                    observation_only.clone(),
+                    Arc::new(observation_only.clone().into())
+                )
+                .await
+                .is_none()
+        );
+        assert!(!implicit_ep.relay_map.contains(&observation_only));
+        assert!(implicit_ep.observation_servers.contains(&observation_only));
 
         implicit_ep
             .insert_relay(allowed_url.clone(), Arc::new(allowed_url.clone().into()))

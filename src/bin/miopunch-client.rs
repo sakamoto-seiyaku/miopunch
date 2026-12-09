@@ -17,9 +17,13 @@ use miopunch_native_probe::client_commands::{
     Command, Request, read_invitation, save_invitation, save_private, status,
 };
 
-fn emit(value: Value) {
-    println!("{value}");
-    let _ = std::io::stdout().flush();
+fn write_value(output: &mut impl Write, value: &Value) -> std::io::Result<()> {
+    writeln!(output, "{value}")?;
+    output.flush()
+}
+
+fn emit(value: Value) -> std::io::Result<()> {
+    write_value(&mut std::io::stdout().lock(), &value)
 }
 
 enum ControlInput {
@@ -70,7 +74,7 @@ async fn pairing_host(
 ) -> Result<Option<NativeClient>, ClientError> {
     emit(
         json!({"event":"ready","status":{"node":pairing.information().receiver().to_string(),"stage":"Pairing"},"address":pairing.information().address()}),
-    );
+    )?;
     loop {
         let request = match read_control(input).await? {
             ControlInput::Eof => {
@@ -78,14 +82,14 @@ async fn pairing_host(
                 return Ok(None);
             }
             ControlInput::Invalid => {
-                emit(json!({"id":null,"ok":false,"error":"invalid_command"}));
+                emit(json!({"id":null,"ok":false,"error":"invalid_command"}))?;
                 continue;
             }
             ControlInput::Request(request) => request,
         };
         if matches!(request.command, Command::Stop) {
             pairing.close().await?;
-            emit(json!({"id":request.id,"ok":true,"result":{"stopped":true}}));
+            emit(json!({"id":request.id,"ok":true,"result":{"stopped":true}}))?;
             return Ok(None);
         }
         if let Command::FinishPairing { path } = request.command {
@@ -95,11 +99,11 @@ async fn pairing_host(
                     let client = pairing.join(Ipv4Addr::UNSPECIFIED).await?;
                     emit(
                         json!({"id":request.id,"ok":true,"result":{"status":status(&client).await,"address":client.address()}}),
-                    );
+                    )?;
                     return Ok(Some(client));
                 }
             }
-            emit(json!({"id":request.id,"ok":false,"error":"operation_failed"}));
+            emit(json!({"id":request.id,"ok":false,"error":"operation_failed"}))?;
             continue;
         }
         let result = match request.command {
@@ -110,8 +114,8 @@ async fn pairing_host(
             _ => Err("not a pairing operation".into()),
         };
         match result {
-            Ok(value) => emit(json!({"id":request.id,"ok":true,"result":value})),
-            Err(_) => emit(json!({"id":request.id,"ok":false,"error":"operation_failed"})),
+            Ok(value) => emit(json!({"id":request.id,"ok":true,"result":value}))?,
+            Err(_) => emit(json!({"id":request.id,"ok":false,"error":"operation_failed"}))?,
         }
     }
 }
@@ -133,8 +137,7 @@ fn main() -> Result<(), ClientError> {
             tokio::runtime::Builder::new_multi_thread()
                 .thread_stack_size(NODE_STACK_SIZE)
                 .enable_all()
-                .build()
-                .expect("Failed building the Runtime")
+                .build()?
                 .block_on(run())
         })?
         .join()
@@ -193,14 +196,14 @@ async fn run() -> Result<(), ClientError> {
     if let [action, source, receipt] = args.as_slice() {
         if action == "finalize-replacement" {
             let receipt = serde_json::from_slice(&std::fs::read(receipt)?)?;
-            emit(NativeClient::finalize_node_replacement(source, &receipt)?);
+            emit(NativeClient::finalize_node_replacement(source, &receipt)?)?;
             return Ok(());
         }
     }
     if let [action, source, package, acknowledgement] = args.as_slice() {
         if action == "abort-replacement" && acknowledgement == "target-not-activated" {
             NativeClient::abort_node_replacement(source, package.parse()?, true)?;
-            emit(json!({"source_resumption_authorized":true}));
+            emit(json!({"source_resumption_authorized":true}))?;
             return Ok(());
         }
     }
@@ -323,7 +326,7 @@ async fn run_client(
         Replace(u64, String),
     }
     if ready {
-        emit(json!({"event":"ready","status":status(&client).await,"address":client.address()}));
+        emit(json!({"event":"ready","status":status(&client).await,"address":client.address()}))?;
     }
     let host = Arc::new(ClientHost::from_client(client, directory_lease));
     let mut observations = JoinSet::new();
@@ -342,7 +345,7 @@ async fn run_client(
             let incoming = loop {
                 tokio::select! {
                     result = observations.join_next(), if !observations.is_empty() => {
-                        if let Some(response) = result { emit(response?); }
+                        if let Some(response) = result { emit(response?)?; }
                     }
                     incoming = &mut next => break incoming?,
                 }
@@ -350,7 +353,7 @@ async fn run_client(
             let request = match incoming {
                 ControlInput::Eof => break,
                 ControlInput::Invalid => {
-                    emit(json!({"id":null,"ok":false,"error":"invalid_command"}));
+                    emit(json!({"id":null,"ok":false,"error":"invalid_command"}))?;
                     continue;
                 }
                 ControlInput::Request(request) => request,
@@ -361,15 +364,18 @@ async fn run_client(
             if let Command::ReplacementPrepare { path } = request.command {
                 return Ok(Some(Ending::Replace(request.id, path)));
             }
-            if matches!(request.command, Command::ObserveState { .. } | Command::Ping { .. }) {
+            if matches!(
+                request.command,
+                Command::ObserveState { .. } | Command::Ping { .. }
+            ) {
                 if observations.len() >= MAX_OBSERVATIONS {
-                    emit(json!({"id":request.id,"ok":false,"error":"host_busy"}));
+                    emit(json!({"id":request.id,"ok":false,"error":"host_busy"}))?;
                 } else {
                     let host = host.clone();
                     observations.spawn(async move { host.dispatch_request(request).await });
                 }
             } else {
-                emit(host.dispatch_request(request).await);
+                emit(host.dispatch_request(request).await)?;
             }
         }
         Ok(None)
@@ -401,10 +407,37 @@ async fn run_client(
             }),
     };
     while let Some(response) = observations.join_next().await {
-        emit(response?);
+        emit(response?)?;
     }
     if let Some(response) = ending_response? {
-        emit(response);
+        emit(response)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_line_propagates_write_and_flush_errors() {
+        let value = json!({"ok": true});
+        let mut output = Vec::new();
+        write_value(&mut output, &value).unwrap();
+        assert_eq!(output, b"{\"ok\":true}\n");
+
+        struct BrokenPipe;
+        impl Write for BrokenPipe {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert_eq!(
+            write_value(&mut BrokenPipe, &value).unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+    }
 }

@@ -887,7 +887,7 @@ struct TcpEndpoint {
     receiver: tokio::sync::mpsc::Receiver<Packet>,
     recv_batch: Vec<Packet>,
     addresses: Watchable<Vec<CustomAddr>>,
-    accept_tasks: Vec<tokio::task::JoinHandle<()>>,
+    accept_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     address_task: tokio::task::JoinHandle<()>,
     mapping: Option<Arc<TcpMapping>>,
 }
@@ -912,6 +912,7 @@ impl CustomEndpointShutdown for TcpMapping {
 #[derive(Debug)]
 struct TcpCleanup {
     shared: Arc<Shared>,
+    accept_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     mapping: Option<Arc<TcpMapping>>,
 }
 
@@ -919,6 +920,13 @@ impl CustomEndpointShutdown for TcpCleanup {
     fn close(&self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async {
             self.shared.shutdown.send_replace(true);
+            let tasks: Vec<_> = std::mem::take(&mut *self.accept_tasks.lock().unwrap());
+            for task in &tasks {
+                task.abort();
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
             self.shared.observations.slots.lock().unwrap().clear();
             self.shared.channels.lock().unwrap().clear();
             if let Some(mapping) = &self.mapping {
@@ -932,7 +940,7 @@ impl Drop for TcpEndpoint {
     fn drop(&mut self) {
         self.shared.shutdown.send_replace(true);
         self.shared.observations.slots.lock().unwrap().clear();
-        for task in &self.accept_tasks {
+        for task in self.accept_tasks.lock().unwrap().drain(..) {
             task.abort();
         }
         self.address_task.abort();
@@ -1262,7 +1270,7 @@ impl CustomTransport for TcpTransport {
             receiver,
             recv_batch: Vec::new(),
             addresses,
-            accept_tasks,
+            accept_tasks: Arc::new(Mutex::new(accept_tasks)),
             address_task,
             mapping,
         }))
@@ -1410,6 +1418,7 @@ impl CustomEndpoint for TcpEndpoint {
     fn shutdown_handler(&self) -> Option<Arc<dyn CustomEndpointShutdown>> {
         Some(Arc::new(TcpCleanup {
             shared: self.shared.clone(),
+            accept_tasks: self.accept_tasks.clone(),
             mapping: self.mapping.clone(),
         }))
     }

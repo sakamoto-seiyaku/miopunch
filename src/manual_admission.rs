@@ -2,7 +2,7 @@
 //! authentication, signed management replay and the common admission gate are
 //! the security boundaries; invitations contain no shared secret.
 
-use std::time::Duration;
+use std::{io::Write, time::Duration};
 
 use crate::control_protocol::{AuthenticatedControl, ControlOwner, OwnedControl};
 use iroh::endpoint::{ControlExchange, ControlMessageFormat};
@@ -737,7 +737,9 @@ impl NativeNetwork {
         connection: &(impl OwnedControl + ?Sized),
     ) -> Result<ManualExchange, ManualAdmissionError> {
         let deadline = admission_deadline(connection);
-        let result = self.request_admission_inner(connection, None, deadline).await;
+        let result = self
+            .request_admission_inner(connection, None, deadline)
+            .await;
         if result.is_err() {
             connection.close(0u32.into(), b"manual admission ended");
         }
@@ -791,16 +793,26 @@ impl NativeNetwork {
                 .await
                 .map_err(|_| ManualAdmissionError::PathUnavailable)?;
             Ok((exchange, status))
-        }).await?;
+        })
+        .await?;
         if matches!(status, [0] | [1] | [3]) {
             // The authenticated provider sends these replies after it commits
             // the request or redemption. This survives loss of later frames.
-            self.store.save_local_admission_progress(wire_binding.request_id, ApplicationProgress::Delivered).await?;
+            self.store
+                .save_local_admission_progress(
+                    wire_binding.request_id,
+                    ApplicationProgress::Delivered,
+                )
+                .await?;
         }
         if status == [0] {
             admission_io(deadline, async {
-                exchange.finish_send().await.map_err(|_| ManualAdmissionError::PathUnavailable)
-            }).await?;
+                exchange
+                    .finish_send()
+                    .await
+                    .map_err(|_| ManualAdmissionError::PathUnavailable)
+            })
+            .await?;
             return Ok(ManualExchange::AwaitingApproval);
         }
         if status == [2] && token.is_none() {
@@ -841,12 +853,22 @@ impl NativeNetwork {
             };
             let store = &self.store;
             let (authorization, raw, verified) = crate::admission_history_wire::receive(
-                &exchange, status[0], history_binding, previous,
-                move |checkpoint| async move { store.save_admission_history(&checkpoint).await.map_err(std::io::Error::other) },
+                &exchange,
+                status[0],
+                history_binding,
+                previous,
+                move |checkpoint| async move {
+                    store
+                        .save_admission_history(&checkpoint)
+                        .await
+                        .map_err(std::io::Error::other)
+                },
             )
-                .await.map_err(history_error)?;
+            .await
+            .map_err(history_error)?;
             Ok((generation, authorization, raw, verified))
-        }).await?;
+        })
+        .await?;
         if raw.is_empty()
             || Hash::digest(&raw[0].0) != self.anchor.genesis
             || !raw
@@ -899,7 +921,9 @@ impl NativeNetwork {
         {
             return Err(ManualAdmissionError::Rejected);
         }
-        self.store.save_local_admission_progress(wire_binding.request_id, ApplicationProgress::Authorized).await?;
+        self.store
+            .save_local_admission_progress(wire_binding.request_id, ApplicationProgress::Authorized)
+            .await?;
         #[cfg(feature = "replica-test-hooks")]
         self.store
             .observe(crate::management_store::RecordCheckpoint::AuthorizationSaved);
@@ -977,7 +1001,7 @@ impl NativeNetwork {
             self.store
                 .observe(crate::management_store::RecordCheckpoint::SecretSaved);
 
-            admission_io(delivery.deadline, async {
+            let completion = admission_io(delivery.deadline, async {
                 write_fixed(&delivery.exchange, b"SAVE")
                     .await
                     .map_err(|_| ManualAdmissionError::PathUnavailable)?;
@@ -998,8 +1022,20 @@ impl NativeNetwork {
                 }
                 Ok(())
             })
-            .await?;
-            self.store.settle_admission_receipt(receipt).await?;
+            .await;
+            match completion {
+                Ok(()) => self.store.settle_admission_receipt(receipt).await?,
+                Err(
+                    error
+                    @ (ManualAdmissionError::PathUnavailable | ManualAdmissionError::TimedOut),
+                ) => {
+                    let _ = writeln!(std::io::stderr(), "admission receipt pending: {error}");
+                    delivery
+                        .connection
+                        .close(0u32.into(), b"admission receipt pending");
+                }
+                Err(error) => return Err(error),
+            }
             Ok(self.admission_stage())
         }
         .await;
@@ -1057,48 +1093,79 @@ fn history_error(error: std::io::Error) -> ManualAdmissionError {
 #[cfg(test)]
 mod paged_history_tests {
     use super::*;
-    use std::{net::Ipv4Addr, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
+    use std::{
+        net::Ipv4Addr,
+        sync::Arc,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     #[tokio::test]
     async fn manual_and_precode_deliver_full_paged_signed_history_before_material_receipts() {
         let directory = tempfile::tempdir().unwrap();
-        let mut admin = NativeNetwork::create(directory.path().join("admin")).await.unwrap();
+        let mut admin = NativeNetwork::create(directory.path().join("admin"))
+            .await
+            .unwrap();
         let body = vec![7; crate::management_record::MAX_PAGE_BYTES / 3 + 512];
         let mut records = Vec::new();
         for index in 0..3u8 {
             let member = SigningKey::generate().verifying_key();
-            let header = Header::<ManagementExtension>::builder().body(&body).build(
-                &admin.node_key,
-                ManagementExtension {
-                    version: 1,
-                    log_id: [index; 16],
-                    group: GroupsExtensionArgs {
-                        group_id: admin.anchor.root,
-                        action: GroupAction::Add { member: GroupMember::Individual(member), access: Access::read() },
-                        dependencies: vec![admin.anchor.genesis],
+            let header = Header::<ManagementExtension>::builder()
+                .body(&body)
+                .build(
+                    &admin.node_key,
+                    ManagementExtension {
+                        version: 1,
+                        log_id: [index; 16],
+                        group: GroupsExtensionArgs {
+                            group_id: admin.anchor.root,
+                            action: GroupAction::Add {
+                                member: GroupMember::Individual(member),
+                                access: Access::read(),
+                            },
+                            dependencies: vec![admin.anchor.genesis],
+                        },
                     },
-                },
-            ).encode();
+                )
+                .encode();
             records.push((header, Some(body.clone())));
         }
         admin.store.apply_batch(&records).await.unwrap();
         admin.refresh_authorization();
-        let expires = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600;
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
         let code = admin.issue_precode(expires, Some(1)).await.unwrap();
         let provider = admin.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
         provider.set_alpns(vec![ADMISSION_REQUEST_ALPN.to_vec()]);
         for precode in [false, true] {
-            let path = directory.path().join(if precode { "precode" } else { "manual" });
-            let mut joining = NativeNetwork::join(&path, admin.manual_invitation().unwrap()).await.unwrap();
+            let path = directory
+                .path()
+                .join(if precode { "precode" } else { "manual" });
+            let mut joining = NativeNetwork::join(&path, admin.manual_invitation().unwrap())
+                .await
+                .unwrap();
             let endpoint = joining.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
             let target = iroh::EndpointAddr::new(provider.id()).with_addrs(provider.addr().addrs);
             let (client, server) = tokio::join!(
                 endpoint.connect_control(target, ADMISSION_REQUEST_ALPN),
-                async { provider.accept().await.unwrap().accept_control().unwrap().await }
+                async {
+                    provider
+                        .accept()
+                        .await
+                        .unwrap()
+                        .accept_control()
+                        .unwrap()
+                        .await
+                }
             );
             let (client, server) = (Arc::new(client.unwrap()), Arc::new(server.unwrap()));
             if !precode {
-                let (result, stage) = tokio::join!(joining.request_manual_admission(&client), admin.serve_manual_admission(&server));
+                let (result, stage) = tokio::join!(
+                    joining.request_manual_admission(&client),
+                    admin.serve_manual_admission(&server)
+                );
                 assert!(matches!(result.unwrap(), ManualExchange::AwaitingApproval));
                 assert_eq!(stage.unwrap(), AdmissionStage::AwaitingApproval);
                 let request = admin.manual_requests().await.unwrap().pop().unwrap();
@@ -1106,33 +1173,50 @@ mod paged_history_tests {
             }
             let receive = async {
                 let exchange = if precode {
-                    joining.request_precode_admission(&client, &code).await.unwrap()
+                    joining
+                        .request_precode_admission(&client, &code)
+                        .await
+                        .unwrap()
                 } else {
                     joining.request_manual_admission(&client).await.unwrap()
                 };
-                let ManualExchange::Materials(materials) = exchange else { panic!("approved paged history must deliver materials") };
+                let ManualExchange::Materials(materials) = exchange else {
+                    panic!("approved paged history must deliver materials")
+                };
                 assert_eq!(joining.admission_stage(), AdmissionStage::PendingMaterials);
                 joining.complete_manual_admission(materials).await.unwrap()
             };
             let send = async {
-                if precode { admin.serve_precode_admission(&server).await }
-                else { admin.serve_manual_admission(&server).await }
+                if precode {
+                    admin.serve_precode_admission(&server).await
+                } else {
+                    admin.serve_manual_admission(&server).await
+                }
             };
             let (received, sent) = tokio::join!(receive, send);
             assert_eq!(received, AdmissionStage::Complete);
             assert_eq!(sent.unwrap(), AdmissionStage::Complete);
-            assert_eq!(joining.store.applied_records().await.unwrap(), admin.store.applied_records().await.unwrap());
+            assert_eq!(
+                joining.store.applied_records().await.unwrap(),
+                admin.store.applied_records().await.unwrap()
+            );
             let expected = joining.status();
             endpoint.close().await;
             joining.close().await;
             let reopened = NativeNetwork::open(&path).await.unwrap();
             assert_eq!(reopened.admission_stage(), AdmissionStage::Complete);
             assert_eq!(reopened.status(), expected);
-            assert_eq!(reopened.store.applied_records().await.unwrap(), admin.store.applied_records().await.unwrap());
+            assert_eq!(
+                reopened.store.applied_records().await.unwrap(),
+                admin.store.applied_records().await.unwrap()
+            );
             reopened.close().await;
         }
         assert_eq!(admin.precode_usage(&code).await.unwrap(), 1);
-        assert_eq!(admin.precode_redemptions(&code).await.unwrap()[0].stage, AdmissionStage::Complete);
+        assert_eq!(
+            admin.precode_redemptions(&code).await.unwrap()[0].stage,
+            AdmissionStage::Complete
+        );
         provider.close().await;
         admin.close().await;
     }
@@ -1140,69 +1224,136 @@ mod paged_history_tests {
     #[tokio::test]
     async fn incomplete_paged_admission_never_acknowledges_or_saves_partial_materials() {
         let directory = tempfile::tempdir().unwrap();
-        let mut admin = NativeNetwork::create(directory.path().join("admin")).await.unwrap();
-        let mut joining = NativeNetwork::join(directory.path().join("joining"), admin.manual_invitation().unwrap()).await.unwrap();
+        let mut admin = NativeNetwork::create(directory.path().join("admin"))
+            .await
+            .unwrap();
+        let mut joining = NativeNetwork::join(
+            directory.path().join("joining"),
+            admin.manual_invitation().unwrap(),
+        )
+        .await
+        .unwrap();
         let provider = admin.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
         let endpoint = joining.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
         provider.set_alpns(vec![ADMISSION_REQUEST_ALPN.to_vec()]);
         let target = iroh::EndpointAddr::new(provider.id()).with_addrs(provider.addr().addrs);
         let (client, server) = tokio::join!(
             endpoint.connect_control(target, ADMISSION_REQUEST_ALPN),
-            async { provider.accept().await.unwrap().accept_control().unwrap().await }
+            async {
+                provider
+                    .accept()
+                    .await
+                    .unwrap()
+                    .accept_control()
+                    .unwrap()
+                    .await
+            }
         );
         let (client, server) = (Arc::new(client.unwrap()), Arc::new(server.unwrap()));
-        let (requested, served) = tokio::join!(joining.request_manual_admission(&client), admin.serve_manual_admission(&server));
-        assert!(matches!(requested.unwrap(), ManualExchange::AwaitingApproval));
+        let (requested, served) = tokio::join!(
+            joining.request_manual_admission(&client),
+            admin.serve_manual_admission(&server)
+        );
+        assert!(matches!(
+            requested.unwrap(),
+            ManualExchange::AwaitingApproval
+        ));
         assert_eq!(served.unwrap(), AdmissionStage::AwaitingApproval);
         let request = admin.manual_requests().await.unwrap().pop().unwrap();
         let approved = admin.approve_manual_admission(&request).await.unwrap();
-        let raw = admin.store.applied_records().await.unwrap().into_iter()
-            .map(|record| (record.header, record.body)).collect::<Vec<_>>();
-        let offer = p2panda_core::cbor::encode_cbor(&(approved.authorization, raw.len() as u64)).unwrap();
+        let raw = admin
+            .store
+            .applied_records()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|record| (record.header, record.body))
+            .collect::<Vec<_>>();
+        let offer =
+            p2panda_core::cbor::encode_cbor(&(approved.authorization, raw.len() as u64)).unwrap();
         let mut first_page = 0u64.to_be_bytes().to_vec();
         first_page.extend(crate::management_record::encode_raw_records(&raw[..1]).unwrap());
         for cut in 0..5 {
             let deadline = n0_future::time::Instant::now() + Duration::from_millis(350);
             let send = async {
                 let exchange = server.accept_control_exchange().await.unwrap();
-                crate::admission_request_wire::read(&exchange, server.remote_id(), false).await.unwrap();
-                write_fixed(&exchange, &[crate::admission_history_wire::PAGED_HISTORY]).await.unwrap();
-                write_fixed(&exchange, &admin.scope.secret_generation().to_be_bytes()).await.unwrap();
-                let frame = ControlMessageFormat::LengthPrefixed32 { maximum: crate::management_record::MAX_PAGE_BYTES };
-                exchange.send_message(ControlMessageFormat::LengthPrefixed16 { maximum: 256 }, &offer).await.unwrap();
-                exchange.recv_message(ControlMessageFormat::Fixed { length: 40 }).await.unwrap();
+                crate::admission_request_wire::read(&exchange, server.remote_id(), false)
+                    .await
+                    .unwrap();
+                write_fixed(&exchange, &[crate::admission_history_wire::PAGED_HISTORY])
+                    .await
+                    .unwrap();
+                write_fixed(&exchange, &admin.scope.secret_generation().to_be_bytes())
+                    .await
+                    .unwrap();
+                let frame = ControlMessageFormat::LengthPrefixed32 {
+                    maximum: crate::management_record::MAX_PAGE_BYTES,
+                };
+                exchange
+                    .send_message(
+                        ControlMessageFormat::LengthPrefixed16 { maximum: 256 },
+                        &offer,
+                    )
+                    .await
+                    .unwrap();
+                exchange
+                    .recv_message(ControlMessageFormat::Fixed { length: 40 })
+                    .await
+                    .unwrap();
                 write_fixed(&exchange, &0u64.to_be_bytes()).await.unwrap();
                 exchange.send_message(frame, &first_page).await.unwrap();
-                let durable = exchange.recv_message(ControlMessageFormat::Fixed { length: 40 }).await.unwrap();
+                let durable = exchange
+                    .recv_message(ControlMessageFormat::Fixed { length: 40 })
+                    .await
+                    .unwrap();
                 assert_eq!(&durable[..8], &1u64.to_be_bytes());
                 match cut {
                     1 => {
                         let mut truncated = 1u64.to_be_bytes().to_vec();
                         truncated.extend([0, 0]);
                         exchange.send_message(frame, &truncated).await.unwrap();
-                    },
+                    }
                     2 => exchange.send_message(frame, &first_page).await.unwrap(),
                     3 => {
                         let mut changed = raw[1..].to_vec();
                         *changed[0].0.last_mut().unwrap() ^= 1;
                         let mut page = 1u64.to_be_bytes().to_vec();
-                        page.extend(crate::management_record::encode_raw_records(&changed).unwrap());
+                        page.extend(
+                            crate::management_record::encode_raw_records(&changed).unwrap(),
+                        );
                         exchange.send_message(frame, &page).await.unwrap();
-                    },
-                    _ => {},
+                    }
+                    _ => {}
                 }
-                if cut != 4 { let _ = exchange.finish_send().await; }
-                let ack = tokio::time::timeout(Duration::from_secs(1), exchange.recv_message(ControlMessageFormat::Fixed { length: 4 })).await;
-                assert!(!matches!(ack, Ok(Ok(ref bytes)) if bytes == b"AUTH"), "incomplete history must not release the admission secret");
+                if cut != 4 {
+                    let _ = exchange.finish_send().await;
+                }
+                let ack = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    exchange.recv_message(ControlMessageFormat::Fixed { length: 4 }),
+                )
+                .await;
+                assert!(
+                    !matches!(ack, Ok(Ok(ref bytes)) if bytes == b"AUTH"),
+                    "incomplete history must not release the admission secret"
+                );
             };
             let receive = joining.request_admission_inner(&client, None, deadline);
             let (result, ()) = tokio::join!(receive, send);
-            if cut == 4 { assert!(matches!(result, Err(ManualAdmissionError::TimedOut))); }
-            else { assert!(result.is_err()); }
+            if cut == 4 {
+                assert!(matches!(result, Err(ManualAdmissionError::TimedOut)));
+            } else {
+                assert!(result.is_err());
+            }
             assert_eq!(joining.admission_stage(), AdmissionStage::AwaitingApproval);
             assert_eq!(joining.status().applied_count, 0);
             assert!(joining.secret.is_none());
-            let checkpoint = joining.store.admission_history_checkpoint().await.unwrap().unwrap();
+            let checkpoint = joining
+                .store
+                .admission_history_checkpoint()
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(checkpoint.records.to_vec(), raw[..1]);
             assert!(!checkpoint.complete);
         }
@@ -1215,33 +1366,43 @@ mod paged_history_tests {
     #[tokio::test]
     async fn precode_delivery_crosses_the_record_page_limit_without_truncating_history() {
         let directory = tempfile::tempdir().unwrap();
-        let mut admin = NativeNetwork::create(directory.path().join("admin")).await.unwrap();
+        let mut admin = NativeNetwork::create(directory.path().join("admin"))
+            .await
+            .unwrap();
         let root = admin.saved_genesis_credential().unwrap();
         // Signed no-op promotions keep a small member set while exercising an
         // actual ordered history longer than one record-count page.
         let mut previous = admin.anchor.genesis;
-        let records = (0..crate::management_record::MAX_PAGE_RECORDS).map(|index| {
-            let header = Header::<ManagementExtension>::builder().build(
-                &root.root,
-                ManagementExtension {
-                    version: 1,
-                    log_id: (index as u128).to_be_bytes(),
-                    group: GroupsExtensionArgs {
-                        group_id: admin.anchor.root,
-                        action: GroupAction::Promote {
-                            member: GroupMember::Individual(admin.node_key.verifying_key()),
-                            access: Access::manage(),
+        let records = (0..crate::management_record::MAX_PAGE_RECORDS)
+            .map(|index| {
+                let header = Header::<ManagementExtension>::builder()
+                    .build(
+                        &root.root,
+                        ManagementExtension {
+                            version: 1,
+                            log_id: (index as u128).to_be_bytes(),
+                            group: GroupsExtensionArgs {
+                                group_id: admin.anchor.root,
+                                action: GroupAction::Promote {
+                                    member: GroupMember::Individual(admin.node_key.verifying_key()),
+                                    access: Access::manage(),
+                                },
+                                dependencies: vec![previous],
+                            },
                         },
-                        dependencies: vec![previous],
-                    },
-                },
-            ).encode();
-            previous = Hash::digest(&header);
-            (header, None)
-        }).collect::<Vec<_>>();
+                    )
+                    .encode();
+                previous = Hash::digest(&header);
+                (header, None)
+            })
+            .collect::<Vec<_>>();
         admin.store.apply_batch(&records).await.unwrap();
         admin.refresh_authorization();
-        let expires = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600;
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
         let code = admin.issue_precode(expires, Some(1)).await.unwrap();
         let path = directory.path().join("joining");
         let mut joining = NativeNetwork::join(&path, code.invitation()).await.unwrap();
@@ -1254,56 +1415,102 @@ mod paged_history_tests {
             let target = iroh::EndpointAddr::new(provider.id()).with_addrs(provider.addr().addrs);
             let (client, server) = tokio::join!(
                 endpoint.connect_control(target, ADMISSION_REQUEST_ALPN),
-                async { provider.accept().await.unwrap().accept_control().unwrap().await }
+                async {
+                    provider
+                        .accept()
+                        .await
+                        .unwrap()
+                        .accept_control()
+                        .unwrap()
+                        .await
+                }
             );
             let (client, server) = (Arc::new(client.unwrap()), Arc::new(server.unwrap()));
             let receive = async {
                 match joining.request_precode_admission(&client, &code).await? {
-                    ManualExchange::Materials(materials) => joining.complete_manual_admission(materials).await,
+                    ManualExchange::Materials(materials) => {
+                        joining.complete_manual_admission(materials).await
+                    }
                     _ => Err(ManualAdmissionError::Rejected),
                 }
             };
             let (received, sent) = tokio::join!(receive, admin.serve_precode_admission(&server));
             endpoint.close().await;
-            if matches!(received, Ok(AdmissionStage::Complete)) && matches!(sent, Ok(AdmissionStage::Complete)) {
+            if matches!(received, Ok(AdmissionStage::Complete))
+                && matches!(sent, Ok(AdmissionStage::Complete))
+            {
                 completed = true;
                 break;
             }
             let staged = joining.store.admission_history_checkpoint().await.unwrap();
-            let cursor = staged.as_ref().map_or(joining.status().applied_count as usize, |saved| saved.records.len());
+            let cursor = staged
+                .as_ref()
+                .map_or(joining.status().applied_count as usize, |saved| {
+                    saved.records.len()
+                });
             let phase = match joining.admission_stage() {
                 AdmissionStage::AwaitingApproval => 0,
                 AdmissionStage::Approved => 1,
                 AdmissionStage::PendingMaterials => 2,
                 AdmissionStage::Complete => 3,
             };
-            eprintln!("PAGED_ADMISSION_RETRY contact={contact} cursor={cursor} phase={phase} received={received:?} sent={sent:?}");
-            assert!((cursor, phase) > previous, "each explicit contact must retain new verified records or finish material delivery");
+            eprintln!(
+                "PAGED_ADMISSION_RETRY contact={contact} cursor={cursor} phase={phase} received={received:?} sent={sent:?}"
+            );
+            assert!(
+                (cursor, phase) > previous,
+                "each explicit contact must retain new verified records or finish material delivery"
+            );
             previous = (cursor, phase);
             if contact == 0 {
                 if staged.as_ref().is_some_and(|saved| !saved.complete) {
-                    assert_eq!(joining.status().applied_count, 0, "a partial prefix never publishes membership");
+                    assert_eq!(
+                        joining.status().applied_count,
+                        0,
+                        "a partial prefix never publishes membership"
+                    );
                 }
                 let binding = staged.as_ref().unwrap().binding;
                 joining.close().await;
                 joining = NativeNetwork::open(&path).await.unwrap();
-                let reopened = joining.store.admission_history_checkpoint().await.unwrap().unwrap();
+                let reopened = joining
+                    .store
+                    .admission_history_checkpoint()
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(reopened.binding, binding);
                 assert_eq!(reopened.records.len(), cursor);
             }
         }
-        assert!(completed, "same precode request must finish after bounded explicit contacts");
+        assert!(
+            completed,
+            "same precode request must finish after bounded explicit contacts"
+        );
         assert_eq!(admin.precode_usage(&code).await.unwrap(), 1);
         let redemptions = admin.precode_redemptions(&code).await.unwrap();
-        assert_eq!(redemptions.len(), 1, "contacts must reuse the original redemption and authorization");
+        assert_eq!(
+            redemptions.len(),
+            1,
+            "contacts must reuse the original redemption and authorization"
+        );
         assert_eq!(redemptions[0].stage, AdmissionStage::Complete);
-        assert_eq!(joining.status().applied_count, crate::management_record::MAX_PAGE_RECORDS as i64 + 2);
-        assert_eq!(joining.store.applied_records().await.unwrap(), admin.store.applied_records().await.unwrap());
+        assert_eq!(
+            joining.status().applied_count,
+            crate::management_record::MAX_PAGE_RECORDS as i64 + 2
+        );
+        assert_eq!(
+            joining.store.applied_records().await.unwrap(),
+            admin.store.applied_records().await.unwrap()
+        );
         provider.close().await;
         joining.close().await;
         let reopened = NativeNetwork::open(&path).await.unwrap();
         assert_eq!(reopened.admission_stage(), AdmissionStage::Complete);
-        assert_eq!(reopened.status().applied_count, admin.status().applied_count);
+        assert_eq!(
+            reopened.status().applied_count,
+            admin.status().applied_count
+        );
         reopened.close().await;
         admin.close().await;
     }

@@ -112,6 +112,7 @@ pub(crate) async fn restore(pool: &SqlitePool, anchor: NetworkAnchor) -> Result<
         )
         .await?;
     }
+    quarantine_dependents(&mut tx).await?;
     // Old held originals can exceed today's limit. Preserve them and permit a
     // ready predecessor; only further blocked growth must respect the budget.
     sqlx::query(
@@ -144,7 +145,18 @@ pub(crate) async fn insert(
         return Ok(false);
     }
     let size = (bytes.len() + body.map_or(0, <[u8]>::len)) as i64;
-    if enqueue(db, header, inserted.last_insert_rowid(), size).await? > 0 {
+    let missing = enqueue(db, header, inserted.last_insert_rowid(), size).await?;
+    let rejected_predecessor: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM management_requirements d
+         JOIN management_records r ON r.id=d.dependency
+         WHERE d.record=? AND r.rejected_reason IS NOT NULL)",
+    )
+    .bind(id.as_bytes().as_slice())
+    .fetch_one(&mut *db)
+    .await?;
+    if rejected_predecessor != 0 {
+        quarantine_dependents(db).await?;
+    } else if missing > 0 {
         let charged = sqlx::query(
             "UPDATE management_pending_budget SET records=records+1,bytes=bytes+?
              WHERE singleton=1 AND records<? AND bytes+?<=?",
@@ -172,8 +184,7 @@ pub(crate) async fn next(pool: &SqlitePool) -> Result<Option<SqliteRow>, StoreEr
     .await?)
 }
 
-/// Quarantine and application both retire their own queue entry. Rejection does
-/// not satisfy dependants: those signed records still lack an applied ancestor.
+/// Application retires its own queue entry.
 pub(crate) async fn retire(db: &mut SqliteConnection, id: &[u8]) -> Result<(), StoreError> {
     sqlx::query(
         "UPDATE management_pending_budget SET
@@ -189,6 +200,35 @@ pub(crate) async fn retire(db: &mut SqliteConnection, id: &[u8]) -> Result<(), S
         .bind(id)
         .execute(db)
         .await?;
+    Ok(())
+}
+
+/// A terminally rejected predecessor cannot satisfy any waiting descendant.
+/// Record the whole affected chain and release its budget in the same transaction.
+pub(crate) async fn quarantine_dependents(db: &mut SqliteConnection) -> Result<(), StoreError> {
+    sqlx::query(
+        "WITH RECURSIVE rejected(id) AS (
+            SELECT id FROM management_records WHERE rejected_reason IS NOT NULL
+            UNION
+            SELECT d.record FROM management_requirements d JOIN rejected r ON d.dependency=r.id
+         )
+         UPDATE management_records SET rejected_reason='rejected predecessor'
+         WHERE applied_order IS NULL AND rejected_reason IS NULL AND id IN (SELECT id FROM rejected)",
+    )
+    .execute(&mut *db)
+    .await?;
+    sqlx::query("DELETE FROM management_requirements WHERE record IN (SELECT id FROM management_records WHERE rejected_reason IS NOT NULL)")
+        .execute(&mut *db).await?;
+    sqlx::query("DELETE FROM management_waiting WHERE record IN (SELECT id FROM management_records WHERE rejected_reason IS NOT NULL)")
+        .execute(&mut *db).await?;
+    sqlx::query(
+        "UPDATE management_pending_budget SET
+         records=(SELECT count(*) FROM management_waiting WHERE missing>0),
+         bytes=(SELECT coalesce(sum(bytes),0) FROM management_waiting WHERE missing>0)
+         WHERE singleton=1",
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 
@@ -220,4 +260,74 @@ pub(crate) async fn applied(db: &mut SqliteConnection, id: &[u8]) -> Result<(), 
         .execute(db)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn terminal_rejection_cascades_and_releases_budget() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE management_records(id TEXT PRIMARY KEY, applied_order INTEGER, rejected_reason TEXT)")
+            .execute(&pool).await.unwrap();
+        initialize(&pool).await.unwrap();
+        sqlx::query("INSERT INTO management_records VALUES ('a',NULL,'invalid'),('b',NULL,NULL),('c',NULL,NULL),('other',NULL,NULL)")
+            .execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO management_requirements VALUES ('b','a'),('c','b'),('other','missing')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO management_waiting VALUES ('b',1,1,10),('c',2,1,20),('other',3,1,30)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        quarantine_dependents(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let rejected: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM management_records WHERE rejected_reason IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let budget: (i64, i64) =
+            sqlx::query_as("SELECT records,bytes FROM management_pending_budget")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rejected, 3);
+        assert_eq!(budget, (1, 30));
+        sqlx::query("INSERT INTO management_records VALUES ('late',NULL,NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO management_requirements VALUES ('late','c')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO management_waiting VALUES ('late',4,1,40)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        quarantine_dependents(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let reason: Option<String> =
+            sqlx::query_scalar("SELECT rejected_reason FROM management_records WHERE id='late'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(reason.as_deref(), Some("rejected predecessor"));
+        let budget: (i64, i64) =
+            sqlx::query_as("SELECT records,bytes FROM management_pending_budget")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(budget, (1, 30));
+    }
 }

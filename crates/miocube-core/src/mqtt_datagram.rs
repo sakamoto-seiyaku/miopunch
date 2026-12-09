@@ -19,11 +19,12 @@ pub struct Qualification {
     connected: bool,
     subscribe_id: Option<u16>,
     ready: bool,
+    retired: bool,
 }
 
 impl Qualification {
     pub fn connack(&mut self, code: u8, session_present: bool) -> io::Result<()> {
-        if self.connected || code != 0 || session_present {
+        if self.retired || self.connected || code != 0 || session_present {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "MQTT CONNACK rejected",
@@ -34,7 +35,7 @@ impl Qualification {
     }
 
     pub fn subscribe(&mut self, packet_id: u16) -> io::Result<()> {
-        if !self.connected || self.subscribe_id.is_some() || packet_id == 0 {
+        if self.retired || !self.connected || self.subscribe_id.is_some() || packet_id == 0 {
             return Err(invalid("unexpected MQTT subscription"));
         }
         self.subscribe_id = Some(packet_id);
@@ -42,7 +43,12 @@ impl Qualification {
     }
 
     pub fn suback(&mut self, packet_id: u16, codes: &[u8]) -> io::Result<()> {
-        if !self.connected || self.ready || Some(packet_id) != self.subscribe_id || codes != [0] {
+        if self.retired
+            || !self.connected
+            || self.ready
+            || Some(packet_id) != self.subscribe_id
+            || codes != [0]
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "MQTT subscription rejected or unmatched SUBACK",
@@ -59,6 +65,7 @@ impl Qualification {
         self.ready
     }
     pub fn retire(&mut self) {
+        self.retired = true;
         self.ready = false;
     }
 }
@@ -220,7 +227,31 @@ fn invalid(message: &'static str) -> io::Error {
 
 #[cfg(test)]
 mod datagram_facility_tests {
-    use crate::mqtt_datagram::{MqttFacility, decode_datagram, encode_datagram};
+    use crate::mqtt_datagram::{MqttFacility, Qualification, decode_datagram, encode_datagram};
+
+    #[test]
+    fn retired_qualification_cannot_be_restored_by_late_acknowledgements() {
+        let mut qualification = Qualification::default();
+        qualification.connack(0, false).unwrap();
+        qualification.subscribe(7).unwrap();
+        qualification.retire();
+        assert!(qualification.suback(7, &[0]).is_err());
+        assert!(!qualification.ready());
+
+        let mut ready = Qualification::default();
+        ready.connack(0, false).unwrap();
+        ready.subscribe(8).unwrap();
+        ready.suback(8, &[0]).unwrap();
+        assert!(ready.ready());
+        ready.retire();
+        assert!(ready.suback(8, &[0]).is_err());
+        assert!(!ready.ready());
+
+        let mut early = Qualification::default();
+        early.retire();
+        assert!(early.connack(0, false).is_err());
+        assert!(early.subscribe(9).is_err());
+    }
 
     #[test]
     fn disabling_either_trusted_entry_disables_the_logical_facility() {
@@ -249,8 +280,10 @@ mod datagram_facility_tests {
         assert!(encode_datagram(source, &[0; 2049]).is_err());
         assert!(decode_datagram(b"MIO1").is_err());
         assert!(
-            decode_datagram(b"MIO2\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07abc")
-                .is_err()
+            decode_datagram(
+                b"MIO2\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07abc"
+            )
+            .is_err()
         );
     }
 }

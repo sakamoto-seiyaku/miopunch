@@ -77,7 +77,9 @@ impl BrowserGate {
         ))
     }
 
-    pub(in crate::network) async fn snapshot(&self) -> Result<(SavedNode, NodeVersion<'_>), JsValue> {
+    pub(in crate::network) async fn snapshot(
+        &self,
+    ) -> Result<(SavedNode, NodeVersion<'_>), JsValue> {
         let _writer = self.2.lock().await;
         let (saved, version) = self.read_version().await?;
         Ok((*saved, version))
@@ -90,7 +92,9 @@ impl BrowserGate {
         Ok(self.read_version().await?.0)
     }
 
-    pub(in crate::network) async fn write_node(&self) -> Result<(SavedNode, NodeWrite<'_>), JsValue> {
+    pub(in crate::network) async fn write_node(
+        &self,
+    ) -> Result<(SavedNode, NodeWrite<'_>), JsValue> {
         let guard = self.2.lock().await;
         let (saved, version) = self.read_version().await?;
         Ok((
@@ -162,18 +166,27 @@ impl BrowserGate {
                 let (saved, mut write) = gate.write_node().await?;
                 let anchor = saved.invitation()?.anchor;
                 let id = crate::management_auth::decode_complete(&header, body.as_deref(), anchor)
-                    .map_err(error)?.hash();
+                    .map_err(error)?
+                    .hash();
                 let next = saved.merge_records(vec![(header, body)])?;
                 if next.records.len() != saved.records.len() || next.pending != saved.pending {
                     write.version.persist_replica(&saved, &next).await?;
                 }
-                if !next.records.verified(anchor).map_err(error)?.contains_operation(id)
-                    && !next.pending.iter().any(|record| Hash::digest(&record.0) == id)
+                if !next
+                    .records
+                    .verified(anchor)
+                    .map_err(error)?
+                    .contains_operation(id)
+                    && !next
+                        .pending
+                        .iter()
+                        .any(|record| Hash::digest(&record.0) == id)
                 {
                     return Err(error("management record rejected by causal authorization"));
                 }
                 Ok(id)
-            }.await;
+            }
+            .await;
             let _ = done.send(commit);
         });
         result.await.map_err(error)?
@@ -181,7 +194,8 @@ impl BrowserGate {
 }
 
 impl NodeVersion<'_> {
-    // An IndexedDB abort must leave all runtime observers on the old state.
+    // Once IndexedDB starts, await settlement and publish under the same
+    // writer guard. Callers must bound the wire phase, not this commit.
     async fn persist(
         &mut self,
         next: &SavedNode,
@@ -189,7 +203,13 @@ impl NodeVersion<'_> {
         receipt: Option<&str>,
         retire: Option<&Rc<files::BrowserFiles>>,
     ) -> Result<(), JsValue> {
-        let file_network = retire.map(|_| next.invitation().map(|invitation| invitation.anchor.genesis)).transpose()?;
+        let file_network = retire
+            .map(|_| {
+                next.invitation()
+                    .map(|invitation| invitation.anchor.genesis)
+            })
+            .transpose()?;
+        let other_state_bytes = next.other_state_bytes(raw.len());
         let previous = JsValue::from_str(&self.previous);
         if let Some(receipt) = receipt {
             save_with_receipt(self.lease, previous, raw.clone(), receipt).await?;
@@ -199,32 +219,42 @@ impl NodeVersion<'_> {
         if let Some((files, network)) = retire.zip(file_network) {
             files.reset_for_network(network);
         }
-        self.other_state_bytes = next.other_state_bytes(raw.len());
+        self.other_state_bytes = other_state_bytes;
         self.previous = raw.into();
         self.version_is_snapshot = true;
-        self.gate.install_version(next, self.previous.clone(), self.other_state_bytes, true);
+        self.gate
+            .install_version(next, self.previous.clone(), self.other_state_bytes, true);
         Ok(())
     }
 
-    async fn persist_replica(&mut self, previous: &SavedNode, next: &SavedNode) -> Result<(), JsValue> {
+    async fn persist_replica(
+        &mut self,
+        previous: &SavedNode,
+        next: &SavedNode,
+    ) -> Result<(), JsValue> {
         // Originals were settled against the previous validated node. Prepare
         // its changed permission projection before committing; unrelated saved
         // journals and already checked pending originals are unchanged.
         next.service_access()?;
         let previous_pending = serde_json::to_string(&previous.pending).map_err(error)?;
         let pending = serde_json::to_string(&next.pending).map_err(error)?;
-        let added = next.records.delta_json(previous.records.len()).map_err(error)?;
+        let added = next
+            .records
+            .delta_json(previous.records.len())
+            .map_err(error)?;
         let additions = next.records.len() - previous.records.len();
         // Record tuple bytes are exempt from the existing other-state budget;
         // the array delimiters and bounded pending set keep their exact sizes.
         let commas = additions.saturating_sub(usize::from(previous.records.is_empty()));
-        let other_state_bytes = self.other_state_bytes - previous_pending.len() + pending.len() + commas;
+        let other_state_bytes =
+            self.other_state_bytes - previous_pending.len() + pending.len() + commas;
         SavedNode::check_other_state_size(other_state_bytes)?;
         let version = save_replica(self.lease, &self.previous, &added, &pending).await?;
         self.previous = version.into();
         self.other_state_bytes = other_state_bytes;
         self.version_is_snapshot = false;
-        self.gate.install_version(next, self.previous.clone(), other_state_bytes, false);
+        self.gate
+            .install_version(next, self.previous.clone(), other_state_bytes, false);
         Ok(())
     }
 
@@ -304,7 +334,10 @@ fn encode_saved(next: &SavedNode) -> Result<String, JsValue> {
 impl SavedNode {
     /// Applied signed history can span many exchange pages. Keep the previous
     /// local limit on the rest of the snapshot, including unresolved records.
-    pub(in crate::network) fn check_snapshot_size(&self, serialized_len: usize) -> Result<(), JsValue> {
+    pub(in crate::network) fn check_snapshot_size(
+        &self,
+        serialized_len: usize,
+    ) -> Result<(), JsValue> {
         const OTHER_STATE_LIMIT: usize = 80 * 1024 * 1024;
         if serialized_len <= OTHER_STATE_LIMIT {
             return Ok(());

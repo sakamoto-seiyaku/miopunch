@@ -61,6 +61,27 @@ pub struct ExecutionTrace {
     pub rejected_receipts: usize,
 }
 
+impl ExecutionTrace {
+    fn record_send(
+        &mut self,
+        target: SocketAddr,
+        local_socket_id: LocalSocketId,
+        response: bool,
+        degraded: bool,
+    ) -> bool {
+        let first = self.probes == 0 && self.responses == 0;
+        self.ttl_degraded += usize::from(degraded);
+        if response {
+            self.responses += 1;
+        } else {
+            self.probes += 1;
+            self.targets.push(target);
+            self.local_sockets.push(local_socket_id);
+        }
+        first
+    }
+}
+
 /// One legacy random-send call's port uniqueness and ten-draw limit.
 /// The draw receives the exact exclusive-upper-bound legacy interval.
 #[derive(Debug, Default)]
@@ -202,38 +223,29 @@ impl PhaseSession<'_> {
             {
                 pending.completed = true;
                 self.trace.lock().expect("NAT execution trace").send_errors += 1;
-                println!(
-                    "LEGACY_DATAGRAM_ERROR target={target} ttl={ttl} response={} local_socket_id={} reason={error}",
-                    packet[0] == 1,
-                    sender.local_socket_id().get()
+                tracing::debug!(
+                    %target, ttl, response = packet[0] == 1,
+                    local_socket_id = sender.local_socket_id().get(), %error,
+                    "NAT datagram send failed"
                 );
                 return Ok(());
             }
             Err(error) => return Err(error),
         };
-        let mut trace = self.trace.lock().expect("NAT execution trace");
-        let first = trace.probes == 0 && trace.responses == 0;
-        trace.ttl_degraded += usize::from(degraded);
-        if packet[0] == 1 {
-            trace.responses += 1;
-        } else {
-            trace.probes += 1;
-            trace.targets.push(target);
-            trace.local_sockets.push(sender.local_socket_id());
-        }
+        let response = packet[0] == 1;
+        let local_socket_id = sender.local_socket_id();
+        let first = {
+            let mut trace = self.trace.lock().expect("NAT execution trace");
+            trace.record_send(target, local_socket_id, response, degraded)
+        };
         if first {
-            (self.event)(
-                PhaseEvent::FirstSend {
-                    response: packet[0] == 1,
-                },
-                self.started.elapsed(),
-            );
+            (self.event)(PhaseEvent::FirstSend { response }, self.started.elapsed());
         }
-        println!(
-            "LEGACY_DATAGRAM target={target} ttl={ttl} response={} degraded={degraded} local_socket_id={} elapsed_ms={}",
-            packet[0] == 1,
-            sender.local_socket_id().get(),
-            self.started.elapsed().as_millis()
+        tracing::debug!(
+            %target, ttl, response, degraded,
+            local_socket_id = local_socket_id.get(),
+            elapsed_ms = self.started.elapsed().as_millis() as u64,
+            "NAT datagram sent"
         );
         Ok(())
     }
@@ -242,10 +254,7 @@ impl PhaseSession<'_> {
             .lock()
             .expect("NAT execution trace")
             .rejected_receipts += 1;
-        println!(
-            "LEGACY_RECEIPT_REJECT reason={reason} local_socket_id={}",
-            id.get()
-        );
+        tracing::debug!(reason, local_socket_id = id.get(), "NAT receipt rejected");
     }
     fn accepts_response(&self, payload: &[u8], id: LocalSocketId) -> bool {
         let nonce: [u8; 16] = payload[1..17].try_into().expect("authenticated nonce");
@@ -349,7 +358,11 @@ async fn receive(
                     let at = Instant::now();
                     (session.event)(PhaseEvent::FirstMatch { winner: &winner, at }, at.duration_since(session.started));
                 }
-                println!("LEGACY_RECEIPT remote={} response={response} local_socket_id={} elapsed_ms={}", packet.remote, packet.local_socket_id.get(), session.started.elapsed().as_millis());
+                tracing::debug!(
+                    remote = %packet.remote, response, local_socket_id = packet.local_socket_id.get(),
+                    elapsed_ms = session.started.elapsed().as_millis() as u64,
+                    "NAT receipt matched"
+                );
                 if response { return Ok(winner); }
                 let Some(sender) = senders.iter().find(|s| s.local_socket_id() == packet.local_socket_id) else { continue; };
                 let sender = sender.with_source_ip(packet.local_addr.ip())?;
@@ -428,7 +441,7 @@ pub async fn run(
     // Explicit experiment on an isolated endpoint. The driver also checks all
     // UDP traffic in the capture, including the endpoint's native probes.
     if plan.behavior.role == Role::Receiver && run.receiver_wait {
-        println!("LEGACY_EXPERIMENT receiver_wait=true");
+        tracing::debug!(receiver_wait = true, "NAT receiver wait experiment");
         return recv.await;
     }
     // A filtering NAT still receives the scheduled probes after this wait.
@@ -479,5 +492,25 @@ pub async fn run(
             result = &mut probe => { result?; unreachable!() }
             result = random.next(), if !random.is_empty() => { result.expect("active random probe")?; }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_send_is_reported_once_and_only_requests_record_destinations() {
+        let mut trace = ExecutionTrace::default();
+        let target = "127.0.0.1:1234".parse().unwrap();
+        let socket = LocalSocketId::PRIMARY;
+        assert!(trace.record_send(target, socket, true, false));
+        assert!(!trace.record_send(target, socket, false, true));
+        assert_eq!(
+            (trace.probes, trace.responses, trace.ttl_degraded),
+            (1, 1, 1)
+        );
+        assert_eq!(trace.targets, [target]);
+        assert_eq!(trace.local_sockets, [socket]);
     }
 }

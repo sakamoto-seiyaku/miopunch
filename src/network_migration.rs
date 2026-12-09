@@ -147,6 +147,7 @@ pub struct NetworkMigration {
     target: NativeNetwork,
     directory: PathBuf,
     switched: bool,
+    switch_unknown: bool,
     exited: bool,
     validated: bool,
     cancelling: bool,
@@ -241,6 +242,7 @@ impl NetworkMigration {
             target,
             directory,
             switched,
+            switch_unknown: false,
             exited,
             validated,
             cancelling,
@@ -251,7 +253,10 @@ impl NetworkMigration {
     }
 
     fn apply_restrictions(&self) {
-        if self.switched {
+        if self.switch_unknown {
+            self.source.gate.restrict_lifecycle(Some(BTreeSet::new()));
+            self.target.gate.restrict_lifecycle(Some(BTreeSet::new()));
+        } else if self.switched {
             self.source.gate.restrict_lifecycle(Some(BTreeSet::new()));
             self.target.gate.restrict_lifecycle(None);
         } else if self.cancelling {
@@ -322,7 +327,7 @@ impl NetworkMigration {
     }
 
     fn preparing(&self) -> Result<(), MigrationError> {
-        if self.switched || self.cancelling {
+        if self.switched || self.switch_unknown || self.cancelling {
             Err(MigrationError::Stage)
         } else {
             Ok(())
@@ -437,6 +442,21 @@ impl NetworkMigration {
         Ok(())
     }
     pub async fn switch(&mut self, session: &mut ManagementSession) -> Result<(), MigrationError> {
+        if self.switch_unknown {
+            match marker(&self.directory, SWITCHED)? {
+                true => {
+                    self.switch_unknown = false;
+                    self.switched = true;
+                    self.apply_restrictions();
+                    return Ok(());
+                }
+                false => {
+                    self.switch_unknown = false;
+                    self.source.gate.restrict_lifecycle(None);
+                    self.apply_restrictions();
+                }
+            }
+        }
         if self.switched {
             return Ok(());
         }
@@ -460,12 +480,18 @@ impl NetworkMigration {
         // Publication may succeed before directory flushing reports an error.
         // Honor a possibly committed switch in this process too; never keep
         // serving the source while restart would select the destination.
-        if published.is_err() {
-            if marker(&self.directory, SWITCHED).unwrap_or(true) {
-                self.switched = true;
-                self.apply_restrictions();
+        if let Err(error) = published {
+            match marker(&self.directory, SWITCHED) {
+                Ok(true) => self.switched = true,
+                Ok(false) => {}
+                Err(read_error) => {
+                    self.switch_unknown = true;
+                    self.apply_restrictions();
+                    return Err(read_error.into());
+                }
             }
-            return Err(published.unwrap_err().into());
+            self.apply_restrictions();
+            return Err(error.into());
         }
         #[cfg(feature = "replica-test-hooks")]
         self.source
@@ -515,7 +541,7 @@ impl NetworkMigration {
         &mut self,
         credential: Option<GenesisCredential>,
     ) -> Result<(), MigrationError> {
-        if self.switched {
+        if self.switched || self.switch_unknown {
             return Err(MigrationError::Stage);
         }
         if self.cancelled {
@@ -613,4 +639,29 @@ fn publish(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), NodeError> 
     result?;
     sync_directory(directory)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switch_marker_distinguishes_absence_commit_and_read_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(SWITCHED);
+        assert!(!marker(directory.path(), SWITCHED).unwrap());
+        std::fs::write(&path, b"1").unwrap();
+        assert!(marker(directory.path(), SWITCHED).unwrap());
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(matches!(
+            marker(directory.path(), SWITCHED),
+            Err(NodeError::InvalidData)
+        ));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            marker(directory.path(), SWITCHED),
+            Err(NodeError::Io(_))
+        ));
+    }
 }

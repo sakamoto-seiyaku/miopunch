@@ -36,9 +36,7 @@ use super::{
         decode_audio_frame, decode_button, decode_cursor_update, decode_input_packet,
         encode_input_packet, encode_release_input, priority_egress_channel,
     },
-    ipc::{
-        BinaryChannelKind, ControlMessage, FrameReader, IpcError, IpcFrame, WRITE_TIMEOUT,
-    },
+    ipc::{BinaryChannelKind, ControlMessage, FrameReader, IpcError, IpcFrame, WRITE_TIMEOUT},
     leases::LeaseRegistry,
 };
 use crate::{
@@ -205,13 +203,21 @@ async fn pump_reliable_controls(
 ) {
     loop {
         if let Ok(topology) = displays_rx.try_recv() {
-            if controls_tx.send(HostControlItem::Displays(topology)).await.is_err() {
+            if controls_tx
+                .send(HostControlItem::Displays(topology))
+                .await
+                .is_err()
+            {
                 break;
             }
             continue;
         }
         if let Some(cursor) = cursor_slot.take() {
-            if controls_tx.send(HostControlItem::Cursor(cursor)).await.is_err() {
+            if controls_tx
+                .send(HostControlItem::Cursor(cursor))
+                .await
+                .is_err()
+            {
                 break;
             }
             continue;
@@ -220,7 +226,11 @@ async fn pump_reliable_controls(
         tokio::pin!(notified);
         notified.as_mut().enable();
         if let Some(cursor) = cursor_slot.take() {
-            if controls_tx.send(HostControlItem::Cursor(cursor)).await.is_err() {
+            if controls_tx
+                .send(HostControlItem::Cursor(cursor))
+                .await
+                .is_err()
+            {
                 break;
             }
             continue;
@@ -288,6 +298,7 @@ impl Default for AgentDesktopInputState {
 impl AgentDesktopInputState {
     fn reset_on_disconnect(&self) {
         self.interactive.store(false, Ordering::Release);
+        *self.monitors.lock().unwrap_or_else(|e| e.into_inner()) = Arc::from([]);
         self.focus_generation.fetch_add(1, Ordering::AcqRel);
         *self.held.lock().unwrap() = (Instant::now(), HeldInput::default());
         if let Some((_, stop)) = self.active_route.lock().unwrap().take() {
@@ -389,6 +400,7 @@ fn clamp_point_to_monitors(before: Point, delta: Point, monitors: &[Rect]) -> Po
 pub struct AgentBridgeHub {
     next_stream_id: AtomicU64,
     active_agent: Mutex<ActiveAgentState>,
+    agent_lifecycle: Mutex<()>,
     agent_state_tx: watch::Sender<Option<(u64, u32)>>,
     active_stream: Mutex<Option<ActiveStreamBridge>>,
     desktop_input: Arc<AgentDesktopInputState>,
@@ -407,6 +419,7 @@ impl AgentBridgeHub {
         Arc::new(Self {
             next_stream_id: AtomicU64::new(1),
             active_agent: Mutex::new(ActiveAgentState::default()),
+            agent_lifecycle: Mutex::new(()),
             agent_state_tx,
             active_stream: Mutex::new(None),
             desktop_input: Arc::new(AgentDesktopInputState::default()),
@@ -425,7 +438,10 @@ impl AgentBridgeHub {
     /// (defaulting to `true` when unset) and remembers `data_dir` so future
     /// stream starts pick up persisted preference updates.
     pub fn load_host_mute_pref_from_data_dir(&self, data_dir: &std::path::Path) -> bool {
-        let _guard = self.host_mute_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .host_mute_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *self.data_dir.lock().unwrap() = Some(data_dir.to_path_buf());
         let enabled = ViewerPrefsStore::open(data_dir.to_path_buf())
             .current()
@@ -443,7 +459,10 @@ impl AgentBridgeHub {
     /// live to any attached Session N Desktop Agent. Serialized behind
     /// `host_mute_lock` so concurrent updates cannot reorder disk vs live state.
     pub fn save_host_mute_pref(&self, data_dir: &std::path::Path, enabled: bool) -> io::Result<()> {
-        let _guard = self.host_mute_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .host_mute_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *self.data_dir.lock().unwrap() = Some(data_dir.to_path_buf());
         let store = ViewerPrefsStore::open(data_dir.to_path_buf());
         store.update(|prefs| prefs.host_mute_enabled = enabled)?;
@@ -461,7 +480,10 @@ impl AgentBridgeHub {
     }
 
     fn publish_initial_host_mute(&self, egress: &PriorityEgressTx) {
-        let _guard = self.host_mute_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .host_mute_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let host_mute_enabled = self.current_host_mute_enabled_locked();
         egress.send_p0_control(ControlMessage::StreamHostMuteChanged { host_mute_enabled });
     }
@@ -472,7 +494,10 @@ impl AgentBridgeHub {
         stream_id: u64,
         settings: StreamSettings,
     ) -> bool {
-        let _guard = self.host_mute_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .host_mute_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let host_mute_enabled = self.current_host_mute_enabled_locked();
         egress.send_p0_control(ControlMessage::StreamStart {
             stream_id,
@@ -532,7 +557,10 @@ impl AgentBridgeHub {
 
     /// Attaches an observer receiving decoded captured desktop input events
     /// from the Agent (used in cross-platform integration tests).
-    pub(crate) fn set_captured_event_observer(&self, tx: mpsc::UnboundedSender<AgentCapturedEvent>) {
+    pub(crate) fn set_captured_event_observer(
+        &self,
+        tx: mpsc::UnboundedSender<AgentCapturedEvent>,
+    ) {
         *self.desktop_input.captured_observer.lock().unwrap() = Some(tx);
     }
 
@@ -595,15 +623,6 @@ impl AgentBridgeHub {
             .map(|agent| (agent.generation, agent.egress.clone()))
     }
 
-    fn is_current_generation(&self, generation: u64) -> bool {
-        self.active_agent
-            .lock()
-            .unwrap()
-            .current
-            .as_ref()
-            .is_some_and(|agent| agent.generation == generation)
-    }
-
     /// Runs the full-duplex Service-side bridge loop for one already-handshaked
     /// Desktop Agent transport (`generation`, `session_id`) until disconnect or
     /// cancellation.
@@ -648,44 +667,42 @@ impl AgentBridgeHub {
         let (egress_tx, egress_rx) = priority_egress_channel();
         let link_cancel = shutdown.child_token();
 
-        // Enforce strict monotonic generation ownership: reject any obsolete
-        // generation (`<= highest_generation`) without disturbing the current Agent.
-        let replaced = {
-            let mut state = self.active_agent.lock().unwrap();
-            if generation <= state.highest_generation {
-                return Err(IpcError::ProtocolViolation(format!(
-                    "rejecting obsolete Desktop Agent generation={generation} (highest attached={})",
-                    state.highest_generation
-                )));
-            }
-            state.highest_generation = generation;
-            state.current.replace(ActiveAgentHandle {
-                generation,
-                egress: egress_tx.clone(),
-                cancel: link_cancel.clone(),
-            })
-        };
-        if let Some(prev) = replaced {
-            prev.egress.close();
-            prev.cancel.cancel();
-            self.fail_stream_for_generation(
-                prev.generation,
-                "Desktop Agent replaced by newer generation",
-            );
-            self.desktop_input.reset_on_disconnect();
-        }
-        // Publish new active agent only AFTER resetting previous generation state,
-        // and only if `generation` is still the active generation.
+        // Serialize generation transitions and disconnect callbacks. Frame state
+        // changes hold active_agent, so an older reader cannot write after replacement.
         {
-            let state = self.active_agent.lock().unwrap();
-            if state
-                .current
-                .as_ref()
-                .is_some_and(|h| h.generation == generation)
-            {
-                let _ = self
-                    .agent_state_tx
+            let _lifecycle = self
+                .agent_lifecycle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let replaced = {
+                let mut state = self.active_agent.lock().unwrap_or_else(|e| e.into_inner());
+                if generation <= state.highest_generation {
+                    return Err(IpcError::ProtocolViolation(format!(
+                        "rejecting obsolete Desktop Agent generation={generation} (highest attached={})",
+                        state.highest_generation
+                    )));
+                }
+                let previous = state.current.take();
+                if previous.is_some() {
+                    self.desktop_input.reset_on_disconnect();
+                }
+                state.highest_generation = generation;
+                state.current = Some(ActiveAgentHandle {
+                    generation,
+                    egress: egress_tx.clone(),
+                    cancel: link_cancel.clone(),
+                });
+                self.agent_state_tx
                     .send_replace(Some((generation, session_id)));
+                previous
+            };
+            if let Some(prev) = replaced {
+                prev.egress.close();
+                prev.cancel.cancel();
+                self.fail_stream_for_generation(
+                    prev.generation,
+                    "Desktop Agent replaced by newer generation",
+                );
             }
         }
 
@@ -754,7 +771,12 @@ impl AgentBridgeHub {
         egress: &PriorityEgressTx,
         frame: IpcFrame,
     ) -> bool {
-        if !self.is_current_generation(generation) {
+        let state = self.active_agent.lock().unwrap_or_else(|e| e.into_inner());
+        if !state
+            .current
+            .as_ref()
+            .is_some_and(|agent| agent.generation == generation)
+        {
             return false;
         }
         match frame {
@@ -933,7 +955,12 @@ impl AgentBridgeHub {
                     }
                 }
                 ControlMessage::Shutdown { reason } => {
-                    info!(generation, session_id, ?reason, "Desktop Agent sent Shutdown");
+                    info!(
+                        generation,
+                        session_id,
+                        ?reason,
+                        "Desktop Agent sent Shutdown"
+                    );
                     return true;
                 }
                 other => {
@@ -955,10 +982,8 @@ impl AgentBridgeHub {
                         {
                             match stream.video_reassembler.push(&bin.payload) {
                                 Ok(Some(video)) if video.stream_id == stream.stream_id => {
-                                    let is_reconf_delivery = stream
-                                        .pending_reconfigure
-                                        .as_ref()
-                                        .is_some_and(|reconf| {
+                                    let is_reconf_delivery =
+                                        stream.pending_reconfigure.as_ref().is_some_and(|reconf| {
                                             video.frame.random_access
                                                 && video.reconfig_epoch >= reconf.reconfigure_epoch
                                         });
@@ -1043,20 +1068,22 @@ impl AgentBridgeHub {
                         delta,
                         left_held,
                     }) => {
-                        self.desktop_input.push_captured(AgentCapturedEvent::Motion {
-                            cursor,
-                            delta,
-                            left_held,
-                        });
+                        self.desktop_input
+                            .push_captured(AgentCapturedEvent::Motion {
+                                cursor,
+                                delta,
+                                left_held,
+                            });
                     }
                     Ok(AgentInputPacket::DesktopCapturedEvent {
                         generation: focus_gen,
                         input,
                     }) => {
-                        self.desktop_input.push_captured(AgentCapturedEvent::Routed {
-                            generation: focus_gen,
-                            input,
-                        });
+                        self.desktop_input
+                            .push_captured(AgentCapturedEvent::Routed {
+                                generation: focus_gen,
+                                input,
+                            });
                     }
                     Ok(other) => {
                         warn!(
@@ -1074,7 +1101,11 @@ impl AgentBridgeHub {
                     }
                 },
                 other => {
-                    warn!(generation, ?other, "ignoring unsupported binary channel from Agent");
+                    warn!(
+                        generation,
+                        ?other,
+                        "ignoring unsupported binary channel from Agent"
+                    );
                 }
             },
         }
@@ -1098,16 +1129,20 @@ impl AgentBridgeHub {
     }
 
     fn cleanup_generation(&self, generation: u64) {
+        let _lifecycle = self
+            .agent_lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let was_current = {
             let mut state = self.active_agent.lock().unwrap();
             if state
                 .current
                 .as_ref()
-                .is_some_and(|a| a.generation == generation)
+                .is_some_and(|agent| agent.generation == generation)
             {
                 state.current.take();
                 self.desktop_input.reset_on_disconnect();
-                let _ = self.agent_state_tx.send_replace(None);
+                self.agent_state_tx.send_replace(None);
                 true
             } else {
                 false
@@ -1160,10 +1195,12 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
             let (ready_tx, ready_rx) = oneshot::channel();
             let (frames_tx, frames_rx) =
                 mpsc::channel::<io::Result<HostStreamItem>>(STREAM_FRAME_BUFFER);
-            let (controls_tx, controls_rx) = mpsc::channel::<HostControlItem>(STREAM_CONTROL_BUFFER);
+            let (controls_tx, controls_rx) =
+                mpsc::channel::<HostControlItem>(STREAM_CONTROL_BUFFER);
             let (displays_tx, displays_rx) = mpsc::unbounded_channel::<DisplayTopology>();
             let cursor_slot = CoalescedCursorSlot::new();
-            let (audio_frame_tx, mut audio_frame_rx) = mpsc::channel::<AudioFrame>(STREAM_AUDIO_BUFFER);
+            let (audio_frame_tx, mut audio_frame_rx) =
+                mpsc::channel::<AudioFrame>(STREAM_AUDIO_BUFFER);
             let (audio_control_tx, mut audio_control_rx) =
                 mpsc::unbounded_channel::<AgentAudioControl>();
             let bridge_cancel = session.cancellation().child_token();
@@ -1561,7 +1598,11 @@ impl DesktopHost for AgentDesktopHost {
                 "Windows Desktop Agent is not connected",
             ));
         };
-        let focus_generation = self.hub.desktop_input.focus_generation.load(Ordering::Acquire);
+        let focus_generation = self
+            .hub
+            .desktop_input
+            .focus_generation
+            .load(Ordering::Acquire);
         let motion_seq = self.hub.desktop_input.predict_place(point);
         if !egress.send_p1_reliable(IpcFrame::Control(ControlMessage::DesktopInputPlace {
             focus_generation,
@@ -1583,7 +1624,11 @@ impl DesktopHost for AgentDesktopHost {
                 "Windows Desktop Agent is not connected",
             ));
         };
-        let focus_generation = self.hub.desktop_input.focus_generation.load(Ordering::Acquire);
+        let focus_generation = self
+            .hub
+            .desktop_input
+            .focus_generation
+            .load(Ordering::Acquire);
         let motion_seq = match input {
             Input::Motion(delta) => self.hub.desktop_input.predict_motion(delta),
             _ => 0,
@@ -1616,7 +1661,11 @@ impl DesktopHost for AgentDesktopHost {
         let Some(kind) = encode_release_input(input) else {
             return;
         };
-        let focus_generation = self.hub.desktop_input.focus_generation.load(Ordering::Acquire);
+        let focus_generation = self
+            .hub
+            .desktop_input
+            .focus_generation
+            .load(Ordering::Acquire);
         if let Some(egress) = self.hub.active_egress() {
             // P0 control priority: key/button release overtakes queued input/media.
             egress.send_p0_control(ControlMessage::DesktopInputRelease {
@@ -1928,7 +1977,9 @@ impl ServiceClientCoordinator {
                     }
                 }
                 Err(shared) => {
-                    warn!("Session 0 NativeClient still had an active strong reference during SCM STOP");
+                    warn!(
+                        "Session 0 NativeClient still had an active strong reference during SCM STOP"
+                    );
                     shared.runtime().desktop_input.close().await;
                 }
             }
@@ -2100,7 +2151,9 @@ impl AgentBridgeHub {
         let ready = tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "StreamReady timeout"))?
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Agent dropped before ready"))??;
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "Agent dropped before ready")
+            })??;
 
         tokio::spawn(pump_reliable_controls(
             displays_rx,
@@ -2160,5 +2213,54 @@ impl AgentBridgeHub {
                 prev.cancel.cancel();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod generation_state_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn stale_frames_and_disconnects_cannot_replace_current_desktop_state() {
+        let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+            (CtrlAltDelOutcome::Unavailable, None)
+        })));
+        let (egress, _receiver) = priority_egress_channel();
+        {
+            let mut active = hub.active_agent.lock().unwrap();
+            active.highest_generation = 2;
+            active.current = Some(ActiveAgentHandle {
+                generation: 2,
+                egress: egress.clone(),
+                cancel: CancellationToken::new(),
+            });
+        }
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let callback_count = Arc::clone(&callbacks);
+        hub.set_on_agent_disconnect(Arc::new(move || {
+            callback_count.fetch_add(1, Ordering::SeqCst);
+        }));
+        let monitor = Rect::new(0, 0, 100, 100);
+        let snapshot = |monitors| {
+            IpcFrame::Control(ControlMessage::DesktopInputSnapshot {
+                interactive: true,
+                monitors,
+                cursor: Point::new(5, 6),
+            })
+        };
+        assert!(!hub.handle_agent_frame(2, 1, &egress, snapshot(vec![monitor])));
+        assert!(!hub.handle_agent_frame(1, 1, &egress, snapshot(Vec::new())));
+        hub.cleanup_generation(1);
+        assert_eq!(
+            hub.desktop_input.monitors.lock().unwrap().as_ref(),
+            &[monitor]
+        );
+        assert!(hub.desktop_input.interactive.load(Ordering::Acquire));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        hub.cleanup_generation(2);
+        assert!(hub.desktop_input.monitors.lock().unwrap().is_empty());
+        assert!(!hub.desktop_input.interactive.load(Ordering::Acquire));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 1);
     }
 }

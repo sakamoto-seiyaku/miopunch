@@ -609,6 +609,13 @@ impl Connection {
         }
     }
 
+    /// Assign both halves of a bidirectional stream to the dedicated member control pool.
+    #[doc(hidden)]
+    pub fn mark_member_control(&mut self, id: StreamId) -> Result<(), ClosedStream> {
+        self.streams
+            .mark_member_control(id, &mut self.spaces[SpaceId::Data].pending)
+    }
+
     /// Opens a new path only if no path on the same network path currently exists.
     ///
     /// Returns `(path_id, true)` if the path already existed, or `(path_id, false)`
@@ -3191,21 +3198,23 @@ impl Connection {
                     && info.ack_eliciting
                     && info.path_generation == path_data.generation()
                 {
-                    if ingress == Some((path, path_data.network_path)) {
-                        let largest = path_data
-                            .same_path_acked
-                            .map_or(packet, |(pn, _)| pn.max(packet));
-                        path_data.same_path_acked = Some((largest, now));
-                    }
                     path_data.ack_pending_since = Some(now);
-                    if path_data
-                        .acknowledgment
-                        .is_none_or(|ack| ack.sent_at <= info.time_sent)
-                    {
-                        path_data.acknowledgment = Some(PathAcknowledgment {
-                            sent_at: info.time_sent,
-                            received_at: now,
-                        });
+                    if info.local_binding_epoch == path_data.local_binding_epoch {
+                        if ingress == Some((path, path_data.network_path)) {
+                            let largest = path_data
+                                .same_path_acked
+                                .map_or(packet, |(pn, _)| pn.max(packet));
+                            path_data.same_path_acked = Some((largest, now));
+                        }
+                        if path_data
+                            .acknowledgment
+                            .is_none_or(|ack| ack.sent_at <= info.time_sent)
+                        {
+                            path_data.acknowledgment = Some(PathAcknowledgment {
+                                sent_at: info.time_sent,
+                                received_at: now,
+                            });
+                        }
                     }
                 }
                 let mtu_updated = path_data.mtud.on_acked(space.kind(), packet, info.size);
@@ -6310,7 +6319,7 @@ impl Connection {
         // yet. In this case we would never have sent on this path yet and would not be able
         // to send a PATH_CHALLENGE either, which is currently a fire-and-forget affair
         // anyway. So don't store such a path either.
-        if !prev_path_data.validated
+        if prev_path_data.validated
             && let Some(cid) = self.remote_cids.get(&path_id).map(CidQueue::active)
         {
             prev_path_data.pending_challenge = true;
@@ -7558,6 +7567,21 @@ impl Connection {
         }
     }
 
+    /// Terminate the connection when the local transport can no longer send packets.
+    #[doc(hidden)]
+    pub fn abort(&mut self, reason: ConnectionError) {
+        if self.state.is_drained() {
+            return;
+        }
+        if self.state.is_closed() {
+            // Preserve a previously recorded close reason.
+            self.close_common();
+            self.state.move_to_drained(None, &mut self.endpoint_events);
+        } else {
+            self.kill(reason);
+        }
+    }
+
     /// Terminate the connection instantly, without sending a close packet
     fn kill(&mut self, reason: ConnectionError) {
         self.close_common();
@@ -8379,6 +8403,102 @@ fn negotiate_max_idle_timeout(x: Option<VarInt>, y: Option<VarInt>) -> Option<Du
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn late_ack_does_not_authorize_a_changed_local_binding() {
+        const PATH: PathId = PathId::ZERO;
+
+        fn send_probe(conn: &mut Connection, now: Instant) -> u64 {
+            let first = conn.start_path_probe(PATH).unwrap();
+            conn.poll_transmit(now, NonZeroUsize::MIN, &mut Vec::new())
+                .unwrap();
+            let space = conn.spaces[SpaceId::Data].for_path(PATH);
+            space
+                .sent_packets
+                .iter_range(first..space.next_packet_number)
+                .filter(|(_, packet)| packet.ack_eliciting)
+                .map(|(pn, _)| pn)
+                .last()
+                .unwrap()
+        }
+
+        fn ack_probe(conn: &mut Connection, now: Instant, pn: u64) {
+            let mut ranges = ArrayRangeSet::new();
+            ranges.insert_one(pn);
+            let ingress = conn.path_data(PATH).network_path;
+            conn.inner_on_ack_received(
+                now,
+                SpaceId::Data,
+                PATH,
+                frame::Ack {
+                    largest: pn,
+                    delay: 0,
+                    ranges,
+                    ecn: None,
+                },
+                Some((PATH, ingress)),
+            )
+            .unwrap();
+        }
+
+        let (now, mut conn) = crate::tests::established_test_connection();
+        let original = Some("192.0.2.1".parse().unwrap());
+        conn.path_data_mut(PATH).set_local_ip(original);
+        conn.require_application_path_ack(|_| true);
+        let step = Duration::from_millis(10);
+        let tuple = conn.path_data(PATH).network_path;
+        assert!(!conn.application_data_allowed(tuple));
+        let pn = send_probe(&mut conn, now + step);
+        ack_probe(&mut conn, now + 2 * step, pn);
+        assert!(conn.application_data_allowed(tuple));
+        let evidence = conn.path_data(PATH).acknowledgment;
+        conn.path_data_mut(PATH).set_local_ip(original);
+        assert_eq!(conn.path_data(PATH).acknowledgment, evidence);
+        assert!(conn.application_data_allowed(tuple));
+
+        let old_pn = send_probe(&mut conn, now + 3 * step);
+        conn.path_data_mut(PATH)
+            .set_local_ip(Some("192.0.2.2".parse().unwrap()));
+        let rebound = conn.path_data(PATH).network_path;
+        assert!(!conn.application_data_allowed(rebound));
+        ack_probe(&mut conn, now + 4 * step, old_pn);
+        assert!(!conn.application_data_allowed(rebound));
+        assert!(conn.path_data(PATH).same_path_acked.is_none());
+
+        let new_pn = send_probe(&mut conn, now + 5 * step);
+        ack_probe(&mut conn, now + 6 * step, new_pn);
+        assert!(conn.application_data_allowed(rebound));
+        assert_eq!(conn.path_data(PATH).same_path_acked.unwrap().0, new_pn);
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn failed_migrations_restore_the_last_validated_path() {
+        let (now, mut conn) = crate::tests::established_test_connection();
+        let id = PathId::ZERO;
+        let original = conn.path_data(id).network_path;
+        assert!(conn.path_data(id).validated);
+        let original_cid = conn.remote_cids[&id].active();
+        for remote in ["192.0.2.1:42000", "192.0.2.2:42000"] {
+            let candidate = FourTuple::from_remote(remote.parse().unwrap());
+            conn.migrate(id, now, candidate, None);
+            assert_eq!(conn.path_data(id).network_path, candidate);
+            assert!(!conn.path_data(id).validated);
+            let (cid, fallback) = conn.paths[&id].prev.as_ref().unwrap();
+            assert_eq!(*cid, original_cid);
+            assert_eq!(fallback.network_path, original);
+            assert!(fallback.validated);
+        }
+
+        let deadline = conn
+            .timer_pending(Timer::PerPath(id, PathTimer::PathValidationFailed))
+            .unwrap();
+        conn.handle_timeout(deadline);
+        assert_eq!(conn.path_data(id).network_path, original);
+        assert!(conn.path_data(id).validated);
+        assert!(conn.paths[&id].prev.is_none());
+    }
 
     #[test]
     fn negotiate_max_idle_timeout_commutative() {

@@ -437,9 +437,15 @@ impl NativeCandidate {
             })
         })
         .with_rollback(move || {
-            let candidate = { state.lock().unwrap().take() };
-            // A retained candidate already moved its physical owners to M.
-            if candidate.is_some() && owns_path {
+            let candidate = {
+                state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take()
+            };
+            // The path ID still belongs to this attempt after local retain;
+            // close it if bilateral commitment does not finish.
+            if owns_path {
                 {
                     let original = rollback_original;
                     for path in original.paths().iter().filter(|path| {
@@ -449,8 +455,10 @@ impl NativeCandidate {
                     }) {
                         let _ = path.close();
                     }
-                    if let TransportAddr::Custom(address) = rollback_route {
-                        tokio::spawn(async move {
+                    if let TransportAddr::Custom(address) = rollback_route
+                        && let Ok(runtime) = tokio::runtime::Handle::try_current()
+                    {
+                        runtime.spawn(async move {
                             let _ = original.retire_control_path(address).await;
                         });
                     }

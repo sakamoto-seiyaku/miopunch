@@ -37,7 +37,7 @@ use n0_future::{
 };
 use n0_watcher::{Watchable, Watcher};
 use tokio_util::sync::CancellationToken;
-use tracing::{Level, debug, event, trace, warn};
+use tracing::{Level, debug, event, trace};
 
 #[cfg(not(wasm_browser))]
 use crate::socket::transports::QadSubmission;

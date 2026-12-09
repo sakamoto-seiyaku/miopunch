@@ -16,6 +16,13 @@ struct Memberships {
 }
 
 impl Ipv6Interfaces {
+    pub(super) fn new(default_joined: bool) -> Self {
+        Self(RwLock::new(Memberships {
+            joined: if default_joined { vec![0] } else { Vec::new() },
+            active: None,
+        }))
+    }
+
     pub(super) fn configure(&self, socket: Option<&UdpSocket>, desired: &[u32]) {
         let mut memberships = self.0.write().unwrap();
         let active = match socket {
@@ -56,6 +63,17 @@ fn reconcile_ipv6_interfaces(
     desired: &[u32],
     mut update: impl FnMut(u32, MembershipChange) -> std::io::Result<()>,
 ) -> Vec<u32> {
+    // Index 0 selects a default link, not a particular interface. Retire
+    // that membership before adding named links, so a later retry with
+    // index 0 cannot remove one of the new memberships instead.
+    if joined.contains(&0) && !desired.contains(&0) {
+        match update(0, MembershipChange::Leave) {
+            Ok(()) => {}
+            Err(error) if membership_already_absent(&error) => {}
+            Err(_) => return Vec::new(),
+        }
+        joined.retain(|&index| index != 0);
+    }
     joined.retain(|index| {
         if desired.contains(index) {
             return true;
@@ -73,8 +91,7 @@ fn reconcile_ipv6_interfaces(
         if !joined.contains(&index) {
             match update(index, MembershipChange::Join) {
                 Ok(()) => joined.push(index),
-                // The socket may already hold this membership through its
-                // initial default-interface join (index 0).
+                // The socket already holds this membership.
                 Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => joined.push(index),
                 Err(error) => {
                     // When membership capacity is full, a newly active interface
@@ -141,6 +158,50 @@ mod tests {
         assert_eq!(interfaces.active_indexes(), None);
         interfaces.configure(None, &[]);
         assert_eq!(interfaces.active_indexes(), Some(vec![]));
+    }
+
+    #[test]
+    fn first_explicit_snapshot_retires_the_default_membership() {
+        let interfaces = Ipv6Interfaces::new(true);
+        assert_eq!(interfaces.active_indexes(), None);
+        let joined = &mut interfaces.0.write().unwrap().joined;
+        let mut calls = Vec::new();
+
+        let active = reconcile_ipv6_interfaces(joined, &[2], |index, action| {
+            calls.push((index, action));
+            Err(std::io::ErrorKind::Interrupted.into())
+        });
+        assert!(active.is_empty());
+        assert_eq!(joined.as_slice(), [0]);
+
+        let active = reconcile_ipv6_interfaces(joined, &[2], |index, action| {
+            calls.push((index, action));
+            Ok(())
+        });
+        assert_eq!(active, [2]);
+        assert_eq!(joined.as_slice(), [2]);
+        assert_eq!(
+            calls,
+            [
+                (0, MembershipChange::Leave),
+                (0, MembershipChange::Leave),
+                (2, MembershipChange::Join)
+            ]
+        );
+    }
+
+    #[test]
+    fn first_empty_snapshot_retires_the_default_membership() {
+        let interfaces = Ipv6Interfaces::new(true);
+        let joined = &mut interfaces.0.write().unwrap().joined;
+        let mut calls = Vec::new();
+        let active = reconcile_ipv6_interfaces(joined, &[], |index, action| {
+            calls.push((index, action));
+            Ok(())
+        });
+        assert!(active.is_empty());
+        assert!(joined.is_empty());
+        assert_eq!(calls, [(0, MembershipChange::Leave)]);
     }
 
     #[test]

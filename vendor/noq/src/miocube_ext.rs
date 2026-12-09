@@ -528,9 +528,10 @@ impl SendStream {
     /// Use the shared member connection's reserved control write credit.
     #[doc(hidden)]
     pub fn mark_member_control(&self) -> Result<(), ClosedStream> {
-        let mut conn = self.conn.lock_and_wake("mark_member_control");
-        conn.inner.send_stream(self.stream).mark_member_control()?;
-        conn.inner.recv_stream(self.stream).mark_member_control()
+        self.conn
+            .lock_and_wake("mark_member_control")
+            .inner
+            .mark_member_control(self.stream)
     }
 
     /// A scoped handle to stop or observe this stream without owning either half.
@@ -685,6 +686,14 @@ impl PathIo {
         self.path_permit.as_ref().is_none_or(|permit| permit(path))
     }
 
+    pub(crate) fn cancel_pending_transmits(&mut self) {
+        for pending in self.buffered_transmits.drain(..) {
+            self.sender
+                .as_mut()
+                .cancel_pending(pending.transmit.network_path());
+        }
+    }
+
     pub(crate) fn admit_receive(&mut self, path: FourTuple) -> bool {
         let permitted = self.path_permitted(path);
         if !permitted {
@@ -732,7 +741,12 @@ impl PathIo {
                     self.buffered_transmits.insert(pending_index, pending);
                     pending_index += 1;
                 }
-                Poll::Ready(Err(error)) => return Err(error),
+                Poll::Ready(Err(error)) => {
+                    self.sender
+                        .as_mut()
+                        .cancel_pending(pending.transmit.network_path());
+                    return Err(error);
+                }
                 Poll::Ready(Ok(())) => transmits += count,
             }
         }

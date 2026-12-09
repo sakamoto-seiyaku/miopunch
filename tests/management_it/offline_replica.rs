@@ -165,6 +165,29 @@ fn replica_crash_worker() {
 }
 
 #[cfg(feature = "replica-test-hooks")]
+async fn accept_before_worker_exit<T, U>(
+    accept: impl std::future::Future<Output = T>,
+    worker: impl std::future::Future<Output = U>,
+) -> Result<T, U> {
+    tokio::select! {
+        biased;
+        output = worker => Err(output),
+        connection = accept => Ok(connection),
+    }
+}
+
+#[cfg(feature = "replica-test-hooks")]
+#[tokio::test]
+async fn crash_worker_exit_does_not_wait_for_accept() {
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        accept_before_worker_exit(std::future::pending::<()>(), std::future::ready(81)),
+    )
+    .await;
+    assert_eq!(result.unwrap(), Err(81));
+}
+
+#[cfg(feature = "replica-test-hooks")]
 async fn crash_case(stage: &str) {
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("c");
@@ -196,7 +219,7 @@ async fn crash_case(stage: &str) {
     let (_, exact) = concat!(module_path!(), "::replica_crash_worker")
         .split_once("::")
         .unwrap();
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
+    let child = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", exact, "--nocapture"])
         .env("MIO31_CRASH_NODE", &bp)
         .env("MIO31_CRASH_CONTACT", ce.id().to_string())
@@ -207,18 +230,43 @@ async fn crash_case(stage: &str) {
         .env("MIO31_CRASH_STAGE", stage)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let (child, served) = tokio::join!(
-        tokio::task::spawn_blocking(move || child.wait_with_output().unwrap()),
-        async {
-            let connection = ce.accept().await.unwrap().await.unwrap();
-            c.serve_replica(&connection).await
-        }
-    );
-    let child = child.unwrap();
+    let (child, served) = tokio::time::timeout(Duration::from_secs(30), async {
+        let output = child.wait_with_output();
+        tokio::pin!(output);
+        let accepted = accept_before_worker_exit(
+            async {
+                let incoming = ce.accept().await.ok_or_else(|| "replica endpoint closed".to_owned())?;
+                incoming.await.map_err(|error| error.to_string())
+            },
+            &mut output,
+        )
+        .await;
+        let (output, reason) = match accepted {
+            Ok(Ok(connection)) => return tokio::join!(output, c.serve_replica(&connection)),
+            Ok(Err(reason)) => (output.await, reason),
+            Err(output) => (output, "no incoming connection".into()),
+        };
+        let output = output.expect("collect replica worker output");
+        panic!(
+            "replica worker exited before connecting at {stage} ({reason}): {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    })
+    .await
+    .unwrap_or_else(|_| panic!("replica worker timed out at {stage}"));
+    let child = child.expect("collect replica worker output");
     eprintln!("{}", String::from_utf8_lossy(&child.stderr));
-    assert_eq!(child.status.code(), Some(81));
+    assert_eq!(
+        child.status.code(),
+        Some(81),
+        "replica worker stdout: {}",
+        String::from_utf8_lossy(&child.stdout)
+    );
     eprintln!("provider transport result at {stage}: {served:?}");
     let mut b = NativeNetwork::open(&bp).await.unwrap();
     let be = endpoint(&b).await;
@@ -1083,7 +1131,8 @@ mod paged_history {
             .await
             .unwrap();
         assert!(!bytes.is_empty() && bytes.len() <= FRAME_BYTES);
-        let manifest: WireManifest = p2panda_core::cbor::decode_cbor_strict(bytes.as_slice()).unwrap();
+        let manifest: WireManifest =
+            p2panda_core::cbor::decode_cbor_strict(bytes.as_slice()).unwrap();
         assert!(manifest.ids.len() <= PAGE_RECORDS);
         assert!(manifest.logs.values().map(Vec::len).sum::<usize>() <= PAGE_RECORDS);
         manifest
@@ -1160,7 +1209,8 @@ mod paged_history {
                 })
                 .await
                 .unwrap();
-            let manifest: WireManifest = p2panda_core::cbor::decode_cbor_strict(bytes.as_slice()).unwrap();
+            let manifest: WireManifest =
+                p2panda_core::cbor::decode_cbor_strict(bytes.as_slice()).unwrap();
             assert!(!manifest.more);
             let legacy = LegacyManifest {
                 anchor: manifest.anchor,

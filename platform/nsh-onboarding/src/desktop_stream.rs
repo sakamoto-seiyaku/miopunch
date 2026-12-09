@@ -1,17 +1,33 @@
 use std::collections::BTreeSet;
 
-use miopunch_native_probe::{
-    desktop_stream_experiment::{
+#[cfg(any(test, all(windows, feature = "host-runtime")))]
+use crate::diagnostics::sync_error;
+#[cfg(any(test, all(windows, feature = "host-runtime")))]
+use miocube_types::desktop_stream::StreamIssue;
+#[cfg(not(feature = "host-runtime"))]
+use miocube_types::desktop_stream::{ViewerPhase, ViewerPrefs, ViewerPrefsPatch, ViewerStatus};
+use miocube_types::{
+    desktop_stream::{
         AudioHostState, Codec, CtrlAltDelOutcome, EncodeResolutionCap, EncoderBackend,
-        HostDisplayMode, MaxBitrate, StreamIssue, TargetFps, ViewerPhase, ViewerPrefs,
-        ViewerPrefsPatch, ViewerStatus,
-        display_routing::display_label,
-        viewer_overlay::{
-            audio_volume_label, constant_fps_label, format_host_audio_status, host_mute_label,
-            immersive_keys_label, viewer_sound_label,
-        },
+        HostDisplayMode, MaxBitrate, TargetFps,
     },
-    native_client::MemberPathKind,
+    links::MemberPathKind,
+};
+#[cfg(feature = "host-runtime")]
+use miopunch_native_probe::desktop_stream_experiment::{
+    ViewerPhase, ViewerPrefs, ViewerPrefsPatch, ViewerStatus,
+    display_routing::display_label,
+    viewer_overlay::{
+        audio_volume_label, constant_fps_label, format_host_audio_status, host_mute_label,
+        immersive_keys_label, viewer_sound_label,
+    },
+};
+#[cfg(not(feature = "host-runtime"))]
+mod labels;
+#[cfg(not(feature = "host-runtime"))]
+use labels::{
+    audio_volume_label, constant_fps_label, display_label, format_host_audio_status,
+    host_mute_label, immersive_keys_label, viewer_sound_label,
 };
 use nsh_core::{
     element::{AnyElement, each, when},
@@ -20,10 +36,11 @@ use nsh_core::{
 
 use crate::{
     Ui, control,
-    diagnostics::{DiagnosticError, ServiceDiagnostic, ServiceSlot, sync_error},
+    diagnostics::{DiagnosticError, ServiceDiagnostic, ServiceSlot},
     node,
 };
 
+#[cfg_attr(not(feature = "host-runtime"), allow(dead_code))]
 pub enum Action {
     HostEnabled(bool),
     Access(String, bool),
@@ -53,16 +70,21 @@ pub struct ViewState {
 }
 
 impl ViewState {
+    #[cfg(any(test, all(windows, feature = "host-runtime")))]
+    pub(crate) fn complete_open_request(&mut self) {
+        self.open_requests = self.open_requests.wrapping_add(1);
+    }
+
     fn open(&self) -> bool {
         self.viewing.is_some()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "host-runtime"))]
     pub(crate) fn host_enabled(&self) -> bool {
         self.host_enabled
     }
 
-    #[cfg(all(test, not(windows)))]
+    #[cfg(all(test, not(windows), feature = "host-runtime"))]
     pub(crate) fn apply_service_dto(
         &mut self,
         dto: &miocube_types::host_ipc::DesktopStreamHostStatusDto,
@@ -102,7 +124,7 @@ impl ViewState {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "host-runtime"))]
     pub(crate) fn set_test_prefs(&mut self, prefs: ViewerPrefs) {
         self.prefs = prefs;
     }
@@ -113,11 +135,7 @@ impl ViewState {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_test_host_audio(
-        &mut self,
-        state: Option<AudioHostState>,
-        host_muted: bool,
-    ) {
+    pub(crate) fn set_test_host_audio(&mut self, state: Option<AudioHostState>, host_muted: bool) {
         self.host_audio_state = state;
         self.host_muted = host_muted;
     }
@@ -221,7 +239,7 @@ impl ViewState {
         }
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(test, all(windows, feature = "host-runtime")))]
     fn issue(&mut self, issue: Option<StreamIssue>) {
         self.error = sync_error(
             self.error.as_ref(),
@@ -237,6 +255,7 @@ fn route_label(path: MemberPathKind) -> &'static str {
     }
 }
 
+#[cfg(any(test, all(windows, feature = "host-runtime")))]
 fn issue_text(issue: StreamIssue) -> &'static str {
     match issue {
         StreamIssue::Denied => "桌面串流未获授权或权限已撤销",
@@ -590,7 +609,9 @@ impl Panel {
                     }
                 },
                 move || {
-                    apply_patch(ViewerPrefsPatch::Vsync(!effective_prefs.get_untracked().vsync));
+                    apply_patch(ViewerPrefsPatch::Vsync(
+                        !effective_prefs.get_untracked().vsync,
+                    ));
                 },
             ))
             .child(control(
@@ -661,12 +682,8 @@ impl Panel {
             })
         });
         let ctrl_alt_del_feedback = computed(move || {
-            ui.state.with(|state| {
-                state
-                    .desktop_stream
-                    .ctrl_alt_del_line()
-                    .unwrap_or_default()
-            })
+            ui.state
+                .with(|state| state.desktop_stream.ctrl_alt_del_line().unwrap_or_default())
         });
 
         view()
@@ -903,7 +920,7 @@ impl Panel {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "host-runtime"))]
 mod windows {
     use std::{
         path::{Path, PathBuf},
@@ -935,7 +952,6 @@ mod windows {
         running: Option<Running>,
         playback: PlaybackStatus,
         action_issue: Option<(Instant, StreamIssue)>,
-        open_requests: u64,
         restore_failed: bool,
     }
 
@@ -982,7 +998,6 @@ mod windows {
                 running: None,
                 playback: PlaybackStatus::default(),
                 action_issue: None,
-                open_requests: 0,
                 restore_failed: false,
             }
         }
@@ -1007,7 +1022,6 @@ mod windows {
                 running: None,
                 playback: PlaybackStatus::default(),
                 action_issue: None,
-                open_requests: 0,
                 restore_failed: false,
             }
         }
@@ -1020,9 +1034,6 @@ mod windows {
 
         pub(crate) async fn perform(&mut self, client: Arc<NativeClient>, action: Action) {
             self.reap().await;
-            if matches!(action, Action::Open(..)) {
-                self.open_requests += 1;
-            }
             self.action_issue = self.apply(client, action).await.err().map(|error| {
                 let issue = stream_issue_from_error(&error);
                 eprintln!(
@@ -1075,9 +1086,9 @@ mod windows {
                     self.restore_failed = false;
                     let data_dir = self.data_dir.clone();
                     let host_mute_rx = self.host_mute_tx.subscribe();
-                    let host = self
-                        .media()?
-                        .capture_host_with_mute(None, &data_dir, host_mute_rx)?;
+                    let host =
+                        self.media()?
+                            .capture_host_with_mute(None, &data_dir, host_mute_rx)?;
                     client
                         .set_desktop_stream_host_enabled(true, Some(host))
                         .await?;
@@ -1159,6 +1170,12 @@ mod windows {
             }
         }
 
+        pub(crate) fn request_close(&self) {
+            if let Some(running) = &self.running {
+                running.stop.send_replace(true);
+            }
+        }
+
         pub(crate) async fn close(&mut self) {
             if let Some(running) = self.running.take() {
                 running.stop.send_replace(true);
@@ -1196,7 +1213,7 @@ mod windows {
                 host_audio_state: host.audio_state,
                 host_muted: host.host_muted,
                 viewing: self.running.as_ref().map(|running| running.peer.clone()),
-                open_requests: self.open_requests,
+                open_requests: prev.open_requests,
                 prefs,
                 prefs_revision,
                 error: prev.error.clone(),
@@ -1220,17 +1237,18 @@ mod windows {
             action: Action,
         ) {
             self.reap().await;
-            if matches!(action, Action::Open(..)) {
-                self.open_requests += 1;
-            }
-            self.action_issue = self.apply_service(control, action).await.err().map(|error| {
-                let issue = stream_issue_from_error(&error);
-                eprintln!(
-                    "MioCube desktop stream service action failed: {}",
-                    crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
-                );
-                (Instant::now(), issue)
-            });
+            self.action_issue = self
+                .apply_service(control, action)
+                .await
+                .err()
+                .map(|error| {
+                    let issue = stream_issue_from_error(&error);
+                    eprintln!(
+                        "MioCube desktop stream service action failed: {}",
+                        crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                    );
+                    (Instant::now(), issue)
+                });
         }
 
         async fn apply_service(
@@ -1238,9 +1256,7 @@ mod windows {
             control: &dyn miocube_types::host_ipc::HostControl,
             action: Action,
         ) -> Result<(), ClientError> {
-            use miocube_types::host_ipc::{
-                UserControlRequest, UserControlResponse,
-            };
+            use miocube_types::host_ipc::{UserControlRequest, UserControlResponse};
             let expect_ok = |resp: UserControlResponse| -> Result<(), ClientError> {
                 match resp {
                     UserControlResponse::Ok => Ok(()),
@@ -1269,10 +1285,7 @@ mod windows {
                         .service_pipe_name
                         .clone()
                         .ok_or("缺少后台服务串流管道名称")?;
-                    let service_name = self
-                        .service_name
-                        .clone()
-                        .ok_or("缺少后台服务名称")?;
+                    let service_name = self.service_name.clone().ok_or("缺少后台服务名称")?;
                     let media = self.media()?.clone();
                     let (stop, stop_rx) = watch::channel(false);
                     let (commands, commands_rx) = mpsc::unbounded_channel();
@@ -1337,9 +1350,7 @@ mod windows {
 
         pub(crate) async fn snapshot_from_service(
             &mut self,
-            host_dto: Option<
-                &miocube_types::host_ipc::DesktopStreamHostStatusDto,
-            >,
+            host_dto: Option<&miocube_types::host_ipc::DesktopStreamHostStatusDto>,
             prev: &ViewState,
         ) -> ViewState {
             self.reap().await;
@@ -1396,7 +1407,7 @@ mod windows {
                 host_audio_state,
                 host_muted,
                 viewing: self.running.as_ref().map(|running| running.peer.clone()),
-                open_requests: self.open_requests,
+                open_requests: prev.open_requests,
                 prefs,
                 prefs_revision,
                 error: prev.error.clone(),
@@ -1417,7 +1428,7 @@ mod windows {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "host-runtime"))]
 pub(crate) use windows::Controller;
 
 #[cfg(test)]
@@ -1440,6 +1451,20 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn completing_an_open_without_a_viewer_invalidates_only_that_attempt() {
+        let mut view = ViewState::default();
+        let aborted = view.open_requests;
+        view.complete_open_request();
+        assert_ne!(view.open_requests, aborted);
+        assert!(!view.open());
+
+        let retried = view.open_requests;
+        view.complete_open_request();
+        assert_ne!(view.open_requests, retried);
+        assert!(!view.open());
+    }
 
     const PEER: &str = "0123456789ab789";
 
@@ -1466,7 +1491,7 @@ mod tests {
                 Worker {
                     sender,
                     state: Arc::new(Mutex::new(Snapshot::default())),
-                    #[cfg(windows)]
+                    #[cfg(all(windows, feature = "host-runtime"))]
                     active_client: Default::default(),
                 }
             }),
@@ -1495,7 +1520,7 @@ mod tests {
                     stream.host_ready = true;
                     stream.allowed.insert(state.devices[0].id.clone());
                 } else {
-                    stream.open_requests += 1;
+                    stream.complete_open_request();
                     stream.viewing = Some(state.devices[0].id.clone());
                     stream.viewer = Some(state.devices[0].id.clone());
                     stream.encoder = Some(Codec::Av1);
@@ -1722,9 +1747,9 @@ mod tests {
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
-            node::Action::DesktopStream(Action::UpdatePrefs(
-                ViewerPrefsPatch::HideFloatingButton(true)
-            ))
+            node::Action::DesktopStream(Action::UpdatePrefs(ViewerPrefsPatch::HideFloatingButton(
+                true
+            )))
         ));
         assert!(matches!(
             actions.try_recv().unwrap(),
@@ -1795,7 +1820,7 @@ mod tests {
                 Worker {
                     sender,
                     state: Arc::new(Mutex::new(Snapshot::default())),
-                    #[cfg(windows)]
+                    #[cfg(all(windows, feature = "host-runtime"))]
                     active_client: Default::default(),
                 }
             }),

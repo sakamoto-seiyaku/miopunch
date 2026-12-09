@@ -701,37 +701,48 @@ pub async fn open(
     )
     .await?;
     match receive(stream).await? {
-        Reply::Ready { formats, protocol } if !formats.is_empty() => match protocol.as_deref() {
-            Some(VERSION_V3) => Ok(WireVersion::Files),
-            None if formats.iter().all(|format| *format == Format::PlainUtf8) => {
-                Ok(WireVersion::Text)
-            }
-            None if formats
-                .iter()
-                .all(|format| WireVersion::Rich.supports(*format)) =>
-            {
-                Ok(WireVersion::Rich)
-            }
-            _ => Err(ClipboardError::Protocol),
-        },
+        Reply::Ready { formats, protocol } => {
+            ready_version(transport, &formats, protocol.as_deref())
+        }
         Reply::Unavailable { reason } => Err(reason),
         _ => Err(ClipboardError::Protocol),
     }
 }
 
-pub async fn send(
-    stream: &mut DataStream,
-    record: &impl Serialize,
-) -> Result<(), ClipboardError> {
+#[cfg(not(target_arch = "wasm32"))]
+fn ready_version(
+    transport: WireVersion,
+    formats: &[Format],
+    protocol: Option<&str>,
+) -> Result<WireVersion, ClipboardError> {
+    if formats.is_empty() || formats.iter().any(|format| !transport.supports(*format)) {
+        return Err(ClipboardError::Protocol);
+    }
+    let version = match protocol {
+        Some(VERSION_V3) => Ok(WireVersion::Files),
+        None if formats.iter().all(|format| *format == Format::PlainUtf8) => Ok(WireVersion::Text),
+        None if formats
+            .iter()
+            .all(|format| WireVersion::Rich.supports(*format)) =>
+        {
+            Ok(WireVersion::Rich)
+        }
+        _ => Err(ClipboardError::Protocol),
+    }?;
+    if version.limited_by(transport) != version {
+        return Err(ClipboardError::Protocol);
+    }
+    Ok(version)
+}
+
+pub async fn send(stream: &mut DataStream, record: &impl Serialize) -> Result<(), ClipboardError> {
     stream
         .write_control(record)
         .await
         .map_err(|_| ClipboardError::Transport)
 }
 
-pub async fn receive<T: DeserializeOwned>(
-    stream: &mut DataStream,
-) -> Result<T, ClipboardError> {
+pub async fn receive<T: DeserializeOwned>(stream: &mut DataStream) -> Result<T, ClipboardError> {
     stream.read_control().await.map_err(|err| {
         if err.kind() == std::io::ErrorKind::InvalidData {
             ClipboardError::Protocol
@@ -939,6 +950,35 @@ pub fn png_length(bytes: &[u8]) -> Result<usize, ClipboardError> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod current_tests {
     use super::*;
+
+    #[test]
+    fn ready_cannot_exceed_the_requested_version_or_formats() {
+        use Format::{FileSelection, HtmlFragment, PlainUtf8};
+        assert_eq!(
+            ready_version(WireVersion::Text, &[PlainUtf8], None),
+            Ok(WireVersion::Text)
+        );
+        assert_eq!(
+            ready_version(WireVersion::Text, &[PlainUtf8, HtmlFragment], None),
+            Err(ClipboardError::Protocol)
+        );
+        assert_eq!(
+            ready_version(WireVersion::Text, &[PlainUtf8], Some(VERSION_V3)),
+            Err(ClipboardError::Protocol)
+        );
+        assert_eq!(
+            ready_version(WireVersion::Rich, &[PlainUtf8], Some(VERSION_V3)),
+            Err(ClipboardError::Protocol)
+        );
+        assert_eq!(
+            ready_version(WireVersion::Rich, &[FileSelection], None),
+            Err(ClipboardError::Protocol)
+        );
+        assert_eq!(
+            ready_version(WireVersion::Files, &[FileSelection], Some(VERSION_V3)),
+            Ok(WireVersion::Files)
+        );
+    }
 
     async fn decode(format: Format, records: &[&[u8]]) -> Result<Vec<u8>, ClipboardError> {
         use tokio::io::AsyncWriteExt;

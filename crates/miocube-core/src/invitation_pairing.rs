@@ -40,7 +40,11 @@ impl PairingInfo {
     }
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         self.validate()?;
-        serde_json::to_vec(self).map_err(io::Error::other)
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        if bytes.len() > MAX_INVITATION_BYTES {
+            return Err(rejected());
+        }
+        Ok(bytes)
     }
     pub fn text(&self) -> io::Result<String> {
         Ok(format!(
@@ -257,4 +261,39 @@ fn rejected() -> io::Error {
         io::ErrorKind::PermissionDenied,
         "invitation pairing rejected",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exported_pairing_info_respects_the_decode_size_limit() {
+        let address = EndpointAddr::new(iroh::SecretKey::generate().public());
+        let small = PairingInfo::new(address.clone(), BootstrapContact::default());
+        let encoded = small.encode().unwrap();
+        assert!(PairingInfo::decode(&encoded).is_ok());
+        assert!(PairingInfo::decode(small.text().unwrap().as_bytes()).is_ok());
+
+        let bootstrap = BootstrapContact {
+            relays: vec!["https://example.com/".into()],
+            ..Default::default()
+        };
+        let mut boundary = PairingInfo::new(address, bootstrap);
+        let base_len = serde_json::to_vec(&boundary).unwrap().len();
+        boundary.bootstrap.relays[0].push_str(&"a".repeat(MAX_INVITATION_BYTES - base_len));
+        let encoded = boundary.encode().unwrap();
+        assert_eq!(encoded.len(), MAX_INVITATION_BYTES);
+        assert!(PairingInfo::decode(&encoded).is_ok());
+        assert!(PairingInfo::decode(boundary.text().unwrap().as_bytes()).is_ok());
+
+        boundary.bootstrap.relays[0].push('a');
+        assert!(boundary.validate().is_ok());
+        assert_eq!(
+            serde_json::to_vec(&boundary).unwrap().len(),
+            MAX_INVITATION_BYTES + 1
+        );
+        assert!(boundary.encode().is_err());
+        assert!(boundary.text().is_err());
+    }
 }

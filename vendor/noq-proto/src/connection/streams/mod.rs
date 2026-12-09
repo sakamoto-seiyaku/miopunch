@@ -9,7 +9,10 @@ use tracing::trace;
 use super::spaces::Retransmits;
 use crate::{
     Dir, FxHashMap, PathId, StreamId, VarInt,
-    connection::streams::state::{StreamRecv, get_or_insert_recv, get_or_insert_send},
+    connection::streams::state::{
+        StreamRecv, check_member_control_send, get_or_insert_recv, get_or_insert_send,
+        mark_member_control_recv,
+    },
     frame, hash_map,
 };
 
@@ -131,19 +134,15 @@ impl RecvStream<'_> {
             .state
             .recv
             .get_mut(&self.id)
-            .map(get_or_insert_recv(self.state.stream_receive_window))
             .ok_or(ClosedStream { _private: () })?;
-        if !stream.member_control {
-            let consumed = stream.assembler.bytes_read();
-            let buffered = self.state.control_arrived - self.state.control_consumed;
-            if buffered + stream.end - consumed > state::MEMBER_CONTROL_BYTES {
-                return Err(ClosedStream { _private: () });
-            }
-            stream.member_control = true;
-            self.state.control_arrived += stream.end;
-            self.state.consume_member_control(consumed);
-            self.state.queue_member_control_consumed(self.pending);
-        }
+        let (arrived, consumed) = mark_member_control_recv(
+            stream,
+            self.state.stream_receive_window,
+            self.state.control_arrived - self.state.control_consumed,
+        )?;
+        self.state.control_arrived += arrived;
+        self.state.consume_member_control(consumed);
+        self.state.queue_member_control_consumed(self.pending);
         Ok(())
     }
 
@@ -196,7 +195,6 @@ impl RecvStream<'_> {
         let stream = get_or_insert_recv(self.state.stream_receive_window)(entry.get_mut());
 
         let member_control = stream.member_control;
-        let reset = stream.reset_code().is_some();
         let (read_credits, stop_sending) = stream.stop()?;
         if stop_sending.should_transmit() {
             self.pending.stop_sending.push(frame::StopSending {
@@ -213,7 +211,7 @@ impl RecvStream<'_> {
             self.state.stream_recv_freed(self.id, recv);
         }
 
-        if member_control && !reset {
+        if member_control {
             self.state.consume_member_control(read_credits);
             self.state.queue_member_control_consumed(self.pending);
         }
@@ -491,13 +489,10 @@ impl<'a> SendStream<'a> {
             .state
             .send
             .get_mut(&self.id)
-            .map(get_or_insert_send(
-                max_send_data,
-                self.state.default_incremental,
-            ))
             .ok_or(ClosedStream { _private: () })?;
-        assert_eq!(stream.offset(), 0, "mark control before writing");
-        stream.member_control = true;
+        check_member_control_send(stream.as_deref())?;
+        get_or_insert_send(max_send_data, self.state.default_incremental)(stream).member_control =
+            true;
         Ok(())
     }
 

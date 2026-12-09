@@ -267,7 +267,11 @@ pub fn host_mute_label(enabled: bool) -> &'static str {
 
 /// Shared label of the viewer sound toggle (overlay and NSH viewer panel).
 pub fn viewer_sound_label(enabled: bool) -> &'static str {
-    if enabled { "声音：开" } else { "声音：关" }
+    if enabled {
+        "声音：开"
+    } else {
+        "声音：关"
+    }
 }
 
 /// Shared label of a viewer playback volume step.
@@ -289,9 +293,7 @@ pub fn format_host_audio_status(
         AudioHostState::ProcessLoopback if host_muted => Some("音频：系统采音（已静音本机）"),
         AudioHostState::ProcessLoopback => Some("音频：系统采音（本机未静音）"),
         AudioHostState::EndpointLoopbackNoMute => Some("音频：兼容回环（不静音本机）"),
-        AudioHostState::DisabledByViewer if host_muted => {
-            Some("音频：观看端已静音（已静音本机）")
-        }
+        AudioHostState::DisabledByViewer if host_muted => Some("音频：观看端已静音（已静音本机）"),
         AudioHostState::DisabledByViewer => Some("音频：观看端已静音"),
         AudioHostState::Unavailable => Some("音频：无输出设备（仅画面）"),
     }
@@ -543,281 +545,281 @@ impl OverlayLayout {
                             cursor_x += group_gap - chip_gap;
                         };
 
-                let tone_if = |selected: bool| {
-                    if selected {
-                        ButtonTone::Selected
-                    } else {
-                        ButtonTone::Normal
-                    }
-                };
+                    let tone_if = |selected: bool| {
+                        if selected {
+                            ButtonTone::Selected
+                        } else {
+                            ButtonTone::Normal
+                        }
+                    };
 
-                place_group(
-                    false,
-                    "编码",
-                    34,
-                    &[
-                        (
-                            OverlayHit::Codec(Codec::Av1),
-                            "AV1",
-                            46,
-                            tone_if(prefs.codec == Codec::Av1),
-                        ),
-                        (
-                            OverlayHit::Codec(Codec::Hevc),
-                            "HEVC",
-                            52,
-                            tone_if(prefs.codec == Codec::Hevc),
-                        ),
-                        (
-                            OverlayHit::Codec(Codec::H264),
-                            "H.264",
-                            56,
-                            tone_if(prefs.codec == Codec::H264),
-                        ),
-                    ],
-                );
-                place_group(
-                    false,
-                    "分辨率上限",
-                    70,
-                    &[
-                        (
-                            OverlayHit::ResolutionCap(EncodeResolutionCap::Original),
-                            "原画",
-                            48,
-                            tone_if(prefs.resolution_cap == EncodeResolutionCap::Original),
-                        ),
-                        (
-                            OverlayHit::ResolutionCap(EncodeResolutionCap::P1440),
-                            "1440p",
-                            54,
-                            tone_if(prefs.resolution_cap == EncodeResolutionCap::P1440),
-                        ),
-                        (
-                            OverlayHit::ResolutionCap(EncodeResolutionCap::P1080),
-                            "1080p",
-                            54,
-                            tone_if(prefs.resolution_cap == EncodeResolutionCap::P1080),
-                        ),
-                        (
-                            OverlayHit::ResolutionCap(EncodeResolutionCap::P720),
-                            "720p",
-                            48,
-                            tone_if(prefs.resolution_cap == EncodeResolutionCap::P720),
-                        ),
-                    ],
-                );
-                place_group(
-                    false,
-                    "帧率",
-                    34,
-                    &[
-                        (
-                            OverlayHit::TargetFps(TargetFps::Fps30),
-                            "30",
-                            36,
-                            tone_if(prefs.target_fps == TargetFps::Fps30),
-                        ),
-                        (
-                            OverlayHit::TargetFps(TargetFps::Fps60),
-                            "60",
-                            36,
-                            tone_if(prefs.target_fps == TargetFps::Fps60),
-                        ),
-                        (
-                            OverlayHit::TargetFps(TargetFps::Fps120),
-                            "120",
-                            42,
-                            tone_if(prefs.target_fps == TargetFps::Fps120),
-                        ),
-                    ],
-                );
-
-                // Force bitrate & display controls onto a fresh tidy row
-                place_group(
-                    true,
-                    "码率",
-                    34,
-                    &[
-                        (
-                            OverlayHit::MaxBitrate(MaxBitrate::Auto),
-                            "自动",
-                            44,
-                            tone_if(prefs.max_bitrate == MaxBitrate::Auto),
-                        ),
-                        (
-                            OverlayHit::MaxBitrate(MaxBitrate::Mbps3),
-                            "3M",
-                            36,
-                            tone_if(prefs.max_bitrate == MaxBitrate::Mbps3),
-                        ),
-                        (
-                            OverlayHit::MaxBitrate(MaxBitrate::Mbps5),
-                            "5M",
-                            36,
-                            tone_if(prefs.max_bitrate == MaxBitrate::Mbps5),
-                        ),
-                        (
-                            OverlayHit::MaxBitrate(MaxBitrate::Mbps10),
-                            "10M",
-                            42,
-                            tone_if(prefs.max_bitrate == MaxBitrate::Mbps10),
-                        ),
-                        (
-                            OverlayHit::MaxBitrate(MaxBitrate::Mbps20),
-                            "20M",
-                            42,
-                            tone_if(prefs.max_bitrate == MaxBitrate::Mbps20),
-                        ),
-                        (
-                            OverlayHit::MaxBitrate(MaxBitrate::Mbps30),
-                            "30M",
-                            42,
-                            tone_if(prefs.max_bitrate == MaxBitrate::Mbps30),
-                        ),
-                        (
-                            OverlayHit::MaxBitrate(MaxBitrate::Mbps50),
-                            "50M",
-                            42,
-                            tone_if(prefs.max_bitrate == MaxBitrate::Mbps50),
-                        ),
-                    ],
-                );
-                place_group(
-                    true,
-                    "主机分辨率",
-                    70,
-                    &[
-                        (
-                            OverlayHit::HostDisplayMode(HostDisplayMode::KeepHost),
-                            HostDisplayMode::KeepHost.label(),
-                            72,
-                            tone_if(prefs.host_display_mode == HostDisplayMode::KeepHost),
-                        ),
-                        (
-                            OverlayHit::HostDisplayMode(HostDisplayMode::UseClient),
-                            HostDisplayMode::UseClient.label(),
-                            88,
-                            tone_if(prefs.host_display_mode == HostDisplayMode::UseClient),
-                        ),
-                    ],
-                );
-                if !displays.is_empty() {
-                    let display_labels: Vec<String> =
-                        displays.iter().map(short_display_label).collect();
-                    let display_items: Vec<(OverlayHit, &str, i32, ButtonTone)> = displays
-                        .iter()
-                        .zip(&display_labels)
-                        .map(|(display, label)| {
+                    place_group(
+                        false,
+                        "编码",
+                        34,
+                        &[
                             (
-                                OverlayHit::Display(display.id),
-                                label.as_str(),
-                                112,
-                                tone_if(active_display_id == Some(display.id)),
-                            )
-                        })
-                        .collect();
-                    place_group(true, "显示器 (Ctrl+Shift+D)", 124, &display_items);
-                }
-                let sound_label = viewer_sound_label(prefs.audio_enabled);
-                place_group(
-                    true,
-                    "音频",
-                    34,
-                    &[
-                        (
-                            OverlayHit::ToggleAudio,
-                            sound_label,
-                            68,
-                            tone_if(prefs.audio_enabled),
-                        ),
-                        (
-                            OverlayHit::AudioVolume(25),
-                            "25%",
-                            42,
-                            tone_if(prefs.audio_volume_percent == 25),
-                        ),
-                        (
-                            OverlayHit::AudioVolume(50),
-                            "50%",
-                            42,
-                            tone_if(prefs.audio_volume_percent == 50),
-                        ),
-                        (
-                            OverlayHit::AudioVolume(75),
-                            "75%",
-                            42,
-                            tone_if(prefs.audio_volume_percent == 75),
-                        ),
-                        (
-                            OverlayHit::AudioVolume(100),
-                            "100%",
-                            48,
-                            tone_if(prefs.audio_volume_percent == 100),
-                        ),
-                    ],
-                );
-                let vsync_label = if prefs.vsync {
-                    "VSync 开"
-                } else {
-                    "VSync 关"
-                };
-                let hide_label = if prefs.hide_floating_button {
-                    "隐藏悬浮 开"
-                } else {
-                    "隐藏悬浮 关"
-                };
-                let immersive_label = immersive_keys_label(prefs.immersive_keys);
-                let constant_label = constant_fps_label(prefs.constant_fps);
-                let full_label = if fullscreen {
-                    "退出全屏 (F11)"
-                } else {
-                    "全屏 (F11)"
-                };
-                place_group(
-                    false,
-                    "控制",
-                    34,
-                    &[
-                        (
-                            OverlayHit::ToggleVsync,
-                            vsync_label,
-                            72,
-                            tone_if(prefs.vsync),
-                        ),
-                        (
-                            OverlayHit::ToggleHideFloatingButton,
-                            hide_label,
-                            88,
-                            tone_if(prefs.hide_floating_button),
-                        ),
-                        (
-                            OverlayHit::ToggleImmersiveKeys,
-                            immersive_label,
-                            136,
-                            tone_if(prefs.immersive_keys),
-                        ),
-                        (
-                            OverlayHit::ToggleConstantFps,
-                            constant_label,
-                            136,
-                            tone_if(prefs.constant_fps),
-                        ),
-                        (
-                            OverlayHit::SendCtrlAltDel,
-                            "Ctrl+Alt+Del",
-                            96,
-                            ButtonTone::Normal,
-                        ),
-                        (
-                            OverlayHit::ToggleFullscreen,
-                            full_label,
-                            96,
-                            tone_if(fullscreen),
-                        ),
-                        (OverlayHit::Disconnect, "断开连接", 74, ButtonTone::Danger),
-                    ],
-                );
+                                OverlayHit::Codec(Codec::Av1),
+                                "AV1",
+                                46,
+                                tone_if(prefs.codec == Codec::Av1),
+                            ),
+                            (
+                                OverlayHit::Codec(Codec::Hevc),
+                                "HEVC",
+                                52,
+                                tone_if(prefs.codec == Codec::Hevc),
+                            ),
+                            (
+                                OverlayHit::Codec(Codec::H264),
+                                "H.264",
+                                56,
+                                tone_if(prefs.codec == Codec::H264),
+                            ),
+                        ],
+                    );
+                    place_group(
+                        false,
+                        "分辨率上限",
+                        70,
+                        &[
+                            (
+                                OverlayHit::ResolutionCap(EncodeResolutionCap::Original),
+                                "原画",
+                                48,
+                                tone_if(prefs.resolution_cap == EncodeResolutionCap::Original),
+                            ),
+                            (
+                                OverlayHit::ResolutionCap(EncodeResolutionCap::P1440),
+                                "1440p",
+                                54,
+                                tone_if(prefs.resolution_cap == EncodeResolutionCap::P1440),
+                            ),
+                            (
+                                OverlayHit::ResolutionCap(EncodeResolutionCap::P1080),
+                                "1080p",
+                                54,
+                                tone_if(prefs.resolution_cap == EncodeResolutionCap::P1080),
+                            ),
+                            (
+                                OverlayHit::ResolutionCap(EncodeResolutionCap::P720),
+                                "720p",
+                                48,
+                                tone_if(prefs.resolution_cap == EncodeResolutionCap::P720),
+                            ),
+                        ],
+                    );
+                    place_group(
+                        false,
+                        "帧率",
+                        34,
+                        &[
+                            (
+                                OverlayHit::TargetFps(TargetFps::Fps30),
+                                "30",
+                                36,
+                                tone_if(prefs.target_fps == TargetFps::Fps30),
+                            ),
+                            (
+                                OverlayHit::TargetFps(TargetFps::Fps60),
+                                "60",
+                                36,
+                                tone_if(prefs.target_fps == TargetFps::Fps60),
+                            ),
+                            (
+                                OverlayHit::TargetFps(TargetFps::Fps120),
+                                "120",
+                                42,
+                                tone_if(prefs.target_fps == TargetFps::Fps120),
+                            ),
+                        ],
+                    );
+
+                    // Force bitrate & display controls onto a fresh tidy row
+                    place_group(
+                        true,
+                        "码率",
+                        34,
+                        &[
+                            (
+                                OverlayHit::MaxBitrate(MaxBitrate::Auto),
+                                "自动",
+                                44,
+                                tone_if(prefs.max_bitrate == MaxBitrate::Auto),
+                            ),
+                            (
+                                OverlayHit::MaxBitrate(MaxBitrate::Mbps3),
+                                "3M",
+                                36,
+                                tone_if(prefs.max_bitrate == MaxBitrate::Mbps3),
+                            ),
+                            (
+                                OverlayHit::MaxBitrate(MaxBitrate::Mbps5),
+                                "5M",
+                                36,
+                                tone_if(prefs.max_bitrate == MaxBitrate::Mbps5),
+                            ),
+                            (
+                                OverlayHit::MaxBitrate(MaxBitrate::Mbps10),
+                                "10M",
+                                42,
+                                tone_if(prefs.max_bitrate == MaxBitrate::Mbps10),
+                            ),
+                            (
+                                OverlayHit::MaxBitrate(MaxBitrate::Mbps20),
+                                "20M",
+                                42,
+                                tone_if(prefs.max_bitrate == MaxBitrate::Mbps20),
+                            ),
+                            (
+                                OverlayHit::MaxBitrate(MaxBitrate::Mbps30),
+                                "30M",
+                                42,
+                                tone_if(prefs.max_bitrate == MaxBitrate::Mbps30),
+                            ),
+                            (
+                                OverlayHit::MaxBitrate(MaxBitrate::Mbps50),
+                                "50M",
+                                42,
+                                tone_if(prefs.max_bitrate == MaxBitrate::Mbps50),
+                            ),
+                        ],
+                    );
+                    place_group(
+                        true,
+                        "主机分辨率",
+                        70,
+                        &[
+                            (
+                                OverlayHit::HostDisplayMode(HostDisplayMode::KeepHost),
+                                HostDisplayMode::KeepHost.label(),
+                                72,
+                                tone_if(prefs.host_display_mode == HostDisplayMode::KeepHost),
+                            ),
+                            (
+                                OverlayHit::HostDisplayMode(HostDisplayMode::UseClient),
+                                HostDisplayMode::UseClient.label(),
+                                88,
+                                tone_if(prefs.host_display_mode == HostDisplayMode::UseClient),
+                            ),
+                        ],
+                    );
+                    if !displays.is_empty() {
+                        let display_labels: Vec<String> =
+                            displays.iter().map(short_display_label).collect();
+                        let display_items: Vec<(OverlayHit, &str, i32, ButtonTone)> = displays
+                            .iter()
+                            .zip(&display_labels)
+                            .map(|(display, label)| {
+                                (
+                                    OverlayHit::Display(display.id),
+                                    label.as_str(),
+                                    112,
+                                    tone_if(active_display_id == Some(display.id)),
+                                )
+                            })
+                            .collect();
+                        place_group(true, "显示器 (Ctrl+Shift+D)", 124, &display_items);
+                    }
+                    let sound_label = viewer_sound_label(prefs.audio_enabled);
+                    place_group(
+                        true,
+                        "音频",
+                        34,
+                        &[
+                            (
+                                OverlayHit::ToggleAudio,
+                                sound_label,
+                                68,
+                                tone_if(prefs.audio_enabled),
+                            ),
+                            (
+                                OverlayHit::AudioVolume(25),
+                                "25%",
+                                42,
+                                tone_if(prefs.audio_volume_percent == 25),
+                            ),
+                            (
+                                OverlayHit::AudioVolume(50),
+                                "50%",
+                                42,
+                                tone_if(prefs.audio_volume_percent == 50),
+                            ),
+                            (
+                                OverlayHit::AudioVolume(75),
+                                "75%",
+                                42,
+                                tone_if(prefs.audio_volume_percent == 75),
+                            ),
+                            (
+                                OverlayHit::AudioVolume(100),
+                                "100%",
+                                48,
+                                tone_if(prefs.audio_volume_percent == 100),
+                            ),
+                        ],
+                    );
+                    let vsync_label = if prefs.vsync {
+                        "VSync 开"
+                    } else {
+                        "VSync 关"
+                    };
+                    let hide_label = if prefs.hide_floating_button {
+                        "隐藏悬浮 开"
+                    } else {
+                        "隐藏悬浮 关"
+                    };
+                    let immersive_label = immersive_keys_label(prefs.immersive_keys);
+                    let constant_label = constant_fps_label(prefs.constant_fps);
+                    let full_label = if fullscreen {
+                        "退出全屏 (F11)"
+                    } else {
+                        "全屏 (F11)"
+                    };
+                    place_group(
+                        false,
+                        "控制",
+                        34,
+                        &[
+                            (
+                                OverlayHit::ToggleVsync,
+                                vsync_label,
+                                72,
+                                tone_if(prefs.vsync),
+                            ),
+                            (
+                                OverlayHit::ToggleHideFloatingButton,
+                                hide_label,
+                                88,
+                                tone_if(prefs.hide_floating_button),
+                            ),
+                            (
+                                OverlayHit::ToggleImmersiveKeys,
+                                immersive_label,
+                                136,
+                                tone_if(prefs.immersive_keys),
+                            ),
+                            (
+                                OverlayHit::ToggleConstantFps,
+                                constant_label,
+                                136,
+                                tone_if(prefs.constant_fps),
+                            ),
+                            (
+                                OverlayHit::SendCtrlAltDel,
+                                "Ctrl+Alt+Del",
+                                96,
+                                ButtonTone::Normal,
+                            ),
+                            (
+                                OverlayHit::ToggleFullscreen,
+                                full_label,
+                                96,
+                                tone_if(fullscreen),
+                            ),
+                            (OverlayHit::Disconnect, "断开连接", 74, ButtonTone::Danger),
+                        ],
+                    );
 
                     let needed_h = cursor_y + row_h + pad_y;
                     (needed_h, buttons, labels, telemetry_rect)
@@ -935,7 +937,7 @@ pub fn format_overlay_telemetry(status: &ViewerStatus, fallback_codec: Codec) ->
             ViewerPhase::Connecting | ViewerPhase::WaitingForKeyframe => "连接中",
             ViewerPhase::Switching => "切换中",
             ViewerPhase::Reconnecting => "重连中",
-            ViewerPhase::Live => "直连",
+            ViewerPhase::Live => "路径未知",
             ViewerPhase::Closed => "已关闭",
         },
     };
@@ -1026,7 +1028,10 @@ fn format_overlay_audio_segment(status: &ViewerStatus) -> Option<String> {
         }
         AudioHostState::EndpointLoopbackNoMute => {
             if status.audio_bitrate_kbps > 0 {
-                parts.push(format!("兼容回环 {}k(不静音主机)", status.audio_bitrate_kbps));
+                parts.push(format!(
+                    "兼容回环 {}k(不静音主机)",
+                    status.audio_bitrate_kbps
+                ));
             } else {
                 parts.push("兼容回环(不静音主机)".to_owned());
             }
@@ -1054,6 +1059,17 @@ fn format_overlay_audio_segment(status: &ViewerStatus) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_overlay_does_not_infer_a_direct_path() {
+        let mut status = ViewerStatus {
+            phase: ViewerPhase::Live,
+            ..ViewerStatus::default()
+        };
+        assert!(format_overlay_telemetry(&status, Codec::H264).contains("路径未知"));
+        status.route = Some(MemberPathKind::Direct);
+        assert!(format_overlay_telemetry(&status, Codec::H264).contains("直连"));
+    }
 
     #[test]
     fn desktop_stream_source_crop_crops_av1_alignment_padding() {
@@ -1201,7 +1217,10 @@ mod tests {
         assert!(telemetry.contains("RTT 1 ms"));
         assert!(telemetry.contains("直连"));
         assert!(telemetry.contains("Ctrl+Alt+~"));
-        assert!(!telemetry.contains("重置"), "no reset suffix without resets");
+        assert!(
+            !telemetry.contains("重置"),
+            "no reset suffix without resets"
+        );
         let with_resets = format_overlay_telemetry(
             &ViewerStatus {
                 phase: ViewerPhase::Live,
@@ -1213,10 +1232,7 @@ mod tests {
         );
         assert!(with_resets.contains("直连 · 重置 3"));
 
-        let displays = vec![
-            test_display(1, 0, 0, true),
-            test_display(2, 1920, 0, false),
-        ];
+        let displays = vec![test_display(1, 0, 0, true), test_display(2, 1920, 0, false)];
         let pill = OverlayLayout::build(
             OverlayDisplay::FloatingPill,
             1280,
@@ -1317,7 +1333,10 @@ mod tests {
         assert_eq!(immersive_keys_label(false), "沉浸热键 · 已关闭");
         assert_eq!(immersive_keys_label(true), "沉浸热键 · 已开启");
         assert_eq!(host_mute_label(true), "被观看时自动静音本机扬声器 · 已开启");
-        assert_eq!(host_mute_label(false), "被观看时自动静音本机扬声器 · 已关闭");
+        assert_eq!(
+            host_mute_label(false),
+            "被观看时自动静音本机扬声器 · 已关闭"
+        );
         assert_eq!(viewer_sound_label(true), "声音：开");
         assert_eq!(viewer_sound_label(false), "声音：关");
         assert_eq!(
@@ -1402,7 +1421,10 @@ mod tests {
         );
         // Host resolution mode is independent of the encode-resolution cap.
         assert_eq!(
-            apply_overlay_hit(prefs, OverlayHit::HostDisplayMode(HostDisplayMode::UseClient)),
+            apply_overlay_hit(
+                prefs,
+                OverlayHit::HostDisplayMode(HostDisplayMode::UseClient)
+            ),
             OverlayAction::UpdatePrefs(ViewerPrefs {
                 host_display_mode: HostDisplayMode::UseClient,
                 ..prefs
@@ -1418,11 +1440,7 @@ mod tests {
             .find(|button| button.hit == OverlayHit::Display(2))
             .expect("display button");
         assert_eq!(active.tone, ButtonTone::Selected);
-        assert!(
-            bar.labels
-                .iter()
-                .any(|label| label.text == "主机分辨率")
-        );
+        assert!(bar.labels.iter().any(|label| label.text == "主机分辨率"));
         assert!(bar.labels.iter().any(|label| label.text == "分辨率上限"));
     }
 
@@ -1512,11 +1530,11 @@ mod tests {
                 );
                 let cx = (btn.rect.left + btn.rect.right) / 2;
                 let cy = (btn.rect.top + btn.rect.bottom) / 2;
-        assert_eq!(
-            layout.hit_test(cx, cy),
-            Some(required),
-            "button {required:?} not clickable at center ({cx},{cy}) for {w}x{h}@{dpi}"
-        );
+                assert_eq!(
+                    layout.hit_test(cx, cy),
+                    Some(required),
+                    "button {required:?} not clickable at center ({cx},{cy}) for {w}x{h}@{dpi}"
+                );
             }
         }
     }

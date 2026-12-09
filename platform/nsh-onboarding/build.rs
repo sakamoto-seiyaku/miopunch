@@ -2,7 +2,9 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=windows/app.manifest");
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    if env::var_os("CARGO_FEATURE_HOST_RUNTIME").is_none()
+        || env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+    {
         return;
     }
     let manifest =

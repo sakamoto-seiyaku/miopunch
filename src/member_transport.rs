@@ -28,12 +28,15 @@ use tokio_util::sync::{CancellationToken, PollSender};
 
 #[cfg(feature = "member-signaling-test-hooks")]
 use std::sync::atomic::AtomicBool;
-#[cfg(any(feature = "miopunch-test-hooks", feature = "member-signaling-test-hooks"))]
+#[cfg(any(
+    feature = "miopunch-test-hooks",
+    feature = "member-signaling-test-hooks"
+))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use miocube_core::transport_ids::MEMBER_SIGNALING_TRANSPORT_ID as TRANSPORT_ID; // "miomem"
 /// Independently qualified ordinary-member data carrier; never a signaling ID.
 pub use miocube_core::transport_ids::MEMBER_DATA_TRANSPORT_ID as DATA_TRANSPORT_ID;
+pub use miocube_core::transport_ids::MEMBER_SIGNALING_TRANSPORT_ID as TRANSPORT_ID; // "miomem"
 #[derive(Clone, Copy, Debug)]
 enum Carrier {
     Signaling,
@@ -102,6 +105,22 @@ fn check_lifetime(lifetime: Duration) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn remove_registration_if_current<T>(
+    links: &mut HashMap<Route, Arc<T>>,
+    route: &Route,
+    target: &Arc<T>,
+) -> bool {
+    if links
+        .get(route)
+        .is_some_and(|current| Arc::ptr_eq(current, target))
+    {
+        links.remove(route);
+        true
+    } else {
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -227,7 +246,10 @@ pub struct MemberForwarder {
     used_data_routes: Arc<Mutex<HashSet<Route>>>,
     gate: AdmissionGate,
     links: ForwardLinks,
-    #[cfg(any(feature = "miopunch-test-hooks", feature = "member-signaling-test-hooks"))]
+    #[cfg(any(
+        feature = "miopunch-test-hooks",
+        feature = "member-signaling-test-hooks"
+    ))]
     forward_delay_ms: Arc<AtomicU64>,
     #[cfg(feature = "member-signaling-test-hooks")]
     faults: Arc<ForwardFaults>,
@@ -307,7 +329,10 @@ impl MemberForwarder {
             used_data_routes: Arc::new(Mutex::new(HashSet::new())),
             gate,
             links: Arc::new(Mutex::new(HashMap::new())),
-            #[cfg(any(feature = "miopunch-test-hooks", feature = "member-signaling-test-hooks"))]
+            #[cfg(any(
+                feature = "miopunch-test-hooks",
+                feature = "member-signaling-test-hooks"
+            ))]
             forward_delay_ms: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "member-signaling-test-hooks")]
             faults: Arc::new(ForwardFaults::default()),
@@ -454,7 +479,10 @@ impl MemberForwarder {
         let gate = self.gate.clone();
         let connection = connection.clone();
         let links = self.links.clone();
-        #[cfg(any(feature = "miopunch-test-hooks", feature = "member-signaling-test-hooks"))]
+        #[cfg(any(
+            feature = "miopunch-test-hooks",
+            feature = "member-signaling-test-hooks"
+        ))]
         let forward_delay_ms = self.forward_delay_ms.clone();
         #[cfg(feature = "member-signaling-test-hooks")]
         let faults = self.faults.clone();
@@ -474,7 +502,10 @@ impl MemberForwarder {
             loop {
                 batch.next().await;
                 let packet = read_packet(&mut recv).await?;
-                #[cfg(any(feature = "miopunch-test-hooks", feature = "member-signaling-test-hooks"))]
+                #[cfg(any(
+                    feature = "miopunch-test-hooks",
+                    feature = "member-signaling-test-hooks"
+                ))]
                 {
                     let delay_ms = forward_delay_ms.load(Ordering::Relaxed);
                     if delay_ms != 0 {
@@ -504,20 +535,22 @@ impl MemberForwarder {
                     #[cfg(not(feature = "member-signaling-test-hooks"))]
                     let _ = initial;
                     let target_check = carrier.check(&receive_gate, &target.connection);
-                    let links = links.lock().unwrap();
+                    let mut links = links.lock().unwrap_or_else(|error| error.into_inner());
                     // Do not enqueue for an old route, including a disable/enable
                     // epoch or a lease that expired while the check was waiting.
                     receive_epoch.check()?;
-                    if !links
+                    let registered = links
                         .get(&route)
-                        .is_some_and(|current| Arc::ptr_eq(current, &target))
-                        || target
-                            .expires
-                            .is_some_and(|end| tokio::time::Instant::now() >= end)
-                    {
+                        .is_some_and(|current| Arc::ptr_eq(current, &target));
+                    let expired = target
+                        .expires
+                        .is_some_and(|end| tokio::time::Instant::now() >= end);
+                    if !registered || target_check.is_err() || expired {
+                        if target_check.is_err() || expired {
+                            remove_registration_if_current(&mut links, &route, &target);
+                        }
                         return Ok(None);
                     }
-                    target_check?;
 
                     #[cfg(feature = "member-signaling-test-hooks")]
                     if initial {
@@ -637,12 +670,7 @@ struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         let mut links = self.links.lock().unwrap();
-        if links
-            .get(&self.route)
-            .is_some_and(|link| Arc::ptr_eq(link, &self.link))
-        {
-            links.remove(&self.route);
-        }
+        remove_registration_if_current(&mut links, &self.route, &self.link);
     }
 }
 
@@ -1073,7 +1101,10 @@ impl MemberDataRelay {
 
     /// Delay each actual forwarding operation before its current permission check.
     /// Existing operation cancellation also cancels this test-only delay.
-    #[cfg(any(feature = "miopunch-test-hooks", feature = "member-signaling-test-hooks"))]
+    #[cfg(any(
+        feature = "miopunch-test-hooks",
+        feature = "member-signaling-test-hooks"
+    ))]
     pub fn test_forward_delay_ms(&self, delay_ms: u64) {
         self.0.forward_delay_ms.store(delay_ms, Ordering::Relaxed);
     }
@@ -1135,6 +1166,33 @@ mod readiness_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Wake, Waker};
+
+    #[test]
+    fn invalid_or_replaced_target_drops_only_its_packet() {
+        let source_route = [1; 16];
+        let target_route = [2; 16];
+        let source = Arc::new(());
+        let old_target = Arc::new(());
+        let new_target = Arc::new(());
+        let mut links = HashMap::from([
+            (source_route, source.clone()),
+            (target_route, old_target.clone()),
+        ]);
+        assert!(remove_registration_if_current(
+            &mut links,
+            &target_route,
+            &old_target
+        ));
+        assert!(Arc::ptr_eq(&links[&source_route], &source));
+        links.insert(target_route, new_target.clone());
+        assert!(!remove_registration_if_current(
+            &mut links,
+            &target_route,
+            &old_target
+        ));
+        assert!(Arc::ptr_eq(&links[&target_route], &new_target));
+        assert!(Arc::ptr_eq(&links[&source_route], &source));
+    }
 
     #[derive(Default)]
     struct Wakes(AtomicUsize);

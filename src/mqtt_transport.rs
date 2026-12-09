@@ -1,6 +1,7 @@
 //! A bounded MQTT packet carrier for restricted endpoint bootstrap. Each publish
 //! carries exactly one QUIC datagram. Topics and route tokens are public.
 
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -82,8 +83,8 @@ struct ProtocolReport {
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
+        .ok()
+        .map_or(0, |duration| duration.as_millis() as u64)
 }
 
 impl Traffic {
@@ -134,7 +135,7 @@ impl BindingReport {
     fn withdraw(&self) {
         self.protocol
             .lock()
-            .unwrap()
+            .unwrap_or_else(|error| error.into_inner())
             .withdraw_ms
             .get_or_insert_with(now_ms);
     }
@@ -601,6 +602,10 @@ async fn drive_connected(
 ) -> io::Result<()> {
     let own_topic = topic(route);
     let mut qualification = Qualification::default();
+    // Keep an in-flight publish alive across eventloop events: the bounded
+    // request queue can fill while the socket is backpressured.
+    let mut pending: Option<Pin<Box<dyn Future<Output = io::Result<usize>> + Send>>> = None;
+    let mut queue_closed = false;
     loop {
         // EventLoop::poll may already own a dequeued publish while feed/flush
         // is Pending. Keep that exact future across additional queue work.
@@ -608,19 +613,37 @@ async fn drive_connected(
             let polling = eventloop.poll();
             tokio::pin!(polling);
             loop {
+                if *stop.borrow() {
+                    break None;
+                }
                 tokio::select! {
-                    biased;
                     _ = stop.changed() => break None,
                     event = &mut polling => break Some(event),
-                    item = queue.next(), if qualification.ready() => {
-                let Some(item) = item else { return Ok(()); };
-                report.queued_packets.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |depth| Some(depth.saturating_sub(1))).ok();
-                let payload = encode_datagram(route, &item.bytes)?;
-                client.try_publish(topic(item.target), QoS::AtMostOnce, false, payload)
-                    .map_err(io::Error::other)?;
-                traffic.sent_packets.fetch_add(1, Ordering::Relaxed);
-                traffic.sent_bytes.fetch_add(item.bytes.len() as u64, Ordering::Relaxed);
-
+                    result = async {
+                        match &mut pending {
+                            Some(publish) => publish.await,
+                            None => std::future::pending().await,
+                        }
+                    }, if pending.is_some() => {
+                        let length = result?;
+                        pending = None;
+                        report.queued_packets.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |depth| Some(depth.saturating_sub(1))).ok();
+                        traffic.sent_packets.fetch_add(1, Ordering::Relaxed);
+                        traffic.sent_bytes.fetch_add(length as u64, Ordering::Relaxed);
+                    }
+                    item = queue.next(), if qualification.ready() && pending.is_none() && !queue_closed => {
+                        let Some(item) = item else {
+                            queue_closed = true;
+                            continue;
+                        };
+                        let payload = encode_datagram(route, &item.bytes)?;
+                        let length = item.bytes.len();
+                        let client = client.clone();
+                        pending = Some(Box::pin(async move {
+                            client.publish(topic(item.target), QoS::AtMostOnce, false, payload)
+                                .await.map_err(io::Error::other)?;
+                            Ok(length)
+                        }));
                     }
                 }
             }
@@ -909,6 +932,34 @@ mod poll_retention_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn withdrawal_survives_a_poisoned_protocol_report() {
+        let report = Arc::new(BindingReport::default());
+        let poisoned = report.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.protocol.lock().unwrap();
+            panic!("poison test report");
+        })
+        .join();
+        let (status, receiver) = watch::channel(Status::Ready);
+        let withdrawal = RouteWithdrawal {
+            addresses: Watchable::new(Vec::new()),
+            status,
+            report: report.clone(),
+        };
+        drop(withdrawal);
+        assert_eq!(*receiver.borrow(), Status::Closed);
+        assert!(
+            report
+                .protocol
+                .lock()
+                .unwrap_err()
+                .into_inner()
+                .withdraw_ms
+                .is_some()
+        );
+    }
+
     async fn mqtt_packet(socket: &mut tokio::net::TcpStream) -> io::Result<(u8, Vec<u8>)> {
         let kind = socket.read_u8().await?;
         let mut length = 0usize;
@@ -931,7 +982,7 @@ mod poll_retention_tests {
 
     #[tokio::test]
     async fn backpressured_publish_keeps_every_datagram() {
-        const COUNT: usize = 48;
+        const COUNT: usize = QUEUE_DEPTH * 3;
         // Set the receiver window before accept, so an unread real socket
         // forces feed/flush Pending while another bounded datagram is queued.
         let listener =
@@ -1055,31 +1106,34 @@ mod poll_retention_tests {
         })
         .await
         .unwrap();
-        let shared = Shared {
+        let shared = Arc::new(Shared {
             route: own_route,
             service: None,
             outbound: Mutex::new(sender),
             status,
             shutdown: stop.clone(),
             traffic: traffic.clone(),
-            report,
-        };
+            report: report.clone(),
+        });
         let target = address_for(None, destination_route);
-        for index in 0..COUNT {
-            let mut bytes = vec![index as u8; MAX_DATAGRAM];
-            bytes[..4].copy_from_slice(&(index as u32).to_be_bytes());
-            futures_util::future::poll_fn(|cx| shared.poll_datagram(cx, &target, &bytes))
-                .await
-                .unwrap();
-        }
+        let producer = tokio::spawn(async move {
+            for index in 0..COUNT {
+                let mut bytes = vec![index as u8; MAX_DATAGRAM];
+                bytes[..4].copy_from_slice(&(index as u32).to_be_bytes());
+                futures_util::future::poll_fn(|cx| shared.poll_datagram(cx, &target, &bytes))
+                    .await
+                    .unwrap();
+            }
+        });
         tokio::time::timeout(Duration::from_secs(3), async {
-            while traffic.sent_packets() < COUNT as u64 {
+            while report.queued_packets.load(Ordering::Relaxed) < QUEUE_DEPTH as u64 {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
         release.send(()).unwrap();
+        producer.await.unwrap();
         let delivered = tokio::time::timeout(Duration::from_secs(4), delivery)
             .await
             .unwrap()

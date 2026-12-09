@@ -71,7 +71,12 @@ impl SavedNode {
         Ok(())
     }
 
-    fn set_invitation(&mut self, full: ClientInvitation, material: [u8; 96], precode: Option<[u8; 128]>) {
+    fn set_invitation(
+        &mut self,
+        full: ClientInvitation,
+        material: [u8; 96],
+        precode: Option<[u8; 128]>,
+    ) {
         let old_request = self.admission_request_id();
         self.invitation = Some(material.to_vec());
         self.precode = precode.map(|bytes| bytes[96..].try_into().unwrap());
@@ -184,8 +189,6 @@ impl Configuration {
     }
 }
 
-
-
 struct PairingPermission(BrowserGate);
 impl Drop for PairingPermission {
     fn drop(&mut self) {
@@ -231,17 +234,20 @@ impl BrowserNetwork {
         &mut self,
         password: Option<String>,
     ) -> Result<String, JsValue> {
-        self.gate.update_saved(|saved| {
-            let seed = saved
-                .creator_seed
-                .ok_or_else(|| error("no genesis credential"))?;
-            let card =
-                crate::recovery_card::RecoveryCard::new(seed, saved.invitation()?.anchor.genesis);
-            let text = card.export(password.as_deref()).map_err(error)?;
-            saved.recovery_exported = true;
-            Ok(text)
-        })
-        .await
+        self.gate
+            .update_saved(|saved| {
+                let seed = saved
+                    .creator_seed
+                    .ok_or_else(|| error("no genesis credential"))?;
+                let card = crate::recovery_card::RecoveryCard::new(
+                    seed,
+                    saved.invitation()?.anchor.genesis,
+                );
+                let text = card.export(password.as_deref()).map_err(error)?;
+                saved.recovery_exported = true;
+                Ok(text)
+            })
+            .await
     }
 
     pub fn inspect_recovery_card(
@@ -256,14 +262,15 @@ impl BrowserNetwork {
 
     /// Explicit user acknowledgment; no forced password or read-back step.
     pub async fn acknowledge_recovery_saved(&mut self) -> Result<(), JsValue> {
-        self.gate.update_saved(|saved| {
-            if saved.creator_seed.is_none() || !saved.recovery_exported {
-                return Err(error("export the recovery card first"));
-            }
-            saved.recovery_saved = true;
-            Ok(())
-        })
-        .await?;
+        self.gate
+            .update_saved(|saved| {
+                if saved.creator_seed.is_none() || !saved.recovery_exported {
+                    return Err(error("export the recovery card first"));
+                }
+                saved.recovery_saved = true;
+                Ok(())
+            })
+            .await?;
         self.refresh_service_snapshot().await
     }
 
@@ -326,7 +333,11 @@ impl BrowserNetwork {
     pub async fn new_manual_attempt(&mut self) -> Result<(), JsValue> {
         self.refresh_service_snapshot().await?;
         if self.saved.stage() == "Removed" && self.saved.precode.is_none() {
-            let invitation = self.saved.complete_invitation.clone().ok_or_else(rejected)?;
+            let invitation = self
+                .saved
+                .complete_invitation
+                .clone()
+                .ok_or_else(rejected)?;
             return self.begin_rejoin_attempt(invitation).await;
         }
         if !self.saved.manual_rejected
@@ -348,13 +359,17 @@ impl BrowserNetwork {
     /// Newly imported contact facilities take effect on the next start.
     pub async fn new_rejoin_attempt(&mut self, invitation: String) -> Result<(), JsValue> {
         self.refresh_service_snapshot().await?;
-        self.begin_rejoin_attempt(ClientInvitation::decode(invitation.as_bytes()).map_err(error)?).await
+        self.begin_rejoin_attempt(ClientInvitation::decode(invitation.as_bytes()).map_err(error)?)
+            .await
     }
 
     async fn begin_rejoin_attempt(&mut self, invitation: ClientInvitation) -> Result<(), JsValue> {
         let current = self.saved.stage();
         if !matches!(current, "Removed" | "AwaitingApproval" | "Rejected")
-            || !self.saved.verify()?.is_some_and(|auth| auth.known_removed(self.saved.identity()))
+            || !self
+                .saved
+                .verify()?
+                .is_some_and(|auth| auth.known_removed(self.saved.identity()))
         {
             return Err(error("no ended membership to rejoin"));
         }
@@ -363,8 +378,12 @@ impl BrowserNetwork {
             return Err(error("invitation belongs to another network"));
         }
         let precode = invitation.precode_bytes().map_err(error)?;
-        let same_code = precode.as_ref().map(|code| &code[96..]) == self.saved.precode.as_ref().map(|code| code.as_slice());
-        if current == "AwaitingApproval" && same_code && self.saved.invitation.as_deref() == Some(&material) {
+        let same_code = precode.as_ref().map(|code| &code[96..])
+            == self.saved.precode.as_ref().map(|code| code.as_slice());
+        if current == "AwaitingApproval"
+            && same_code
+            && self.saved.invitation.as_deref() == Some(&material)
+        {
             return Ok(());
         }
         if precode.is_some() && same_code {
@@ -409,7 +428,7 @@ impl BrowserNetwork {
             tokio_util::sync::CancellationToken::new(),
         );
         let accepting = self.incoming.receive(PAIRING_ALPN, &attempt).await?;
-        n0_future::time::timeout(
+        let (_scope, connection, delivery) = n0_future::time::timeout(
             deadline.saturating_duration_since(n0_future::time::Instant::now()),
             async {
                 let connection = Arc::new(
@@ -420,23 +439,33 @@ impl BrowserNetwork {
                         .map_err(error)?,
                 )
                 .retain_control();
-                let _scope = RequestConnection(Some(connection.clone()));
+                let scope = RequestConnection(Some(connection.clone()));
                 let delivery =
                     crate::invitation_pairing::receive(&connection, self.endpoint.id(), &info)
                         .await
                         .map_err(error)?;
-                if let Some(saved) = &self.saved.complete_invitation {
-                    if saved.encode().map_err(error)? != delivery.bytes {
-                        return Err(error("paired invitation cannot be replaced"));
-                    }
-                } else {
-                    let mut next = self.saved.clone();
-                    let mut resources = next.resources.clone().ok_or_else(rejected)?;
-                    resources.import_contact(&delivery.invitation)?;
-                    next.select_invitation(delivery.invitation.clone())?;
-                    next.resources = Some(resources);
-                    self.commit(next).await?;
-                }
+                Ok::<_, JsValue>((scope, connection, delivery))
+            },
+        )
+        .await
+        .map_err(|_| error("invitation delivery caller deadline"))??;
+        if let Some(saved) = &self.saved.complete_invitation {
+            if saved.encode().map_err(error)? != delivery.bytes {
+                return Err(error("paired invitation cannot be replaced"));
+            }
+        } else {
+            let mut next = self.saved.clone();
+            let mut resources = next.resources.clone().ok_or_else(rejected)?;
+            resources.import_contact(&delivery.invitation)?;
+            next.select_invitation(delivery.invitation.clone())?;
+            next.resources = Some(resources);
+            // Once the write starts, publish it locally even if SAVE can no
+            // longer reach the peer within the original deadline.
+            self.commit(next).await?;
+        }
+        n0_future::time::timeout(
+            deadline.saturating_duration_since(n0_future::time::Instant::now()),
+            async {
                 delivery.acknowledge().await.map_err(error)?;
                 connection.revocation_handle().closed().await;
                 Ok(())
@@ -507,14 +536,33 @@ impl BrowserNetwork {
         let mut address = self.endpoint.addr();
         let saved = self.gate.service_snapshot().ok();
         let resources = saved.as_ref().and_then(|saved| saved.resources.as_ref());
-        let relays = resources.as_ref().and_then(|resources| resources.allowed_relays().ok())
+        let relays = resources
+            .as_ref()
+            .and_then(|resources| resources.allowed_relays().ok())
             .unwrap_or_default();
-        let mqtt: Vec<_> = self.mqtt.iter().map(|(facility, _)| facility).filter(|facility| {
-            resources.as_ref().is_some_and(|resources| resources.mqtt.contains(facility))
-        }).collect();
-        let irc: Vec<_> = self.irc.iter().map(|(entry, _)| &entry.facility).filter(|facility| {
-            resources.as_ref().is_some_and(|resources| resources.irc.iter().any(|entry| &entry.facility == *facility))
-        }).collect();
+        let mqtt: Vec<_> = self
+            .mqtt
+            .iter()
+            .map(|(facility, _)| facility)
+            .filter(|facility| {
+                resources
+                    .as_ref()
+                    .is_some_and(|resources| resources.mqtt.contains(facility))
+            })
+            .collect();
+        let irc: Vec<_> = self
+            .irc
+            .iter()
+            .map(|(entry, _)| &entry.facility)
+            .filter(|facility| {
+                resources.as_ref().is_some_and(|resources| {
+                    resources
+                        .irc
+                        .iter()
+                        .any(|entry| &entry.facility == *facility)
+                })
+            })
+            .collect();
         address.addrs.retain(|address| match address {
             iroh_base::TransportAddr::Relay(relay) => relays.contains(relay),
             _ => true,

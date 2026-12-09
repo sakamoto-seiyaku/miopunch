@@ -45,7 +45,7 @@ impl BrowserClipboard {
     ) -> Rc<Self> {
         let service = Rc::new(Self {
             gate: gate.clone(),
-            cancel: Default::default(),
+            cancel: incoming.service_stop_token(),
             running: Cell::new(0),
             joined: Notify::new(),
         });
@@ -53,16 +53,10 @@ impl BrowserClipboard {
         wasm_bindgen_futures::spawn_local(async move {
             let service = owner.0.clone();
             let _owner = owner;
-            loop {
-                let Ok((accepting, deadline)) = incoming
-                    .receive_service(clipboard::CLIPBOARD_ALPN, budget, &service.cancel)
-                    .await
-                else {
-                    if service.cancel.is_cancelled() {
-                        break;
-                    }
-                    continue;
-                };
+            while let Ok((accepting, deadline)) = incoming
+                .receive_service(clipboard::CLIPBOARD_ALPN, budget, &service.cancel)
+                .await
+            {
                 use crate::connection_coordinator::{
                     AttemptContext, AttemptRole, ConnectionCoordinator, MemberPathAdapter,
                     SessionPurpose,

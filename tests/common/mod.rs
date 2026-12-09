@@ -143,12 +143,14 @@ impl Drop for LocalIrcServer {
     }
 }
 
+const IRC_QUEUE_CAPACITY: usize = 64;
+
 struct IrcClient {
     nick: String,
     has_user: bool,
     registered: bool,
     channels: BTreeSet<String>,
-    outgoing: mpsc::UnboundedSender<String>,
+    outgoing: mpsc::Sender<String>,
 }
 
 async fn serve_irc_client(
@@ -158,7 +160,7 @@ async fn serve_irc_client(
 ) -> io::Result<()> {
     let (reader, mut writer) = socket.into_split();
     let mut lines = BufReader::new(reader).lines();
-    let (outgoing, mut messages) = mpsc::unbounded_channel();
+    let (outgoing, mut messages) = mpsc::channel(IRC_QUEUE_CAPACITY);
     clients.lock().unwrap().insert(
         id,
         IrcClient {
@@ -188,9 +190,14 @@ fn handle_irc_line(clients: &mut BTreeMap<usize, IrcClient>, id: usize, line: &s
     let (command, args) = split_irc_arg(line);
     let (param, rest) = split_irc_arg(args);
     let client = clients.get_mut(&id).expect("IRC session is tracked");
+    // Never hold the shared client map across an await or block healthy
+    // sessions on a slow recipient. Fail a session if its own reply cannot fit.
     match command.to_ascii_uppercase().as_str() {
         "CAP" if param.eq_ignore_ascii_case("LS") => {
-            let _ = client.outgoing.send(":loopback CAP * LS :\r\n".into());
+            return client
+                .outgoing
+                .try_send(":loopback CAP * LS :\r\n".into())
+                .is_ok();
         }
         "NICK" | "USER" if !param.is_empty() => {
             if command.eq_ignore_ascii_case("NICK") {
@@ -202,25 +209,38 @@ fn handle_irc_line(clients: &mut BTreeMap<usize, IrcClient>, id: usize, line: &s
                 client.registered = true;
                 let nick = &client.nick;
                 // The native IRC client requires an ISUPPORT line to qualify the route.
-                let _ = client.outgoing.send(format!(
-                    ":loopback 001 {nick} :Welcome\r\n\
+                if client
+                    .outgoing
+                    .try_send(format!(
+                        ":loopback 001 {nick} :Welcome\r\n\
                      :loopback 005 {nick} CHANTYPES=#& :are supported by this server\r\n"
-                ));
+                    ))
+                    .is_err()
+                {
+                    return false;
+                }
             }
         }
         "PING" if !args.is_empty() => {
-            let _ = client
+            return client
                 .outgoing
-                .send(format!(":loopback PONG loopback {args}\r\n"));
+                .try_send(format!(":loopback PONG loopback {args}\r\n"))
+                .is_ok();
         }
         "JOIN" if client.registered => {
             let nick = &client.nick;
             for channel in param.split(',').filter(|channel| is_irc_channel(channel)) {
                 client.channels.insert(irc_fold(channel));
-                let _ = client.outgoing.send(format!(
-                    ":{nick}!u@localhost JOIN {channel}\r\n\
+                if client
+                    .outgoing
+                    .try_send(format!(
+                        ":{nick}!u@localhost JOIN {channel}\r\n\
                      :loopback 366 {nick} {channel} :End of /NAMES list.\r\n"
-                ));
+                    ))
+                    .is_err()
+                {
+                    return false;
+                }
             }
         }
         "PART" if client.registered => {
@@ -246,7 +266,7 @@ fn handle_irc_line(clients: &mut BTreeMap<usize, IrcClient>, id: usize, line: &s
                     irc_fold(&peer.nick) == target
                 };
                 if matches_target {
-                    let _ = peer.outgoing.send(message.clone());
+                    let _ = peer.outgoing.try_send(message.clone());
                 }
             }
         }
@@ -300,4 +320,33 @@ where
         .expect("spawn large-stack integration test thread")
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_irc_client_reply_queue_stops_at_capacity() {
+        let (outgoing, mut messages) = mpsc::channel(IRC_QUEUE_CAPACITY);
+        let mut clients = BTreeMap::from([(
+            0,
+            IrcClient {
+                nick: String::new(),
+                has_user: false,
+                registered: false,
+                channels: BTreeSet::new(),
+                outgoing,
+            },
+        )]);
+        for _ in 0..IRC_QUEUE_CAPACITY {
+            assert!(handle_irc_line(&mut clients, 0, "PING :ready"));
+        }
+        assert!(!handle_irc_line(&mut clients, 0, "PING :overflow"));
+        assert_eq!(
+            messages.try_recv().unwrap(),
+            ":loopback PONG loopback :ready\r\n"
+        );
+        assert!(handle_irc_line(&mut clients, 0, "PING :after-drain"));
+    }
 }

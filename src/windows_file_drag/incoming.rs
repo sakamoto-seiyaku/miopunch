@@ -13,7 +13,10 @@ use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -34,10 +37,10 @@ use windows::{
             Threading::GetCurrentThreadId,
         },
         UI::WindowsAndMessaging::{
-            DispatchMessageW, GA_ROOT, GetAncestor, GetClassNameW, GetMessageW,
-            GetPhysicalCursorPos, IDC_NO, IsChild, LoadCursorW, MSG, PM_NOREMOVE, PeekMessageW,
-            PostThreadMessageW, SetCursor, TranslateMessage, WM_MOUSEMOVE, WM_QUIT,
-            WindowFromPoint,
+            DispatchMessageW, GA_ROOT, GetAncestor, GetClassNameW, GetPhysicalCursorPos, IDC_NO,
+            IsChild, LoadCursorW, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE,
+            PeekMessageW, PostThreadMessageW, QS_ALLINPUT, SetCursor, TranslateMessage,
+            WM_MOUSEMOVE, WM_QUIT, WindowFromPoint,
         },
     },
     core::{BOOL, HRESULT, Result, implement},
@@ -99,7 +102,11 @@ impl Incoming {
             .name("miocube-file-drop".into())
             .spawn(move || {
                 let thread_id = unsafe { GetCurrentThreadId() };
-                let lifetime = Arc::new(ApartmentLifetime(thread_id));
+                let stopping = Arc::new(AtomicBool::new(false));
+                let lifetime = Arc::new(ApartmentLifetime {
+                    thread_id,
+                    stopping: stopping.clone(),
+                });
                 let setup = (|| -> Result<_> {
                     let pixels = PhysicalPixels::enter()
                         .map_err(|error| windows::core::Error::new(E_FAIL, error.to_string()))?;
@@ -170,9 +177,26 @@ impl Incoming {
                 // Cross-process COM proxies can outlive DoDragDrop. Keep
                 // dispatching until the last data object or stream releases us.
                 unsafe {
-                    while GetMessageW(&mut message, None, 0, 0).0 > 0 {
-                        let _ = TranslateMessage(&message);
-                        DispatchMessageW(&message);
+                    while !stopping.load(Ordering::Acquire) {
+                        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                            if message.message == WM_QUIT {
+                                stopping.store(true, Ordering::Release);
+                                break;
+                            }
+                            if stopping.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let _ = TranslateMessage(&message);
+                            DispatchMessageW(&message);
+                        }
+                        if !stopping.load(Ordering::Acquire) {
+                            let _ = MsgWaitForMultipleObjects(
+                                None,
+                                false,
+                                super::PUMP_WAKE_MS,
+                                QS_ALLINPUT,
+                            );
+                        }
                     }
                 }
             })
@@ -254,12 +278,16 @@ fn wake_drag(thread_id: u32) {
     }
 }
 
-struct ApartmentLifetime(u32);
+struct ApartmentLifetime {
+    thread_id: u32,
+    stopping: Arc<AtomicBool>,
+}
 
 impl Drop for ApartmentLifetime {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         unsafe {
-            let _ = PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0));
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
         }
     }
 }

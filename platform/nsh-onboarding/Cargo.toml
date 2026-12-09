@@ -12,22 +12,34 @@ crate-type = ["rlib"]
 [[bin]]
 name = "MioCube-Onboarding"
 path = "src/main.rs"
+required-features = ["host-runtime"]
+
+[features]
+default = ["host-runtime"]
+host-runtime = [
+    "dep:miopunch-native-probe", "dep:nsh-platform-windows", "dep:windows",
+    "dep:miocube-share-ipc", "nsh-base/default", "tokio/rt-multi-thread", "tokio/time",
+]
 
 [dependencies]
-miopunch-native-probe = { path = "../.." }
+miopunch-native-probe = { path = "../..", optional = true }
 nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1" }
-nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1" }
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "sync", "time"] }
+nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
+tokio = { version = "1.52.3", features = ["sync"] }
 serde_json = "1.0.151"
 miocube-types = { path = "../../crates/miocube-types" }
-miocube-share-ipc = { path = "../../crates/miocube-share-ipc" }
+miocube-share-ipc = { path = "../../crates/miocube-share-ipc", optional = true }
 qrcodegen = "=1.8.0"
 quircs = "=0.10.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
+[dev-dependencies]
+miocube-share-ipc = { path = "../../crates/miocube-share-ipc" }
+
 [target.'cfg(windows)'.dependencies]
-nsh-platform-windows = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
-windows = { version = "=0.62.2", features = [
+url = "=2.5.9"
+nsh-platform-windows = { optional = true, git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
+windows = { optional = true, version = "=0.62.2", features = [
     "ApplicationModel", "ApplicationModel_Activation", "ApplicationModel_DataTransfer",
     "ApplicationModel_DataTransfer_ShareTarget", "Foundation", "Storage", "Storage_Search", "Storage_Streams",
     "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",

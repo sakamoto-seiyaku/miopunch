@@ -287,7 +287,23 @@ impl Future for ConnectionDriver {
                 return Poll::Ready(Ok(()));
             }
         };
-        budget_exhausted |= conn.drive_transmit(cx)?;
+        match conn.drive_transmit(cx) {
+            Ok(exhausted) => budget_exhausted |= exhausted,
+            Err(error) => {
+                let reason = ConnectionError::TransportError(TransportError::new(
+                    TransportErrorCode::INTERNAL_ERROR,
+                    format!("failed to send datagram: {error}"),
+                ));
+                conn.inner.abort(reason);
+                conn.transmit.cancel_pending_transmits();
+                conn.timer = None;
+                conn.timer_deadline = None;
+                conn.forward_endpoint_events();
+                conn.forward_app_events(&this.0.shared);
+                conn.open_path.clear();
+                return Poll::Ready(Err(error));
+            }
+        }
         // If a timer expires, there might be more to transmit. When we transmit something, we
         // might need to reset a timer. Hence, we must loop until neither happens.
         let timer_work_ready = conn.drive_timer(cx);
@@ -2004,4 +2020,118 @@ pub enum SendDatagramError {
     /// The connection was lost
     #[error("connection lost")]
     ConnectionLost(#[from] ConnectionError),
+}
+
+#[cfg(all(
+    test,
+    not(wasm_browser),
+    feature = "runtime-tokio",
+    feature = "rustls",
+    any(feature = "aws-lc-rs", feature = "ring")
+))]
+mod tests {
+    use std::task::Wake;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct FailingSender;
+
+    impl UdpSender for FailingSender {
+        fn poll_send(
+            self: Pin<&mut Self>,
+            _transmit: &crate::udp::Transmit<'_>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::other("test send failed")))
+        }
+    }
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn terminal_send_error_closes_connection_and_wakes_waiters() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.into()).unwrap();
+        let config = crate::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        let mut endpoint = proto::Endpoint::new(Default::default(), None, true);
+        let runtime = Arc::new(crate::TokioRuntime);
+        let (handle, inner) = endpoint
+            .connect(
+                runtime.now(),
+                config,
+                "127.0.0.1:4433".parse().unwrap(),
+                "localhost",
+            )
+            .unwrap();
+        let (endpoint_tx, mut endpoint_rx) = mpsc::unbounded_channel();
+        let (_conn_tx, conn_rx) = mpsc::unbounded_channel();
+        let (handshake_tx, _) = oneshot::channel();
+        let (connected_tx, _) = oneshot::channel();
+        let (driver_lifetime, driver_stopped) = watch::channel(());
+        let mut state = State::new(
+            inner,
+            handle,
+            endpoint_tx,
+            conn_rx,
+            handshake_tx,
+            connected_tx,
+            Box::pin(FailingSender),
+            runtime,
+        );
+        let reader = Arc::new(WakeCount::default());
+        let writer = Arc::new(WakeCount::default());
+        let id = StreamId::new(Side::Client, Dir::Bi, 0);
+        state.blocked_readers.insert(id, reader.clone().into());
+        state.blocked_writers.insert(id, writer.clone().into());
+        let conn = Connection(ConnectionRef::from_arc(Arc::new(Arc::new(
+            ConnectionInner {
+                state: Mutex::new(state),
+                shared: Shared::default(),
+                driver_stopped,
+            },
+        ))));
+        let mut driver = ConnectionDriver(conn.0.clone());
+        let closed_wakes = Arc::new(WakeCount::default());
+        let closed_waker = closed_wakes.clone().into();
+        let mut close_cx = Context::from_waker(&closed_waker);
+        let mut driver_cx = Context::from_waker(Waker::noop());
+        let mut closed = std::pin::pin!(conn.closed());
+        let mut drained = std::pin::pin!(conn.drained());
+        assert!(closed.as_mut().poll(&mut close_cx).is_pending());
+        assert!(drained.as_mut().poll(&mut driver_cx).is_pending());
+        assert!(conn.weak_handle().is_open());
+
+        let Poll::Ready(Err(error)) = Pin::new(&mut driver).poll(&mut driver_cx) else {
+            panic!("expected the driver to return the send error");
+        };
+        assert_eq!(error.to_string(), "test send failed");
+        drop(driver_lifetime);
+        assert!(drained.as_mut().poll(&mut driver_cx).is_ready());
+        assert!(!conn.weak_handle().is_open());
+        assert_eq!(reader.0.load(Ordering::Relaxed), 1);
+        assert_eq!(writer.0.load(Ordering::Relaxed), 1);
+        assert_eq!(closed_wakes.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            closed.as_mut().poll(&mut close_cx),
+            Poll::Ready(ConnectionError::TransportError(error))
+                if error.code == TransportErrorCode::INTERNAL_ERROR
+        ));
+        while let Ok((handle, event)) = endpoint_rx.try_recv() {
+            let _ = endpoint.handle_event(handle, event);
+        }
+        assert_eq!(endpoint.open_connections(), 0);
+    }
 }

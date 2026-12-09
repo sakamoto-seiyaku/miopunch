@@ -59,8 +59,9 @@ transforms an owned deployment copy and removes it after its runtime owner ends.
 Build from the repository root with `--locked`; add `--offline` when the
 dependencies are available locally. Keep the committed toolchain, profiles and
 stable linker paths. Routine checks, tests, Windows NSH builds and pre-commit
-gates run through the shared cache entry points (omitting `--output` rotates the
-3 newest receipts inside `.artifacts/receipts/` rather than cluttering `/tmp`):
+gates run through the shared cache entry points. Omit `--output` to use rotating
+receipts in `.artifacts/receipts/`. Rotation skips active receipts, so concurrent
+runs can temporarily exceed the 3-directory retention limit.
 
 ```sh
 # Fast inner-loop incremental checks (1-5s):
@@ -84,9 +85,12 @@ rtk proxy python3 scripts/build_nsh_windows.py --debug
 rtk proxy python3 scripts/build_nsh_windows.py --release
 
 # Pre-commit full check matrix (default workspace tests + dynamically discovered
-# rtc-probe tests/tools + NSH host + browser WASM + optional Windows targets):
+# rtc-probe tests/tools + NSH host and pure UI + browser WASM + optional Windows targets):
 rtk proxy python3 scripts/cargo_cache.py gate --with-windows
 ```
+
+Use `--features` with any quick scope. Use `-p` for workspace checks only;
+`--nsh`, `--win` and `--wasm` already select a manifest.
 
 `.cargo/config.toml` sets `[profile.dev.package."*"] opt-level = 2` so
 third-party cryptographic and transport dependencies (`ring`, `ed25519`,
@@ -149,7 +153,7 @@ pin or deploy it under the lease before another JNI graph replaces it.
 
 ```sh
 rtk proxy python3 scripts/build_android_pair.py \
-  --ndk /path/to/ndk --bin miopunch-client
+  --ndk /path/to/ndk --output /path/to/new-receipt --bin miopunch-client
 ```
 
 For a batch of runtime cases, build each required SDK graph once and reuse its
@@ -209,11 +213,12 @@ verifies it, makes it read-only, and hardlinks per-run paths from that independe
 object. Subsequent identical outputs reuse that object. It never hardlinks to
 the mutable Cargo inode, overwrites an existing pin, or silently falls back to a
 full copy on another filesystem. It rejects a changed source, corrupt object,
-insufficient free space (10 GiB reserve), or growth past the default 6 GiB store
-budget. Pinning into `.artifacts/runs/<run>/` automatically retains at most the 3
-newest non-empty run directories (leaving `.artifacts/tools/` untouched) and
-garbage-collects unreferenced `.artifacts/sha256/` blobs (`st_nlink == 1`). Review
-retention before changing that budget; do not create per-ticket stores to bypass it.
+insufficient free space (10 GiB reserve), or growth past the default 6 GiB budget
+for the whole `.artifacts/` tree. Hardlinked data counts once. Pinning into
+`.artifacts/runs/<run>/` rotates non-empty run directories, skipping active runs
+and leaving `.artifacts/tools/` untouched. It also garbage-collects unreferenced
+`.artifacts/sha256/` blobs (`st_nlink == 1`). Review retention before changing the
+budget; do not create per-ticket stores to bypass it.
 Include this helper in the build driver's frozen inputs.
 
 Pins are immutable even if their original mode allowed writes. Never overwrite,

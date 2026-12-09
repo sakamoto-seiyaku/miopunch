@@ -23,7 +23,7 @@ enum Preparation<'a> {
 use serde_json::json;
 use std::{
     collections::HashMap,
-    io,
+    io::{self, Write},
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -106,7 +106,9 @@ impl Drop for ActiveTcpPath {
 }
 
 impl PreparedTcpPath {
-    pub(crate) fn network_validity(&self) -> iroh::endpoint::ObservationValidity { self.generation.clone() }
+    pub(crate) fn network_validity(&self) -> iroh::endpoint::ObservationValidity {
+        self.generation.clone()
+    }
     pub(crate) fn route(&self) -> &iroh_base::CustomAddr {
         &self.route
     }
@@ -154,13 +156,19 @@ impl PreparedTcpPath {
         gate: &AdmissionGate,
     ) -> io::Result<()> {
         self.check(connection, gate)?;
+        if let Some(claim) = &self.claim {
+            self.punch.release_claim(claim, connection)?;
+            self.check(connection, gate)?;
+        }
+        let Some(claim) = self.claim else {
+            if let Some(active) = self.active {
+                active.retain();
+            }
+            return Ok(());
+        };
         if let Some(active) = self.active {
             active.retain();
         }
-        let Some(claim) = self.claim else {
-            return Ok(());
-        };
-        self.punch.release_claim(&claim, connection)?;
         let closed = connection.weak_handle();
         let drained = connection.transport_drained();
         let mut circuit = self.circuit;
@@ -480,7 +488,8 @@ impl TcpPunch {
             }
         }
         if let Some(result) = &observation {
-            println!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "TCP_OBSERVED stable_id={} listener={} source={} destination={} candidate={}",
                 connection.stable_id(),
                 result.listener,
@@ -491,7 +500,9 @@ impl TcpPunch {
         } else if let Some(permit) = physical.take() {
             permit.finish();
         }
-        let generation = observation.as_ref().map(|result| result.generation.clone())
+        let generation = observation
+            .as_ref()
+            .map(|result| result.generation.clone())
             .unwrap_or_else(|| connection.udp_network_generation());
         check()?;
         let owned_exchange;
@@ -632,7 +643,8 @@ impl TcpPunch {
                 } else {
                     circuit = Some(primed);
                 }
-                println!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "TCP_PUNCH_START stable_id={} peer={} remote={remote}",
                     connection.stable_id(),
                     connection.remote_id()
@@ -700,7 +712,8 @@ impl TcpPunch {
                                 physical.finish();
                             }
                             physical_finished = true;
-                            println!(
+                            let _ = writeln!(
+                                std::io::stderr(),
                                 "TCP_PHYSICAL_RELEASED stable_id={} source={} remote={remote}",
                                 connection.stable_id(),
                                 observation.as_ref().expect("TCP observation").local_addr
@@ -709,7 +722,7 @@ impl TcpPunch {
                         if handshake_ready && connection.paths().iter().any(
                     |path| matches!(path.remote_addr(),TransportAddr::Custom(addr) if addr==&route),
                 ) {
-                    println!(
+                    let _ = writeln!(std::io::stderr(),
                         "TCP_PUNCH_VALIDATED stable_id={} peer={}",
                         connection.stable_id(),
                         connection.remote_id()

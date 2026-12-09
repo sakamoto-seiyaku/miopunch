@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use p2panda_core::{
     AnyOperation, Body, Extensions, Hash, Header, LogId, Operation, RawOperation, SeqNum,
     VerifyingKey,
@@ -23,10 +23,10 @@ use tracing::{Level, debug, enabled, trace, warn};
 
 use crate::ToSync;
 use crate::dedup::DEFAULT_BUFFER_CAPACITY;
-use crate::protocols::ShortFormat;
 use crate::protocols::log_sync::{
     LogSync, LogSyncError, LogSyncEvent, LogSyncMessage, LogSyncMetrics,
 };
+use crate::protocols::{PendingSend, ShortFormat};
 use crate::traits::Protocol;
 
 /// Protocol for synchronizing logs which are associated with a generic T topic.
@@ -177,10 +177,9 @@ where
                         .await
                         .map_err(|_| TopicLogSyncChannelError::EventSend)?;
 
-                    log_sync_sink
-                        .close()
-                        .await
-                        .map_err(|err| TopicLogSyncChannelError::MessageSink(format!("{err:?}")))?;
+                    // The initial sync may have stopped while flushing a frame. Do
+                    // not wait on that same write before returning the protocol error.
+                    let _ = log_sync_sink.close().now_or_never();
 
                     return Err(err.into());
                 }
@@ -189,6 +188,7 @@ where
 
         let mut metrics: Metrics = sync_metrics.into();
 
+        let mut close_sink = true;
         let result = match self.live_mode_rx {
             None => Ok(()),
             Some(mut live_mode_rx) => {
@@ -198,16 +198,26 @@ where
                 // subscription or other concurrent sync sessions. In both cases we should deduplicate
                 // messages and also check they are part of our topic sub-set selection before forwarding
                 // them on the event stream, or to the remote peer.
-                let mut close_sent = false;
+                let mut closing = false;
+                let mut outbound = PendingSend::new();
                 self.event_tx
                     .send(TopicLogSyncEvent::LiveModeStarted)
                     .await
                     .map_err(|_| TopicLogSyncChannelError::EventSend)?;
 
-                loop {
+                let result = loop {
                     tokio::select! {
-                        biased;
-                        Some(message) = live_mode_rx.recv() => {
+                        result = outbound.flush(sink), if outbound.is_pending() => {
+                            match result {
+                                Ok(Some(bytes)) => {
+                                    metrics.sent_live_bytes = metrics.sent_live_bytes.saturating_add(bytes);
+                                    metrics.sent_live_operations = metrics.sent_live_operations.saturating_add(1);
+                                }
+                                Ok(None) => {}
+                                Err(err) => break Err(TopicLogSyncChannelError::MessageSink(format!("{err:?}")).into()),
+                            }
+                        }
+                        Some(message) = live_mode_rx.recv(), if !closing && !outbound.is_pending() => {
                             match message {
                                 ToSync::Payload(operation) => {
                                     if !dedup.insert(operation.hash) {
@@ -218,49 +228,32 @@ where
                                         continue;
                                     }
 
-                                    metrics.sent_live_bytes +=
-                                        operation.header.size() + operation.header.payload_size;
-                                    metrics.sent_live_operations += 1;
-
+                                    let bytes = operation.header.size().saturating_add(operation.header.payload_size);
                                     trace!(
                                         phase = "live",
                                         id = %operation.hash.fmt_short(),
-                                        sent_ops = %metrics.sent_live_operations,
-                                        sent_bytes = %metrics.sent_live_bytes,
-                                        "sent operation"
+                                        "queue operation"
                                     );
 
-                                    let result = sink
-                                        .send(TopicLogSyncMessage::Live((
+                                    outbound.queue(
+                                        TopicLogSyncMessage::Live((
                                             operation.header.encode(),
                                             operation.body.map(|body| body.to_bytes()),
-                                        )))
-                                        .await
-                                        .map_err(|err| TopicLogSyncChannelError::MessageSink(format!("{err:?}")).into());
-
-                                    if result.is_err() {
-                                        break result;
-                                    };
+                                        )),
+                                        Some(bytes),
+                                    );
                                 }
                                 ToSync::Close => {
-                                    // We send the close and wait for the remote to close the
-                                    // connection.
-
+                                    // Send Close and wait for the remote to close its side.
                                     debug!("closing sync session");
-                                    let result = sink
-                                        .send(TopicLogSyncMessage::Close)
-                                        .await
-                                        .map_err(|err| TopicLogSyncChannelError::MessageSink(format!("{err:?}")).into());
-                                    if result.is_err() {
-                                        break result;
-                                    };
-                                    close_sent = true;
+                                    closing = true;
+                                    outbound.queue(TopicLogSyncMessage::Close, None);
                                 }
                             };
                         }
                         message = stream.next() => {
                             let Some(message) = message else {
-                                if close_sent {
+                                if closing && !outbound.is_pending() {
                                     break Ok(());
                                 }
                                 break Err(TopicLogSyncError::UnexpectedStreamClosure);
@@ -299,8 +292,9 @@ where
                                         continue;
                                     }
 
-                                    metrics.received_live_bytes += header.size() + header.payload_size;
-                                    metrics.received_live_operations += 1;
+                                    let bytes = header.size().saturating_add(header.payload_size);
+                                    metrics.received_live_bytes = metrics.received_live_bytes.saturating_add(bytes);
+                                    metrics.received_live_operations = metrics.received_live_operations.saturating_add(1);
 
                                     trace!(
                                         phase = "live",
@@ -322,7 +316,7 @@ where
                                         .map_err(|_| TopicLogSyncChannelError::EventSend)?;
                                 }
                                 Err(err) => {
-                                    if close_sent {
+                                    if closing && !outbound.is_pending() {
                                         break Ok(());
                                     }
 
@@ -331,13 +325,21 @@ where
                             }
                         }
                     }
-                }
+                };
+
+                // Closing the sink may flush buffered bytes. If the read side
+                // finished while a write was pending, let the transport owner
+                // drop it instead of waiting for that write again.
+                close_sink = !outbound.is_pending();
+                result
             }
         };
 
-        sink.close()
-            .await
-            .map_err(|err| TopicLogSyncChannelError::MessageSink(format!("{err:?}")))?;
+        if close_sink {
+            sink.close()
+                .await
+                .map_err(|err| TopicLogSyncChannelError::MessageSink(format!("{err:?}")))?;
+        }
 
         let final_event = match result.as_ref() {
             Ok(_) => {
@@ -448,19 +450,22 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn sent_bytes(&self) -> u32 {
-        self.sent_sync_bytes + self.sent_live_bytes
+        self.sent_sync_bytes.saturating_add(self.sent_live_bytes)
     }
 
     pub fn received_bytes(&self) -> u32 {
-        self.received_sync_bytes + self.received_live_bytes
+        self.received_sync_bytes
+            .saturating_add(self.received_live_bytes)
     }
 
     pub fn sent_operations(&self) -> u32 {
-        self.sent_sync_operations + self.sent_live_operations
+        self.sent_sync_operations
+            .saturating_add(self.sent_live_operations)
     }
 
     pub fn received_operations(&self) -> u32 {
-        self.received_sync_operations + self.received_live_operations
+        self.received_sync_operations
+            .saturating_add(self.received_live_operations)
     }
 }
 
@@ -632,7 +637,9 @@ pub mod tests {
 
     use crate::ToSync;
     use crate::protocols::{LogSyncError, LogSyncMessage};
-    use crate::test_utils::{Peer, TestTopicSyncMessage, run_protocol, run_protocol_uni};
+    use crate::test_utils::{
+        Peer, TestTopicSync, TestTopicSyncMessage, run_protocol, run_protocol_uni,
+    };
     use crate::traits::Protocol;
 
     use super::{TopicLogSyncError, TopicLogSyncEvent};
@@ -882,6 +889,42 @@ pub mod tests {
         );
     }
 
+    // With no ordering preference between reads and writes, make the peer wait
+    // for the local live frame and Close before reporting its own live traffic.
+    async fn exchange_live(
+        protocol: TestTopicSync,
+        initial: impl IntoIterator<Item = TestTopicSyncMessage>,
+        live: impl IntoIterator<Item = TestTopicSyncMessage>,
+    ) -> Vec<TestTopicSyncMessage> {
+        let (mut local_tx, mut remote_rx) = mpsc::channel(16);
+        let (mut remote_tx, local_rx) = mpsc::channel(16);
+        let mut local_rx = local_rx.map(Ok::<_, ()>);
+        let (result, sent) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(protocol.run(&mut local_tx, &mut local_rx), async {
+                for message in initial {
+                    remote_tx.send(message).await.unwrap();
+                }
+
+                let mut sent = Vec::new();
+                while let Some(message) = remote_rx.next().await {
+                    let closed = matches!(message, TestTopicSyncMessage::Close);
+                    sent.push(message);
+                    if closed {
+                        break;
+                    }
+                }
+                for message in live {
+                    remote_tx.send(message).await.unwrap();
+                }
+                sent
+            })
+        })
+        .await
+        .expect("live exchange must complete");
+        result.unwrap();
+        sent
+    }
+
     #[tokio::test]
     async fn live_mode() {
         let log_id = 0;
@@ -918,9 +961,9 @@ pub mod tests {
         live_mode_tx.send(ToSync::Close).await.unwrap();
 
         let total_bytes = header_bytes_0.len() + body.to_bytes().len();
-        let (_, remote_rx) = run_protocol_uni(
+        let messages = exchange_live(
             protocol,
-            &[
+            [
                 TestTopicSyncMessage::Sync(LogSyncMessage::Have(BTreeMap::default())),
                 TestTopicSyncMessage::Sync(LogSyncMessage::PreSync {
                     total_operations: 1,
@@ -931,12 +974,13 @@ pub mod tests {
                     Some(body.to_bytes()),
                 ))),
                 TestTopicSyncMessage::Sync(LogSyncMessage::Done),
+            ],
+            [
                 TestTopicSyncMessage::Live((header_1.encode(), Some(body.to_bytes()))),
                 TestTopicSyncMessage::Close,
             ],
         )
-        .await
-        .unwrap();
+        .await;
 
         std::assert_matches!(
             events_rx.recv().await.unwrap(),
@@ -967,7 +1011,6 @@ pub mod tests {
             TopicLogSyncEvent::SessionFinished { .. }
         );
 
-        let messages = remote_rx.collect::<Vec<_>>().await;
         assert_eq!(messages.len(), 4);
         for (index, message) in messages.into_iter().enumerate() {
             match index {
@@ -1040,9 +1083,9 @@ pub mod tests {
         live_mode_tx.send(ToSync::Close).await.unwrap();
 
         let total_bytes = header_bytes_0.len() + body.to_bytes().len();
-        let (_, remote_rx) = run_protocol_uni(
+        let messages = exchange_live(
             protocol,
-            &[
+            [
                 TestTopicSyncMessage::Sync(LogSyncMessage::Have(BTreeMap::default())),
                 TestTopicSyncMessage::Sync(LogSyncMessage::PreSync {
                     total_operations: 1,
@@ -1053,6 +1096,8 @@ pub mod tests {
                     Some(body.to_bytes()),
                 ))),
                 TestTopicSyncMessage::Sync(LogSyncMessage::Done),
+            ],
+            [
                 TestTopicSyncMessage::Live((header_1.encode(), Some(body.to_bytes()))),
                 // Duplicate of message sent during sync.
                 TestTopicSyncMessage::Live((header_0.encode(), Some(body.to_bytes()))),
@@ -1061,8 +1106,7 @@ pub mod tests {
                 TestTopicSyncMessage::Close,
             ],
         )
-        .await
-        .unwrap();
+        .await;
 
         std::assert_matches!(
             events_rx.recv().await.unwrap(),
@@ -1093,7 +1137,6 @@ pub mod tests {
             TopicLogSyncEvent::SessionFinished { .. }
         );
 
-        let messages = remote_rx.collect::<Vec<_>>().await;
         assert_eq!(messages.len(), 4);
         for (index, message) in messages.into_iter().enumerate() {
             match index {
@@ -1121,6 +1164,58 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn live_remote_close_does_not_wait_for_pending_write() {
+        let topic = Topic::random();
+        let mut peer = Peer::new(0).await;
+        peer.associate(&topic, &Default::default()).await;
+
+        let (session, mut events_rx, live_tx) = peer.topic_sync_protocol(topic, true);
+        let body = Body::from_bytes(b"pending write");
+        let (header, _) = peer.create_operation_no_insert(&body, 0).await;
+        live_tx
+            .send(ToSync::Payload(Operation {
+                hash: header.hash(),
+                header,
+                body: Some(body),
+            }))
+            .await
+            .unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut sink = Box::pin(futures_util::sink::unfold(
+            Some(started_tx),
+            |started, frame| async move {
+                if matches!(frame, TestTopicSyncMessage::Live(_)) {
+                    started.unwrap().send(()).unwrap();
+                    std::future::pending::<()>().await;
+                    return Ok::<_, ()>(None);
+                }
+                Ok(started)
+            },
+        ));
+        let mut stream = futures_util::stream::iter([
+            Ok::<_, ()>(TestTopicSyncMessage::Sync(LogSyncMessage::Have(
+                BTreeMap::new(),
+            ))),
+            Ok(TestTopicSyncMessage::Sync(LogSyncMessage::Done)),
+        ])
+        .chain(futures_util::stream::once(Box::pin(async {
+            started_rx.await.unwrap();
+            Ok(TestTopicSyncMessage::Close)
+        })));
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.run(&mut sink, &mut stream),
+        )
+        .await
+        .expect("remote Close must be read while the live flush is pending")
+        .unwrap();
+        let events: Vec<_> = std::iter::from_fn(|| events_rx.try_recv().ok()).collect();
+        std::assert_matches!(events.last(), Some(TopicLogSyncEvent::SessionFinished { metrics }) if metrics.sent_live_operations == 0);
+    }
+
+    #[tokio::test]
     async fn unexpected_stream_closure_sync() {
         let topic = Topic::random();
         let mut peer = Peer::new(0).await;
@@ -1128,9 +1223,13 @@ pub mod tests {
 
         let (session, mut events_rx, _live_tx) = peer.topic_sync_protocol(topic.clone(), true);
 
-        let messages = [TestTopicSyncMessage::Sync(LogSyncMessage::Have(
-            BTreeMap::default(),
-        ))];
+        let messages = [
+            TestTopicSyncMessage::Sync(LogSyncMessage::Have(BTreeMap::default())),
+            TestTopicSyncMessage::Sync(LogSyncMessage::PreSync {
+                total_operations: 1,
+                total_bytes: 64,
+            }),
+        ];
 
         let (mut local_message_tx, _remote_message_rx) = mpsc::channel(128);
         let (mut remote_message_tx, local_message_rx) = mpsc::channel(128);
@@ -1149,7 +1248,10 @@ pub mod tests {
 
         drop(remote_message_tx);
 
-        let err = handle.await.unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("EOF after PreSync must terminate the session")
+            .unwrap();
         std::assert_matches!(
             err,
             TopicLogSyncError::Sync(LogSyncError::UnexpectedStreamClosure)

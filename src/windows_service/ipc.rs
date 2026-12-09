@@ -492,8 +492,8 @@ impl FrameReader {
             return Err(IpcError::UnsupportedVersion(version));
         }
         let kind = FrameKind::try_from(self.buf[6])?;
-        let len = u32::from_le_bytes([self.buf[8], self.buf[9], self.buf[10], self.buf[11]])
-            as usize;
+        let len =
+            u32::from_le_bytes([self.buf[8], self.buf[9], self.buf[10], self.buf[11]]) as usize;
         if len > MAX_FRAME_BYTES {
             return Err(IpcError::FrameTooLarge {
                 size: len,
@@ -511,7 +511,10 @@ impl FrameReader {
     }
 
     /// Reads and validates a single raw frame without losing buffered bytes if cancelled.
-    pub async fn read_raw_frame<R>(&mut self, reader: &mut R) -> Result<(FrameKind, Vec<u8>), IpcError>
+    pub async fn read_raw_frame<R>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<(FrameKind, Vec<u8>), IpcError>
     where
         R: AsyncRead + Unpin,
     {
@@ -793,11 +796,45 @@ pub async fn complete_user_server_handshake<S, F>(
     session_cancel: &CancellationToken,
     handshake_timeout: Duration,
     write_timeout: Duration,
-    mut verify_active_session: F,
+    verify_active_session: F,
 ) -> Result<Option<(PipeRole, ConnectionLeaseGuard)>, IpcError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnMut() -> Option<u32>,
+{
+    complete_user_server_handshake_with_registration(
+        stream,
+        reader,
+        client,
+        service_name,
+        leases,
+        shutdown,
+        session_cancel,
+        handshake_timeout,
+        write_timeout,
+        verify_active_session,
+        |_| Ok(()),
+    )
+    .await
+}
+
+pub(crate) async fn complete_user_server_handshake_with_registration<S, F, G>(
+    stream: &mut S,
+    reader: &mut FrameReader,
+    client: ValidatedPipeClient,
+    service_name: &str,
+    leases: &LeaseRegistry,
+    shutdown: &CancellationToken,
+    session_cancel: &CancellationToken,
+    handshake_timeout: Duration,
+    write_timeout: Duration,
+    mut verify_active_session: F,
+    mut register: G,
+) -> Result<Option<(PipeRole, ConnectionLeaseGuard)>, IpcError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut() -> Option<u32>,
+    G: FnMut(PipeRole) -> Result<(), IpcError>,
 {
     let first_frame = tokio::select! {
         _ = shutdown.cancelled() => return Ok(None),
@@ -868,7 +905,7 @@ where
     let live_session = verify_active_session();
     check_pipe_client_session(role, client.pid, client.session_id, live_session)?;
 
-    let mut lease_guard = ConnectionLeaseGuard::allocate(leases.clone());
+    let lease_guard = ConnectionLeaseGuard::allocate(leases.clone());
     if role == PipeRole::UserCompanion {
         let companion_lease = LeaseKind::UserCompanion {
             pid: client.pid,
@@ -923,6 +960,18 @@ where
                 return Err(IpcError::UnauthorizedClient(reason));
             }
         }
+    }
+
+    if let Err(err) = register(role) {
+        let _ = write_control_with_timeout(
+            stream,
+            &ControlMessage::Shutdown {
+                reason: Some(err.to_string()),
+            },
+            write_timeout,
+        )
+        .await;
+        return Err(err);
     }
 
     let welcome = ControlMessage::Welcome {
@@ -1150,7 +1199,12 @@ where
         ));
     }
     let live_session = verify_active_session();
-    check_pipe_client_session(cfg.role, cfg.client.pid, cfg.client.session_id, live_session)?;
+    check_pipe_client_session(
+        cfg.role,
+        cfg.client.pid,
+        cfg.client.session_id,
+        live_session,
+    )?;
 
     // Register server-owned UserCompanion lease using kernel-derived identity ONLY.
     // Enforce single authoritative UserCompanion per console session so a second
@@ -1687,6 +1741,63 @@ pub use win_pipe::{
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn user_registration_completes_before_welcome_is_observable() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let registered = Arc::new(AtomicBool::new(false));
+        let registration = Arc::clone(&registered);
+        let server_task = tokio::spawn(async move {
+            let leases = LeaseRegistry::new();
+            let shutdown = CancellationToken::new();
+            let session_cancel = CancellationToken::new();
+            complete_user_server_handshake_with_registration(
+                &mut server,
+                &mut FrameReader::new(),
+                ValidatedPipeClient {
+                    pid: 1234,
+                    session_id: 1,
+                },
+                "MioCubeHostService",
+                &leases,
+                &shutdown,
+                &session_cancel,
+                HANDSHAKE_TIMEOUT,
+                WRITE_TIMEOUT,
+                || Some(1),
+                |role| {
+                    assert_eq!(role, PipeRole::UserCompanion);
+                    registration.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+        });
+        write_control_with_timeout(
+            &mut client,
+            &ControlMessage::Hello {
+                role: PipeRole::UserCompanion,
+                pid: 1234,
+                session_id: 1,
+                protocol_version: IPC_VERSION,
+            },
+            WRITE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let frame = FrameReader::new().read_frame(&mut client).await.unwrap();
+        assert!(matches!(
+            frame,
+            IpcFrame::Control(ControlMessage::Welcome { .. })
+        ));
+        assert!(registered.load(Ordering::SeqCst));
+        assert!(server_task.await.unwrap().unwrap().is_some());
+    }
+
     #[test]
     fn sddl_constants_match_hardened_security_spec() {
         assert_eq!(PipeRole::Agent.sddl(), "D:P(A;;GA;;;SY)");
@@ -1917,7 +2028,10 @@ mod tests {
             }
         };
         assert_eq!(decoded, msg);
-        assert!(cancelled_ticks > 0, "expected select! cancellations mid-frame");
+        assert!(
+            cancelled_ticks > 0,
+            "expected select! cancellations mid-frame"
+        );
 
         // Second read must report UnexpectedEof for the truncated trailing bytes.
         let err = reader.read_control(&mut rx).await.unwrap_err();

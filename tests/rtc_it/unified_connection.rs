@@ -862,266 +862,284 @@ impl EndpointHooks for CaptureRestrictedConnection {
     }
 }
 
-/// The adversarial member delays its valid readiness until the already-probed
-/// native route has retired. Real TCP carries only the remaining restricted
-/// private control on the same QUIC M, not a replacement handshake.
-#[derive(Clone, Debug)]
-struct RetireProbedRouteBeforeReady {
-    remote_endpoint: iroh::endpoint::RestrictedEndpoint,
-    remote_control: iroh_base::CustomAddr,
-    remote_connection: Arc<Mutex<Option<iroh::endpoint::WeakConnectionHandle>>>,
-    observation: Arc<Mutex<Option<serde_json::Value>>>,
+/// Hold the real member gate's freshly qualified permit before final delivery.
+/// The test retains only the restricted control capability while it retires the
+/// exact path named by that permit.
+#[derive(Debug)]
+struct PausedQualifiedPath {
+    gate: miopunch_native_probe::admission_gate::AdmissionGate,
+    qualified: Mutex<
+        Option<
+            tokio::sync::oneshot::Sender<(iroh::endpoint::ControlHandle, iroh::endpoint::PathId)>,
+        >,
+    >,
+    resume: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
-impl WireFixture for RetireProbedRouteBeforeReady {
-    async fn run(&self, connection: &ControlConnection) -> std::io::Result<()> {
-        if connection.alpn() != MEMBER_ALPN {
-            return Ok(());
-        }
-        let exchange = connection.open_control_exchange().await?;
-        let mut hello = [0; 30];
-        hello[..12].copy_from_slice(&[0, 28, b'M', b'U', b'C', b'1', 1, 1, 1, 1, 1, 1]);
-        hello[14..].copy_from_slice(&[9; 16]);
-        exchange
-            .send_message(ControlMessageFormat::Fixed { length: 30 }, &hello)
-            .await?;
-        let mut peer = [0; 30];
-        peer.copy_from_slice(
-            &exchange
-                .recv_message(ControlMessageFormat::Fixed { length: 30 })
-                .await?,
-        );
-        let mut ready = [0; 17];
-        ready.copy_from_slice(
-            &exchange
-                .recv_message(ControlMessageFormat::Fixed { length: 17 })
-                .await?,
-        );
-        assert_eq!(
-            ready,
-            [1, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9],
-            "server already completed its native probe"
-        );
-        let remote = self
-            .remote_connection
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .upgrade()
-            .unwrap();
-        let local_control = connection
-            .custom_addrs()
-            .into_iter()
-            .find(|address| address.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID)
-            .unwrap();
-        connection
-            .open_control_path(self.remote_control.clone())
-            .await?;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            let mut local_probe = None;
-            let mut remote_probe = None;
-            loop {
-                if local_probe.is_none() {
-                    local_probe = connection
-                        .paths()
-                        .iter()
-                        .find(|path| {
-                            path.remote_addr()
-                                == &iroh::TransportAddr::Custom(self.remote_control.clone())
-                        })
-                        .and_then(|path| path.start_probe().ok());
-                }
-                if remote_probe.is_none() {
-                    remote_probe = remote
-                        .paths()
-                        .iter()
-                        .find(|path| {
-                            path.remote_addr()
-                                == &iroh::TransportAddr::Custom(local_control.clone())
-                        })
-                        .and_then(|path| path.start_probe().ok());
-                }
-                if local_probe
-                    .as_ref()
-                    .is_some_and(|probe| probe.is_acknowledged() == Ok(true))
-                    && remote_probe
-                        .as_ref()
-                        .is_some_and(|probe| probe.is_acknowledged() == Ok(true))
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("real alternate private control path gets fresh authenticated ACK");
-        connection
-            .test_limit_transport_paths(vec![iroh::TransportAddr::Custom(
-                self.remote_control.clone(),
-            )])
-            .await?;
-        self.remote_endpoint
-            .control_handle(&remote)
-            .test_limit_transport_paths(vec![iroh::TransportAddr::Custom(local_control)])
-            .await?;
-        let retired: Vec<_> = remote
+
+impl EndpointAdmission for PausedQualifiedPath {
+    async fn admit(&self, control: &ControlConnection) -> std::io::Result<AdmissionOutcome> {
+        let outcome = self.gate.admit(control).await?;
+        let AdmissionOutcome::AcceptWithConfirmation {
+            permit,
+            confirmation,
+        } = outcome
+        else {
+            return Err(std::io::Error::other(
+                "member gate did not qualify a business path",
+            ));
+        };
+        let paths: Vec<_> = control
             .paths()
             .iter()
             .filter(|path| path.is_ip())
-            .map(|path| {
-                let id = path.id().to_string();
-                path.close().unwrap();
-                id
-            })
+            .map(|path| path.id())
             .collect();
-        for path in connection.paths().iter().filter(|path| path.is_ip()) {
-            let _ = path.close();
-        }
-        let control_live = remote.close_reason().is_none() && connection.close_reason().is_none();
-        assert!(
-            control_live,
-            "retiring a path keeps the restricted original M alive"
-        );
-        *self.observation.lock().unwrap() =
-            Some(serde_json::json!({"event":"unified-retired-before-ready",
-            "nativeProbeCompleted":true,"retiredPathIds":retired,"controlStillLive":control_live,
-            "controlPath":"tcp-restricted","sameOriginalM":true}));
-        let mut valid_ready = [0; 17];
-        valid_ready[0] = 1;
-        valid_ready[1..].copy_from_slice(&peer[14..]);
-        exchange
-            .send_message(ControlMessageFormat::Fixed { length: 17 }, &valid_ready)
-            .await?;
-        exchange.finish_send().await?;
-        connection.closed().await;
-        Err(std::io::Error::other("adversarial readiness attempt ended"))
+        let [path] = paths.as_slice() else {
+            return Err(std::io::Error::other("expected one qualified native path"));
+        };
+        self.qualified
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send((control.control_handle(), *path))
+            .map_err(|_| std::io::Error::other("qualification observer dropped"))?;
+        let resume = self.resume.lock().unwrap().take().unwrap();
+        resume
+            .await
+            .map_err(|_| std::io::Error::other("qualification fixture canceled"))?;
+        Ok(AdmissionOutcome::AcceptWithConfirmation {
+            permit,
+            confirmation,
+        })
+    }
+
+    fn is_current(&self, control: &ControlConnection) -> bool {
+        self.gate.is_current(control)
     }
 }
 
-#[tokio::test]
-#[ignore = "quarantine: retired probe / legacy white-box hook"]
-async fn a_retired_native_probe_cannot_release_an_ordinary_handle_through_live_private_control() {
-    let (_dir, a, b) = admitted_pair().await;
-    for node in [&a, &b] {
-        let mut config = node.resource_configuration().unwrap();
-        config.tcp_direct_disabled = true;
-        config.tcp_listen = None;
-        node.save_resource_configuration(&config).unwrap();
-    }
-    let remote_connection = Arc::new(Mutex::new(None));
-    let observation = Arc::new(Mutex::new(None));
-    let bt = Arc::new(miopunch_native_probe::tcp_transport::Traffic::default());
-    let at = Arc::new(miopunch_native_probe::tcp_transport::Traffic::default());
-    let btcp =
-        miopunch_native_probe::tcp_transport::TcpTransport::new(Ipv4Addr::LOCALHOST, bt.clone());
-    let be = b
-        .bind_configured_endpoint_with(
-            Endpoint::builder(iroh::endpoint::presets::Minimal)
-                .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
-                .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-                .unwrap()
-                .add_custom_transport(Arc::new(btcp))
-                .hooks(CaptureRestrictedConnection(remote_connection.clone())),
-        )
+async fn paused_native_endpoint(
+    node: &NativeNetwork,
+    directory: &std::path::Path,
+    carrier: miopunch_native_probe::tcp_transport::TcpTransport,
+    qualified: tokio::sync::oneshot::Sender<(
+        iroh::endpoint::ControlHandle,
+        iroh::endpoint::PathId,
+    )>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+) -> RestrictedEndpoint {
+    let key: [u8; 32] = std::fs::read(directory.join("node.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .clear_relay_transports()
+        .add_custom_transport(Arc::new(carrier))
+        .secret_key(iroh_base::SecretKey::from_bytes(&key))
+        .alpns(vec![MEMBER_ALPN.to_vec()])
+        .restricted_application(PausedQualifiedPath {
+            gate: node.admission_gate(),
+            qualified: Mutex::new(Some(qualified)),
+            resume: Mutex::new(Some(resume)),
+        })
+        .bind()
         .await
-        .unwrap();
-    let control = be
-        .endpoint()
-        .custom_addrs()
-        .into_iter()
-        .find(|address| address.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID)
-        .unwrap();
-    let atcp =
-        miopunch_native_probe::tcp_transport::TcpTransport::new(Ipv4Addr::LOCALHOST, at.clone());
-    let ae = fault_endpoint(
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_retired_native_probe_cannot_release_an_ordinary_handle_through_live_private_control() {
+    use miocube_core::connection_coordinator::{ConnectionCoordinator, UDP};
+    use miopunch_native_probe::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport, Traffic};
+
+    let (dir, a, b) = admitted_pair().await;
+    let at = Arc::new(Traffic::default());
+    let bt = Arc::new(Traffic::default());
+    let (a_qualified, a_control) = tokio::sync::oneshot::channel();
+    let (b_qualified, b_control) = tokio::sync::oneshot::channel();
+    let (a_resume, a_wait) = tokio::sync::oneshot::channel();
+    let (b_resume, b_wait) = tokio::sync::oneshot::channel();
+    let ae = paused_native_endpoint(
         &a,
-        &_dir.path().join("a"),
-        Endpoint::builder(iroh::endpoint::presets::Minimal)
-            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
-            .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-            .unwrap()
-            .add_custom_transport(Arc::new(atcp)),
-        RetireProbedRouteBeforeReady {
-            remote_endpoint: be.endpoint().clone(),
-            remote_control: control,
-            remote_connection: remote_connection.clone(),
-            observation: observation.clone(),
-        },
+        &dir.path().join("a"),
+        TcpTransport::new(Ipv4Addr::LOCALHOST, at.clone()),
+        a_qualified,
+        a_wait,
     )
     .await;
-    let bc = be.coordinator();
+    let be = paused_native_endpoint(
+        &b,
+        &dir.path().join("b"),
+        TcpTransport::new(Ipv4Addr::LOCALHOST, bt.clone()),
+        b_qualified,
+        b_wait,
+    )
+    .await;
+    let custom_address = |endpoint: &RestrictedEndpoint| {
+        endpoint
+            .custom_addrs()
+            .into_iter()
+            .find(|address| address.id() == DATA_TRANSPORT_ID)
+            .unwrap()
+    };
+    let a_tcp = custom_address(&ae);
+    let b_tcp = custom_address(&be);
+    let target = iroh::EndpointAddr::new(be.id()).with_ip_addr(
+        *be.addr()
+            .ip_addrs()
+            .find(|address| address.is_ipv4())
+            .unwrap(),
+    );
+    let ac = ConnectionCoordinator::new_restricted(ae.clone(), UDP, vec![]);
+    let bc = ConnectionCoordinator::new_restricted(be.clone(), UDP, vec![]);
+    let deadline = n0_future::time::Instant::now() + Duration::from_secs(8);
+    let context = || AttemptContext::new(deadline, tokio_util::sync::CancellationToken::new());
     let started = std::time::Instant::now();
-    let (out, rejected) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(ae.connect(be.addr(), MEMBER_ALPN), async {
-            let result = bc
-                .accept(
-                    be.endpoint().accept().await.unwrap(),
+    let (out, rejected, (a_weak, b_weak)) = tokio::time::timeout_at(deadline, async {
+        tokio::join!(
+            ac.connect(target, SessionPurpose::MemberBusiness, context()),
+            async {
+                bc.accept(
+                    be.accept().await.unwrap(),
                     SessionPurpose::MemberBusiness,
-                    attempt(),
+                    context(),
                 )
-                .await;
-            if let Ok(connection) = &result {
-                connection.close(0u32.into(), b"fixture caught premature ordinary release");
+                .await
+            },
+            async {
+                // Both notifications follow genuine fresh-ACK qualification,
+                // before either admission outcome can enter final confirmation.
+                let (left, left_ip) = a_control.await.unwrap();
+                let (right, right_ip) = b_control.await.unwrap();
+                left.open_control_path(b_tcp.clone()).await.unwrap();
+                let (left_tcp, right_tcp) = tokio::time::timeout(Duration::from_secs(3), async {
+                    let mut left_probe = None;
+                    let mut right_probe = None;
+                    loop {
+                        if left_probe.is_none() {
+                            left_probe = left
+                                .paths()
+                                .iter()
+                                .find(|path| {
+                                    path.remote_addr()
+                                        == &iroh::TransportAddr::Custom(b_tcp.clone())
+                                })
+                                .and_then(|path| {
+                                    path.start_probe().ok().map(|probe| (path.id(), probe))
+                                });
+                        }
+                        if right_probe.is_none() {
+                            right_probe = right
+                                .paths()
+                                .iter()
+                                .find(|path| {
+                                    path.remote_addr()
+                                        == &iroh::TransportAddr::Custom(a_tcp.clone())
+                                })
+                                .and_then(|path| {
+                                    path.start_probe().ok().map(|probe| (path.id(), probe))
+                                });
+                        }
+                        if left_probe
+                            .as_ref()
+                            .is_some_and(|(_, probe)| probe.is_acknowledged() == Ok(true))
+                            && right_probe
+                                .as_ref()
+                                .is_some_and(|(_, probe)| probe.is_acknowledged() == Ok(true))
+                        {
+                            break (left_probe.unwrap().0, right_probe.unwrap().0);
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("alternate private control has fresh ACKs on both sides");
+                assert!(left.qualify_data_path(left_tcp, vec![]).await.is_err());
+                assert!(right.qualify_data_path(right_tcp, vec![]).await.is_err());
+
+                for (control, id) in [(&left, left_ip), (&right, right_ip)] {
+                    if let Some(path) = control.paths().get(id) {
+                        path.close().unwrap();
+                    }
+                    assert!(control.paths().get(id).is_none());
+                    assert!(control.close_reason().is_none());
+                }
+                // Prove the same restricted M still carries private control;
+                // no test-only path mask or ordinary connection hook is needed.
+                let exchange = left.open_control_exchange().await.unwrap();
+                let format = ControlMessageFormat::Fixed { length: 4 };
+                exchange.send_message(format, b"ping").await.unwrap();
+                let peer = right.accept_control_exchange().await.unwrap();
+                assert_eq!(peer.recv_message(format).await.unwrap(), b"ping");
+                peer.send_message(format, b"pong").await.unwrap();
+                assert_eq!(exchange.recv_message(format).await.unwrap(), b"pong");
+                let weak = (left.weak_handle(), right.weak_handle());
+                a_resume.send(()).unwrap();
+                b_resume.send(()).unwrap();
+                weak
             }
-            result
-        })
+        )
     })
     .await
-    .unwrap();
-    let observed = observation
-        .lock()
-        .unwrap()
-        .take()
-        .expect("retirement reached after actual native probe");
-    println!("{observed}");
-    assert!(out.is_err());
+    .expect("bounded retirement and final admission");
+    assert!(
+        out.is_err(),
+        "retired native permit returned an ordinary handle"
+    );
     assert!(
         matches!(rejected, Err(ConnectError::DataPathUnavailable)),
-        "retired exact native route must refuse ordinary SDK handle; ordinaryHandleReturned={} error={:?}",
-        rejected.is_ok(),
-        rejected.as_ref().err().map(ToString::to_string)
+        "retired exact native route must refuse ordinary SDK handle: {rejected:?}"
     );
-    assert!(
-        !remote_connection
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .is_open()
-    );
-    let caller_ms = started.elapsed().as_millis();
+    assert!(!a_weak.is_open() && !b_weak.is_open());
     let sockets: Vec<_> = ae
         .addr()
         .ip_addrs()
         .chain(be.addr().ip_addrs())
         .copied()
         .collect();
-    let tcp_sockets: Vec<_> = ae
-        .custom_addrs()
+    let tcp_sockets: Vec<_> = [a_tcp, b_tcp]
         .into_iter()
-        .chain(be.endpoint().custom_addrs())
-        .filter(|address| address.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID)
-        .map(|address| {
-            miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(&address).unwrap()
-        })
+        .map(|address| TcpTransport::socket_addr(&address).unwrap())
         .collect();
-    drop((out, rejected, bc));
+    let caller_ms = started.elapsed().as_millis();
+    drop((out, rejected, ac, bc));
     let cleanup = std::time::Instant::now();
     tokio::join!(ae.close(), be.close());
-    drop(ae);
+    drop((ae, be));
     tokio::join!(a.close(), b.close());
+    let tcp_listener_closed = |addrs: &[SocketAddr]| -> Vec<bool> {
+        addrs
+            .iter()
+            .map(|address| {
+                matches!(
+                    std::net::TcpStream::connect_timeout(address, Duration::from_millis(100)),
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused
+                )
+            })
+            .collect()
+    };
     let immediate = socket_release(&sockets);
-    let tcp_immediate: Vec<_> = tcp_sockets
-        .iter()
-        .map(|address| std::net::TcpListener::bind(address).is_ok())
-        .collect();
+    let tcp_immediate = tcp_listener_closed(&tcp_sockets);
     let cleanup_ms = cleanup.elapsed().as_millis();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let late = socket_release(&sockets);
-    let tcp_late: Vec<_> = tcp_sockets
-        .iter()
-        .map(|address| std::net::TcpListener::bind(address).is_ok())
-        .collect();
+    let (late, tcp_late) = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let late = socket_release(&sockets);
+            let tcp_late = tcp_listener_closed(&tcp_sockets);
+            if late.iter().all(|released| *released)
+                && tcp_late.iter().all(|released| *released)
+            {
+                break (late, tcp_late);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| (socket_release(&sockets), tcp_listener_closed(&tcp_sockets)));
     assert!(late.iter().all(|released| *released));
     assert!(tcp_late.iter().all(|released| *released));
     use std::sync::atomic::Ordering;
@@ -1134,15 +1152,13 @@ async fn a_retired_native_probe_cannot_release_an_ordinary_handle_through_live_p
             )
         })
         .collect();
-    assert!(
-        outstanding.iter().all(|counts| *counts == (0, 0)),
-        "control queues drained on owned endpoint close"
-    );
+    assert!(outstanding.iter().all(|counts| *counts == (0, 0)));
     println!(
         "{}",
-        serde_json::json!({"event":"unified-retirement-refused","ordinaryHandleReturned":false,
-        "callerMs":caller_ms,"cleanupMs":cleanup_ms,"socketReleasedImmediately":immediate,"socketReleasedLate":late,
-        "tcpListenerReleasedImmediately":tcp_immediate,"tcpListenerReleasedLate":tcp_late,"controlQueuesOutstanding":outstanding})
+        serde_json::json!({"event":"unified-retirement-refused", "ordinaryHandleReturned":false,
+        "callerMs":caller_ms,"cleanupMs":cleanup_ms,"socketReleasedImmediately":immediate,
+        "socketReleasedLate":late,"tcpListenerReleasedImmediately":tcp_immediate,
+        "tcpListenerReleasedLate":tcp_late,"controlQueuesOutstanding":outstanding})
     );
 }
 
@@ -1404,16 +1420,15 @@ impl webrtc::peer_connection::PeerConnectionEventHandler for Gathered {
     }
 }
 
-/// A controlled wire peer reaches the real native RTC answer allocation, then
-/// holds the valid answer until the SDK caller cancels or the budget expires.
-/// This exercises native ownership; it makes no browser-event qualification.
+/// A controlled authenticated peer answers the SDK's real RTC offer, but
+/// withholds the answer on that same protected exchange until after retirement.
 #[cfg(feature = "rtc-probe")]
-#[derive(Clone)]
 struct DeferredRtcAnswer {
     gate: miopunch_native_probe::admission_gate::AdmissionGate,
-    offer: webrtc::peer_connection::RTCSessionDescription,
-    entered: Arc<
-        Mutex<Option<tokio::sync::oneshot::Sender<webrtc::peer_connection::RTCSessionDescription>>>,
+    pc: Arc<dyn webrtc::peer_connection::PeerConnection>,
+    gathered: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<()>>,
+    entered: Mutex<
+        Option<tokio::sync::oneshot::Sender<(iroh::endpoint::ControlExchange, serde_json::Value)>>,
     >,
 }
 #[cfg(feature = "rtc-probe")]
@@ -1425,15 +1440,17 @@ impl std::fmt::Debug for DeferredRtcAnswer {
 #[cfg(feature = "rtc-probe")]
 impl WireFixture for DeferredRtcAnswer {
     async fn run(&self, connection: &ControlConnection) -> std::io::Result<()> {
-        use miopunch_native_probe::{rtc_association as protocol, rtc_wire};
+        use miopunch_native_probe::{rtc_association as protocol, rtc_transport, rtc_wire};
         if connection.alpn() != MEMBER_ALPN {
             return Ok(());
         }
-        let exchange = connection.open_control_exchange().await?;
+        // The SDK is the QUIC initiator/RTC offerer; reply as a browser-like
+        // responder that supports only the RTC data carrier.
+        let exchange = connection.accept_control_exchange().await?;
         let nonce = [7; 16];
         let mut frame = [0; 28];
         frame[..4].copy_from_slice(b"MUC1");
-        frame[4..11].copy_from_slice(&[1, 1, 2, 1, 8, 8, 1]);
+        frame[4..11].copy_from_slice(&[1, 1, 2, 2, 8, 8, 2]);
         frame[12..].copy_from_slice(&nonce);
         exchange
             .send_message(
@@ -1441,16 +1458,17 @@ impl WireFixture for DeferredRtcAnswer {
                 &frame,
             )
             .await?;
-        let mut peer = [0; 30];
-        peer.copy_from_slice(
-            &exchange
-                .recv_message(ControlMessageFormat::Fixed { length: 30 })
-                .await?,
-        );
+        let peer = exchange
+            .recv_message(ControlMessageFormat::Fixed { length: 30 })
+            .await?;
+        assert_eq!(&peer[..6], b"\0\x1cMUC1");
+        assert_eq!(peer[9], 1, "SDK is the attempt initiator");
+        assert_eq!(peer[12], 1, "SDK is the RTC offerer");
+        assert_ne!(peer[11] & 8, 0, "SDK permits RTC");
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"miopunch/unified-attempt/1");
-        hasher.update(&nonce);
         hasher.update(&peer[14..]);
+        hasher.update(&nonce);
         let attempt = hex::encode(&hasher.finalize().as_bytes()[..16]);
         let proof = self
             .gate
@@ -1460,60 +1478,117 @@ impl WireFixture for DeferredRtcAnswer {
             &attempt,
             proof.scope().network_id(),
             proof.scope().secret_generation(),
-            &connection.id().to_string(),
             &connection.remote_id().to_string(),
+            &connection.id().to_string(),
         );
         let binding = miopunch_native_probe::rtc_probe::binding(connection, context.as_bytes())
             .map_err(std::io::Error::other)?;
-        let candidate = connection.open_control_exchange().await?;
-        rtc_wire::write_control(&candidate, &serde_json::json!({
-            "protocol":protocol::UNIFIED_RTC_PROTOCOL,"attempt":attempt,"context":context,"binding":binding,
-            "description":self.offer,"channel":protocol::datagram_channel_parameters(),"route":hex::encode([9;16]),
-            "quicDialer":connection.id().to_string(),"rtcOfferer":connection.id().to_string(),"rtcAnswerer":connection.remote_id().to_string(),
-            "remainingMs":1000,"authorizationRevision":0,"resourceRevision":0,
-        })).await?;
-        let value = rtc_wire::read_control(&candidate).await?;
-        let bound =
-            value["kind"] == "answer" && value["attempt"] == attempt && value["binding"] == binding;
-        assert!(
-            bound,
-            "the deferred answer belongs to this current protected attempt"
-        );
-        let description =
-            serde_json::from_value(value["description"].clone()).map_err(std::io::Error::other)?;
+        let candidate = connection.accept_control_exchange().await?;
+        let request = rtc_wire::read_control(&candidate).await?;
+        assert_eq!(request["protocol"], protocol::UNIFIED_RTC_PROTOCOL);
+        assert_eq!(request["attempt"], attempt);
+        assert_eq!(request["context"], context);
+        assert_eq!(request["binding"], binding);
+        assert_eq!(request["channel"], protocol::datagram_channel_parameters());
+        assert_eq!(request["quicDialer"], connection.remote_id().to_string());
+        assert_eq!(request["rtcOfferer"], connection.remote_id().to_string());
+        assert_eq!(request["rtcAnswerer"], connection.id().to_string());
+        assert_eq!(request["description"]["type"], "offer");
+        let peer_rtc = rtc_transport::RtcTransport::new();
+        let original = connection.weak_handle();
+        let route = peer_rtc.reserve(connection, move || original.is_open())?;
+        let remote_route = request["route"]
+            .as_str()
+            .ok_or_else(|| std::io::Error::other("SDK RTC route absent"))?;
+        let remote_route = hex::decode(remote_route).map_err(std::io::Error::other)?;
+        route.set_remote(iroh_base::CustomAddr::from_parts(
+            rtc_transport::TRANSPORT_ID,
+            &remote_route,
+        ))?;
+        let offer = serde_json::from_value(request["description"].clone())
+            .map_err(std::io::Error::other)?;
+        self.pc
+            .set_remote_description(offer)
+            .await
+            .map_err(std::io::Error::other)?;
+        let answer = self
+            .pc
+            .create_answer(None)
+            .await
+            .map_err(std::io::Error::other)?;
+        self.pc
+            .set_local_description(answer)
+            .await
+            .map_err(std::io::Error::other)?;
+        self.gathered
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or_else(|| std::io::Error::other("answer ICE gathering ended"))?;
+        let answer = self
+            .pc
+            .local_description()
+            .await
+            .ok_or_else(|| std::io::Error::other("real RTC answer absent"))?;
+        let response = serde_json::json!({
+            "kind":"answer", "attempt":attempt, "binding":binding,
+            "channel":protocol::datagram_channel_parameters(), "description":answer,
+            "route":hex::encode(route.local_addr().data()), "authorizationRevision":0, "resourceRevision":0,
+        });
         self.entered
             .lock()
             .unwrap()
             .take()
             .unwrap()
-            .send(description)
-            .unwrap();
-        // The caller holds the valid answer outside this hook. Cancelling the
-        // SDK attempt drops this future before any continuation can apply it.
+            .send((candidate, response))
+            .map_err(|_| std::io::Error::other("answer observer dropped"))?;
         connection.closed().await;
+        drop(route);
+        assert_eq!(peer_rtc.active_associations(), 0);
+        assert_eq!(peer_rtc.active_pumps(), 0);
         Err(std::io::Error::other("controlled late RTC answer retired"))
     }
 }
 
 #[cfg(feature = "rtc-probe")]
+async fn exchange_healthy_stream(
+    send: &mut iroh::endpoint::SendStream,
+    recv: &mut iroh::endpoint::RecvStream,
+    reply: &mut iroh::endpoint::SendStream,
+    request: &mut iroh::endpoint::RecvStream,
+    message: &[u8],
+) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        send.write_all(message).await.unwrap();
+        let mut received = vec![0; message.len()];
+        request.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, message);
+        reply.write_all(message).await.unwrap();
+        recv.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, message);
+    })
+    .await
+    .expect("bounded healthy stream exchange");
+}
+
+#[cfg(feature = "rtc-probe")]
 #[tokio::test]
-#[ignore = "quarantine: legacy white-box candidate hook"]
 async fn cancel_or_timeout_after_real_rtc_answer_retires_candidate_and_late_answer_cannot_revive_it()
  {
-    use miopunch_native_probe::rtc_association as protocol;
+    use miopunch_native_probe::{rtc_association as protocol, rtc_wire};
     use webrtc::{
         data_channel::RTCDataChannelInit,
         peer_connection::{PeerConnection, PeerConnectionBuilder},
     };
-    let (_directory, a, b) = admitted_pair().await;
+    let (directory, a, b) = admitted_pair().await;
     for node in [&a, &b] {
         let mut config = node.resource_configuration().unwrap();
         config.tcp_direct_disabled = true;
         config.tcp_listen = None;
         node.save_resource_configuration(&config).unwrap();
     }
-    // Install the real RTC carrier before creating the healthy M. Adding a
-    // carrier later intentionally retires old Member sessions in AdmissionGate.
+    // Register the RTC carrier before opening the healthy member session.
     let ae = a
         .bind_configured_endpoint_with_rtc(
             Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -1541,8 +1616,22 @@ async fn cancel_or_timeout_after_real_rtc_answer_retires_candidate_and_late_answ
         }
     );
     let (healthy, healthy_peer) = (healthy.unwrap(), healthy_peer.unwrap());
+    let stable = (healthy.stable_id(), healthy_peer.stable_id());
+    let (mut send, mut recv, mut reply, mut request) =
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (mut send, recv) = healthy.open_bi().await.unwrap();
+            send.write_all(b"open").await.unwrap();
+            let (reply, mut request) = healthy_peer.accept_bi().await.unwrap();
+            let mut opening = [0; 4];
+            request.read_exact(&mut opening).await.unwrap();
+            assert_eq!(&opening, b"open");
+            (send, recv, reply, request)
+        })
+        .await
+        .expect("bounded healthy stream setup");
     for cancel in [true, false] {
-        let (gathered, mut gathered_rx) = tokio::sync::mpsc::channel(1);
+        exchange_healthy_stream(&mut send, &mut recv, &mut reply, &mut request, b"before").await;
+        let (gathered, gathered_rx) = tokio::sync::mpsc::channel(1);
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
                 .with_udp_addrs(vec!["127.0.0.1:0".parse::<SocketAddr>().unwrap()])
@@ -1551,7 +1640,7 @@ async fn cancel_or_timeout_after_real_rtc_answer_retires_candidate_and_late_answ
                 .await
                 .unwrap(),
         );
-        let _channel = pc
+        let channel = pc
             .create_data_channel(
                 protocol::DATAGRAM_CHANNEL_LABEL,
                 Some(RTCDataChannelInit {
@@ -1564,14 +1653,6 @@ async fn cancel_or_timeout_after_real_rtc_answer_retires_candidate_and_late_answ
             )
             .await
             .unwrap();
-        pc.set_local_description(pc.create_offer(None).await.unwrap())
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), gathered_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let offer = pc.local_description().await.unwrap();
         let (entered, receiver) = tokio::sync::oneshot::channel();
         let rtc = miopunch_native_probe::rtc_transport::RtcTransport::new();
         let server = a
@@ -1586,106 +1667,107 @@ async fn cancel_or_timeout_after_real_rtc_answer_retires_candidate_and_late_answ
             .unwrap();
         let peer = fault_endpoint(
             &b,
-            &_directory.path().join("b"),
+            &directory.path().join("b"),
             Endpoint::builder(iroh::endpoint::presets::Minimal)
                 .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
                 .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
                 .unwrap(),
             DeferredRtcAnswer {
                 gate: b.admission_gate(),
-                offer,
-                entered: Arc::new(Mutex::new(Some(entered))),
+                pc: pc.clone(),
+                gathered: tokio::sync::Mutex::new(gathered_rx),
+                entered: Mutex::new(Some(entered)),
             },
         )
         .await;
-        let token = tokio_util::sync::CancellationToken::new();
-        let deadline = n0_future::time::Instant::now() + Duration::from_secs(5);
-        let client_endpoint = peer.clone();
         let address = iroh::EndpointAddr::from_parts(
-            server.endpoint().id(),
-            server
-                .addr()
+            peer.id(),
+            peer.addr()
                 .addrs
                 .into_iter()
-                .filter(|addr| !matches!(addr, iroh::TransportAddr::Ip(ip) if ip.is_ipv6())),
+                .filter(|addr| matches!(addr, iroh::TransportAddr::Ip(ip) if ip.is_ipv4())),
         );
+        let token = tokio_util::sync::CancellationToken::new();
+        let deadline = n0_future::time::Instant::now() + Duration::from_secs(16);
+        let coordinator = server.coordinator().with_member_contacts(None);
         let cancellation = token.clone();
         let dialing = tokio::spawn(async move {
-            client_endpoint
-                .connect_with_opts(
-                    address,
-                    MEMBER_ALPN,
-                    iroh::endpoint::ConnectOptions::new()
-                        .with_caller_deadline(deadline)
-                        .with_attempt_cancellation(cancellation),
-                )
-                .await
-                .unwrap()
-                .await
-        });
-        let coordinator = server.coordinator();
-        let endpoint = server.endpoint().clone();
-        let accepting = tokio::spawn(async move {
             coordinator
-                .accept(
-                    endpoint.accept().await.unwrap(),
+                .connect(
+                    address,
                     SessionPurpose::MemberBusiness,
-                    AttemptContext::new(deadline, tokio_util::sync::CancellationToken::new()),
+                    AttemptContext::new(deadline, cancellation),
                 )
                 .await
         });
-        let late_answer = tokio::time::timeout(Duration::from_secs(3), receiver)
+        let peer_endpoint = peer.clone();
+        let accepting = tokio::spawn(async move { peer_endpoint.accept().await.unwrap().await });
+        let (late_exchange, late_answer) = tokio::time::timeout(Duration::from_secs(14), receiver)
             .await
-            .unwrap()
+            .expect("real answer generated before the caller deadline")
             .unwrap();
         assert_eq!(
             rtc.active_associations(),
             1,
-            "the real answer reserved an owned association"
+            "SDK owns a real pending RTC route"
         );
         assert_eq!(rtc.active_pumps(), 0, "withheld answer cannot open a pump");
         let started = std::time::Instant::now();
         if cancel {
             token.cancel();
         }
-        let client_result = tokio::time::timeout(Duration::from_secs(6), dialing)
+        let result = tokio::time::timeout(Duration::from_secs(18), dialing)
             .await
             .unwrap()
             .unwrap();
-        let server_result = tokio::time::timeout(Duration::from_secs(6), accepting)
+        if cancel {
+            assert!(
+                matches!(result, Err(ConnectError::Cancelled)),
+                "SDK caller must observe cancellation: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(ConnectError::DeadlineExceeded)),
+                "SDK caller must observe its deadline: {result:?}"
+            );
+        }
+        let peer_result = tokio::time::timeout(Duration::from_secs(2), accepting)
             .await
             .unwrap()
             .unwrap();
         assert!(
-            client_result.is_err() && server_result.is_err(),
-            "ordinary handles must remain unavailable"
-        );
-        pc.close().await.unwrap();
-        let late_rejected = pc.set_remote_description(late_answer).await.is_err();
-        assert!(
-            late_rejected,
-            "a late answer cannot reactivate the closed fixture PC"
+            peer_result.is_err(),
+            "peer cannot receive an ordinary handle either"
         );
         tokio::time::timeout(Duration::from_secs(2), async {
-            while rtc.active_associations() != 0 {
+            while rtc.active_associations() != 0 || rtc.active_pumps() != 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .unwrap();
+        .expect("canceled RTC association and pump are retired");
+        assert!(
+            rtc_wire::write_control(&late_exchange, &late_answer)
+                .await
+                .is_err(),
+            "late answer must not enter the retired protected exchange"
+        );
+        assert_eq!(rtc.active_associations(), 0);
         assert_eq!(rtc.active_pumps(), 0);
-        streams(&healthy, &healthy_peer).await;
+        exchange_healthy_stream(&mut send, &mut recv, &mut reply, &mut request, b"after").await;
+        assert_eq!((healthy.stable_id(), healthy_peer.stable_id()), stable);
         println!(
             "{}",
-            serde_json::json!({"event":"unified-rtc-abort-after-answer","cancel":cancel,
-            "scope":"real native SDK RTC candidate with controlled wire peer; no browser callback claim",
-            "answerBoundToCurrentAttempt":true,"ordinaryHandlesReturned":false,"lateAnswerRejected":true,
-            "activeRtcAssociations":rtc.active_associations(),"activeRtcPumps":rtc.active_pumps(),
-            "healthyOriginalStreamMatched":true,"afterAnswerMs":started.elapsed().as_millis()})
+            serde_json::json!({"event":"unified-rtc-abort-after-answer", "cancel":cancel,
+            "answerBoundToCurrentAttempt":true, "ordinaryHandlesReturned":false, "lateAnswerRejected":true,
+            "activeRtcAssociations":rtc.active_associations(), "activeRtcPumps":rtc.active_pumps(),
+            "healthyOriginalStreamMatched":true, "afterAnswerMs":started.elapsed().as_millis()})
         );
+        drop((late_exchange, channel));
         pc.close().await.unwrap();
         tokio::join!(server.close(), peer.close());
     }
+    drop((send, recv, reply, request));
     healthy.close(0u32.into(), b"done");
     healthy_peer.close(0u32.into(), b"done");
     drop((healthy, healthy_peer, ac, bc));

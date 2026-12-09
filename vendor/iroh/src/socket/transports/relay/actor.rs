@@ -23,12 +23,10 @@
 //!
 //! [`Client`]: iroh_relay::client::Client
 
-#[cfg(test)]
-use std::net::SocketAddr;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     pin::{Pin, pin},
     sync::{
         Arc,
@@ -282,6 +280,22 @@ enum RunError {
         #[error(std_err)]
         source: SendError,
     },
+}
+
+fn check_relay_local_addr(
+    local_ips: &[IpAddr],
+    local_addr: Option<SocketAddr>,
+) -> Result<(), RunError> {
+    // A browser has no local interface list or WebSocket socket address.
+    // In that case the ping below is the available connection check.
+    if local_ips.is_empty() && local_addr.is_none() {
+        return Ok(());
+    }
+    match local_addr {
+        Some(addr) if local_ips.contains(&addr.ip()) => Ok(()),
+        Some(_) => Err(e!(RunError::LocalIpInvalid)),
+        None => Err(e!(RunError::LocalAddrMissing)),
+    }
 }
 
 #[allow(missing_docs)]
@@ -726,15 +740,14 @@ impl ActiveRelayActor {
                             }
                         }
                         ActiveRelayMessage::CheckConnection { local_ips } => {
-                            match client_stream.local_addr() {
-                                Some(addr) if local_ips.contains(&addr.ip()) => {
-                                    let data = state.ping_tracker.new_ping();
-                                    let fut = client_sink.send(ClientToRelayMsg::Ping(data));
-                                    self.run_sending(fut, &mut state, &mut client_stream).await?;
-                                }
-                                Some(_) => break Err(e!(RunError::LocalIpInvalid)),
-                                None => break Err(e!(RunError::LocalAddrMissing)),
+                            if let Err(error) =
+                                check_relay_local_addr(&local_ips, client_stream.local_addr())
+                            {
+                                break Err(error);
                             }
+                            let data = state.ping_tracker.new_ping();
+                            let fut = client_sink.send(ClientToRelayMsg::Ping(data));
+                            self.run_sending(fut, &mut state, &mut client_stream).await?;
                         }
                         #[cfg(test)]
                         ActiveRelayMessage::GetLocalAddr(sender) => {
@@ -1880,6 +1893,18 @@ pub(crate) struct RelayRecvDatagram {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relay_checks_liveness_when_interfaces_are_unknown() {
+        let local = "192.0.2.1:1234".parse::<std::net::SocketAddr>().unwrap();
+        let other = "192.0.2.2:1234".parse::<std::net::SocketAddr>().unwrap();
+        assert!(super::check_relay_local_addr(&[], None).is_ok());
+        assert!(super::check_relay_local_addr(&[], Some(local)).is_err());
+        let known = [local.ip()];
+        assert!(super::check_relay_local_addr(&known, Some(local)).is_ok());
+        assert!(super::check_relay_local_addr(&known, Some(other)).is_err());
+        assert!(super::check_relay_local_addr(&known, None).is_err());
+    }
+
     use std::{
         sync::{Arc, atomic::AtomicBool},
         time::Duration,

@@ -1,13 +1,16 @@
+#[cfg(any(test, feature = "host-runtime"))]
+use crate::diagnostics;
 use crate::{
     Ui, control,
     diagnostics::{
-        self, DiagnosticError, ServiceDiagnostic, ServiceSlot, sanitize_diagnostic_text,
+        DiagnosticError, ServiceDiagnostic, ServiceSlot, sanitize_diagnostic_text,
     },
     node::Action,
     peer_label,
 };
+use miocube_types::clipboard::{ClipboardStatus, Format};
+#[cfg(feature = "host-runtime")]
 use miopunch_native_probe::{
-    clipboard::{ClipboardStatus, Format},
     native_client::{ClientError, NativeClient},
     service_policy::{RuleStatus, Service},
 };
@@ -20,6 +23,7 @@ pub struct Panel {
     last_error: Option<DiagnosticError>,
 }
 
+#[cfg(feature = "host-runtime")]
 async fn policy(client: &NativeClient) -> Result<RuleStatus, ClientError> {
     let status = client.service_status().await?;
     let service = status["services"]
@@ -92,6 +96,7 @@ impl Panel {
             .any(|(id, allowed)| id == peer && *allowed)
     }
 
+    #[cfg(any(test, feature = "host-runtime"))]
     pub(crate) fn sync_error_from(&mut self, previous: Option<&Self>) {
         self.last_error = diagnostics::sync_error(
             previous
@@ -162,6 +167,7 @@ impl Panel {
         }
     }
 
+    #[cfg(feature = "host-runtime")]
     pub async fn read(
         client: &NativeClient,
         devices: &[crate::node::Device],
@@ -183,6 +189,7 @@ impl Panel {
         })
     }
 
+    #[cfg(feature = "host-runtime")]
     pub(crate) fn from_service_snapshot(
         snapshot: &miocube_types::host_ipc::ServiceClipboardSnapshot,
         devices: &[crate::node::Device],
@@ -407,6 +414,7 @@ pub(crate) fn panel(ui: Ui) -> AnyElement {
         .into_element()
 }
 
+#[cfg(feature = "host-runtime")]
 pub async fn set_access(
     client: &NativeClient,
     peer: &str,

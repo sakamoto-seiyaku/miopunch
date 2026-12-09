@@ -396,6 +396,31 @@ pub async fn serve_control_recovery(
     serve_recovery_at(connection.local_id(), connection, store, scope, secret).await
 }
 
+async fn check_pinned_admission(
+    store: &ManagementStore,
+    scope: &AdmissionScope,
+    secret: &AdmissionSecret,
+) -> Result<(), RecoveryError> {
+    let row: Option<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT generation, credential_fingerprint FROM management_admission WHERE singleton = 1",
+    )
+    .fetch_optional(&store.pool)
+    .await
+    .map_err(StoreError::from)?;
+    let Some((generation, tag)) = row else {
+        return Ok(());
+    };
+    let fingerprint = secret.fingerprint(scope);
+    if scope.network_id() != store.anchor().root.as_bytes()
+        || generation < 0
+        || scope.secret_generation() != generation as u64
+        || tag.as_slice() != fingerprint.as_slice()
+    {
+        return Err(RecoveryError::Rejected);
+    }
+    Ok(())
+}
+
 async fn serve_recovery_at(
     local_id: EndpointId,
     connection: &(impl AuthenticatedControl + ?Sized),
@@ -434,6 +459,7 @@ async fn serve_recovery_at(
             .map(|record| (record.header, record.body))
             .collect();
         store.ensure_admissions_open().await?;
+        check_pinned_admission(store, scope, secret).await?;
         send_history(
             &exchange,
             anchor,

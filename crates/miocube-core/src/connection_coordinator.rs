@@ -157,7 +157,9 @@ impl SessionPurpose {
             | crate::service_policy::POLICY_ALPN
             | crate::device_operation::DEVICE_ALPN
             | crate::credential_custody::CUSTODY_ALPN => Some(Self::MemberBusiness),
-            other if crate::clipboard::CLIPBOARD_ALPNS.contains(&other) => Some(Self::MemberBusiness),
+            other if crate::clipboard::CLIPBOARD_ALPNS.contains(&other) => {
+                Some(Self::MemberBusiness)
+            }
             ADMISSION_REQUEST_ALPN | PRECODE_REQUEST_ALPN | ADMISSION_RECEIPT_ALPN => {
                 Some(Self::AdmissionRequest)
             }
@@ -589,7 +591,9 @@ impl ConnectError {
         use crate::session_maintenance::{LocalNatBudgetError, MaintenanceDeferral};
 
         if let Some(cause) = MaintenanceDeferral::from_error(error) {
-            return Self::PathDeferred { remote: matches!(cause, MaintenanceDeferral::Remote) };
+            return Self::PathDeferred {
+                remote: matches!(cause, MaintenanceDeferral::Remote),
+            };
         }
         if LocalNatBudgetError::is_local_limit(error) {
             return Self::LocalNatBudget(error.to_string());
@@ -599,7 +603,9 @@ impl ConnectError {
             Some(ControlFailure::InvalidControl) => Self::InvalidControl,
             Some(ControlFailure::IdentityOrAdmissionRejected) => Self::IdentityOrAdmissionRejected,
             Some(ControlFailure::DeadlineExceeded) => Self::DeadlineExceeded,
-            Some(ControlFailure::DataPathUnavailable | ControlFailure::Active(_)) => Self::DataPathUnavailable,
+            Some(ControlFailure::DataPathUnavailable | ControlFailure::Active(_)) => {
+                Self::DataPathUnavailable
+            }
             None => match error.kind() {
                 io::ErrorKind::TimedOut => Self::DeadlineExceeded,
                 io::ErrorKind::Interrupted => Self::Cancelled,
@@ -951,7 +957,10 @@ pub trait MemberContactBook: Send + Sync {
         self: std::sync::Arc<Self>,
         peer: iroh::EndpointId,
     ) -> Pin<
-        Box<dyn Future<Output = io::Result<Vec<(TransportAddr, iroh::endpoint::MemberDialSource)>>> + Send>,
+        Box<
+            dyn Future<Output = io::Result<Vec<(TransportAddr, iroh::endpoint::MemberDialSource)>>>
+                + Send,
+        >,
     >;
 
     fn observe_async<'a>(
@@ -1030,7 +1039,10 @@ impl ConnectionCoordinator {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn with_migration(mut self, context: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>) -> Self {
+    pub fn with_migration(
+        mut self,
+        context: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Self {
         self.migration = context;
         self
     }
@@ -1080,7 +1092,13 @@ impl ConnectionCoordinator {
         log: AttemptLog,
     ) -> Result<QualifiedRoute, ContactDialFailure> {
         self.dial_with_caller_deadline(
-            target, purpose, attempt, wire_alpn, control_only, log, attempt.deadline,
+            target,
+            purpose,
+            attempt,
+            wire_alpn,
+            control_only,
+            log,
+            attempt.deadline,
         )
         .await
     }
@@ -1140,7 +1158,10 @@ impl ConnectionCoordinator {
             .with_diagnostic_dial(log.local_id, phase.id());
         if wire_alpn == crate::clipboard::CLIPBOARD_ALPNS[0] {
             options = options.with_additional_alpns(
-                crate::clipboard::CLIPBOARD_ALPNS[1..].iter().map(|alpn| alpn.to_vec()).collect(),
+                crate::clipboard::CLIPBOARD_ALPNS[1..]
+                    .iter()
+                    .map(|alpn| alpn.to_vec())
+                    .collect(),
             );
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1278,7 +1299,13 @@ impl ConnectionCoordinator {
             let cancellation = route_attempt.cancellation.drop_guard_ref();
             let data = iroh::EndpointAddr::new(id).with_addrs([(*route).clone()]);
             let mut work = Box::pin(self.dial_with_caller_deadline(
-                data, purpose, &route_attempt, wire_alpn, control_only, log, caller_deadline,
+                data,
+                purpose,
+                &route_attempt,
+                wire_alpn,
+                control_only,
+                log,
+                caller_deadline,
             ));
             match n0_future::time::timeout(share, &mut work).await {
                 Ok(Ok(connection)) => {
@@ -1322,7 +1349,14 @@ impl ConnectionCoordinator {
         if routes.len() < 2 {
             return self
                 .dial_ordered_routes(
-                    id, &routes, purpose, attempt, wire_alpn, control_only, log, caller_deadline,
+                    id,
+                    &routes,
+                    purpose,
+                    attempt,
+                    wire_alpn,
+                    control_only,
+                    log,
+                    caller_deadline,
                 )
                 .await;
         }
@@ -1434,9 +1468,9 @@ impl ConnectionCoordinator {
             false,
             AttemptLog::new(AttemptRole::Initiator, "connect"),
         )
-            .await?
-            .business()
-            .map_err(ContactDialFailure::Terminal)
+        .await?
+        .business()
+        .map_err(ContactDialFailure::Terminal)
     }
     pub fn connect_delivery(
         &self,
@@ -1475,199 +1509,188 @@ impl ConnectionCoordinator {
         control_only: bool,
         log: AttemptLog,
     ) -> Result<ConnectionDelivery, ContactDialFailure> {
-        let purpose =
-            SessionPurpose::from_alpn(wire_alpn)
-                .ok_or(ContactDialFailure::Terminal(ConnectError::ProtocolUnsupported))?;
+        let purpose = SessionPurpose::from_alpn(wire_alpn).ok_or(ContactDialFailure::Terminal(
+            ConnectError::ProtocolUnsupported,
+        ))?;
         // The caller clock classifies cancellation/deadline as terminal while
         // the route result retains the existing reachability classification.
         let caller_deadline = attempt.deadline;
-        let qualified = attempt.run(async {
-            let routes = async {
-                #[allow(unused_mut)]
-                let mut recent_routes: Vec<TransportAddr> = Vec::new();
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(contacts) = &self.member_contacts {
-                    for (address, source) in contacts.clone().candidates(target.id).await
-                        .map_err(|e| ContactDialFailure::Terminal(ConnectError::Transport(e.to_string())))?
-                    {
-                        if matches!(source, iroh::endpoint::MemberDialSource::Recent) {
-                            recent_routes.push(address.clone());
-                        }
-                        target.addrs.insert(address);
-                    }
-                }
-                if purpose.requires_data() && self.permitted == 0 {
-                    return Err(ContactDialFailure::Terminal(ConnectError::DataPathUnavailable));
-                }
-                target.addrs.retain(|address| match address {
-                    TransportAddr::Ip(_) => self.permitted & UDP != 0,
-                    TransportAddr::Relay(_) => self.permitted & RELAY != 0,
-                    TransportAddr::Custom(address) => self.contact_ids.contains(&address.id()),
-                    _ => false,
-                });
-                let mut active_ips = Vec::new();
-                if let Some(info) = self.endpoint.remote_info(target.id).await {
-                    for entry in info.addrs() {
-                        if self.permitted & UDP != 0
-                            && matches!(entry.usage(), iroh::endpoint::TransportAddrUsage::Active)
-                            && let TransportAddr::Ip(address) = entry.addr()
+        let qualified = attempt
+            .run(async {
+                let routes = async {
+                    #[allow(unused_mut)]
+                    let mut recent_routes: Vec<TransportAddr> = Vec::new();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(contacts) = &self.member_contacts {
+                        for (address, source) in
+                            contacts.clone().candidates(target.id).await.map_err(|e| {
+                                ContactDialFailure::Terminal(ConnectError::Transport(e.to_string()))
+                            })?
                         {
-                            active_ips.push(TransportAddr::Ip(*address));
+                            if matches!(source, iroh::endpoint::MemberDialSource::Recent) {
+                                recent_routes.push(address.clone());
+                            }
+                            target.addrs.insert(address);
                         }
                     }
-                }
-                target.addrs.extend(active_ips.iter().cloned());
-                let member_relay_fallbacks = self.member_relay_fallbacks.as_deref();
-                if target.addrs.is_empty() && member_relay_fallbacks.is_none_or(<[_]>::is_empty) {
-                    return Err(ContactDialFailure::Terminal(ConnectError::DataPathUnavailable));
-                }
-                let is_active_ip = |address: &TransportAddr| {
-                    matches!(address, TransportAddr::Ip(_))
-                        && active_ips.iter().any(|active| active == address)
-                };
-                // A currently open IP path is the strongest direct hint. Relay
-                // routes remain eligible on first contact, even without a
-                // cached peer path. Unverified or inactive IP announcements
-                // are held until member/public contact has had its turn.
-                let active_routes: Vec<_> = target
-                    .addrs
-                    .iter()
-                    .filter(|address| is_active_ip(address))
-                    .collect();
-                let mut relay_routes: Vec<_> = target
-                    .addrs
-                    .iter()
-                    .filter(|address| {
-                        matches!(address, TransportAddr::Relay(_))
-                            || matches!(address, TransportAddr::Custom(route)
-                            if Some(route.id()) == self.member_data_id)
-                    })
-                    .collect();
-                let background_race = self
-                    .background_relay_race
-                    .as_ref()
-                    .filter(|_| purpose == SessionPurpose::ActiveImprovement && control_only);
-                if let Some(fallbacks) = member_relay_fallbacks {
-                    relay_routes.sort_by_key(|route| {
-                        recent_routes
-                            .iter()
-                            .position(|preferred| preferred == *route)
-                            .unwrap_or(usize::MAX)
-                    });
-                    relay_routes.extend(
-                        fallbacks
-                            .iter()
-                            .filter(|route| !target.addrs.contains(*route)),
-                    );
-                } else if let Some(race) = background_race {
-                    relay_routes.sort_by_key(|route| race.preferred.as_ref() != Some(*route));
-                } else {
-                    relay_routes.sort_by_key(|route| !recent_routes.contains(route));
-                }
-                let dial_group =
-                    async |routes: Vec<&TransportAddr>, route_attempt: &AttemptContext| {
-                        self.dial_ordered_routes(
-                            target.id,
-                            &routes,
-                            purpose,
-                            route_attempt,
-                            wire_alpn,
-                            control_only,
-                            log,
-                            caller_deadline,
-                        )
-                        .await
-                    };
-                let mut public_contact = target.clone();
-                public_contact.addrs.retain(|address| {
-                    !matches!(address, TransportAddr::Ip(_) | TransportAddr::Relay(_))
-                        && !matches!(address, TransportAddr::Custom(route)
-                            if Some(route.id()) == self.member_data_id)
-                });
-                let member_contact_routes: Vec<_> = if let Some(member_id) = self.member_contact_id
-                {
-                    public_contact.addrs.retain(|address| {
-                        !matches!(address,
-                        TransportAddr::Custom(route) if route.id() == member_id)
-                    });
-                    if self
-                        .endpoint
-                        .custom_addrs()
-                        .iter()
-                        .any(|local| local.id() == member_id)
-                    {
-                        target
-                            .addrs
-                            .iter()
-                            .filter_map(|address| match address {
-                                TransportAddr::Custom(route) if route.id() == member_id => {
-                                    Some(route)
-                                }
-                                _ => None,
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
+                    if purpose.requires_data() && self.permitted == 0 {
+                        return Err(ContactDialFailure::Terminal(
+                            ConnectError::DataPathUnavailable,
+                        ));
                     }
-                } else {
-                    Vec::new()
-                };
-                // Cold direct-only targets still need their announced IP
-                // fallback. When a contact alternative exists, this comes
-                // after member signaling and configured public contact.
-                let mut inactive_ips: Vec<_> = target
-                    .addrs
-                    .iter()
-                    .filter(|address| {
-                        matches!(address, TransportAddr::Ip(_)) && !is_active_ip(address)
-                    })
-                    .collect();
-                // A recently working address is still a hint. Give it the
-                // first bounded share, preserving time for current caller
-                // candidates if that old address has become unreachable.
-                inactive_ips.sort_by_key(|route| !recent_routes.contains(route));
-
-                let has_relay_routes = !relay_routes.is_empty();
-                let has_preferred = !active_routes.is_empty() || has_relay_routes;
-                let has_member_contact = !member_contact_routes.is_empty();
-                let has_public_contact = !public_contact.addrs.is_empty();
-                let has_inactive_ips = !inactive_ips.is_empty();
-                let later_after_preferred = u32::from(has_member_contact)
-                    + u32::from(has_public_contact)
-                    + u32::from(has_inactive_ips);
-                let later_after_member =
-                    u32::from(has_public_contact) + u32::from(has_inactive_ips);
-                let later_after_public = u32::from(has_inactive_ips);
-
-                let race_relays = background_race.is_some() && active_routes.is_empty();
-                let dial_relays = async |route_attempt: &AttemptContext| {
-                    if member_relay_fallbacks.is_some() {
-                        return self
-                            .dial_staggered_relays(
+                    target.addrs.retain(|address| match address {
+                        TransportAddr::Ip(_) => self.permitted & UDP != 0,
+                        TransportAddr::Relay(_) => self.permitted & RELAY != 0,
+                        TransportAddr::Custom(address) => self.contact_ids.contains(&address.id()),
+                        _ => false,
+                    });
+                    let mut active_ips = Vec::new();
+                    if let Some(info) = self.endpoint.remote_info(target.id).await {
+                        for entry in info.addrs() {
+                            if self.permitted & UDP != 0
+                                && matches!(
+                                    entry.usage(),
+                                    iroh::endpoint::TransportAddrUsage::Active
+                                )
+                                && let TransportAddr::Ip(address) = entry.addr()
+                            {
+                                active_ips.push(TransportAddr::Ip(*address));
+                            }
+                        }
+                    }
+                    target.addrs.extend(active_ips.iter().cloned());
+                    let member_relay_fallbacks = self.member_relay_fallbacks.as_deref();
+                    if target.addrs.is_empty() && member_relay_fallbacks.is_none_or(<[_]>::is_empty)
+                    {
+                        return Err(ContactDialFailure::Terminal(
+                            ConnectError::DataPathUnavailable,
+                        ));
+                    }
+                    let is_active_ip = |address: &TransportAddr| {
+                        matches!(address, TransportAddr::Ip(_))
+                            && active_ips.iter().any(|active| active == address)
+                    };
+                    // A currently open IP path is the strongest direct hint. Relay
+                    // routes remain eligible on first contact, even without a
+                    // cached peer path. Unverified or inactive IP announcements
+                    // are held until member/public contact has had its turn.
+                    let active_routes: Vec<_> = target
+                        .addrs
+                        .iter()
+                        .filter(|address| is_active_ip(address))
+                        .collect();
+                    let mut relay_routes: Vec<_> = target
+                        .addrs
+                        .iter()
+                        .filter(|address| {
+                            matches!(address, TransportAddr::Relay(_))
+                                || matches!(address, TransportAddr::Custom(route)
+                            if Some(route.id()) == self.member_data_id)
+                        })
+                        .collect();
+                    let background_race = self
+                        .background_relay_race
+                        .as_ref()
+                        .filter(|_| purpose == SessionPurpose::ActiveImprovement && control_only);
+                    if let Some(fallbacks) = member_relay_fallbacks {
+                        relay_routes.sort_by_key(|route| {
+                            recent_routes
+                                .iter()
+                                .position(|preferred| preferred == *route)
+                                .unwrap_or(usize::MAX)
+                        });
+                        relay_routes.extend(
+                            fallbacks
+                                .iter()
+                                .filter(|route| !target.addrs.contains(*route)),
+                        );
+                    } else if let Some(race) = background_race {
+                        relay_routes.sort_by_key(|route| race.preferred.as_ref() != Some(*route));
+                    } else {
+                        relay_routes.sort_by_key(|route| !recent_routes.contains(route));
+                    }
+                    let dial_group =
+                        async |routes: Vec<&TransportAddr>, route_attempt: &AttemptContext| {
+                            self.dial_ordered_routes(
                                 target.id,
-                                relay_routes,
+                                &routes,
                                 purpose,
-                                wire_alpn,
                                 route_attempt,
+                                wire_alpn,
+                                control_only,
                                 log,
                                 caller_deadline,
                             )
-                            .await;
-                    }
-                    if race_relays {
-                        let (network, other): (Vec<_>, Vec<_>) = relay_routes
-                            .iter()
-                            .copied()
-                            .partition(|route| matches!(route, TransportAddr::Relay(_)));
-                        if network.len() >= 2 {
-                            let phase = log.phase(
-                                "background-relay-race",
-                                json!({"routeCount":network.len()}),
-                            );
-                            let result = self
+                            .await
+                        };
+                    let mut public_contact = target.clone();
+                    public_contact.addrs.retain(|address| {
+                        !matches!(address, TransportAddr::Ip(_) | TransportAddr::Relay(_))
+                            && !matches!(address, TransportAddr::Custom(route)
+                            if Some(route.id()) == self.member_data_id)
+                    });
+                    let member_contact_routes: Vec<_> =
+                        if let Some(member_id) = self.member_contact_id {
+                            public_contact.addrs.retain(|address| {
+                                !matches!(address,
+                        TransportAddr::Custom(route) if route.id() == member_id)
+                            });
+                            if self
+                                .endpoint
+                                .custom_addrs()
+                                .iter()
+                                .any(|local| local.id() == member_id)
+                            {
+                                target
+                                    .addrs
+                                    .iter()
+                                    .filter_map(|address| match address {
+                                        TransportAddr::Custom(route) if route.id() == member_id => {
+                                            Some(route)
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                    // Cold direct-only targets still need their announced IP
+                    // fallback. When a contact alternative exists, this comes
+                    // after member signaling and configured public contact.
+                    let mut inactive_ips: Vec<_> = target
+                        .addrs
+                        .iter()
+                        .filter(|address| {
+                            matches!(address, TransportAddr::Ip(_)) && !is_active_ip(address)
+                        })
+                        .collect();
+                    // A recently working address is still a hint. Give it the
+                    // first bounded share, preserving time for current caller
+                    // candidates if that old address has become unreachable.
+                    inactive_ips.sort_by_key(|route| !recent_routes.contains(route));
+
+                    let has_relay_routes = !relay_routes.is_empty();
+                    let has_preferred = !active_routes.is_empty() || has_relay_routes;
+                    let has_member_contact = !member_contact_routes.is_empty();
+                    let has_public_contact = !public_contact.addrs.is_empty();
+                    let has_inactive_ips = !inactive_ips.is_empty();
+                    let later_after_preferred = u32::from(has_member_contact)
+                        + u32::from(has_public_contact)
+                        + u32::from(has_inactive_ips);
+                    let later_after_member =
+                        u32::from(has_public_contact) + u32::from(has_inactive_ips);
+                    let later_after_public = u32::from(has_inactive_ips);
+
+                    let race_relays = background_race.is_some() && active_routes.is_empty();
+                    let dial_relays = async |route_attempt: &AttemptContext| {
+                        if member_relay_fallbacks.is_some() {
+                            return self
                                 .dial_staggered_relays(
                                     target.id,
-                                    network,
+                                    relay_routes,
                                     purpose,
                                     wire_alpn,
                                     route_attempt,
@@ -1675,173 +1698,196 @@ impl ConnectionCoordinator {
                                     caller_deadline,
                                 )
                                 .await;
-                            match &result {
-                                Ok(winner) => phase.finish_with(
-                                    "succeeded",
-                                    json!({
-                                        "winnerRoutePhaseId":winner.log.route_phase_id,
-                                    }),
-                                ),
-                                Err(ContactDialFailure::Unavailable(_)) => {
-                                    phase.finish("unavailable")
+                        }
+                        if race_relays {
+                            let (network, other): (Vec<_>, Vec<_>) = relay_routes
+                                .iter()
+                                .copied()
+                                .partition(|route| matches!(route, TransportAddr::Relay(_)));
+                            if network.len() >= 2 {
+                                let phase = log.phase(
+                                    "background-relay-race",
+                                    json!({"routeCount":network.len()}),
+                                );
+                                let result = self
+                                    .dial_staggered_relays(
+                                        target.id,
+                                        network,
+                                        purpose,
+                                        wire_alpn,
+                                        route_attempt,
+                                        log,
+                                        caller_deadline,
+                                    )
+                                    .await;
+                                match &result {
+                                    Ok(winner) => phase.finish_with(
+                                        "succeeded",
+                                        json!({
+                                            "winnerRoutePhaseId":winner.log.route_phase_id,
+                                        }),
+                                    ),
+                                    Err(ContactDialFailure::Unavailable(_)) => {
+                                        phase.finish("unavailable")
+                                    }
+                                    Err(ContactDialFailure::Terminal(_)) => phase.finish("failed"),
                                 }
-                                Err(ContactDialFailure::Terminal(_)) => phase.finish("failed"),
+                                return match result {
+                                    Err(ContactDialFailure::Unavailable(_))
+                                        if !other.is_empty() =>
+                                    {
+                                        dial_group(other, route_attempt).await
+                                    }
+                                    result => result,
+                                };
                             }
-                            return match result {
-                                Err(ContactDialFailure::Unavailable(_)) if !other.is_empty() => {
-                                    dial_group(other, route_attempt).await
+                        }
+                        dial_group(relay_routes, route_attempt).await
+                    };
+                    let mut last_unavailable = ConnectError::DataPathUnavailable;
+                    if has_preferred {
+                        let preferred = run_contact_stage(
+                            &attempt,
+                            later_after_preferred,
+                            |stage_attempt| async move {
+                                if active_routes.is_empty() {
+                                    dial_relays(&stage_attempt).await
+                                } else if !has_relay_routes {
+                                    dial_group(active_routes, &stage_attempt).await
+                                } else {
+                                    let active_attempt = stage_attempt.child();
+                                    let relay_attempt = stage_attempt.child();
+                                    race_contact_routes(
+                                        (
+                                            &active_attempt,
+                                            Box::pin(dial_group(active_routes, &active_attempt)),
+                                        ),
+                                        (&relay_attempt, Box::pin(dial_relays(&relay_attempt))),
+                                    )
+                                    .await
                                 }
-                                result => result,
-                            };
+                            },
+                        )
+                        .await;
+                        match preferred {
+                            Ok(route) => return Ok(route),
+                            Err(error @ ContactDialFailure::Terminal(_)) => return Err(error),
+                            Err(ContactDialFailure::Unavailable(error)) => last_unavailable = error,
                         }
                     }
-                    dial_group(relay_routes, route_attempt).await
-                };
-                let mut last_unavailable = ConnectError::DataPathUnavailable;
-                if has_preferred {
-                    let preferred = run_contact_stage(
-                        &attempt,
-                        later_after_preferred,
-                        |stage_attempt| async move {
-                            if active_routes.is_empty() {
-                                dial_relays(&stage_attempt).await
-                            } else if !has_relay_routes {
-                                dial_group(active_routes, &stage_attempt).await
-                            } else {
-                                let active_attempt = stage_attempt.child();
-                                let relay_attempt = stage_attempt.child();
-                                race_contact_routes(
-                                    (
-                                        &active_attempt,
-                                        Box::pin(dial_group(active_routes, &active_attempt)),
-                                    ),
-                                    (&relay_attempt, Box::pin(dial_relays(&relay_attempt))),
-                                )
-                                .await
-                            }
-                        },
-                    )
-                    .await;
-                    match preferred {
-                        Ok(route) => return Ok(route),
-                        Err(error @ ContactDialFailure::Terminal(_)) => return Err(error),
-                        Err(ContactDialFailure::Unavailable(error)) => last_unavailable = error,
-                    }
-                }
-                if has_member_contact
-                    && let Some(member_id) = self.member_contact_id
-                {
-                    let member_routes = &member_contact_routes;
-                    let member_result = run_contact_stage(
-                        &attempt,
-                        later_after_member,
-                        |stage_attempt| async move {
-                            let mut stage_unavailable = None;
-                            for (index, route) in member_routes.iter().enumerate() {
-                                // A withdrawn local member registration is actual
-                                // unavailability, including an endpoint/link retirement
-                                // since this coordinator was constructed.
-                                if !self
-                                    .endpoint
-                                    .custom_addrs()
-                                    .iter()
-                                    .any(|local| local.id() == member_id)
-                                {
-                                    break;
-                                }
-                                let later_routes =
-                                    u32::try_from(member_routes.len() - index - 1).unwrap_or(0);
-                                let member = iroh::EndpointAddr::new(target.id)
-                                    .with_addrs([TransportAddr::Custom((*route).clone())]);
-                                match run_contact_stage(
-                                    &stage_attempt,
-                                    later_routes,
-                                    |route_attempt| async move {
-                                        self.dial_with_caller_deadline(
-                                            member,
-                                            purpose,
-                                            &route_attempt,
-                                            wire_alpn,
-                                            control_only,
-                                            log,
-                                            caller_deadline,
-                                        )
-                                        .await
-                                    },
-                                )
-                                .await
-                                {
-                                    Ok(connection) => return Ok(connection),
-                                    Err(error @ ContactDialFailure::Terminal(_)) => {
-                                        return Err(error);
+                    if has_member_contact && let Some(member_id) = self.member_contact_id {
+                        let member_routes = &member_contact_routes;
+                        let member_result = run_contact_stage(
+                            &attempt,
+                            later_after_member,
+                            |stage_attempt| async move {
+                                let mut stage_unavailable = None;
+                                for (index, route) in member_routes.iter().enumerate() {
+                                    // A withdrawn local member registration is actual
+                                    // unavailability, including an endpoint/link retirement
+                                    // since this coordinator was constructed.
+                                    if !self
+                                        .endpoint
+                                        .custom_addrs()
+                                        .iter()
+                                        .any(|local| local.id() == member_id)
+                                    {
+                                        break;
                                     }
-                                    Err(ContactDialFailure::Unavailable(error)) => {
-                                        stage_unavailable = Some(error);
+                                    let later_routes =
+                                        u32::try_from(member_routes.len() - index - 1).unwrap_or(0);
+                                    let member = iroh::EndpointAddr::new(target.id)
+                                        .with_addrs([TransportAddr::Custom((*route).clone())]);
+                                    match run_contact_stage(
+                                        &stage_attempt,
+                                        later_routes,
+                                        |route_attempt| async move {
+                                            self.dial_with_caller_deadline(
+                                                member,
+                                                purpose,
+                                                &route_attempt,
+                                                wire_alpn,
+                                                control_only,
+                                                log,
+                                                caller_deadline,
+                                            )
+                                            .await
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        Ok(connection) => return Ok(connection),
+                                        Err(error @ ContactDialFailure::Terminal(_)) => {
+                                            return Err(error);
+                                        }
+                                        Err(ContactDialFailure::Unavailable(error)) => {
+                                            stage_unavailable = Some(error);
+                                        }
                                     }
                                 }
-                            }
-                            Err(ContactDialFailure::Unavailable(
-                                stage_unavailable.unwrap_or(ConnectError::DataPathUnavailable),
-                            ))
-                        },
-                    )
-                    .await;
-                    match member_result {
-                        Ok(connection) => return Ok(connection),
-                        Err(error @ ContactDialFailure::Terminal(_)) => return Err(error),
-                        Err(ContactDialFailure::Unavailable(error)) => last_unavailable = error,
-                    }
-                }
-                if has_public_contact {
-                    let public_result = run_contact_stage(
-                        &attempt,
-                        later_after_public,
-                        |stage_attempt| async move {
-                            self.dial_with_caller_deadline(
-                                public_contact,
-                                purpose,
-                                &stage_attempt,
-                                wire_alpn,
-                                control_only,
-                                log,
-                                caller_deadline,
-                            )
-                            .await
-                        },
-                    )
-                    .await;
-                    match public_result {
-                        Ok(connection) => return Ok(connection),
-                        Err(error @ ContactDialFailure::Terminal(_)) => return Err(error),
-                        Err(ContactDialFailure::Unavailable(error)) => last_unavailable = error,
-                    }
-                }
-                if has_inactive_ips {
-                    let inactive_result =
-                        run_contact_stage(&attempt, 0, |stage_attempt| async move {
-                            self.dial_ordered_routes(
-                                target.id,
-                                &inactive_ips,
-                                purpose,
-                                &stage_attempt,
-                                wire_alpn,
-                                control_only,
-                                log,
-                                caller_deadline,
-                            )
-                            .await
-                        })
+                                Err(ContactDialFailure::Unavailable(
+                                    stage_unavailable.unwrap_or(ConnectError::DataPathUnavailable),
+                                ))
+                            },
+                        )
                         .await;
-                    match inactive_result {
-                        Ok(connection) => return Ok(connection),
-                        Err(error @ ContactDialFailure::Terminal(_)) => return Err(error),
-                        Err(ContactDialFailure::Unavailable(error)) => last_unavailable = error,
+                        match member_result {
+                            Ok(connection) => return Ok(connection),
+                            Err(error @ ContactDialFailure::Terminal(_)) => return Err(error),
+                            Err(ContactDialFailure::Unavailable(error)) => last_unavailable = error,
+                        }
                     }
-                }
-                Err(ContactDialFailure::Unavailable(last_unavailable))
-            };
-            Ok(routes.await)
-        }).await
+                    if has_public_contact {
+                        let public_result = run_contact_stage(
+                            &attempt,
+                            later_after_public,
+                            |stage_attempt| async move {
+                                self.dial_with_caller_deadline(
+                                    public_contact,
+                                    purpose,
+                                    &stage_attempt,
+                                    wire_alpn,
+                                    control_only,
+                                    log,
+                                    caller_deadline,
+                                )
+                                .await
+                            },
+                        )
+                        .await;
+                        match public_result {
+                            Ok(connection) => return Ok(connection),
+                            Err(error @ ContactDialFailure::Terminal(_)) => return Err(error),
+                            Err(ContactDialFailure::Unavailable(error)) => last_unavailable = error,
+                        }
+                    }
+                    if has_inactive_ips {
+                        let inactive_result =
+                            run_contact_stage(&attempt, 0, |stage_attempt| async move {
+                                self.dial_ordered_routes(
+                                    target.id,
+                                    &inactive_ips,
+                                    purpose,
+                                    &stage_attempt,
+                                    wire_alpn,
+                                    control_only,
+                                    log,
+                                    caller_deadline,
+                                )
+                                .await
+                            })
+                            .await;
+                        match inactive_result {
+                            Ok(connection) => return Ok(connection),
+                            Err(error @ ContactDialFailure::Terminal(_)) => return Err(error),
+                            Err(ContactDialFailure::Unavailable(error)) => last_unavailable = error,
+                        }
+                    }
+                    Err(ContactDialFailure::Unavailable(last_unavailable))
+                };
+                Ok(routes.await)
+            })
+            .await
             .map_err(ContactDialFailure::Terminal)??;
         let learning = attempt
             .run(async {
@@ -1849,10 +1895,14 @@ impl ConnectionCoordinator {
                 if let (Some(contacts), ConnectionDelivery::Business(connection)) =
                     (&self.member_contacts, &qualified.delivery)
                 {
-                    contacts.clone()
-                        .observe_async(connection)
-                        .await
-                        .map_err(|e| ConnectError::Transport(e.to_string()))?;
+                    if let Err(error) = contacts.clone().observe_async(connection).await {
+                        tracing::warn!(%error, "member contact persistence failed");
+                        log.event(
+                            "contact-persistence",
+                            "warning",
+                            json!({"error": error.to_string()}),
+                        );
+                    }
                 }
                 Ok(())
             })
@@ -2301,10 +2351,7 @@ impl PreparedAdmission {
         }).await
     }
 }
-pub async fn prepare_control_session<
-    C: AuthenticatedControl + ?Sized,
-    A: MemberPathAdapter<C>,
->(
+pub async fn prepare_control_session<C: AuthenticatedControl + ?Sized, A: MemberPathAdapter<C>>(
     endpoint: Option<&Endpoint>,
     connection: &C,
     adapter: &A,
@@ -2324,7 +2371,26 @@ pub async fn prepare_registered_member_session<
     connection: &C,
     adapter: &A,
 ) -> io::Result<PreparedAdmission> {
-    prepare_control_session_for_purpose(endpoint, connection, adapter, SessionPurpose::MemberBusiness).await
+    prepare_control_session_for_purpose(
+        endpoint,
+        connection,
+        adapter,
+        SessionPurpose::MemberBusiness,
+    )
+    .await
+}
+
+fn fresh_ack_before_deadline(
+    deadline: n0_future::time::Instant,
+    check: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    if n0_future::time::Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "unified caller deadline exceeded",
+        ));
+    }
+    check()
 }
 
 async fn prepare_control_session_for_purpose<
@@ -2406,10 +2472,14 @@ async fn prepare_control_session_for_purpose<
                 if adapter.authorization_revision(connection, purpose)? != revision {
                     return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
                 }
-                if matches!(ControlFailure::from_io(&error), Some(
-                    ControlFailure::InvalidControl | ControlFailure::ProtocolUnsupported
-                    | ControlFailure::IdentityOrAdmissionRejected
-                )) {
+                if matches!(
+                    ControlFailure::from_io(&error),
+                    Some(
+                        ControlFailure::InvalidControl
+                            | ControlFailure::ProtocolUnsupported
+                            | ControlFailure::IdentityOrAdmissionRejected
+                    )
+                ) {
                     return Err(error);
                 }
                 if n0_future::time::Instant::now() >= attempt.deadline {
@@ -2428,55 +2498,73 @@ async fn prepare_control_session_for_purpose<
             }
         }
     }
-    let mut prepared = prepared
-        .ok_or_else(|| budget_failure.unwrap_or_else(|| ControlFailure::DataPathUnavailable.into_io()))?;
+    let mut prepared = prepared.ok_or_else(|| {
+        budget_failure.unwrap_or_else(|| ControlFailure::DataPathUnavailable.into_io())
+    })?;
     let phase = attempt.log.phase("fresh-ack", Value::Null);
-    let qualification: io::Result<()> = async {
-        prepared.check(connection, false)?;
-        if prepared.acknowledged.is_none() {
-            let paths = connection.paths();
-            let path = paths
-                .iter()
-                .find(|path| {
-                    path.remote_addr() == &prepared.route
-                        && prepared
-                            .path_id
-                            .as_ref()
-                            .is_none_or(|id| path.id().to_string() == *id)
-                })
-                .ok_or_else(|| ControlFailure::DataPathUnavailable.into_io())?;
-            let probe = path.start_scoped_probe()?;
-            prepared.path_id = Some(path.id().to_string());
-            prepared.watermark = probe.watermark();
-            let stats = path.stats();
-            attempt.log.event(
-                "fresh-ack-probe",
-                "queued",
-                json!({"pathId":prepared.path_id,"relay":path.is_relay(),
+    let qualification = n0_future::time::timeout(
+        deadline.saturating_duration_since(n0_future::time::Instant::now()),
+        async {
+            prepared.check(connection, false)?;
+            if prepared.acknowledged.is_none() {
+                let paths = connection.paths();
+                let path = paths
+                    .iter()
+                    .find(|path| {
+                        path.remote_addr() == &prepared.route
+                            && prepared
+                                .path_id
+                                .as_ref()
+                                .is_none_or(|id| path.id().to_string() == *id)
+                    })
+                    .ok_or_else(|| ControlFailure::DataPathUnavailable.into_io())?;
+                let probe = path.start_scoped_probe()?;
+                prepared.path_id = Some(path.id().to_string());
+                prepared.watermark = probe.watermark();
+                let stats = path.stats();
+                attempt.log.event(
+                    "fresh-ack-probe",
+                    "queued",
+                    json!({"pathId":prepared.path_id,"relay":path.is_relay(),
                     "rttMs":stats.rtt.as_millis(),"lostPackets":stats.lost_packets,
                     "watermark":prepared.watermark}),
-            );
-            prepared.acknowledged = Some(Box::new(move || {
-                probe.is_acknowledged().map_err(io::Error::other)
-            }));
-        }
-        loop {
-            adapter.check(connection, purpose).await?;
-            if adapter.authorization_revision(connection, purpose)? != revision {
-                return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
+                );
+                prepared.acknowledged = Some(Box::new(move || {
+                    probe.is_acknowledged().map_err(io::Error::other)
+                }));
             }
-            prepared.check(connection, false)?;
-            if matches!(
-                prepared.acknowledged.as_ref().map(|ack| ack()),
-                Some(Ok(true))
-            ) {
-                break;
+            loop {
+                if n0_future::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "unified caller deadline exceeded",
+                    ));
+                }
+                adapter.check(connection, purpose).await?;
+                if adapter.authorization_revision(connection, purpose)? != revision {
+                    return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
+                }
+                prepared.check(connection, false)?;
+                if fresh_ack_before_deadline(deadline, || {
+                    prepared
+                        .acknowledged
+                        .as_ref()
+                        .map_or(Ok(false), |ack| ack())
+                })? {
+                    break;
+                }
+                n0_future::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            n0_future::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        Ok(())
-    }
-    .await;
+            Ok(())
+        },
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "unified caller deadline exceeded",
+        ))
+    });
     phase.finish_with(
         if qualification.is_ok() {
             "succeeded"
@@ -2904,9 +2992,13 @@ async fn active_session<C: AuthenticatedControl + Clone, A: MemberPathAdapter<C>
                     .check(control, SessionPurpose::ActiveImprovement)
                     .await?;
                 if crate::session_maintenance::LocalNatBudgetError::is_local_limit(&error)
-                    || matches!(ControlFailure::from_io(&error), Some(
-                        ControlFailure::IdentityOrAdmissionRejected | ControlFailure::InvalidControl
-                    ))
+                    || matches!(
+                        ControlFailure::from_io(&error),
+                        Some(
+                            ControlFailure::IdentityOrAdmissionRejected
+                                | ControlFailure::InvalidControl
+                        )
+                    )
                 {
                     return Err(error);
                 }
@@ -3054,10 +3146,7 @@ async fn active_session<C: AuthenticatedControl + Clone, A: MemberPathAdapter<C>
 #[doc(hidden)]
 pub const ACTIVE_DEFERRED_CODE: u32 = 0x4d49_4f01;
 
-pub fn close_active_failure(
-    control: &(impl AuthenticatedControl + ?Sized),
-    error: &io::Error,
-) {
+pub fn close_active_failure(control: &(impl AuthenticatedControl + ?Sized), error: &io::Error) {
     if crate::session_maintenance::MaintenanceDeferral::from_error(error).is_some() {
         control.close(ACTIVE_DEFERRED_CODE.into(), b"active improvement deferred");
     } else {
@@ -3312,18 +3401,56 @@ mod active_wire_tests {
     use super::*;
 
     #[test]
+    fn fresh_ack_reports_failure_and_rejects_an_expired_deadline() {
+        let future = n0_future::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert!(!fresh_ack_before_deadline(future, || Ok(false)).unwrap());
+        assert!(fresh_ack_before_deadline(future, || Ok(true)).unwrap());
+        assert_eq!(
+            fresh_ack_before_deadline(future, || Err(io::ErrorKind::BrokenPipe.into()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            fresh_ack_before_deadline(n0_future::time::Instant::now(), || panic!(
+                "expired acknowledgement must not be queried"
+            ))
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
     fn contact_availability_keeps_its_classification_after_route_selection() {
-        let unavailable = ContactDialFailure::Unavailable(ConnectError::Transport("same cause".into()));
+        let unavailable =
+            ContactDialFailure::Unavailable(ConnectError::Transport("same cause".into()));
         let terminal = ContactDialFailure::Terminal(ConnectError::Transport("same cause".into()));
-        assert_eq!(unavailable.error().to_string(), terminal.error().to_string());
-        assert!(matches!(&unavailable, ContactDialFailure::Unavailable(ConnectError::Transport(_))));
-        assert!(matches!(&terminal, ContactDialFailure::Terminal(ConnectError::Transport(_))));
-        assert!(matches!(unavailable.into_error(), ConnectError::Transport(_)));
+        assert_eq!(
+            unavailable.error().to_string(),
+            terminal.error().to_string()
+        );
+        assert!(matches!(
+            &unavailable,
+            ContactDialFailure::Unavailable(ConnectError::Transport(_))
+        ));
+        assert!(matches!(
+            &terminal,
+            ContactDialFailure::Terminal(ConnectError::Transport(_))
+        ));
+        assert!(matches!(
+            unavailable.into_error(),
+            ConnectError::Transport(_)
+        ));
         assert!(matches!(terminal.into_error(), ConnectError::Transport(_)));
-        assert!(matches!(ContactDialFailure::Unavailable(ConnectError::DataPathUnavailable).into_error(),
-            ConnectError::DataPathUnavailable));
-        assert!(matches!(ContactDialFailure::Terminal(ConnectError::IdentityOrAdmissionRejected).into_error(),
-            ConnectError::IdentityOrAdmissionRejected));
+        assert!(matches!(
+            ContactDialFailure::Unavailable(ConnectError::DataPathUnavailable).into_error(),
+            ConnectError::DataPathUnavailable
+        ));
+        assert!(matches!(
+            ContactDialFailure::Terminal(ConnectError::IdentityOrAdmissionRejected).into_error(),
+            ConnectError::IdentityOrAdmissionRejected
+        ));
     }
 
     #[test]
@@ -3331,17 +3458,31 @@ mod active_wire_tests {
         use crate::session_maintenance::{LocalNatBudgetError, MaintenanceDeferral};
 
         let invalid = ControlFailure::InvalidControl.into_io();
-        assert!(matches!(ConnectError::from_admission(&invalid), ConnectError::InvalidControl));
+        assert!(matches!(
+            ConnectError::from_admission(&invalid),
+            ConnectError::InvalidControl
+        ));
         let same_text = io::Error::new(invalid.kind(), invalid.to_string());
-        assert!(matches!(ConnectError::from_admission(&same_text), ConnectError::DataPathUnavailable));
+        assert!(matches!(
+            ConnectError::from_admission(&same_text),
+            ConnectError::DataPathUnavailable
+        ));
 
         let deferred = io::Error::from(MaintenanceDeferral::Remote);
-        assert!(matches!(ConnectError::from_admission(&deferred), ConnectError::PathDeferred { remote: true }));
+        assert!(matches!(
+            ConnectError::from_admission(&deferred),
+            ConnectError::PathDeferred { remote: true }
+        ));
         let same_text = io::Error::new(deferred.kind(), deferred.to_string());
-        assert!(matches!(ConnectError::from_admission(&same_text), ConnectError::DataPathUnavailable));
+        assert!(matches!(
+            ConnectError::from_admission(&same_text),
+            ConnectError::DataPathUnavailable
+        ));
 
         let budget = io::Error::from(LocalNatBudgetError::Rounds);
-        assert!(matches!(ConnectError::from_admission(&budget), ConnectError::LocalNatBudget(message) if message == budget.to_string()));
+        assert!(
+            matches!(ConnectError::from_admission(&budget), ConnectError::LocalNatBudget(message) if message == budget.to_string())
+        );
     }
 
     #[test]

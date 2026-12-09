@@ -714,3 +714,77 @@ pub struct PlacementDto {
     pub offset: Point,
     pub monitors: Vec<Rect>,
 }
+
+pub const DEFAULT_SERVICE_NAME: &str = "MioCubeHostService";
+pub const MAX_SERVICE_NAME_LEN: usize = 64;
+
+pub fn validate_service_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("service name must not be empty".to_owned());
+    }
+    if name.len() > MAX_SERVICE_NAME_LEN {
+        return Err(format!(
+            "service name exceeds {MAX_SERVICE_NAME_LEN} characters"
+        ));
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err("service name must start with an ASCII letter or digit".to_owned());
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(
+            "service name may only contain ASCII letters, digits, '-', '_', or '.'".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Sanitizes an arbitrary service name into a deterministic Named Pipe suffix.
+pub fn sanitize_pipe_component(service_name: &str) -> String {
+    let sanitized: String = service_name
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+                byte as char
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        DEFAULT_SERVICE_NAME.to_owned()
+    } else {
+        sanitized
+    }
+}
+
+impl FileStateDto {
+    pub fn active(self) -> bool {
+        self != Self::Paused && !self.terminal()
+    }
+
+    pub fn terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Complete
+                | Self::NotSent
+                | Self::ResultUnconfirmed
+                | Self::Failed
+                | Self::Cancelled
+        )
+    }
+}
+
+impl FileTaskStatusDto {
+    /// The completed receive location on this node, if the adapter has one.
+    pub fn saved_receive_path(&self) -> Option<&std::path::Path> {
+        if self.state == FileStateDto::Complete && self.direction == "receive" {
+            self.local_path.as_deref()
+        } else {
+            None
+        }
+    }
+}

@@ -1,6 +1,6 @@
 //! Shared member stream tags.
-use super::{Activity, Arc, RecvStream, SendStream, io};
 use super::activity::ActivityLease;
+use super::{Activity, Arc, Connection, RecvStream, SendStream, io};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -19,11 +19,25 @@ pub(super) enum StreamKind {
 }
 
 impl StreamKind {
+    fn uses_control_reserve(self) -> bool {
+        self == Self::BusinessControl
+    }
+
+    pub(super) async fn open_bi(self, conn: &Connection) -> io::Result<(SendStream, RecvStream)> {
+        if self.uses_control_reserve() {
+            conn.open_bi().await.map_err(io::Error::other)
+        } else {
+            conn.open_member_bi().await.map_err(io::Error::other)
+        }
+    }
+
     pub(super) async fn write_prefix(self, send: &mut SendStream, priority: i32) -> io::Result<()> {
         if priority != 0 {
             send.set_priority(priority).map_err(io::Error::other)?;
         }
-        send.write_all(&[self as u8]).await.map_err(io::Error::other)
+        send.write_all(&[self as u8])
+            .await
+            .map_err(io::Error::other)
     }
 
     pub(super) fn automatically_improves_path(self) -> bool {
@@ -69,7 +83,10 @@ pub(super) struct OpeningFence {
 
 impl OpeningFence {
     pub(super) fn new(send: &SendStream) -> Self {
-        Self { control: Some(send.control()), code: 0u32.into() }
+        Self {
+            control: Some(send.control()),
+            code: 0u32.into(),
+        }
     }
 
     pub(super) fn disarm(&mut self) {
@@ -79,7 +96,9 @@ impl OpeningFence {
 
 impl Drop for OpeningFence {
     fn drop(&mut self) {
-        if let Some(control) = &self.control { control.abort(self.code); }
+        if let Some(control) = &self.control {
+            control.abort(self.code);
+        }
     }
 }
 
@@ -109,13 +128,19 @@ impl MemberStream {
             recv,
             kind,
             _lease: None,
-            deferred_business: (kind == StreamKind::Business && defer_business).then(|| activity.clone()),
+            deferred_business: (kind == StreamKind::Business && defer_business)
+                .then(|| activity.clone()),
         };
         stream._lease = match kind {
-            StreamKind::Business if !defer_business => Some(activity.lease_business(&stream.send, None)?),
+            StreamKind::Business if !defer_business => {
+                Some(activity.lease_business(&stream.send, None)?)
+            }
             StreamKind::Maintenance => activity.lease_maintenance(&stream.send)?,
             StreamKind::BusinessControl => {
-                stream.send.mark_member_control().map_err(io::Error::other)?;
+                stream
+                    .send
+                    .mark_member_control()
+                    .map_err(io::Error::other)?;
                 stream.send.set_priority(2).map_err(io::Error::other)?;
                 None
             }
@@ -150,7 +175,10 @@ impl MemberStream {
     }
 
     fn claim(&mut self, channel: Option<(u8, [u8; 16])>) -> io::Result<()> {
-        let activity = self.deferred_business.take().ok_or(io::ErrorKind::InvalidInput)?;
+        let activity = self
+            .deferred_business
+            .take()
+            .ok_or(io::ErrorKind::InvalidInput)?;
         self._lease = Some(activity.lease_business(&self.send, channel)?);
         Ok(())
     }
@@ -196,4 +224,21 @@ impl MemberStream {
 #[derive(Debug)]
 pub struct MemberStreamLease {
     _lease: Option<ActivityLease>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StreamKind;
+
+    #[test]
+    fn only_pairing_control_uses_the_reserve_on_the_application_open_path() {
+        for kind in [
+            StreamKind::Business,
+            StreamKind::Maintenance,
+            StreamKind::Relay,
+        ] {
+            assert!(!kind.uses_control_reserve());
+        }
+        assert!(StreamKind::BusinessControl.uses_control_reserve());
+    }
 }

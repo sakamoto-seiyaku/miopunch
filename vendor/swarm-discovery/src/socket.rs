@@ -217,7 +217,7 @@ pub fn socket_v4(interface_addr: Option<Ipv4Addr>) -> Result<UdpSocket, SocketEr
     })
 }
 
-pub fn socket_v6() -> Result<UdpSocket, SocketError> {
+fn socket_v6() -> Result<(UdpSocket, Ipv6Interfaces), SocketError> {
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).map_err(|source| {
         SocketError::NewSocket {
             domain: IP::Ipv6,
@@ -256,9 +256,12 @@ pub fn socket_v6() -> Result<UdpSocket, SocketError> {
 
     // A link-local-only host need not have a default multicast route.
     // Specific interface memberships are installed by set_ipv6_interfaces.
-    if let Err(error) = socket.join_multicast_v6(&MDNS_IPV6, 0) {
-        tracing::debug!("default IPv6 multicast membership unavailable: {error}");
-    }
+    let default_joined = socket
+        .join_multicast_v6(&MDNS_IPV6, 0)
+        .inspect_err(|error| {
+            tracing::debug!("default IPv6 multicast membership unavailable: {error}");
+        })
+        .is_ok();
 
     socket
         .set_nonblocking(true)
@@ -266,12 +269,13 @@ pub fn socket_v6() -> Result<UdpSocket, SocketError> {
             domain: IP::Ipv6,
             source,
         })?;
-    UdpSocket::from_std(std::net::UdpSocket::from(socket)).map_err(|source| {
+    let socket = UdpSocket::from_std(std::net::UdpSocket::from(socket)).map_err(|source| {
         SocketError::UdpSocket {
             domain: IP::Ipv6,
             source,
         }
-    })
+    })?;
+    Ok((socket, Ipv6Interfaces::new(default_joined)))
 }
 
 /// Which interface-specific sends are currently failing, and with what.
@@ -324,33 +328,27 @@ impl Sockets {
         let interface_sockets_v4 = Arc::new(RwLock::new(interface_sockets_v4));
         let send_failures_v4 = Arc::new(SendFailures::default());
 
-        let sockets = match class {
+        let (v4, v6) = match class {
             IpClass::Auto => {
-                let socket = Self {
-                    v4: socket_v4(None).ok().map(Arc::new),
-                    v6: socket_v6().ok().map(Arc::new),
-                    interfaces_v6: Arc::default(),
-                    interface_sockets_v4,
-                    send_failures_v4,
-                };
-                if socket.v4.is_none() && socket.v6.is_none() {
+                let v4 = socket_v4(None).ok();
+                let v6 = socket_v6().ok();
+                if v4.is_none() && v6.is_none() {
                     return Err(SocketError::CannotBind);
                 }
-                socket
+                (v4, v6)
             }
-            _ => Self {
-                v4: class
-                    .has_v4()
-                    .then(|| socket_v4(None).map(Arc::new))
-                    .transpose()?,
-                v6: class
-                    .has_v6()
-                    .then(|| socket_v6().map(Arc::new))
-                    .transpose()?,
-                interfaces_v6: Arc::default(),
-                interface_sockets_v4,
-                send_failures_v4,
-            },
+            _ => (
+                class.has_v4().then(|| socket_v4(None)).transpose()?,
+                class.has_v6().then(socket_v6).transpose()?,
+            ),
+        };
+        let (v6, interfaces_v6) = v6.unzip();
+        let sockets = Self {
+            v4: v4.map(Arc::new),
+            v6: v6.map(Arc::new),
+            interfaces_v6: Arc::new(interfaces_v6.unwrap_or_default()),
+            interface_sockets_v4,
+            send_failures_v4,
         };
         for addr in sockets.get_all_interface_addresses_v4() {
             sockets.join_group_on_main_v4(addr);

@@ -13,7 +13,13 @@ use iroh::endpoint::{
     ControlMessageFormat, DataCandidatePath, MemberRepairContacts,
 };
 use iroh::{EndpointAddr, TransportAddr, endpoint::Connection};
-use std::{io, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use crate::connection_recovery_core::binding;
@@ -246,9 +252,15 @@ impl core::RecoveryEndpoint for FusedRecovery<'_> {
             .inspect(|_control| {
                 self.authenticated.store(true, Ordering::Relaxed);
                 #[cfg(feature = "replica-test-hooks")]
-                eprintln!("REPAIR_CONTACT_AUTH at_unix_ms={} control={} peer={}",
-                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),
-                    _control.stable_id(), _control.remote_id());
+                eprintln!(
+                    "REPAIR_CONTACT_AUTH at_unix_ms={} control={} peer={}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis(),
+                    _control.stable_id(),
+                    _control.remote_id()
+                );
             })
     }
 
@@ -278,7 +290,8 @@ pub(crate) async fn recover_member_path(
     check_original(gate, original).map_err(|error| core::failed(original, error))?;
     let attempt = AttemptContext::new(deadline, cancel);
     let registry = gate.maintenance();
-    let reservation_error = |error| core::failed(original, format!("repair reservation: {error:?}"));
+    let reservation_error =
+        |error| core::failed(original, format!("repair reservation: {error:?}"));
     let lease = loop {
         match registry
             .acquire_outgoing_or_wait(original, &attempt, ())
@@ -347,12 +360,8 @@ pub(crate) async fn recover_member_path(
                     cancel,
                     true,
                     |path| endpoint.allows_data_path(path),
-                    |original| {
-                        check_original(gate, original)
-                    },
-                    |original, control| {
-                        check_repair_membership(gate, original, control)
-                    },
+                    |original| check_original(gate, original),
+                    |original, control| check_repair_membership(gate, original, control),
                     || lease.seal_outgoing_hello(),
                 )
                 .await
@@ -523,9 +532,7 @@ pub(crate) async fn serve_path_recovery(
             let check = |original: &Connection, control: &_| {
                 check_repair_membership(gate, original, control)
             };
-            let permits = |path: &TransportAddr| {
-                endpoint.allows_data_path(path)
-            };
+            let permits = |path: &TransportAddr| endpoint.allows_data_path(path);
             check(&original, control)?;
             let registry = gate.maintenance();
             let reservation_error =
@@ -688,9 +695,6 @@ pub(crate) async fn serve_path_recovery(
                     if request.require_confirmation {
                         let mut path = validate(request.offer).await?;
                         check(&original, control)?;
-                        // A real authenticated replacement-path ACK precedes retirement
-                        // of the old carrier; closing a sole path cannot kill repair.
-                        endpoint.retire_replaced_rtc(&original);
                         let confirmation = control.open_control_exchange().await?;
                         confirmation
                             .send_message(
@@ -721,6 +725,9 @@ pub(crate) async fn serve_path_recovery(
                             ));
                         }
                         path.retain_candidate()?;
+                        // Keep the old carrier until the peer confirms and the
+                        // replacement is retained on this original connection.
+                        endpoint.retire_replaced_rtc(&original);
                     }
                     // Keep responder authentication until the requester finishes its
                     // original-path validation and closes the private exchange.

@@ -11,18 +11,17 @@ use std::{
     time::Duration,
 };
 
-use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use iroh::EndpointId;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use n0_future::time::{Instant, timeout};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{mpsc, watch};
+use tokio_util::bytes::{BufMut, Bytes, BytesMut};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     business_channel::{
         self, BusinessChannel, ChannelClass, ChannelContext, ChannelError, ChannelFailure,
-        ChannelReader, ChannelTransport, ChannelWriter, OpenBusy, OpenReceiptLost,
-        RecoveryExpired,
+        ChannelReader, ChannelTransport, ChannelWriter, OpenBusy, OpenReceiptLost, RecoveryExpired,
     },
     channel_stream::{ChannelStream, REPLACE_CARRIER},
     data_stream::{CHUNK_BYTES, DataReader, DataStream, DataWriter, decode_control},
@@ -267,14 +266,12 @@ impl FileWriter {
     pub async fn write_body_end(&mut self) -> io::Result<()> {
         match (&mut self.inner, self.body) {
             (WriterInner::Channel(_), BodyMode::RawStream) => Ok(()),
-            (WriterInner::Channel(writer), BodyMode::Framed) => {
-                timeout(
-                    self.idle_timeout,
-                    writer.write_bytes(encode_framed_bytes(&[])),
-                )
-                .await
-                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-            }
+            (WriterInner::Channel(writer), BodyMode::Framed) => timeout(
+                self.idle_timeout,
+                writer.write_bytes(encode_framed_bytes(&[])),
+            )
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
             (WriterInner::Data(writer), _) => writer.write_chunk(&[]).await,
         }
     }
@@ -293,7 +290,9 @@ async fn read_channel_frame_without_timeout(
     limit: usize,
 ) -> io::Result<Option<Vec<u8>>> {
     while pending.length_read < 4 {
-        let count = reader.read(&mut pending.length[pending.length_read..]).await?;
+        let count = reader
+            .read(&mut pending.length[pending.length_read..])
+            .await?;
         if count == 0 {
             return if pending.length_read == 0 {
                 Ok(None)
@@ -364,15 +363,13 @@ impl FileReader {
                 };
                 Ok(bytes)
             }
-            (ReaderInner::Channel(reader, pending), BodyMode::Framed) => {
-                timeout(
-                    self.idle_timeout,
-                    read_channel_frame_without_timeout(reader, pending, CHUNK_BYTES),
-                )
-                .await
-                .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??
-                .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
-            }
+            (ReaderInner::Channel(reader, pending), BodyMode::Framed) => timeout(
+                self.idle_timeout,
+                read_channel_frame_without_timeout(reader, pending, CHUNK_BYTES),
+            )
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof)),
             (ReaderInner::Data(reader), _) => reader.read_chunk().await,
         }
     }
@@ -419,7 +416,6 @@ impl FileReader {
         }
     }
 }
-
 
 // Keep file-specific terminal causes outside the carrier's 0..=3 codes.
 const FILE_STOP: u32 = 16;
@@ -921,6 +917,7 @@ impl<T> Default for FileChannels<T> {
 
 struct Attachment<T> {
     purpose: Purpose,
+    body: BodyMode,
     origin: ChannelOrigin,
     generation: u64,
     replacements: mpsc::Sender<Incoming<T>>,
@@ -972,12 +969,14 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
             return;
         }
         if let Err(reason) = authorize(purpose, request.resume) {
-            stream.fence.abort(member_stop_code(super::stop_code(reason)));
+            stream
+                .fence
+                .abort(member_stop_code(super::stop_code(reason)));
             return;
         }
         let key = (peer, request.id.clone());
         let idle_timeout = channel_idle_timeout(&budget);
-        match self.reserve(&key, origin, &request, purpose, &transport, budget) {
+        match self.reserve(&key, origin, &request, purpose, body, &transport, budget) {
             Ok(Accept::Replace(slot)) => {
                 slot.send((transport, stream));
             }
@@ -1038,12 +1037,16 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
         actual: ChannelOrigin,
         request: &ChannelRequest,
         purpose: Purpose,
+        body: BodyMode,
         transport: &T,
         budget: Arc<ChannelContext>,
     ) -> Result<Accept<T>, ChannelReady> {
         let mut channels = self.0.lock().unwrap();
         if let Some(attachment) = channels.get_mut(key) {
-            if attachment.origin != request.origin || attachment.purpose != purpose {
+            if attachment.origin != request.origin
+                || attachment.purpose != purpose
+                || attachment.body != body
+            {
                 return Err(ChannelReady::Rejected);
             }
             if !request.resume
@@ -1077,6 +1080,7 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
             key.clone(),
             Attachment {
                 purpose,
+                body,
                 origin: actual,
                 generation: request.generation,
                 replacements,
@@ -1095,6 +1099,86 @@ enum Accept<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_must_keep_the_original_body_mode() {
+        #[derive(Clone)]
+        struct Stub;
+        impl FileTransport for Stub {
+            fn status(&self) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+            fn abort(&self, _: u32, _: &[u8]) {}
+            fn peer_error(&self) -> Option<FileError> {
+                None
+            }
+            async fn closed(&self) {
+                std::future::pending().await
+            }
+        }
+        impl ChannelTransport for Stub {
+            fn network_interrupted(&self) -> bool {
+                false
+            }
+        }
+        let channels = FileChannels::<Stub>::default();
+        let origin = ChannelOrigin {
+            connection: [7; 32],
+            stream: 1,
+        };
+        let mut request = ChannelRequest {
+            origin: origin.clone(),
+            id: "file".into(),
+            resume: false,
+            generation: 0,
+        };
+        let key = (
+            iroh::SecretKey::generate().public(),
+            request.id.clone(),
+        );
+        let budget = ChannelContext::new(Default::default()).unwrap();
+        let Accept::New(_active, _incoming) = channels
+            .reserve(
+                &key,
+                origin.clone(),
+                &request,
+                Purpose::Transfer,
+                BodyMode::RawStream,
+                &Stub,
+                budget.clone(),
+            )
+            .ok()
+            .unwrap()
+        else {
+            panic!("initial attachment");
+        };
+        request.resume = true;
+        request.generation = 1;
+        assert!(matches!(
+            channels.reserve(
+                &key,
+                origin.clone(),
+                &request,
+                Purpose::Transfer,
+                BodyMode::Framed,
+                &Stub,
+                budget.clone()
+            ),
+            Err(ChannelReady::Rejected)
+        ));
+        assert!(matches!(
+            channels.reserve(
+                &key,
+                origin,
+                &request,
+                Purpose::Transfer,
+                BodyMode::RawStream,
+                &Stub,
+                budget
+            ),
+            Ok(Accept::Replace(_))
+        ));
+    }
 
     #[test]
     fn open_wire_format_defaults_legacy_body_to_framed_and_roundtrips_raw_stream() {
@@ -1194,14 +1278,17 @@ mod tests {
 
         let budget = ChannelContext::new(Default::default()).unwrap();
 
-        let denied = Active::new(StubTransport, budget.clone(), "denied".into(), Purpose::Transfer);
+        let denied = Active::new(
+            StubTransport,
+            budget.clone(),
+            "denied".into(),
+            Purpose::Transfer,
+        );
         let denied_io: io::Error = iroh::endpoint::ReadError::ConnectionLost(
-            iroh::endpoint::ConnectionError::ApplicationClosed(
-                iroh::endpoint::ApplicationClose {
-                    error_code: 0u32.into(),
-                    reason: Bytes::from_static(b"member fusion admission denied"),
-                },
-            ),
+            iroh::endpoint::ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+                error_code: 0u32.into(),
+                reason: Bytes::from_static(b"member fusion admission denied"),
+            }),
         )
         .into();
         denied.complete(Err(denied_io.into()));
@@ -1209,16 +1296,27 @@ mod tests {
         assert_eq!(denied_flow.peer_error(), Some(FileError::AccessRevoked));
         assert!(!denied_flow.finally_interrupted());
 
-        let local_close = Active::new(StubTransport, budget.clone(), "local".into(), Purpose::Transfer);
-        let local_io: io::Error =
-            iroh::endpoint::ReadError::ConnectionLost(iroh::endpoint::ConnectionError::LocallyClosed)
-                .into();
+        let local_close = Active::new(
+            StubTransport,
+            budget.clone(),
+            "local".into(),
+            Purpose::Transfer,
+        );
+        let local_io: io::Error = iroh::endpoint::ReadError::ConnectionLost(
+            iroh::endpoint::ConnectionError::LocallyClosed,
+        )
+        .into();
         local_close.complete(Err(local_io.into()));
         let local_flow = FileFlow::Member(local_close);
         assert_eq!(local_flow.peer_error(), None);
         assert!(!local_flow.finally_interrupted());
 
-        let expired = Active::new(StubTransport, budget.clone(), "expired".into(), Purpose::Transfer);
+        let expired = Active::new(
+            StubTransport,
+            budget.clone(),
+            "expired".into(),
+            Purpose::Transfer,
+        );
         expired.complete(Err(RecoveryExpired.into()));
         let expired_flow = FileFlow::Member(expired);
         assert_eq!(expired_flow.peer_error(), None);

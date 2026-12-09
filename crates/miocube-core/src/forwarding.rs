@@ -139,7 +139,12 @@ pub async fn open(
 }
 
 pub async fn open_on_stream(mut stream: DataStream, target: SocketAddr) -> io::Result<DataStream> {
-    stream.write_control(&Open { target, channel: None }).await?;
+    stream
+        .write_control(&Open {
+            target,
+            channel: None,
+        })
+        .await?;
     if !stream.read_control::<Ready>().await?.connected {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -166,18 +171,55 @@ pub async fn exchange(
     }
     stream.write_chunk(payload).await?;
     let mut response = Vec::new();
+    if protocol == Protocol::Tcp && response_bytes == 0 {
+        return Ok(response);
+    }
     loop {
         let bytes = stream.read_chunk().await?;
-        if response.len() + bytes.len() > MAX_EXCHANGE {
+        if protocol == Protocol::Udp && bytes.len() > MAX_EXCHANGE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "response too large",
             ));
         }
-        response.extend(bytes);
+        if protocol == Protocol::Tcp {
+            let remaining = response_bytes - response.len();
+            response.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+        } else {
+            response.extend(bytes);
+        }
         if protocol == Protocol::Udp || response.len() >= response_bytes {
             break;
         }
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn tcp_exchange_handles_zero_and_truncates_the_last_chunk() {
+        let (stream, _request, _response) = DataStream::local(128);
+        let empty = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            exchange(stream, Protocol::Tcp, b"request", 0),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(empty.is_empty());
+
+        let (stream, _request, mut response) = DataStream::local(128);
+        response.write_all(&6u32.to_be_bytes()).await.unwrap();
+        response.write_all(b"abcdef").await.unwrap();
+        assert_eq!(
+            exchange(stream, Protocol::Tcp, b"request", 3)
+                .await
+                .unwrap(),
+            b"abc"
+        );
+    }
 }

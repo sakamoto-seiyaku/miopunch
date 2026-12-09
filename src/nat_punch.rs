@@ -5,7 +5,7 @@
 //! separate adapter; a single prime never claims to implement a complete mode.
 
 use std::{
-    io,
+    io::{self, Write},
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -567,7 +567,10 @@ async fn coordinate_server_round(
                     Instant::now(),
                 );
             }
-            println!("LEGACY_TEST_HISTORY previous_selections={count}");
+            let _ = writeln!(
+                std::io::stderr(),
+                "LEGACY_TEST_HISTORY previous_selections={count}"
+            );
         }
     }
     let (plan, recommendation) = make_plan(
@@ -787,7 +790,8 @@ impl Attempt {
     }
 
     fn log_handoff(&self, control: &ControlSession, stage: &str, error: Option<&io::Error>) {
-        println!(
+        let _ = writeln!(
+            std::io::stderr(),
             "[DEBUG-udp-handoff] {}",
             serde_json::json!({
                 "stage":stage,"round":self.round.encoded(),
@@ -879,7 +883,8 @@ impl Attempt {
             };
             let ((), report) = tokio::try_join!(confirm, validate)?;
             self.path_wait_remaining(control, gate)?;
-            println!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "LEGACY_WINNER_READY round={} stable_id={} remaining_ms={}",
                 self.round.encoded(),
                 self.connection_id,
@@ -1282,7 +1287,8 @@ impl Attempt {
         }
         if let Err(error) = setup {
             self.execution_trace = Some(trace.lock().expect("NAT execution trace").clone());
-            println!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "LEGACY_PHASE_STOP round={} stable_id={} elapsed_ms={} outcome=failed",
                 self.round.encoded(),
                 self.connection_id,
@@ -1290,7 +1296,8 @@ impl Attempt {
             );
             return Err(error);
         }
-        println!(
+        let _ = writeln!(
+            std::io::stderr(),
             "LEGACY_RECV_START round={} stable_id={} bind_elapsed_ms={} control_rtt_ms={} handoff_grace_ms={} phase={phase:?}",
             self.round.encoded(),
             self.connection_id,
@@ -1299,7 +1306,8 @@ impl Attempt {
             handoff_grace.as_millis()
         );
         for binding in lease.local_sockets() {
-            println!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "LEGACY_LISTENER round={} stable_id={} local_socket_id={} local_addr={} primary={}",
                 self.round.encoded(),
                 self.connection_id,
@@ -1324,7 +1332,8 @@ impl Attempt {
             result=tokio::time::timeout_at(deadline,crate::nat_scheduler::run_with_trace(&phase,&mut lease,&auth,budget,&trace,&check,peer_delay == 0,Some(log)))=>result.unwrap_or_else(|_|Err(io::Error::new(io::ErrorKind::TimedOut,"legacy NAT phase budget elapsed"))),
             result=guard=> match result { Err(error)=>Err(error),Ok(())=>unreachable!() }
         };
-        println!(
+        let _ = writeln!(
+            std::io::stderr(),
             "LEGACY_PHASE_STOP round={} stable_id={} elapsed_ms={} outcome={}",
             self.round.encoded(),
             self.connection_id,
@@ -1338,7 +1347,8 @@ impl Attempt {
         // their original clock and datagram cap.
         let handoff_deadline = (deadline + handoff_grace).min(round_deadline);
         self.phase_deadline = Some(handoff_deadline);
-        println!(
+        let _ = writeln!(
+            std::io::stderr(),
             "[DEBUG-udp-handoff] {}",
             serde_json::json!({"stage":"retain-winner-begin",
             "round":self.round.encoded(),"stableId":self.connection_id,
@@ -1364,7 +1374,8 @@ impl Attempt {
         // and every loser are closed when the round ends.
         drop(lease);
         let trace = self.execution_trace.as_ref().expect("execution ledger");
-        println!(
+        let _ = writeln!(
+            std::io::stderr(),
             "LEGACY_WINNER round={} stable_id={} remote={} response={} before_probe={} probes={} responses={} ttl_degraded={} local_socket_id={} local_addr={}",
             self.round.encoded(),
             self.connection_id,

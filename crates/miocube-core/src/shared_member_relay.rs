@@ -258,10 +258,7 @@ impl MemberRelay {
 
     /// Find a route through each current outer session within the caller's
     /// existing budget. Slow or full providers do not stall the other lanes.
-    pub fn candidates(
-        &self,
-        peer: EndpointId,
-    ) -> Option<impl Stream<Item = CustomAddr> + use<>> {
+    pub fn candidates(&self, peer: EndpointId) -> Option<impl Stream<Item = CustomAddr> + use<>> {
         let (epoch, mut outers) = {
             let state = self.0.state.lock().unwrap();
             let outers = state
@@ -319,7 +316,9 @@ impl MemberRelay {
     /// open a path. The fallback stream itself carries no application bytes.
     async fn offer(&self, connection: &MemberConnection, address: &CustomAddr) -> io::Result<()> {
         let via = relay_via(address).ok_or(io::ErrorKind::InvalidData)?;
-        let (_, link) = self.link(via.as_bytes()).ok_or(io::ErrorKind::NotConnected)?;
+        let (_, link) = self
+            .link(via.as_bytes())
+            .ok_or(io::ErrorKind::NotConnected)?;
         let mut stream = connection.open_relay_bi().await?;
         let send = stream.streams().0;
         send.write_all(&[OFFER]).await?;
@@ -390,11 +389,7 @@ impl MemberRelay {
 
     /// Attach on the same selected outer session. The provider may use the
     /// new token after it receives our ready byte.
-    pub async fn attach(
-        &self,
-        outer: &MemberConnection,
-        stream: MemberStream,
-    ) -> io::Result<()> {
+    pub async fn attach(&self, outer: &MemberConnection, stream: MemberStream) -> io::Result<()> {
         let via = outer.remote_id();
         if !eligible_outer(outer) {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -559,7 +554,11 @@ struct RelayEndpoint {
 impl CustomTransport for MemberRelay {
     fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
         let mut state = self.0.state.lock().unwrap();
-        if state.incoming.is_some() {
+        if state
+            .incoming
+            .as_ref()
+            .is_some_and(|sender| !sender.is_closed())
+        {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let (send, incoming) = mpsc::channel(wire::QUEUE_DEPTH);
@@ -710,6 +709,24 @@ mod receive_queue_tests {
     use super::*;
     use iroh::{Endpoint, endpoint::presets};
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn relay_can_bind_again_after_the_previous_endpoint_is_dropped() {
+        let relay = MemberRelay::new(true);
+        let endpoint = relay.bind().unwrap();
+        assert_eq!(
+            relay.bind().err().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        drop(endpoint);
+        let replacement = relay.bind().unwrap();
+        assert_eq!(
+            relay.bind().err().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        drop(replacement);
+        assert!(relay.bind().is_ok());
+    }
 
     async fn attach_packet_reader(
         relay: &MemberRelay,

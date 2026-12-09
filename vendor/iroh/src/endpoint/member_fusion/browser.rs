@@ -6,8 +6,8 @@ use super::{
     SendStream, Side, TransportAddr, WeakControlConnection,
     restricted::{AdmissionOutcome, BoxFuture, DynEndpointAdmission},
 };
-use n0_future::time::{self, Duration, Instant};
 use futures_util::{Stream, StreamExt, stream as streams};
+use n0_future::time::{self, Duration, Instant};
 use std::{
     collections::HashMap,
     io,
@@ -89,7 +89,10 @@ impl<A: MemberFusionAdmission> DynEndpointAdmission for Admission<A> {
                     && matches!(path.remote_addr(), TransportAddr::Custom(address)
                         if self.inner.permits_restricted_contact(address))
             }) {
-                return self.inner.prepare_member_data(control, &custom).await?
+                return self
+                    .inner
+                    .prepare_member_data(control, &custom)
+                    .await?
                     .ok_or_else(|| io::ErrorKind::NotConnected.into());
             }
             let path = control
@@ -130,9 +133,11 @@ impl<A: MemberFusionAdmission> DynEndpointAdmission for Admission<A> {
     }
 }
 
+const INCOMING_NOTIFICATIONS: usize = 128;
+
 pub(super) struct SharedOwner {
     fusion: Arc<Fusion>,
-    incoming: mpsc::UnboundedReceiver<Result<Weak<Live>, ConnectingError>>,
+    incoming: mpsc::Receiver<Result<Weak<Live>, ConnectingError>>,
 }
 pub(super) fn shared_policy(
     alpn: &[u8],
@@ -143,7 +148,7 @@ pub(super) fn shared_policy(
     retention: MemberRetention,
     timeout: Duration,
 ) -> (Arc<dyn DynEndpointAdmission>, SharedOwner) {
-    let (selected, incoming) = mpsc::unbounded_channel();
+    let (selected, incoming) = mpsc::channel(INCOMING_NOTIFICATIONS);
     let fusion = Arc::new(Fusion {
         peers: Mutex::default(),
         shutdown: CancellationToken::new(),
@@ -183,7 +188,7 @@ struct EndpointOwner {
     fusion: Arc<Fusion>,
     alpn: Vec<u8>,
     setup: Duration,
-    incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<Weak<Live>, ConnectingError>>>,
+    incoming: tokio::sync::Mutex<mpsc::Receiver<Result<Weak<Live>, ConnectingError>>>,
 }
 impl Drop for EndpointOwner {
     fn drop(&mut self) {
@@ -200,7 +205,8 @@ impl MemberFusionEndpoint {
     }
     /// Join a pending dial or reuse the selected session for this peer.
     pub async fn connect(&self, target: super::EndpointAddr) -> io::Result<MemberConnection> {
-        self.connect_with_relay_candidates(target, streams::empty()).await
+        self.connect_with_relay_candidates(target, streams::empty())
+            .await
     }
 
     /// Race ordinary bootstrap with discovered member relay routes under
@@ -282,8 +288,12 @@ impl MemberFusionEndpoint {
             if let Some(route) = route {
                 options = options.with_bootstrap_route(route);
             }
-            let connecting = self.0.endpoint.connect_with_opts(address, &self.0.alpn, options)
-                .await.map_err(io::Error::other)?;
+            let connecting = self
+                .0
+                .endpoint
+                .connect_with_opts(address, &self.0.alpn, options)
+                .await
+                .map_err(io::Error::other)?;
             connecting.await.map(|_| ()).map_err(|error| {
                 let kind = match &error {
                     ConnectingError::AdmissionFailed { reason, .. } => reason.kind(),
@@ -293,10 +303,15 @@ impl MemberFusionEndpoint {
                 io::Error::new(kind, error)
             })
         };
-        let member = candidates.map(|address| {
-            let route = TransportAddr::Custom(address);
-            connect(super::EndpointAddr::new(id).with_addrs([route.clone()]), Some(route))
-        }).buffer_unordered(16);
+        let member = candidates
+            .map(|address| {
+                let route = TransportAddr::Custom(address);
+                connect(
+                    super::EndpointAddr::new(id).with_addrs([route.clone()]),
+                    Some(route),
+                )
+            })
+            .buffer_unordered(16);
         let results = streams::select(streams::once(connect(target, None)), member);
         futures_util::pin_mut!(results);
         let mut failure = io::Error::from(io::ErrorKind::NotConnected);
@@ -310,6 +325,7 @@ impl MemberFusionEndpoint {
         Err(failure)
     }
     /// Receive the next selected session independently of its dialing direction.
+    /// New notifications are dropped while the queue is full.
     pub async fn accept(&self) -> Option<Result<MemberConnection, ConnectingError>> {
         let mut incoming = self.0.incoming.lock().await;
         loop {
@@ -339,7 +355,7 @@ impl MemberFusionEndpoint {
 pub(super) struct Fusion {
     peers: Mutex<HashMap<EndpointId, Weak<Peer>>>,
     shutdown: CancellationToken,
-    selected: mpsc::UnboundedSender<Result<Weak<Live>, ConnectingError>>,
+    selected: mpsc::Sender<Result<Weak<Live>, ConnectingError>>,
     retention: MemberRetention,
     timeout: Duration,
     standby: Arc<StandbyPool>,
@@ -416,7 +432,7 @@ impl Fusion {
         if let Some(previous) = selection.install(&live) {
             policy.fusion_event(control, MemberFusionEvent::OriginalReplaced { previous });
         }
-        let _ = self.selected.send(Ok(Arc::downgrade(&live.0)));
+        let _ = self.selected.try_send(Ok(Arc::downgrade(&live.0)));
         selection.peer.changed.send_modify(|_| {});
         let peer = selection.peer.clone();
         let shutdown = selection.shutdown.clone();
@@ -527,15 +543,16 @@ impl MemberConnection {
         self.open(StreamKind::Relay, 0, false).await
     }
 
-    async fn open(&self, kind: StreamKind, priority: i32, defer_business: bool) -> io::Result<MemberStream> {
-        let (send, recv) = self
-            .0
-            .connection
-            .open_member_bi()
-            .await
-            .map_err(io::Error::other)?;
+    async fn open(
+        &self,
+        kind: StreamKind,
+        priority: i32,
+        defer_business: bool,
+    ) -> io::Result<MemberStream> {
+        let (send, recv) = kind.open_bi(&self.0.connection).await?;
         let opening = OpeningFence::new(&send);
-        let mut stream = MemberStream::new(opening, send, recv, kind, &self.0.activity, defer_business)?;
+        let mut stream =
+            MemberStream::new(opening, send, recv, kind, &self.0.activity, defer_business)?;
         kind.write_prefix(stream.streams().0, priority).await?;
         stream.finish_opening();
         Ok(stream)
@@ -578,7 +595,14 @@ impl IncomingMemberStream {
 
     async fn accept_with_activity(mut self, defer_business: bool) -> io::Result<MemberStream> {
         let kind = StreamKind::dispatched_kind(read_stream_kind(&mut self.recv).await?)?;
-        let mut stream = MemberStream::new(self.opening, self.send, self.recv, kind, &self.connection.0.activity, defer_business)?;
+        let mut stream = MemberStream::new(
+            self.opening,
+            self.send,
+            self.recv,
+            kind,
+            &self.connection.0.activity,
+            defer_business,
+        )?;
         if !defer_business || !matches!(kind, StreamKind::Business | StreamKind::BusinessControl) {
             stream.finish_opening();
         }

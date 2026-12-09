@@ -4,8 +4,8 @@ use core::{convert::TryFrom, mem};
 use tracing::{debug, trace};
 
 use super::{
-    PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit, StreamEvent,
-    StreamHalf,
+    ClosedStream, PendingStreamsQueue, Recv, Retransmits, Send, SendState, ShouldTransmit,
+    StreamEvent, StreamHalf,
 };
 use crate::{
     Dir, FxHashMap, MAX_STREAM_COUNT, PathId, Side, StreamId, TransportError, VarInt,
@@ -257,6 +257,34 @@ impl StreamsState {
         }
     }
 
+    pub(in crate::connection) fn mark_member_control(
+        &mut self,
+        id: StreamId,
+        pending: &mut Retransmits,
+    ) -> Result<(), ClosedStream> {
+        let max_send_data = self.max_send_data(id);
+        let send = self
+            .send
+            .get_mut(&id)
+            .ok_or(ClosedStream { _private: () })?;
+        check_member_control_send(send.as_deref())?;
+        let recv = self
+            .recv
+            .get_mut(&id)
+            .ok_or(ClosedStream { _private: () })?;
+        let (arrived, consumed) = mark_member_control_recv(
+            recv,
+            self.stream_receive_window,
+            self.control_arrived - self.control_consumed,
+        )?;
+        // The receive check was the last fallible step.
+        get_or_insert_send(max_send_data, self.default_incremental)(send).member_control = true;
+        self.control_arrived += arrived;
+        self.consume_member_control(consumed);
+        self.queue_member_control_consumed(pending);
+        Ok(())
+    }
+
     pub(crate) fn set_params(&mut self, params: &TransportParameters) {
         self.initial_max_stream_data_uni = params.initial_max_stream_data_uni;
         self.initial_max_stream_data_bidi_local = params.initial_max_stream_data_bidi_local;
@@ -432,7 +460,6 @@ impl StreamsState {
         }
         let credit = rs.take_unread_credit();
         let stopped = rs.stopped;
-        let end = rs.end;
         if stopped {
             // Stopped streams should be disposed immediately on reset
             let rs = self.recv.remove(&id).flatten().unwrap();
@@ -450,9 +477,7 @@ impl StreamsState {
             false
         };
         // reset validated the final offset; unread credit is returned exactly once.
-        self.data_recvd = self
-            .data_recvd
-            .saturating_add(u64::from(final_offset) - end);
+        self.data_recvd = self.data_recvd.saturating_add(new_offset);
         Ok(ShouldTransmit(
             (credit != 0 && self.add_read_credits(credit).0) || control_update,
         ))
@@ -1390,6 +1415,30 @@ pub(super) fn get_or_insert_send(
     move |opt| opt.get_or_insert_with(|| Send::new(max_data, incremental))
 }
 
+pub(super) fn check_member_control_send(stream: Option<&Send>) -> Result<(), ClosedStream> {
+    if stream.is_some_and(|stream| !stream.member_control && stream.offset() != 0) {
+        return Err(ClosedStream { _private: () });
+    }
+    Ok(())
+}
+
+pub(super) fn mark_member_control_recv(
+    slot: &mut Option<StreamRecv>,
+    receive_window: u64,
+    buffered: u64,
+) -> Result<(u64, u64), ClosedStream> {
+    let (arrived, consumed) = match slot.as_ref().and_then(StreamRecv::as_open_recv) {
+        Some(stream) if stream.member_control => return Ok((0, 0)),
+        Some(stream) => (stream.end, stream.credited_bytes()),
+        None => (0, 0),
+    };
+    if buffered + (arrived - consumed) > MEMBER_CONTROL_BYTES {
+        return Err(ClosedStream { _private: () });
+    }
+    get_or_insert_recv(receive_window)(slot).member_control = true;
+    Ok((arrived, consumed))
+}
+
 #[inline]
 pub(super) fn get_or_insert_recv(
     initial_max_data: u64,
@@ -1807,6 +1856,121 @@ mod tests {
         recv.stop(0u32.into()).unwrap();
         assert_eq!(client.data_recvd, 64);
         assert_eq!(client.local_max_data - initial_max, 64);
+    }
+
+    #[test]
+    fn member_control_returns_discarded_credit_once() {
+        for (mark_before_read, stop_before_reset) in
+            [(true, false), (true, true), (false, true), (false, false)]
+        {
+            let mut client = make(Side::Client);
+            let id = StreamId::new(Side::Server, Dir::Bi, 0);
+            let mut pending = Retransmits::default();
+            let initial_max = client.local_max_data;
+            let _ = client
+                .received(
+                    frame::Stream {
+                        id,
+                        offset: 0,
+                        fin: false,
+                        data: Bytes::from_static(&[0; 8]),
+                    },
+                    8,
+                )
+                .unwrap();
+            if mark_before_read {
+                client.mark_member_control(id, &mut pending).unwrap();
+            }
+            {
+                let mut recv = RecvStream {
+                    id,
+                    state: &mut client,
+                    pending: &mut pending,
+                };
+                let mut chunks = recv.read(true).unwrap();
+                assert_eq!(chunks.next(3).unwrap().unwrap().bytes.len(), 3);
+                let _ = chunks.finalize();
+                if stop_before_reset {
+                    recv.stop(0u32.into()).unwrap();
+                }
+            }
+            if stop_before_reset {
+                if !mark_before_read {
+                    client.mark_member_control(id, &mut pending).unwrap();
+                }
+                assert_eq!((client.control_arrived, client.control_consumed), (8, 8));
+            }
+            let reset = frame::ResetStream {
+                id,
+                error_code: 0u32.into(),
+                final_offset: 20u32.into(),
+            };
+            let _ = client.received_reset(reset).unwrap();
+            if !mark_before_read && !stop_before_reset {
+                client.mark_member_control(id, &mut pending).unwrap();
+            }
+            client.queue_member_control_consumed(&mut pending);
+            assert_eq!((client.control_arrived, client.control_consumed), (20, 20));
+            assert_eq!(client.data_recvd, 20);
+            assert_eq!(client.local_max_data - initial_max, 20);
+            assert_eq!(pending.member_credit.len(), 1);
+            let credit = *pending.member_credit.first().unwrap();
+            assert_eq!(credit.offset.into_inner(), 20);
+
+            let mut sender = make(Side::Server);
+            sender.bi_control_reserve = true;
+            sender.control_sent = 20;
+            sender.received_member_credit(credit).unwrap();
+            sender.received_member_credit(credit).unwrap();
+            assert_eq!(sender.peer_control_consumed, 20);
+
+            pending.member_credit.clear();
+            let _ = client.received_reset(reset).unwrap();
+            if !stop_before_reset {
+                RecvStream {
+                    id,
+                    state: &mut client,
+                    pending: &mut pending,
+                }
+                .stop(0u32.into())
+                .unwrap();
+            }
+            client.queue_member_control_consumed(&mut pending);
+            assert!(pending.member_credit.is_empty());
+            assert_eq!((client.control_arrived, client.control_consumed), (20, 20));
+            assert_eq!(client.local_max_data - initial_max, 20);
+        }
+    }
+
+    #[test]
+    fn failed_member_control_mark_does_not_change_either_half() {
+        let mut client = make(Side::Client);
+        let id = StreamId::new(Side::Server, Dir::Bi, 0);
+        let mut pending = Retransmits::default();
+        let _ = client
+            .received(
+                frame::Stream {
+                    id,
+                    offset: MEMBER_CONTROL_BYTES,
+                    fin: false,
+                    data: Bytes::from_static(&[0]),
+                },
+                1,
+            )
+            .unwrap();
+        assert!(client.send.get(&id).unwrap().is_none());
+        assert!(client.mark_member_control(id, &mut pending).is_err());
+        assert!(client.send.get(&id).unwrap().is_none());
+        assert!(
+            !client.recv[&id]
+                .as_ref()
+                .unwrap()
+                .as_open_recv()
+                .unwrap()
+                .member_control
+        );
+        assert_eq!((client.control_arrived, client.control_consumed), (0, 0));
+        assert!(pending.member_credit.is_empty());
     }
 
     #[test]

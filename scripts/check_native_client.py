@@ -16,6 +16,11 @@ import threading
 import time
 
 
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
 def ps(script):
     encoded = base64.b64encode(("$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); " + script).encode("utf-16le")).decode()
     return ["ssh", "-oBatchMode=yes", "-oConnectTimeout=12", "laptop",
@@ -65,7 +70,13 @@ class Host:
     def receive(self):
         deadline = time.monotonic() + 90
         while True:
-            line = self.lines.get(timeout=max(0, deadline - time.monotonic()))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"{self.label} timed out before response; inspect stderr")
+            try:
+                line = self.lines.get(timeout=remaining)
+            except queue.Empty:
+                raise RuntimeError(f"{self.label} timed out before response; inspect stderr") from None
             if line is None:
                 raise RuntimeError(f"{self.label} exited before response; inspect stderr")
             value = json.loads(line)
@@ -92,7 +103,7 @@ class Host:
             answer = self.receive()
             assert answer == dict(id=None, ok=False, error="invalid_command")
             self.runner.record(self.label, "malformed_command", answer)
-        assert self.call("status") == before
+        require(self.call("status") == before, "invalid commands changed host status")
 
     def stop(self):
         if self.process.poll() is None:
@@ -203,20 +214,20 @@ class Runner:
         assert joiner.ready["status"]["stage"] != "Complete"
         joiner.call("ping", ok=False, address=creator.address)
         time.sleep(2)  # SDK contact backoff applies across protocols.
-        assert joiner.call("request", path=invitation)["stage"] == "AwaitingApproval"
+        require(joiner.call("request", path=invitation)["stage"] == "AwaitingApproval", "invite request did not await approval")
         requests = creator.call("requests")["requests"]
         assert len(requests) == 1 and requests[0]["applicant"] == joiner.node
         joiner.call("request", path=invitation)
-        assert creator.call("requests")["requests"] == requests
+        require(creator.call("requests")["requests"] == requests, "repeated request changed the pending request list")
         creator.call("approve", **requests[0])
         before = creator.call("status")["records"]
-        assert joiner.call("request", path=invitation, authorization_only=True)["stage"] == "PendingMaterials"
+        require(joiner.call("request", path=invitation, authorization_only=True)["stage"] == "PendingMaterials", "authorized invite did not await material sync")
         joiner.call("ping", ok=False, address=creator.address)
         joiner = self.reopen(joiner)
         assert joiner.ready["status"]["stage"] == "PendingMaterials"
-        assert joiner.call("request", path=invitation)["stage"] == "Complete"
-        assert joiner.call("request", path=invitation)["stage"] == "Complete"
-        assert creator.call("status")["records"] == before
+        require(joiner.call("request", path=invitation)["stage"] == "Complete", "invite material sync did not complete")
+        require(joiner.call("request", path=invitation)["stage"] == "Complete", "invite material sync did not complete")
+        require(creator.call("status")["records"] == before, "repeated join changed the management record count")
         self.exchange(creator, joiner)
         joiner = self.reopen(joiner)
         creator = self.reopen(creator)
@@ -227,15 +238,15 @@ class Runner:
         code = self.transfer(name, creator_remote, join_remote)
         applicant = self.start(prefix + "-precode", join_remote, "join", code)
         assert applicant.node not in [creator.node, joiner.node]
-        assert applicant.call("request", path=code, authorization_only=True)["stage"] == "PendingMaterials"
-        assert creator.call("precode_status", path=self.path(name, creator_remote))["uses"] == 1
+        require(applicant.call("request", path=code, authorization_only=True)["stage"] == "PendingMaterials", "authorized precode did not await material sync")
+        require(creator.call("precode_status", path=self.path(name, creator_remote))["uses"] == 1, "precode use count changed from one")
         before = creator.call("status")["records"]
         applicant = self.reopen(applicant)
         assert applicant.ready["status"]["stage"] == "PendingMaterials"
-        assert applicant.call("request", path=code)["stage"] == "Complete"
-        assert applicant.call("request", path=code)["stage"] == "Complete"
-        assert creator.call("precode_status", path=self.path(name, creator_remote))["uses"] == 1
-        assert creator.call("status")["records"] == before
+        require(applicant.call("request", path=code)["stage"] == "Complete", "precode material sync did not complete")
+        require(applicant.call("request", path=code)["stage"] == "Complete", "precode material sync did not complete")
+        require(creator.call("precode_status", path=self.path(name, creator_remote))["uses"] == 1, "precode use count changed from one")
+        require(creator.call("status")["records"] == before, "repeated join changed the management record count")
         self.exchange(creator, applicant)
         applicant = self.reopen(applicant)
         assert applicant.ready["status"]["stage"] == "Complete"
@@ -310,8 +321,7 @@ class Runner:
             cleanup = self.cleanup()
             passed = passed and all("error" not in entry for entry in cleanup)
             (self.output / "result.json").write_text(json.dumps(dict(passed=passed, cleanup=cleanup), indent=2))
-        assert passed
-        assert all("error" not in entry for entry in cleanup)
+        require(passed, "native client cleanup did not complete; see result.json")
 
 
 def main():

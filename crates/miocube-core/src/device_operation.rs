@@ -7,7 +7,10 @@ pub use miocube_types::device::DeviceAction;
 
 use std::io;
 
-use p2panda_auth::{Access, GroupsExtensionArgs};
+use p2panda_auth::{
+    Access, GroupsExtensionArgs,
+    group::{GroupAction, GroupMember},
+};
 use p2panda_core::{Hash, Header, Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
@@ -268,6 +271,20 @@ impl DeviceApproval {
             }
             DeviceAction::RemoveMember | DeviceAction::Leave => {
                 DeviceRole::of(auth, target).is_none()
+                    && !auth.headers().iter().any(|bytes| {
+                        let grant = Hash::digest(bytes);
+                        !auth.filtered_operation(grant)
+                            && auth.header_by_hash(grant).is_some_and(|header| {
+                                matches!(
+                                    &header.extensions.group.action,
+                                    GroupAction::Add { member: GroupMember::Individual(node), .. }
+                                        if *node == target
+                                ) && auth.covers(&[grant], &[self.record_id()])
+                                    && auth
+                                        .authorization_origin_at(target, &[grant], false)
+                                        .is_some()
+                            })
+                    })
             }
         }
     }
@@ -416,7 +433,12 @@ impl OperationJournal {
         auth: &ManagementAuth,
     ) -> crate::migration_progress::SourceExit {
         use crate::migration_progress::SourceExit;
-        for entry in self.entries.iter().rev().filter(|entry| entry.is_local_leave(local)) {
+        for entry in self
+            .entries
+            .iter()
+            .rev()
+            .filter(|entry| entry.is_local_leave(local))
+        {
             if let Some(approval) = &entry.approval
                 && approval.effect_current(auth)
             {
@@ -817,7 +839,10 @@ mod operations_tests {
         assert!(proof.verify(&fresh).is_err());
         let mut after = auth.nodes();
         after.sort_by_key(|(member, _)| *member.as_bytes());
-        assert_eq!(after, before, "custody evidence must not change membership or roles");
+        assert_eq!(
+            after, before,
+            "custody evidence must not change membership or roles"
+        );
     }
 
     #[test]
@@ -899,6 +924,86 @@ mod operations_tests {
         assert_eq!(
             reopened.get(operation.id).unwrap().confirmation().unwrap(),
             Some(&approval)
+        );
+    }
+
+    #[test]
+    fn old_leave_does_not_match_a_later_membership_episode() {
+        use crate::migration_progress::SourceExit;
+
+        let (_root, admin, member, anchor, mut auth) = network();
+        let local = member.verifying_key();
+        let leave =
+            DeviceOperation::propose(anchor, &auth, local, DeviceAction::Leave, local).unwrap();
+        let approval = leave.approve(anchor, &auth, &member).unwrap();
+        let mut journal = OperationJournal::default();
+        journal.retain(leave).unwrap();
+        auth.accept(&approval.record).unwrap();
+        let history = auth
+            .headers()
+            .iter()
+            .cloned()
+            .map(|header| (header, None))
+            .collect();
+        journal.approve(approval.clone(), history).unwrap();
+        assert!(approval.effect_current(&auth));
+        assert_eq!(
+            journal.migration_departure(local, &auth),
+            SourceExit::PendingDelivery {
+                record: approval.record_id(),
+            }
+        );
+        assert!(journal.pending_departure(local, &auth).is_some());
+        let mut delivered = journal.clone();
+        delivered
+            .confirm_departure_delivery(
+                local,
+                approval.operation.id,
+                approval.record_id(),
+                admin.verifying_key(),
+            )
+            .unwrap();
+        assert_eq!(
+            delivered.migration_departure(local, &auth),
+            SourceExit::Delivered {
+                record: approval.record_id(),
+                recipient: admin.verifying_key(),
+            }
+        );
+
+        let rejoin = record(
+            &admin,
+            anchor.root,
+            GroupAction::Add {
+                member: GroupMember::Individual(local),
+                access: Access::read(),
+            },
+            auth.tips(),
+            3,
+        );
+        auth.accept(&rejoin).unwrap();
+        assert!(!approval.effect_current(&auth));
+        let removal = DeviceOperation::propose(
+            anchor,
+            &auth,
+            admin.verifying_key(),
+            DeviceAction::RemoveMember,
+            local,
+        )
+        .unwrap()
+        .approve(anchor, &auth, &admin)
+        .unwrap();
+        auth.accept(&removal.record).unwrap();
+        assert!(removal.effect_current(&auth));
+        assert!(!approval.effect_current(&auth));
+        assert_eq!(
+            journal.migration_departure(local, &auth),
+            SourceExit::MembershipAlreadyEnded
+        );
+        assert!(journal.pending_departure(local, &auth).is_none());
+        assert_eq!(
+            delivered.migration_departure(local, &auth),
+            SourceExit::MembershipAlreadyEnded
         );
     }
 }

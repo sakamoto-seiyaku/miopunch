@@ -266,7 +266,9 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
         {
             return ModeOutcome {
                 changed: false,
-                notice: Some(format!("无法还原上一块显示器的分辨率，保持主机分辨率：{error}")),
+                notice: Some(format!(
+                    "无法还原上一块显示器的分辨率，保持主机分辨率：{error}"
+                )),
             };
         }
         let current = match self.backend.current(device_name) {
@@ -304,7 +306,17 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
                 if newly_saved {
                     // Seed from the restore store so an unrecovered original
                     // mode left by a failed `recover()` is never overwritten.
-                    preexisting = self.store.load().unwrap_or_default();
+                    preexisting = match self.store.load() {
+                        Ok(records) => records,
+                        Err(error) => {
+                            return ModeOutcome {
+                                changed: false,
+                                notice: Some(format!(
+                                    "无法读取显示模式还原记录，保持主机分辨率：{error}"
+                                )),
+                            };
+                        }
+                    };
                     let mut records = preexisting.clone();
                     if !records
                         .iter()
@@ -523,11 +535,16 @@ mod gdi {
 fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
-        Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
+        Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        },
         core::PCWSTR,
     };
     let wide = |path: &Path| -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     };
     let (source, target) = (wide(source), wide(target));
     // SAFETY: both buffers are NUL-terminated and outlive the call.
@@ -620,7 +637,9 @@ mod tests {
             if state.fail_apply {
                 return Err(DisplayModeError::Apply("拒绝".into()));
             }
-            state.log.push(format!("apply {name} {}x{}", mode.width, mode.height));
+            state
+                .log
+                .push(format!("apply {name} {}x{}", mode.width, mode.height));
             state.current.get_mut(name).unwrap().mode = mode;
             Ok(())
         }
@@ -634,7 +653,9 @@ mod tests {
                 "restore {} {}x{}",
                 record.device_name, record.mode.width, record.mode.height
             ));
-            state.current.insert(record.device_name.clone(), record.clone());
+            state
+                .current
+                .insert(record.device_name.clone(), record.clone());
             Ok(())
         }
     }
@@ -729,6 +750,26 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_restore_file_blocks_mode_change_without_overwriting_it() {
+        let fake = Fake::with(&[("D1", mode(3840, 2160, 60))], modes());
+        let store = temp_store("corrupt-applied");
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        fs::write(store.path(), b"{broken").unwrap();
+        let mut controller = DisplayModeController::new(fake.clone(), store.clone());
+
+        assert!(matches!(
+            controller.recover(),
+            Err(DisplayModeError::Corrupt(_))
+        ));
+        let outcome = controller.apply_client_size("D1", (1920, 1080));
+        assert!(!outcome.changed);
+        assert!(outcome.notice.unwrap().contains("无法读取显示模式还原记录"));
+        assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
+        assert_eq!(fs::read(store.path()).unwrap(), b"{broken");
+        store.clear().unwrap();
+    }
+
+    #[test]
     fn controller_persists_original_before_change_and_restores() {
         let fake = Fake::with(&[("D1", mode(3840, 2160, 60))], modes());
         let store = temp_store("persist");
@@ -742,7 +783,10 @@ mod tests {
         assert_eq!(saved[0].mode, mode(3840, 2160, 60));
         assert_eq!(saved[0].position_x, -1920);
         // Same size again is a no-op and keeps the ORIGINAL record.
-        assert_eq!(controller.apply_client_size("D1", (1920, 1080)), ModeOutcome::default());
+        assert_eq!(
+            controller.apply_client_size("D1", (1920, 1080)),
+            ModeOutcome::default()
+        );
         assert_eq!(store.load().unwrap()[0].mode, mode(3840, 2160, 60));
         controller.restore().unwrap();
         assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
@@ -801,7 +845,10 @@ mod tests {
         let outcome = controller.apply_client_size("D1", (1920, 1080));
         assert!(!outcome.changed);
         assert!(outcome.notice.unwrap().contains("保持主机分辨率"));
-        assert!(store.load().unwrap().is_empty(), "failed change drops its record");
+        assert!(
+            store.load().unwrap().is_empty(),
+            "failed change drops its record"
+        );
         assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
     }
 

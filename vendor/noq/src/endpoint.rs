@@ -22,7 +22,6 @@ use std::{
 ))]
 use crate::runtime::default_runtime;
 use crate::{
-    Instant,
     runtime::{AsyncUdpSocket, Runtime, UdpSender},
     udp_transmit,
 };
@@ -338,6 +337,8 @@ impl Endpoint {
     /// Replace the server configuration, affecting new incoming connections only
     ///
     /// Useful for e.g. refreshing TLS certificates without disrupting existing connections.
+    /// Pending incoming attempts retain the previous configuration unless accepted with an
+    /// explicit override.
     pub fn set_server_config(&self, server_config: Option<ServerConfig>) {
         self.inner
             .state

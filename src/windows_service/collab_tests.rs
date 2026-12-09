@@ -184,11 +184,10 @@ impl PinnedFileSelection for MockDiskPinnedSelection {
     fn manifest(&self) -> ClipboardFuture<'_, FileSelectionManifest> {
         let roots = self.roots.clone();
         Box::pin(async move {
-            let scanned = tokio::task::spawn_blocking(move || {
-                crate::clipboard_files::scan_selection(&roots)
-            })
-            .await
-            .map_err(|_| ClipboardError::SourceUnavailable)??;
+            let scanned =
+                tokio::task::spawn_blocking(move || crate::clipboard_files::scan_selection(&roots))
+                    .await
+                    .map_err(|_| ClipboardError::SourceUnavailable)??;
             Ok(scanned.manifest().clone())
         })
     }
@@ -277,7 +276,11 @@ impl MockCompanionClipboardBackend {
         )
     }
 
-    fn set_local(&self, payloads: Vec<(Format, Vec<u8>)>, file_roots: Vec<PathBuf>) -> HostRevision {
+    fn set_local(
+        &self,
+        payloads: Vec<(Format, Vec<u8>)>,
+        file_roots: Vec<PathBuf>,
+    ) -> HostRevision {
         let mut rev = self.revision.lock().unwrap();
         rev.0 += 1;
         let current = *rev;
@@ -543,6 +546,8 @@ async fn no_companion_explicit_decline_clipboard_and_drag() {
             sample_drag_selection(),
             CancellationToken::new(),
             DropCallbacks {
+                #[cfg(windows)]
+                claim: Box::new(|| CancellationToken::new().drop_guard()),
                 save: Box::new(|_| Err("should not be called".into())),
                 discard: Box::new(move || {
                     discarded_flag.store(true, Ordering::Release);
@@ -616,10 +621,8 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
     };
 
     // ── Part A: Companion -> Service (inline UTF-8 + >64 KiB PNG + local pinned disk file) ──
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "miocube-collab-clip-test-{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("miocube-collab-clip-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let local_file_path = tmp_dir.join("local-doc.bin");
@@ -733,7 +736,11 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
                 RenderRequest::CheckSelection { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
-                RenderRequest::BeginPaste { entry, lease, reply } => {
+                RenderRequest::BeginPaste {
+                    entry,
+                    lease,
+                    reply,
+                } => {
                     lease.set_id("lease-1".into());
                     entry.set_paste(lease);
                     let _ = reply.send(Ok(()));
@@ -764,9 +771,7 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
                             }
                             pos = end;
                         }
-                        if chunks.send(FileChunk::Eof).await.is_ok()
-                            && verified.await.is_ok()
-                        {
+                        if chunks.send(FileChunk::Eof).await.is_ok() && verified.await.is_ok() {
                             verified_counter.fetch_add(1, Ordering::AcqRel);
                         }
                     });
@@ -839,7 +844,10 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
         .spooled_path()
         .expect("backward seek must allocate lazy %TEMP% spool")
         .to_path_buf();
-    assert!(spool_path.exists(), "spool file must exist while reader is alive");
+    assert!(
+        spool_path.exists(),
+        "spool file must exist while reader is alive"
+    );
 
     let mut slice_a = vec![0u8; 8192];
     let mut got_a = 0;
@@ -890,10 +898,8 @@ async fn bridged_file_drag_outgoing_and_incoming_roundtrip() {
     let outgoing_capture = Arc::new(CaptureQueue::default());
     drag_host.set_outgoing_capture(outgoing_capture.clone());
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "miocube-collab-drag-test-{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("miocube-collab-drag-test-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_dir);
     let desktop_input = NativeDesktopInput::open(tmp_dir.join("desktop-input.json")).unwrap();
     let adapter = DragHostAttachAdapter::new(drag_host.clone(), desktop_input.clone());
@@ -984,6 +990,8 @@ async fn bridged_file_drag_outgoing_and_incoming_roundtrip() {
             sample_drag_selection(),
             focus_token,
             DropCallbacks {
+                #[cfg(windows)]
+                claim: Box::new(|| CancellationToken::new().drop_guard()),
                 save: Box::new(move |dir| {
                     *saved_dir_cb.lock().unwrap() = Some(dir);
                     let (tx, rx) = oneshot::channel();
@@ -1033,6 +1041,8 @@ async fn bridged_file_drag_outgoing_and_incoming_roundtrip() {
             sample_drag_selection(),
             CancellationToken::new(),
             DropCallbacks {
+                #[cfg(windows)]
+                claim: Box::new(|| CancellationToken::new().drop_guard()),
                 save: Box::new(|_| Err("unexpected save".into())),
                 discard: Box::new(move || {
                     inflight_discard_cb.store(true, Ordering::Release);
@@ -1081,6 +1091,10 @@ impl CountingSubsystem {
 }
 
 impl CollabSubsystemHandler for CountingSubsystem {
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[CAP_CLIPBOARD_V1]
+    }
+
     fn on_attach(&self, attachment: &CollabAttachment) {
         self.attaches.lock().unwrap().push(attachment.bridge_id);
     }
@@ -1109,10 +1123,8 @@ impl CollabSubsystemHandler for CountingSubsystem {
 #[tokio::test]
 async fn conn3_requires_matching_conn1_and_tears_down_within_2s_with_reattach() {
     let shutdown = CancellationToken::new();
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "miocube-collab-hub-test-{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("miocube-collab-hub-test-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_dir);
     let config = ServiceConfig {
         service_name: "MioCubeCollabTest".into(),
@@ -1273,7 +1285,10 @@ async fn conn3_requires_matching_conn1_and_tears_down_within_2s_with_reattach() 
     let reply = c3_client
         .conn()
         .call(
-            |req_id| CollabControl::ClipboardCheckSelectionRequest { req_id, entry_id: 1 },
+            |req_id| CollabControl::ClipboardCheckSelectionRequest {
+                req_id,
+                entry_id: 1,
+            },
             Duration::from_secs(2),
         )
         .await
@@ -1363,10 +1378,7 @@ async fn conn3_requires_matching_conn1_and_tears_down_within_2s_with_reattach() 
 
     // 4f. Stale generation detach MUST NOT affect active bridge_id_2!
     assert!(!collab_hub.detach(bridge_id_1, "stale_detach"));
-    assert_eq!(
-        collab_hub.active().map(|a| a.bridge_id),
-        Some(bridge_id_2)
-    );
+    assert_eq!(collab_hub.active().map(|a| a.bridge_id), Some(bridge_id_2));
 
     // 4g. Abrupt EOF on Conn #3 -> tears down within <= 2s without hanging!
     let t_eof = Instant::now();
@@ -1416,7 +1428,10 @@ async fn conn3_requires_matching_conn1_and_tears_down_within_2s_with_reattach() 
     let reply = c3_s3_client
         .conn()
         .call(
-            |req_id| CollabControl::ClipboardCheckSelectionRequest { req_id, entry_id: 9 },
+            |req_id| CollabControl::ClipboardCheckSelectionRequest {
+                req_id,
+                entry_id: 9,
+            },
             Duration::from_secs(2),
         )
         .await
@@ -1436,4 +1451,165 @@ async fn conn3_requires_matching_conn1_and_tears_down_within_2s_with_reattach() 
 
     // Ensure raw IpcFrame / unused warning avoided.
     let _ = std::mem::size_of::<IpcFrame>();
+}
+
+#[tokio::test]
+async fn negotiated_capabilities_and_late_attachment_snapshot_match_handlers() {
+    let hub = Arc::new(CollabHub::new());
+    hub.register_handler(CountingSubsystem::new());
+    let cancel = CancellationToken::new();
+    let (client, _inbox, server_task) = connect_collab_pair(Arc::clone(&hub), cancel.clone()).await;
+    assert_eq!(client.conn().capabilities(), &[CAP_CLIPBOARD_V1.to_owned()]);
+    let receiver = hub.subscribe();
+    assert_eq!(
+        receiver.borrow().as_ref().map(|active| active.bridge_id),
+        Some(client.bridge_id())
+    );
+    client.close("test_complete").await;
+    cancel.cancel();
+    server_task.await.unwrap();
+    assert!(receiver.borrow().is_none());
+}
+
+struct TruncatedVirtualFile {
+    opens: AtomicUsize,
+    first_offset: u64,
+    advertised_size: u64,
+    end_error: Option<&'static str>,
+}
+
+impl CollabSubsystemHandler for TruncatedVirtualFile {
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[CAP_CLIPBOARD_V1]
+    }
+
+    fn on_attach(&self, _attachment: &CollabAttachment) {}
+    fn on_detach(&self, _bridge_id: u64, _reason: &str) {}
+
+    fn handle_message(
+        self: Arc<Self>,
+        _bridge_id: u64,
+        conn: &Arc<CollabConn>,
+        message: &CollabControl,
+    ) -> bool {
+        let CollabControl::ClipboardVirtualFileOpenRequest {
+            req_id, stream_id, ..
+        } = message
+        else {
+            return false;
+        };
+        let (req_id, stream_id) = (*req_id, *stream_id);
+        let first = self.opens.fetch_add(1, Ordering::SeqCst) == 0;
+        let first_offset = self.first_offset;
+        let advertised_size = self.advertised_size;
+        let end_error = self.end_error;
+        let conn = Arc::clone(conn);
+        tokio::spawn(async move {
+            if !first {
+                let _ = conn
+                    .send_control(CollabControl::ClipboardVirtualFileOpenResponse {
+                        req_id,
+                        result: Err(ClipboardError::Gone),
+                    })
+                    .await;
+                return;
+            }
+            let outgoing = conn
+                .open_outgoing_stream(
+                    stream_id,
+                    crate::windows_service::ipc::BinaryChannelKind::ClipboardChunk,
+                    crate::windows_service::collab_proto::ClipboardChunkSubkind::RemoteToCompanion
+                        as u8,
+                )
+                .unwrap();
+            conn.send_control(CollabControl::ClipboardVirtualFileOpenResponse {
+                req_id,
+                result: Ok(advertised_size),
+            })
+            .await
+            .unwrap();
+            outgoing.send_chunk(first_offset, b"abc").await.unwrap();
+            outgoing.finish(end_error.map(str::to_owned)).await.unwrap();
+        });
+        true
+    }
+}
+
+#[tokio::test]
+async fn virtual_file_reports_truncation_and_failed_seek_keeps_previous_reader() {
+    let hub = Arc::new(CollabHub::new());
+    hub.register_handler(Arc::new(TruncatedVirtualFile {
+        opens: AtomicUsize::new(0),
+        first_offset: 0,
+        advertised_size: 6,
+        end_error: None,
+    }));
+    let cancel = CancellationToken::new();
+    let (client, _inbox, server) = connect_collab_pair(hub, cancel.clone()).await;
+    let mut reader = ClipboardFileReader::open(Arc::clone(client.conn()), 1, 0, 0)
+        .await
+        .unwrap();
+    let mut first = [0; 1];
+    assert_eq!(reader.read(&mut first).await.unwrap(), 1);
+    assert_eq!(&first, b"a");
+    assert_eq!(reader.seek(0).await, Err(ClipboardError::Gone));
+    assert_eq!(reader.seek(5).await, Err(ClipboardError::Gone));
+    assert_eq!(reader.position(), 1);
+    assert!(reader.spooled_path().is_none());
+    let mut tail = [0; 2];
+    assert_eq!(reader.read(&mut tail).await.unwrap(), 2);
+    assert_eq!(&tail, b"bc");
+    assert_eq!(
+        reader.read(&mut first).await.unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    client.close("test_complete").await;
+    cancel.cancel();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn virtual_file_rejects_noncontiguous_chunk_offset() {
+    let hub = Arc::new(CollabHub::new());
+    hub.register_handler(Arc::new(TruncatedVirtualFile {
+        opens: AtomicUsize::new(0),
+        first_offset: 1,
+        advertised_size: 6,
+        end_error: None,
+    }));
+    let cancel = CancellationToken::new();
+    let (client, _inbox, server) = connect_collab_pair(hub, cancel.clone()).await;
+    let mut reader = ClipboardFileReader::open(Arc::clone(client.conn()), 1, 0, 0)
+        .await
+        .unwrap();
+    let mut buf = [0; 8];
+    assert_eq!(
+        reader.read(&mut buf).await.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(reader.position(), 0);
+    client.close("test_complete").await;
+    cancel.cancel();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn virtual_file_propagates_terminal_error_after_the_advertised_bytes() {
+    let hub = Arc::new(CollabHub::new());
+    hub.register_handler(Arc::new(TruncatedVirtualFile {
+        opens: AtomicUsize::new(0),
+        first_offset: 0,
+        advertised_size: 3,
+        end_error: Some("source did not finish"),
+    }));
+    let cancel = CancellationToken::new();
+    let (client, _inbox, server) = connect_collab_pair(hub, cancel.clone()).await;
+    let mut reader = ClipboardFileReader::open(Arc::clone(client.conn()), 1, 0, 0)
+        .await
+        .unwrap();
+    assert!(reader.read_all().await.is_err());
+    assert_eq!(reader.position(), 3);
+    client.close("test_complete").await;
+    cancel.cancel();
+    server.await.unwrap();
 }

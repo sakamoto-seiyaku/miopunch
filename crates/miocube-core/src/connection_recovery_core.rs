@@ -94,6 +94,7 @@ async fn recv_message<T: serde::de::DeserializeOwned>(exchange: &ControlExchange
 pub const CONNECTION_RECOVERY_ALPN: &[u8] = b"miopunch/connection-path-recovery/1";
 pub const MAX_MESSAGE: usize = 4096;
 pub(crate) const MAX_CANDIDATES: usize = 8;
+pub(crate) const MAX_ROUND_CANDIDATES: usize = 64;
 pub const REPAIR_TIMEOUT: Duration = Duration::from_secs(3);
 const BINDING_LABEL: &[u8] = b"miopunch-existing-connection-path-recovery/1";
 
@@ -198,10 +199,7 @@ impl ValidatedPath {
         Ok(())
     }
 }
-pub async fn validate_candidates<
-    C: AuthenticatedControl + ?Sized,
-    E: RecoveryEndpoint + ?Sized,
->(
+pub async fn validate_candidates<C: AuthenticatedControl + ?Sized, E: RecoveryEndpoint + ?Sized>(
     endpoint: &E,
     original: &Connection,
     control: &C,
@@ -211,6 +209,13 @@ pub async fn validate_candidates<
 ) -> io::Result<ValidatedPath> {
     let (_updates, receiver) = tokio::sync::watch::channel(candidate);
     validate_updates(endpoint, original, control, receiver, permits, check).await
+}
+
+fn remember_candidate(
+    paths: &mut std::collections::BTreeSet<TransportAddr>,
+    address: &TransportAddr,
+) -> bool {
+    paths.len() < MAX_ROUND_CANDIDATES && paths.insert(address.clone())
 }
 
 pub(crate) async fn validate_updates<
@@ -243,7 +248,7 @@ pub(crate) async fn validate_updates<
             .iter()
             .filter(|address| permits(address))
         {
-            if paths.insert(address.clone()) && original.side().is_client() {
+            if remember_candidate(&mut paths, address) && original.side().is_client() {
                 pending.push(address.clone());
             }
         }
@@ -254,7 +259,9 @@ pub(crate) async fn validate_updates<
             if !permits(&address) {
                 continue;
             }
-            let opened = endpoint.open_repair_candidate(original, address.clone()).await;
+            let opened = endpoint
+                .open_repair_candidate(original, address.clone())
+                .await;
             match opened {
                 Ok(Some(candidate)) => candidates.push(candidate),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => pending.push(address),
@@ -526,5 +533,22 @@ pub fn contact_deadline(contact: &EndpointAddr, deadline: Instant) -> Instant {
         deadline
     } else {
         deadline.min(Instant::now() + REPAIR_TIMEOUT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation_tracks_only_bounded_unique_addresses() {
+        let mut paths = std::collections::BTreeSet::new();
+        for port in 1..=MAX_ROUND_CANDIDATES + 10 {
+            let address = TransportAddr::Ip(format!("127.0.0.1:{port}").parse().unwrap());
+            let inserted = remember_candidate(&mut paths, &address);
+            assert_eq!(inserted, port <= MAX_ROUND_CANDIDATES);
+            assert!(!remember_candidate(&mut paths, &address));
+        }
+        assert_eq!(paths.len(), MAX_ROUND_CANDIDATES);
     }
 }

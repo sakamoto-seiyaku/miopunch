@@ -45,7 +45,9 @@ impl SavedNode {
         let auth = self
             .management_view()?
             .unwrap_or_else(|| Arc::new(ManagementAuth::new(anchor)));
-        self.services.access(&self.records, anchor, self.identity(), &auth).map_err(error)
+        self.services
+            .access(&self.records, anchor, self.identity(), &auth)
+            .map_err(error)
     }
     pub(super) fn guest_pair(&self, peer: iroh_base::EndpointId, alpn: &[u8]) -> bool {
         let service = match alpn {
@@ -124,7 +126,11 @@ impl SavedNode {
         Ok((next, auth, result.policy_error))
     }
 
-    pub(super) fn member_sync(&self, members: &[(VerifyingKey, Access)], mode: MemberSyncMode) -> MemberSync {
+    pub(super) fn member_sync(
+        &self,
+        members: &[(VerifyingKey, Access)],
+        mode: MemberSyncMode,
+    ) -> MemberSync {
         MemberSync::new(
             self.service_bundle(),
             self.device_naming.names.for_members(members),
@@ -139,7 +145,9 @@ impl SavedNode {
         let (mut next, auth, policy_error) = self.reconcile_service_bundle(&incoming.bundle)?;
         let members = auth.ok_or_else(rejected)?.nodes();
         if policy_error.is_none() && incoming.mode() == MemberSyncMode::Full {
-            next.device_naming.names.merge_members(&members, incoming.device_names);
+            next.device_naming
+                .names
+                .merge_members(&members, incoming.device_names);
         }
         Ok((next, members, policy_error))
     }
@@ -161,8 +169,6 @@ impl SavedNode {
         }
     }
 }
-
-
 
 #[derive(Clone)]
 struct MemberSyncAdmission {
@@ -285,10 +291,10 @@ impl BrowserServices {
         gate: BrowserGate,
         incoming: Rc<incoming::IncomingDispatcher>,
         files: Rc<files::BrowserFiles>,
-            budget: Duration,
+        budget: Duration,
     ) -> Rc<Self> {
         let service = Rc::new(Self {
-            cancel: Default::default(),
+            cancel: incoming.service_stop_token(),
             connections: Default::default(),
             running: Cell::new(0),
             joined: Notify::new(),
@@ -315,17 +321,10 @@ impl BrowserServices {
             wasm_bindgen_futures::spawn_local(async move {
                 let service = owner.0.clone();
                 let _owner = owner;
-                while !service.cancel.is_cancelled() {
-                    let Ok((accepting, deadline)) = incoming
-                        .receive_service(alpn, budget, &service.cancel)
-                        .await
-                    else {
-                        if service.cancel.is_cancelled() {
-                            break;
-                        } else {
-                            continue;
-                        }
-                    };
+                while let Ok((accepting, deadline)) = incoming
+                    .receive_service(alpn, budget, &service.cancel)
+                    .await
+                {
                     if matches!(
                         alpn,
                         crate::service_policy::GUEST_ALPN
@@ -349,17 +348,21 @@ impl BrowserServices {
                             if alpn == crate::device_operation::DEVICE_RESULT_ALPN {
                                 let _ = device_management::serve_result(&control, &gate).await;
                             } else if alpn == DEPARTURE_ALPN {
-                                let _ = device_management::serve_departure(&control, &gate, &files, deadline).await;
+                                let _ = device_management::serve_departure(
+                                    &control, &gate, &files, deadline,
+                                )
+                                .await;
                             } else if alpn == REMOVAL_ALPN {
-                                let _ = device_management::serve_removal_notice(&control, &gate, deadline).await;
+                                let _ = device_management::serve_removal_notice(
+                                    &control, &gate, deadline,
+                                )
+                                .await;
                             } else if alpn == device_recovery::RECOVERY_ALPN {
                                 let _ =
                                     device_recovery::serve_recovery(&control, &gate, &files).await;
                             } else {
-                                let _ = n0_future::time::timeout(
-                                    deadline.saturating_duration_since(n0_future::time::Instant::now()),
-                                    service.serve_guest(&control, &gate, &files),
-                                ).await;
+                                let _ =
+                                    service.serve_guest(&control, &gate, &files, deadline).await;
                             }
                         }
                     } else {
@@ -456,10 +459,14 @@ impl BrowserServices {
                     }
                     let auth = saved.management_view()?.ok_or_else(rejected)?;
                     check_removal.retain(|peer: &iroh_base::EndpointId| {
-                        auth.nodes().iter().any(|(id, _)| id.as_bytes() == peer.as_bytes())
+                        auth.nodes()
+                            .iter()
+                            .any(|(id, _)| id.as_bytes() == peer.as_bytes())
                     });
                     let departure = if stage == "Removed" {
-                        let Some(entry) = saved.operations.pending_departure(saved.identity(), &auth) else {
+                        let Some(entry) =
+                            saved.operations.pending_departure(saved.identity(), &auth)
+                        else {
                             return Ok(());
                         };
                         Some(crate::device_protocol::DepartureDelivery::new(entry).map_err(error)?)
@@ -483,8 +490,12 @@ impl BrowserServices {
                         let wire = member_sync_wire(deadline, async {
                             let options = iroh::endpoint::ConnectOptions::new()
                                 .with_caller_deadline(deadline);
-                            let control = endpoint.connect_control_with_opts(address, DEPARTURE_ALPN, options)
-                                .await.map_err(error)?.await.map_err(error)?;
+                            let control = endpoint
+                                .connect_control_with_opts(address, DEPARTURE_ALPN, options)
+                                .await
+                                .map_err(error)?
+                                .await
+                                .map_err(error)?;
                             let control = Arc::new(control).retain_control();
                             let _close = RequestConnection(Some(control.clone()));
                             delivery.send(&control).await.map_err(error)
@@ -494,15 +505,25 @@ impl BrowserServices {
                             _ = service.cancel.cancelled() => return Ok(()),
                             record = wire => record?,
                         };
-                        return gate.update_saved(|current| {
-                            let recipient = VerifyingKey::from_bytes(target.as_bytes()).map_err(error)?;
-                            current.operations.confirm_departure_delivery(
-                                saved.identity(), delivery.approval.operation.id, record, recipient,
-                            ).map_err(error)
-                        }).await;
+                        return gate
+                            .update_saved(|current| {
+                                let recipient =
+                                    VerifyingKey::from_bytes(target.as_bytes()).map_err(error)?;
+                                current
+                                    .operations
+                                    .confirm_departure_delivery(
+                                        saved.identity(),
+                                        delivery.approval.operation.id,
+                                        record,
+                                        recipient,
+                                    )
+                                    .map_err(error)
+                            })
+                            .await;
                     }
                     if check_removal.remove(&target) {
-                        service.receive_removal_notice(&endpoint, address, &gate, &files, deadline)
+                        service
+                            .receive_removal_notice(&endpoint, address, &gate, &files, deadline)
                             .await?;
                         return Ok(());
                     }
@@ -556,19 +577,24 @@ impl BrowserServices {
 
         let saved = gate.service_snapshot()?;
         if !BrowserGate::permits(&saved, address.id, REMOVAL_ALPN) {
-            return Err(error("current membership required to request a removal notice"));
+            return Err(error(
+                "current membership required to request a removal notice",
+            ));
         }
         let holder = VerifyingKey::from_bytes(address.id.as_bytes()).map_err(error)?;
         let grant = saved.authorization.ok_or_else(rejected)?;
         let unreachable = || error("removal notice peer temporarily unreachable");
         let wire = timeout(deadline.saturating_duration_since(Instant::now()), async {
             let options = iroh::endpoint::ConnectOptions::new().with_caller_deadline(deadline);
-            let control = endpoint.connect_control_with_opts(address, REMOVAL_ALPN, options)
-                .await.map_err(|cause| match cause {
+            let control = endpoint
+                .connect_control_with_opts(address, REMOVAL_ALPN, options)
+                .await
+                .map_err(|cause| match cause {
                     ConnectWithOptsError::AttemptTimedOut { .. } => unreachable(),
                     _ => error(cause),
                 })?
-                .await.map_err(|cause| match cause {
+                .await
+                .map_err(|cause| match cause {
                     ConnectingError::AttemptTimedOut { .. } => unreachable(),
                     _ => error(cause),
                 })?;
@@ -581,29 +607,35 @@ impl BrowserServices {
             _ = self.cancel.cancelled() => return Err(error("browser node disconnected")),
             result = wire => result.map_err(|_| unreachable())??,
         };
-        let Some(notice) = notice else { return Ok(false) };
-        let removed = gate.update_saved(|saved| {
-            if saved.authorization != Some(grant) {
-                return Ok(false);
-            }
-            if saved.stage() == "Removed" {
-                return Ok(true);
-            }
-            if saved.stage() != "Complete" {
-                return Ok(false);
-            }
-            let auth = saved.management_view()?.ok_or_else(rejected)?;
-            let management = notice.verify(&auth, grant, saved.identity(), holder).map_err(error)?;
-            let (next, policy_error) = saved.with_service_bundle(&ServiceBundle {
-                management,
-                services: Vec::new(),
-            })?;
-            if let Some(policy_error) = policy_error {
-                return Err(error(policy_error));
-            }
-            *saved = next;
-            Ok(true)
-        }).await?;
+        let Some(notice) = notice else {
+            return Ok(false);
+        };
+        let removed = gate
+            .update_saved(|saved| {
+                if saved.authorization != Some(grant) {
+                    return Ok(false);
+                }
+                if saved.stage() == "Removed" {
+                    return Ok(true);
+                }
+                if saved.stage() != "Complete" {
+                    return Ok(false);
+                }
+                let auth = saved.management_view()?.ok_or_else(rejected)?;
+                let management = notice
+                    .verify(&auth, grant, saved.identity(), holder)
+                    .map_err(error)?;
+                let (next, policy_error) = saved.with_service_bundle(&ServiceBundle {
+                    management,
+                    services: Vec::new(),
+                })?;
+                if let Some(policy_error) = policy_error {
+                    return Err(error(policy_error));
+                }
+                *saved = next;
+                Ok(true)
+            })
+            .await?;
         files.enforce_access();
         Ok(removed)
     }
@@ -613,12 +645,20 @@ impl BrowserServices {
         gate: &BrowserGate,
         files: &Rc<files::BrowserFiles>,
     ) -> Result<bool, JsValue> {
-        if !gate.service_snapshot()?.service_access()?.has_stale_local_declarations() {
+        if !gate
+            .service_snapshot()?
+            .service_access()?
+            .has_stale_local_declarations()
+        {
             return Ok(false);
         }
         let files_capable = files::capable();
         let declarations = [
-            (Service::Files, files_capable, files_capable && files.enabled.get()),
+            (
+                Service::Files,
+                files_capable,
+                files_capable && files.enabled.get(),
+            ),
             (Service::Clipboard, false, false),
         ];
         gate.update_saved(|saved| {
@@ -633,7 +673,8 @@ impl BrowserServices {
                 }
             }
             Ok(refreshed)
-        }).await
+        })
+        .await
     }
 
     async fn serve_policy(
@@ -651,28 +692,39 @@ impl BrowserServices {
         let anchor = gate.service_snapshot()?.invitation()?.anchor;
         let (local, known) = {
             let saved = gate.service_snapshot()?;
-            (saved.records.to_vec(), saved.management_view()?.ok_or_else(rejected)?)
+            (
+                saved.records.to_vec(),
+                saved.management_view()?.ok_or_else(rejected)?,
+            )
         };
         let (mut stream, incoming) = member_sync_wire(deadline, async {
             let mut stream = crate::data_stream::DataStream::accept(connection)
                 .await
                 .map_err(error)?;
-            let incoming = MemberSync::read_resuming(&mut stream, anchor, local, known.as_ref().clone(),
-                |page| retain_member_page(gate, files, &admitted, connection, &self.cancel, page)).await.map_err(error)?;
+            let incoming = MemberSync::read_resuming(
+                &mut stream,
+                anchor,
+                local,
+                known.as_ref().clone(),
+                |page| retain_member_page(gate, files, &admitted, connection, &self.cancel, page),
+            )
+            .await
+            .map_err(error)?;
             Ok((stream, incoming))
         })
         .await?;
         let mode = incoming.mode();
-        let (mut response, policy_error) = gate.update_saved(|saved| {
-            if self.cancel.is_cancelled() || !admitted.is_current(saved, connection)? {
-                return Err(rejected());
-            }
-            let (next, members, policy_error) = saved.with_member_sync(incoming)?;
-            let response = next.member_sync(&members, mode);
-            *saved = next;
-            Ok((response, policy_error))
-        })
-        .await?;
+        let (mut response, policy_error) = gate
+            .update_saved(|saved| {
+                if self.cancel.is_cancelled() || !admitted.is_current(saved, connection)? {
+                    return Err(rejected());
+                }
+                let (next, members, policy_error) = saved.with_member_sync(incoming)?;
+                let response = next.member_sync(&members, mode);
+                *saved = next;
+                Ok((response, policy_error))
+            })
+            .await?;
         files.enforce_access();
         if let Some(policy_error) = policy_error {
             return Err(error(policy_error));
@@ -713,23 +765,28 @@ impl BrowserServices {
         };
         let anchor = gate.service_snapshot()?.invitation()?.anchor;
         let transfer = member_sync_wire(deadline, async {
-            snapshot.exchange_resuming(connection, anchor, known.as_ref().clone(),
-                |page| retain_member_page(gate, files, &admitted, connection, &self.cancel, page)).await.map_err(error)
+            snapshot
+                .exchange_resuming(connection, anchor, known.as_ref().clone(), |page| {
+                    retain_member_page(gate, files, &admitted, connection, &self.cancel, page)
+                })
+                .await
+                .map_err(error)
         });
         let incoming = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return Err(rejected()),
             incoming = transfer => incoming?,
         };
-        let policy_error = gate.update_saved(|saved| {
-            if self.cancel.is_cancelled() || !admitted.is_current(saved, connection)? {
-                return Err(rejected());
-            }
-            let (next, _, policy_error) = saved.with_member_sync(incoming)?;
-            *saved = next;
-            Ok(policy_error)
-        })
-        .await?;
+        let policy_error = gate
+            .update_saved(|saved| {
+                if self.cancel.is_cancelled() || !admitted.is_current(saved, connection)? {
+                    return Err(rejected());
+                }
+                let (next, _, policy_error) = saved.with_member_sync(incoming)?;
+                *saved = next;
+                Ok(policy_error)
+            })
+            .await?;
         files.enforce_access();
         if let Some(policy_error) = policy_error {
             return Err(error(policy_error));
@@ -741,18 +798,26 @@ impl BrowserServices {
         connection: &crate::control_protocol::ControlOwner,
         gate: &BrowserGate,
         files: &Rc<files::BrowserFiles>,
+        deadline: n0_future::time::Instant,
     ) -> Result<(), JsValue> {
-        let exchange = connection.accept_control_exchange().await.map_err(error)?;
-        let request: GuestRequest =
-            n0_future::time::timeout(Duration::from_secs(60), read_guest(&exchange))
+        let remaining = || deadline.saturating_duration_since(n0_future::time::Instant::now());
+        let (exchange, request): (_, GuestRequest) = n0_future::time::timeout(remaining(), async {
+            let exchange = connection.accept_control_exchange().await.map_err(error)?;
+            let request = n0_future::time::timeout(Duration::from_secs(60), read_guest(&exchange))
                 .await
                 .map_err(error)?
                 .map_err(error)?;
+            Ok::<_, JsValue>((exchange, request))
+        })
+        .await
+        .map_err(|_| error("guest request timed out"))??;
         let redeem = match &request {
             GuestRequest::Redeem { invitation, .. } => Some(*invitation),
             GuestRequest::End { .. } => None,
         };
-        let (saved, version) = gate.snapshot().await?;
+        let (saved, mut write) = n0_future::time::timeout(remaining(), gate.write_node())
+            .await
+            .map_err(|_| error("guest request timed out"))??;
         let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes()).map_err(error)?;
         let next = match request {
             GuestRequest::Redeem { invitation, token } => {
@@ -797,24 +862,34 @@ impl BrowserServices {
         if self.cancel.is_cancelled() {
             return Err(rejected());
         }
-        version.commit(&next).await?;
-        files.enforce_access();
-        if let Some(invitation) = redeem {
-            next.service_bundle().send_guest_history(&exchange, invitation)
-                .await
-                .map_err(error)?;
-        } else {
-            write_guest(&exchange, &serde_json::json!({"saved_locally":true}))
-                .await
-                .map_err(error)?;
+        if remaining().is_zero() {
+            return Err(error("guest request timed out"));
         }
-        exchange.finish_send().await.map_err(error)?;
-        let _ = n0_future::time::timeout(
-            Duration::from_secs(5),
-            connection.revocation_handle().closed(),
-        )
-        .await;
-        Ok(())
+        // A network deadline must not drop an IndexedDB commit after it starts.
+        write.commit(&next).await?;
+        drop(write);
+        files.enforce_access();
+        n0_future::time::timeout(remaining(), async {
+            if let Some(invitation) = redeem {
+                next.service_bundle()
+                    .send_guest_history(&exchange, invitation)
+                    .await
+                    .map_err(error)?;
+            } else {
+                write_guest(&exchange, &serde_json::json!({"saved_locally":true}))
+                    .await
+                    .map_err(error)?;
+            }
+            exchange.finish_send().await.map_err(error)?;
+            let _ = n0_future::time::timeout(
+                Duration::from_secs(5),
+                connection.revocation_handle().closed(),
+            )
+            .await;
+            Ok(())
+        })
+        .await
+        .map_err(|_| error("guest response timed out"))?
     }
     fn stop(&self) {
         self.cancel.cancel();
@@ -846,17 +921,26 @@ impl BrowserNetwork {
             .transpose()
             .map_err(error)?
             .is_some_and(|scope| scope.service == Service::Clipboard);
-        let terminal_guest = saved.guest.as_ref().map(GuestInvitation::details).transpose().map_err(error)?
+        let terminal_guest = saved
+            .guest
+            .as_ref()
+            .map(GuestInvitation::details)
+            .transpose()
+            .map_err(error)?
             .is_some_and(|scope| scope.service == Service::Terminal);
         let mut status = access
             .status(
                 saved.guest.as_ref(),
-                if terminal_guest { false } else if clipboard_guest {
+                if terminal_guest {
+                    false
+                } else if clipboard_guest {
                     false
                 } else {
                     files::capable()
                 },
-                if terminal_guest { false } else if clipboard_guest {
+                if terminal_guest {
+                    false
+                } else if clipboard_guest {
                     false
                 } else {
                     self.files.enabled.get()
@@ -867,13 +951,18 @@ impl BrowserNetwork {
             status["services"]
                 .as_array_mut()
                 .ok_or_else(rejected)?
-                .push(access.local_service_status(
-                    Service::Clipboard,
-                    false,
-                    false,
-                ));
-            for service in [Service::TcpForward, Service::UdpForward, Service::Web, Service::Terminal, Service::DesktopInput] {
-                status["services"].as_array_mut().ok_or_else(rejected)?.push(access.local_service_status(service, false, false));
+                .push(access.local_service_status(Service::Clipboard, false, false));
+            for service in [
+                Service::TcpForward,
+                Service::UdpForward,
+                Service::Web,
+                Service::Terminal,
+                Service::DesktopInput,
+            ] {
+                status["services"]
+                    .as_array_mut()
+                    .ok_or_else(rejected)?
+                    .push(access.local_service_status(service, false, false));
             }
         }
         Ok(status.to_string())
@@ -903,12 +992,14 @@ impl BrowserNetwork {
             previous: previous.map(|id| id.parse()).transpose().map_err(error)?,
             rule: serde_json::from_str::<ServiceRule>(&rule).map_err(error)?,
         };
-        let record = self.gate.update_saved(|saved| {
-            let (next, record) = saved.with_service_action(action)?;
-            *saved = next;
-            Ok(record)
-        })
-        .await?;
+        let record = self
+            .gate
+            .update_saved(|saved| {
+                let (next, record) = saved.with_service_action(action)?;
+                *saved = next;
+                Ok(record)
+            })
+            .await?;
         self.files.enforce_access();
         Ok(Hash::digest(record).to_string())
     }
@@ -937,10 +1028,15 @@ impl BrowserNetwork {
     /// A path failure leaves the previously saved membership grant intact.
     pub async fn check_membership_removal(&mut self, target: String) -> Result<bool, JsValue> {
         self.require_device_ready()?;
-        self.services.receive_removal_notice(
-            &self.endpoint, self.target_address(target.parse().map_err(error)?)?,
-            &self.gate, &self.files, n0_future::time::Instant::now() + self.caller_budget,
-        ).await
+        self.services
+            .receive_removal_notice(
+                &self.endpoint,
+                self.target_address(target.parse().map_err(error)?)?,
+                &self.gate,
+                &self.files,
+                n0_future::time::Instant::now() + self.caller_budget,
+            )
+            .await
     }
     pub async fn issue_guest(
         &mut self,
@@ -969,32 +1065,33 @@ impl BrowserNetwork {
         let provider: EndpointAddr = serde_json::from_str(&provider_address).map_err(error)?;
         let provider_id = VerifyingKey::from_bytes(provider.id.as_bytes()).map_err(error)?;
         let (issuer, bootstrap) = self.contact();
-        self.gate.update_saved(|saved| {
-            let access = saved.service_access()?;
-            if !access.ledger.rule(provider_id, service).rule.guests {
-                return Err(rejected());
-            }
-            let token: [u8; 32] = rand::random();
-            let (next, record) = saved.with_service_action(ServiceAction::InviteGuest {
-                provider: provider_id,
-                service,
-                token_hash: Hash::digest(token),
-                created,
-                expires: expires_unix_seconds,
-            })?;
-            let invitation = GuestInvitation {
-                anchor: saved.invitation()?.anchor,
-                issuer,
-                provider,
-                bootstrap,
-                record,
-                token,
-            };
-            let text = invitation.text().map_err(error)?;
-            *saved = next;
-            Ok(text)
-        })
-        .await
+        self.gate
+            .update_saved(|saved| {
+                let access = saved.service_access()?;
+                if !access.ledger.rule(provider_id, service).rule.guests {
+                    return Err(rejected());
+                }
+                let token: [u8; 32] = rand::random();
+                let (next, record) = saved.with_service_action(ServiceAction::InviteGuest {
+                    provider: provider_id,
+                    service,
+                    token_hash: Hash::digest(token),
+                    created,
+                    expires: expires_unix_seconds,
+                })?;
+                let invitation = GuestInvitation {
+                    anchor: saved.invitation()?.anchor,
+                    issuer,
+                    provider,
+                    bootstrap,
+                    record,
+                    token,
+                };
+                let text = invitation.text().map_err(error)?;
+                *saved = next;
+                Ok(text)
+            })
+            .await
     }
     pub async fn redeem_guest(&mut self) -> Result<String, JsValue> {
         let deadline = n0_future::time::Instant::now() + self.caller_budget;
@@ -1040,17 +1137,24 @@ impl BrowserNetwork {
         .map_err(error)?
         .map_err(error)?;
         exchange.finish_send().await.map_err(error)?;
-        let policy_error = self.gate.update_saved_owned(move |saved| {
-            if saved.guest.as_ref().map(GuestInvitation::id) != Some(id) {
-                return Err(rejected());
-            }
-            let (mut next, policy_error) = saved.with_service_bundle(&incoming)?;
-            if next.admission_history.as_ref().is_some_and(|checkpoint| checkpoint.authorization == id) {
-                next.admission_history = None;
-            }
-            *saved = next;
-            Ok(policy_error)
-        }).await?;
+        let policy_error = self
+            .gate
+            .update_saved_owned(move |saved| {
+                if saved.guest.as_ref().map(GuestInvitation::id) != Some(id) {
+                    return Err(rejected());
+                }
+                let (mut next, policy_error) = saved.with_service_bundle(&incoming)?;
+                if next
+                    .admission_history
+                    .as_ref()
+                    .is_some_and(|checkpoint| checkpoint.authorization == id)
+                {
+                    next.admission_history = None;
+                }
+                *saved = next;
+                Ok(policy_error)
+            })
+            .await?;
         self.refresh_service_snapshot().await?;
         self.files.enforce_access();
         if let Some(policy_error) = policy_error {
@@ -1071,13 +1175,15 @@ impl BrowserNetwork {
     pub async fn revoke_guest(&mut self, invitation: String) -> Result<String, JsValue> {
         self.require_device_ready()?;
         let invitation = invitation.parse().map_err(error)?;
-        let record = self.gate.update_saved(|saved| {
-            let (next, record) =
-                saved.with_service_action(ServiceAction::EndGuest { invitation })?;
-            *saved = next;
-            Ok(record)
-        })
-        .await?;
+        let record = self
+            .gate
+            .update_saved(|saved| {
+                let (next, record) =
+                    saved.with_service_action(ServiceAction::EndGuest { invitation })?;
+                *saved = next;
+                Ok(record)
+            })
+            .await?;
         self.files.enforce_access();
         Ok(Hash::digest(record).to_string())
     }

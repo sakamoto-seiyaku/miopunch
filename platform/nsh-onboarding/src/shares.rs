@@ -1,18 +1,32 @@
+#[cfg(any(test, feature = "host-runtime"))]
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    path::{Path, PathBuf},
+    collections::VecDeque,
     time::{Duration, Instant},
 };
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
-#[cfg(windows)]
-use miopunch_native_probe::native_client::FileSelection;
+#[cfg(not(feature = "host-runtime"))]
+use miocube_types::{
+    files::FileError,
+    host_ipc::{
+        FileReceiveFolderDto as FileReceiveFolder, FileShareItemDto as FileShareItem,
+        FileShareItemOutcomeDto as FileShareItemOutcome, FileShareStatusDto as FileShareStatus,
+        FileStateDto as FileState, FileTaskStatusDto as FileTaskStatus,
+    },
+};
+#[cfg(feature = "host-runtime")]
 use miopunch_native_probe::{
     file_transfer::{FileError, FileState, FileTaskStatus},
     native_client::{
-        ClientError, FileReceiveFolder, FileShareItem, FileShareItemOutcome,
-        FileShareStatus, NativeClient, OwnedFileSelection,
+        ClientError, FileReceiveFolder, FileShareItem, FileShareItemOutcome, FileShareStatus,
+        NativeClient, OwnedFileSelection,
     },
 };
+#[cfg(not(feature = "host-runtime"))]
+type ClientError = Box<dyn std::error::Error + Send + Sync>;
 use nsh_core::{
     element::{self, dynamic, each, when},
     file_dialog::OpenDialog,
@@ -20,15 +34,17 @@ use nsh_core::{
 };
 use tokio::sync::oneshot;
 
+#[cfg(any(test, feature = "host-runtime"))]
+use crate::diagnostics;
 use crate::{
     Ui, control,
-    diagnostics::{
-        self, DiagnosticError, ServiceDiagnostic, ServiceSlot, sanitize_diagnostic_text,
-    },
+    diagnostics::{DiagnosticError, ServiceDiagnostic, ServiceSlot, sanitize_diagnostic_text},
     file_picker, peer_label, shell_path,
 };
 
+#[cfg(any(test, feature = "host-runtime"))]
 const RATE_WINDOW: Duration = Duration::from_secs(6);
+#[cfg(any(test, feature = "host-runtime"))]
 const MIN_RATE_SPAN: Duration = Duration::from_millis(100);
 
 #[derive(Clone, PartialEq)]
@@ -37,6 +53,7 @@ pub(crate) struct SelectionRef {
     names: Vec<String>,
 }
 
+#[cfg(any(test, feature = "host-runtime"))]
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum ErrorKey {
     ReceiveFolder,
@@ -53,6 +70,7 @@ pub(crate) struct Snapshot {
     receive_folder: Option<Result<(FileReceiveFolder, PathBuf), String>>,
     tasks: Vec<FileTaskStatus>,
     task_rates: BTreeMap<String, u64>,
+    #[cfg(any(test, feature = "host-runtime"))]
     active_errors: BTreeMap<ErrorKey, DiagnosticError>,
     latest_error: Option<DiagnosticError>,
 }
@@ -157,6 +175,7 @@ impl Snapshot {
         snapshot
     }
 
+    #[cfg(any(test, feature = "host-runtime"))]
     fn collect_errors(&self) -> Vec<(ErrorKey, String)> {
         let mut errors = Vec::new();
         if let Some(Err(error)) = &self.receive_folder {
@@ -177,10 +196,12 @@ impl Snapshot {
         errors
     }
 
+    #[cfg(any(test, feature = "host-runtime"))]
     pub(crate) fn sync_error_from(&mut self, previous: &Self) {
         let mut active = BTreeMap::new();
         for (key, raw) in self.collect_errors() {
-            if let Some(error) = diagnostics::sync_error(previous.active_errors.get(&key), Some(raw))
+            if let Some(error) =
+                diagnostics::sync_error(previous.active_errors.get(&key), Some(raw))
             {
                 active.insert(key, error);
             }
@@ -209,10 +230,12 @@ impl Snapshot {
 }
 
 #[derive(Default)]
+#[cfg(any(test, feature = "host-runtime"))]
 struct RateTracker {
     samples: BTreeMap<String, VecDeque<(Instant, u64)>>,
 }
 
+#[cfg(any(test, feature = "host-runtime"))]
 impl RateTracker {
     fn update(&mut self, now: Instant, tasks: &[(&str, FileState, u64)]) -> BTreeMap<String, u64> {
         let mut active_ids = BTreeSet::new();
@@ -233,9 +256,7 @@ impl RateTracker {
                 }
                 _ => history.push_back((now, bytes)),
             }
-            while history.len() > 2
-                && now.saturating_duration_since(history[1].0) >= RATE_WINDOW
-            {
+            while history.len() > 2 && now.saturating_duration_since(history[1].0) >= RATE_WINDOW {
                 history.pop_front();
             }
             if let (Some(&(first_time, first_bytes)), Some(&(last_time, last_bytes))) =
@@ -280,10 +301,14 @@ fn parent_open_target(path: &Path) -> PathBuf {
         .unwrap_or(normalized)
 }
 
-pub(crate) enum Action {
+#[cfg_attr(not(feature = "host-runtime"), allow(dead_code))]
+pub enum Action {
     Select(Vec<PathBuf>),
     Clear(u64),
-    Submit { selection: u64, peer: String },
+    Submit {
+        selection: u64,
+        peer: String,
+    },
     CancelShare(u64),
     Receive(bool),
     SetReceiveFolder(FileReceiveFolder),
@@ -295,7 +320,10 @@ pub(crate) enum Action {
     Abandon(String),
     ClearPartial(String),
     CheckResult(String),
-    Continue { task: String, source: Option<PathBuf> },
+    Continue {
+        task: String,
+        source: Option<PathBuf>,
+    },
     Decide {
         task: String,
         approve: bool,
@@ -303,6 +331,7 @@ pub(crate) enum Action {
 }
 
 #[derive(Default)]
+#[cfg(feature = "host-runtime")]
 pub(crate) struct Controller {
     selection: Option<(SelectionRef, OwnedFileSelection)>,
     service_selection: Option<(SelectionRef, Vec<PathBuf>)>,
@@ -310,6 +339,7 @@ pub(crate) struct Controller {
     rates: RateTracker,
 }
 
+#[cfg(feature = "host-runtime")]
 impl Controller {
     pub(crate) async fn perform(
         &mut self,
@@ -363,12 +393,10 @@ impl Controller {
             Action::Abandon(task) => client.abandon_file(&task)?,
             Action::ClearPartial(task) => client.clear_file_partial(&task).await?,
             Action::CheckResult(task) => client.check_file_result(&task).await?,
-            Action::Continue { task, source } => {
-                match source {
-                    Some(path) => client.continue_file_from_path(&task, path).await?,
-                    None => client.continue_file(&task).await?,
-                }
-            }
+            Action::Continue { task, source } => match source {
+                Some(path) => client.continue_file_from_path(&task, path).await?,
+                None => client.continue_file(&task).await?,
+            },
             Action::Decide { task, approve } => {
                 if approve {
                     client.approve_file(&task)?;
@@ -380,7 +408,7 @@ impl Controller {
         Ok(())
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(test)]
     pub(crate) async fn open_external_selection(
         paths: Vec<PathBuf>,
     ) -> Result<OwnedFileSelection, ClientError> {
@@ -391,7 +419,7 @@ impl Controller {
         .await
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "host-runtime"))]
     pub(crate) async fn open_external_selection_cancellable(
         paths: Vec<PathBuf>,
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -482,7 +510,9 @@ impl Controller {
         client: &dyn miocube_types::host_ipc::HostControl,
         action: Action,
     ) -> Result<(), ClientError> {
-        use miocube_types::host_ipc::{FileReceiveFolderDto, UserControlRequest, UserControlResponse};
+        use miocube_types::host_ipc::{
+            FileReceiveFolderDto, UserControlRequest, UserControlResponse,
+        };
         let expect_ok = |resp: UserControlResponse| -> Result<(), ClientError> {
             match resp {
                 UserControlResponse::Ok | UserControlResponse::Message { .. } => Ok(()),
@@ -506,22 +536,23 @@ impl Controller {
                 Ok(())
             }
             Action::Submit { selection, peer } => {
-                if self
+                let Some((_, paths)) = self
                     .service_selection
                     .as_ref()
-                    .is_none_or(|(sel, _)| sel.id != selection)
-                {
+                    .filter(|(selected, _)| selected.id == selection)
+                else {
                     return Err("请重新选择文件。".into());
-                }
-                let (_, paths) = self
-                    .service_selection
-                    .take()
-                    .expect("current service share selection");
-                let resp = client
-                    .call(UserControlRequest::SubmitFileShare { peer, paths })
+                };
+                let response = client
+                    .call(UserControlRequest::SubmitFileShare {
+                        peer,
+                        paths: paths.clone(),
+                    })
                     .await
-                    .map_err(|e| ClientError::from(e.to_string()))?;
-                expect_ok(resp)
+                    .map_err(|error| ClientError::from(error.to_string()))?;
+                expect_ok(response)?;
+                self.service_selection = None;
+                Ok(())
             }
             Action::CancelShare(group) => {
                 let resp = client
@@ -745,7 +776,7 @@ pub(crate) fn accept_drop(ui: Ui, event: &element::FileDropEvent) {
     match event
         .uris
         .iter()
-        .map(|uri| FileSelection::path_from_drop(uri))
+        .map(|uri| url::Url::parse(uri).ok()?.to_file_path().ok())
         .collect()
     {
         Some(paths) => ui.send(crate::node::Action::Files(Action::Select(paths))),
@@ -785,9 +816,7 @@ pub(crate) fn panel(ui: Ui) -> AnyElement {
             OpenDialog::folders().title("选择接收文件夹"),
             ui.owner,
             move |paths| match <[PathBuf; 1]>::try_from(paths) {
-                Ok([path]) => send(Action::SetReceiveFolder(
-                    FileReceiveFolder::ChosenDirectory(path),
-                )),
+                Ok([path]) => send(Action::SetReceiveFolder(chosen_directory(path))),
                 Err(_) => ui.message.set("请选择一个接收文件夹。".into()),
             },
             move |error| {
@@ -905,6 +934,15 @@ fn files_diagnostics(ui: Ui) -> AnyElement {
         .into_element()
 }
 
+#[cfg(feature = "host-runtime")]
+fn chosen_directory(path: PathBuf) -> FileReceiveFolder {
+    FileReceiveFolder::ChosenDirectory(path)
+}
+#[cfg(not(feature = "host-runtime"))]
+fn chosen_directory(path: PathBuf) -> FileReceiveFolder {
+    FileReceiveFolder::ChosenDirectory { path }
+}
+
 fn receive_destination(
     folder: Result<(FileReceiveFolder, PathBuf), String>,
     send: impl Fn(Action) + Copy + 'static,
@@ -913,7 +951,7 @@ fn receive_destination(
         Ok((folder, path)) => {
             let (label, chosen) = match folder {
                 FileReceiveFolder::SystemDownloads => ("系统下载目录", false),
-                FileReceiveFolder::ChosenDirectory(_) => ("接收目录", true),
+                _ => ("接收目录", true),
             };
             (format!("{label} · {}", shell_path(&path).display()), chosen)
         }
@@ -1109,7 +1147,8 @@ fn share_item(
         }))
         .child(text(move || {
             item.with(|item| {
-                ui.state.with(|state| share_item_progress(&item.outcome, &peer_id, state))
+                ui.state
+                    .with(|state| share_item_progress(&item.outcome, &peer_id, state))
             })
         }))
         .child(dynamic(move || resumed.get().map(text)))
@@ -1157,6 +1196,7 @@ fn share_item_progress(
     }
 }
 
+#[cfg(any(test, feature = "host-runtime"))]
 fn share_item_diagnostic_error(outcome: &FileShareItemOutcome) -> Option<String> {
     match outcome {
         FileShareItemOutcome::InvalidSource { detail } => Some(format!(
@@ -1231,15 +1271,27 @@ fn task_state(state: FileState) -> &'static str {
 
 fn task_error(task: &FileTaskStatus) -> Option<String> {
     match task.error? {
-        FileError::ResultUnconfirmed if task.state == FileState::Paused => Some("接收端可能已保存，请核查原任务的结果。".into()),
+        FileError::ResultUnconfirmed if task.state == FileState::Paused => {
+            Some("接收端可能已保存，请核查原任务的结果。".into())
+        }
         FileError::NotSent | FileError::ResultUnconfirmed => None,
         FileError::SaveFailed => Some("保存失败".into()),
-        FileError::SourceFailed if task.state == FileState::Paused => Some("无法读取原文件，请重新选择。".into()),
-        FileError::IntegrityMismatch if task.state == FileState::Paused => Some("内容与原文件不一致，请重新选择。".into()),
-        FileError::Interrupted if task.state == FileState::Paused => Some("暂时联系不到接收设备。".into()),
+        FileError::SourceFailed if task.state == FileState::Paused => {
+            Some("无法读取原文件，请重新选择。".into())
+        }
+        FileError::IntegrityMismatch if task.state == FileState::Paused => {
+            Some("内容与原文件不一致，请重新选择。".into())
+        }
+        FileError::Interrupted if task.state == FileState::Paused => {
+            Some("暂时联系不到接收设备。".into())
+        }
         FileError::RestartRequired => Some("接收端已清理半文件。请从头发送。".into()),
-        FileError::UnknownTask if task.state == FileState::Paused => Some("接收端无法核对原任务。".into()),
-        FileError::Busy if task.state == FileState::Paused => Some("传输位置已满，请稍后继续。".into()),
+        FileError::UnknownTask if task.state == FileState::Paused => {
+            Some("接收端无法核对原任务。".into())
+        }
+        FileError::Busy if task.state == FileState::Paused => {
+            Some("传输位置已满，请稍后继续。".into())
+        }
         FileError::Rejected if task.state == FileState::NotSent => Some("没有发送权限".into()),
         FileError::AccessRevoked => Some("文件访问权限已撤销".into()),
         FileError::ServiceDisabled => Some("文件服务已关闭".into()),
@@ -1318,9 +1370,9 @@ fn task_controls(
                     },
                     move || open_saved_path(ui, id.clone(), false),
                 ),
-                TaskAction::OpenParent => {
-                    control("打开所在目录", move || open_saved_path(ui, id.clone(), true))
-                }
+                TaskAction::OpenParent => control("打开所在目录", move || {
+                    open_saved_path(ui, id.clone(), true)
+                }),
                 TaskAction::Approve | TaskAction::Reject => {
                     let approve = action == TaskAction::Approve;
                     control(
@@ -1388,7 +1440,11 @@ fn task_controls(
 }
 
 fn format_open_saved_error(open_parent: bool, error: &str) -> String {
-    let label = if open_parent { "所在目录" } else { "文件" };
+    let label = if open_parent {
+        "所在目录"
+    } else {
+        "文件"
+    };
     format!("无法打开{label}：{}", sanitize_diagnostic_text(error))
 }
 
@@ -1424,6 +1480,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "host-runtime")]
     fn file_receive_actions_use_host_control_and_surface_host_errors() {
         use miocube_types::host_ipc::{
             HostControl, HostControlCall, UserControlRequest, UserControlResponse,
@@ -1471,6 +1528,75 @@ mod tests {
                     .unwrap();
             });
         assert_eq!(*host.0.lock().unwrap(), [true, false]);
+    }
+
+    #[test]
+    #[cfg(feature = "host-runtime")]
+    fn service_share_retains_selection_until_host_accepts_it() {
+        use miocube_types::host_ipc::{
+            HostControl, HostControlCall, UserControlRequest, UserControlResponse,
+        };
+
+        struct Host(std::sync::Mutex<VecDeque<usize>>);
+
+        impl HostControl for Host {
+            fn call(&self, request: UserControlRequest) -> HostControlCall<'_> {
+                let UserControlRequest::SubmitFileShare { peer, paths } = request else {
+                    panic!("unexpected host request: {request:?}");
+                };
+                assert_eq!(peer, "peer");
+                assert_eq!(
+                    paths,
+                    [PathBuf::from("first.txt"), PathBuf::from("second.txt")]
+                );
+                let attempt = self.0.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move {
+                    match attempt {
+                        1 => Err("control pipe disconnected".into()),
+                        2 => Ok(UserControlResponse::Error {
+                            message: "不能接收文件".into(),
+                        }),
+                        _ => Ok(UserControlResponse::Ok),
+                    }
+                })
+            }
+
+            fn try_force_release_desktop_input(&self) -> bool {
+                false
+            }
+        }
+
+        let host = Host(std::sync::Mutex::new(VecDeque::from([1, 2, 3])));
+        let mut controller = Controller::default();
+        controller.set_service_selection(vec!["first.txt".into(), "second.txt".into()]);
+        let selected = controller.service_selection.as_ref().unwrap().0.clone();
+        let submit = || Action::Submit {
+            selection: selected.id,
+            peer: "peer".into(),
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for expected in ["control pipe disconnected", "不能接收文件"] {
+                    assert_eq!(
+                        controller
+                            .perform_service(&host, submit())
+                            .await
+                            .unwrap_err()
+                            .to_string(),
+                        expected
+                    );
+                    assert!(
+                        controller
+                            .service_selection
+                            .as_ref()
+                            .is_some_and(|(selection, _)| selection == &selected)
+                    );
+                }
+                controller.perform_service(&host, submit()).await.unwrap();
+                assert!(controller.service_selection.is_none());
+            });
     }
 
     fn sample_task(id: &str, state: FileState, bytes: u64, size: u64) -> FileTaskStatus {

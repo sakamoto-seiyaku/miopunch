@@ -5,7 +5,11 @@ use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
     path::PathBuf,
-    sync::{Arc, Mutex, mpsc as std_mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc as std_mpsc,
+    },
     thread,
 };
 
@@ -25,10 +29,11 @@ use windows::{
         UI::{
             Shell::{DragQueryFileW, HDROP},
             WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, LWA_ALPHA, MSG,
-                PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_SHOWNOACTIVATE,
-                SetLayeredWindowAttributes, ShowWindow, TranslateMessage, WM_APP, WM_QUIT,
-                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                CreateWindowExW, DestroyWindow, DispatchMessageW, LWA_ALPHA, MSG,
+                MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+                PostThreadMessageW, QS_ALLINPUT, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes,
+                ShowWindow, TranslateMessage, WM_APP, WM_QUIT, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -234,12 +239,19 @@ impl IDropTarget_Impl for EdgeTarget_Impl {
 }
 
 const WM_COMPANION_EDGE_UPDATE: u32 = WM_APP + 0x41;
+const PUMP_WAKE_MS: u32 = 50;
+
+fn mark_update(pending: &AtomicBool) -> bool {
+    !pending.swap(true, Ordering::AcqRel)
+}
 
 /// Dedicated STA Win32 message-pump thread that hosts the Explorer edge
 /// `IDropTarget` window inside the Session N User Companion process.
 pub(crate) struct EdgeTargetThread {
     thread_id: u32,
     edge: Arc<Mutex<Option<(Point, Point)>>>,
+    stopping: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -247,6 +259,10 @@ impl EdgeTargetThread {
     pub(crate) fn start(events: Arc<CaptureQueue>) -> std::io::Result<Self> {
         let edge: Arc<Mutex<Option<(Point, Point)>>> = Arc::new(Mutex::new(None));
         let thread_edge = edge.clone();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let thread_stopping = stopping.clone();
+        let pending = Arc::new(AtomicBool::new(false));
+        let thread_pending = pending.clone();
         let (ready_tx, ready_rx) = std_mpsc::channel::<u32>();
         let join = thread::Builder::new()
             .name("miocube-companion-drag-edge".into())
@@ -258,15 +274,31 @@ impl EdgeTargetThread {
                 }
                 let tid = unsafe { GetCurrentThreadId() };
                 let _ = ready_tx.send(tid);
-                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-                    if msg.message == WM_COMPANION_EDGE_UPDATE {
+                while !thread_stopping.load(Ordering::Acquire) {
+                    if thread_pending.swap(false, Ordering::AcqRel) {
                         let desired = *thread_edge.lock().unwrap_or_else(|e| e.into_inner());
                         update_edge(desired, events.clone());
-                        continue;
                     }
                     unsafe {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            if msg.message == WM_QUIT {
+                                thread_stopping.store(true, Ordering::Release);
+                                break;
+                            }
+                            if thread_stopping.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if msg.message != WM_COMPANION_EDGE_UPDATE {
+                                let _ = TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
+                        }
+                        if !thread_stopping.load(Ordering::Acquire)
+                            && !thread_pending.load(Ordering::Acquire)
+                        {
+                            let _ =
+                                MsgWaitForMultipleObjects(None, false, PUMP_WAKE_MS, QS_ALLINPUT);
+                        }
                     }
                 }
                 close_edge();
@@ -277,37 +309,39 @@ impl EdgeTargetThread {
         Ok(Self {
             thread_id,
             edge,
+            stopping,
+            pending,
             join: Some(join),
         })
     }
 
     pub(crate) fn arm(&self, cursor: Point, delta: Point) {
         *self.edge.lock().unwrap_or_else(|e| e.into_inner()) = Some((cursor, delta));
-        unsafe {
-            let _ = PostThreadMessageW(
-                self.thread_id,
-                WM_COMPANION_EDGE_UPDATE,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
+        self.wake_update();
     }
 
     pub(crate) fn clear(&self) {
         *self.edge.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        unsafe {
-            let _ = PostThreadMessageW(
-                self.thread_id,
-                WM_COMPANION_EDGE_UPDATE,
-                WPARAM(0),
-                LPARAM(0),
-            );
+        self.wake_update();
+    }
+
+    fn wake_update(&self) {
+        if mark_update(&self.pending) {
+            unsafe {
+                let _ = PostThreadMessageW(
+                    self.thread_id,
+                    WM_COMPANION_EDGE_UPDATE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
         }
     }
 }
 
 impl Drop for EdgeTargetThread {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         *self.edge.lock().unwrap_or_else(|e| e.into_inner()) = None;
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
@@ -315,5 +349,19 @@ impl Drop for EdgeTargetThread {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_updates_coalesce_until_consumed() {
+        let pending = AtomicBool::new(false);
+        assert!(mark_update(&pending));
+        assert!(!mark_update(&pending));
+        assert!(pending.swap(false, Ordering::AcqRel));
+        assert!(mark_update(&pending));
     }
 }

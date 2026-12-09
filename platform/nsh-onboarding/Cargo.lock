@@ -2778,6 +2778,7 @@ dependencies = [
  "quircs",
  "serde_json",
  "tokio",
+ "url",
  "windows",
 ]
 

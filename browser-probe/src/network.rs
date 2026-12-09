@@ -1,9 +1,9 @@
 //! Browser platform adapter for the native manual-admission wire protocol.
 //! Signatures, membership policy, SCRAM and TLS remain the shared implementations.
+use crate::applied_history::AppliedHistory;
 use crate::connection_coordinator::ControlFailure;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use crate::applied_history::AppliedHistory;
 
 use crate::control_protocol::{AuthenticatedControl, ControlOwner, OwnedControl};
 use iroh::endpoint::{
@@ -24,8 +24,8 @@ use crate::admission_progress::{AdmissionAttempt, AdmissionReceipt, ApplicationP
 use crate::admission_proof::{AdmissionScope, AdmissionSecret, BootstrapProof};
 use crate::admission_rotation_wire::{ADMISSION_ROTATION_ALPN, ROTATION_DELIVERY_ALPN};
 use crate::connection_coordinator::ADMISSION_RECEIPT_ALPN;
-use crate::device_protocol::{DEPARTURE_ALPN, REMOVAL_ALPN};
 use crate::device_name::{DeviceAlias, DeviceNaming, with_display_name};
+use crate::device_protocol::{DEPARTURE_ALPN, REMOVAL_ALPN};
 use crate::management_auth::{ManagementAuth, NetworkAnchor};
 
 const REPLICA_ALPN: &[u8] = crate::connection_coordinator::REPLICA_ALPN;
@@ -53,9 +53,13 @@ fn requires_member_proof(alpn: &[u8]) -> bool {
 fn credential_bound_control(alpn: &[u8]) -> bool {
     // Recovery proves the root on this TLS session. Saving its newly received
     // admission secret must not close the session before SAVE/DONE completes.
-    !is_request_alpn(alpn) && !matches!(
-        alpn, crate::management_recovery_wire::RECOVERY_ALPN | ADMISSION_ROTATION_ALPN | ROTATION_DELIVERY_ALPN
-    )
+    !is_request_alpn(alpn)
+        && !matches!(
+            alpn,
+            crate::management_recovery_wire::RECOVERY_ALPN
+                | ADMISSION_ROTATION_ALPN
+                | ROTATION_DELIVERY_ALPN
+        )
 }
 const BUSINESS_ALPN: &[u8] = crate::connection_coordinator::MEMBER_ALPN;
 const TIMEOUT: Duration = Duration::from_secs(12);
@@ -268,8 +272,12 @@ impl SavedNode {
     }
 
     fn admission_attempt(&self) -> Option<AdmissionAttempt> {
-        if self.invitation.is_none() || self.guest.is_some() || (self.confirmed_admission.is_none()
-            && (self.creator_seed.is_some() || self.recovery.is_some() || self.restored.is_some()))
+        if self.invitation.is_none()
+            || self.guest.is_some()
+            || (self.confirmed_admission.is_none()
+                && (self.creator_seed.is_some()
+                    || self.recovery.is_some()
+                    || self.restored.is_some()))
         {
             return None;
         }
@@ -285,13 +293,21 @@ impl SavedNode {
                 None => ApplicationProgress::Created,
             }
         };
-        Some(AdmissionAttempt { request_id, progress })
+        Some(AdmissionAttempt {
+            request_id,
+            progress,
+        })
     }
 
     fn record_admission_progress(&mut self, progress: ApplicationProgress) {
         let request_id = self.admission_request_id();
-        let progress = self.admission_attempt().map_or(progress, |old| old.progress.max(progress));
-        self.confirmed_admission = Some(AdmissionAttempt { request_id, progress });
+        let progress = self
+            .admission_attempt()
+            .map_or(progress, |old| old.progress.max(progress));
+        self.confirmed_admission = Some(AdmissionAttempt {
+            request_id,
+            progress,
+        });
     }
 
     fn reset_admission_progress(&mut self) {
@@ -333,7 +349,9 @@ impl SavedNode {
         status: u8,
         persist: impl FnMut(crate::admission_history_wire::HistoryCheckpoint) -> Fut,
     ) -> Result<AuthorizedAdmission, JsValue>
-    where Fut: std::future::Future<Output = std::io::Result<()>> {
+    where
+        Fut: std::future::Future<Output = std::io::Result<()>>,
+    {
         let generation = u64::from_be_bytes(recv_fixed::<8>(exchange).await?);
         if generation < self.generation || generation > i64::MAX as u64 {
             return Err(rejected());
@@ -346,24 +364,45 @@ impl SavedNode {
             generation,
         };
         let (authorization, records, verified) = crate::admission_history_wire::receive(
-            exchange, status, binding, self.admission_history.clone(), persist,
+            exchange,
+            status,
+            binding,
+            self.admission_history.clone(),
+            persist,
         )
-            .await.map_err(error)?;
-        Ok(AuthorizedAdmission { binding, authorization, records, paged: status == crate::admission_history_wire::PAGED_HISTORY, verified })
+        .await
+        .map_err(error)?;
+        Ok(AuthorizedAdmission {
+            binding,
+            authorization,
+            records,
+            paged: status == crate::admission_history_wire::PAGED_HISTORY,
+            verified,
+        })
     }
 
-    fn save_admission_history(&mut self, checkpoint: crate::admission_history_wire::HistoryCheckpoint) -> Result<(), JsValue> {
+    fn save_admission_history(
+        &mut self,
+        checkpoint: crate::admission_history_wire::HistoryCheckpoint,
+    ) -> Result<(), JsValue> {
         let invitation = self.invitation()?;
         if checkpoint.binding.anchor != invitation.anchor
             || checkpoint.binding.provider != *invitation.contact.as_bytes()
             || checkpoint.binding.request != self.admission_request_id()
             || checkpoint.binding.generation < self.generation
-        { return Err(rejected()); }
+        {
+            return Err(rejected());
+        }
         self.admission_history = Some(checkpoint);
         Ok(())
     }
 
-    fn with_verified_management_history(&self, records: Records, verified: Option<ManagementAuth>, anchor: NetworkAnchor) -> Result<Self, JsValue> {
+    fn with_verified_management_history(
+        &self,
+        records: Records,
+        verified: Option<ManagementAuth>,
+        anchor: NetworkAnchor,
+    ) -> Result<Self, JsValue> {
         if self.records.starts_with(&records) && self.pending.is_empty() {
             return Ok(self.clone());
         }
@@ -371,7 +410,11 @@ impl SavedNode {
             let mut next = self.clone();
             next.records = records.into();
             next.records.remember_verified(anchor, verified);
-            if next.pending.is_empty() { Ok(next) } else { next.merge_records(Vec::new()) }
+            if next.pending.is_empty() {
+                Ok(next)
+            } else {
+                next.merge_records(Vec::new())
+            }
         } else {
             self.merge_records(records)
         }
@@ -383,15 +426,34 @@ impl SavedNode {
             || history.binding.provider != *invitation.contact.as_bytes()
             || history.binding.request != self.admission_request_id()
             || history.binding.generation < self.generation
-        { return Err(rejected()); }
-        let AuthorizedAdmission { binding, authorization, records, paged, verified } = history;
+        {
+            return Err(rejected());
+        }
+        let AuthorizedAdmission {
+            binding,
+            authorization,
+            records,
+            paged,
+            verified,
+        } = history;
         let generation = binding.generation;
         let checkpoint = if paged {
-            Some(self.admission_history.clone().filter(|saved| saved.binding == binding
-                && saved.authorization == authorization && saved.complete && saved.records.len() == records.len())
-                .ok_or_else(rejected)?)
-        } else { None };
-        let mut next = self.with_verified_management_history(records, verified, invitation.anchor)?;
+            Some(
+                self.admission_history
+                    .clone()
+                    .filter(|saved| {
+                        saved.binding == binding
+                            && saved.authorization == authorization
+                            && saved.complete
+                            && saved.records.len() == records.len()
+                    })
+                    .ok_or_else(rejected)?,
+            )
+        } else {
+            None
+        };
+        let mut next =
+            self.with_verified_management_history(records, verified, invitation.anchor)?;
         next.admission_history = checkpoint;
         next.authorization = Some(authorization);
         next.generation = generation;
@@ -399,7 +461,8 @@ impl SavedNode {
             next.secret = None;
         }
         let auth = next.verify()?.ok_or_else(rejected)?;
-        let provider = VerifyingKey::from_bytes(next.invitation()?.contact.as_bytes()).map_err(error)?;
+        let provider =
+            VerifyingKey::from_bytes(next.invitation()?.contact.as_bytes()).map_err(error)?;
         if !auth.nodes().contains(&(provider, Access::manage()))
             || !auth.membership_authorization_valid(authorization, next.identity())
         {
@@ -458,15 +521,24 @@ impl SavedNode {
         if self.records.is_empty() {
             return Ok(None);
         }
-        Ok(Some(self.records.verified_arc(self.invitation()?.anchor).map_err(error)?.clone()))
+        Ok(Some(
+            self.records
+                .verified_arc(self.invitation()?.anchor)
+                .map_err(error)?
+                .clone(),
+        ))
     }
 
     fn verify(&self) -> Result<Option<Arc<ManagementAuth>>, JsValue> {
         self.verify_ledger()?;
-        if crate::management_record::history_page(&self.pending).map_err(error)?.len()
+        if crate::management_record::history_page(&self.pending)
+            .map_err(error)?
+            .len()
             != self.pending.len()
         {
-            return Err(error("unresolved management history exceeds the pending limit"));
+            return Err(error(
+                "unresolved management history exceeds the pending limit",
+            ));
         }
         if let Some(full) = &self.complete_invitation {
             full.encode().map_err(error)?;
@@ -534,11 +606,16 @@ impl SavedNode {
             crate::management_auth::decode_complete(header, body.as_deref(), invitation.anchor)
                 .map_err(error)?;
         }
-        let auth = self.records.verified_arc(invitation.anchor).map_err(error)?;
+        let auth = self
+            .records
+            .verified_arc(invitation.anchor)
+            .map_err(error)?;
         if Hash::digest(&self.records[0].0) != invitation.anchor.genesis {
             return Err(rejected());
         }
-        self.services.access(&self.records, invitation.anchor, self.identity(), auth).map_err(error)?;
+        self.services
+            .access(&self.records, invitation.anchor, self.identity(), auth)
+            .map_err(error)?;
         if let Some(guest) = &self.guest {
             guest.encode().map_err(error)?;
             if guest.anchor != invitation.anchor {
@@ -584,20 +661,23 @@ impl SavedNode {
         } else {
             self.stage()
         };
-        with_display_name(serde_json::json!({
-            "id": self.identity().to_string(), "stage": stage,
-            "network": anchor.map(|a| a.root.to_string()), "genesis": anchor.map(|a| a.genesis.to_string()),
-            "recovery_exported": self.recovery_exported,
-            "recovery_saved": self.creator_seed.is_none() || self.recovery_saved,
-            "admission_attempt": if pairing { None } else { self.admission_attempt().map(|attempt| attempt.public_json()) },
-            "admission_history": self.admission_history.as_ref().filter(|_| self.recovery.is_none()).map(|history| serde_json::json!({
-                "request_id":hex::encode(history.binding.request), "provider":hex::encode(history.binding.provider),
-                "generation":history.binding.generation, "authorization":history.authorization.to_string(),
-                "records":history.records.len(), "complete":history.complete,
-            })),
-            "automatic_retry": !self.manual_retry_stopped() && stage != "Removed", "authorization_saved": self.authorization.is_some(),
-            "secret_saved": self.secret.is_some(), "running": running
-        }), self.device_naming.names.name(self.identity()))
+        with_display_name(
+            serde_json::json!({
+                "id": self.identity().to_string(), "stage": stage,
+                "network": anchor.map(|a| a.root.to_string()), "genesis": anchor.map(|a| a.genesis.to_string()),
+                "recovery_exported": self.recovery_exported,
+                "recovery_saved": self.creator_seed.is_none() || self.recovery_saved,
+                "admission_attempt": if pairing { None } else { self.admission_attempt().map(|attempt| attempt.public_json()) },
+                "admission_history": self.admission_history.as_ref().filter(|_| self.recovery.is_none()).map(|history| serde_json::json!({
+                    "request_id":hex::encode(history.binding.request), "provider":hex::encode(history.binding.provider),
+                    "generation":history.binding.generation, "authorization":history.authorization.to_string(),
+                    "records":history.records.len(), "complete":history.complete,
+                })),
+                "automatic_retry": !self.manual_retry_stopped() && stage != "Removed", "authorization_saved": self.authorization.is_some(),
+                "secret_saved": self.secret.is_some(), "running": running
+            }),
+            self.device_naming.names.name(self.identity()),
+        )
     }
 }
 
@@ -685,7 +765,11 @@ impl Configuration {
         if self.relays.len() > 16 || self.disabled.len() > 64 {
             return Err(error("too many relay resources"));
         }
-        let disabled: Vec<_> = self.disabled.iter().filter_map(|url| origin(url).ok()).collect();
+        let disabled: Vec<_> = self
+            .disabled
+            .iter()
+            .filter_map(|url| origin(url).ok())
+            .collect();
         let mut relays = Vec::new();
         for value in &self.relays {
             if !disabled.contains(&origin(value)?) {
@@ -696,9 +780,7 @@ impl Configuration {
     }
 
     fn validate_signaling(&self) -> Result<(), JsValue> {
-        if self.mqtt.len() + self.irc.len() > 16
-            || self.contact_routes.len() > 64
-        {
+        if self.mqtt.len() + self.irc.len() > 16 || self.contact_routes.len() > 64 {
             return Err(error("too many MQTT resources or contact routes"));
         }
         let mut logical_ids = std::collections::BTreeSet::new();
@@ -726,7 +808,9 @@ impl Configuration {
         let mut contact_routes = Vec::new();
         let target = target.map(|target| target.to_string());
         for route in self.contact_routes.iter().filter(|route| {
-            target.as_ref().is_none_or(|target| &route.contact == target)
+            target
+                .as_ref()
+                .is_none_or(|target| &route.contact == target)
         }) {
             let contact = route
                 .contact
@@ -762,12 +846,13 @@ impl Configuration {
             } else {
                 return Err(error("contact route has no trusted facility"));
             };
-            if !self.mqtt.iter().any(|facility| facility.logical_id == route.facility && facility.check_allowed(&self.disabled).is_ok())
-                && !self.irc.iter().any(|entry| {
-                    entry.facility.logical_id == route.facility
-                        && entry.facility.check_allowed(&self.disabled).is_ok()
-                })
-            {
+            if !self.mqtt.iter().any(|facility| {
+                facility.logical_id == route.facility
+                    && facility.check_allowed(&self.disabled).is_ok()
+            }) && !self.irc.iter().any(|entry| {
+                entry.facility.logical_id == route.facility
+                    && entry.facility.check_allowed(&self.disabled).is_ok()
+            }) {
                 continue;
             }
             contact_routes.push(RuntimeContactRoute {
@@ -1043,7 +1128,8 @@ impl BrowserNetwork {
         carrier_started: n0_future::time::Instant,
         startup: Startup,
     ) -> Result<BrowserNetwork, JsValue> {
-        let mut prepared = startup::PreparedNode::load(configuration, caller_override, startup).await?;
+        let mut prepared =
+            startup::PreparedNode::load(configuration, caller_override, startup).await?;
         let configuration = prepared.configuration();
         let pairing_receiver = prepared.pairing_receiver();
         let reopening_application = prepared.reopening_application();
@@ -1110,7 +1196,9 @@ impl BrowserNetwork {
         let member_data_transport = configuration
             .member_data
             .as_ref()
-            .filter(|entry| entry.forward_data && !entry.disabled && !configuration.member_data_relay_disabled)
+            .filter(|entry| {
+                entry.forward_data && !entry.disabled && !configuration.member_data_relay_disabled
+            })
             .map(|entry| {
                 entry
                     .via
@@ -1124,7 +1212,8 @@ impl BrowserNetwork {
         if rtc_capability.effective {
             installed_direct.push(crate::rtc_transport::TRANSPORT_ID);
         }
-        let member_relay = crate::shared_member_relay::MemberRelay::new(!configuration.member_data_relay_disabled);
+        let member_relay =
+            crate::shared_member_relay::MemberRelay::new(!configuration.member_data_relay_disabled);
         let installed_relay = vec![crate::member_data::DATA_TRANSPORT_ID];
         let path_selector = configuration
             .path_selection
@@ -1134,12 +1223,14 @@ impl BrowserNetwork {
             ))
             .map_err(error)?;
         let congestion_control = configuration.congestion_control;
+        let standby_member_limit = configuration.maintenance.standby_member_limit;
         let (saved, committed, lease) = prepared.commit(configuration).await?;
         let has_carriers = !(relays.is_empty() && mqtt.is_empty() && irc.is_empty());
         // Reopened applicants can read saved progress while paths reconnect.
         let resume_offline = reopening_application.is_some_and(|attempt| {
             has_carriers || attempt.progress != ApplicationProgress::Created
-        }) || saved.rotation.is_some() || saved.migration.is_some();
+        }) || saved.rotation.is_some()
+            || saved.migration.is_some();
         if !has_carriers && !resume_offline {
             return Err(error(
                 "temporarily unreachable: no allowed browser relay or MQTT carrier",
@@ -1147,8 +1238,15 @@ impl BrowserNetwork {
         }
         let relay_map = RelayMode::custom(relays.clone()).relay_map();
         let allowed_relays = relay_map.clone();
-        let gate = BrowserGate::with_runtime(&saved, committed.clone(), lease.0,
-            rtc_capability.clone(), member_data_transport.clone(), member_relay.clone(), pairing_receiver);
+        let gate = BrowserGate::with_runtime(
+            &saved,
+            committed.clone(),
+            lease.0,
+            rtc_capability.clone(),
+            member_data_transport.clone(),
+            member_relay.clone(),
+            pairing_receiver,
+        );
         let mut signaling: Vec<iroh::RelayUrl> = mqtt
             .iter()
             .map(|(facility, _)| facility.wss_url.parse().unwrap())
@@ -1168,79 +1266,89 @@ impl BrowserNetwork {
         let rtc_effective = rtc_capability.effective;
         let data_policy = member_data_transport.clone();
         let relay_policy = member_relay.clone();
-        let mut builder = crate::endpoint_crypto::prefer_chacha20(Endpoint::builder(presets::Minimal))
-            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
-            .transport_config(
-                (if irc.is_empty() || !mqtt.is_empty() || !relays.is_empty()
-                    || rtc_effective || member_data_transport.is_some()
-                {
-                    iroh::endpoint::QuicTransportConfig::builder()
-                } else {
-                    iroh::endpoint::QuicTransportConfig::builder()
-                        .active_connection_id_limit(2)
-                })
+        let mut builder =
+            crate::endpoint_crypto::prefer_chacha20(Endpoint::builder(presets::Minimal))
+                .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+                .transport_config(
+                    (if irc.is_empty()
+                        || !mqtt.is_empty()
+                        || !relays.is_empty()
+                        || rtc_effective
+                        || member_data_transport.is_some()
+                    {
+                        iroh::endpoint::QuicTransportConfig::builder()
+                    } else {
+                        iroh::endpoint::QuicTransportConfig::builder().active_connection_id_limit(2)
+                    })
                     .stream_receive_window(2_500_000u32.into())
                     .build(),
-            )
-            .congestion_control(congestion_control)
-            .secret_key(SecretKey::from_bytes(&saved.key))
-            .connection_path_selector(path_selector)
-            .relay_mode(RelayMode::Custom(relay_map.clone()))
-            .relay_resource_policy(
-                RelayResourcePolicy::new(move |url, usage| match usage {
-                    RelayResourceUse::DataRelay => {
-                        origin(url.as_str()).is_ok_and(|url_origin| {
-                            allowed_relays.urls::<Vec<_>>().iter().any(|relay| origin(relay.as_str()).as_ref().is_ok_and(|origin| *origin == url_origin))
+                )
+                .congestion_control(congestion_control)
+                .secret_key(SecretKey::from_bytes(&saved.key))
+                .connection_path_selector(path_selector)
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .relay_resource_policy(
+                    RelayResourcePolicy::new(move |url, usage| match usage {
+                        RelayResourceUse::DataRelay => {
+                            origin(url.as_str()).is_ok_and(|url_origin| {
+                                allowed_relays.urls::<Vec<_>>().iter().any(|relay| {
+                                    origin(relay.as_str())
+                                        .as_ref()
+                                        .is_ok_and(|origin| *origin == url_origin)
+                                })
+                            })
+                        }
+                        RelayResourceUse::Signaling => signaling.contains(url),
+                        _ => false,
+                    })
+                    .with_custom_addresses(move |addr| {
+                        if addr.id() == crate::member_data::DATA_TRANSPORT_ID {
+                            return relay_policy.permits_address(addr)
+                                || data_policy
+                                    .as_ref()
+                                    .is_some_and(|transport| transport.permits_address(addr));
+                        }
+                        #[cfg(feature = "rtc-probe")]
+                        if addr.id() == crate::rtc_transport::TRANSPORT_ID
+                            && addr.data().len() == 16
+                        {
+                            return rtc_effective;
+                        }
+                        custom_services.iter().any(|service| {
+                            crate::mqtt_datagram::route_from_addr(addr, Some(*service)).is_ok()
+                        }) || irc_services.iter().any(|service| {
+                            crate::irc_datagram::route_from_addr(addr, *service).is_ok()
                         })
+                    }),
+                )
+                .alpns({
+                    let mut alpns = vec![
+                        BUSINESS_ALPN.to_vec(),
+                        crate::file_transfer::FILE_ALPN.to_vec(),
+                        crate::clipboard::CLIPBOARD_ALPN.to_vec(),
+                        crate::service_policy::POLICY_ALPN.to_vec(),
+                        crate::service_policy::GUEST_ALPN.to_vec(),
+                        crate::device_operation::DEVICE_ALPN.to_vec(),
+                        crate::device_operation::DEVICE_RESULT_ALPN.to_vec(),
+                        DEPARTURE_ALPN.to_vec(),
+                        REMOVAL_ALPN.to_vec(),
+                        crate::credential_custody::CUSTODY_ALPN.to_vec(),
+                        device_recovery::RECOVERY_ALPN.to_vec(),
+                        crate::connection_coordinator::ACTIVE_IMPROVEMENT_ALPN.to_vec(),
+                        REPLICA_ALPN.to_vec(),
+                        REQUEST_ALPN.to_vec(),
+                        PRECODE_REQUEST_ALPN.to_vec(),
+                        ADMISSION_RECEIPT_ALPN.to_vec(),
+                        ADMISSION_ROTATION_ALPN.to_vec(),
+                        ROTATION_DELIVERY_ALPN.to_vec(),
+                    ];
+                    if pairing_receiver {
+                        alpns.push(crate::invitation_pairing::PAIRING_ALPN.to_vec());
                     }
-                    RelayResourceUse::Signaling => signaling.contains(url),
-                    _ => false,
+                    alpns
                 })
-                .with_custom_addresses(move |addr| {
-                    if addr.id() == crate::member_data::DATA_TRANSPORT_ID {
-                        return relay_policy.permits_address(addr) || data_policy
-                            .as_ref()
-                            .is_some_and(|transport| transport.permits_address(addr));
-                    }
-                    #[cfg(feature = "rtc-probe")]
-                    if addr.id() == crate::rtc_transport::TRANSPORT_ID && addr.data().len() == 16 {
-                        return rtc_effective;
-                    }
-                    custom_services.iter().any(|service| {
-                        crate::mqtt_datagram::route_from_addr(addr, Some(*service)).is_ok()
-                    }) || irc_services
-                        .iter()
-                        .any(|service| crate::irc_datagram::route_from_addr(addr, *service).is_ok())
-                }),
-            )
-            .alpns({
-                let mut alpns = vec![
-                    BUSINESS_ALPN.to_vec(),
-                    crate::file_transfer::FILE_ALPN.to_vec(),
-                    crate::clipboard::CLIPBOARD_ALPN.to_vec(),
-                    crate::service_policy::POLICY_ALPN.to_vec(),
-                    crate::service_policy::GUEST_ALPN.to_vec(),
-                    crate::device_operation::DEVICE_ALPN.to_vec(),
-                    crate::device_operation::DEVICE_RESULT_ALPN.to_vec(),
-                    DEPARTURE_ALPN.to_vec(),
-                    REMOVAL_ALPN.to_vec(),
-                    crate::credential_custody::CUSTODY_ALPN.to_vec(),
-                    device_recovery::RECOVERY_ALPN.to_vec(),
-                    crate::connection_coordinator::ACTIVE_IMPROVEMENT_ALPN.to_vec(),
-                    REPLICA_ALPN.to_vec(),
-                    REQUEST_ALPN.to_vec(),
-                    PRECODE_REQUEST_ALPN.to_vec(),
-                    ADMISSION_RECEIPT_ALPN.to_vec(),
-                    ADMISSION_ROTATION_ALPN.to_vec(),
-                    ROTATION_DELIVERY_ALPN.to_vec(),
-                ];
-                if pairing_receiver {
-                    alpns.push(crate::invitation_pairing::PAIRING_ALPN.to_vec());
-                }
-                alpns
-            })
-            .hooks(BrowserBeforeConnect(gate.clone()))
-            .add_custom_transport(Arc::new(member_relay.clone()));
+                .hooks(BrowserBeforeConnect(gate.clone()))
+                .add_custom_transport(Arc::new(member_relay.clone()));
         if let Some(transport) = &member_data_transport {
             builder = builder.add_custom_transport(Arc::new(transport.clone()));
         }
@@ -1263,56 +1371,62 @@ impl BrowserNetwork {
         }
         let (endpoint, member) = builder
             .restricted_application(gate.clone())
-            .bind_with_member_retention(member_services::FUSED_MEMBER_ALPN, gate.clone(),
-                iroh::endpoint::MemberRetention::Standby(usize::MAX))
+            .bind_with_member_retention(
+                member_services::FUSED_MEMBER_ALPN,
+                gate.clone(),
+                iroh::endpoint::MemberRetention::Standby(
+                    standby_member_limit.unwrap_or(usize::MAX),
+                ),
+            )
             .await
             .map_err(error)?;
-        if !resume_offline && n0_future::time::timeout(
-            caller_budget.saturating_sub(carrier_started.elapsed()),
-            async {
-                use futures_util::{FutureExt, future::select_all};
-                let mut candidates = Vec::new();
-                for (_, transport) in &mqtt {
-                    candidates.push(
-                        async move {
-                            transport.wait_ready().await?;
-                            transport.route()?;
-                            Ok::<_, JsValue>(())
-                        }
-                        .boxed_local(),
-                    );
-                }
-                for (_, transport) in &irc {
-                    candidates.push(
-                        async move {
-                            transport.wait_ready().await?;
-                            transport.route()?;
-                            Ok::<_, JsValue>(())
-                        }
-                        .boxed_local(),
-                    );
-                }
-                if !relays.is_empty() {
-                    candidates.push(
-                        async {
-                            endpoint.online().await;
-                            Ok::<_, JsValue>(())
-                        }
-                        .boxed_local(),
-                    );
-                }
-                while !candidates.is_empty() {
-                    let (result, _, remaining) = select_all(candidates).await;
-                    if result.is_ok() {
-                        return Ok(());
+        if !resume_offline
+            && n0_future::time::timeout(
+                caller_budget.saturating_sub(carrier_started.elapsed()),
+                async {
+                    use futures_util::{FutureExt, future::select_all};
+                    let mut candidates = Vec::new();
+                    for (_, transport) in &mqtt {
+                        candidates.push(
+                            async move {
+                                transport.wait_ready().await?;
+                                transport.route()?;
+                                Ok::<_, JsValue>(())
+                            }
+                            .boxed_local(),
+                        );
                     }
-                    candidates = remaining;
-                }
-                Err(error("no browser carrier became ready"))
-            },
-        )
-        .await
-        .map_or(true, |result| result.is_err())
+                    for (_, transport) in &irc {
+                        candidates.push(
+                            async move {
+                                transport.wait_ready().await?;
+                                transport.route()?;
+                                Ok::<_, JsValue>(())
+                            }
+                            .boxed_local(),
+                        );
+                    }
+                    if !relays.is_empty() {
+                        candidates.push(
+                            async {
+                                endpoint.online().await;
+                                Ok::<_, JsValue>(())
+                            }
+                            .boxed_local(),
+                        );
+                    }
+                    while !candidates.is_empty() {
+                        let (result, _, remaining) = select_all(candidates).await;
+                        if result.is_ok() {
+                            return Ok(());
+                        }
+                        candidates = remaining;
+                    }
+                    Err(error("no browser carrier became ready"))
+                },
+            )
+            .await
+            .map_or(true, |result| result.is_err())
         {
             endpoint.close().await;
             return Err(error(
@@ -1330,8 +1444,12 @@ impl BrowserNetwork {
             caller_budget,
             channel_budget.clone(),
             lease.0,
-            saved.invitation().ok().map(|invitation| invitation.anchor.genesis),
-        ).await?;
+            saved
+                .invitation()
+                .ok()
+                .map(|invitation| invitation.anchor.genesis),
+        )
+        .await?;
         let file_owner = files::FileOwner(files.clone());
         let admission = admission::AdmissionService::start(&incoming, &gate, &files, caller_budget);
         let clipboard = clipboard_host::BrowserClipboard::start(
@@ -1351,7 +1469,16 @@ impl BrowserNetwork {
         let service_owner = services::ServiceOwner(services.clone());
         let web = std::rc::Rc::new(web_host::BrowserWeb::default());
         let terminal = std::rc::Rc::new(terminal_host::BrowserTerminal::default());
-        member_services::receive_members(&incoming, &member, &gate, &endpoint, &member_relay, &files, &clipboard, caller_budget);
+        member_services::receive_members(
+            &incoming,
+            &member,
+            &gate,
+            &endpoint,
+            &member_relay,
+            &files,
+            &clipboard,
+            caller_budget,
+        );
         let mut network = Self {
             member,
             member_relay,
@@ -1403,7 +1530,9 @@ impl BrowserNetwork {
             .admission
             .start_receipts(&network, network.lease.as_ref().unwrap().0);
         network.services.start_member_sync(&network);
-        network.files.start_reconciling(network.service_dialer(), caller_budget);
+        network
+            .files
+            .start_reconciling(network.service_dialer(), caller_budget);
         network.rotation.start(&network);
         network.start_migration_worker();
         Ok(network)
@@ -1416,7 +1545,10 @@ impl BrowserNetwork {
         self.endpoint.id().to_string()
     }
     pub fn status(&self) -> String {
-        self.gate.service_snapshot().as_deref().unwrap_or(&self.saved)
+        self.gate
+            .service_snapshot()
+            .as_deref()
+            .unwrap_or(&self.saved)
             .public_status(self.pairing.is_some(), self.lease.is_some())
             .to_string()
     }
@@ -1429,11 +1561,12 @@ impl BrowserNetwork {
     /// Persist this device's display name without contacting other members.
     pub async fn set_device_display_name(&mut self, display_name: String) -> Result<(), JsValue> {
         let alias = DeviceAlias::new(&display_name).map_err(error)?;
-        self.gate.update_saved(|saved| {
-            let key = SigningKey::from_bytes(&saved.key);
-            saved.device_naming.set_alias(&key, &alias).map_err(error)
-        })
-        .await?;
+        self.gate
+            .update_saved(|saved| {
+                let key = SigningKey::from_bytes(&saved.key);
+                saved.device_naming.set_alias(&key, &alias).map_err(error)
+            })
+            .await?;
         self.refresh_service_snapshot().await
     }
 
@@ -1562,10 +1695,18 @@ impl BrowserNetwork {
         diagnostics["incoming"] = self.incoming.diagnostics();
         diagnostics["relayHome"] = relay_home;
         diagnostics["request"] = serde_json::json!(self.last_request);
-        diagnostics["carriers"] = serde_json::json!(self.mqtt.iter()
-            .map(|(_,transport)|serde_json::from_str::<serde_json::Value>(&transport.diagnostics()).unwrap())
-            .chain(self.irc.iter().map(|(_,transport)|serde_json::from_str::<serde_json::Value>(&transport.diagnostics()).unwrap()))
-            .collect::<Vec<_>>());
+        diagnostics["carriers"] = serde_json::json!(
+            self.mqtt
+                .iter()
+                .map(|(_, transport)| serde_json::from_str::<serde_json::Value>(
+                    &transport.diagnostics()
+                )
+                .unwrap())
+                .chain(self.irc.iter().map(|(_, transport)| {
+                    serde_json::from_str::<serde_json::Value>(&transport.diagnostics()).unwrap()
+                }))
+                .collect::<Vec<_>>()
+        );
         diagnostics.to_string()
     }
 
@@ -1573,6 +1714,7 @@ impl BrowserNetwork {
     /// Cancellation disconnects this endpoint; reopen retains durable identity.
     pub fn cancellation_handle(&self) -> BrowserCancellation {
         BrowserCancellation {
+            runtime_stop: self.incoming.cancellation(),
             endpoint: self.endpoint.clone(),
             irc: self
                 .irc
@@ -1664,7 +1806,9 @@ impl BrowserNetwork {
         let received = async {
             admission::network_until(
                 delivery.deadline,
-                admission::acknowledge_material(&delivery.exchange, |stage| self.material_event(stage)),
+                admission::acknowledge_material(&delivery.exchange, |stage| {
+                    self.material_event(stage)
+                }),
             )
             .await?;
             admission::settle_receipt(&self.gate, lease, receipt).await
@@ -1847,7 +1991,10 @@ impl BrowserNetwork {
                 .await
                 .map_err(|failure| match failure {
                     crate::connection_coordinator::ConnectError::DeadlineExceeded
-                        if is_request_alpn(alpn) => admission_timeout(),
+                        if is_request_alpn(alpn) =>
+                    {
+                        admission_timeout()
+                    }
                     _ => error(failure),
                 });
         }
@@ -1907,13 +2054,17 @@ impl BrowserNetwork {
             let gate = self.gate.clone();
             let history = admission::network_until(
                 deadline,
-                self.saved.authorized_admission(&exchange, status, move |checkpoint| {
-                    let gate = gate.clone();
-                    async move {
-                        gate.update_saved_owned(move |saved| saved.save_admission_history(checkpoint))
-                            .await.map_err(|failure| std::io::Error::other(format!("{failure:?}")))
-                    }
-                }),
+                self.saved
+                    .authorized_admission(&exchange, status, move |checkpoint| {
+                        let gate = gate.clone();
+                        async move {
+                            gate.update_saved_owned(move |saved| {
+                                saved.save_admission_history(checkpoint)
+                            })
+                            .await
+                            .map_err(|failure| std::io::Error::other(format!("{failure:?}")))
+                        }
+                    }),
             )
             .await?;
             self.refresh_service_snapshot().await?;
@@ -1956,6 +2107,7 @@ impl BrowserNetwork {
 
 #[wasm_bindgen]
 pub struct BrowserCancellation {
+    runtime_stop: tokio_util::sync::CancellationToken,
     endpoint: RestrictedEndpoint,
     carriers: Vec<crate::mqtt::BrowserMqttTransport>,
     irc: Vec<crate::irc::BrowserIrcTransport>,
@@ -1963,6 +2115,7 @@ pub struct BrowserCancellation {
 #[wasm_bindgen]
 impl BrowserCancellation {
     pub fn cancel(&self) {
+        self.runtime_stop.cancel();
         for carrier in &self.irc {
             carrier.close();
         }
@@ -1987,10 +2140,10 @@ mod admission;
 #[path = "network_migration.rs"]
 mod migration;
 
-#[path = "member_services.rs"]
-mod member_services;
 #[path = "member_connection.rs"]
 mod member_connection;
+#[path = "member_services.rs"]
+mod member_services;
 pub use member_connection::{
     BrowserMemberAcceptAttempt, BrowserMemberAttempt, BrowserMemberConnection,
 };
@@ -2042,7 +2195,7 @@ mod onboarding;
 
 #[path = "gate.rs"]
 mod gate;
-use gate::{BrowserGate, BrowserBeforeConnect};
+use gate::{BrowserBeforeConnect, BrowserGate};
 
 #[path = "startup.rs"]
 mod startup;

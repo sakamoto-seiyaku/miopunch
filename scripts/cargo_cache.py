@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Unified Cargo cache, fast incremental checks, bounded receipts, and artifact pruning."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+
+from pin_artifact import artifact_bytes, create_active_directory, create_artifact_directory, directory_is_active
 
 ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = ROOT / ".artifacts"
@@ -103,6 +106,8 @@ def build_environment(target, environment=None):
     result.setdefault("CC_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-gcc")
     result.setdefault("AR_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-ar")
     result.setdefault("RC_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-windres")
+    result.setdefault("RUST_TEST_STACK", "16777216")
+    result.setdefault("RUST_MIN_STACK", result["RUST_TEST_STACK"])
     return result
 
 
@@ -154,8 +159,8 @@ def disk_state(target, artifacts=None):
     state = {"freeBytes": free, "cacheBytes": size}
     if artifacts is not None:
         art = Path(artifacts)
-        art_bytes = directory_bytes(art) if art.exists() else 0
-        tools_bytes = directory_bytes(art / "tools") if (art / "tools").exists() else 0
+        art_bytes = artifact_bytes(art)
+        tools_bytes = artifact_bytes(art / "tools")
         state.update(artifactsBytes=art_bytes, toolsBytes=tools_bytes, totalManagedBytes=size + art_bytes)
     return state
 
@@ -175,12 +180,24 @@ def fast_disk_state(target, *, ttl_seconds=CACHE_SIZE_TTL_SECONDS):
     return disk_state(target)
 
 
-def allocate_receipt_directory(label="run", artifacts=ARTIFACTS, keep=DEFAULT_KEEP_VERSIONS):
-    """Allocate a rotating receipt slot under .artifacts/receipts/ and keep at most `keep` newest."""
-    receipts_root = Path(artifacts) / "receipts"
+def _prune_receipts_unlocked(receipts_root, keep):
+    existing = sorted(
+        (p for p in receipts_root.iterdir() if p.is_dir() and not directory_is_active(p)),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    stale = existing[max(0, keep):]
+    for path in stale:
+        shutil.rmtree(path)
+    return len(stale)
+
+
+def allocate_receipt_directory(label="run", artifacts=ARTIFACTS, keep=DEFAULT_KEEP_VERSIONS, *, active=None):
+    """Select a rotating slot, creating and leasing it if an ExitStack is supplied."""
+    artifacts = Path(artifacts).resolve()
+    receipts_root = artifacts / "receipts"
     receipts_root.mkdir(parents=True, exist_ok=True)
-    lock_file = Path(artifacts) / ".receipts.lock"
-    with lock_file.open("a") as lock:
+    with (artifacts / ".receipts.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         stamp = f"{int(time.time() * 1000)}-{os.getpid()}-{label}"
         chosen = receipts_root / stamp
@@ -188,30 +205,33 @@ def allocate_receipt_directory(label="run", artifacts=ARTIFACTS, keep=DEFAULT_KE
         while chosen.exists():
             suffix += 1
             chosen = receipts_root / f"{stamp}-{suffix}"
-        existing = sorted(
-            (p for p in receipts_root.iterdir() if p.is_dir()),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        for stale in existing[max(0, keep - 1):]:
-            shutil.rmtree(stale, ignore_errors=True)
+        _prune_receipts_unlocked(receipts_root, keep - 1)
+        if active is not None:
+            create_active_directory(chosen, receipts_root, active)
         return chosen
 
 
 def prune_receipts(artifacts=ARTIFACTS, keep=DEFAULT_KEEP_VERSIONS):
-    receipts_root = Path(artifacts) / "receipts"
+    artifacts = Path(artifacts)
+    receipts_root = artifacts / "receipts"
     if not receipts_root.is_dir():
         return 0
-    removed = 0
-    existing = sorted(
-        (p for p in receipts_root.iterdir() if p.is_dir()),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    for stale in existing[max(0, keep):]:
-        shutil.rmtree(stale, ignore_errors=True)
-        removed += 1
-    return removed
+    with (artifacts / ".receipts.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _prune_receipts_unlocked(receipts_root, keep)
+
+
+def run_with_deadline(command, *, timeout, **kwargs):
+    """On timeout terminate the owned process group, including child test workers."""
+    with subprocess.Popen(command, start_new_session=True, **kwargs) as process:
+        try:
+            return process.wait(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
 
 
 @contextmanager
@@ -480,74 +500,85 @@ def run_cargo(
     isolation_reason=None,
     label="run",
     measure_after=True,
+    timeout=None,
 ):
     command = cargo_command(arguments, target)
     environment = build_environment(target)
-    if output is None:
-        output = allocate_receipt_directory(label=label)
-    output = Path(output).resolve()
-    output.mkdir(parents=True, exist_ok=False)
-    report = {"command": command, "targetDirectory": str(target), "isolationReason": isolation_reason,
-              "incremental": True, "exit": None}
-    try:
-        with cache_lease(target, min_free, max_cache) as before:
-            report["diskBefore"] = before
-            started = time.monotonic()
-            with (output / "cargo.jsonl").open("w") as stdout, (output / "cargo.stderr.log").open("w") as stderr:
-                result = subprocess.run(command, cwd=ROOT, env=environment, stdout=stdout, stderr=stderr)
-            report.update(exit=result.returncode, cargoSeconds=time.monotonic() - started)
-            artifacts = list(cargo_artifacts(output / "cargo.jsonl"))
-            emitted_executables = [entry["executable"] for entry in artifacts if entry.get("executable")]
-            if command[3] in ("build", "test", "rustc"):
-                bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, protected_paths=emitted_executables)
-            rebuilt_count = sum(entry["fresh"] is False for entry in artifacts)
-            if rebuilt_count == 0:
-                after_state = {"freeBytes": _live_free_bytes(target), "cacheBytes": before["cacheBytes"], "cached": True}
-            elif measure_after:
-                after_state = disk_state(target)
-            else:
-                _invalidate_cache_size_stamp(target)
-                after_state = {"freeBytes": _live_free_bytes(target), "cacheBytes": before["cacheBytes"], "cached": True}
-            report.update(freshArtifacts=sum(entry["fresh"] is True for entry in artifacts),
-                          rebuiltArtifacts=rebuilt_count,
-                          rebuiltTargets=[{"package": entry["package_id"], "target": entry["target"]["name"]}
-                                          for entry in artifacts if entry["fresh"] is False],
-                          diskAfter=after_state)
-    except (CacheError, OSError) as error:
-        report["failure"] = str(error)
-    (output / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
-    if report["exit"] not in (None, 0):
-        tail = summarize_failure_tail(output / "cargo.stderr.log", output / "cargo.jsonl")
-        if tail:
-            print(tail, file=sys.stderr)
-    print(json.dumps({key: report[key] for key in
-                      ("exit", "cargoSeconds", "freshArtifacts", "rebuiltArtifacts", "diskAfter", "failure")
-                      if key in report} | {"receipt": str(output / "receipt.json")}))
-    return report["exit"] if report["exit"] is not None else 1
+    with ExitStack() as active:
+        if output is None:
+            output = allocate_receipt_directory(label=label, active=active)
+        else:
+            output = Path(output).resolve()
+            create_artifact_directory(output, active, store=ARTIFACTS)
+        report = {"command": command, "targetDirectory": str(target), "isolationReason": isolation_reason,
+                  "incremental": True, "exit": None}
+        try:
+            with cache_lease(target, min_free, max_cache) as before:
+                report["diskBefore"] = before
+                started = time.monotonic()
+                with (output / "cargo.jsonl").open("w") as stdout, (output / "cargo.stderr.log").open("w") as stderr:
+                    options = dict(cwd=ROOT, env=environment, stdout=stdout, stderr=stderr)
+                    try:
+                        code = (subprocess.run(command, **options).returncode if timeout is None
+                                else run_with_deadline(command, timeout=timeout, **options))
+                    except subprocess.TimeoutExpired:
+                        code = 124
+                        report["failure"] = f"subprocess timed out after {timeout}s"
+                        print(report["failure"], file=stderr)
+                    report.update(exit=code, cargoExit=code, cargoSeconds=time.monotonic() - started)
+                artifacts = list(cargo_artifacts(output / "cargo.jsonl"))
+                emitted_executables = [entry["executable"] for entry in artifacts if entry.get("executable")]
+                if command[3] in ("build", "test", "rustc"):
+                    bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, protected_paths=emitted_executables)
+                rebuilt_count = sum(entry["fresh"] is False for entry in artifacts)
+                if rebuilt_count == 0:
+                    after_state = {"freeBytes": _live_free_bytes(target), "cacheBytes": before["cacheBytes"], "cached": True}
+                elif measure_after:
+                    after_state = disk_state(target)
+                else:
+                    _invalidate_cache_size_stamp(target)
+                    after_state = {"freeBytes": _live_free_bytes(target), "cacheBytes": before["cacheBytes"], "cached": True}
+                report.update(freshArtifacts=sum(entry["fresh"] is True for entry in artifacts),
+                              rebuiltArtifacts=rebuilt_count,
+                              rebuiltTargets=[{"package": entry["package_id"], "target": entry["target"]["name"]}
+                                              for entry in artifacts if entry["fresh"] is False],
+                              diskAfter=after_state)
+        except (OSError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as error:
+            report["failure"] = str(error)
+            report["exit"] = report["exit"] or 1
+        (output / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
+        if report["exit"] not in (None, 0):
+            tail = summarize_failure_tail(output / "cargo.stderr.log", output / "cargo.jsonl")
+            if tail:
+                print(tail, file=sys.stderr)
+        print(json.dumps({key: report[key] for key in
+                          ("exit", "cargoSeconds", "freshArtifacts", "rebuiltArtifacts", "diskAfter", "failure")
+                          if key in report} | {"receipt": str(output / "receipt.json")}))
+        return report["exit"] if report["exit"] is not None else 1
 
 
 def quick_arguments(args):
     extra = args.extra[1:] if args.extra[:1] == ["--"] else list(args.extra)
     if any(flag == "--workspace" for flag in extra):
         raise CacheError("quick is for narrow inner-loop checks; use `gate` for full workspace verification")
-    if args.nsh:
-        base = ["check", "--locked", "--offline", "--manifest-path", "platform/nsh-onboarding/Cargo.toml"]
-        return base + (extra if extra else ["--lib"])
-    if args.win:
-        base = ["check", "--locked", "--offline", "--manifest-path", "platform/nsh-onboarding/Cargo.toml",
-                "--target", "x86_64-pc-windows-gnu"]
-        return base + (extra if extra else ["--bins", "--lib"])
-    if args.wasm:
-        base = ["check", "--locked", "--offline", "--manifest-path", "browser-probe/Cargo.toml",
-                "--target", "wasm32-unknown-unknown"]
-        return base + extra
+    if args.nsh or args.win or args.wasm:
+        if args.package or any(flag.startswith(("-p", "--package")) for flag in extra):
+            raise CacheError("-p/--package cannot be combined with --nsh, --win or --wasm")
     base = ["check", "--locked", "--offline"]
-    if args.package:
-        for pkg in args.package:
-            base.extend(["-p", pkg])
+    targets = ["--lib"]
+    if args.nsh or args.win:
+        base.extend(["--manifest-path", "platform/nsh-onboarding/Cargo.toml"])
+    if args.win:
+        base.extend(["--target", "x86_64-pc-windows-gnu"])
+        targets = ["--bins", "--lib"]
+    if args.wasm:
+        base.extend(["--manifest-path", "browser-probe/Cargo.toml", "--target", "wasm32-unknown-unknown"])
+        targets = []
+    for pkg in args.package or ():
+        base.extend(["-p", pkg])
     if args.features:
         base.extend(["--features", args.features])
-    return base + (extra if extra else ["--lib"])
+    return base + (extra or targets)
 
 
 def discover_rtc_probe_tests(root=ROOT):
@@ -580,6 +611,8 @@ def gate_steps(with_windows=False, root=ROOT):
                              "--features", "rtc-probe", "--bins", "--tests"]),
         ("nsh-host", ["check", "--locked", "--offline", "--manifest-path", "platform/nsh-onboarding/Cargo.toml",
                       "--lib", "--bins"]),
+        ("nsh-ui-pure", ["check", "--locked", "--offline", "--manifest-path", "platform/nsh-onboarding/Cargo.toml",
+                         "--lib", "--no-default-features"]),
         ("browser-wasm", ["check", "--locked", "--offline", "--manifest-path", "browser-probe/Cargo.toml",
                           "--target", "wasm32-unknown-unknown"]),
     ]

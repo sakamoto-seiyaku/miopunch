@@ -49,33 +49,41 @@ impl Slot {
         self.1.subscribe()
     }
 
-    pub(super) fn business_changed(&self, active: bool) {
+    pub(super) fn business_changed(&self, active: bool) -> usize {
         let mut state = self.0.lock().expect("member UDP slot");
-        if active {
-            state.business += 1;
-            if state.active.as_ref().is_some_and(|active| {
-                !active.committed && active.holder.priority == Priority::Maintenance
-            }) {
-                Self::yield_active(&mut state);
-            }
+        let business = if active {
+            state.business + 1
         } else {
-            state.business -= 1;
+            state.business - 1
+        };
+        self.update_business(&mut state, business);
+        business
+    }
+
+    pub(super) fn business_count(&self) -> usize {
+        self.0.lock().expect("member UDP slot").business
+    }
+
+    pub(super) fn set_business(&self, business: usize) {
+        let mut state = self.0.lock().expect("member UDP slot");
+        self.update_business(&mut state, business);
+    }
+
+    fn update_business(&self, state: &mut State, business: usize) {
+        state.business = business;
+        if business != 0
+            && state.active.as_ref().is_some_and(|active| {
+                !active.committed && active.holder.priority == Priority::Maintenance
+            })
+        {
+            Self::yield_active(state);
         }
         self.1.send_if_modified(|previous| {
-            let active = state.business != 0;
+            let active = business != 0;
             let changed = *previous != active;
             *previous = active;
             changed
         });
-    }
-
-    pub(super) fn preempt_unspent(&self) {
-        let mut state = self.0.lock().expect("member UDP slot");
-        if state.active.as_ref().is_some_and(|active| {
-            !active.committed && active.holder.priority == Priority::Maintenance
-        }) {
-            Self::yield_active(&mut state);
-        }
     }
 
     fn yield_active(state: &mut State) {
@@ -182,5 +190,26 @@ impl Drop for Reservation {
         {
             state.active = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maintenance_stays_blocked_until_all_foreground_work_leaves() {
+        let global = Slot::default();
+        assert_eq!(global.business_changed(true), 1);
+        assert_eq!(global.business_changed(true), 2);
+
+        let exit = Slot::default();
+        exit.set_business(global.business_count());
+        assert_eq!(exit.business_count(), 2);
+
+        exit.set_business(global.business_changed(false));
+        assert!(*exit.foreground().borrow());
+        exit.set_business(global.business_changed(false));
+        assert!(!*exit.foreground().borrow());
     }
 }

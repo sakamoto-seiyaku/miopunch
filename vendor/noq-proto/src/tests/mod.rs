@@ -70,6 +70,90 @@ use wasm_bindgen_test::wasm_bindgen_test as test;
 // wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
 
 #[test]
+fn pending_incoming_keeps_server_config() {
+    let now = Instant::now();
+    let network = FourTuple::from_remote(Pair::CLIENT_ADDR);
+    for (retry, override_config) in [(false, false), (true, false), (false, true)] {
+        let mut client = Endpoint::new(Default::default(), None, true);
+        let (_, mut conn) = client
+            .connect(now, client_config(), Pair::SERVER_ADDR, "localhost")
+            .unwrap();
+        let mut datagram = Vec::new();
+        let transmit = conn
+            .poll_transmit(now, NonZeroUsize::MIN, &mut datagram)
+            .unwrap();
+        let datagram = &datagram[..transmit.size];
+
+        let mut original = server_config();
+        original.incoming_buffer_size(datagram.len() as u64);
+        let mut server = Endpoint::new(Default::default(), Some(Arc::new(original)), true);
+        let mut buf = Vec::new();
+        let Some(DatagramEvent::NewConnection(incoming)) =
+            server.handle(now, network, None, datagram.into(), &mut buf)
+        else {
+            panic!("expected a pending incoming connection");
+        };
+        server.set_server_config(None);
+        for _ in 0..2 {
+            assert!(
+                server
+                    .handle(now, network, None, datagram.into(), &mut buf)
+                    .is_none()
+            );
+            assert_eq!(server.incoming_buffer_bytes(), datagram.len() as u64);
+        }
+
+        if retry {
+            assert!(server.retry(incoming, &mut buf).is_ok());
+        } else if override_config {
+            let mut config = server_config();
+            Arc::make_mut(&mut config.transport)
+                .max_idle_timeout(Some(Duration::from_millis(1).try_into().unwrap()));
+            let result = server.accept(
+                incoming,
+                now + Duration::from_millis(1),
+                &mut buf,
+                Some(Arc::new(config)),
+            );
+            assert_matches!(result, Err(error) if error.cause == ConnectionError::TimedOut);
+        } else {
+            assert!(server.accept(incoming, now, &mut buf, None).is_ok());
+        }
+        assert_eq!(server.incoming_buffer_bytes(), 0);
+    }
+}
+
+#[test]
+fn failed_client_session_leaves_no_connection_id_route() {
+    let now = Instant::now();
+    let mut client = Endpoint::new(Default::default(), None, true);
+    assert_matches!(
+        client.connect(
+            now,
+            client_config(),
+            Pair::SERVER_ADDR,
+            "invalid server name"
+        ),
+        Err(crate::ConnectError::InvalidServerName(_))
+    );
+    assert_eq!(client.known_cids(), 0);
+    assert_eq!(client.open_connections(), 0);
+    assert!(
+        client
+            .connect(now, client_config(), Pair::SERVER_ADDR, "localhost")
+            .is_ok()
+    );
+    assert_eq!(client.known_cids(), 1);
+}
+
+pub(crate) fn established_test_connection() -> (Instant, Connection) {
+    let mut pair = Pair::default_with_deterministic_pns();
+    let (client, _) = pair.connect_with(client_config_with_deterministic_pns());
+    pair.drive();
+    (pair.time, pair.client.connections.remove(&client).unwrap())
+}
+
+#[test]
 fn version_negotiate_server() {
     let _guard = subscribe();
     let client_addr = "[::2]:7890".parse().unwrap();

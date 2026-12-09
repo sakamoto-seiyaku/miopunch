@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Refresh the development WASM package, or use --inputs to freeze and pin a build."""
 import argparse
+from contextlib import ExitStack
+import ctypes
 import hashlib
 import json
 import os
@@ -24,6 +26,8 @@ from cargo_cache import (
     ensure_worktree_allowed,
     summarize_failure_tail,
 )
+
+from pin_artifact import create_artifact_directory, pin_artifact
 
 WASM_BINDGEN_VERSION = "0.2.129"
 WASM_BINDGEN = ROOT / ".artifacts/tools/wasm-bindgen" / WASM_BINDGEN_VERSION / "wasm-bindgen"
@@ -74,9 +78,6 @@ def validate(expected, bindgen, bindgen_sha):
 
 
 def build_frozen(args):
-    from build_native_client import capture_depfiles
-    from pin_artifact import pin_artifact
-
     expected = json.loads(args.inputs.read_text())
     bindgen = args.wasm_bindgen.resolve()
     toolchain, version = validate(expected, bindgen, args.wasm_bindgen_sha)
@@ -87,16 +88,23 @@ def build_frozen(args):
     output = args.output.resolve()
     if not output.is_relative_to(ROOT / ".artifacts/runs"):
         raise RuntimeError("browser receipts and pins require the persistent shared artifact filesystem")
-    output.mkdir(parents=True, exist_ok=False)
-    (output / "inputs.json").write_text(json.dumps(expected, indent=2) + "\n")
-    with tarfile.open(output / "source.tar.gz", "w:gz") as archive:
-        for name in sorted(expected):
-            archive.add(ROOT / name, arcname=name)
     target = ROOT / "target"
     report = {"platform": "wasm32-unknown-unknown", "profile": "dev", "features": ["rtc-probe"],
               "toolchain": toolchain, "bindgen": version, "bindgenSHA256": args.wasm_bindgen_sha,
-              "exit": None}
+              "exit": 1}
+    with ExitStack() as active:
+        create_artifact_directory(output, active, store=ROOT / ".artifacts")
+        return frozen_build(args, output, target, report, expected, bindgen)
+
+
+def frozen_build(args, output, target, report, expected, bindgen):
+    from build_native_client import capture_depfiles
+
     try:
+        (output / "inputs.json").write_text(json.dumps(expected, indent=2) + "\n")
+        with tarfile.open(output / "source.tar.gz", "w:gz") as archive:
+            for name in sorted(expected):
+                archive.add(ROOT / name, arcname=name)
         with cache_lease(target) as before:
             validate(expected, bindgen, args.wasm_bindgen_sha)
             report["diskBefore"] = before
@@ -107,9 +115,9 @@ def build_frozen(args):
             started = time.monotonic()
             with (output / "cargo.jsonl").open("w") as stdout, (output / "cargo.stderr.log").open("w") as stderr:
                 result = subprocess.run(command, cwd=ROOT, env=build_environment(target), stdout=stdout, stderr=stderr)
-            report.update(exit=result.returncode, seconds=time.monotonic() - started)
-            artifacts = [json.loads(line) for line in (output / "cargo.jsonl").read_text().splitlines()]
-            artifacts = [entry for entry in artifacts if entry.get("reason") == "compiler-artifact"]
+            report.update(cargoExit=result.returncode, exit=result.returncode or 1,
+                          seconds=time.monotonic() - started)
+            artifacts = list(cargo_artifacts(output / "cargo.jsonl"))
             report.update(freshArtifacts=sum(entry["fresh"] for entry in artifacts),
                           rebuiltArtifacts=sum(not entry["fresh"] for entry in artifacts))
             if result.returncode:
@@ -127,6 +135,7 @@ def build_frozen(args):
                 result = subprocess.run(binding, cwd=ROOT, stdout=stdout, stderr=stderr)
             report.update(bindgenCommand=binding, bindgenExit=result.returncode)
             if result.returncode:
+                report["exit"] = result.returncode
                 raise RuntimeError("wasm-bindgen failed; inspect retained raw logs")
             validate(expected, bindgen, args.wasm_bindgen_sha)
             report["artifacts"] = {}
@@ -138,9 +147,13 @@ def build_frozen(args):
             report["packageSHA256"] = hashlib.sha256(json.dumps(report["artifacts"], sort_keys=True).encode()).hexdigest()
             report["sourceFrozenDuringBuild"] = True
             report["diskAfter"] = disk_state(target)
+        report["exit"] = 0
+    except (OSError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, ValueError, KeyError) as error:
+        report["reason"] = str(error)
     finally:
         (output / "build.json").write_text(json.dumps(report, indent=2, default=str) + "\n")
     print(json.dumps(report, indent=2, default=str))
+    return report["exit"]
 
 
 def workspace_digest(bindgen, version):
@@ -174,6 +187,36 @@ def build_identity(bindgen, expected_sha):
     return digest, version, bindgen_sha
 
 
+def package_checksums(pkg):
+    return {
+        "wasmSha256": sha(pkg / f"{WASM_STEM}_bg.wasm"),
+        "jsSha256": sha(pkg / f"{WASM_STEM}.js"),
+        "snippetSha256": {
+            path.relative_to(pkg).as_posix(): sha(path)
+            for path in sorted((pkg / "snippets").rglob("*"))
+            if path.is_file()
+        },
+    }
+
+
+def publish_package(staged, pkg):
+    if not pkg.exists():
+        staged.replace(pkg)
+        return
+    # Linux/WSL: exchange two populated directories in one rename. Afterward
+    # the staging owner cleans up the old package, never the live directory.
+    rename_exchange = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename_exchange is None:
+        raise RuntimeError("replacing an existing WASM package requires Linux renameat2")
+    rename_exchange.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                               ctypes.c_char_p, ctypes.c_uint]
+    rename_exchange.restype = ctypes.c_int
+    at_fdcwd, rename_exchange_flag = -100, 2
+    if rename_exchange(at_fdcwd, os.fsencode(staged), at_fdcwd, os.fsencode(pkg), rename_exchange_flag):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(pkg))
+
+
 def check_stamp(pkg, bindgen, expected_sha, profile):
     result = {"fresh": False, "rebuilt": False, "package": str(pkg)}
     stamp_path = pkg / ".stamp.json"
@@ -182,18 +225,14 @@ def check_stamp(pkg, bindgen, expected_sha, profile):
         stamp = json.loads(recorded)
         if not isinstance(stamp, dict) or stamp.get("profile") not in ("debug", "release"):
             raise RuntimeError("invalid WASM stamp")
-        for name in (f"{WASM_STEM}_bg.wasm", f"{WASM_STEM}.js"):
-            if not (pkg / name).is_file():
-                raise RuntimeError(f"missing WASM package file: {pkg / name}")
         if profile is not None and stamp["profile"] != profile:
             raise RuntimeError(f"WASM package uses {stamp['profile']}, expected {profile}")
         digest, version, _ = build_identity(bindgen, expected_sha)
         if stamp.get("inputDigest") != digest or stamp.get("bindgen") != version:
             raise RuntimeError("workspace source or wasm-bindgen differs from the WASM stamp")
-        if stamp.get("wasmSha256") != sha(pkg / f"{WASM_STEM}_bg.wasm"):
-            raise RuntimeError("WASM package checksum differs from the WASM stamp")
-        if stamp.get("jsSha256") != sha(pkg / f"{WASM_STEM}.js"):
-            raise RuntimeError("JavaScript package checksum differs from the WASM stamp")
+        for key, actual in package_checksums(pkg).items():
+            if stamp.get(key) != actual:
+                raise RuntimeError(f"WASM package checksum differs from the WASM stamp: {key}")
         if stamp_path.read_text() != recorded:
             raise RuntimeError("WASM stamp changed during the check")
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
@@ -243,54 +282,56 @@ def build_incremental(args):
                 print(json.dumps(status))
                 return 0
         digest, version, bindgen_sha = build_identity(bindgen, args.wasm_bindgen_sha)
-        output = args.output.resolve() if args.output else allocate_receipt_directory(label="browser-wasm")
-        output.mkdir(parents=True, exist_ok=False)
-        receipt = output / "build-report.json"
-        report = {"fresh": False, "rebuilt": False, "freshArtifacts": 0, "rebuiltArtifacts": 0,
-                  "platform": WASM_TARGET, "profile": profile,
-                  "command": command, "diskBefore": before, "bindgenSha256": bindgen_sha,
-                  "receipt": str(receipt), "exit": 1}
-        try:
-            with (output / "cargo.jsonl").open("w") as out, (output / "cargo.stderr.log").open("w") as err:
-                result = subprocess.run(command, cwd=ROOT, env=env, stdout=out, stderr=err)
-            report["cargoExit"] = result.returncode
-            for artifact in cargo_artifacts(output / "cargo.jsonl"):
-                key = "freshArtifacts" if artifact["fresh"] else "rebuiltArtifacts"
-                report[key] += 1
-            if result.returncode:
-                tail = summarize_failure_tail(output / "cargo.stderr.log", output / "cargo.jsonl")
-                if tail:
-                    print(tail, file=sys.stderr)
-                report["exit"] = result.returncode
-                raise RuntimeError("Cargo failed")
+        with ExitStack() as active:
+            if args.output:
+                output = args.output.resolve()
+                create_artifact_directory(output, active, store=ROOT / ".artifacts")
+            else:
+                output = allocate_receipt_directory(label="browser-wasm", active=active)
+            receipt = output / "build-report.json"
+            report = {"fresh": False, "rebuilt": False, "freshArtifacts": 0, "rebuiltArtifacts": 0,
+                      "platform": WASM_TARGET, "profile": profile,
+                      "command": command, "diskBefore": before, "bindgenSha256": bindgen_sha,
+                      "receipt": str(receipt), "exit": 1}
+            try:
+                with (output / "cargo.jsonl").open("w") as out, (output / "cargo.stderr.log").open("w") as err:
+                    result = subprocess.run(command, cwd=ROOT, env=env, stdout=out, stderr=err)
+                report.update(cargoExit=result.returncode, exit=result.returncode or 1)
+                for artifact in cargo_artifacts(output / "cargo.jsonl"):
+                    key = "freshArtifacts" if artifact["fresh"] else "rebuiltArtifacts"
+                    report[key] += 1
+                if result.returncode:
+                    tail = summarize_failure_tail(output / "cargo.stderr.log", output / "cargo.jsonl")
+                    if tail:
+                        print(tail, file=sys.stderr)
+                    raise RuntimeError("Cargo failed")
 
-            wasm = target / WASM_TARGET / profile / f"{WASM_STEM}.wasm"
-            pkg.mkdir(parents=True, exist_ok=True)
-            stamp_path = pkg / ".stamp.json"
-            stamp_path.unlink(missing_ok=True)
-            binding = [str(bindgen), "--target", "web", "--out-dir", str(pkg), str(wasm)]
-            report["bindgenCommand"] = binding
-            with (output / "bindgen.log").open("w") as log:
-                result = subprocess.run(binding, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
-            report["bindgenExit"] = result.returncode
-            if result.returncode:
-                report["exit"] = result.returncode
-                raise RuntimeError(f"wasm-bindgen failed; see {output / 'bindgen.log'}")
-            report["rebuilt"] = True
-            if workspace_digest(bindgen, version)[0] != digest:
-                raise RuntimeError("workspace source or wasm-bindgen changed during the build; rebuild the package")
-            stamp = {"inputDigest": digest, "bindgen": version, "profile": profile,
-                     "wasmSha256": sha(pkg / f"{WASM_STEM}_bg.wasm"), "jsSha256": sha(pkg / f"{WASM_STEM}.js"),
-                     "updatedAt": time.time()}
-            write_stamp(stamp_path, stamp)
-            report.update(stamp, exit=0, fresh=True, package=str(pkg))
-        except (OSError, RuntimeError) as error:
-            report["reason"] = str(error)
-        finally:
-            report["seconds"] = round(time.monotonic() - started, 3)
-            receipt.write_text(json.dumps(report, indent=2) + "\n")
-        print(json.dumps(report))
-        return report["exit"]
+                wasm = target / WASM_TARGET / profile / f"{WASM_STEM}.wasm"
+                with tempfile.TemporaryDirectory(prefix=".pkg-", dir=pkg.parent) as temp:
+                    staged = Path(temp) / "pkg"
+                    binding = [str(bindgen), "--target", "web", "--out-dir", str(staged), str(wasm)]
+                    report["bindgenCommand"] = binding
+                    with (output / "bindgen.log").open("w") as log:
+                        result = subprocess.run(binding, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+                    report["bindgenExit"] = result.returncode
+                    if result.returncode:
+                        report["exit"] = result.returncode
+                        raise RuntimeError(f"wasm-bindgen failed; see {output / 'bindgen.log'}")
+                    if workspace_digest(bindgen, version)[0] != digest:
+                        raise RuntimeError("workspace source or wasm-bindgen changed during the build; rebuild the package")
+                    stamp = {"inputDigest": digest, "bindgen": version, "profile": profile,
+                             **package_checksums(staged), "updatedAt": time.time()}
+                    write_stamp(staged / ".stamp.json", stamp)
+                    publish_package(staged, pkg)
+                report["rebuilt"] = True
+                report.update(stamp, exit=0, fresh=True, package=str(pkg))
+            except (OSError, RuntimeError, subprocess.SubprocessError, KeyError, ValueError) as error:
+                report["reason"] = str(error)
+            finally:
+                report["seconds"] = round(time.monotonic() - started, 3)
+                receipt.write_text(json.dumps(report, indent=2) + "\n")
+            print(json.dumps(report))
+            return report["exit"]
 
 
 def main():
@@ -314,7 +355,11 @@ def main():
         if (args.check_stamp or args.if_needed or args.release or args.allow_worktree_build
                 or args.max_cache_gib is not None or args.jobs is not None):
             parser.error("--inputs cannot be combined with incremental build options")
-        return build_frozen(args)
+        try:
+            return build_frozen(args)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            print(json.dumps({"exit": 1, "reason": str(error)}))
+            return 1
     if args.validate_only:
         parser.error("--validate-only requires --inputs; use --check-stamp for the development package")
     if args.jobs is not None and args.jobs < 1:

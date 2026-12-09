@@ -5,8 +5,19 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use miocube_types::clipboard::{ClipboardCapability, ClipboardStatus, Format};
+
+#[cfg(not(feature = "host-runtime"))]
+use miocube_types::desktop_input as input_values;
+#[cfg(not(feature = "host-runtime"))]
+use miocube_types::desktop_stream as stream_values;
+#[cfg(feature = "host-runtime")]
+use miopunch_native_probe::desktop_input as input_values;
+#[cfg(feature = "host-runtime")]
+use miopunch_native_probe::desktop_stream_experiment as stream_values;
+
+#[cfg(feature = "host-runtime")]
 use miopunch_native_probe::{
-    clipboard::{ClipboardCapability, ClipboardStatus, Format},
     file_transfer::{FileError, FileState, FileTaskStatus},
     native_client::{
         FileShareItem, FileShareItemOutcome, FileShareStatus, LinkThroughputFailure,
@@ -21,6 +32,17 @@ use nsh_core::{
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
+
+fn clipboard_capability() -> ClipboardCapability {
+    ClipboardCapability {
+        backend: "windows".into(),
+        read: true,
+        write: true,
+        reason: None,
+        formats: vec!["text/plain".into()],
+        max_text_bytes: 1024 * 1024,
+    }
+}
 
 #[component]
 fn ReadyDuringRefresh() -> impl IntoElement {
@@ -55,7 +77,7 @@ fn ReadyDuringRefresh() -> impl IntoElement {
         worker: WORKER.get_or_init(|| Worker {
             sender: tokio::sync::mpsc::unbounded_channel().0,
             state: Arc::new(Mutex::new(Snapshot::default())),
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "host-runtime"))]
             active_client: Default::default(),
         }),
         owner: Owner::current(),
@@ -183,9 +205,12 @@ fn ready_screen_keeps_unchanged_controls_during_refresh() {
     }));
 }
 
+#[cfg(feature = "host-runtime")]
 static PING_ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+#[cfg(feature = "host-runtime")]
 static PING_WORKER: OnceLock<Worker> = OnceLock::new();
 
+#[cfg(feature = "host-runtime")]
 #[component]
 fn LinksPingDuringRefresh() -> impl IntoElement {
     let network = links::tests::test_network(0);
@@ -223,23 +248,21 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
         ],
         administrator: true,
         links: initial_links,
-        clipboard: Some(clipboard::Panel::from_test_status(
-            ClipboardStatus {
-                capability: ClipboardCapability::available("windows"),
-                enabled: true,
-                announced: 3,
-                received: 2,
-                installed: 2,
-                served: 1,
-                body_bytes: 512,
-                rendered: 1,
-                failed: 0,
-                paste_rate_bytes_per_sec: 0,
-                paste_active: false,
-                current_formats: vec![Format::PlainUtf8],
-                last_error: None,
-            },
-        )),
+        clipboard: Some(clipboard::Panel::from_test_status(ClipboardStatus {
+            capability: clipboard_capability(),
+            enabled: true,
+            announced: 3,
+            received: 2,
+            installed: 2,
+            served: 1,
+            body_bytes: 512,
+            rendered: 1,
+            failed: 0,
+            paste_rate_bytes_per_sec: 0,
+            paste_active: false,
+            current_formats: vec![Format::PlainUtf8],
+            last_error: None,
+        })),
         ..Default::default()
     };
     let worker = PING_WORKER.get_or_init(|| {
@@ -248,7 +271,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
         Worker {
             sender,
             state: Arc::new(Mutex::new(Snapshot::default())),
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "host-runtime"))]
             active_client: Default::default(),
         }
     });
@@ -353,7 +376,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                     response_time: Some(Duration::from_millis(42)),
                     failure: None,
                 };
-                assert!(snapshot.links.apply_ping_round(network, peer, 1, ping1, 1, relay_links));
+                assert!(snapshot.links.apply_ping_round(network, peer, 1, ping1, 1, Some(relay_links)));
             }
             2 => {
                 snapshot.links.finish_throughput(network, peer, 1, probe_result.clone());
@@ -403,7 +426,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                     response_time: Some(Duration::from_millis(3)),
                     failure: None,
                 };
-                assert!(snapshot.links.apply_ping_round(network, peer, 1, ping2, 2, direct_links));
+                assert!(snapshot.links.apply_ping_round(network, peer, 1, ping2, 2, Some(direct_links)));
             }
             3 => {
                 assert!(snapshot.links.begin_throughput(
@@ -461,7 +484,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
                         reason: "timeout token=SECRET_XYZ Authorization: Bearer SPACED_SECRET miopunch://invite/LEAK".into(),
                     }),
                 };
-                assert!(snapshot.links.apply_ping_round(network, peer, 1, ping3, 3, current));
+                assert!(snapshot.links.apply_ping_round(network, peer, 1, ping3, 3, Some(current)));
             }
             4 => {
                 assert!(snapshot.links.cancel_throughput(network, peer));
@@ -493,18 +516,17 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
         });
     });
 
-    view()
-        .child(ui.screen_region())
-        .child(text(move || {
-            let message = ui.message.get();
-            if message.is_empty() {
-                ui.state.with(|state| state.message.clone())
-            } else {
-                message
-            }
-        }))
+    view().child(ui.screen_region()).child(text(move || {
+        let message = ui.message.get();
+        if message.is_empty() {
+            ui.state.with(|state| state.message.clone())
+        } else {
+            message
+        }
+    }))
 }
 
+#[cfg(feature = "host-runtime")]
 #[test]
 fn ping_and_throughput_refresh_links_without_remounting_controls() {
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
@@ -520,13 +542,28 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     let clipboard_tab = find_press_node(&initial.items, "剪贴板");
     let [ch1, ch4, tcp1, tcp4] = ["通道 1流", "通道 4流", "裸TCP 1流", "裸TCP 4流"]
         .map(|label| find_press_node(&initial.items, label));
-    let preserved = [copy_btn, relay_btn, ping_btn, devices_tab, clipboard_tab, ch1, ch4, tcp1, tcp4];
+    let preserved = [
+        copy_btn,
+        relay_btn,
+        ping_btn,
+        devices_tab,
+        clipboard_tab,
+        ch1,
+        ch4,
+        tcp1,
+        tcp4,
+    ];
     assert!(core.component_event(ch4, EventKind::Press, &EventPayload::None));
     assert!(matches!(
-        PING_ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        PING_ACTIONS
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .unwrap(),
         Action::StartThroughput(_, _, LinkThroughputMode::Channel4)
     ));
-
 
     // Clicking Ping emits StartPing action for the peer.
     assert!(core.component_event(ping_btn, EventKind::Press, &EventPayload::None));
@@ -601,7 +638,9 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     clock.advance_to(clock.now() + Duration::from_secs(1));
     core.run_component_tasks();
     let round3 = core.commit().expect("round 3 applied");
-    assert!(round3.items.iter().any(|item| matches!(item, MountItem::Text { text, .. } if text.text == "测速中(裸TCP 4流)…")));
+    assert!(round3.items.iter().any(
+        |item| matches!(item, MountItem::Text { text, .. } if text.text == "测速中(裸TCP 4流)…")
+    ));
     let error_line = round3
         .items
         .iter()
@@ -640,7 +679,13 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     let stop = find_press_node(&round3.items, "停止测速");
     assert!(core.component_event(stop, EventKind::Press, &EventPayload::None));
     assert!(matches!(
-        PING_ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        PING_ACTIONS
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .unwrap(),
         Action::StopThroughput(_, _)
     ));
     for expected in [
@@ -650,8 +695,18 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
         clock.advance_to(clock.now() + Duration::from_secs(1));
         core.run_component_tasks();
         let change = core.commit().expect("throughput changed");
-        assert!(change.items.iter().any(|item| matches!(item, MountItem::Text { text, .. } if text.text == expected)));
-        assert!(!change.items.iter().any(|item| matches!(item, MountItem::Delete { id } if preserved.contains(id))));
+        assert!(
+            change
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == expected))
+        );
+        assert!(
+            !change
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::Delete { id } if preserved.contains(id)))
+        );
     }
 
     // Switch to Devices and Clipboard tabs: diagnostic strip stays mounted without deleting copy_btn.
@@ -699,6 +754,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     assert!(!clipboard_cmd.contains("LEAK"));
 }
 
+#[cfg(feature = "host-runtime")]
 #[test]
 fn copied_diagnostics_redact_peer_display_names_on_both_link_lines() {
     let peer = links::tests::test_peer(1);
@@ -736,8 +792,16 @@ fn copied_diagnostics_redact_peer_display_names_on_both_link_lines() {
     assert!(!text.contains("PEER_TOKEN"));
 }
 
+#[cfg(feature = "host-runtime")]
 static FILES_ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+#[cfg(feature = "host-runtime")]
 static FILES_WORKER: OnceLock<Worker> = OnceLock::new();
+
+#[cfg(not(feature = "host-runtime"))]
+use miocube_types::{
+    files::FileError,
+    host_ipc::{FileStateDto as FileState, FileTaskStatusDto as FileTaskStatus},
+};
 
 fn make_file_task(
     id: &str,
@@ -770,6 +834,7 @@ fn make_file_task(
     }
 }
 
+#[cfg(feature = "host-runtime")]
 #[component]
 fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
     let network = links::tests::test_network(2);
@@ -917,7 +982,7 @@ fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
         Worker {
             sender,
             state: Arc::new(Mutex::new(Snapshot::default())),
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "host-runtime"))]
             active_client: Default::default(),
         }
     });
@@ -1160,7 +1225,9 @@ fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
                         size: 0,
                         directory: false,
                         outcome: FileShareItemOutcome::InvalidSource {
-                            detail: "open failed token=SECRET_FILE_TOK miopunch://invite/SECRET_INVITE".into(),
+                            detail:
+                                "open failed token=SECRET_FILE_TOK miopunch://invite/SECRET_INVITE"
+                                    .into(),
                         },
                     }],
                 }];
@@ -1204,18 +1271,17 @@ fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
         });
     });
 
-    view()
-        .child(ui.screen_region())
-        .child(text(move || {
-            let message = ui.message.get();
-            if message.is_empty() {
-                ui.state.with(|state| state.message.clone())
-            } else {
-                message
-            }
-        }))
+    view().child(ui.screen_region()).child(text(move || {
+        let message = ui.message.get();
+        if message.is_empty() {
+            ui.state.with(|state| state.message.clone())
+        } else {
+            message
+        }
+    }))
 }
 
+#[cfg(feature = "host-runtime")]
 #[test]
 fn files_workbench_keeps_controls_across_ticks_and_surfaces_live_diagnostics() {
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
@@ -1395,6 +1461,7 @@ fn files_workbench_keeps_controls_across_ticks_and_surfaces_live_diagnostics() {
     assert!(!clipboard_cmd.contains("FILES_NEVER_LEAK"));
 }
 
+#[cfg(feature = "host-runtime")]
 #[component]
 fn FilesErrorRecencyDuringRefresh() -> impl IntoElement {
     let local = links::tests::test_peer(20);
@@ -1445,7 +1512,7 @@ fn FilesErrorRecencyDuringRefresh() -> impl IntoElement {
         worker: RECENCY_WORKER.get_or_init(|| Worker {
             sender: tokio::sync::mpsc::unbounded_channel().0,
             state: Arc::new(Mutex::new(Snapshot::default())),
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "host-runtime"))]
             active_client: Default::default(),
         }),
         owner: Owner::current(),
@@ -1532,6 +1599,7 @@ fn FilesErrorRecencyDuringRefresh() -> impl IntoElement {
     ui.screen_region()
 }
 
+#[cfg(feature = "host-runtime")]
 #[test]
 fn newer_share_failures_are_not_shadowed_by_older_paused_task_errors_in_ui() {
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
@@ -1592,7 +1660,7 @@ fn repeated_clipboard_failure_becomes_latest_only_when_the_count_changes() {
     let file_error = "文件访问权限已撤销";
     let panel = |failed| {
         clipboard::Panel::from_test_status(ClipboardStatus {
-            capability: ClipboardCapability::available("windows"),
+            capability: clipboard_capability(),
             enabled: true,
             current_formats: vec![],
             announced: 0,
@@ -1667,7 +1735,7 @@ fn ClipboardDuringRefresh() -> impl IntoElement {
         administrator: true,
         clipboard: Some(clipboard::Panel::from_test_status_with_peers(
             ClipboardStatus {
-                capability: ClipboardCapability::available("windows"),
+                capability: clipboard_capability(),
                 enabled: true,
                 announced: 1,
                 received: 1,
@@ -1691,7 +1759,7 @@ fn ClipboardDuringRefresh() -> impl IntoElement {
         Worker {
             sender,
             state: Arc::new(Mutex::new(Snapshot::default())),
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "host-runtime"))]
             active_client: Default::default(),
         }
     });
@@ -1722,7 +1790,7 @@ fn ClipboardDuringRefresh() -> impl IntoElement {
             let mut next = match next_tick {
                 1 => clipboard::Panel::from_test_status_with_peers(
                     ClipboardStatus {
-                        capability: ClipboardCapability::available("windows"),
+                        capability: clipboard_capability(),
                         enabled: true,
                         announced: 2,
                         received: 2,
@@ -1746,7 +1814,7 @@ fn ClipboardDuringRefresh() -> impl IntoElement {
                 ),
                 _ => clipboard::Panel::from_test_status_with_peers(
                     ClipboardStatus {
-                        capability: ClipboardCapability::available("windows"),
+                        capability: clipboard_capability(),
                         enabled: false,
                         announced: 2,
                         received: 2,
@@ -1795,9 +1863,7 @@ fn clipboard_panel_refreshes_counters_formats_and_errors_without_destroying_cont
     // Click peer access toggle before refresh: emits ClipboardAccess(..., false).
     assert!(core.component_event(peer_btn, EventKind::Press, &EventPayload::None));
     {
-        let mut rx_guard = CLIPBOARD_ACTIONS
-            .lock()
-            .expect("clipboard action receiver");
+        let mut rx_guard = CLIPBOARD_ACTIONS.lock().expect("clipboard action receiver");
         let rx = rx_guard.as_mut().expect("receiver present");
         let action = rx.try_recv().expect("ClipboardAccess action emitted");
         assert!(matches!(action, Action::ClipboardAccess(_, false)));
@@ -1818,14 +1884,19 @@ fn clipboard_panel_refreshes_counters_formats_and_errors_without_destroying_cont
     assert!(tick1.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "当前格式：HTML 片段 · 纯文本 · 文件选区")
     }));
-    let counter_id = tick1.items.iter().find_map(|item| match item {
-        MountItem::Text { id, text, .. }
-            if text.text == "公告 2 · 接收 2 · 安装 2 · 供数 1 · 正文 2.0 KiB · 呈现 1 · 失败 1" =>
-        {
-            Some(*id)
-        }
-        _ => None,
-    }).expect("cumulative clipboard counters");
+    let counter_id = tick1
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Text { id, text, .. }
+                if text.text
+                    == "公告 2 · 接收 2 · 安装 2 · 供数 1 · 正文 2.0 KiB · 呈现 1 · 失败 1" =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("cumulative clipboard counters");
     assert!(tick1.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text.contains("剪贴板 开(公2/收2/装2/供1/呈1/败1) · 格式：HTML 片段 · 纯文本 · 文件选区"))
     }));
@@ -1869,22 +1940,26 @@ fn clipboard_panel_refreshes_counters_formats_and_errors_without_destroying_cont
     assert!(tick2.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text.contains("剪贴板 关(公2/收2/装2/供1/呈1/败1) · 格式：无"))
     }));
-    assert!(!tick2.items.iter().any(|item| match item {
-        MountItem::Delete { id } => *id == counter_id,
-        MountItem::Text { id, text, .. } => *id == counter_id
-            && text.text != "公告 2 · 接收 2 · 安装 2 · 供数 1 · 正文 2.0 KiB · 呈现 1 · 失败 1",
-        _ => false,
-    }));
+    assert!(
+        !tick2.items.iter().any(|item| match item {
+            MountItem::Delete { id } => *id == counter_id,
+            MountItem::Text { id, text, .. } =>
+                *id == counter_id
+                    && text.text
+                        != "公告 2 · 接收 2 · 安装 2 · 供数 1 · 正文 2.0 KiB · 呈现 1 · 失败 1",
+            _ => false,
+        })
+    );
     assert!(tick2.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "允许 u22sz")
     }));
     assert!(core.component_event(peer_btn, EventKind::Press, &EventPayload::None));
     {
-        let mut rx_guard = CLIPBOARD_ACTIONS
-            .lock()
-            .expect("clipboard action receiver");
+        let mut rx_guard = CLIPBOARD_ACTIONS.lock().expect("clipboard action receiver");
         let rx = rx_guard.as_mut().expect("receiver present");
-        let action = rx.try_recv().expect("second ClipboardAccess action emitted");
+        let action = rx
+            .try_recv()
+            .expect("second ClipboardAccess action emitted");
         assert!(matches!(action, Action::ClipboardAccess(_, true)));
     }
 }
@@ -1892,7 +1967,7 @@ fn clipboard_panel_refreshes_counters_formats_and_errors_without_destroying_cont
 #[test]
 fn clipboard_paste_rate_displays_in_diagnostics_and_resets_when_idle() {
     let active = clipboard::Panel::from_test_status(ClipboardStatus {
-        capability: ClipboardCapability::available("windows"),
+        capability: clipboard_capability(),
         enabled: true,
         current_formats: vec![Format::FileSelection],
         announced: 1,
@@ -1907,17 +1982,13 @@ fn clipboard_paste_rate_displays_in_diagnostics_and_resets_when_idle() {
         last_error: None,
     });
     assert!(
-        active
-            .diagnostic()
-            .slot
-            .status
-            .contains("粘贴 25.60 MB/s"),
+        active.diagnostic().slot.status.contains("粘贴 25.60 MB/s"),
         "unexpected active diagnostic: {}",
         active.diagnostic().slot.status
     );
 
     let idle = clipboard::Panel::from_test_status(ClipboardStatus {
-        capability: ClipboardCapability::available("windows"),
+        capability: clipboard_capability(),
         enabled: true,
         current_formats: vec![Format::FileSelection],
         announced: 1,
@@ -1952,7 +2023,7 @@ struct DesktopInputFixture {
 
 #[component]
 fn DesktopInputDuringRefresh(props: DesktopInputFixture) -> impl IntoElement {
-    use miopunch_native_probe::desktop_input::{
+    use input_values::{
         Arrangement, DesktopDragStatus, DesktopInputEndReason, DesktopInputStatus, Placement,
         Point, Rect,
     };
@@ -1976,7 +2047,11 @@ fn DesktopInputDuringRefresh(props: DesktopInputFixture) -> impl IntoElement {
             .map(|(node, x)| Placement {
                 node,
                 offset: Point::new(x, 0),
-                monitors: if node == here { local_monitors.clone() } else { monitors.clone() },
+                monitors: if node == here {
+                    local_monitors.clone()
+                } else {
+                    monitors.clone()
+                },
             })
             .collect(),
     )
@@ -2022,7 +2097,7 @@ fn DesktopInputDuringRefresh(props: DesktopInputFixture) -> impl IntoElement {
             Worker {
                 sender,
                 state: Arc::new(Mutex::new(Snapshot::default())),
-                #[cfg(windows)]
+                #[cfg(all(windows, feature = "host-runtime"))]
                 active_client: Default::default(),
             }
         }),
@@ -2080,8 +2155,8 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(760.0)));
-    core.mount_root(&element::Root::new::<DesktopInputDuringRefresh>(|| DesktopInputFixture {
-        layout_drag: false,
+    core.mount_root(&element::Root::new::<DesktopInputDuringRefresh>(|| {
+        DesktopInputFixture { layout_drag: false }
     }));
     let initial = core.commit().expect("DesktopInput mounted");
     let [peer, right, force, edit, clipboard, copy, desktop_input] = [
@@ -2149,7 +2224,7 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
             panic!("selecting a peer should refresh its display");
         };
         assert!(matches!(receiver.try_recv().unwrap(),
-            Action::DesktopInput(desktop_input::Action::Arrange { peer, edge: miopunch_native_probe::desktop_input::Edge::Right, offset: 37 }) if peer == selected));
+            Action::DesktopInput(desktop_input::Action::Arrange { peer, edge: input_values::Edge::Right, offset: 37 }) if peer == selected));
         assert!(matches!(
             receiver.try_recv().unwrap(),
             Action::DesktopInput(desktop_input::Action::ForceRelease)
@@ -2193,7 +2268,9 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
     }
 
     assert!(core.component_event(desktop_input, EventKind::Press, &EventPayload::None));
-    let active = core.commit().expect("DesktopInput reopened while streaming");
+    let active = core
+        .commit()
+        .expect("DesktopInput reopened while streaming");
     let suspension = active
         .items
         .iter()
@@ -2212,9 +2289,11 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
         assert!(refresh.items.iter().any(|item| matches!(
             item, MountItem::Text { text, .. } if text.text == label
         )));
-        let suspension_removed = refresh.items.iter().any(|item| matches!(
-            item, MountItem::Remove { id } | MountItem::Delete { id } if *id == suspension
-        ));
+        let suspension_removed = refresh.items.iter().any(|item| {
+            matches!(
+                item, MountItem::Remove { id } | MountItem::Delete { id } if *id == suspension
+            )
+        });
         assert_eq!(suspension_removed, ready == 2);
     }
 }
@@ -2224,8 +2303,8 @@ fn desktop_input_layout_drag_releases_and_saves_the_moved_tile() {
     use nsh_core::{PointerType, ROOT_ID, TouchEvent, TouchPhase, TouchPoint};
 
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(950.0)));
-    core.mount_root(&element::Root::new::<DesktopInputDuringRefresh>(|| DesktopInputFixture {
-        layout_drag: true,
+    core.mount_root(&element::Root::new::<DesktopInputDuringRefresh>(|| {
+        DesktopInputFixture { layout_drag: true }
     }));
     let initial = core.commit().expect("DesktopInput mounted");
     assert!(initial.items.iter().any(|item| matches!(
@@ -2234,14 +2313,22 @@ fn desktop_input_layout_drag_releases_and_saves_the_moved_tile() {
     let edit = find_press_node(&initial.items, "编辑屏幕摆放");
     assert!(core.component_event(edit, EventKind::Press, &EventPayload::None));
     let editor = core.commit().expect("layout editor mounted");
-    let remote = editor.items.iter().find_map(|item| match item {
-        MountItem::Text { id, text, .. } if text.text == "右方设备" => Some(*id),
-        _ => None,
-    }).expect("right-hand tile label");
-    let tile = editor.items.iter().find_map(|item| match item {
-        MountItem::Insert { parent, child, .. } if *child == remote => Some(*parent),
-        _ => None,
-    }).expect("right-hand tile");
+    let remote = editor
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Text { id, text, .. } if text.text == "右方设备" => Some(*id),
+            _ => None,
+        })
+        .expect("right-hand tile label");
+    let tile = editor
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Insert { parent, child, .. } if *child == remote => Some(*parent),
+            _ => None,
+        })
+        .expect("right-hand tile");
     assert!(editor.items.iter().any(|item| matches!(
         item, MountItem::Events { id, events } if *id == tile && events.contains(EventKind::Touch)
     )));
@@ -2260,7 +2347,11 @@ fn desktop_input_layout_drag_releases_and_saves_the_moved_tile() {
             points: vec![TouchPoint {
                 id: 1,
                 target: tile,
-                path: if phase == TouchPhase::Start { vec![tile] } else { Vec::new() },
+                path: if phase == TouchPhase::Start {
+                    vec![tile]
+                } else {
+                    Vec::new()
+                },
                 page: point(px(500.0 + dx), px(350.0 + dy)),
                 location: point(px(20.0 + dx), px(20.0 + dy)),
                 changed: true,
@@ -2280,20 +2371,30 @@ fn desktop_input_layout_drag_releases_and_saves_the_moved_tile() {
         .unwrap_or_else(|| find_press_node(&editor.items, "保存布局"));
     assert!(core.component_event(save, EventKind::Press, &EventPayload::None));
     let mut actions = LAYOUT_ACTIONS.lock().unwrap();
-    let Action::DesktopInput(desktop_input::Action::Save { placements, version, .. }) =
-        actions.as_mut().unwrap().try_recv().expect("save after dragging")
+    let Action::DesktopInput(desktop_input::Action::Save {
+        placements,
+        version,
+        ..
+    }) = actions
+        .as_mut()
+        .unwrap()
+        .try_recv()
+        .expect("save after dragging")
     else {
         panic!("layout was not submitted");
     };
-    let [here, left, right] = placements.iter().fold([None; 3], |mut devices, p| {
-        let index = match p.node.to_string().as_str() {
-            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a" => 0,
-            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c" => 1,
-            _ => 2,
-        };
-        devices[index] = Some(p);
-        devices
-    }).map(Option::unwrap);
+    let [here, left, right] = placements
+        .iter()
+        .fold([None; 3], |mut devices, p| {
+            let index = match p.node.to_string().as_str() {
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a" => 0,
+                "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c" => 1,
+                _ => 2,
+            };
+            devices[index] = Some(p);
+            devices
+        })
+        .map(Option::unwrap);
     assert_eq!(version, Some((1, here.node)));
     assert_eq!(here.monitors.len(), 2);
     assert_eq!((here.offset.x, here.offset.y), (0, 0));
@@ -2338,6 +2439,7 @@ fn sanitize_diagnostic_text_redacts_spaced_windows_and_unc_paths() {
     assert!(sanitized.contains("access denied"), "{sanitized}");
 }
 
+#[cfg(feature = "host-runtime")]
 #[test]
 fn links_snapshot_ignores_stale_member_links_seq_while_preserving_ping_round() {
     let network = links::tests::test_network(7);
@@ -2405,7 +2507,7 @@ fn links_snapshot_ignores_stale_member_links_seq_while_preserving_ping_round() {
         response_time: Some(Duration::from_millis(12)),
         failure: None,
     };
-    assert!(snap.apply_ping_round(network, peer, 1, ping1, 9, stale_relay));
+    assert!(snap.apply_ping_round(network, peer, 1, ping1, 9, Some(stale_relay)));
     assert_eq!(
         snap.current_links().unwrap().peers[0]
             .session
@@ -2427,7 +2529,7 @@ fn links_snapshot_ignores_stale_member_links_seq_while_preserving_ping_round() {
         response_time: Some(Duration::from_millis(8)),
         failure: None,
     };
-    assert!(snap.apply_ping_round(network, peer, 1, ping2, 11, newer_direct));
+    assert!(snap.apply_ping_round(network, peer, 1, ping2, 11, Some(newer_direct)));
     assert_eq!(
         snap.current_links().unwrap().peers[0]
             .session
@@ -2442,7 +2544,7 @@ fn links_snapshot_ignores_stale_member_links_seq_while_preserving_ping_round() {
 
 #[test]
 fn desktop_input_reconcile_saved_draft_clears_unchanged_and_rebases_edited_draft() {
-    use miopunch_native_probe::desktop_input::{Placement, Point, Rect};
+    use input_values::{Placement, Point, Rect};
 
     let local = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
         .parse()
@@ -2517,12 +2619,10 @@ fn desktop_input_reconcile_saved_draft_clears_unchanged_and_rebases_edited_draft
     assert_eq!(kept_edited.placements[0].offset.x, 320);
 }
 
+#[cfg(feature = "host-runtime")]
 #[test]
 fn external_share_timeout_preserves_existing_user_draft() {
-    let dir = std::env::temp_dir().join(format!(
-        "miocube-ext-share-test-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("miocube-ext-share-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let user_file = dir.join("user_draft.txt");
@@ -2544,10 +2644,9 @@ fn external_share_timeout_preserves_existing_user_draft() {
     // Simulate caller timing out (dropping receiver) before commit_external_selection runs.
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     drop(done_rx);
-    let external_selection =
-        rt.block_on(shares::Controller::open_external_selection(vec![
-            external_file.clone(),
-        ]));
+    let external_selection = rt.block_on(shares::Controller::open_external_selection(vec![
+        external_file.clone(),
+    ]));
     assert!(
         controller
             .commit_external_selection(external_selection, done_tx)
@@ -2561,10 +2660,9 @@ fn external_share_timeout_preserves_existing_user_draft() {
 
     // When receiver is still waiting, commit succeeds and updates selection.
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let external_selection =
-        rt.block_on(shares::Controller::open_external_selection(vec![
-            external_file,
-        ]));
+    let external_selection = rt.block_on(shares::Controller::open_external_selection(vec![
+        external_file,
+    ]));
     controller
         .commit_external_selection(external_selection, done_tx)
         .unwrap();
@@ -2585,10 +2683,8 @@ fn launch_profile_keys_isolate_same_basename_distinct_dirs_and_keep_default_unch
         r"\\.\pipe\MioCube.Share.S-1-5-21-100"
     );
 
-    let root = std::env::temp_dir().join(format!(
-        "miocube-profile-key-test-{}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("miocube-profile-key-test-{}", std::process::id()));
     let dir_a = root.join("alpha").join("work-1");
     let dir_b = root.join("beta").join("work-1");
     let key_a = crate::launch::profile_key_for_path(&dir_a, "work-1", false);
@@ -2599,8 +2695,16 @@ fn launch_profile_keys_isolate_same_basename_distinct_dirs_and_keep_default_unch
     );
     assert!(key_a.starts_with("work-1-"), "{key_a}");
     assert!(key_b.starts_with("work-1-"), "{key_b}");
-    assert!(key_a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-    assert!(key_b.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    assert!(
+        key_a
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    );
+    assert!(
+        key_b
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    );
     assert_ne!(
         crate::windows_share_ipc::pipe_name("S-1-5-21-100", Some(&key_a)),
         crate::windows_share_ipc::pipe_name("S-1-5-21-100", Some(&key_b)),
@@ -2620,11 +2724,11 @@ fn launch_profile_keys_isolate_same_basename_distinct_dirs_and_keep_default_unch
     assert_eq!(win_upper, win_lower);
 }
 
+#[cfg(feature = "host-runtime")]
 #[test]
 fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node_ids() {
     use miopunch_native_probe::{
-        admission_progress::ApplicationProgress,
-        manual_admission::AdmissionStage,
+        admission_progress::ApplicationProgress, manual_admission::AdmissionStage,
     };
 
     assert_eq!(
@@ -2648,33 +2752,15 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
         Stage::AwaitingApproval
     );
     assert_eq!(
-        node::stage_from_status(
-            true,
-            false,
-            false,
-            AdmissionStage::PendingMaterials,
-            None,
-        ),
+        node::stage_from_status(true, false, false, AdmissionStage::PendingMaterials, None,),
         Stage::Saving
     );
     assert_eq!(
-        node::stage_from_status(
-            true,
-            false,
-            false,
-            AdmissionStage::Approved,
-            None,
-        ),
+        node::stage_from_status(true, false, false, AdmissionStage::Approved, None,),
         Stage::Saving
     );
     assert_eq!(
-        node::stage_from_status(
-            true,
-            false,
-            false,
-            AdmissionStage::Complete,
-            None,
-        ),
+        node::stage_from_status(true, false, false, AdmissionStage::Complete, None,),
         Stage::Ready
     );
 
@@ -2704,7 +2790,7 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
             worker: WORKER.get_or_init(|| Worker {
                 sender: tokio::sync::mpsc::unbounded_channel().0,
                 state: Arc::new(Mutex::new(Snapshot::default())),
-                #[cfg(windows)]
+                #[cfg(all(windows, feature = "host-runtime"))]
                 active_client: Default::default(),
             }),
             owner: Owner::current(),
@@ -2780,22 +2866,22 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
     assert!(texts.iter().any(|t| t == "拒绝"), "{texts:?}");
 }
 
+#[cfg(feature = "host-runtime")]
 #[test]
 fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload() {
     use miopunch_native_probe::desktop_stream_experiment::{ViewerPrefsPatch, ViewerPrefsStore};
 
-    let dir = std::env::temp_dir().join(format!(
-        "miocube-host-mute-ui-test-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("miocube-host-mute-ui-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let store = ViewerPrefsStore::open(dir.clone());
     assert!(store.current().host_mute_enabled);
 
     static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
     static WORKER: OnceLock<Worker> = OnceLock::new();
-    static INITIAL_PREFS: Mutex<Option<miopunch_native_probe::desktop_stream_experiment::ViewerPrefs>> =
-        Mutex::new(None);
+    static INITIAL_PREFS: Mutex<
+        Option<miopunch_native_probe::desktop_stream_experiment::ViewerPrefs>,
+    > = Mutex::new(None);
 
     #[component]
     fn HostMutePanel() -> impl IntoElement {
@@ -2812,7 +2898,7 @@ fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload()
             Worker {
                 sender,
                 state: Arc::new(Mutex::new(Snapshot::default())),
-                #[cfg(windows)]
+                #[cfg(all(windows, feature = "host-runtime"))]
                 active_client: Default::default(),
             }
         });
@@ -2880,6 +2966,7 @@ fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "host-runtime")]
 #[test]
 fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reload() {
     use miopunch_native_probe::desktop_stream_experiment::{ViewerPrefsPatch, ViewerPrefsStore};
@@ -2895,8 +2982,9 @@ fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reloa
 
     static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
     static WORKER: OnceLock<Worker> = OnceLock::new();
-    static INITIAL_PREFS: Mutex<Option<miopunch_native_probe::desktop_stream_experiment::ViewerPrefs>> =
-        Mutex::new(None);
+    static INITIAL_PREFS: Mutex<
+        Option<miopunch_native_probe::desktop_stream_experiment::ViewerPrefs>,
+    > = Mutex::new(None);
 
     #[component]
     fn ViewerAudioPanel() -> impl IntoElement {
@@ -2913,7 +3001,7 @@ fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reloa
             Worker {
                 sender,
                 state: Arc::new(Mutex::new(Snapshot::default())),
-                #[cfg(windows)]
+                #[cfg(all(windows, feature = "host-runtime"))]
                 active_client: Default::default(),
             }
         });
@@ -2969,7 +3057,9 @@ fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reloa
             other => panic!("unexpected action: {:?}", std::mem::discriminant(&other)),
         };
         assert_eq!(patch, expected);
-        store.apply_patch(patch).expect("persist viewer audio patch");
+        store
+            .apply_patch(patch)
+            .expect("persist viewer audio patch");
     }
     drop(store);
 
@@ -2991,9 +3081,7 @@ fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reloa
 
 #[test]
 fn desktop_stream_audio_degradation_and_host_mute_format_in_panel_and_diagnostics() {
-    use miopunch_native_probe::desktop_stream_experiment::{
-        AudioHostState, Codec, ViewerPhase, ViewerStatus,
-    };
+    use stream_values::{AudioHostState, Codec, ViewerPhase, ViewerStatus};
 
     static TEST_SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
     static WORKER: OnceLock<Worker> = OnceLock::new();
@@ -3004,7 +3092,7 @@ fn desktop_stream_audio_degradation_and_host_mute_format_in_panel_and_diagnostic
         let worker = WORKER.get_or_init(|| Worker {
             sender: tokio::sync::mpsc::unbounded_channel().0,
             state: Arc::new(Mutex::new(Snapshot::default())),
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "host-runtime"))]
             active_client: Default::default(),
         });
         let ui = Ui {
@@ -3069,7 +3157,9 @@ fn desktop_stream_audio_degradation_and_host_mute_format_in_panel_and_diagnostic
     });
     let live_texts = collect_texts(live_snap.clone());
     assert!(
-        live_texts.iter().any(|t| t == "音频：系统采音（已静音本机）"),
+        live_texts
+            .iter()
+            .any(|t| t == "音频：系统采音（已静音本机）"),
         "{live_texts:?}"
     );
     assert!(
@@ -3084,8 +3174,14 @@ fn desktop_stream_audio_degradation_and_host_mute_format_in_panel_and_diagnostic
         "{live_texts:?}"
     );
     let diag_live = diagnostics::Summary::from_snapshot(&live_snap).to_clipboard_text();
-    assert!(diag_live.contains("音频：系统采音（已静音本机）"), "{diag_live}");
-    assert!(diag_live.contains("音频：系统采音（主机已静音）"), "{diag_live}");
+    assert!(
+        diag_live.contains("音频：系统采音（已静音本机）"),
+        "{diag_live}"
+    );
+    assert!(
+        diag_live.contains("音频：系统采音（主机已静音）"),
+        "{diag_live}"
+    );
     assert!(diag_live.contains("[本地路径]"), "{diag_live}");
     assert!(!diag_live.contains("TOP_SECRET"), "{diag_live}");
     assert!(!diag_live.contains("mute.json"), "{diag_live}");
@@ -3107,11 +3203,16 @@ fn desktop_stream_audio_degradation_and_host_mute_format_in_panel_and_diagnostic
     });
     let legacy_texts = collect_texts(legacy_snap.clone());
     assert!(
-        legacy_texts.iter().any(|t| t == "音频：兼容回环（不静音本机）"),
+        legacy_texts
+            .iter()
+            .any(|t| t == "音频：兼容回环（不静音本机）"),
         "{legacy_texts:?}"
     );
     let diag_legacy = diagnostics::Summary::from_snapshot(&legacy_snap).to_clipboard_text();
-    assert!(diag_legacy.contains("音频：兼容回环（不静音本机）"), "{diag_legacy}");
+    assert!(
+        diag_legacy.contains("音频：兼容回环（不静音本机）"),
+        "{diag_legacy}"
+    );
 
     // Case 3: No output device / audio unavailable (video-only degradation).
     let mut unavail_snap = Snapshot {
@@ -3130,11 +3231,16 @@ fn desktop_stream_audio_degradation_and_host_mute_format_in_panel_and_diagnostic
     });
     let unavail_texts = collect_texts(unavail_snap.clone());
     assert!(
-        unavail_texts.iter().any(|t| t == "音频：无输出设备（仅画面）"),
+        unavail_texts
+            .iter()
+            .any(|t| t == "音频：无输出设备（仅画面）"),
         "{unavail_texts:?}"
     );
     let diag_unavail = diagnostics::Summary::from_snapshot(&unavail_snap).to_clipboard_text();
-    assert!(diag_unavail.contains("音频：无输出设备（仅画面）"), "{diag_unavail}");
+    assert!(
+        diag_unavail.contains("音频：无输出设备（仅画面）"),
+        "{diag_unavail}"
+    );
 
     // Case 4: Viewer-local audio playback failure stays distinct from remote host
     // audio state & host mute status while keeping video live.
@@ -3145,14 +3251,16 @@ fn desktop_stream_audio_degradation_and_host_mute_format_in_panel_and_diagnostic
     local_err_snap
         .desktop_stream
         .set_test_host_audio(Some(AudioHostState::ProcessLoopback), true);
-    local_err_snap.desktop_stream.set_test_playback(ViewerStatus {
-        phase: ViewerPhase::Live,
-        audio_state: AudioHostState::ProcessLoopback,
-        audio_playback_error: Some("本地音频输出不可用".into()),
-        host_muted: true,
-        audio_enabled: true,
-        ..Default::default()
-    });
+    local_err_snap
+        .desktop_stream
+        .set_test_playback(ViewerStatus {
+            phase: ViewerPhase::Live,
+            audio_state: AudioHostState::ProcessLoopback,
+            audio_playback_error: Some("本地音频输出不可用".into()),
+            host_muted: true,
+            audio_enabled: true,
+            ..Default::default()
+        });
     let local_err_texts = collect_texts(local_err_snap.clone());
     assert!(
         local_err_texts
@@ -3182,7 +3290,7 @@ fn desktop_stream_ctrl_alt_del_button_only_visible_when_viewing_and_dispatches_a
             Worker {
                 sender,
                 state: Arc::new(Mutex::new(Snapshot::default())),
-                #[cfg(windows)]
+                #[cfg(all(windows, feature = "host-runtime"))]
                 active_client: Default::default(),
             }
         });
@@ -3244,9 +3352,7 @@ fn desktop_stream_ctrl_alt_del_button_only_visible_when_viewing_and_dispatches_a
 
 #[test]
 fn desktop_stream_ctrl_alt_del_policy_blocked_renders_guidance_without_disconnecting() {
-    use miopunch_native_probe::desktop_stream_experiment::{
-        CtrlAltDelFeedback, CtrlAltDelOutcome, ViewerPhase, ViewerStatus,
-    };
+    use stream_values::{CtrlAltDelFeedback, CtrlAltDelOutcome, ViewerPhase, ViewerStatus};
 
     static TEST_SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
     static WORKER: OnceLock<Worker> = OnceLock::new();
@@ -3257,7 +3363,7 @@ fn desktop_stream_ctrl_alt_del_policy_blocked_renders_guidance_without_disconnec
         let worker = WORKER.get_or_init(|| Worker {
             sender: tokio::sync::mpsc::unbounded_channel().0,
             state: Arc::new(Mutex::new(Snapshot::default())),
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "host-runtime"))]
             active_client: Default::default(),
         });
         let ui = Ui {
@@ -3334,7 +3440,7 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
         let worker = WORKER.get_or_init(|| Worker {
             sender: tokio::sync::mpsc::unbounded_channel().0,
             state: Arc::new(Mutex::new(Snapshot::default())),
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "host-runtime"))]
             active_client: Default::default(),
         });
         let ui = Ui {
@@ -3369,7 +3475,9 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
     };
     standalone.links = links::Snapshot::from_test_parts(
         None,
-        Some(PathBuf::from("/var/local/miocube/link-2026-12-08-standalone.log")),
+        Some(PathBuf::from(
+            "/var/local/miocube/link-2026-12-08-standalone.log",
+        )),
     );
     *TEST_SNAPSHOT.lock().unwrap() = Some(standalone.clone());
 
@@ -3448,7 +3556,10 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
         Some("link-2026-12-08-service.log")
     );
     let copied = summary.to_clipboard_text();
-    assert!(copied.contains("服务模式"), "copied summary must include mode: {copied}");
+    assert!(
+        copied.contains("服务模式"),
+        "copied summary must include mode: {copied}"
+    );
     assert!(
         copied.contains("link-2026-12-08-service.log"),
         "copied summary should mention sanitized log filename: {copied}"
@@ -3490,7 +3601,7 @@ fn service_attached_ctrl_alt_del_dispatch_and_service_mode_badge() {
             Worker {
                 sender,
                 state: Arc::new(Mutex::new(Snapshot::default())),
-                #[cfg(windows)]
+                #[cfg(all(windows, feature = "host-runtime"))]
                 active_client: Default::default(),
             }
         });
@@ -3552,6 +3663,7 @@ fn service_attached_ctrl_alt_del_dispatch_and_service_mode_badge() {
     ));
 }
 
+#[cfg(feature = "host-runtime")]
 #[test]
 fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     use miopunch_native_probe::windows_service::AgentBridgeHub;
@@ -3712,10 +3824,8 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         .block_on(hub.connect_control_duplex(5101, 1, service_shutdown.clone()))
         .expect("connect companion #1");
 
-    let temp_dir = std::env::temp_dir().join(format!(
-        "miocube-nsh-service-test-{}",
-        std::process::id()
-    ));
+    let temp_dir =
+        std::env::temp_dir().join(format!("miocube-nsh-service-test-{}", std::process::id()));
     let worker_1 = Worker::start_with_service_control_for_test(
         temp_dir.clone(),
         "MioCubeServiceTest".into(),
@@ -3757,7 +3867,9 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     // Toggle stream host via Companion UI #1 and confirm state persisted in background service.
     worker_1
         .sender
-        .send(Action::DesktopStream(desktop_stream::Action::HostEnabled(true)))
+        .send(Action::DesktopStream(desktop_stream::Action::HostEnabled(
+            true,
+        )))
         .expect("send HostEnabled");
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while !backend.host_enabled.load(Ordering::Acquire) {
@@ -3825,7 +3937,8 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         .expect("quit timeout")
         .expect("quit oneshot");
     assert_eq!(quit_res, Ok(()));
-    let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), server_task_1).await });
+    let _ =
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), server_task_1).await });
 
     assert!(
         !service_shutdown.is_cancelled(),
@@ -3875,5 +3988,20 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         .expect("send Quit #2");
     let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), quit2_rx).await });
     service_shutdown.cancel();
-    let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), server_task_2).await });
+    let _ =
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), server_task_2).await });
+}
+
+#[test]
+fn qr_invitation_round_trips_into_a_normalized_join_link() {
+    let link = "miocube-onboarding://invite/example";
+    let (size, pixels) = code_pixels(link).unwrap();
+    let gray: Vec<_> = pixels.chunks_exact(4).map(|rgba| rgba[0]).collect();
+    let decoded = decode_qr(size as usize, size as usize, &gray).unwrap();
+    assert_eq!(decoded, link);
+    let normalized = normalize_link(&decoded);
+    assert_eq!(normalized, "miopunch://invite/example");
+    assert!(valid_link(&normalized));
+    assert!(valid_link(&normalize_link("miopunch://pair/example")));
+    assert!(!valid_link("https://example.com/"));
 }

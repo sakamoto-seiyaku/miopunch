@@ -1219,7 +1219,7 @@ impl ManagementStore {
                     .bind(&id)
                     .execute(&mut *tx)
                     .await?;
-                    management_orderer::retire(&mut tx, &id).await?;
+                    management_orderer::quarantine_dependents(&mut tx).await?;
                     tx.commit().await?;
                     continue;
                 }
@@ -1395,7 +1395,7 @@ impl ManagementStore {
     pub(crate) async fn unapplied_records(
         &self,
     ) -> Result<crate::service_protocol::ManagementRecords, StoreError> {
-        let rows=sqlx::query("SELECT header,body FROM management_records WHERE applied_order IS NULL ORDER BY arrival").fetch_all(&self.pool).await?;
+        let rows=sqlx::query("SELECT header,body FROM management_records WHERE applied_order IS NULL AND rejected_reason IS NULL ORDER BY arrival").fetch_all(&self.pool).await?;
         rows.into_iter()
             .map(|row| Ok((row.try_get("header")?, row.try_get("body")?)))
             .collect()
@@ -1502,9 +1502,11 @@ mod tests {
             .ingest(&ManagementRecord::new(unauthorized.encode(), None))
             .await
             .unwrap();
+        assert_eq!(store.unapplied_records().await.unwrap().len(), 1);
         assert_eq!(store.apply_ready().await.unwrap(), 0);
         assert!(store.authorization().header_by_hash(rejected).is_none());
         assert!(store.get_record(rejected).await.unwrap().is_none());
+        assert!(store.unapplied_records().await.unwrap().is_empty());
         assert_eq!(
             store.applied_ids().await.unwrap(),
             std::collections::BTreeSet::from([id])
@@ -1516,7 +1518,50 @@ mod tests {
         assert_eq!(projected, original);
         assert_eq!(projected.verified_header().unwrap().hash(), id);
         assert!(recovered.authorization().header_by_hash(rejected).is_none());
+        assert!(recovered.unapplied_records().await.unwrap().is_empty());
         recovered.close().await;
+    }
+
+    #[tokio::test]
+    async fn admission_material_must_match_current_generation_and_secret() {
+        let root = SigningKey::generate();
+        let admin = SigningKey::generate();
+        let (anchor, _) = genesis(&root, &admin);
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = ManagementStore::open(&directory.path().join("management.sqlite"), anchor)
+            .await
+            .unwrap();
+        let scope = AdmissionScope::new(*anchor.root.as_bytes(), 3);
+        let secret = AdmissionSecret::generate();
+        let fingerprint = secret.fingerprint(&scope);
+        assert!(
+            !store
+                .current_admission_matches(&scope, &fingerprint)
+                .await
+                .unwrap()
+        );
+        store.set_current_admission(&scope, &secret).await.unwrap();
+        assert!(
+            store
+                .current_admission_matches(&scope, &fingerprint)
+                .await
+                .unwrap()
+        );
+        let stale_scope = AdmissionScope::new(*anchor.root.as_bytes(), 2);
+        assert!(
+            !store
+                .current_admission_matches(&stale_scope, &secret.fingerprint(&stale_scope))
+                .await
+                .unwrap()
+        );
+        let other_secret = AdmissionSecret::generate();
+        assert!(
+            !store
+                .current_admission_matches(&scope, &other_secret.fingerprint(&scope))
+                .await
+                .unwrap()
+        );
+        store.close().await;
     }
 
     /// Pause the real SQLx worker inside SQLite COMMIT. The async caller is
@@ -1712,10 +1757,17 @@ mod tests {
         assert!(store.nodes().is_empty());
         assert!(store.authorization().headers().is_empty());
         assert!(store.applied_records().await.unwrap().is_empty());
-        sqlx::query("DROP TRIGGER reject_view").execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER reject_view")
+            .execute(&store.pool)
+            .await
+            .unwrap();
         assert_eq!(store.apply_ready().await.unwrap(), 1);
         assert_eq!(store.applied_count(), 1);
-        assert!(store.nodes().contains(&(admin.verifying_key(), Access::manage())));
+        assert!(
+            store
+                .nodes()
+                .contains(&(admin.verifying_key(), Access::manage()))
+        );
         store.close().await;
         let reopened = ManagementStore::open(&path, anchor).await.unwrap();
         assert_eq!(reopened.applied_count(), 1);
@@ -1818,7 +1870,11 @@ mod tests {
             "pending receipt deletion must roll back when stage cleanup fails"
         );
         assert!(
-            store.admission_history_checkpoint().await.unwrap().is_some(),
+            store
+                .admission_history_checkpoint()
+                .await
+                .unwrap()
+                .is_some(),
             "in-memory staged checkpoint must remain intact on failed settlement"
         );
 
@@ -1828,16 +1884,21 @@ mod tests {
             .unwrap();
         store.settle_admission_receipt(receipt).await.unwrap();
         assert!(store.pending_admission_receipts().await.unwrap().is_empty());
-        assert!(store.admission_history_checkpoint().await.unwrap().is_none());
+        assert!(
+            store
+                .admission_history_checkpoint()
+                .await
+                .unwrap()
+                .is_none()
+        );
         let staged_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM admission_history_stage")
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        let orig_rows: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM admission_history_originals")
-                .fetch_one(&store.pool)
-                .await
-                .unwrap();
+        let orig_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM admission_history_originals")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
         assert_eq!(staged_rows, 0);
         assert_eq!(orig_rows, 0);
         store.close().await;

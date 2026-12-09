@@ -315,7 +315,8 @@ pub(crate) struct PathStateReceiver {
 impl PathStateReceiver {
     /// Returns a snapshot of the currently-open paths, tied to `conn`.
     pub(crate) fn get<'a>(&self, conn: &'a noq::Connection) -> PathList<'a> {
-        PathList::new(self.shared.state.lock().expect("poisoned").clone(), conn)
+        let snapshot = self.shared.state.lock().expect("poisoned").clone();
+        PathList::new(snapshot, conn)
     }
 
     pub(crate) fn has_open_custom_path(&self, conn: &noq::Connection, transport_id: u64) -> bool {
@@ -716,10 +717,8 @@ impl<'conn> PathListStream<'conn> {
     /// Re-arms [`Self::notified`], then returns the current state.
     fn current(&mut self) -> PathList<'conn> {
         self.notified.set(self.shared.notify.notified());
-        PathList {
-            snapshot: self.shared.state.lock().expect("poisoned").clone(),
-            conn: self.conn,
-        }
+        let snapshot = self.shared.state.lock().expect("poisoned").clone();
+        PathList::new(snapshot, self.conn)
     }
 }
 

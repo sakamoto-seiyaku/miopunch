@@ -7,7 +7,7 @@ use iroh::endpoint::{
     nat_execution::{self, PhaseEvent, PhaseRun},
 };
 use std::{
-    io,
+    io::{self, Write},
     sync::{Arc, Mutex},
 };
 
@@ -26,16 +26,21 @@ pub(crate) struct TraceSummary {
 }
 impl Drop for TraceSummary {
     fn drop(&mut self) {
-        let trace = self.trace.lock().expect("NAT execution trace");
-        self.log.event(
-            "punch-packets",
-            "finished",
-            serde_json::json!({
-                "round":self.round, "probes":trace.probes, "responses":trace.responses,
-                "sendErrors":trace.send_errors, "rejectedReceipts":trace.rejected_receipts,
-            }),
-        );
-        println!(
+        let trace = self.trace.lock().unwrap_or_else(|error| error.into_inner());
+        // The shared diagnostic sink may already be poisoned during an unwind.
+        // A best-effort report must not interrupt destruction of the attempt.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.log.event(
+                "punch-packets",
+                "finished",
+                serde_json::json!({
+                    "round":self.round, "probes":trace.probes, "responses":trace.responses,
+                    "sendErrors":trace.send_errors, "rejectedReceipts":trace.rejected_receipts,
+                }),
+            );
+        }));
+        let _ = writeln!(
+            std::io::stderr(),
             "LEGACY_TRACE round={} stable_id={} probes={} responses={} ttl_degraded={} random_iterations={} random_draws={} random_skipped={} listener_attempted={} listener_bound={} listener_failed={} send_attempts={} send_errors={} send_aborted={} rejected_receipts={}",
             self.round,
             self.connection_id,
@@ -121,9 +126,28 @@ pub(crate) async fn run_with_trace(
 mod legacy_scheduler_tests {
     //! Observable legacy phase planning and real scheduler behavior.
     use crate::{
+        connection_coordinator::{AttemptRole, connection_diagnostic::AttemptLog},
         nat_scheduler::{PhasePlan, RandomPortSampler},
         nat_selector::{Behavior, Role},
     };
+
+    #[test]
+    fn trace_summary_recovers_a_poisoned_trace_on_drop() {
+        let trace = std::sync::Arc::new(std::sync::Mutex::new(super::ExecutionTrace::default()));
+        let poisoned = trace.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison test trace");
+        })
+        .join();
+        let summary = super::TraceSummary {
+            trace,
+            round: "test".into(),
+            connection_id: 1,
+            log: AttemptLog::new(AttemptRole::Initiator, "test"),
+        };
+        assert!(std::panic::catch_unwind(|| drop(summary)).is_ok());
+    }
     fn behavior(role: Role, radius: u16) -> Behavior {
         Behavior {
             role,

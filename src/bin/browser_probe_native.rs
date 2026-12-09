@@ -1,10 +1,19 @@
-use std::{error::Error, net::SocketAddr, str::FromStr};
+use std::{error::Error, io::Write, net::SocketAddr, str::FromStr, time::Duration};
 
 use iroh::{Endpoint, RelayMode, endpoint::presets};
 use iroh_base::RelayUrl;
 use iroh_relay::server::{RelayConfig, RelayUrls, Server, ServerConfig};
 
 const ALPN: &[u8] = b"miopunch/browser-probe/1";
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn validate_request(request: &[u8]) -> Result<(), &'static str> {
+    if request == b"PING" {
+        Ok(())
+    } else {
+        Err("unexpected request")
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -59,22 +68,51 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     incoming = endpoint.accept() => incoming.ok_or("endpoint closed")?,
                     _ = tokio::signal::ctrl_c() => break,
                 };
-                let connection = incoming.await?;
-                let (mut send, mut recv) = connection.accept_bi().await?;
-                let request = recv.read_to_end(64).await?;
-                if request != b"PING" {
-                    return Err("unexpected request".into());
+                let result = tokio::select! {
+                    result = tokio::time::timeout(CONNECTION_TIMEOUT, async {
+                        let connection = incoming.await?;
+                        let result: Result<(), Box<dyn Error>> = async {
+                            let (mut send, mut recv) = connection.accept_bi().await?;
+                            let request = recv.read_to_end(64).await?;
+                            validate_request(&request)?;
+                            send.write_all(b"PONG").await?;
+                            send.finish()?;
+                            connection.closed().await;
+                            Ok(())
+                        }.await;
+                        if result.is_err() {
+                            connection.close(0u32.into(), b"probe ended");
+                        }
+                        result
+                    }) => result,
+                    result = tokio::signal::ctrl_c() => {
+                        result?;
+                        break;
+                    }
+                };
+                match result {
+                    Ok(Ok(())) => println!("PONG"),
+                    Ok(Err(error)) => { let _ = writeln!(std::io::stderr(), "probe connection: {error}"); }
+                    Err(_) => { let _ = writeln!(std::io::stderr(), "probe connection timed out"); }
                 }
-                send.write_all(b"PONG").await?;
-                send.finish()?;
-                connection.closed().await;
-                println!("PONG");
             }
             endpoint.close().await;
         }
         _ => return Err("usage: browser-probe-native relay <port> | relay-tls <certificate-output> | relay-tls-files <certificate-der> <key-pkcs8-der> | serve <relay-url>".into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_accepts_only_ping() {
+        assert!(validate_request(b"PING").is_ok());
+        assert!(validate_request(b"PONG").is_err());
+        assert!(validate_request(b"").is_err());
+    }
 }
 
 // Test fixtures keep the trust root and signing keys in their owned temp directory.

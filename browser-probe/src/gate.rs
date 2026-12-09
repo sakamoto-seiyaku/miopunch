@@ -245,9 +245,17 @@ impl BrowserGate {
     pub(super) fn refresh(&self) {
         let current = {
             let gate = self.0.lock().unwrap();
-            gate.saved.clone().zip(gate.installed_raw.clone()).map(|(saved, version)| {
-                (saved, version, gate.other_state_bytes, gate.version_is_snapshot)
-            })
+            gate.saved
+                .clone()
+                .zip(gate.installed_raw.clone())
+                .map(|(saved, version)| {
+                    (
+                        saved,
+                        version,
+                        gate.other_state_bytes,
+                        gate.version_is_snapshot,
+                    )
+                })
         };
         if let Some((saved, version, bytes, snapshot)) = current {
             self.install_version(&saved, version, bytes, snapshot);
@@ -264,7 +272,13 @@ impl BrowserGate {
         self.install_version(saved, encoded, other_state_bytes, true);
     }
 
-    fn install_version(&self, saved: &SavedNode, encoded: Arc<str>, other_state_bytes: usize, version_is_snapshot: bool) {
+    fn install_version(
+        &self,
+        saved: &SavedNode,
+        encoded: Arc<str>,
+        other_state_bytes: usize,
+        version_is_snapshot: bool,
+    ) {
         let mut gate = self.0.lock().unwrap();
         gate.other_state_bytes = other_state_bytes;
         gate.version_is_snapshot = version_is_snapshot;
@@ -291,9 +305,10 @@ impl BrowserGate {
             }
         }
         gate.installed_raw = Some(encoded);
-        let credential_changed = network_changed || gate.saved.as_ref().is_some_and(|previous| {
-            previous.generation != saved.generation || previous.secret != saved.secret
-        });
+        let credential_changed = network_changed
+            || gate.saved.as_ref().is_some_and(|previous| {
+                previous.generation != saved.generation || previous.secret != saved.secret
+            });
         #[cfg(feature = "rtc-probe")]
         {
             let mut qualifications = std::mem::take(&mut gate.rtc_qualifications);
@@ -341,7 +356,8 @@ impl BrowserGate {
             if connection.close_reason().is_some() {
                 return false;
             }
-            if network_changed || !Self::permits(saved, connection.remote_id(), connection.alpn())
+            if network_changed
+                || !Self::permits(saved, connection.remote_id(), connection.alpn())
                 || (credential_changed && credential_bound_control(connection.alpn()))
             {
                 connection.close(0u32.into(), b"membership revoked");
@@ -349,13 +365,14 @@ impl BrowserGate {
             }
             true
         });
-        gate.service_streams.retain(|scope| scope.refresh(saved, network_changed));
+        gate.service_streams
+            .retain(|scope| scope.refresh(saved, network_changed));
         let mut sessions = std::mem::take(&mut gate.control_sessions);
         sessions.retain(|stable, session| {
-            let allowed = !network_changed && session.permitted(saved)
-                && (session.alpn != ADMISSION_ROTATION_ALPN || Self::proved_id_current(
-                    &gate, saved, *stable, session.peer, &session.alpn,
-                ))
+            let allowed = !network_changed
+                && session.permitted(saved)
+                && (session.alpn != ADMISSION_ROTATION_ALPN
+                    || Self::proved_id_current(&gate, saved, *stable, session.peer, &session.alpn))
                 && !(credential_changed && credential_bound_control(&session.alpn));
             if !allowed {
                 session.connection.close(0u32.into(), b"membership revoked");
@@ -370,7 +387,12 @@ impl BrowserGate {
             gate.changes.publish();
         }
     }
-    fn control_permitted(saved: &SavedNode, peer: iroh_base::EndpointId, alpn: &[u8], client: bool) -> bool {
+    fn control_permitted(
+        saved: &SavedNode,
+        peer: iroh_base::EndpointId,
+        alpn: &[u8],
+        client: bool,
+    ) -> bool {
         if matches!(alpn, ADMISSION_ROTATION_ALPN | ROTATION_DELIVERY_ALPN) {
             return saved.rotation_contact(peer, alpn, client);
         }
@@ -389,11 +411,19 @@ impl BrowserGate {
         Self::permits(saved, peer, alpn)
     }
 
-    fn removal_contact_allowed(saved: &SavedNode, peer: iroh_base::EndpointId, client: bool) -> bool {
+    fn removal_contact_allowed(
+        saved: &SavedNode,
+        peer: iroh_base::EndpointId,
+        client: bool,
+    ) -> bool {
         saved.stage() == "Complete"
             && saved.management_view().ok().flatten().is_some_and(|auth| {
                 VerifyingKey::from_bytes(peer.as_bytes()).is_ok_and(|peer| {
-                    if client { !auth.known_removed(peer) } else { auth.known_removed(peer) }
+                    if client {
+                        !auth.known_removed(peer)
+                    } else {
+                        auth.known_removed(peer)
+                    }
                 })
             })
     }
@@ -422,9 +452,12 @@ impl BrowserGate {
             return true;
         }
         if alpn == DEPARTURE_ALPN {
-            return saved.stage() == "Removed" && saved.management_view().ok().flatten().is_some_and(|auth| {
-                auth.nodes().iter().any(|(id, _)| id.as_bytes() == target.as_bytes())
-            });
+            return saved.stage() == "Removed"
+                && saved.management_view().ok().flatten().is_some_and(|auth| {
+                    auth.nodes()
+                        .iter()
+                        .any(|(id, _)| id.as_bytes() == target.as_bytes())
+                });
         }
         if alpn == REMOVAL_ALPN {
             return Self::removal_contact_allowed(saved, target, true);
@@ -533,9 +566,7 @@ impl BrowserGate {
                     auth.nodes().contains(&(saved.identity(), Access::manage()))
                 })
         };
-        if !is_request_alpn(connection.alpn())
-            || connection.close_reason().is_some()
-            || !permitted
+        if !is_request_alpn(connection.alpn()) || connection.close_reason().is_some() || !permitted
         {
             return Err(rejected());
         }
@@ -661,7 +692,10 @@ impl BrowserGate {
         };
         let home = connection.home_relay_status().get();
         let mut gate = self.0.lock().unwrap();
-        let allowed = gate.saved.as_ref().map(|saved| Self::permitted_relay_origins(saved));
+        let allowed = gate
+            .saved
+            .as_ref()
+            .map(|saved| Self::permitted_relay_origins(saved));
         let gate_snapshot_valid = gate
             .saved
             .as_ref()
@@ -725,7 +759,11 @@ impl BrowserGate {
         &self,
         connection: &ControlHandle,
         log: crate::connection_coordinator::connection_diagnostic::AttemptLog,
-    ) -> std::io::Result<serde_json::Value> {
+    ) -> std::io::Result<(
+        iroh::endpoint::PathId,
+        iroh::TransportAddr,
+        serde_json::Value,
+    )> {
         use crate::member_path_protocol::RelayValidation;
         let mut local_candidate_count: Option<usize> = None;
         let mut remote_candidate_count: Option<usize> = None;
@@ -797,19 +835,21 @@ impl BrowserGate {
                         let mut details=relay_probe_debug_details(connection,Some(&path.id().to_string()),started.elapsed().as_millis(),None,started_utc_ms);
                         details["freshProbeIssued"]=serde_json::json!(true);details["probeWatermark"]=serde_json::json!(probe.watermark());details["storageGateCheckPassed"]=serde_json::json!(storage_gate_checked);
                         self.remember_relay_check(connection, "probe-start", details);
-                        fresh = Some((path.id().to_string(), probe, started.elapsed().as_millis()));
+                        fresh = Some((path.id(), probe, started.elapsed().as_millis()));
                     }
                     let (path_id, probe, probe_started) = fresh.as_ref().unwrap();
-                    if path.id().to_string() != *path_id { return Err(std::io::Error::other("relay probe path changed")); }
+                    if path.id() != *path_id { return Err(std::io::Error::other("relay probe path changed")); }
                     if probe.is_acknowledged().map_err(std::io::Error::other)? {
-                        let mut details=relay_probe_debug_details(connection,Some(path_id),started.elapsed().as_millis(),None,started_utc_ms);
+                        let mut details=relay_probe_debug_details(connection,Some(&path_id.to_string()),started.elapsed().as_millis(),None,started_utc_ms);
                         details["freshAck"]=serde_json::json!(true);details["probeWatermark"]=serde_json::json!(probe.watermark());details["storageGateCheckPassed"]=serde_json::json!(storage_gate_checked);
                         self.remember_relay_check(connection, "probe-ack", details);
-                        return Ok(serde_json::json!({"pathId":path_id,"freshProbeStartedMs":probe_started,"freshAckMs":started.elapsed().as_millis(),"probeWatermark":probe.watermark(),"freshAck":true}));
+                        let report = serde_json::json!({"pathId":path_id.to_string(),"freshProbeStartedMs":probe_started,"freshAckMs":started.elapsed().as_millis(),"probeWatermark":probe.watermark(),"freshAck":true});
+                        return Ok((*path_id, path.remote_addr().clone(), report));
                     }
                 }
                 if samples.get(sampled).is_some_and(|seconds| started.elapsed()>=Duration::from_secs(*seconds)) {
-                    let mut details=relay_probe_debug_details(connection,fresh.as_ref().map(|(path_id,_,_)|path_id.as_str()),started.elapsed().as_millis(),None,started_utc_ms);
+                    let probe_path = fresh.as_ref().map(|(path_id, _, _)| path_id.to_string());
+                    let mut details=relay_probe_debug_details(connection,probe_path.as_deref(),started.elapsed().as_millis(),None,started_utc_ms);
                     details["storageGateCheckPassed"]=serde_json::json!(storage_gate_checked);
                     if let Some((_,probe,_))=fresh.as_ref() {details["probeWatermark"]=serde_json::json!(probe.watermark());details["freshAck"]=serde_json::json!(probe.is_acknowledged().ok());}
                     self.remember_relay_check(connection, "probe-progress", details);sampled+=1;
@@ -821,7 +861,7 @@ impl BrowserGate {
             phase.finish("failed");
         }
         self.remember_relay_check(connection, "validation-end", serde_json::json!({"validationOk":validation.is_ok(),"errorKind":validation.as_ref().err().map(|error|format!("{:?}",error.kind())),"storageGateCheckPassed":storage_gate_checked}));
-        let observation = validation.as_ref().ok().cloned();
+        let validated = validation.as_ref().ok().cloned();
         let continuity = exchange.finish(connection, validation.map(|_| ())).await?;
         storage_gate_checked = false;
         let current = check().await?;
@@ -832,11 +872,13 @@ impl BrowserGate {
                 "browser relay resources changed before release",
             ));
         }
-        Ok(
+        let (path_id, route, observation) = validated.ok_or_else(|| ControlFailure::DataPathUnavailable.into_io())?;
+        Ok((
+            path_id, route,
             serde_json::json!({"kind":"relay","capabilitiesVersion":1,"privateStreamId":stream_id,
             "memberStableId":connection.stable_id(),"stableUnchanged":continuity.stable_unchanged,"bindingUnchanged":continuity.binding_unchanged,"validatedRelay":observation,
             "relayFramesAfterConfirmation":connection.paths().iter().filter(|path|path.is_relay()).map(|path|serde_json::json!({"pathId":path.id().to_string(),"selected":path.is_selected(),"streamSent":path.stats().frame_tx.stream,"streamReceived":path.stats().frame_rx.stream})).collect::<Vec<_>>()}),
-        )
+        ))
         }.await;
         self.remember_relay_check(connection, "finish", serde_json::json!({"localCandidateCount":local_candidate_count,"remoteCandidateCount":remote_candidate_count,"mutuallyAllowedCount":mutually_allowed_count,"storageGateCheckPassed":storage_gate_checked,"finishOk":work.is_ok(),"errorKind":work.as_ref().err().map(|error|format!("{:?}",error.kind()))}));
         work
@@ -850,12 +892,15 @@ impl BrowserGate {
         match address {
             iroh::TransportAddr::Relay(url) => origin(url.as_str())
                 .is_ok_and(|value| Self::permitted_relay_origins(saved).contains(&value)),
-            iroh::TransportAddr::Custom(address) => gate
-                .member_relay
-                .as_ref()
-                .is_some_and(|relay| relay.permits_address(address))
-                || gate.member_data.as_ref()
-                    .is_some_and(|transport| transport.permits_address(address)),
+            iroh::TransportAddr::Custom(address) => {
+                gate.member_relay
+                    .as_ref()
+                    .is_some_and(|relay| relay.permits_address(address))
+                    || gate
+                        .member_data
+                        .as_ref()
+                        .is_some_and(|transport| transport.permits_address(address))
+            }
             _ => false,
         }
     }
@@ -915,10 +960,12 @@ impl BrowserGate {
         if alpn == ADMISSION_ROTATION_ALPN {
             return saved.rotation_contact(peer, alpn, false)
                 && gate.proofs.iter().any(|proof| {
-                    saved.rotation_credential(proof.scope().secret_generation()).is_some_and(|(scope, secret)| {
-                        proof.applies_to_id(stable, &scope)
-                            && proof.credential_fingerprint() == &secret.fingerprint(&scope)
-                    })
+                    saved
+                        .rotation_credential(proof.scope().secret_generation())
+                        .is_some_and(|(scope, secret)| {
+                            proof.applies_to_id(stable, &scope)
+                                && proof.credential_fingerprint() == &secret.fingerprint(&scope)
+                        })
                 });
         }
         let (Ok(invitation), Some(secret)) = (saved.invitation(), saved.secret) else {
@@ -1080,9 +1127,7 @@ impl crate::connection_coordinator::MemberPathAdapter<ControlHandle> for Browser
         {
             self.rtc_qualification(connection)
                 .map(|(_, revision, _)| revision)
-                .map_err(|_| {
-                    ControlFailure::IdentityOrAdmissionRejected.into_io()
-                })
+                .map_err(|_| ControlFailure::IdentityOrAdmissionRejected.into_io())
         }
         #[cfg(not(feature = "rtc-probe"))]
         {
@@ -1176,21 +1221,12 @@ impl crate::connection_coordinator::MemberPathAdapter<ControlHandle> for Browser
                     }))
                 }
                 PathPlan::Relay => {
-                    let mut report = self.prepare_relay(connection, attempt.log).await?;
-                    report["capabilitiesVersion"] = serde_json::json!(1);
+                    let (path_id, route, _report) =
+                        self.prepare_relay(connection, attempt.log).await?;
                     #[cfg(feature = "rtc-probe")]
-                    self.remember_bootstrap(connection, report);
-                    let paths = connection.paths();
-                    let path = paths
-                        .iter()
-                        .filter(|path| path.is_relay())
-                        .max_by_key(|path| path.is_selected())
-                        .ok_or_else(|| ControlFailure::DataPathUnavailable.into_io())?;
-                    Ok(PreparedPath::candidate(
-                        connection,
-                        path.remote_addr().clone(),
-                        || Ok(()),
-                    ))
+                    self.remember_bootstrap(connection, _report);
+                    Ok(PreparedPath::candidate(connection, route, || Ok(()))
+                        .with_exact_path_id(path_id.to_string()))
                 }
                 _ => {
                     let _ = attempt;
@@ -1216,12 +1252,17 @@ impl crate::connection_coordinator::MemberPathAdapter<ControlHandle> for Browser
             match plan {
                 #[cfg(feature = "rtc-probe")]
                 crate::connection_coordinator::PathPlan::Rtc => {
-                    let saved = self.qualified_snapshot(original).await.map_err(|_| {
-                        ControlFailure::IdentityOrAdmissionRejected.into_io()
-                    })?;
-                    let transport = self.0.lock().unwrap().rtc.clone().ok_or_else(|| {
-                        ControlFailure::DataPathUnavailable.into_io()
-                    })?;
+                    let saved = self
+                        .qualified_snapshot(original)
+                        .await
+                        .map_err(|_| ControlFailure::IdentityOrAdmissionRejected.into_io())?;
+                    let transport = self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .rtc
+                        .clone()
+                        .ok_or_else(|| ControlFailure::DataPathUnavailable.into_io())?;
                     rtc_member::bootstrap_control_active(
                         original, control, self, &saved, &transport, attempt,
                     )
@@ -1259,11 +1300,15 @@ impl EndpointHooks for BrowserBeforeConnect {
         alpn: &[u8],
         context: Option<&(dyn std::any::Any + Send + Sync)>,
     ) -> BeforeConnectOutcome {
-        if let Some(context) = context.and_then(|value| value.downcast_ref::<migration::WireScope>()) {
+        if let Some(context) =
+            context.and_then(|value| value.downcast_ref::<migration::WireScope>())
+        {
             if !context.matches(target.id, alpn) {
                 return BeforeConnectOutcome::Reject;
             }
-            return BrowserBeforeConnect(context.gate.clone()).before_connect(target, alpn).await;
+            return BrowserBeforeConnect(context.gate.clone())
+                .before_connect(target, alpn)
+                .await;
         }
         self.before_connect(target, alpn).await
     }
@@ -1276,7 +1321,12 @@ impl BrowserGate {
         let saved = self.0.lock().unwrap().saved.clone();
 
         let Some(saved) = saved.filter(|saved| {
-            Self::control_permitted(saved, connection.remote_id(), connection.alpn(), connection.side().is_client())
+            Self::control_permitted(
+                saved,
+                connection.remote_id(),
+                connection.alpn(),
+                connection.side().is_client(),
+            )
         }) else {
             return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
         };
@@ -1301,7 +1351,8 @@ impl BrowserGate {
         {
             let generation = if connection.alpn() == ADMISSION_ROTATION_ALPN {
                 crate::admission_rotation_wire::negotiate_generation(connection, saved.generation)
-                    .await.map_err(|_| ControlFailure::IdentityOrAdmissionRejected.into_io())?
+                    .await
+                    .map_err(|_| ControlFailure::IdentityOrAdmissionRejected.into_io())?
             } else {
                 saved.generation
             };
@@ -1369,9 +1420,15 @@ impl BrowserGate {
         if let Some(proof) = proof {
             let mut gate = self.0.lock().unwrap();
             if !gate.saved.as_ref().is_some_and(|current| {
-                Self::control_permitted(current, connection.remote_id(), connection.alpn(), connection.side().is_client())
-                    && (connection.alpn() == ADMISSION_ROTATION_ALPN || current.generation == saved.generation)
-                    && current.rotation_credential(proof.scope().secret_generation())
+                Self::control_permitted(
+                    current,
+                    connection.remote_id(),
+                    connection.alpn(),
+                    connection.side().is_client(),
+                ) && (connection.alpn() == ADMISSION_ROTATION_ALPN
+                    || current.generation == saved.generation)
+                    && current
+                        .rotation_credential(proof.scope().secret_generation())
                         .is_some_and(|(scope, secret)| {
                             proof.applies_to(connection, &scope)
                                 && proof.credential_fingerprint() == &secret.fingerprint(&scope)
@@ -1446,41 +1503,51 @@ impl BrowserGate {
             let prepared =
                 crate::connection_coordinator::prepare_control_session(None, &handle, self).await?;
             let gate = self.clone();
-            prepared.into_outcome(connection, || {
-                let mut ids = Vec::new();
-                let state = self.0.lock().unwrap();
-                if state
-                    .member_data
-                    .as_ref()
-                    .is_some_and(|data| data.permitted())
-                {
-                    ids.push(crate::member_data::DATA_TRANSPORT_ID);
-                }
-                #[cfg(feature = "rtc-probe")]
-                if state.rtc.as_ref().is_some_and(|rtc| rtc.resource_allowed()) {
-                    ids.push(crate::rtc_transport::TRANSPORT_ID);
-                }
-                ids
-            }, |prepared| {
-                iroh::endpoint::ControlConfirmation::with_control(move |control| {
-                    Box::pin(send_wrapper::SendWrapper::new(async move {
-                        let result = prepared.confirm(&control.control_handle(), &gate).await;
-                        if tracks_request_diagnostics(control.alpn()) {
-                            if let Some(report) = gate.0.lock().unwrap().request_handshake.as_mut() {
-                                report["confirmation_elapsed_ms"] =
-                                    serde_json::json!(started.elapsed().as_millis());
-                                report["stage"] = serde_json::json!(if result.is_ok() {
-                                    "restricted-A"
-                                } else {
-                                    "unified-request-confirmation-failed"
-                                });
-                                report["stats"] = serde_json::json!(format!("{:?}", control.stats()));
-                            }
+            prepared
+                .into_outcome(
+                    connection,
+                    || {
+                        let mut ids = Vec::new();
+                        let state = self.0.lock().unwrap();
+                        if state
+                            .member_data
+                            .as_ref()
+                            .is_some_and(|data| data.permitted())
+                        {
+                            ids.push(crate::member_data::DATA_TRANSPORT_ID);
                         }
-                        result
-                    }))
-                })
-            }).await
+                        #[cfg(feature = "rtc-probe")]
+                        if state.rtc.as_ref().is_some_and(|rtc| rtc.resource_allowed()) {
+                            ids.push(crate::rtc_transport::TRANSPORT_ID);
+                        }
+                        ids
+                    },
+                    |prepared| {
+                        iroh::endpoint::ControlConfirmation::with_control(move |control| {
+                            Box::pin(send_wrapper::SendWrapper::new(async move {
+                                let result =
+                                    prepared.confirm(&control.control_handle(), &gate).await;
+                                if tracks_request_diagnostics(control.alpn()) {
+                                    if let Some(report) =
+                                        gate.0.lock().unwrap().request_handshake.as_mut()
+                                    {
+                                        report["confirmation_elapsed_ms"] =
+                                            serde_json::json!(started.elapsed().as_millis());
+                                        report["stage"] = serde_json::json!(if result.is_ok() {
+                                            "restricted-A"
+                                        } else {
+                                            "unified-request-confirmation-failed"
+                                        });
+                                        report["stats"] =
+                                            serde_json::json!(format!("{:?}", control.stats()));
+                                    }
+                                }
+                                result
+                            }))
+                        })
+                    },
+                )
+                .await
         })
         .await
     }
@@ -1492,7 +1559,9 @@ impl iroh::endpoint::EndpointAdmission for BrowserGate {
         connection: &iroh::endpoint::ControlConnection,
     ) -> std::io::Result<iroh::endpoint::AdmissionOutcome> {
         let gate = if let Some(scope) = connection.application_context::<migration::WireScope>() {
-            if !connection.side().is_client() || !scope.matches(connection.remote_id(), connection.alpn()) {
+            if !connection.side().is_client()
+                || !scope.matches(connection.remote_id(), connection.alpn())
+            {
                 return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
             }
             &scope.gate
@@ -1506,7 +1575,8 @@ impl iroh::endpoint::EndpointAdmission for BrowserGate {
         if connection.alpn() == crate::invitation_pairing::PAIRING_ALPN {
             return self.pairing_permitted(connection);
         }
-        let gate = connection.application_context::<migration::WireScope>()
+        let gate = connection
+            .application_context::<migration::WireScope>()
             .map_or(self, |scope| &scope.gate);
         let state = gate.0.lock().unwrap();
         let Some(saved) = state.saved.as_ref() else {
@@ -1524,7 +1594,10 @@ impl iroh::endpoint::EndpointAdmission for BrowserGate {
             })
     }
     fn business_released(&self, connection: &Connection) {
-        if connection.application_context::<migration::WireScope>().is_some() {
+        if connection
+            .application_context::<migration::WireScope>()
+            .is_some()
+        {
             // The caller owns the only provisional data connection.
             return;
         }
@@ -1532,12 +1605,14 @@ impl iroh::endpoint::EndpointAdmission for BrowserGate {
         state.connections.retain(|weak| weak.is_open());
         state.connections.push(connection.weak_handle());
         drop(state);
-        if matches!(connection.alpn(), BUSINESS_ALPN | member_services::FUSED_MEMBER_ALPN) {
+        if matches!(
+            connection.alpn(),
+            BUSINESS_ALPN | member_services::FUSED_MEMBER_ALPN
+        ) {
             self.maintenance().register(connection);
         }
     }
 }
-
 
 #[path = "node_state.rs"]
 mod node_state;
@@ -1598,10 +1673,11 @@ impl iroh::endpoint::MemberFusionAdmission for BrowserGate {
     fn custom_data_transports(&self) -> Vec<u64> {
         let state = self.0.lock().unwrap();
         let mut transports = Vec::new();
-        if state.member_relay.is_some() || state
-            .member_data
-            .as_ref()
-            .is_some_and(|data| data.permitted())
+        if state.member_relay.is_some()
+            || state
+                .member_data
+                .as_ref()
+                .is_some_and(|data| data.permitted())
         {
             transports.push(crate::member_data::DATA_TRANSPORT_ID);
         }
@@ -1613,7 +1689,11 @@ impl iroh::endpoint::MemberFusionAdmission for BrowserGate {
     }
     fn permits_restricted_contact(&self, address: &iroh_base::CustomAddr) -> bool {
         let state = self.0.lock().unwrap();
-        let Some(resources) = state.saved.as_ref().and_then(|saved| saved.resources.as_ref()) else {
+        let Some(resources) = state
+            .saved
+            .as_ref()
+            .and_then(|saved| saved.resources.as_ref())
+        else {
             return false;
         };
         resources.mqtt.iter().any(|facility| {
@@ -1623,9 +1703,10 @@ impl iroh::endpoint::MemberFusionAdmission for BrowserGate {
                 })
         }) || resources.irc.iter().any(|entry| {
             entry.facility.check_allowed(&resources.disabled).is_ok()
-                && entry.facility.service_tag().is_ok_and(|tag| {
-                    crate::irc_datagram::route_from_addr(address, tag).is_ok()
-                })
+                && entry
+                    .facility
+                    .service_tag()
+                    .is_ok_and(|tag| crate::irc_datagram::route_from_addr(address, tag).is_ok())
         })
     }
     fn business_released(&self, connection: &Connection) {
@@ -1676,7 +1757,9 @@ impl BrowserGate {
             || !Self::member_data_allowed(saved, original.remote_id())
             || original.has_open_custom_path(crate::member_data::DATA_TRANSPORT_ID)
         {
-            return Err(error("MID1 requires proved outer M and saved explicit ForwardData permission"));
+            return Err(error(
+                "MID1 requires proved outer M and saved explicit ForwardData permission",
+            ));
         }
         gate.member_data_sources
             .retain(|_, source| source.original.is_open());

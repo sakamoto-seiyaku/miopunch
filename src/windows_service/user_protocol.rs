@@ -309,6 +309,15 @@ impl From<&MemberLinks> for MemberLinksDto {
     }
 }
 
+fn parse_address_scope(value: &str) -> Option<iroh::AddressScope> {
+    match value {
+        "private-lan" => Some(iroh::AddressScope::PrivateLan),
+        "public" => Some(iroh::AddressScope::Public),
+        "overlay" => Some(iroh::AddressScope::Overlay),
+        _ => None,
+    }
+}
+
 impl TryFrom<MemberLinksDto> for MemberLinks {
     type Error = String;
 
@@ -336,7 +345,10 @@ impl TryFrom<MemberLinksDto> for MemberLinks {
                             id: path.id,
                             kind: path.kind,
                             selected: path.selected,
-                            address_scope: None,
+                            address_scope: path
+                                .address_scope
+                                .as_deref()
+                                .and_then(parse_address_scope),
                             relay_via,
                             quality: MemberPathQuality {
                                 rtt_us: path.rtt_us,
@@ -588,5 +600,62 @@ pub fn map_admission_stage(
                 ServiceNodeStage::Contacting
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_scope_labels_round_trip() {
+        for scope in [
+            iroh::AddressScope::PrivateLan,
+            iroh::AddressScope::Public,
+            iroh::AddressScope::Overlay,
+        ] {
+            assert_eq!(parse_address_scope(scope.as_str()), Some(scope));
+        }
+        assert_eq!(parse_address_scope("unknown"), None);
+    }
+
+    #[test]
+    fn member_links_round_trip_preserves_path_scopes() {
+        use crate::{management_auth::NetworkAnchor, native_client::MemberPathKind};
+        use p2panda_core::{Hash, SigningKey};
+
+        let root = SigningKey::generate().verifying_key();
+        let peer = iroh::EndpointId::from_bytes(root.as_bytes()).unwrap();
+        let paths = [
+            iroh::AddressScope::PrivateLan,
+            iroh::AddressScope::Public,
+            iroh::AddressScope::Overlay,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, scope)| MemberLinkPath {
+            id: index.to_string(),
+            kind: MemberPathKind::Direct,
+            selected: index == 0,
+            address_scope: Some(scope),
+            relay_via: None,
+            quality: MemberPathQuality::default(),
+        })
+        .collect();
+        let links = MemberLinks {
+            network: NetworkAnchor {
+                root,
+                genesis: Hash::digest(b"scope-test"),
+            },
+            peers: vec![MemberLink {
+                peer,
+                display_name: None,
+                session: Some(MemberLinkSession { id: None, paths }),
+            }],
+            member_data_relay_enabled: true,
+            member_data_relay_available: false,
+        };
+        let dto = MemberLinksDto::from(&links);
+        assert_eq!(MemberLinks::try_from(dto).unwrap(), links);
     }
 }

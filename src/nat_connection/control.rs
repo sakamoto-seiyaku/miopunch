@@ -14,7 +14,7 @@ use crate::{
 };
 use iroh::{RelayMap, Watcher as _, endpoint::ObservationValidity};
 use std::{
-    io,
+    io::{self, Write},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -385,7 +385,11 @@ impl ControlUdpTraversal {
                 }
                 Err(error) => {
                     phase.finish("failed");
-                    eprintln!("QAD_SEQUENCE_UNAVAILABLE error_kind={:?}", error.kind());
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "QAD_SEQUENCE_UNAVAILABLE error_kind={:?}",
+                        error.kind()
+                    );
                     None
                 }
             }
@@ -427,7 +431,11 @@ impl ControlUdpTraversal {
                 }
                 Err(error) => {
                     phase.finish("failed");
-                    eprintln!("STUN_SEQUENCE_UNAVAILABLE error_kind={:?}", error.kind());
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "STUN_SEQUENCE_UNAVAILABLE error_kind={:?}",
+                        error.kind()
+                    );
                     existing_mapping()?
                 }
             }
@@ -445,7 +453,8 @@ impl ControlUdpTraversal {
     ) -> io::Result<MappingSnapshot> {
         let snapshot = snapshot.with_assisted(control.endpoint().udp_local_ipv4_candidates())?;
         self.check(control, gate)?;
-        println!(
+        let _ = writeln!(
+            std::io::stderr(),
             "LEGACY_FEATURE feature={:?} socket_generation_current={}",
             snapshot.feature(),
             snapshot.is_current()
@@ -459,9 +468,12 @@ impl ControlUdpTraversal {
     ) -> io::Result<MappingSnapshot> {
         let snapshot = snapshot(sequence.clone())?;
         for (index, sample) in sequence.samples.iter().enumerate() {
-            println!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "LEGACY_SAMPLE order={index} destination={} mapped={} observer={}",
-                sample.destination, sample.mapped, sample.observer
+                sample.destination,
+                sample.mapped,
+                sample.observer
             );
         }
         Ok(snapshot)
@@ -592,7 +604,8 @@ impl ControlUdpTraversal {
             .phase("punch-plan", serde_json::Value::Null)
             .run(operation)
             .await?;
-        println!(
+        let _ = writeln!(
+            std::io::stderr(),
             "LEGACY_SELECTED mode={} index={} c={:?} v={:?} scores_before={:?} round={} stable_id={} execution={:?} fallback={}",
             attempt.plan().id.mode,
             attempt.plan().id.index,
@@ -604,7 +617,8 @@ impl ControlUdpTraversal {
             attempt.execution_status(),
             attempt.plan().fallback
         );
-        println!(
+        let _ = writeln!(
+            std::io::stderr(),
             "LEGACY_CANDIDATES round={} stable_id={} assisted={:?} mapped={:?}",
             attempt.round().encoded(),
             control.stable_id(),
@@ -744,7 +758,11 @@ impl ControlUdpTraversal {
         let enhanced_only = cfg!(feature = "nat-lab-test-hooks")
             && std::env::var("MIOPUNCH_NAT_LAB_ENHANCED_ONLY").as_deref() == Ok("1");
         let direct = if enhanced_only {
-            println!("NAT_LAB_ENHANCED_ONLY stable_id={}", control.stable_id());
+            let _ = writeln!(
+                std::io::stderr(),
+                "NAT_LAB_ENHANCED_ONLY stable_id={}",
+                control.stable_id()
+            );
             crate::nat_direct::DirectAttempt::Unavailable {
                 more_candidates: false,
             }
@@ -759,7 +777,8 @@ impl ControlUdpTraversal {
         let more_candidates = match direct {
             crate::nat_direct::DirectAttempt::Ready(direct) => {
                 direct.check(control, gate)?;
-                println!(
+                let _ = writeln!(
+                    std::io::stderr(),
                     "NAT_DIRECT_SUCCESS stable_id={} target={} punching_recommendations=0",
                     control.stable_id(),
                     direct.remote
@@ -794,7 +813,8 @@ impl ControlUdpTraversal {
         deadline: TokioInstant,
     ) -> io::Result<PreparedUdpPath> {
         for round in 0..self.config.max_rounds {
-            println!(
+            let _ = writeln!(
+                std::io::stderr(),
                 "NAT_CONNECTION_ROUND number={} stable_id={}",
                 round + 1,
                 control.stable_id()

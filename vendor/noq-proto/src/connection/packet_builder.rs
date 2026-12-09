@@ -366,8 +366,10 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             path_stats.sent_plpmtud_probes += is_mtud_probe as u64;
         }
 
+        let path = &mut conn.paths.get_mut(&path_id).unwrap().data;
         let packet = SentPacket {
-            path_generation: conn.paths.get_mut(&path_id).unwrap().data.generation(),
+            path_generation: path.generation(),
+            local_binding_epoch: path.local_binding_epoch,
             largest_acked: sent.largest_acked,
             time_sent: now,
             size,
@@ -377,7 +379,6 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             stream_frames: sent.stream_frames,
         };
 
-        let path = &mut conn.paths.get_mut(&path_id).unwrap().data;
         if ack_eliciting && path.in_flight.ack_eliciting == 0 {
             path.ack_pending_since = Some(now);
         }

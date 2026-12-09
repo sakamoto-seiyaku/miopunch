@@ -30,10 +30,10 @@
 //! [`AddrFilter`]: iroh::address_lookup::AddrFilter
 //! [`RelayUrl`]: iroh_base::RelayUrl
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use iroh::{
@@ -53,6 +53,7 @@ use n0_future::{
 use n0_watcher::{Watchable, Watcher as _};
 use swarm_discovery::{Discoverer, DropGuard, IpClass, Peer};
 use tokio::sync::{
+    Notify,
     mpsc::{self, error::TrySendError},
     watch,
 };
@@ -72,6 +73,7 @@ const USER_DATA_ATTRIBUTE: &str = "user-data";
 
 /// How long we will wait before we stop attempting to resolve an endpoint ID to an address.
 const LOOKUP_DURATION: Duration = Duration::from_secs(10);
+const DISCOVERY_QUEUE_CAPACITY: usize = 1024;
 
 /// The key of the attribute under which the `RelayUrl` is stored in
 /// the TXT record supported by swarm-discovery.
@@ -91,10 +93,93 @@ type ResolveSender = watch::Sender<Option<AddressLookupItem>>;
 
 #[derive(Debug)]
 enum Message {
-    Discovered(String, Peer),
+    Discovery(DiscoveryUpdate<PublicKey, Peer>),
     Resolve(EndpointId, ResolveSender),
     Timeout(EndpointId, usize),
     Subscribe(mpsc::Sender<DiscoveryEvent>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiscoveryUpdate<K, V> {
+    Peer(K, V),
+    Reset,
+}
+
+struct PendingDiscovery<K, V> {
+    entries: VecDeque<(K, V)>,
+    reset: bool,
+    capacity: usize,
+}
+
+impl<K: Eq, V> PendingDiscovery<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            reset: false,
+            capacity,
+        }
+    }
+
+    fn push(&mut self, id: K, value: V) -> bool {
+        if let Some(position) = self.entries.iter().position(|(key, _)| *key == id) {
+            let _ = self.entries.remove(position);
+        }
+        let overflow = self.entries.len() == self.capacity;
+        if overflow {
+            // A bounded queue cannot retain unlimited distinct peers. Reset
+            // the actor's snapshots if the oldest update has to be displaced.
+            let _ = self.entries.pop_front();
+            self.reset = true;
+        }
+        self.entries.push_back((id, value));
+        overflow
+    }
+
+    fn pop(&mut self) -> Option<DiscoveryUpdate<K, V>> {
+        if std::mem::take(&mut self.reset) {
+            Some(DiscoveryUpdate::Reset)
+        } else {
+            self.entries
+                .pop_front()
+                .map(|(id, value)| DiscoveryUpdate::Peer(id, value))
+        }
+    }
+}
+
+struct DiscoveryQueue {
+    pending: Mutex<PendingDiscovery<PublicKey, Peer>>,
+    notify: Notify,
+}
+
+impl DiscoveryQueue {
+    fn new() -> Self {
+        Self {
+            pending: Mutex::new(PendingDiscovery::new(DISCOVERY_QUEUE_CAPACITY)),
+            notify: Notify::new(),
+        }
+    }
+
+    fn push(&self, id: PublicKey, peer: Peer) {
+        let overflow = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(id, peer);
+        if overflow {
+            warn!("mDNS discovery queue filled; refreshing address snapshots");
+        }
+        self.notify.notify_one();
+    }
+
+    async fn next(&self) -> DiscoveryUpdate<PublicKey, Peer> {
+        loop {
+            let notified = self.notify.notified();
+            if let Some(update) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+                return update;
+            }
+            notified.await;
+        }
+    }
 }
 
 /// Manages the list of subscribers that are subscribed to this Address Lookup.
@@ -108,6 +193,7 @@ impl Subscribers {
 
     /// Add the subscriber to the list of subscribers.
     fn push(&mut self, subscriber: mpsc::Sender<DiscoveryEvent>) {
+        self.0.retain(|sender| !sender.is_closed());
         self.0.push(subscriber);
     }
 
@@ -130,6 +216,43 @@ impl Subscribers {
         for i in clean_up.into_iter().rev() {
             self.0.swap_remove(i);
         }
+    }
+}
+
+fn clear_resolve_snapshot(
+    senders: &mut HashMap<PublicKey, HashMap<usize, ResolveSender>>,
+    endpoint_id: &PublicKey,
+) {
+    if let Some(resolvers) = senders.get_mut(endpoint_id) {
+        resolvers.retain(|_, sender| sender.send(None).is_ok());
+        if resolvers.is_empty() {
+            senders.remove(endpoint_id);
+        }
+    }
+}
+
+fn expire_endpoint(
+    endpoint_id: PublicKey,
+    endpoint_addrs: &mut HashMap<PublicKey, AddressLookupItem>,
+    senders: &mut HashMap<PublicKey, HashMap<usize, ResolveSender>>,
+    subscribers: &mut Subscribers,
+) {
+    endpoint_addrs.remove(&endpoint_id);
+    clear_resolve_snapshot(senders, &endpoint_id);
+    subscribers.send(DiscoveryEvent::Expired { endpoint_id });
+}
+
+fn reset_snapshots(
+    endpoint_addrs: &mut HashMap<PublicKey, AddressLookupItem>,
+    senders: &mut HashMap<PublicKey, HashMap<usize, ResolveSender>>,
+    subscribers: &mut Subscribers,
+) {
+    for resolvers in senders.values_mut() {
+        resolvers.retain(|_, sender| sender.send(None).is_ok());
+    }
+    senders.retain(|_, resolvers| !resolvers.is_empty());
+    for (endpoint_id, _) in endpoint_addrs.drain() {
+        subscribers.send(DiscoveryEvent::Expired { endpoint_id });
     }
 }
 
@@ -268,11 +391,12 @@ impl MdnsAddressLookup {
         debug!("Creating new Mdns service");
         let (send, mut recv) = mpsc::channel(64);
         let task_sender = send.clone();
+        let discovery = Arc::new(DiscoveryQueue::new());
         let rt = tokio::runtime::Handle::current();
         let address_lookup = MdnsAddressLookup::spawn_discoverer(
             endpoint_id,
             advertise,
-            task_sender.clone(),
+            discovery.clone(),
             BTreeSet::new(),
             service_name,
             &rt,
@@ -314,6 +438,9 @@ impl MdnsAddressLookup {
                     msg = recv.recv() => {
                         msg
                     }
+                    update = discovery.next() => {
+                        Some(Message::Discovery(update))
+                    }
                     changed = async {
                         match &mut interfaces {
                             Some(state) => state.updated().await.ok(),
@@ -353,37 +480,29 @@ impl MdnsAddressLookup {
                     Some(msg) => msg,
                 };
                 match msg {
-                    Message::Discovered(discovered_endpoint_id, peer_info) => {
+                    Message::Discovery(DiscoveryUpdate::Reset) => {
+                        reset_snapshots(&mut endpoint_addrs, &mut senders, &mut subscribers);
+                    }
+                    Message::Discovery(DiscoveryUpdate::Peer(
+                        discovered_endpoint_id,
+                        peer_info,
+                    )) => {
                         trace!(
                             ?discovered_endpoint_id,
                             ?peer_info,
                             "Mdns Message::Discovered"
                         );
-                        let discovered_endpoint_id =
-                            match PublicKey::from_str(&discovered_endpoint_id) {
-                                Ok(endpoint_id) => endpoint_id,
-                                Err(e) => {
-                                    warn!(
-                                        discovered_endpoint_id,
-                                        "couldn't parse endpoint_id from mdns Address Lookup: {e:?}"
-                                    );
-                                    continue;
-                                }
-                            };
-
-                        if discovered_endpoint_id == endpoint_id {
-                            continue;
-                        }
-
                         if peer_info.is_expiry() {
                             trace!(
                                 ?discovered_endpoint_id,
                                 "removing endpoint from Mdns address book"
                             );
-                            endpoint_addrs.remove(&discovered_endpoint_id);
-                            subscribers.send(DiscoveryEvent::Expired {
-                                endpoint_id: discovered_endpoint_id,
-                            });
+                            expire_endpoint(
+                                discovered_endpoint_id,
+                                &mut endpoint_addrs,
+                                &mut senders,
+                                &mut subscribers,
+                            );
                             continue;
                         }
 
@@ -492,24 +611,21 @@ impl MdnsAddressLookup {
     fn spawn_discoverer(
         endpoint_id: PublicKey,
         advertise: bool,
-        sender: mpsc::Sender<Message>,
+        discovery: Arc<DiscoveryQueue>,
         socketaddrs: BTreeSet<SocketAddr>,
         service_name: String,
         rt: &tokio::runtime::Handle,
     ) -> Result<DropGuard, AddressLookupBuilderError> {
-        let spawn_rt = rt.clone();
-        let callback = move |endpoint_id: &str, peer: &Peer| {
-            trace!(endpoint_id, ?peer, "Received peer information from Mdns");
-
-            let sender = sender.clone();
-            let endpoint_id = endpoint_id.to_string();
-            let peer = peer.clone();
-            spawn_rt.spawn(async move {
-                sender
-                    .send(Message::Discovered(endpoint_id, peer))
-                    .await
-                    .ok();
-            });
+        let callback = move |discovered: &str, peer: &Peer| {
+            trace!(discovered, ?peer, "Received peer information from Mdns");
+            match PublicKey::from_str(discovered) {
+                Ok(id) if id != endpoint_id => discovery.push(id, peer.clone()),
+                Ok(_) => {}
+                Err(e) => warn!(
+                    discovered,
+                    "couldn't parse endpoint_id from mdns Address Lookup: {e:?}"
+                ),
+            }
         };
         let endpoint_id_str = data_encoding::BASE32_NOPAD
             .encode(endpoint_id.as_bytes())
@@ -718,5 +834,100 @@ impl AddressLookup for MdnsAddressLookup {
         // Listening-only services still need the new interface snapshot.
         // The actor keeps address and TXT announcements behind advertise.
         self.local_addrs.set(Some(data.clone())).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+
+    fn item(endpoint_id: PublicKey) -> AddressLookupItem {
+        AddressLookupItem::new(
+            EndpointInfo::from_parts(endpoint_id, EndpointData::default()),
+            NAME,
+            None,
+        )
+    }
+
+    #[test]
+    fn discovery_queue_coalesces_in_latest_event_order_and_resets_on_overflow() {
+        let mut pending = PendingDiscovery::new(2);
+        assert!(!pending.push("a", "discovered"));
+        assert!(!pending.push("b", "discovered"));
+        assert!(!pending.push("a", "expired"));
+        assert_eq!(pending.entries.len(), 2);
+        assert_eq!(
+            pending.pop(),
+            Some(DiscoveryUpdate::Peer("b", "discovered"))
+        );
+        assert_eq!(pending.pop(), Some(DiscoveryUpdate::Peer("a", "expired")));
+        assert!(pending.pop().is_none());
+
+        pending.push("a", "discovered");
+        pending.push("b", "expired");
+        assert!(pending.push("c", "discovered"));
+        assert_eq!(pending.pop(), Some(DiscoveryUpdate::Reset));
+        assert_eq!(pending.pop(), Some(DiscoveryUpdate::Peer("b", "expired")));
+        assert_eq!(
+            pending.pop(),
+            Some(DiscoveryUpdate::Peer("c", "discovered"))
+        );
+        assert!(pending.pop().is_none());
+
+        pending.push("a", "expired");
+        pending.push("a", "rediscovered");
+        assert_eq!(
+            pending.pop(),
+            Some(DiscoveryUpdate::Peer("a", "rediscovered"))
+        );
+    }
+
+    #[test]
+    fn subscribing_prunes_closed_senders_even_without_events() {
+        let mut subscribers = Subscribers::new();
+        let (old, receiver) = mpsc::channel(1);
+        subscribers.push(old);
+        drop(receiver);
+        let (current, _receiver) = mpsc::channel(1);
+        subscribers.push(current);
+        assert_eq!(subscribers.0.len(), 1);
+        assert!(!subscribers.0[0].is_closed());
+    }
+
+    #[tokio::test]
+    async fn expiry_and_overflow_clear_slow_resolver_snapshots() {
+        let endpoint_id = iroh::SecretKey::generate().public();
+        let item = item(endpoint_id);
+        let (sender, receiver) = watch::channel(Some(item.clone()));
+        let (closed, closed_receiver) = watch::channel(Some(item.clone()));
+        drop(closed_receiver);
+        let mut senders = HashMap::from([(endpoint_id, HashMap::from([(1, sender), (2, closed)]))]);
+        let mut addrs = HashMap::from([(endpoint_id, item.clone())]);
+        let (subscriber, mut events) = mpsc::channel(4);
+        let mut subscribers = Subscribers::new();
+        subscribers.push(subscriber);
+
+        expire_endpoint(endpoint_id, &mut addrs, &mut senders, &mut subscribers);
+        assert!(addrs.is_empty());
+        assert_eq!(senders[&endpoint_id].len(), 1);
+        assert!(receiver.borrow().is_none());
+        let mut slow = tokio_stream::wrappers::WatchStream::new(receiver);
+        assert!(slow.next().await.unwrap().is_none());
+        assert_eq!(
+            events.try_recv().unwrap(),
+            DiscoveryEvent::Expired { endpoint_id }
+        );
+
+        let (sender, receiver) = watch::channel(Some(item.clone()));
+        senders.entry(endpoint_id).or_default().insert(3, sender);
+        addrs.insert(endpoint_id, item);
+        reset_snapshots(&mut addrs, &mut senders, &mut subscribers);
+        assert!(addrs.is_empty());
+        assert!(receiver.borrow().is_none());
+        assert_eq!(
+            events.try_recv().unwrap(),
+            DiscoveryEvent::Expired { endpoint_id }
+        );
     }
 }

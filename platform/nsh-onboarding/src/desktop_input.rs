@@ -1,7 +1,10 @@
+#[cfg(not(feature = "host-runtime"))]
+use miocube_types::desktop_input::{Arrangement, DesktopDragStatus, DesktopInputStatus, DesktopLayoutVersion, Placement};
+use miocube_types::desktop_input::{DesktopInputEndReason, DesktopInputIssue, Edge, Point, Rect};
+#[cfg(feature = "host-runtime")]
 use miopunch_native_probe::{
     desktop_input::{
-        DesktopDragStatus, DesktopInputEndReason, DesktopInputIssue, DesktopInputStatus,
-        DesktopLayoutVersion, Edge, Placement, Point, Rect,
+        Arrangement, DesktopDragStatus, DesktopInputStatus, DesktopLayoutVersion, Placement,
     },
     native_client::{ClientError, NativeClient},
 };
@@ -13,12 +16,15 @@ use nsh_core::{
 };
 use tokio::sync::oneshot;
 
+#[cfg(any(test, feature = "host-runtime"))]
+use crate::diagnostics;
 use crate::{
     Ui, control,
-    diagnostics::{self, DiagnosticError, ServiceDiagnostic, ServiceSlot},
+    diagnostics::{DiagnosticError, ServiceDiagnostic, ServiceSlot},
     node, peer_label,
 };
 
+#[cfg_attr(not(feature = "host-runtime"), allow(dead_code))]
 pub enum Action {
     Enable(bool),
     ForceRelease,
@@ -40,6 +46,7 @@ pub enum Action {
     },
 }
 
+#[cfg(feature = "host-runtime")]
 impl Action {
     pub(crate) async fn run(self, client: &NativeClient) -> Result<(), ClientError> {
         match self {
@@ -63,7 +70,7 @@ impl Action {
                 Ok(())
             }
             Self::Save {
-                edit_session_id: _,
+                edit_session_id: _edit_session_id,
                 placements,
                 version,
                 done,
@@ -131,7 +138,7 @@ impl Action {
                 Ok(())
             }
             Self::Save {
-                edit_session_id: _,
+                edit_session_id: _edit_session_id,
                 placements,
                 version,
                 done,
@@ -169,7 +176,7 @@ pub(crate) struct ViewState {
 }
 
 impl ViewState {
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "host-runtime"))]
     pub(crate) fn read(client: &NativeClient, ready: bool, error: bool) -> Self {
         if !ready {
             return Self::default();
@@ -181,7 +188,7 @@ impl ViewState {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "host-runtime"))]
     pub(crate) fn refresh_status(&mut self, client: &NativeClient) {
         let mut next = Self {
             input: client.desktop_input_status(),
@@ -192,7 +199,7 @@ impl ViewState {
         *self = next;
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(all(feature = "host-runtime", any(windows, test)))]
     pub(crate) fn from_service_dto(
         dto: &miocube_types::host_ipc::DesktopInputStatusDto,
         previous: &Self,
@@ -219,6 +226,7 @@ impl ViewState {
         view
     }
 
+    #[cfg(any(test, feature = "host-runtime"))]
     pub(crate) fn sync_error_from(&mut self, previous: &Self) {
         let current = self
             .error
@@ -598,7 +606,7 @@ impl Panel {
                         },
                     ))
                     .child(control("一键强制释放／归还键鼠", move || {
-                        #[cfg(windows)]
+                        #[cfg(all(windows, feature = "host-runtime"))]
                         if let Some(next) = ui.worker.force_release_desktop_input() {
                             ui.state.update(|snapshot| snapshot.desktop_input = next);
                             return;
@@ -1018,7 +1026,7 @@ impl Panel {
                             ui.message.set("请先加入另一台设备。".into());
                             return;
                         }
-                        if miopunch_native_probe::desktop_input::Arrangement::new(
+                        if Arrangement::new(
                             draft.placements.clone(),
                         )
                         .is_err()
@@ -1095,6 +1103,7 @@ fn snap(placements: &mut [Placement], index: usize, tolerance: i32) {
     }
 }
 
+#[cfg(feature = "host-runtime")]
 pub(crate) fn settings_error(error: &ClientError) -> &'static str {
     if let Some(issue) = error.downcast_ref::<DesktopInputIssue>() {
         return issue_text(*issue);

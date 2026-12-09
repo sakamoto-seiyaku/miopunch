@@ -5,7 +5,11 @@ use delayed_relay::delay_relay;
 
 use iroh::{
     EndpointAddr, TransportAddr,
-    endpoint::{Connection, ControlMessageFormat},
+    endpoint::{Connection, ControlExchange},
+};
+use miocube_core::connection_recovery_core::{
+    RepairConfirmation, RepairRequest,
+    batches::{FORMAT, Offer},
 };
 use miopunch_native_probe::{
     admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
@@ -137,13 +141,11 @@ async fn repair_uses_the_ninth_candidate_on_the_original_stream() {
 mod batch_broker;
 
 #[tokio::test]
-#[ignore = "quarantine: injects legacy private repair batches and waits for Ready"]
 async fn slow_signaling_repairs_from_a_second_batch_after_three_seconds() {
     delayed_second_batch(BatchTiming::Slow).await;
 }
 
 #[tokio::test]
-#[ignore = "quarantine: injects legacy private repair batches and waits for Ready"]
 async fn fast_contact_yields_to_slow_signaling_without_restarting_the_repair_clock() {
     delayed_second_batch(BatchTiming::FastThenSlow).await;
 }
@@ -159,6 +161,70 @@ enum BatchTiming {
     UsableFirst,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+enum BatchFrame {
+    Candidates(EndpointAddr),
+    Ready(RepairConfirmation),
+    Committed,
+}
+
+impl BatchFrame {
+    async fn send(&self, exchange: &ControlExchange) {
+        exchange
+            .send_message(FORMAT, &serde_json::to_vec(self).unwrap())
+            .await
+            .unwrap();
+    }
+
+    async fn recv(exchange: &ControlExchange) -> Self {
+        serde_json::from_slice(&exchange.recv_message(FORMAT).await.unwrap()).unwrap()
+    }
+}
+
+async fn expect_batch_ready(exchange: &ControlExchange, expected: &TransportAddr) {
+    loop {
+        match BatchFrame::recv(exchange).await {
+            BatchFrame::Candidates(_) => continue,
+            BatchFrame::Ready(proof) => {
+                assert!(proof.fresh_ack);
+                assert_eq!(&proof.path, expected);
+                return;
+            }
+            BatchFrame::Committed => panic!("peer committed before proving the path"),
+        }
+    }
+}
+
+async fn probe_batch_path(original: &Connection, remote: TransportAddr) -> RepairConfirmation {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let mut paths = original.paths_stream();
+        let path = paths
+            .wait_any(|path| path.remote_addr() == &remote)
+            .await
+            .expect("original connection closed before path registration");
+        let probe = path.start_return_path_probe().unwrap();
+        while !probe.is_acknowledged().unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        RepairConfirmation {
+            path: remote,
+            fresh_ack: true,
+            probe_watermark: probe.watermark(),
+        }
+    })
+    .await
+    .expect("the advertised path must appear and acknowledge a fresh probe")
+}
+
+async fn commit_batches(exchange: &ControlExchange) {
+    assert!(matches!(
+        BatchFrame::recv(exchange).await,
+        BatchFrame::Committed
+    ));
+    BatchFrame::Committed.send(exchange).await;
+    tokio::try_join!(exchange.finish_send_confirmed(), exchange.recv_finished()).unwrap();
+}
+
 async fn delayed_second_batch(timing: BatchTiming) {
     let fast_first = matches!(timing, BatchTiming::FastThenSlow);
     let usable_first = matches!(timing, BatchTiming::UsableFirst);
@@ -169,11 +235,22 @@ async fn delayed_second_batch(timing: BatchTiming) {
     };
     let broker = batch_broker::Broker::new().await;
     let mut pair = Pair::new(true).await;
-    pair.reconfigure(vec![Resource {
-        url: format!("mqtt://{}", broker.address),
-        uses: [ResourceUse::Signaling].into(),
-        limitation: "owned delayed candidate signaling".into(),
-    }])
+    pair.reconfigure_with(
+        vec![Resource {
+            url: format!("mqtt://{}", broker.address),
+            uses: [ResourceUse::Signaling].into(),
+            limitation: "owned delayed candidate signaling".into(),
+        }],
+        |builder| {
+            // Keep IDs for the original TCP path, eight silent candidates,
+            // the late UDP candidate and the spare required for path opening.
+            builder.transport_config(
+                iroh::endpoint::QuicTransportConfig::builder()
+                    .max_concurrent_multipath_paths(12)
+                    .build(),
+            )
+        },
+    )
     .await;
     let (client, server) = pair.business().await;
     let ids = (client.stable_id(), server.stable_id());
@@ -197,13 +274,12 @@ async fn delayed_second_batch(timing: BatchTiming) {
         contact.addrs.extend(tcp_target(&pair.server).addrs);
     }
     let good = TransportAddr::Ip(pair.server.endpoint().bound_sockets()[0]);
-    let started = tokio::time::Instant::now();
-    let frame = ControlMessageFormat::LengthPrefixed16 { maximum: 4096 };
     let silent = reserve_loopback_udp(8);
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(7);
     let serve = async {
-        if fast_first {
-            let silent = pair
-                .server
+        let accept = || async {
+            pair.server
                 .endpoint()
                 .accept()
                 .await
@@ -211,146 +287,96 @@ async fn delayed_second_batch(timing: BatchTiming) {
                 .accept_control()
                 .unwrap()
                 .await
-                .unwrap();
-            let header = silent.accept_control_exchange().await.unwrap();
-            header.recv_message(REPAIR_MESSAGE).await.unwrap();
-            tokio::time::timeout(Duration::from_millis(3400), silent.closed())
-                .await
-                .expect("fast contact must end within three seconds");
-            assert!(started.elapsed() >= Duration::from_millis(2800));
-        }
-        let control = pair
-            .server
-            .endpoint()
-            .accept()
+                .unwrap()
+        };
+        // Leave the first authenticated TCP request unanswered. Observe fallback
+        // at the next request, independently of when QUIC reports the old close.
+        let _parked = if fast_first {
+            let first = accept().await;
+            let header = first.accept_control_exchange().await.unwrap();
+            let request: RepairRequest =
+                serde_json::from_slice(&header.recv_message(REPAIR_MESSAGE).await.unwrap())
+                    .unwrap();
+            assert!(request.budget_ms.unwrap() <= 3000);
+            Some((first, header))
+        } else {
+            None
+        };
+        let control = accept().await;
+        control
+            .paths_stream()
+            .wait_any(|path| {
+                matches!(path.remote_addr(), TransportAddr::Custom(route) if route.id() == TRANSPORT_ID)
+            })
             .await
-            .unwrap()
-            .accept_control()
-            .unwrap()
-            .await
-            .unwrap();
+            .expect("slow repair request arrived over MQTT");
         let slow_started = tokio::time::Instant::now();
         let header = control.accept_control_exchange().await.unwrap();
-        let wire: serde_json::Value =
+        let request: RepairRequest =
             serde_json::from_slice(&header.recv_message(REPAIR_MESSAGE).await.unwrap()).unwrap();
-        assert_eq!(wire["batched"], true);
-        assert!(wire["budget_ms"].as_u64().unwrap() > 3000);
+        assert!(request.batched && request.require_confirmation);
+        let budget = request.budget_ms.unwrap();
+        let maximum = if fast_first { 4000 } else { 7000 };
+        assert!(
+            (3001..=maximum).contains(&budget),
+            "remaining slow budget: {budget} ms"
+        );
         header
             .send_message(
                 REPAIR_MESSAGE,
-                &serde_json::to_vec(&serde_json::json!({
-                    "id":pair.server.endpoint().id(),"addrs":[],"batched":true
-                }))
+                &serde_json::to_vec(&Offer {
+                    offer: EndpointAddr::new(pair.server.endpoint().id()),
+                    batched: true,
+                })
                 .unwrap(),
             )
             .await
             .unwrap();
+
         let frames = control.accept_control_exchange().await.unwrap();
+        let usable = EndpointAddr::new(pair.server.endpoint().id()).with_addrs([good.clone()]);
         let first = if usable_first {
-            EndpointAddr::new(pair.server.endpoint().id()).with_addrs([good.clone()])
+            usable.clone()
         } else {
-            EndpointAddr::new(pair.server.endpoint().id()).with_addrs(silent_udp_addrs(&silent))
+            EndpointAddr::new(usable.id).with_addrs(silent_udp_addrs(&silent))
         };
-        frames
-            .send_message(
-                frame,
-                &serde_json::to_vec(&serde_json::json!({"Candidates":first})).unwrap(),
-            )
-            .await
-            .unwrap();
-        let receive_ready = async {
-            loop {
-                let value: serde_json::Value =
-                    serde_json::from_slice(&frames.recv_message(frame).await.unwrap()).unwrap();
-                if value.get("Ready").is_some() {
-                    break;
-                }
-            }
-        };
-        tokio::pin!(receive_ready);
+        BatchFrame::Candidates(first).send(&frames).await;
         if usable_first {
-            tokio::time::timeout(Duration::from_secs(1), &mut receive_ready)
+            tokio::time::timeout(Duration::from_secs(1), expect_batch_ready(&frames, &good))
                 .await
                 .expect("first usable batch validates before the second batch is sent");
         }
         tokio::time::sleep_until(slow_started + Duration::from_millis(3300)).await;
         assert!(client.close_reason().is_none() && server.close_reason().is_none());
-        let second = EndpointAddr::new(pair.server.endpoint().id()).with_addrs([good.clone()]);
-        frames
-            .send_message(
-                frame,
-                &serde_json::to_vec(&serde_json::json!({"Candidates":second})).unwrap(),
-            )
-            .await
-            .unwrap();
+        BatchFrame::Candidates(usable).send(&frames).await;
         if !usable_first {
-            receive_ready.await;
+            expect_batch_ready(&frames, &good).await;
         }
         let remote = TransportAddr::Ip(pair.client.endpoint().bound_sockets()[0]);
-        let probe = server
-            .paths()
-            .iter()
-            .find(|path| path.remote_addr() == &remote)
-            .unwrap()
-            .start_return_path_probe()
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !probe.is_acknowledged().unwrap() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        frames
-            .send_message(
-                frame,
-                &serde_json::to_vec(&serde_json::json!({"Ready":{
-                    "path":remote,"fresh_ack":true,"probe_watermark":probe.watermark()
-                }}))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        let committed: serde_json::Value =
-            serde_json::from_slice(&frames.recv_message(frame).await.unwrap()).unwrap();
-        assert_eq!(committed, "Committed");
-        frames.send_message(frame, b"\"Committed\"").await.unwrap();
-        frames.finish_send_confirmed().await.unwrap();
-        control.closed().await;
+        BatchFrame::Ready(probe_batch_path(&server, remote).await)
+            .send(&frames)
+            .await;
+        commit_batches(&frames).await;
     };
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
-        tokio::join!(
-            pair.joining.recover_connection_path_confirmed_until(
-                &pair.client,
-                &client,
-                contact,
-                n0_future::time::Instant::now() + Duration::from_secs(7)
-            ),
-            serve
-        )
-    })
-    .await
-    .unwrap();
-    let result = result.unwrap();
-    let minimum = if fast_first { 6100 } else { 3300 };
-    assert!(started.elapsed() >= Duration::from_millis(minimum));
-    assert!(
-        started.elapsed() < Duration::from_secs(7),
-        "all contacts and batches share the original seven-second clock"
-    );
+    let recover = async {
+        pair.joining
+            .recover_connection_path_confirmed_until(&pair.client, &client, contact, deadline)
+            .await
+            .expect("confirmed repair within the original seven-second window")
+    };
+    let (result, ()) = tokio::time::timeout_at(deadline, async { tokio::join!(recover, serve) })
+        .await
+        .expect("all contacts and batches share the original seven-second clock");
+    assert!(started.elapsed() >= Duration::from_millis(if fast_first { 6300 } else { 3300 }));
+    assert!(result.peer_confirmed);
     assert_eq!(result.path, good);
     assert_eq!(result.stable_id, ids.0);
     eprintln!(
         "MIO204_BATCH_RECOVERY fast_first={fast_first} elapsed_ms={} stable_ids={ids:?} path={good:?}",
         started.elapsed().as_millis()
     );
-    send.write_all(b"after").await.unwrap();
-    let mut bytes = [0; 5];
-    request.read_exact(&mut bytes).await.unwrap();
-    assert_eq!(&bytes, b"after");
-    reply.write_all(b"there").await.unwrap();
-    recv.read_exact(&mut bytes).await.unwrap();
-    assert_eq!(&bytes, b"there");
+    chunk(&mut send, &mut request, b"after").await;
+    chunk(&mut reply, &mut recv, b"there").await;
     assert_eq!((client.stable_id(), server.stable_id()), ids);
     pair.close().await;
     broker.close().await;
@@ -2670,7 +2696,6 @@ async fn control_paths_do_not_report_stale_same_address_as_recovered() {
 }
 
 #[tokio::test]
-#[ignore = "quarantine: assumes private repair exchange closes on a fixed timer"]
 async fn a_second_fast_contact_gets_its_attempt_inside_the_original_caller_window() {
     use miopunch_native_probe::connection_recovery::CONNECTION_RECOVERY_ALPN;
     let mut pair = Pair::new(true).await;
@@ -2680,23 +2705,30 @@ async fn a_second_fast_contact_gets_its_attempt_inside_the_original_caller_windo
     send.write_all(b"before").await.unwrap();
     let (mut reply, mut request) = server.accept_bi().await.unwrap();
     request.read_exact(&mut [0; 6]).await.unwrap();
-    let mut contact = tcp_target(&pair.server);
-    let TransportAddr::Custom(route) = contact.addrs.first().unwrap() else {
+    let target = tcp_target(&pair.server);
+    let TransportAddr::Custom(route) = target.addrs.first().unwrap() else {
         unreachable!()
     };
-    let proxy = TcpProxy::new(
-        miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(route).unwrap(),
-        0,
-    )
-    .await;
-    contact.addrs.insert(TransportAddr::Custom(proxy.custom()));
-    assert_eq!(contact.addrs.len(), 2);
+    let upstream = miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(route).unwrap();
+    let a = TcpProxy::new(upstream, 0).await;
+    let b = TcpProxy::new(upstream, 0).await;
+    // contact_targets follows address order, not ephemeral port allocation order.
+    let (first, second) = if a.custom() < b.custom() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    first.blackhole(true);
+    let second_route = TransportAddr::Custom(second.custom());
+    let contact = EndpointAddr::new(target.id)
+        .with_addrs([TransportAddr::Custom(first.custom()), second_route.clone()]);
     pair.server
         .endpoint()
         .set_alpns(vec![BUSINESS.to_vec(), CONNECTION_RECOVERY_ALPN.to_vec()]);
     let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(7);
     let serve = async {
-        let first = pair
+        let control = pair
             .server
             .endpoint()
             .accept()
@@ -2706,65 +2738,43 @@ async fn a_second_fast_contact_gets_its_attempt_inside_the_original_caller_windo
             .unwrap()
             .await
             .unwrap();
-        let exchange = first.accept_control_exchange().await.unwrap();
-        exchange.recv_message(REPAIR_MESSAGE).await.unwrap();
-        tokio::time::timeout(Duration::from_millis(3400), first.closed())
+        assert!(
+            first
+                .frames
+                .dropped
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0
+        );
+        control
+            .paths_stream()
+            .wait_any(|path| path.remote_addr() == &second_route)
             .await
-            .expect("each fast attempt is capped at three seconds");
-        assert!(started.elapsed() >= Duration::from_millis(2800));
-        let second = pair
-            .server
-            .endpoint()
-            .accept()
-            .await
-            .unwrap()
-            .accept_control()
-            .unwrap()
-            .await
-            .unwrap();
-        let exchange = second.accept_control_exchange().await.unwrap();
-        exchange.recv_message(REPAIR_MESSAGE).await.unwrap();
-        exchange
-            .send_message(
-                REPAIR_MESSAGE,
-                &serde_json::to_vec(&pair.server.addr()).unwrap(),
-            )
+            .expect("authenticated contact via the second TCP proxy");
+        pair.admin
+            .serve_connection_path_recovery(&pair.server, &control)
             .await
             .unwrap();
-        second.closed().await;
     };
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
-        tokio::join!(
-            pair.joining.recover_connection_path_until(
-                &pair.client,
-                &client,
-                contact,
-                n0_future::time::Instant::now() + Duration::from_secs(7)
-            ),
-            serve
-        )
-    })
-    .await
-    .unwrap();
-    assert_eq!(result.unwrap().stable_id, ids.0);
-    assert!(
-        started.elapsed() >= Duration::from_millis(3000)
-            && started.elapsed() < Duration::from_secs(7)
-    );
-    send.write_all(b"after").await.unwrap();
-    let mut bytes = [0; 5];
-    request.read_exact(&mut bytes).await.unwrap();
-    assert_eq!(&bytes, b"after");
-    reply.write_all(b"there").await.unwrap();
-    recv.read_exact(&mut bytes).await.unwrap();
-    assert_eq!(&bytes, b"there");
+    let recover = async {
+        pair.joining
+            .recover_connection_path_until(&pair.client, &client, contact, deadline)
+            .await
+            .expect("second TCP contact repairs the original connection")
+    };
+    let (result, ()) = tokio::time::timeout_at(deadline, async { tokio::join!(recover, serve) })
+        .await
+        .expect("both TCP contacts share the original seven-second window");
+    assert_eq!(result.stable_id, ids.0);
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    chunk(&mut send, &mut request, b"after").await;
+    chunk(&mut reply, &mut recv, b"there").await;
     assert_eq!((client.stable_id(), server.stable_id()), ids);
-    proxy.close().await;
+    first.close().await;
+    second.close().await;
     pair.close().await;
 }
 
 #[tokio::test]
-#[ignore = "quarantine: probes an internal path before registration is observable"]
 async fn slow_repair_responder_accepts_requester_candidates_after_three_seconds() {
     use miopunch_native_probe::{
         connection_recovery::CONNECTION_RECOVERY_ALPN,
@@ -2805,7 +2815,7 @@ async fn slow_repair_responder_accepts_requester_candidates_after_three_seconds(
     )
     .await;
     let started = tokio::time::Instant::now();
-    let frame = ControlMessageFormat::LengthPrefixed16 { maximum: 4096 };
+    let deadline = started + Duration::from_secs(7);
     let silent = reserve_loopback_udp(8);
     let requester = async {
         let header = out.open_control_exchange().await.unwrap();
@@ -2819,27 +2829,29 @@ async fn slow_repair_responder_accepts_requester_candidates_after_three_seconds(
             .unwrap();
         let initial =
             EndpointAddr::new(pair.client.endpoint().id()).with_addrs(silent_udp_addrs(&silent));
-        let wire = serde_json::json!({"binding":binding,"offer":initial,"batched":true,"require_confirmation":true,"budget_ms":7000});
+        let wire = RepairRequest {
+            binding,
+            offer: initial.clone(),
+            batched: true,
+            require_confirmation: true,
+            traverse_tcp: false,
+            budget_ms: Some(7000),
+        };
         header
             .send_message(REPAIR_MESSAGE, &serde_json::to_vec(&wire).unwrap())
             .await
             .unwrap();
-        let response: serde_json::Value =
+        let response: Offer =
             serde_json::from_slice(&header.recv_message(REPAIR_MESSAGE).await.unwrap()).unwrap();
-        assert_eq!(response["batched"], true);
+        assert!(response.batched);
+        assert_eq!(response.offer.id, pair.server.endpoint().id());
         let frames = out.open_control_exchange().await.unwrap();
         // QUIC announces the new stream only when its opener writes. Start
         // the real first candidate batch before awaiting the peer's offer.
-        frames
-            .send_message(
-                frame,
-                &serde_json::to_vec(&serde_json::json!({"Candidates":initial})).unwrap(),
-            )
-            .await
-            .unwrap();
-        let offered: serde_json::Value =
-            serde_json::from_slice(&frames.recv_message(frame).await.unwrap()).unwrap();
-        let offered: EndpointAddr = serde_json::from_value(offered["Candidates"].clone()).unwrap();
+        BatchFrame::Candidates(initial).send(&frames).await;
+        let BatchFrame::Candidates(offered) = BatchFrame::recv(&frames).await else {
+            panic!("expected responder candidates before Ready");
+        };
         let good = TransportAddr::Ip(pair.server.endpoint().bound_sockets()[0]);
         assert!(offered.addrs.contains(&good));
         pair.client
@@ -2847,61 +2859,26 @@ async fn slow_repair_responder_accepts_requester_candidates_after_three_seconds(
             .open_data_transport_path(&client, good.clone())
             .await
             .unwrap();
-        let probe = client
-            .paths()
-            .iter()
-            .find(|path| path.remote_addr() == &good)
-            .unwrap()
-            .start_probe()
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !probe.is_acknowledged().unwrap() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let proof = probe_batch_path(&client, good).await;
         tokio::time::sleep_until(started + Duration::from_millis(3300)).await;
-        let own = EndpointAddr::new(pair.client.endpoint().id())
-            .with_addrs([TransportAddr::Ip(pair.client.endpoint().bound_sockets()[0])]);
-        frames
-            .send_message(
-                frame,
-                &serde_json::to_vec(&serde_json::json!({"Candidates":own})).unwrap(),
-            )
-            .await
-            .unwrap();
-        frames.send_message(frame,&serde_json::to_vec(&serde_json::json!({"Ready":{"path":good,"fresh_ack":true,"probe_watermark":probe.watermark()}})).unwrap()).await.unwrap();
-        let ready: serde_json::Value =
-            serde_json::from_slice(&frames.recv_message(frame).await.unwrap()).unwrap();
-        assert_eq!(ready["Ready"]["fresh_ack"], true);
-        frames.send_message(frame, b"\"Committed\"").await.unwrap();
-        let committed: serde_json::Value =
-            serde_json::from_slice(&frames.recv_message(frame).await.unwrap()).unwrap();
-        assert_eq!(committed, "Committed");
-        frames.finish_send_confirmed().await.unwrap();
+        let remote = TransportAddr::Ip(pair.client.endpoint().bound_sockets()[0]);
+        let own = EndpointAddr::new(pair.client.endpoint().id()).with_addrs([remote.clone()]);
+        BatchFrame::Candidates(own).send(&frames).await;
+        BatchFrame::Ready(proof).send(&frames).await;
+        expect_batch_ready(&frames, &remote).await;
+        commit_batches(&frames).await;
     };
-    let ((), served) = tokio::time::timeout(Duration::from_secs(8), async {
-        tokio::join!(
-            requester,
-            pair.admin
-                .serve_connection_path_recovery(&pair.server, &incoming)
-        )
-    })
-    .await
-    .unwrap();
-    served.unwrap();
-    assert!(
-        started.elapsed() >= Duration::from_millis(3300)
-            && started.elapsed() < Duration::from_secs(7)
-    );
-    send.write_all(b"after").await.unwrap();
-    let mut bytes = [0; 5];
-    request.read_exact(&mut bytes).await.unwrap();
-    assert_eq!(&bytes, b"after");
-    reply.write_all(b"there").await.unwrap();
-    recv.read_exact(&mut bytes).await.unwrap();
-    assert_eq!(&bytes, b"there");
+    let serve = async {
+        pair.admin
+            .serve_connection_path_recovery(&pair.server, &incoming)
+            .await
+            .expect("responder accepts the late requester candidate");
+    };
+    tokio::time::timeout_at(deadline, async { tokio::join!(requester, serve) })
+        .await
+        .expect("slow responder completes within the advertised budget");
+    chunk(&mut send, &mut request, b"after").await;
+    chunk(&mut reply, &mut recv, b"there").await;
     assert_eq!((client.stable_id(), server.stable_id()), ids);
     out.close(0u32.into(), b"fixture complete");
     incoming.close(0u32.into(), b"fixture complete");

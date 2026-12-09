@@ -77,7 +77,7 @@ impl Clients {
         let endpoint_id = client_config.guard.endpoint_id;
         trace!(remote_endpoint = %endpoint_id.fmt_short(), "registering client");
 
-        let client = Client::new(client_config, self, metrics.clone());
+        let (client, registered) = Client::new(client_config, self, metrics.clone());
         match self.0.clients.entry(endpoint_id) {
             dashmap::Entry::Occupied(mut entry) => {
                 let state = entry.get_mut();
@@ -99,6 +99,8 @@ impl Clients {
                 });
             }
         }
+        // The I/O loop can unregister immediately on EOF.
+        let _ = registered.send(());
     }
 
     /// Removes the client from the map of clients, & sends a notification
@@ -293,6 +295,24 @@ mod tests {
         config.write_timeout = Duration::from_secs(1);
         config.channel_capacity = 10;
         (config, Conn::test(client, protocol_version))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn immediate_eof_removes_the_registered_client() {
+        let key = SecretKey::from_bytes(&[1; 32]).public();
+        let (config, peer) = test_client_builder(key);
+        drop(peer);
+        let clients = Clients::default();
+        clients.register(config, Arc::new(Metrics::default()));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while clients.active_connection_id(key).is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("an EOF client must not remain active");
+        assert!(!clients.0.clients.contains_key(&key));
     }
 
     #[tokio::test]
