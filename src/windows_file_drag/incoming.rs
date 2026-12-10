@@ -7,16 +7,16 @@ use crate::{
     native_client::ClientError,
     native_desktop_input::{DropCallbacks, FocusStop, IncomingDrag, SaveDrop},
     native_file_transfer::DragSelection,
-    windows_desktop_input::PhysicalPixels,
+    windows_desktop_input::{PhysicalPixels, default_input_desktop},
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::HashMap,
-    path::PathBuf,
     rc::Rc,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -55,13 +55,19 @@ struct Release {
 }
 
 impl Release {
-    fn end(&mut self, accepted: bool) -> Option<Box<dyn FnOnce() + Send>> {
+    fn end(&mut self, accepted: bool, staging: bool) -> Option<Box<dyn FnOnce() + Send>> {
         self.ended = true;
+        if staging {
+            // Staging (including late asynchronous reads) owns discard.
+            return None;
+        }
         if accepted {
             self.discard.take();
         } else if self.at.is_some() {
             return self.discard.take();
         }
+        // A release can arrive after OLE has cancelled hover. Keep discard
+        // until that actual button-up hands us a released selection.
         None
     }
 }
@@ -70,7 +76,7 @@ pub(crate) struct Incoming {
     cancel: CancellationToken,
     release: Arc<Mutex<Release>>,
     apartment: Arc<ApartmentState>,
-    activation: Option<oneshot::Sender<()>>,
+    activation: Option<oneshot::Sender<mpsc::SyncSender<Result<()>>>>,
 }
 
 impl Incoming {
@@ -93,10 +99,12 @@ impl Incoming {
         }));
         let save = Arc::new(Mutex::new(Some(save)));
         let (ready, start) = oneshot::channel();
-        let (activation, activate) = oneshot::channel();
-        let extraction = Arc::new(data::Extraction::for_release(claim));
+        let (activation, activate) = oneshot::channel::<mpsc::SyncSender<Result<()>>>();
+        let extraction = Arc::new(data::Extraction::for_release(claim, release.clone()));
+        let sta_extraction = extraction.clone();
         let thread_save = save.clone();
         let source_cancel = cancel.clone();
+        let source_gesture = focus.clone();
         let source_release = release.clone();
         let executor = tokio::runtime::Handle::current();
         thread::Builder::new()
@@ -110,12 +118,13 @@ impl Incoming {
                     stopping: stopping.clone(),
                 });
                 let setup = (|| -> Result<_> {
+                    require_default_desktop(thread_id)?;
                     let pixels = PhysicalPixels::enter()
                         .map_err(|error| windows::core::Error::new(E_FAIL, error.to_string()))?;
                     let apartment = Apartment::open()?;
                     let data = data::create(
                         &selection,
-                        extraction.clone(),
+                        sta_extraction.clone(),
                         thread_save.clone(),
                         lifetime.clone(),
                         executor,
@@ -136,35 +145,54 @@ impl Incoming {
                 let explorer_accepted = Rc::new(Cell::new(false));
                 let source: IDropSource = Source {
                     cancel: source_cancel.clone(),
+                    gesture: source_gesture.clone(),
                     release: source_release.clone(),
                     save: thread_save.clone(),
                     application_supported: attachment.is_some(),
                     explorer_accepted: explorer_accepted.clone(),
-                    explorer_hover: RefCell::new(None),
+                    explorer_hover: Cell::new(None),
+                    probing_hover: Cell::new(false),
+                    resolving: Cell::new(false),
                     target: Cell::new(HWND::default()),
                     feedback: Cell::new(None),
                     refresh_requested: Cell::new(false),
-                    extraction: extraction.clone(),
+                    extraction: sta_extraction.clone(),
                 }
                 .into();
-                if ready.send(Ok(apartment_state.clone())).is_err()
-                    || activate.blocking_recv().is_err()
-                    || source_cancel.is_cancelled()
-                {
+                if ready.send(Ok(apartment_state.clone())).is_err() {
+                    return;
+                }
+                let Ok(activated) = activate.blocking_recv() else {
+                    return;
+                };
+                let result = require_default_desktop(thread_id).and_then(|()| {
+                    if source_cancel.is_cancelled() || source_gesture.is_cancelled() {
+                        return Err(windows::core::Error::new(
+                            E_FAIL,
+                            "drop activation cancelled",
+                        ));
+                    }
+                    Ok(())
+                });
+                let active = result.is_ok();
+                if activated.send(result).is_err() || !active {
                     return;
                 }
                 let mut effect = DROPEFFECT::default();
                 let result = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
                 let application_accepted =
                     result == DRAGDROP_S_DROP && effect.contains(DROPEFFECT_COPY);
-                extraction.finish_drop(application_accepted);
+                sta_extraction.finish_drop(application_accepted);
                 if application_accepted {
                     if let Some(attachment) = &attachment {
                         let _ = attachment.stage();
                     }
                 }
                 let accepted = application_accepted || explorer_accepted.get();
-                let discard = source_release.lock().unwrap().end(accepted);
+                let discard = source_release
+                    .lock()
+                    .unwrap()
+                    .end(accepted, application_accepted);
                 if let Some(discard) = discard {
                     discard();
                 }
@@ -196,7 +224,10 @@ impl Incoming {
                 unsafe {
                     while !stopping.load(Ordering::Acquire) && !timed_out(last_message) {
                         let mut dispatched = false;
-                        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        for _ in 0..32 {
+                            if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                                break;
+                            }
                             dispatched = true;
                             if message.message == WM_QUIT {
                                 stopping.swap(true, Ordering::AcqRel);
@@ -232,13 +263,27 @@ impl Incoming {
         let pending_release = release.clone();
         let wake_apartment = apartment.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                _ = wake.cancelled() => {},
-                _ = focus.cancelled() => {
-                    // Once the button-up was handed to OLE, resolve that
-                    // latched drop even if focus leaves the desktop.
-                    if pending_release.lock().unwrap().at.is_some() { return; }
-                    wake.cancel();
+            let mut desktop = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    _ = wake.cancelled() => break,
+                    _ = focus.cancelled() => {
+                        if !pending_release.lock().unwrap().ended {
+                            wake.cancel();
+                            extraction.cancel_staging();
+                        }
+                        break;
+                    }
+                    _ = desktop.tick() => {
+                        let uncommitted = {
+                            let release = pending_release.lock().unwrap();
+                            !release.resolved && !release.ended
+                        };
+                        if uncommitted && !default_input_desktop(wake_apartment.thread_id) {
+                            wake.cancel();
+                            break;
+                        }
+                    }
                 }
             }
             wake_apartment.post_message_if_alive(WM_MOUSEMOVE);
@@ -259,11 +304,14 @@ impl Incoming {
 
 impl IncomingDrag for Incoming {
     fn activate(&mut self) -> std::result::Result<(), ClientError> {
+        let (activated, result) = mpsc::sync_channel(1);
         self.activation
             .take()
             .ok_or("drop already active")?
-            .send(())
-            .map_err(|_| "drop preparation ended".into())
+            .send(activated)
+            .map_err(|_| "drop preparation ended")?;
+        result.recv_timeout(Duration::from_secs(1))??;
+        Ok(())
     }
 
     fn release(&self, point: Point, focus: &FocusStop) {
@@ -296,10 +344,10 @@ impl Drop for Incoming {
     }
 }
 
-pub(super) const STAGE_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
-const POST_DROP_IDLE_TIMEOUT: Duration = STAGE_WAIT_TIMEOUT;
+const STAGE_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(120);
+const POST_DROP_IDLE_TIMEOUT: Duration = STAGE_INACTIVITY_TIMEOUT;
 const POST_CANCEL_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
-const POST_DROP_MAX_DURATION: Duration = Duration::from_secs(5 * 60);
+const POST_DROP_STALLED_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 pub(super) fn post_drop_timed_out(
     since_progress: Duration,
@@ -315,7 +363,7 @@ pub(super) fn post_drop_timed_out(
     } else {
         POST_CANCEL_IDLE_TIMEOUT
     };
-    since_progress >= POST_DROP_MAX_DURATION || idle >= idle_limit
+    since_progress >= POST_DROP_STALLED_TIMEOUT || idle >= idle_limit
 }
 
 fn wake_drag(thread_id: u32) {
@@ -484,6 +532,17 @@ impl Drop for ApartmentLifetime {
     }
 }
 
+fn require_default_desktop(thread_id: u32) -> Result<()> {
+    if default_input_desktop(thread_id) {
+        Ok(())
+    } else {
+        Err(windows::core::Error::new(
+            E_FAIL,
+            "the Default input desktop is not active",
+        ))
+    }
+}
+
 fn hit_window(point: Point) -> HWND {
     unsafe {
         WindowFromPoint(POINT {
@@ -509,14 +568,27 @@ fn physical_cursor() -> Option<Point> {
     Some(Point::new(point.x, point.y))
 }
 
+const EXPLORER_HOVER_INTERVAL: Duration = Duration::from_millis(120);
+
+#[derive(Clone, Copy)]
+struct ExplorerHover {
+    at: Instant,
+    point: Point,
+    hit: HWND,
+    allowed: bool,
+}
+
 #[implement(IDropSource, IDropSourceNotify, Agile = false)]
 struct Source {
     cancel: CancellationToken,
+    gesture: CancellationToken,
     release: Arc<Mutex<Release>>,
     save: Arc<Mutex<Option<SaveDrop>>>,
     application_supported: bool,
     explorer_accepted: Rc<Cell<bool>>,
-    explorer_hover: RefCell<Option<(Point, Option<PathBuf>)>>,
+    explorer_hover: Cell<Option<ExplorerHover>>,
+    probing_hover: Cell<bool>,
+    resolving: Cell<bool>,
     target: Cell<HWND>,
     feedback: Cell<Option<(Point, DROPEFFECT)>>,
     refresh_requested: Cell<bool>,
@@ -525,14 +597,18 @@ struct Source {
 
 impl IDropSource_Impl for Source_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, _: MODIFIERKEYS_FLAGS) -> HRESULT {
-        if escape.as_bool() || self.cancel.is_cancelled() {
+        if escape.as_bool() || self.cancel.is_cancelled() || self.gesture.is_cancelled() {
             self.cancel.cancel();
             return DRAGDROP_S_CANCEL;
         }
         let Some(point) = self.release.lock().unwrap().at else {
             return S_OK;
         };
+        if self.probing_hover.get() || self.resolving.replace(true) {
+            return S_OK;
+        }
         let result = self.resolve_drop(point);
+        self.resolving.set(false);
         if result != S_OK {
             // OLE has chosen its target. Allow pointer movement again even
             // if the application reads the attachment before returning.
@@ -549,18 +625,7 @@ impl IDropSource_Impl for Source_Impl {
             if hit.is_invalid() {
                 false
             } else if explorer_window(hit) {
-                let cached = self
-                    .explorer_hover
-                    .borrow()
-                    .as_ref()
-                    .filter(|(previous, _)| *previous == point)
-                    .map(|(_, folder)| folder.is_some());
-                cached.unwrap_or_else(|| {
-                    let folder = explorer::folder_at(point).ok().flatten();
-                    let allowed = folder.is_some();
-                    *self.explorer_hover.borrow_mut() = Some((point, folder));
-                    allowed
-                })
+                self.explorer_feedback(point, hit)
             } else {
                 self.application_supported && effect.contains(DROPEFFECT_COPY)
             }
@@ -576,13 +641,51 @@ impl IDropSource_Impl for Source_Impl {
 }
 
 impl Source_Impl {
+    fn explorer_feedback(&self, point: Point, hit: HWND) -> bool {
+        if let Some(previous) = self.explorer_hover.get() {
+            if previous.at.elapsed() < EXPLORER_HOVER_INTERVAL {
+                return previous.hit == hit
+                    && previous.point.x.abs_diff(point.x) <= 8
+                    && previous.point.y.abs_diff(point.y) <= 8
+                    && previous.allowed;
+            }
+        }
+        if self.resolving.get() || self.probing_hover.replace(true) {
+            return false;
+        }
+        let allowed = explorer::folder_at(point).ok().flatten().is_some();
+        self.probing_hover.set(false);
+        self.explorer_hover.set(Some(ExplorerHover {
+            at: Instant::now(),
+            point,
+            hit,
+            allowed,
+        }));
+        // A release can be pumped reentrantly by UIA. Give OLE another turn
+        // once the provider call has unwound; only that turn commits the drop.
+        let release = self.release.lock().unwrap();
+        if release.at.is_some() && !release.resolved {
+            wake_drag(unsafe { GetCurrentThreadId() });
+        }
+        allowed
+    }
+
     fn resolve_drop(&self, point: Point) -> HRESULT {
+        let thread_id = unsafe { GetCurrentThreadId() };
+        if require_default_desktop(thread_id).is_err() {
+            return DRAGDROP_S_CANCEL;
+        }
+        // The ordered button-up already carries the host's acknowledged
+        // physical point. Explorer must never resolve an earlier hover point.
         let hit = hit_window(point);
         if !hit.is_invalid() && explorer_window(hit) {
             // Resolve the latched release position on the OLE apartment, not
             // the member input task. Files owns the copy from this point on.
             if let Ok(Some(directory)) = explorer::folder_at(point)
+                && hit_window(point) == hit
+                && require_default_desktop(thread_id).is_ok()
                 && !self.cancel.is_cancelled()
+                && !self.gesture.is_cancelled()
                 && let Some(save) = self.save.lock().unwrap().take()
             {
                 self.explorer_accepted.set(save(directory).is_ok());
@@ -601,7 +704,10 @@ impl Source_Impl {
                 && let Some((at, effect)) = self.feedback.get()
                 && at == point
             {
-                if effect.contains(DROPEFFECT_COPY) {
+                if effect.contains(DROPEFFECT_COPY)
+                    && !self.cancel.is_cancelled()
+                    && !self.gesture.is_cancelled()
+                {
                     self.extraction.begin_drop();
                     return DRAGDROP_S_DROP;
                 }
@@ -622,14 +728,15 @@ impl IDropSourceNotify_Impl for Source_Impl {
     fn DragEnterTarget(&self, target: HWND) -> Result<()> {
         self.target.set(target);
         self.feedback.set(None);
-        self.explorer_hover.borrow_mut().take();
+        // Keep the lookup throttle across OLE's target transitions. The
+        // cached result is keyed to the hit HWND and never used at release.
         Ok(())
     }
 
     fn DragLeaveTarget(&self) -> Result<()> {
         self.target.set(HWND::default());
         self.feedback.set(None);
-        self.explorer_hover.borrow_mut().take();
+
         Ok(())
     }
 }
@@ -638,6 +745,30 @@ impl IDropSourceNotify_Impl for Source_Impl {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn cancelled_latched_release_discards_but_accepted_staging_keeps_its_cleanup() {
+        let discard = || Box::new(|| {}) as Box<dyn FnOnce() + Send>;
+        let mut release = Release {
+            at: Some(Point::new(42, 7)),
+            resolved: false,
+            ended: false,
+            discard: Some(discard()),
+        };
+        assert!(release.end(false, false).is_some());
+        assert!(release.ended);
+        assert!(release.discard.is_none());
+
+        release.ended = false;
+        release.discard = Some(discard());
+        assert!(release.end(true, true).is_none());
+        assert!(release.ended);
+        assert!(release.discard.is_some());
+
+        release.at = None;
+        assert!(release.end(false, false).is_none());
+        assert!(release.discard.is_some(), "a late release must still be discarded");
+    }
 
     #[test]
     fn post_drop_sta_cutoff_bounds_accepted_and_cancelled_drags() {
@@ -660,27 +791,27 @@ mod tests {
             false,
         ));
         assert!(!post_drop_timed_out(
-            STAGE_WAIT_TIMEOUT - Duration::from_secs(1),
-            STAGE_WAIT_TIMEOUT - Duration::from_secs(1),
+            STAGE_INACTIVITY_TIMEOUT - Duration::from_secs(1),
+            STAGE_INACTIVITY_TIMEOUT - Duration::from_secs(1),
             true,
             false,
         ));
         assert!(post_drop_timed_out(
-            STAGE_WAIT_TIMEOUT,
-            STAGE_WAIT_TIMEOUT,
+            STAGE_INACTIVITY_TIMEOUT,
+            STAGE_INACTIVITY_TIMEOUT,
             true,
             false,
         ));
         assert!(post_drop_timed_out(
-            POST_DROP_MAX_DURATION,
+            POST_DROP_STALLED_TIMEOUT,
             Duration::from_secs(1),
             true,
             false,
         ));
-        // Active streaming I/O suspends both idle and wall-clock cutoffs for accepted drops.
+        // Active staging and streaming enforce their own inactivity limits.
         assert!(!post_drop_timed_out(
-            POST_DROP_MAX_DURATION + Duration::from_secs(60),
-            STAGE_WAIT_TIMEOUT + Duration::from_secs(60),
+            POST_DROP_STALLED_TIMEOUT + Duration::from_secs(60),
+            STAGE_INACTIVITY_TIMEOUT + Duration::from_secs(60),
             true,
             true,
         ));

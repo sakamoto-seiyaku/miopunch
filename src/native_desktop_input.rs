@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -473,6 +473,11 @@ impl DragSourceSelection {
     }
 }
 
+// Focus generations start at one. Generation zero reports a local gesture
+// ending before there is a route, including over the Agent capture channel.
+#[cfg(windows)]
+pub(crate) const LOCAL_DRAG_GESTURE: u64 = 0;
+
 #[cfg(any(windows, test))]
 pub(crate) enum Capture {
     #[cfg(windows)]
@@ -523,12 +528,25 @@ pub(crate) struct CaptureQueue {
 struct CaptureQueueState {
     events: std::collections::VecDeque<Capture>,
     overflow: Option<u64>,
+    #[cfg(windows)]
+    armed_edge: Option<CancellationToken>,
 }
 
 #[cfg(any(windows, test))]
 impl CaptureQueue {
     pub(crate) fn push(&self, event: Capture) -> bool {
         let mut state = self.state.lock().unwrap();
+        #[cfg(windows)]
+        if matches!(
+            &event,
+            Capture::Event {
+                generation: LOCAL_DRAG_GESTURE,
+                ..
+            }
+        ) && let Some(arm) = state.armed_edge.take()
+        {
+            arm.cancel();
+        }
         if state.events.len() == 256 {
             if event.is_motion() {
                 return true;
@@ -549,6 +567,24 @@ impl CaptureQueue {
         state.events.push_back(event);
         self.ready.notify_one();
         true
+    }
+
+    #[cfg(windows)]
+    fn track_armed_edge(&self, arm: CancellationToken) {
+        let mut state = self.state.lock().unwrap();
+        if state.events.iter().any(|event| {
+            matches!(
+                event,
+                Capture::Event {
+                    generation: LOCAL_DRAG_GESTURE,
+                    ..
+                }
+            )
+        }) {
+            arm.cancel();
+        } else {
+            state.armed_edge = Some(arm);
+        }
     }
 
     pub(crate) async fn recv(&self) -> Capture {
@@ -786,6 +822,44 @@ struct CompanionDropResult {
     outcome: tokio::sync::watch::Receiver<Option<DropResult>>,
 }
 
+#[cfg(any(windows, test))]
+struct ArmedDrag {
+    point: Point,
+    edge: Edge,
+    peers: BTreeSet<VerifyingKey>,
+    cancel: CancellationToken,
+}
+
+#[cfg(windows)]
+impl ArmedDrag {
+    fn point_on_seam(&self, monitors: &[Rect], cursor: Point) -> Option<Point> {
+        let monitor = monitors.iter().find(|rect| rect.contains(self.point))?;
+        drag_edge_point(monitors, *monitor, self.edge, cursor)
+    }
+}
+
+#[cfg(any(windows, test))]
+struct DragGesture {
+    generation: u64,
+    peer: VerifyingKey,
+    direction: Direction,
+    cancel: CancellationToken,
+    release_latched: bool,
+}
+
+#[cfg(any(windows, test))]
+impl DragGesture {
+    fn owns(&self, focus: &Focus) -> bool {
+        self.generation == focus.generation
+            && self.peer == focus.peer
+            && self.direction == focus.direction
+    }
+
+    fn permitted(&self, access: &ServiceAccess) -> bool {
+        drag_files_permitted(access, self.peer, self.direction)
+    }
+}
+
 struct State {
     settings: Settings,
     host: Option<Arc<dyn DesktopHost>>,
@@ -795,6 +869,10 @@ struct State {
     drag_stream_adapter: Option<Arc<dyn DragStreamAdapter>>,
     #[cfg(any(windows, test))]
     captured: Option<Arc<CaptureQueue>>,
+    #[cfg(any(windows, test))]
+    armed_drag: Option<ArmedDrag>,
+    #[cfg(any(windows, test))]
+    drag: Option<DragGesture>,
     access: Option<ServiceAccess>,
     focus: Option<Focus>,
     next_generation: u64,
@@ -883,6 +961,10 @@ impl NativeDesktopInput {
                 drag_stream_adapter: None,
                 #[cfg(any(windows, test))]
                 captured: None,
+                #[cfg(any(windows, test))]
+                armed_drag: None,
+                #[cfg(any(windows, test))]
+                drag: None,
                 access: None,
                 focus: None,
                 next_generation: 1,
@@ -1003,14 +1085,14 @@ impl NativeDesktopInput {
                     handoff.clone()
                 } else {
                     *state.stream_viewers.entry(peer).or_default() += 1;
-                    if state.focus.as_ref().is_some_and(|focus| focus.peer == peer) {
-                        Self::end_focus(&mut state, DesktopInputEndReason::DesktopStream);
-                    }
                     if state
                         .handoff_issue
                         .is_some_and(|(target, _)| target == peer)
                     {
                         state.handoff_issue = None;
+                    }
+                    if state.focus.as_ref().is_some_and(|focus| focus.peer == peer) {
+                        Self::end_focus(state, DesktopInputEndReason::DesktopStream);
                     }
                     // The warm links remain ready when the window closes.
                     return StreamInputSuspension {
@@ -1055,14 +1137,36 @@ impl NativeDesktopInput {
         }
     }
 
+    fn end_focus(mut state: MutexGuard<'_, State>, reason: DesktopInputEndReason) -> bool {
+        Self::end_focus_locked(&mut state, reason).is_some()
+    }
+
     // Serialize release with injection. A later focus cannot acquire the host
     // until the old generation has released every input it successfully pressed.
-    fn end_focus(state: &mut State, reason: DesktopInputEndReason) -> bool {
-        let Some(focus) = &state.focus else {
-            return false;
-        };
+    fn end_focus_locked(state: &mut State, reason: DesktopInputEndReason) -> Option<Direction> {
+        let mut focus = state.focus.take()?;
         let reason = focus.stop.end(reason);
-        let mut focus = state.focus.take().unwrap();
+        #[cfg(any(windows, test))]
+        {
+            if state.drag.as_ref().is_some_and(|drag| drag.owns(&focus)) {
+                let drag = state.drag.take().unwrap();
+                // After a normal return, a latched button-up belongs to the
+                // drop target. Revocation and explicit cancellation still win.
+                if !drag.release_latched
+                    || !matches!(
+                        reason,
+                        DesktopInputEndReason::PeerReleased
+                            | DesktopInputEndReason::Returned
+                            | DesktopInputEndReason::Disconnected
+                    )
+                {
+                    drag.cancel.cancel();
+                }
+            }
+            if focus.direction == Direction::Outgoing {
+                Self::clear_drag_edge_locked(state);
+            }
+        }
         if let Some(host) = &state.host {
             Self::release_pressed(host.as_ref(), &mut focus.pressed);
             host.resume_local(focus.generation);
@@ -1077,7 +1181,7 @@ impl NativeDesktopInput {
                 link.cancel.cancel();
             }
         }
-        true
+        Some(focus.direction)
     }
 
     fn release_pressed(host: &dyn DesktopHost, pressed: &mut HeldInput) {
@@ -1098,18 +1202,41 @@ impl NativeDesktopInput {
 
     pub(crate) fn enforce_access(&self, access: &ServiceAccess) {
         let mut state = self.state.lock().unwrap();
-        if let Some(focus) = &state.focus
-            && (!desktop_declared(access, access.local)
-                || !permitted(access, focus.peer, focus.direction))
-        {
-            Self::end_focus(&mut state, DesktopInputEndReason::PeerRevoked);
-        }
+        let revoked = state.focus.as_ref().is_some_and(|focus| {
+            !desktop_declared(access, access.local)
+                || !permitted(access, focus.peer, focus.direction)
+        });
         state.released.retain(|_, file| access.can_send(file.peer));
         #[cfg(any(windows, test))]
         state
             .companion_released
             .retain(|_, file| access.can_send(file.peer));
+        #[cfg(any(windows, test))]
+        let revoked = {
+            if state.armed_drag.as_ref().is_some_and(|armed| {
+                !desktop_declared(access, access.local)
+                    || armed.peers.iter().any(|&peer| {
+                        !permitted(access, peer, Direction::Outgoing)
+                            || !drag_files_permitted(access, peer, Direction::Outgoing)
+                    })
+            }) {
+                Self::clear_drag_edge_locked(&mut state);
+            }
+            let drag_revoked = state.drag.as_ref().is_some_and(|drag| {
+                state.focus.as_ref().is_some_and(|focus| drag.owns(focus))
+                    && !drag.permitted(access)
+            });
+            // The hook can record another end reason concurrently. Files
+            // revocation must cancel the drag even in that case.
+            if drag_revoked {
+                state.drag.as_ref().unwrap().cancel.cancel();
+            }
+            revoked || drag_revoked
+        };
         state.access = Some(access.clone());
+        if revoked {
+            Self::end_focus(state, DesktopInputEndReason::PeerRevoked);
+        }
     }
 
     fn set_enabled(&self, enabled: bool) -> Result<(), ClientError> {
@@ -1124,13 +1251,13 @@ impl NativeDesktopInput {
         };
         self.save(&mut state, settings)?;
         if !enabled {
-            Self::end_focus(&mut state, DesktopInputEndReason::Disabled);
-            #[cfg(any(windows, test))]
-            if let Some(drag_host) = state.drag_host.as_ref() {
-                drag_host.clear_drag_edge();
-            }
+            Self::end_focus_locked(&mut state, DesktopInputEndReason::Disabled);
         }
         host.capture(enabled);
+        #[cfg(any(windows, test))]
+        if !enabled && state.armed_drag.is_some() {
+            Self::clear_drag_edge_locked(&mut state);
+        }
         Ok(())
     }
 
@@ -1148,7 +1275,7 @@ impl NativeDesktopInput {
 
     fn stop(&self) {
         let mut state = self.state.lock().unwrap();
-        Self::end_focus(&mut state, DesktopInputEndReason::Closed);
+        Self::end_focus_locked(&mut state, DesktopInputEndReason::Closed);
         self.stop.cancel();
         state.released.clear();
         state.standby.clear();
@@ -1157,15 +1284,19 @@ impl NativeDesktopInput {
             host.capture(false);
         }
         #[cfg(any(windows, test))]
-        if let Some(drag_host) = state.drag_host.take() {
-            drag_host.clear_drag_edge();
-        }
-        #[cfg(any(windows, test))]
         {
             state.captured = None;
             state.drag_stream_adapter = None;
             state.companion_released.clear();
             state.companion_results.clear();
+            if let Some(armed) = state.armed_drag.take() {
+                armed.cancel.cancel();
+            }
+            let drag_host = state.drag_host.take();
+            drop(state);
+            if let Some(drag_host) = drag_host {
+                drag_host.clear_drag_edge();
+            }
         }
     }
 
@@ -1229,10 +1360,39 @@ impl NativeDesktopInput {
     #[cfg(any(windows, test))]
     #[allow(dead_code)]
     pub(crate) fn set_drag_host(&self, drag_host: Option<Arc<dyn DesktopDragHost>>) {
-        let previous = std::mem::replace(&mut self.state.lock().unwrap().drag_host, drag_host);
+        let mut state = self.state.lock().unwrap();
+        if matches!((&state.drag_host, &drag_host), (Some(old), Some(new)) if Arc::ptr_eq(old, new))
+        {
+            return;
+        }
+        if let Some(drag) = &state.drag
+            && state.focus.as_ref().is_some_and(|focus| drag.owns(focus))
+        {
+            drag.cancel.cancel();
+            Self::end_focus_locked(&mut state, DesktopInputEndReason::Disconnected);
+        }
+        if let Some(armed) = state.armed_drag.take() {
+            armed.cancel.cancel();
+        }
+        let previous = std::mem::replace(&mut state.drag_host, drag_host);
         if let Some(previous) = previous {
             previous.clear_drag_edge();
         }
+    }
+
+    #[cfg(any(windows, test))]
+    fn clear_drag_edge_locked(state: &mut State) {
+        if let Some(armed) = state.armed_drag.take() {
+            armed.cancel.cancel();
+        }
+        if let Some(drag_host) = &state.drag_host {
+            drag_host.clear_drag_edge();
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn clear_drag_edge(&self) {
+        Self::clear_drag_edge_locked(&mut self.state.lock().unwrap());
     }
 
     #[cfg(any(windows, test))]
@@ -1312,6 +1472,10 @@ impl NativeDesktopInput {
         let generation = state.next_generation;
         state.next_generation = generation.checked_add(1).ok_or(Unavailable)?;
         let stop = FocusStop::new(self.stop.child_token());
+        #[cfg(any(windows, test))]
+        if direction == Direction::Incoming && state.armed_drag.is_some() {
+            Self::clear_drag_edge_locked(&mut state);
+        }
         state.focus = Some(Focus {
             generation,
             peer,
@@ -1456,7 +1620,7 @@ impl NativeDesktopInput {
             }),
         };
         self.save(&mut state, settings)?;
-        Self::end_focus(&mut state, DesktopInputEndReason::LayoutChanged);
+        Self::end_focus(state, DesktopInputEndReason::LayoutChanged);
         Ok(committed)
     }
 
@@ -1503,7 +1667,7 @@ impl NativeDesktopInput {
             layout: Some(layout),
         };
         self.save(&mut state, settings)?;
-        Self::end_focus(&mut state, DesktopInputEndReason::LayoutChanged);
+        Self::end_focus(state, DesktopInputEndReason::LayoutChanged);
         Ok(Reply::Arranged)
     }
 
@@ -1817,44 +1981,94 @@ impl NativeDesktopInput {
     ) {
         loop {
             let event = tokio::select! {
-                _ = self.stop.cancelled() => return,
+                _ = self.stop.cancelled() => break,
                 event = captured.recv() => event,
             };
-            let (cursor, delta, held, source) = match event {
-                Capture::Motion {
-                    cursor,
-                    delta,
-                    left_held,
-                } => (cursor, delta, left_held, None),
-                Capture::FileDrag {
-                    cursor,
-                    delta,
-                    source,
-                    live,
-                } => (cursor, delta, true, Some((source, live))),
-                Capture::Event { .. } => continue,
-            };
-            let context = {
-                let state = self.state.lock().unwrap();
-                if !state.settings.enabled || state.focus.is_some() {
-                    continue;
+            let (layout, local, cursor, edge, monitors, held, source, arm) = {
+                let mut state = self.state.lock().unwrap();
+                if state
+                    .armed_drag
+                    .as_ref()
+                    .is_some_and(|arm| arm.cancel.is_cancelled())
+                {
+                    Self::clear_drag_edge_locked(&mut state);
                 }
-                state
-                    .host
-                    .clone()
-                    .zip(state.settings.layout.clone())
-                    .zip(state.access.as_ref().map(|access| access.local))
+                let context = if state.settings.enabled && state.focus.is_none() {
+                    state
+                        .host
+                        .clone()
+                        .zip(state.settings.layout.clone())
+                        .zip(state.access.as_ref().map(|access| access.local))
+                } else {
+                    if state.armed_drag.is_some() {
+                        Self::clear_drag_edge_locked(&mut state);
+                    }
+                    None
+                };
+                let Some(((host, layout), local)) = context else {
+                    continue;
+                };
+                let monitors = host.monitor_snapshot();
+                let (cursor, delta, held, source, arm) = match event {
+                    Capture::Motion {
+                        cursor,
+                        delta,
+                        left_held,
+                    } => {
+                        if state.armed_drag.as_ref().is_some_and(|armed| {
+                            !left_held || armed.point_on_seam(&monitors, cursor).is_none()
+                        }) {
+                            Self::clear_drag_edge_locked(&mut state);
+                        }
+                        (cursor, delta, left_held, None, None)
+                    }
+                    Capture::FileDrag {
+                        cursor,
+                        delta,
+                        source,
+                        live,
+                    } => {
+                        let Some(armed) = &state.armed_drag else {
+                            continue;
+                        };
+                        if live.is_cancelled() || armed.point_on_seam(&monitors, cursor).is_none() {
+                            continue;
+                        }
+                        // GetData may have completed after more motion along
+                        // this same gesture. Use the latest armed seam point.
+                        (
+                            armed.point,
+                            delta,
+                            true,
+                            Some((source, live)),
+                            Some(armed.cancel.clone()),
+                        )
+                    }
+                    Capture::Event { .. } => continue,
+                };
+                let boundary = state
+                    .armed_drag
+                    .as_ref()
+                    .and_then(|armed| {
+                        armed
+                            .point_on_seam(&monitors, cursor)
+                            .map(|point| (armed.edge, point))
+                    })
+                    .or_else(|| {
+                        if source.is_some() {
+                            return None;
+                        }
+                        let (edge, _, _) = leaving_edge(&monitors, cursor, delta)?;
+                        leaving_edge(&monitors, cursor, edge.outward(2))
+                            .is_some_and(|(actual, _, _)| actual == edge)
+                            .then_some((edge, cursor))
+                    });
+                let Some((edge, point)) = boundary else {
+                    continue;
+                };
+                (layout, local, point, edge, monitors, held, source, arm)
             };
-            let Some(((host, layout), local)) = context else {
-                continue;
-            };
-            let monitors = host.monitor_snapshot();
-            let Some((edge, _, _)) = leaving_edge(&monitors, cursor, delta) else {
-                continue;
-            };
-            if leaving_edge(&monitors, cursor, edge.outward(2)).is_none() {
-                continue;
-            }
+            let delta = edge.outward(2);
             let approach = Approach {
                 desktop: local,
                 edge,
@@ -1862,34 +2076,64 @@ impl NativeDesktopInput {
                 monitors: monitors.to_vec(),
             };
             if held && source.is_none() {
-                let drag_host = {
-                    let state = self.state.lock().unwrap();
-                    if state.access.as_ref().is_some_and(|access| {
-                        neighbours(&layout.arrangement, &approach).any(|peer| {
-                            !state.stream_viewers.contains_key(&peer)
-                                && permitted(access, peer, Direction::Outgoing)
-                                && access.can_send(peer)
-                        })
-                    }) {
-                        state.drag_host.clone()
-                    } else {
-                        None
+                let mut state = self.state.lock().unwrap();
+                if !state.settings.enabled
+                    || state.focus.is_some()
+                    || state.settings.layout.as_ref().map(SavedLayout::version)
+                        != Some(layout.version())
+                {
+                    continue;
+                }
+                let peers: BTreeSet<_> = neighbours(&layout.arrangement, &approach)
+                    .filter(|&peer| {
+                        !state.stream_viewers.contains_key(&peer)
+                            && state.access.as_ref().is_some_and(|access| {
+                                permitted(access, peer, Direction::Outgoing)
+                                    && drag_files_permitted(access, peer, Direction::Outgoing)
+                            })
+                    })
+                    .collect();
+                if let Some(drag_host) = state.drag_host.clone().filter(|_| !peers.is_empty()) {
+                    if state
+                        .armed_drag
+                        .as_ref()
+                        .is_some_and(|armed| armed.edge != edge)
+                    {
+                        Self::clear_drag_edge_locked(&mut state);
                     }
-                };
-                if let Some(drag_host) = drag_host {
-                    drag_host.arm_drag_edge(cursor, delta);
+                    let armed = state.armed_drag.get_or_insert_with(|| ArmedDrag {
+                        point: cursor,
+                        edge,
+                        peers: BTreeSet::new(),
+                        cancel: CancellationToken::new(),
+                    });
+                    armed.point = cursor;
+                    armed.peers = peers;
+                    captured.track_armed_edge(armed.cancel.clone());
+                    if !armed.cancel.is_cancelled() {
+                        drag_host.arm_drag_edge(cursor, delta);
+                    }
+                } else if state.armed_drag.is_some() {
+                    Self::clear_drag_edge_locked(&mut state);
                 }
                 continue;
             }
-            let target =
-                match select_neighbour(&resources, &self, &layout.arrangement, &approach).await {
-                    Ok(Some(peer)) => peer,
-                    Ok(None) => continue,
-                    Err((peer, issue)) => {
-                        self.report_handoff(peer, issue);
-                        continue;
-                    }
-                };
+            let selected = tokio::select! {
+                biased;
+                _ = cancelled_if_present(&arm) => {
+                    self.clear_drag_edge();
+                    continue;
+                }
+                selected = select_neighbour(&resources, &self, &layout.arrangement, &approach) => selected,
+            };
+            let target = match selected {
+                Ok(Some(peer)) => peer,
+                Ok(None) => continue,
+                Err((peer, issue)) => {
+                    self.report_handoff(peer, issue);
+                    continue;
+                }
+            };
             if held
                 && !self
                     .state
@@ -1897,7 +2141,7 @@ impl NativeDesktopInput {
                     .unwrap()
                     .access
                     .as_ref()
-                    .is_some_and(|access| access.can_send(target))
+                    .is_some_and(|access| drag_files_permitted(access, target, Direction::Outgoing))
             {
                 self.report_handoff(target, DesktopInputIssue::PermissionDenied);
                 continue;
@@ -1906,7 +2150,15 @@ impl NativeDesktopInput {
                 let service_drag = self.state.lock().unwrap().drag_stream_adapter.is_some();
                 let file = match source {
                     FileDragSource::LocalPaths(paths) if !service_drag => {
-                        let Ok(file) = OwnedFileSelection::open(paths).await else {
+                        let opened = tokio::select! {
+                            biased;
+                            _ = cancelled_if_present(&arm) => {
+                                self.clear_drag_edge();
+                                continue;
+                            }
+                            opened = OwnedFileSelection::open(paths) => opened,
+                        };
+                        let Ok(file) = opened else {
                             continue;
                         };
                         DragSourceSelection::Local(file)
@@ -1931,7 +2183,7 @@ impl NativeDesktopInput {
                     let generation = lease.generation;
                     let stop = lease.stop.clone();
                     if let Err(error) = lease
-                        .control_with_selection(&resources, approach, &captured, file)
+                        .control_with_selection(&resources, approach, &captured, file, arm)
                         .await
                         && stop.reason() == Some(DesktopInputEndReason::Disconnected)
                     {
@@ -1946,6 +2198,10 @@ impl NativeDesktopInput {
             }
             captured.clear();
         }
+        let mut state = self.state.lock().unwrap();
+        if state.armed_drag.is_some() {
+            Self::clear_drag_edge_locked(&mut state);
+        }
     }
 
     #[cfg(any(windows, test))]
@@ -1954,6 +2210,7 @@ impl NativeDesktopInput {
         peer: VerifyingKey,
         selection: DragSelection,
         directory: PathBuf,
+        cancel: Option<CancellationToken>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, ClientError> {
         let runtime = self
             .state
@@ -1965,7 +2222,7 @@ impl NativeDesktopInput {
         let binding = runtime
             .files
             .bind_destination(&peer.to_string(), &selection, directory)?;
-        self.receive_bound_drop(peer, selection, runtime, binding)
+        self.receive_bound_drop(peer, selection, runtime, binding, cancel)
     }
 
     #[cfg(any(windows, test))]
@@ -1974,6 +2231,7 @@ impl NativeDesktopInput {
         peer: VerifyingKey,
         selection: DragSelection,
         storage: Arc<dyn DropDestinationStorage>,
+        cancel: CancellationToken,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, ClientError> {
         let runtime = self
             .state
@@ -1986,7 +2244,7 @@ impl NativeDesktopInput {
             runtime
                 .files
                 .bind_companion_destination(&peer.to_string(), &selection, storage)?;
-        self.receive_bound_drop(peer, selection, runtime, binding)
+        self.receive_bound_drop(peer, selection, runtime, binding, Some(cancel))
     }
 
     #[cfg(any(windows, test))]
@@ -1996,6 +2254,7 @@ impl NativeDesktopInput {
         selection: DragSelection,
         runtime: Arc<crate::native_client::NativeClientRuntime>,
         binding: DestinationBinding,
+        cancel: Option<CancellationToken>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, ClientError> {
         let resources = runtime.resources.clone();
         let owner = Arc::downgrade(self);
@@ -2005,6 +2264,7 @@ impl NativeDesktopInput {
             state.drop_error = None;
         }
         let (done, result) = tokio::sync::oneshot::channel();
+        let files = runtime.files.clone();
         runtime.files.track_job(tokio::spawn(async move {
             let job = async {
                 let id = selection.id().to_owned();
@@ -2031,10 +2291,25 @@ impl NativeDesktopInput {
                     _ => Err("file drop refused".into()),
                 }
             };
-            let outcome = tokio::select! {
-                _ = binding.cancelled() => Err("file receive cancelled".to_string()),
-                result = job => result.map_err(|error| error.to_string()),
+            let (outcome, cancelled) = tokio::select! {
+                biased;
+                _ = cancelled_if_present(&cancel) => (Err("file receive cancelled".into()), true),
+                _ = binding.cancelled() => (Err("file receive cancelled".into()), true),
+                result = job => (result.map_err(|error| error.to_string()), false),
             };
+            drop(binding);
+            if cancelled {
+                let provider = peer.to_string();
+                for item in &selection.items {
+                    if files
+                        .tasks
+                        .status_for(&item.id)
+                        .is_some_and(|task| task.direction == "receive" && task.peer == provider)
+                    {
+                        let _ = files.cancel(&item.id);
+                    }
+                }
+            }
             if let Some(owner) = owner.upgrade() {
                 let mut state = owner.state.lock().unwrap();
                 state.drops_in_progress -= 1;
@@ -2592,6 +2867,23 @@ fn permitted(access: &ServiceAccess, peer: VerifyingKey, direction: Direction) -
         }
 }
 
+#[cfg(any(windows, test))]
+fn drag_files_permitted(access: &ServiceAccess, peer: VerifyingKey, direction: Direction) -> bool {
+    let (provider, allowed) = match direction {
+        Direction::Outgoing => (peer, access.can_send(peer)),
+        Direction::Incoming => (access.local, access.can_receive(peer)),
+    };
+    allowed
+        && access
+            .ledger
+            .declaration(provider, Service::Files)
+            .is_none_or(|declaration| {
+                declaration.enabled
+                    && declaration.capable
+                    && access.declaration_is_current(&declaration)
+            })
+}
+
 fn desktop_declared(access: &ServiceAccess, provider: VerifyingKey) -> bool {
     access
         .ledger
@@ -2934,6 +3226,58 @@ struct Lease {
 }
 
 impl Lease {
+    #[cfg(any(windows, test))]
+    fn begin_drag(
+        &self,
+        arm: Option<&CancellationToken>,
+    ) -> Result<CancellationToken, ClientError> {
+        let mut state = self.owner.state.lock().unwrap();
+        let focus = state
+            .focus
+            .as_ref()
+            .filter(|focus| focus.generation == self.generation && !self.stop.token.is_cancelled())
+            .ok_or(DesktopInputIssue::Unavailable)?;
+        if let Some(drag) = state.drag.as_ref().filter(|drag| drag.owns(focus)) {
+            return Ok(drag.cancel.clone());
+        }
+        if arm.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DesktopInputIssue::Unavailable.into());
+        }
+        let drag = DragGesture {
+            generation: self.generation,
+            peer: self.peer,
+            direction: focus.direction,
+            cancel: CancellationToken::new(),
+            release_latched: false,
+        };
+        if !state
+            .access
+            .as_ref()
+            .is_some_and(|access| drag.permitted(access))
+        {
+            return Err(DesktopInputIssue::PermissionDenied.into());
+        }
+        let cancel = drag.cancel.clone();
+        state.drag = Some(drag);
+        Ok(cancel)
+    }
+
+    #[cfg(any(windows, test))]
+    fn finish_drag(&self, release_latched: bool) {
+        let mut state = self.owner.state.lock().unwrap();
+        if state
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.generation == self.generation)
+        {
+            if release_latched {
+                state.drag.as_mut().unwrap().release_latched = true;
+            } else {
+                state.drag = None;
+            }
+        }
+    }
+
     fn establish(&self, at: Option<Point>, drag: bool) -> Result<(), ClientError> {
         let mut state = self.owner.state.lock().unwrap();
         if self.stop.token.is_cancelled() || !self.host.interactive() {
@@ -2970,6 +3314,7 @@ impl Lease {
             approach,
             captured,
             file.map(|(selection, live)| (DragSourceSelection::Local(selection), live)),
+            None,
         )
         .await
     }
@@ -2981,12 +3326,16 @@ impl Lease {
         mut approach: Approach,
         captured: &CaptureQueue,
         mut file: Option<(DragSourceSelection, CancellationToken)>,
+        arm: Option<CancellationToken>,
     ) -> Result<(), ClientError> {
+        if file.is_some() {
+            self.begin_drag(arm.as_ref())?;
+        }
         let descriptor = file
             .as_ref()
             .map(|(file, _)| file.descriptor())
             .transpose()?;
-        let Some(point) = self.current_edge(&approach)? else {
+        let Some(point) = self.current_edge(&approach, file.is_some())? else {
             return Ok(());
         };
         approach.point = point;
@@ -3010,8 +3359,9 @@ impl Lease {
                 tokio::select! {
                     biased;
                     _ = self.stop.token.cancelled() => return Ok(()),
+                    _ = cancelled_if_present(&arm) => return Ok(()),
                     _ = check_edge.tick() => {
-                        if self.current_edge(&approach)?.is_none()
+                        if self.current_edge(&approach, file.is_some())?.is_none()
                             || file.as_ref().is_some_and(|(_, live)| live.is_cancelled())
                         {
                             return Ok(());
@@ -3029,7 +3379,7 @@ impl Lease {
             modern,
             datagrams,
         } = prepared;
-        let Some(point) = self.current_edge(&approach)? else {
+        let Some(point) = self.current_edge(&approach, file.is_some())? else {
             return Ok(());
         };
         approach.point = point;
@@ -3040,7 +3390,9 @@ impl Lease {
             return Ok(());
         }
         captured.clear();
-        if file.as_ref().is_some_and(|(_, live)| live.is_cancelled()) {
+        if arm.as_ref().is_some_and(CancellationToken::is_cancelled)
+            || file.as_ref().is_some_and(|(_, live)| live.is_cancelled())
+        {
             return Ok(());
         }
         self.establish(None, file.is_some())?;
@@ -3109,7 +3461,11 @@ impl Lease {
                             let (at, mut held) = self.host.held_input();
                             snapshot_at = Some(at);
                             held.dragging &= file.is_some();
-                            if !held.dragging && file.take().is_some() { self.set_dragging(false); }
+                            if !held.dragging && file.take().is_some() {
+                                self.owner.clear_drag_edge();
+                                self.set_dragging(false);
+                                self.finish_drag(false);
+                            }
                             if !paused { motion.perf.paused_count += 1; }
                             paused = false;
                             Event::Resume { focus, grant: next, sequence: motion.sequence,
@@ -3268,6 +3624,7 @@ impl Lease {
                             }
                         )
                     {
+                        self.owner.clear_drag_edge();
                         self.stop.end(DesktopInputEndReason::Escape);
                         break;
                     }
@@ -3280,11 +3637,15 @@ impl Lease {
                     ) && let Some((file, _)) = file.take()
                         && let Some(descriptor) = &descriptor
                     {
+                        self.owner.clear_drag_edge();
                         let mut state = self.owner.state.lock().unwrap();
                         if self.stop.token.is_cancelled() {
                             break;
                         }
                         state.focus.as_mut().expect("focus owned by lease").dragging = false;
+                        if let Some(drag) = state.drag.take() {
+                            drag.cancel.cancel();
+                        }
                         let id = descriptor.id().to_owned();
                         match file {
                             DragSourceSelection::Local(files) => {
@@ -3347,12 +3708,22 @@ impl Lease {
     }
 
     #[cfg(any(windows, test))]
-    fn current_edge(&self, approach: &Approach) -> Result<Option<Point>, ClientError> {
+    fn current_edge(
+        &self,
+        approach: &Approach,
+        dragging: bool,
+    ) -> Result<Option<Point>, ClientError> {
         let monitors = self.host.monitor_snapshot();
         if monitors.as_ref() != approach.monitors.as_slice() {
             return Err(DesktopInputIssue::DisplayChanged.into());
         }
         let at = self.host.cursor()?;
+        if dragging {
+            return Ok(monitors
+                .iter()
+                .find(|rect| rect.contains(approach.point))
+                .and_then(|&monitor| drag_edge_point(&monitors, monitor, approach.edge, at)));
+        }
         Ok(leaving_edge(&monitors, at, approach.edge.outward(2))
             .and_then(|(edge, _, _)| (edge == approach.edge).then_some(at)))
     }
@@ -3377,6 +3748,24 @@ impl Lease {
             let _ = stream.finish();
             return Err(DesktopInputIssue::Unavailable.into());
         }
+        #[cfg(any(windows, test))]
+        let drag_cancel = if file.is_some() {
+            match self.begin_drag(None) {
+                Ok(cancel) => Some(cancel),
+                Err(error) => {
+                    let reply = if approach.is_some() {
+                        Reply::Declined(handoff_issue(&error))
+                    } else {
+                        Reply::Rejected
+                    };
+                    let _ = stream.write_control(&reply).await;
+                    let _ = stream.finish();
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         let can_switch =
             approach.is_some() && file.is_none() && self.layout.arrangement.placements().len() > 2;
         let sent_accept = Instant::now();
@@ -3457,9 +3846,12 @@ impl Lease {
                 }) as Box<dyn FnOnce() -> tokio_util::sync::DropGuard + Send>
             };
             let discard_resources = runtime.resources.clone();
+            let transfer_cancel = CancellationToken::new();
+            let discard_transfer = transfer_cancel.clone();
             let discard_id = selection.id().to_owned();
             let discard_executor = executor.clone();
             let discard = Box::new(move || {
+                discard_transfer.cancel();
                 discard_executor.spawn(async move {
                     let _ = tokio::time::timeout(
                         FOCUS_TIMEOUT,
@@ -3473,14 +3865,14 @@ impl Lease {
                 });
             });
             let adapter = self.owner.state.lock().unwrap().drag_stream_adapter.clone();
-            let focus = self.stop.token.clone();
+            let focus = drag_cancel.expect("incoming file gesture owns cancellation");
             let drag = if let Some(adapter) = adapter {
                 let receive: StreamDrop = Box::new(move |storage| {
                     let _entered = executor.enter();
                     owner
                         .upgrade()
                         .ok_or("node closed")?
-                        .receive_companion_drop(peer, selection, storage)
+                        .receive_companion_drop(peer, selection, storage, transfer_cancel)
                 });
                 adapter.prepare_streamed_drop(
                     file,
@@ -3496,10 +3888,12 @@ impl Lease {
             } else {
                 let save: SaveDrop = Box::new(move |directory| {
                     let _entered = executor.enter();
-                    owner
-                        .upgrade()
-                        .ok_or("node closed")?
-                        .receive_drop(peer, selection, directory)
+                    owner.upgrade().ok_or("node closed")?.receive_drop(
+                        peer,
+                        selection,
+                        directory,
+                        Some(transfer_cancel),
+                    )
                 });
                 drag_host.prepare_drop(
                     file,
@@ -3512,7 +3906,11 @@ impl Lease {
                     },
                 )
             };
-            Some(drag.await?)
+            Some(tokio::select! {
+                biased;
+                _ = self.stop.token.cancelled() => return Ok(()),
+                prepared = drag => prepared?,
+            })
         } else {
             None
         };
@@ -3792,7 +4190,9 @@ impl Lease {
                 stall = None;
                 Point::default()
             } else {
-                released_drag = None;
+                if released_drag.take().is_some() {
+                    self.finish_drag(false);
+                }
                 delta
             };
             if delta != Point::default() {
@@ -3896,13 +4296,19 @@ impl Lease {
                             button: Button::Left,
                             down: false,
                         } => {
-                            if let Ok(at) = self.host.cursor() {
-                                incoming.release(at, &self.stop);
+                            // The motion fence above queues the final move.
+                            // AgentDesktopHost::cursor fences its physical echo,
+                            // rather than latching the projected motion point.
+                            if release_at_cursor(self.host.as_ref(), incoming.as_ref(), &self.stop)
+                                .is_ok()
+                            {
+                                self.finish_drag(true);
                                 released_drag = drag.take();
                             } else {
                                 self.owner.state.lock().unwrap().drop_error =
                                     Some("File drop failed".into());
                                 drag.take();
+                                self.finish_drag(false);
                             }
                             self.set_dragging(false);
                             continue;
@@ -4049,13 +4455,13 @@ impl Lease {
     }
 
     fn finish(&self) {
-        let mut state = self.owner.state.lock().unwrap();
+        let state = self.owner.state.lock().unwrap();
         if state
             .focus
             .as_ref()
             .is_some_and(|focus| focus.generation == self.generation)
         {
-            NativeDesktopInput::end_focus(&mut state, DesktopInputEndReason::Disconnected);
+            NativeDesktopInput::end_focus(state, DesktopInputEndReason::Disconnected);
         }
     }
 }
@@ -4064,6 +4470,53 @@ impl Drop for Lease {
     fn drop(&mut self) {
         self.finish();
     }
+}
+
+#[cfg(any(windows, test))]
+async fn cancelled_if_present(token: &Option<CancellationToken>) {
+    if let Some(token) = token {
+        token.cancelled().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) const DRAG_EDGE_RADIUS: i32 = 16;
+
+#[cfg(any(windows, test))]
+fn should_clear_armed_edge(armed: Point, cursor: Point, left_held: bool) -> bool {
+    !left_held
+        || armed.x.abs_diff(cursor.x) > DRAG_EDGE_RADIUS as u32
+        || armed.y.abs_diff(cursor.y) > DRAG_EDGE_RADIUS as u32
+}
+
+#[cfg(any(windows, test))]
+fn drag_edge_point(monitors: &[Rect], monitor: Rect, edge: Edge, cursor: Point) -> Option<Point> {
+    if !monitor.contains(cursor) {
+        return None;
+    }
+    let inside = match edge {
+        Edge::Left | Edge::Top => edge.line(monitor),
+        Edge::Right | Edge::Bottom => edge.line(monitor) - 1,
+    };
+    let (_, along) = edge.coordinates(cursor);
+    let point = edge.point(inside, along);
+    (!should_clear_armed_edge(point, cursor, true)
+        && leaving_edge(monitors, point, edge.outward(1))
+            .is_some_and(|(actual, _, _)| actual == edge))
+    .then_some(point)
+}
+
+#[cfg(any(windows, test))]
+fn release_at_cursor(
+    host: &dyn DesktopHost,
+    drag: &dyn IncomingDrag,
+    focus: &FocusStop,
+) -> io::Result<()> {
+    let point = host.cursor()?;
+    drag.release(point, focus);
+    Ok(())
 }
 
 fn relative_edge(monitors: &[Rect], before: Point, after: Point, delta: Point) -> Option<Edge> {
@@ -4175,8 +4628,8 @@ impl NativeClient {
     /// Returns false if there was no active or pending focus to release.
     pub fn force_release_desktop_input(&self) -> bool {
         let runtime = self.runtime();
-        let mut state = runtime.desktop_input.state.lock().unwrap();
-        NativeDesktopInput::end_focus(&mut state, DesktopInputEndReason::ForceReleased)
+        let state = runtime.desktop_input.state.lock().unwrap();
+        NativeDesktopInput::end_focus(state, DesktopInputEndReason::ForceReleased)
     }
 
     pub async fn refresh_desktop_input_display(

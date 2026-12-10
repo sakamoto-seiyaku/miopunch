@@ -38,24 +38,36 @@ use super::{
         run_companion_pid_sync, run_stream_suspension_coordinator,
     },
     agent_protocol::{
-        AgentAudioFrame, AgentCursorUpdate, AgentInputPacket, AgentVideoFrame,
+        AgentAudioFrame, AgentCursorUpdate, AgentInputFeedback, AgentInputPacket, AgentVideoFrame,
         MAX_VIDEO_FRAME_BYTES, P2_AUDIO_CAPACITY, P3_VIDEO_CAPACITY, StreamInputWireEvent,
         VIDEO_FRAGMENT_BYTES, VideoFragmentReassembler, decode_audio_frame, decode_cursor_update,
-        decode_input_packet, decode_release_input, decode_video_fragment, decode_video_frame,
-        encode_audio_frame, encode_cursor_update, encode_input_packet, encode_release_input,
-        encode_video_frame, encode_video_frame_fragments, priority_egress_channel,
+        decode_input_feedback, decode_input_packet, decode_release_input, decode_video_fragment,
+        decode_video_frame, encode_audio_frame, encode_cursor_update, encode_input_packet,
+        encode_release_input, encode_video_frame, encode_video_frame_fragments,
+        priority_egress_channel,
     },
     agent_worker::{
         AgentBackend, AgentBridgeConfig, AgentDesktopEvents, AgentDesktopSnapshot,
-        AgentStreamHandle, AgentStreamStartRequest, run_agent_bridge_session,
+        AgentStreamHandle, AgentStreamStartRequest, MAX_QUEUED_DESKTOP_P1_OPS,
+        run_agent_bridge_session,
     },
     ipc::{
         BinaryChannelKind, ConnectionServeConfig, ControlMessage, FrameReader, HANDSHAKE_TIMEOUT,
         IPC_VERSION, IpcFrame, PipeRole, ValidatedPipeClient, WRITE_TIMEOUT,
         complete_agent_server_handshake, serve_ipc_connection, write_control_with_timeout,
+        write_frame_with_timeout,
     },
     leases::{LeaseKind, LeaseRegistry, MAX_LEASES_PER_CONNECTION},
 };
+
+#[test]
+fn onboarding_manifest_enables_per_monitor_v2() {
+    let manifest = include_str!("../../platform/nsh-onboarding/windows/app.manifest");
+    assert!(manifest.contains(concat!(
+        r#"<dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">"#,
+        "PerMonitorV2, PerMonitor</dpiAwareness>",
+    )));
+}
 
 fn sample_topology() -> DisplayTopology {
     DisplayTopology {
@@ -147,6 +159,19 @@ struct MockAgentBackend {
     desktop_events: Mutex<Option<AgentDesktopEvents>>,
     active_stream: Mutex<Option<Arc<MockStreamState>>>,
     last_exclude_pid: Mutex<Option<u32>>,
+    reject_route: AtomicBool,
+    placement_fails: AtomicBool,
+    motion_fails: AtomicBool,
+    bind_fails: AtomicBool,
+    desktop_name: Mutex<&'static str>,
+    release_fails: AtomicBool,
+    motion_gate: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
+    recovery_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl MockAgentBackend {
@@ -166,6 +191,14 @@ impl MockAgentBackend {
             desktop_events: Mutex::new(None),
             active_stream: Mutex::new(None),
             last_exclude_pid: Mutex::new(None),
+            reject_route: AtomicBool::new(false),
+            placement_fails: AtomicBool::new(false),
+            motion_fails: AtomicBool::new(false),
+            bind_fails: AtomicBool::new(false),
+            desktop_name: Mutex::new("Default"),
+            release_fails: AtomicBool::new(false),
+            motion_gate: Mutex::new(None),
+            recovery_gate: Mutex::new(None),
         })
     }
 
@@ -231,22 +264,34 @@ impl AgentBackend for MockAgentBackend {
     }
 
     fn route(&self, generation: u64, _dragging: bool, events: AgentDesktopEvents) -> bool {
+        if self.reject_route.load(Ordering::Acquire) {
+            return false;
+        }
         *self.desktop_events.lock().unwrap() = Some(events);
         *self.active_route_gen.lock().unwrap() = Some(generation);
         true
     }
 
     fn receive_route(&self, generation: u64, events: AgentDesktopEvents) -> bool {
+        if self.reject_route.load(Ordering::Acquire) {
+            return false;
+        }
         *self.desktop_events.lock().unwrap() = Some(events);
         *self.active_route_gen.lock().unwrap() = Some(generation);
         true
     }
 
-    fn resume_local(&self, _generation: u64) {
-        *self.active_route_gen.lock().unwrap() = None;
+    fn resume_local(&self, generation: u64) {
+        let mut route = self.active_route_gen.lock().unwrap();
+        if *route == Some(generation) {
+            *route = None;
+        }
     }
 
     fn place(&self, point: Point) -> io::Result<Point> {
+        if self.placement_fails.load(Ordering::Acquire) {
+            return Err(io::Error::from_raw_os_error(5));
+        }
         let mut snap = self.snapshot.lock().unwrap();
         let clamped = Point::new(point.x.clamp(0, 1919), point.y.clamp(0, 1079));
         snap.cursor = clamped;
@@ -257,10 +302,17 @@ impl AgentBackend for MockAgentBackend {
         self.injected.lock().unwrap().push(input);
         match input {
             Input::Motion(delta) => {
+                if let Some((entered, proceed)) = self.motion_gate.lock().unwrap().take() {
+                    let _ = entered.send(());
+                    proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                if self.motion_fails.load(Ordering::Acquire) {
+                    return Err(io::Error::other("SendInput rejected motion"));
+                }
                 let mut snap = self.snapshot.lock().unwrap();
                 let next = Point::new(
-                    (snap.cursor.x + delta.x).clamp(0, 1919),
-                    (snap.cursor.y + delta.y).clamp(0, 1079),
+                    (snap.cursor.x + delta.x * 2).clamp(0, 1919),
+                    (snap.cursor.y + delta.y * 2).clamp(0, 1079),
                 );
                 snap.cursor = next;
                 Ok(Some(next))
@@ -287,8 +339,11 @@ impl AgentBackend for MockAgentBackend {
         }
     }
 
-    fn release(&self, input: Input) {
+    fn release(&self, input: Input) -> io::Result<()> {
         self.released.lock().unwrap().push(input);
+        if self.release_fails.load(Ordering::Acquire) {
+            return Err(io::Error::other("SendInput rejected release"));
+        }
         match input {
             Input::Key { key, .. } => {
                 self.held.lock().unwrap().keys.remove(&key);
@@ -298,13 +353,29 @@ impl AgentBackend for MockAgentBackend {
             }
             _ => {}
         }
+        Ok(())
     }
 
-    fn release_all_inputs(&self) {
+    fn release_all_inputs(&self) -> io::Result<()> {
+        let mut held = self.held.lock().unwrap();
+        held.keys.clear();
+        held.buttons.clear();
         self.release_all_count.fetch_add(1, Ordering::AcqRel);
-        self.capture_enabled.store(false, Ordering::Release);
-        self.held.lock().unwrap().keys.clear();
-        self.held.lock().unwrap().buttons.clear();
+        Ok(())
+    }
+
+    fn reconcile_inputs(&self) -> io::Result<()> {
+        if let Some(proceed) = self.recovery_gate.lock().unwrap().take() {
+            proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        self.release_all_inputs()
+    }
+
+    fn input_desktop(&self) -> io::Result<Option<String>> {
+        if self.bind_fails.load(Ordering::Acquire) {
+            return Err(io::Error::other("SetThreadDesktop denied"));
+        }
+        Ok(Some((*self.desktop_name.lock().unwrap()).to_owned()))
     }
 
     fn held_input(&self) -> HeldInput {
@@ -997,8 +1068,8 @@ async fn service_agent_duplex_roundtrip_video_audio_cursor_controls_and_sas() {
     let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
 }
 
-#[tokio::test]
-async fn service_agent_duplex_roundtrip_desktop_input_and_nonblocking_cursor_echo() {
+#[tokio::test(flavor = "multi_thread")]
+async fn service_agent_duplex_roundtrip_desktop_input_and_fenced_physical_cursor() {
     let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
         (CtrlAltDelOutcome::Unavailable, None)
     })));
@@ -1028,15 +1099,30 @@ async fn service_agent_duplex_roundtrip_desktop_input_and_nonblocking_cursor_ech
     host.place(Point::new(500, 400)).expect("place");
     assert_eq!(host.cursor().unwrap(), Point::new(500, 400));
 
-    // Inject Motion: cursor() immediately returns optimistic position (non-blocking!),
-    // while Agent applies and echoes actual clamped cursor.
+    // Hold the Win32 operation in flight. Its physical position differs
+    // from the unaccelerated delta that the service could have predicted.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+    *backend.motion_gate.lock().unwrap() = Some((entered_tx, proceed_rx));
     host.inject(Input::Motion(Point::new(30, -20)))
         .expect("inject motion");
-    assert_eq!(host.cursor().unwrap(), Point::new(530, 380));
-    wait_until(Duration::from_secs(2), || {
-        backend.snapshot().cursor == Point::new(530, 380)
-    })
-    .await;
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    // Try the same synchronous API that DragRelease uses, off the pipe task.
+    let mut fence = tokio::task::spawn_blocking({
+        let host = Arc::clone(&host);
+        move || host.cursor()
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut fence)
+            .await
+            .is_err(),
+        "cursor must not return an optimistic position",
+    );
+    proceed_tx.send(()).unwrap();
+    assert_eq!(fence.await.unwrap().unwrap(), Point::new(560, 360));
 
     // Inject Key + P0 Release Key.
     let key_a = hid_key(0x04);
@@ -1122,7 +1208,112 @@ async fn service_agent_duplex_roundtrip_desktop_input_and_nonblocking_cursor_ech
     let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
+async fn route_and_landing_require_successful_agent_acknowledgments() {
+    let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+        (CtrlAltDelOutcome::Unavailable, None)
+    })));
+    let backend = MockAgentBackend::new();
+    let service_cancel = CancellationToken::new();
+    let (service, agent) = spawn_duplex_agent_pair(
+        hub.clone(),
+        backend.clone(),
+        1,
+        1,
+        None,
+        service_cancel.clone(),
+        CancellationToken::new(),
+    );
+    let host = hub.desktop_input_host();
+    wait_until(Duration::from_secs(2), || host.interactive()).await;
+
+    backend.reject_route.store(true, Ordering::Release);
+    assert!(!host.route(1, FocusStop::new_for_agent(), true));
+    assert!(!host.receive_route(2, FocusStop::new_for_agent()));
+    assert_eq!(*backend.active_route_gen.lock().unwrap(), None);
+
+    backend.reject_route.store(false, Ordering::Release);
+    let focus = FocusStop::new_for_agent();
+    assert!(host.receive_route(3, focus.clone()));
+    assert_eq!(*backend.active_route_gen.lock().unwrap(), Some(3));
+
+    backend.placement_fails.store(true, Ordering::Release);
+    let error = host.place(Point::new(300, 240)).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(5));
+    assert_eq!(backend.snapshot().cursor, Point::new(100, 100));
+
+    backend.placement_fails.store(false, Ordering::Release);
+    assert!(host.receive_route(4, FocusStop::new_for_agent()));
+    host.place(Point::new(3000, 240)).unwrap();
+    assert_eq!(host.cursor().unwrap(), Point::new(1919, 240));
+
+    service_cancel.cancel();
+    service.await.unwrap();
+    agent.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cursor_and_landing_fail_on_disconnect_without_waiting_for_a_late_ack() {
+    let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+        (CtrlAltDelOutcome::Unavailable, None)
+    })));
+    let (service_io, mut agent_io) = tokio::io::duplex(64 * 1024);
+    let service = tokio::spawn({
+        let hub = hub.clone();
+        async move {
+            hub.serve_agent_transport(service_io, 1, 1, CancellationToken::new())
+                .await
+        }
+    });
+    write_control_with_timeout(
+        &mut agent_io,
+        &ControlMessage::DesktopInputSnapshot {
+            interactive: true,
+            monitors: vec![Rect::new(0, 0, 800, 600)],
+            cursor: Point::new(20, 20),
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let host = hub.desktop_input_host();
+    wait_until(Duration::from_secs(2), || host.interactive()).await;
+    let place = tokio::task::spawn_blocking({
+        let host = host.clone();
+        move || host.place(Point::new(40, 40))
+    });
+    let mut reader = FrameReader::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(
+                reader.read_frame(&mut agent_io).await.unwrap(),
+                IpcFrame::Control(ControlMessage::DesktopInputPlace { .. })
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let mut cursor = tokio::task::spawn_blocking(move || host.cursor());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut cursor)
+            .await
+            .is_err()
+    );
+    drop(agent_io);
+    assert_eq!(
+        place.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert_eq!(
+        cursor.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    let _ = service.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn agent_sudden_disconnect_cleans_up_stream_and_input_and_accepts_next_generation() {
     let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
         (CtrlAltDelOutcome::Sent, None)
@@ -1199,25 +1390,43 @@ async fn agent_sudden_disconnect_cleans_up_stream_and_input_and_accepts_next_gen
     assert_eq!(hub.active_agent_info(), None);
     assert!(!service_shutdown.is_cancelled());
 
-    // Generation 2 connects on Session 2 — Service seamlessly reattaches and replays state!
+    // Generation 2 reconnects to the same Windows session — Service seamlessly reattaches and replays state!
     let backend2 = MockAgentBackend::new();
+    *backend2.held.lock().unwrap() = held_state;
+    backend2.held.lock().unwrap().buttons.insert(Button::Left);
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+    *backend2.recovery_gate.lock().unwrap() = Some(proceed_rx);
+    input_host.capture(true);
     let cancel2 = CancellationToken::new();
     let (svc2, ag2) = spawn_duplex_agent_pair(
         Arc::clone(&hub),
         Arc::clone(&backend2),
         2,
-        2,
+        1,
         None,
         service_shutdown.clone(),
         cancel2.clone(),
     );
 
     wait_until(Duration::from_secs(2), || {
-        hub.active_agent_info() == Some((2, 2))
+        hub.active_agent_info() == Some((2, 1))
+    })
+    .await;
+    assert!(!input_host.interactive());
+    assert!(input_host.inject(Input::Key { key, down: true }).is_err());
+    proceed_tx.send(()).unwrap();
+
+    wait_until(Duration::from_secs(2), || {
+        hub.active_agent_info() == Some((2, 1))
             && input_host.interactive()
+            && backend2.capture_enabled.load(Ordering::Acquire)
             && *backend2.last_exclude_pid.lock().unwrap() == Some(1234)
     })
     .await;
+
+    assert_eq!(backend2.release_all_count.load(Ordering::Acquire), 1);
+    let recovered = backend2.held_input();
+    assert!(recovered.keys.is_empty() && recovered.buttons.is_empty());
 
     let mut stream2 = hub
         .open_test_stream(Codec::H264, StreamSettings::default())
@@ -1453,6 +1662,280 @@ async fn priority_scheduler_preempts_fragmented_large_video_with_p0_release() {
         "P0 release must preempt mid-flight 512 KiB video between 64 KiB fragments (p0_pos={p0_pos}, total={})",
         observed.len()
     );
+}
+
+async fn connect_raw_desktop_agent(
+    backend: Arc<MockAgentBackend>,
+) -> (
+    tokio::io::DuplexStream,
+    FrameReader,
+    tokio::task::JoinHandle<io::Result<()>>,
+) {
+    let (mut service, agent) = tokio::io::duplex(128 * 1024);
+    let task = tokio::spawn(run_agent_bridge_session(
+        agent,
+        AgentBridgeConfig {
+            session_id: 1,
+            pid: 2001,
+        },
+        backend,
+        None,
+        CancellationToken::new(),
+    ));
+    let mut reader = FrameReader::new();
+    assert!(matches!(
+        reader.read_frame(&mut service).await.unwrap(),
+        IpcFrame::Control(ControlMessage::Hello { .. })
+    ));
+    write_control_with_timeout(
+        &mut service,
+        &ControlMessage::Welcome {
+            service_name: "MioCubeHostTest".to_owned(),
+            service_pid: std::process::id(),
+            active_console_session: Some(1),
+            protocol_version: IPC_VERSION,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    (service, reader, task)
+}
+
+async fn wait_for_agent_frame(
+    reader: &mut FrameReader,
+    service: &mut tokio::io::DuplexStream,
+    matches: impl Fn(IpcFrame) -> bool,
+) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches(reader.read_frame(service).await.unwrap()) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("agent feedback");
+}
+
+#[tokio::test]
+async fn p1_worker_overflow_releases_owned_input_without_disabling_capture() {
+    let backend = MockAgentBackend::new();
+    let (mut service, mut reader, agent) = connect_raw_desktop_agent(backend.clone()).await;
+    wait_for_agent_frame(&mut reader, &mut service, |frame| {
+        matches!(
+            frame,
+            IpcFrame::Control(ControlMessage::DesktopInputSnapshot {
+                interactive: true,
+                ..
+            })
+        )
+    })
+    .await;
+    write_control_with_timeout(
+        &mut service,
+        &ControlMessage::DesktopInputCapture { enabled: true },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    let key = hid_key(0x04);
+    let packet = |focus_generation, input| {
+        encode_input_packet(&AgentInputPacket::DesktopInject {
+            focus_generation,
+            motion_seq: 0,
+            input,
+        })
+    };
+    let down = packet(0, Input::Key { key, down: true });
+    write_frame_with_timeout(&mut service, &down, WRITE_TIMEOUT)
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(2), || {
+        backend.held_input().keys.contains(&key)
+    })
+    .await;
+
+    // Block only the desktop worker; the pipe reader can fill its P1 queue.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+    *backend.motion_gate.lock().unwrap() = Some((entered_tx, proceed_rx));
+    let motion = packet(0, Input::Motion(Point::new(1, 0)));
+    write_frame_with_timeout(&mut service, &motion, WRITE_TIMEOUT)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..=MAX_QUEUED_DESKTOP_P1_OPS {
+        write_frame_with_timeout(&mut service, &down, WRITE_TIMEOUT)
+            .await
+            .unwrap();
+    }
+    wait_for_agent_frame(&mut reader, &mut service, |frame| {
+        matches!(
+            frame,
+            IpcFrame::Control(ControlMessage::DesktopInputFocusEnded {
+                generation: 0,
+                reason: DesktopInputEndReason::InputQueueFull,
+            })
+        )
+    })
+    .await;
+    proceed_tx.send(()).unwrap();
+    wait_until(Duration::from_secs(2), || {
+        backend.release_all_count.load(Ordering::Acquire) == 2
+    })
+    .await;
+    assert!(backend.held_input().keys.is_empty());
+    assert!(backend.capture_enabled.load(Ordering::Acquire));
+
+    let next = packet(1, Input::Key { key, down: true });
+    write_frame_with_timeout(&mut service, &next, WRITE_TIMEOUT)
+        .await
+        .unwrap();
+    wait_until(Duration::from_secs(2), || {
+        backend.held_input().keys.contains(&key)
+    })
+    .await;
+    drop(service);
+    agent.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn desktop_worker_reports_apply_release_and_rebind_errors_over_ipc() {
+    let backend = MockAgentBackend::new();
+    let (mut service, mut reader, agent) = connect_raw_desktop_agent(backend.clone()).await;
+    wait_for_agent_frame(&mut reader, &mut service, |frame| {
+        matches!(
+            frame,
+            IpcFrame::Control(ControlMessage::DesktopInputSnapshot {
+                interactive: true,
+                ..
+            })
+        )
+    })
+    .await;
+
+    let feedback = |frame| match frame {
+        IpcFrame::Binary(bin) if bin.channel == BinaryChannelKind::DesktopInputEvent => {
+            decode_input_feedback(&bin.payload).map(Result::unwrap)
+        }
+        _ => None,
+    };
+    backend.motion_fails.store(true, Ordering::Release);
+    let move_packet = encode_input_packet(&AgentInputPacket::DesktopInject {
+        focus_generation: 0,
+        motion_seq: 17,
+        input: Input::Motion(Point::new(10, 0)),
+    });
+    write_frame_with_timeout(&mut service, &move_packet, WRITE_TIMEOUT)
+        .await
+        .unwrap();
+    wait_for_agent_frame(&mut reader, &mut service, |frame| {
+        matches!(feedback(frame),
+            Some(AgentInputFeedback::MotionFailed { motion_seq: 17, error })
+                if error.message == "SendInput rejected motion"
+        )
+    })
+    .await;
+
+    backend.release_fails.store(true, Ordering::Release);
+    let release = encode_input_packet(&AgentInputPacket::DesktopRelease {
+        focus_generation: 1,
+        input: Input::Key {
+            key: hid_key(0x04),
+            down: false,
+        },
+    });
+    write_frame_with_timeout(&mut service, &release, WRITE_TIMEOUT)
+        .await
+        .unwrap();
+    wait_for_agent_frame(&mut reader, &mut service, |frame| {
+        matches!(feedback(frame),
+            Some(AgentInputFeedback::Status { result: Err(error), .. })
+                if error.message == "SendInput rejected release"
+        )
+    })
+    .await;
+    backend.release_fails.store(false, Ordering::Release);
+
+    // Probe on the next snapshot, then a new route must fail without reaching
+    // Win32's hook installation when SetThreadDesktop is denied.
+    backend.bind_fails.store(true, Ordering::Release);
+    wait_for_agent_frame(&mut reader, &mut service, |frame| {
+        matches!(feedback(frame),
+            Some(AgentInputFeedback::Status { result: Err(error), .. })
+                if error.message == "SetThreadDesktop denied"
+        )
+    })
+    .await;
+    write_control_with_timeout(
+        &mut service,
+        &ControlMessage::DesktopInputReceiveRoute { generation: 2 },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    wait_for_agent_frame(&mut reader, &mut service, |frame| {
+        matches!(feedback(frame),
+            Some(AgentInputFeedback::Route { generation: 2, result: Err(error) })
+                if error.message == "SetThreadDesktop denied"
+        )
+    })
+    .await;
+    assert_eq!(*backend.active_route_gen.lock().unwrap(), None);
+    backend.bind_fails.store(false, Ordering::Release);
+    backend.motion_fails.store(false, Ordering::Release);
+    wait_for_agent_frame(&mut reader, &mut service, |frame| {
+        matches!(feedback(frame),
+            Some(AgentInputFeedback::Status { desktop: Some(name), result: Ok(()), .. })
+                if name == "Default"
+        )
+    })
+    .await;
+    write_control_with_timeout(
+        &mut service,
+        &ControlMessage::DesktopInputReceiveRoute { generation: 3 },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    wait_for_agent_frame(&mut reader, &mut service, |frame| {
+        matches!(
+            feedback(frame),
+            Some(AgentInputFeedback::Route {
+                generation: 3,
+                result: Ok(())
+            })
+        )
+    })
+    .await;
+    *backend.desktop_name.lock().unwrap() = "Winlogon";
+    let stale = Input::Motion(Point::new(1, 0));
+    write_frame_with_timeout(
+        &mut service,
+        &encode_input_packet(&AgentInputPacket::DesktopInject {
+            focus_generation: 3,
+            motion_seq: 18,
+            input: stale,
+        }),
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    wait_for_agent_frame(&mut reader, &mut service, |frame| {
+        matches!(feedback(frame),
+            Some(AgentInputFeedback::MotionFailed { motion_seq: 18, error })
+                if error.message == "active input desktop changed"
+        )
+    })
+    .await;
+    assert!(!backend.injected.lock().unwrap().contains(&stale));
+    drop(service);
+    agent.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -1979,8 +2462,12 @@ async fn stream_start_cancel_joins_and_cleans_up_inflight_startup() {
         fn inject(&self, _input: Input) -> io::Result<Option<Point>> {
             Ok(None)
         }
-        fn release(&self, _input: Input) {}
-        fn release_all_inputs(&self) {}
+        fn release(&self, _input: Input) -> io::Result<()> {
+            Ok(())
+        }
+        fn release_all_inputs(&self) -> io::Result<()> {
+            Ok(())
+        }
         fn held_input(&self) -> HeldInput {
             HeldInput::default()
         }
@@ -2138,7 +2625,7 @@ async fn desktop_release_escape_tap_preserves_down_true_and_allows_subsequent_in
     let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn stream_input_wouldblock_isolates_to_stream_without_disconnecting_agent_ipc() {
     struct WouldBlockStreamHandle {
         attempts: Arc<AtomicUsize>,
@@ -2211,8 +2698,12 @@ async fn stream_input_wouldblock_isolates_to_stream_without_disconnecting_agent_
         fn inject(&self, _input: Input) -> io::Result<Option<Point>> {
             Ok(None)
         }
-        fn release(&self, _input: Input) {}
-        fn release_all_inputs(&self) {}
+        fn release(&self, _input: Input) -> io::Result<()> {
+            Ok(())
+        }
+        fn release_all_inputs(&self) -> io::Result<()> {
+            Ok(())
+        }
         fn held_input(&self) -> HeldInput {
             HeldInput::default()
         }

@@ -46,6 +46,12 @@ impl FileReceiveFolder {
 }
 
 fn create_private_file(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    if crate::windows_service::config::is_protected_machine_path(path)? {
+        // Establish the service owner and protected DACL at creation, also
+        // for same-directory temporaries that will be renamed into place.
+        return crate::windows_service::config::create_protected_file(path);
+    }
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -150,25 +156,56 @@ pub(crate) fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
     std::fs::rename(source, target)
 }
 
+/// Encodes an absolute verbatim filesystem path, including its terminating NUL.
+#[cfg(windows)]
+pub fn win32_wide_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+
+    // Resolve relative paths and Win32 dot/slash syntax before adding a
+    // verbatim prefix, which disables that normalization in the callee.
+    let path = std::path::absolute(path)?;
+    let mut name = Vec::new();
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a Windows file path",
+        ));
+    };
+    match prefix.kind() {
+        Prefix::Disk(_) => {
+            name.extend(r"\\?\".encode_utf16());
+            name.extend(path.as_os_str().encode_wide());
+        }
+        Prefix::UNC(..) => {
+            name.extend(r"\\?\UNC\".encode_utf16());
+            name.extend(path.as_os_str().encode_wide().skip(2));
+        }
+        kind if kind.is_verbatim() => name.extend(path.as_os_str().encode_wide()),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a Windows file path",
+            ));
+        }
+    }
+    if name.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains NUL",
+        ));
+    }
+    name.push(0);
+    Ok(name)
+}
+
 #[cfg(windows)]
 pub(crate) fn move_windows(source: &Path, target: &Path, replace: bool) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
-    fn wide(path: &Path) -> io::Result<Vec<u16>> {
-        let mut value: Vec<_> = path.as_os_str().encode_wide().collect();
-        if value.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path contains NUL",
-            ));
-        }
-        value.push(0);
-        Ok(value)
-    }
-    let source = wide(source)?;
-    let target = wide(target)?;
+    let source = win32_wide_path(source)?;
+    let target = win32_wide_path(target)?;
     let flags = MOVEFILE_WRITE_THROUGH
         | if replace {
             MOVEFILE_REPLACE_EXISTING
@@ -285,6 +322,20 @@ fn downloads_unavailable() -> io::Error {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_paths_are_absolute_and_verbatim() {
+        for (input, expected) in [
+            (r"C:\one\..\two", r"\\?\C:\two"),
+            (r"\\server\share\two", r"\\?\UNC\server\share\two"),
+            (r"\\?\UNC\server\share\two", r"\\?\UNC\server\share\two"),
+        ] {
+            let name = win32_wide_path(Path::new(input)).unwrap();
+            assert_eq!(name, expected.encode_utf16().chain([0]).collect::<Vec<_>>());
+        }
+        assert!(win32_wide_path(Path::new("x\0y")).is_err());
+    }
 
     #[test]
     fn write_private_new_atomic_publishes_once_and_cleans_up_temp_on_failure() {

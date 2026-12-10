@@ -1,6 +1,63 @@
 use super::*;
 use crate::resources::{Resource, ResourceConfig, ResourceTable, ResourceUse};
-use std::{fs, net::Ipv4Addr};
+use std::{
+    fs,
+    net::Ipv4Addr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+#[test]
+fn armed_drag_edge_tolerates_held_jitter_until_release_or_movement() {
+    let armed = Point::new(-40, 50);
+    assert!(should_clear_armed_edge(armed, armed, false));
+    assert!(should_clear_armed_edge(armed, Point::new(-57, 50), true));
+    assert!(should_clear_armed_edge(armed, Point::new(-40, 67), true));
+    assert!(!should_clear_armed_edge(armed, Point::new(-56, 66), true));
+}
+
+#[test]
+fn live_drag_keeps_its_seam_through_physical_jitter_but_not_across_a_local_monitor() {
+    let source = Rect::new(-200, 0, 0, 200);
+    let next = Rect::new(0, 100, 200, 200);
+    let monitors = [source, next];
+    assert_eq!(
+        drag_edge_point(&monitors, source, Edge::Right, Point::new(-9, 64)),
+        Some(Point::new(-1, 64))
+    );
+    assert_eq!(
+        drag_edge_point(&monitors, source, Edge::Right, Point::new(-18, 64)),
+        None
+    );
+    assert_eq!(
+        drag_edge_point(&monitors, source, Edge::Right, Point::new(-1, 120)),
+        None
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn queued_local_escape_invalidates_only_the_arm_that_preceded_it() {
+    let queue = CaptureQueue::default();
+    let cancelled = CancellationToken::new();
+    queue.track_armed_edge(cancelled.clone());
+    assert!(queue.push(Capture::Event {
+        generation: LOCAL_DRAG_GESTURE,
+        captured_at: Instant::now(),
+        input: Input::Key {
+            key: ESCAPE_KEY,
+            down: true
+        },
+    }));
+    assert!(cancelled.is_cancelled());
+    let motion_queued_before_escape = CancellationToken::new();
+    queue.track_armed_edge(motion_queued_before_escape.clone());
+    assert!(motion_queued_before_escape.is_cancelled());
+
+    queue.clear();
+    let next = CancellationToken::new();
+    queue.track_armed_edge(next.clone());
+    assert!(!next.is_cancelled());
+}
 
 #[test]
 fn delayed_input_expires_on_the_receivers_clock() {
@@ -44,7 +101,7 @@ fn desktop_resources(relay: &iroh_relay::server::Server) -> ResourceConfig {
 async fn grant_drop_files(
     receiver: &NativeClient,
     sender: &NativeClient,
-) -> Result<(), ClientError> {
+) -> Result<p2panda_core::Hash, ClientError> {
     receiver
         .set_service_rule(
             receiver.status().await.node.node_id,
@@ -55,8 +112,7 @@ async fn grant_drop_files(
                 ..Default::default()
             },
         )
-        .await?;
-    Ok(())
+        .await
 }
 
 async fn admitted_pair() -> Result<
@@ -137,7 +193,7 @@ async fn released_selection_saves_all_roots_only_in_the_chosen_folder() -> Resul
     let input = receiver.runtime().desktop_input.clone();
 
     // Even an admitted receiver cannot take an offer still held on the source.
-    let early = input.receive_drop(from, offer.clone(), target.clone())?;
+    let early = input.receive_drop(from, offer.clone(), target.clone(), None)?;
     assert!(early.await?.is_err());
     assert_eq!(fs::read_dir(&target)?.count(), 1);
     sender
@@ -172,7 +228,7 @@ async fn released_selection_saves_all_roots_only_in_the_chosen_folder() -> Resul
         assert!(release.held_or_recent());
     }
     assert_eq!(fs::read_dir(&target)?.count(), 1);
-    let completed = input.receive_drop(from, offer.clone(), target.clone())?;
+    let completed = input.receive_drop(from, offer.clone(), target.clone(), None)?;
     tokio::time::timeout(Duration::from_secs(30), completed)
         .await??
         .map_err(io::Error::other)?;
@@ -209,7 +265,7 @@ async fn released_selection_saves_all_roots_only_in_the_chosen_folder() -> Resul
     assert!(matches!(receipt, Reply::DropFinished(Ok(_))));
     assert!(
         input
-            .receive_drop(from, offer, target.clone())?
+            .receive_drop(from, offer, target.clone(), None)?
             .await?
             .is_err()
     );
@@ -246,7 +302,7 @@ async fn released_selection_saves_all_roots_only_in_the_chosen_folder() -> Resul
                 },
             );
         receiver.test_cut_file_after(name.to_owned(), 256 * 1024, true);
-        let outcome = input.receive_drop(from, offer, target.clone())?;
+        let outcome = input.receive_drop(from, offer, target.clone(), None)?;
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(90), outcome).await??,
             Err(FileError::Paused.to_string())
@@ -327,6 +383,7 @@ struct RecordingHost(
     Mutex<Vec<(Point, Point)>>,
     Mutex<Vec<(Input, Point)>>,
     std::sync::atomic::AtomicBool, // Simulate motion that never reaches the cursor.
+    AtomicUsize,                   // Calls to clear the drag edge.
 );
 
 struct HeadlessDrop {
@@ -359,6 +416,37 @@ impl IncomingDrag for HeadlessDrop {
     fn release_pending(&self) -> bool {
         false
     }
+}
+
+#[test]
+fn drag_button_up_latches_the_host_cursor_after_the_final_move() -> Result<(), ClientError> {
+    #[derive(Default)]
+    struct DropPoint(Mutex<Option<Point>>);
+
+    impl IncomingDrag for DropPoint {
+        fn activate(&mut self) -> Result<(), ClientError> {
+            Ok(())
+        }
+        fn release(&self, point: Point, focus: &FocusStop) {
+            let _ = focus.while_active(|| *self.0.lock().unwrap() = Some(point));
+        }
+        fn release_pending(&self) -> bool {
+            false
+        }
+    }
+
+    let host = RecordingHost::default();
+    let drag = DropPoint::default();
+    let focus = FocusStop::new(CancellationToken::new());
+    host.place(Point::new(90, 50))?;
+    host.inject(Input::Motion(Point::new(25, 4)))?;
+    release_at_cursor(&host, &drag, &focus)?;
+    assert_eq!(*drag.0.lock().unwrap(), Some(Point::new(99, 54)));
+    focus.end(DesktopInputEndReason::PeerRevoked);
+    host.place(Point::new(20, 20))?;
+    release_at_cursor(&host, &drag, &focus)?;
+    assert_eq!(*drag.0.lock().unwrap(), Some(Point::new(99, 54)));
+    Ok(())
 }
 
 impl DesktopHost for RecordingHost {
@@ -451,8 +539,37 @@ impl DesktopDragHost for RecordingHost {
         unreachable!()
     }
 
-    #[cfg(windows)]
-    fn clear_drag_edge(&self) {}
+    fn clear_drag_edge(&self) {
+        self.8.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn only_outgoing_focus_end_clears_the_drag_edge() -> Result<(), ClientError> {
+    let directory = tempfile::tempdir()?;
+    let owner = NativeDesktopInput::open(directory.path().join("input.json"))?;
+    let drag_host = Arc::new(RecordingHost::default());
+    owner.set_drag_host(Some(drag_host.clone()));
+    let peer = p2panda_core::SigningKey::from_bytes(&[7; 32]).verifying_key();
+
+    for (direction, expected_clears) in [(Direction::Incoming, 0), (Direction::Outgoing, 1)] {
+        let mut state = owner.state.lock().unwrap();
+        state.focus = Some(Focus {
+            generation: 1,
+            peer,
+            direction,
+            established: true,
+            stop: FocusStop::new(owner.stop.child_token()),
+            pressed: HeldInput::default(),
+            dragging: true,
+        });
+        assert!(NativeDesktopInput::end_focus(
+            state,
+            DesktopInputEndReason::ForceReleased
+        ));
+        assert_eq!(drag_host.8.load(Ordering::Relaxed), expected_clears);
+    }
+    Ok(())
 }
 
 fn connected_streams() -> (DataStream, DataStream) {
@@ -1764,6 +1881,60 @@ async fn admitted_force_reclaim_from_both_ends_releases_all_input() -> Result<()
 }
 
 #[tokio::test]
+async fn files_only_revoke_cancels_the_armed_and_prepared_gesture() -> Result<(), ClientError> {
+    let pair = DesktopPair::new().await?;
+    let files_rule_revision = grant_drop_files(&pair.receiver, &pair.sender).await?;
+    pair.receiver
+        .enable_files(pair.directory.path().join("incoming"))
+        .await?;
+    pair.sender.sync_services(pair.receiver.address()).await?;
+    let source = pair.sender.runtime().desktop_input.clone();
+    let target = pair.receiver.runtime().desktop_input.clone();
+    let armed = CancellationToken::new();
+    source.state.lock().unwrap().armed_drag = Some(ArmedDrag {
+        point: pair.approach.point,
+        edge: pair.approach.edge,
+        peers: [pair.to].into(),
+        cancel: armed.clone(),
+    });
+
+    let prepared = target.reserve(pair.approach.desktop, Direction::Incoming)?;
+    let gesture = prepared.begin_drag(None)?;
+    assert!(!gesture.is_cancelled());
+    pair.receiver
+        .set_service_rule(
+            pair.to,
+            Service::Files,
+            Some(files_rule_revision),
+            crate::service_policy::ServiceRule::default(),
+        )
+        .await?;
+    assert!(gesture.is_cancelled());
+    assert_eq!(
+        prepared.stop.reason(),
+        Some(DesktopInputEndReason::PeerRevoked)
+    );
+    pair.sender.sync_services(pair.receiver.address()).await?;
+    assert!(armed.is_cancelled());
+    assert!(source.state.lock().unwrap().armed_drag.is_none());
+
+    let desktop = target.reserve(pair.approach.desktop, Direction::Incoming)?;
+    let access = target.state.lock().unwrap().access.clone().unwrap();
+    target.enforce_access(&access);
+    assert!(
+        !desktop.stop.token.is_cancelled(),
+        "DesktopInput permission still applies"
+    );
+    drop(prepared);
+    assert!(
+        !desktop.stop.token.is_cancelled(),
+        "the cancelled generation cannot end its successor"
+    );
+    drop(desktop);
+    pair.close().await
+}
+
+#[tokio::test]
 async fn admitted_drag_hover_has_no_payload_and_escape_return_and_forbidden_cancel()
 -> Result<(), ClientError> {
     let pair = DesktopPair::new().await?;
@@ -1808,6 +1979,7 @@ async fn admitted_drag_hover_has_no_payload_and_escape_return_and_forbidden_canc
         assert!(pair.receiver.file_tasks().is_empty());
         assert_eq!(fs::read_dir(&inbox)?.count(), 0);
 
+        let edge_clears = pair.source.8.load(Ordering::Relaxed);
         input.send(cancel);
         let runtime = pair.sender.runtime();
         match cancel {
@@ -1843,6 +2015,7 @@ async fn admitted_drag_hover_has_no_payload_and_escape_return_and_forbidden_canc
                     pair.sender.desktop_input_status().controlling,
                     Some(pair.to)
                 );
+                assert_eq!(pair.source.8.load(Ordering::Relaxed), edge_clears + 1);
                 assert!(pair.sender.force_release_desktop_input());
             }
         }

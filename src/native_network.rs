@@ -164,16 +164,16 @@ fn restricted_native_builder(
         ))
 }
 
-enum Initialization<'a> {
+enum Initialization {
     Create,
     Join(ManualInvitation),
-    Migration(ManualInvitation, &'a SigningKey),
+    Migration(ManualInvitation, SigningKey),
     Pairing(
-        &'a crate::client_invitation::ClientInvitation,
-        &'a SigningKey,
-        &'a crate::resources::ResourceConfig,
+        crate::client_invitation::ClientInvitation,
+        SigningKey,
+        crate::resources::ResourceConfig,
     ),
-    Recover(&'a GenesisCredential, iroh_base::EndpointId),
+    Recover(SigningKey, NetworkAnchor, iroh_base::EndpointId),
 }
 
 struct SavedAnchor([u8; 64]);
@@ -281,7 +281,7 @@ impl NativeNetwork {
     ) -> Result<Self, NodeError> {
         Self::initialize(
             path.as_ref(),
-            Initialization::Pairing(invitation, key, config),
+            Initialization::Pairing(invitation.clone(), key.clone(), config.clone()),
             alias,
         )
         .await
@@ -327,7 +327,7 @@ impl NativeNetwork {
     ) -> Result<Self, NodeError> {
         Self::initialize(
             path.as_ref(),
-            Initialization::Recover(credential, contact),
+            Initialization::Recover(credential.root.clone(), credential.anchor(), contact),
             None,
         )
         .await
@@ -335,91 +335,75 @@ impl NativeNetwork {
 
     async fn initialize(
         path: &Path,
-        initialization: Initialization<'_>,
+        initialization: Initialization,
         alias: Option<&DeviceAlias>,
     ) -> Result<Self, NodeError> {
-        let path = path.as_ref();
         ensure_absent(path)?;
         let parent = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
-        fs::create_dir_all(parent)?;
-        let staging = parent.join(format!(".miopunch-create-{:032x}", rand::random::<u128>()));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder.create(&staging)?;
-        let prepared = match initialization {
-            Initialization::Create => Self::prepare(&staging).await,
+        let alias = alias.cloned();
+        let staging = StagedDirectory::prepare(parent, "create", move |staging| async move {
+            Self::prepare_initialization(&staging, initialization, alias.as_ref()).await
+        })
+        .await?;
+        staging.publish(path, parent)?;
+        Self::open_migration_context(path).await
+    }
+
+    async fn prepare_initialization(
+        staging: &Path,
+        initialization: Initialization,
+        alias: Option<&DeviceAlias>,
+    ) -> Result<(), NodeError> {
+        match initialization {
+            Initialization::Create => Self::prepare(staging).await?,
             Initialization::Join(invitation) => {
-                Self::prepare_join(&staging, invitation, &SigningKey::generate()).await
+                Self::prepare_join(staging, invitation, &SigningKey::generate()).await?;
             }
             Initialization::Migration(invitation, key) => {
-                match Self::prepare_join(&staging, invitation, key).await {
-                    Ok(()) => write_private(&staging.join("migration.managed"), b"1")
-                        .and_then(|_| sync_directory(&staging).map_err(NodeError::from)),
-                    Err(error) => Err(error),
-                }
+                Self::prepare_join(staging, invitation, &key).await?;
+                write_private(&staging.join("migration.managed"), b"1")?;
+                sync_directory(staging)?;
             }
             Initialization::Pairing(invitation, key, config) => {
                 let material = ManualInvitation::decode(&invitation.material_bytes()?)
                     .map_err(|_| NodeError::InvalidData)?;
-                match Self::prepare_join(&staging, material, key).await {
-                    Ok(()) => (|| {
-                        write_private(
-                            &staging.join(RESOURCE_CONFIGURATION),
-                            &serde_json::to_vec(config).map_err(std::io::Error::other)?,
-                        )?;
-                        write_private(&staging.join("client.invitation"), &invitation.encode()?)?;
-                        sync_directory(&staging)?;
-                        Ok(())
-                    })(),
-                    Err(error) => Err(error),
-                }
-            }
-            Initialization::Recover(credential, contact) => {
-                Self::prepare_recovery(&staging, credential, contact).await
-            }
-        };
-        let prepared = prepared.and_then(|()| {
-            if let Some(alias) = alias {
-                let key = SigningKey::from_bytes(&*CredentialFile::NodeKey.read(&staging)?);
-                let mut naming = DeviceNaming::default();
-                naming.set_alias(&key, alias)?;
+                Self::prepare_join(staging, material, &key).await?;
                 write_private(
-                    &staging.join(DEVICE_NAMES),
-                    &naming
-                        .to_native_storage(key.verifying_key())
-                        .map_err(std::io::Error::other)?,
+                    &staging.join(RESOURCE_CONFIGURATION),
+                    &serde_json::to_vec(&config).map_err(std::io::Error::other)?,
                 )?;
-                sync_directory(&staging)?;
+                write_private(&staging.join("client.invitation"), &invitation.encode()?)?;
+                sync_directory(staging)?;
             }
-            Ok(())
-        });
-        if let Err(error) = prepared {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(error);
+            Initialization::Recover(root, anchor, contact) => {
+                Self::prepare_recovery(staging, &root, anchor, contact).await?;
+            }
         }
-        if let Err(error) = ensure_absent(path) {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(error);
+        if let Some(alias) = alias {
+            let key = SigningKey::from_bytes(&*CredentialFile::NodeKey.read(staging)?);
+            let mut naming = DeviceNaming::default();
+            naming.set_alias(&key, alias)?;
+            write_private(
+                &staging.join(DEVICE_NAMES),
+                &naming
+                    .to_native_storage(key.verifying_key())
+                    .map_err(std::io::Error::other)?,
+            )?;
+            sync_directory(staging)?;
         }
-        if let Err(error) = publish_new_directory(&staging, path, parent) {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(error);
-        }
-        sync_directory(parent)?;
-        Self::open_migration_context(path).await
+        Ok(())
     }
 
     async fn prepare_recovery(
         path: &Path,
-        credential: &GenesisCredential,
+        root: &SigningKey,
+        anchor: NetworkAnchor,
         contact: iroh_base::EndpointId,
     ) -> Result<(), NodeError> {
         let key = SigningKey::generate();
-        let anchor = credential.anchor();
         let binding = RecoveryBinding {
             contact,
             attempt: rand::random(),
@@ -428,11 +412,11 @@ impl NativeNetwork {
         write_private(&path.join(ANCHOR), &SavedAnchor::encode(anchor).0)?;
         CredentialFile::GenesisCredential.write(
             path,
-            &SavedGenesisCredential::encode(&credential.root, anchor.genesis).0,
+            &SavedGenesisCredential::encode(root, anchor.genesis).0,
             false,
         )?;
         write_private(&path.join(RECOVERY_BINDING), &binding.encode())?;
-        let store = ManagementStore::open(path.join(MANAGEMENT_DB), anchor).await?;
+        let store = open_new_staging_store(path, anchor).await?;
         store.close().await;
         sync_directory(path)?;
         Ok(())
@@ -453,7 +437,7 @@ impl NativeNetwork {
             &SavedAnchor::encode(invitation.anchor).0,
         )?;
         write_private(&path.join(JOIN_BINDING), &binding.encode())?;
-        let store = ManagementStore::open(path.join(MANAGEMENT_DB), invitation.anchor).await?;
+        let store = open_new_staging_store(path, invitation.anchor).await?;
         store.close().await;
         sync_directory(path)?;
         Ok(())
@@ -500,21 +484,26 @@ impl NativeNetwork {
         )?;
         write_private(&path.join(ANCHOR), &SavedAnchor::encode(anchor).0)?;
         CredentialFile::AdmissionSecret.write(path, admission_secret.saved_bytes(), false)?;
-        let mut store = ManagementStore::open(path.join(MANAGEMENT_DB), anchor).await?;
-        let create = ManagementRecord::new(header, None);
-        store.ingest(&create).await?;
-        if store.apply_ready().await? != 1
-            || store.nodes() != vec![(node_key.verifying_key(), Access::manage())]
-        {
-            return Err(NodeError::InvalidData);
+        let mut store = open_new_staging_store(path, anchor).await?;
+        let result = async {
+            let create = ManagementRecord::new(header, None);
+            store.ingest(&create).await?;
+            if store.apply_ready().await? != 1
+                || store.nodes() != vec![(node_key.verifying_key(), Access::manage())]
+            {
+                return Err(NodeError::InvalidData);
+            }
+            store
+                .set_current_admission(
+                    &AdmissionScope::new(*anchor.root.as_bytes(), 0),
+                    &admission_secret,
+                )
+                .await?;
+            Ok(())
         }
-        store
-            .set_current_admission(
-                &AdmissionScope::new(*anchor.root.as_bytes(), 0),
-                &admission_secret,
-            )
-            .await?;
+        .await;
         store.close().await;
+        result?;
         sync_directory(path)?;
         Ok(())
     }
@@ -559,9 +548,13 @@ impl NativeNetwork {
         let mut node = Self::open_migration_context(path).await?;
         // The lower-level public opener has the same inherited-counter stop
         // as the client host; opening a known backup is itself an activation.
-        node.replacement_ready = crate::native_node_replacement::prepare_for_open(&node)
-            .await
-            .map_err(|_| NodeError::InvalidData)?;
+        match crate::native_node_replacement::prepare_for_open(&node).await {
+            Ok(ready) => node.replacement_ready = ready,
+            Err(_) => {
+                node.close().await;
+                return Err(NodeError::InvalidData);
+            }
+        }
         Ok(node)
     }
 
@@ -584,7 +577,12 @@ impl NativeNetwork {
         invitation: ManualInvitation,
         key: &SigningKey,
     ) -> Result<Self, NodeError> {
-        Self::initialize(path, Initialization::Migration(invitation, key), None).await
+        Self::initialize(
+            path,
+            Initialization::Migration(invitation, key.clone()),
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn open_migration_context(path: &Path) -> Result<Self, NodeError> {
@@ -617,140 +615,166 @@ impl NativeNetwork {
         if !path.join(MANAGEMENT_DB).is_file() {
             return Err(NodeError::InvalidData);
         }
-        let mut store = ManagementStore::open(path.join(MANAGEMENT_DB), anchor).await?;
-        // Approval's Add/result can have committed before process exit without
-        // its materialized view. Recover ready records before exposing the
-        // reopened node's authority or making admission decisions.
-        store.apply_ready().await?;
-        crate::admission_rotation::recover_rotation_material(&mut store, path).await?;
-        if join.is_none() && recovery.is_none() && store.get_record(anchor.genesis).await?.is_none()
-        {
-            return Err(NodeError::InvalidData);
-        }
-        let (scope, mut secret) = if path.join(ADMISSION_MATERIAL).exists() {
-            // Migrate the original epoch-zero file even if superseded. Do not
-            // introduce a new prerequisite for non-service profiles.
-            #[cfg(windows)]
-            if path.join(ADMISSION_SECRET).exists()
-                && crate::windows_service::config::is_protected_machine_path(
-                    &path.join(ADMISSION_SECRET),
-                )?
+        let mut opened_store = Some(ManagementStore::open(path.join(MANAGEMENT_DB), anchor).await?);
+        let opened = async {
+            let store = opened_store.as_mut().expect("opened management store");
+            // Approval's Add/result can have committed before process exit without
+            // its materialized view. Recover ready records before exposing the
+            // reopened node's authority or making admission decisions.
+            store.apply_ready().await?;
+            crate::admission_rotation::recover_rotation_material(store, path).await?;
+            if join.is_none()
+                && recovery.is_none()
+                && store.get_record(anchor.genesis).await?.is_none()
             {
-                CredentialFile::AdmissionSecret.read::<32>(path)?;
+                return Err(NodeError::InvalidData);
             }
-            let bytes = read_array::<40>(&path.join(ADMISSION_MATERIAL))?;
-            (
-                AdmissionScope::new(
-                    *anchor.root.as_bytes(),
-                    u64::from_be_bytes(bytes[..8].try_into().unwrap()),
-                ),
-                Some(AdmissionSecret::from_saved(bytes[8..].try_into().unwrap())),
-            )
-        } else if path.join(ADMISSION_SECRET).exists() {
-            (
-                AdmissionScope::new(*anchor.root.as_bytes(), 0),
-                Some(AdmissionSecret::from_saved(
-                    *CredentialFile::AdmissionSecret.read(path)?,
-                )),
-            )
-        } else if join.is_some() || recovery.is_some() {
-            (AdmissionScope::new(*anchor.root.as_bytes(), 0), None)
-        } else {
-            return Err(NodeError::InvalidData);
-        };
-        if let Some(material) = &secret {
-            if !store
-                .current_admission_matches(&scope, &material.fingerprint(&scope))
-                .await?
-            {
-                if join.is_none() && recovery.is_none() {
-                    return Err(NodeError::InvalidData);
+            let (scope, mut secret) = if path.join(ADMISSION_MATERIAL).exists() {
+                // Migrate the original epoch-zero file even if superseded. Do not
+                // introduce a new prerequisite for non-service profiles.
+                #[cfg(windows)]
+                if path.join(ADMISSION_SECRET).exists()
+                    && crate::windows_service::config::is_protected_machine_path(
+                        &path.join(ADMISSION_SECRET),
+                    )?
+                {
+                    CredentialFile::AdmissionSecret.read::<32>(path)?;
                 }
-                // A crash between private-file fsync and database commit is
-                // still pending. A retry must pin the credential before use.
-                secret = None;
-            }
-        }
-        let mut rejoin_pending = false;
-        if let Some(binding) = join {
-            rejoin_pending = store.pending_rejoin_material(binding.request_id).await?;
-            if rejoin_pending
-                || store
-                    .expected_admission_generation(binding.request_id)
+                let bytes = read_array::<40>(&path.join(ADMISSION_MATERIAL))?;
+                (
+                    AdmissionScope::new(
+                        *anchor.root.as_bytes(),
+                        u64::from_be_bytes(bytes[..8].try_into().unwrap()),
+                    ),
+                    Some(AdmissionSecret::from_saved(bytes[8..].try_into().unwrap())),
+                )
+            } else if path.join(ADMISSION_SECRET).exists() {
+                (
+                    AdmissionScope::new(*anchor.root.as_bytes(), 0),
+                    Some(AdmissionSecret::from_saved(
+                        *CredentialFile::AdmissionSecret.read(path)?,
+                    )),
+                )
+            } else if join.is_some() || recovery.is_some() {
+                (AdmissionScope::new(*anchor.root.as_bytes(), 0), None)
+            } else {
+                return Err(NodeError::InvalidData);
+            };
+            if let Some(material) = &secret {
+                if !store
+                    .current_admission_matches(&scope, &material.fingerprint(&scope))
                     .await?
-                    .is_some_and(|generation| generation > scope.secret_generation())
-            {
-                secret = None;
+                {
+                    if join.is_none() && recovery.is_none() {
+                        return Err(NodeError::InvalidData);
+                    }
+                    // A crash between private-file fsync and database commit is
+                    // still pending. A retry must pin the credential before use.
+                    secret = None;
+                }
             }
+            let mut rejoin_pending = false;
+            if let Some(binding) = join {
+                rejoin_pending = store.pending_rejoin_material(binding.request_id).await?;
+                if rejoin_pending
+                    || store
+                        .expected_admission_generation(binding.request_id)
+                        .await?
+                        .is_some_and(|generation| generation > scope.secret_generation())
+                {
+                    secret = None;
+                }
+            }
+            let node_id = SecretKey::from_bytes(node_key.as_bytes()).public();
+            let gate = AdmissionGate::new(node_id, scope.clone(), secret.clone());
+            gate.register_p2panda_defaults(*anchor.root.as_bytes());
+            store.attach_authorization_gate(gate.clone());
+            let mut udp = NatConnector::new(None, UdpPolicy::default());
+            if let Ok(config) =
+                crate::resources::ResourceConfig::load(&path.join(RESOURCE_CONFIGURATION))
+                && let Ok(configured) = udp.for_endpoint(
+                    None,
+                    Vec::new(),
+                    !config.udp_direct_disabled,
+                    &config.maintenance,
+                )
+            {
+                udp = configured;
+            }
+            let device_naming = match fs::read(path.join(DEVICE_NAMES)) {
+                Ok(raw) => DeviceNaming::from_native_storage(&raw, node_key.verifying_key())
+                    .map_err(|_| NodeError::InvalidData)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    DeviceNaming::default()
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if !device_naming.names.is_valid() {
+                return Err(NodeError::InvalidData);
+            }
+            Ok(Self {
+                node_key,
+                anchor,
+                store: opened_store.take().expect("opened management store"),
+                gate,
+                scope,
+                secret,
+                join,
+                rejoin_pending,
+                recovery,
+                management_instance: rand::random(),
+                directory: path.to_path_buf(),
+                device_naming,
+                replacement_ready: true,
+                external_file_backend: None,
+                udp: Arc::new(udp),
+                control_udp_rounds: Arc::default(),
+                #[cfg(feature = "miopunch-test-hooks")]
+                suppress_member_direct_announcements: false,
+            })
         }
-        let node_id = SecretKey::from_bytes(node_key.as_bytes()).public();
-        let gate = AdmissionGate::new(node_id, scope.clone(), secret.clone());
-        gate.register_p2panda_defaults(*anchor.root.as_bytes());
-        store.attach_authorization_gate(gate.clone());
-        let mut udp = NatConnector::new(None, UdpPolicy::default());
-        if let Ok(config) =
-            crate::resources::ResourceConfig::load(&path.join(RESOURCE_CONFIGURATION))
-            && let Ok(configured) = udp.for_endpoint(
-                None,
-                Vec::new(),
-                !config.udp_direct_disabled,
-                &config.maintenance,
-            )
-        {
-            udp = configured;
-        }
-        let device_naming = match fs::read(path.join(DEVICE_NAMES)) {
-            Ok(raw) => DeviceNaming::from_native_storage(&raw, node_key.verifying_key())
-                .map_err(|_| NodeError::InvalidData)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => DeviceNaming::default(),
-            Err(error) => return Err(error.into()),
+        .await;
+        let mut node = match opened {
+            Ok(node) => node,
+            Err(error) => {
+                opened_store
+                    .expect("store was not transferred to a node")
+                    .close()
+                    .await;
+                return Err(error);
+            }
         };
-        if !device_naming.names.is_valid() {
-            return Err(NodeError::InvalidData);
+        if let Err(error) = node.finish_open(path).await {
+            node.close().await;
+            return Err(error);
         }
-        let mut node = Self {
-            node_key,
-            anchor,
-            store,
-            gate,
-            scope,
-            secret,
-            join,
-            rejoin_pending,
-            recovery,
-            management_instance: rand::random(),
-            directory: path.to_path_buf(),
-            device_naming,
-            replacement_ready: true,
-            external_file_backend: None,
-            udp: Arc::new(udp),
-            control_udp_rounds: Arc::default(),
-            #[cfg(feature = "miopunch-test-hooks")]
-            suppress_member_direct_announcements: false,
-        };
-        node.restore_rotation_gate().await?;
+        Ok(node)
+    }
+
+    async fn finish_open(&mut self, path: &Path) -> Result<(), NodeError> {
+        self.restore_rotation_gate().await?;
         // Completed recovery and the signed canonical creation history remain
         // usable after local custody deletion. Only incomplete recovery still
         // needs the retained credential to resume its root proof.
-        if let Some(binding) = node.recovery {
+        if let Some(binding) = self.recovery {
             if !path.join(GENESIS_CREDENTIAL).exists()
-                && !node.has_completed_root_recovery(binding).await?
+                && !self.has_completed_root_recovery(binding).await?
             {
                 return Err(NodeError::InvalidData);
             }
         }
-        if node.join.is_some() {
-            if let Some(binding) = node.recovery {
-                if !node.has_completed_root_recovery(binding).await? {
+        if self.join.is_some() {
+            if let Some(binding) = self.recovery {
+                if !self.has_completed_root_recovery(binding).await? {
                     return Err(NodeError::InvalidData);
                 }
                 // A single fsynced join-binding publication selects the new
                 // active lifecycle. Keep the old signed recovery history and
                 // binding as inert audit material, without two active flows.
-                node.recovery = None;
+                self.recovery = None;
             }
         }
-        Ok(node)
+        Ok(())
     }
 
     pub fn status(&self) -> NodeStatus {
@@ -1772,13 +1796,130 @@ impl NativeNetwork {
     }
 }
 
+struct StagedDirectory {
+    path: PathBuf,
+    published: bool,
+}
+
+async fn open_new_staging_store(
+    path: &Path,
+    anchor: NetworkAnchor,
+) -> Result<ManagementStore, NodeError> {
+    let database = path.join(MANAGEMENT_DB);
+    // Let SQLite initialize the contents, not the owner or permissions.
+    #[cfg(windows)]
+    if crate::windows_service::config::is_protected_machine_path(&database)? {
+        write_private(&database, &[])?;
+    }
+    Ok(ManagementStore::open(database, anchor).await?)
+}
+
+impl StagedDirectory {
+    async fn prepare<F>(
+        parent: &Path,
+        label: &'static str,
+        prepare: impl FnOnce(PathBuf) -> F + Send + 'static,
+    ) -> Result<Self, NodeError>
+    where
+        F: std::future::Future<Output = Result<(), NodeError>> + Send + 'static,
+    {
+        fs::create_dir_all(parent)?;
+        // Resolve once before handing ownership to the worker.
+        let path = std::path::absolute(parent)?
+            .join(format!(".miopunch-{label}-{:032x}", rand::random::<u128>()));
+        // Only preparation runs independently. Dropping the caller detaches
+        // the worker so SQLite can settle, but drops its staging result and
+        // cannot publish a cancelled initialization or restore.
+        tokio::spawn(async move {
+            let directory = Self::create(path)?;
+            prepare(directory.path.clone()).await?;
+            Ok(directory)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    fn create(path: PathBuf) -> Result<Self, NodeError> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        #[cfg(windows)]
+        if crate::windows_service::config::is_protected_machine_path(&path)? {
+            drop(crate::windows_service::config::create_protected_directory(
+                &path,
+            )?);
+            return Ok(Self {
+                path,
+                published: false,
+            });
+        }
+        builder.create(&path)?;
+        Ok(Self {
+            path,
+            published: false,
+        })
+    }
+
+    fn publish(mut self, target: &Path, parent: &Path) -> Result<(), NodeError> {
+        ensure_absent(target)?;
+        publish_new_directory(&self.path, target, parent)?;
+        self.published = true;
+        sync_directory(parent)?;
+        Ok(())
+    }
+}
+
+impl Drop for StagedDirectory {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        let Err(error) = fs::remove_dir_all(&self.path) else {
+            return;
+        };
+        #[cfg(windows)]
+        const SHARING_VIOLATION: i32 =
+            windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32;
+        #[cfg(windows)]
+        if error.raw_os_error() == Some(SHARING_VIOLATION)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            // ManagementStore::open can fail before returning an owned store
+            // to close. SQLx then drops the pool and its worker releases the
+            // Windows file handles asynchronously. Allow that shutdown to finish.
+            let path = self.path.clone();
+            drop(runtime.spawn_blocking(move || {
+                let mut error = error;
+                for delay in [10, 20, 40, 80, 160, 320] {
+                    if error.raw_os_error() != Some(SHARING_VIOLATION) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                    match fs::remove_dir_all(&path) {
+                        Ok(()) => return,
+                        Err(next) => error = next,
+                    }
+                }
+                log_staging_cleanup_failure(&path, error);
+            }));
+            return;
+        }
+        log_staging_cleanup_failure(&self.path, error);
+    }
+}
+
+fn log_staging_cleanup_failure(path: &Path, error: std::io::Error) {
+    if error.kind() != std::io::ErrorKind::NotFound {
+        tracing::warn!(path = %path.display(), %error, "could not remove node staging directory");
+    }
+}
+
 async fn copy_node_backup(source: &Path, target: &Path, restoring: bool) -> Result<(), NodeError> {
     ensure_absent(target)?;
     let parent = target
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
     #[cfg(windows)]
     if crate::windows_service::config::is_protected_machine_path(&source.join(NODE_KEY))?
         && !crate::windows_service::config::is_protected_machine_path(target)?
@@ -1789,64 +1930,72 @@ async fn copy_node_backup(source: &Path, target: &Path, restoring: bool) -> Resu
         )
         .into());
     }
-    let staging = parent.join(format!(".miopunch-backup-{:032x}", rand::random::<u128>()));
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(&staging)?;
-    let prepare = async {
-        for credential in [CredentialFile::NodeKey, CredentialFile::AdmissionSecret] {
-            if source.join(credential.name()).exists() {
-                credential.write(&staging, &*credential.read::<32>(source)?, false)?;
-            }
+    let source = std::path::absolute(source)?;
+    let staging = StagedDirectory::prepare(parent, "backup", move |staging| async move {
+        prepare_node_backup(&source, &staging, restoring).await
+    })
+    .await?;
+    staging.publish(target, parent)
+}
+
+async fn prepare_node_backup(
+    source: &Path,
+    staging: &Path,
+    restoring: bool,
+) -> Result<(), NodeError> {
+    for credential in [CredentialFile::NodeKey, CredentialFile::AdmissionSecret] {
+        if source.join(credential.name()).exists() {
+            credential.write(staging, &*credential.read::<32>(source)?, false)?;
         }
-        let genesis = CredentialFile::GenesisCredential;
-        if source.join(genesis.name()).exists() {
-            genesis.write(&staging, &*genesis.read::<64>(source)?, false)?;
+    }
+    let genesis = CredentialFile::GenesisCredential;
+    if source.join(genesis.name()).exists() {
+        genesis.write(staging, &*genesis.read::<64>(source)?, false)?;
+    }
+    for name in [
+        ANCHOR,
+        MANAGEMENT_DB,
+        JOIN_BINDING,
+        ADMISSION_MATERIAL,
+        RECOVERY_BINDING,
+        RESOURCE_CONFIGURATION,
+        MAINTENANCE_CONTACTS,
+        DEVICE_NAMES,
+        "services.records",
+        "services.guest-invitation",
+        "client.invitation",
+        "client.recovery-save",
+        "device.operations",
+        "credential.custody",
+        "replacement.package",
+        "replacement.settings",
+    ] {
+        let path = source.join(name);
+        if path.exists() {
+            write_private(&staging.join(name), &fs::read(path)?)?;
         }
-        for name in [
-            ANCHOR,
-            MANAGEMENT_DB,
-            JOIN_BINDING,
-            ADMISSION_MATERIAL,
-            RECOVERY_BINDING,
-            RESOURCE_CONFIGURATION,
-            MAINTENANCE_CONTACTS,
-            DEVICE_NAMES,
-            "services.records",
-            "services.guest-invitation",
-            "client.invitation",
-            "client.recovery-save",
-            "device.operations",
-            "credential.custody",
-            "replacement.package",
-            "replacement.settings",
-        ] {
-            let path = source.join(name);
-            if path.exists() {
-                write_private(&staging.join(name), &fs::read(path)?)?;
-            }
+    }
+    // Rotation's staged private references must travel with this node's
+    // database. Ignore unreferenced write temporaries and unrelated files.
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name
+            .strip_prefix("rotation.material.")
+            .is_some_and(|suffix| suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            write_private(&staging.join(name), &fs::read(entry.path())?)?;
         }
-        // Rotation's staged private references must travel with this node's
-        // database. Ignore unreferenced write temporaries and unrelated files.
-        for entry in fs::read_dir(source)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name
-                .strip_prefix("rotation.material.")
-                .is_some_and(|suffix| suffix.len() == 16 && u64::from_str_radix(suffix, 16).is_ok())
-            {
-                write_private(&staging.join(name), &fs::read(entry.path())?)?;
-            }
-        }
-        // Replay verifies the copied signed history/anchor/material before
-        // publishing anything; restoration's stop is committed in this copy.
-        let node = NativeNetwork::open(&staging).await?;
+    }
+    // Replay verifies the copied signed history/anchor/material before
+    // publishing anything; restoration's stop is committed in this copy.
+    let node = NativeNetwork::open(staging).await?;
+    let validated = async {
         crate::native_services::NativeServices::load(&node)
             .await
             .map_err(|_| NodeError::InvalidData)?;
-        crate::native_device_management::validate_saved_operations(&staging, &node)
+        crate::native_device_management::validate_saved_operations(staging, &node)
             .map_err(|_| NodeError::InvalidData)?;
         crate::native_custody::validate(&node).map_err(|_| NodeError::InvalidData)?;
         if !restoring {
@@ -1865,18 +2014,13 @@ async fn copy_node_backup(source: &Path, target: &Path, restoring: bool) -> Resu
         crate::native_node_replacement::prepare_for_open(&node)
             .await
             .map_err(|_| NodeError::InvalidData)?;
-        node.close().await;
-        sync_directory(&staging)?;
-        ensure_absent(target)?;
-        publish_new_directory(&staging, target, parent)?;
-        sync_directory(parent)?;
         Ok::<_, NodeError>(())
     }
     .await;
-    if prepare.is_err() {
-        let _ = fs::remove_dir_all(&staging);
-    }
-    prepare
+    node.close().await;
+    validated?;
+    sync_directory(staging)?;
+    Ok(())
 }
 
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), NodeError> {
@@ -1952,6 +2096,7 @@ pub(crate) fn publish_new_directory(
     target: &Path,
     _parent: &Path,
 ) -> Result<(), NodeError> {
+    crate::windows_service::config::harden_protected_tree(staging)?;
     crate::native_files::move_windows(staging, target, false).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             NodeError::AlreadyExists
@@ -1973,6 +2118,66 @@ pub(crate) fn publish_new_directory(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn cancelled_preparation_cleans_staging_after_the_sqlite_worker_closes() {
+        use super::{MANAGEMENT_DB, ManagementStore, NativeNetwork, StagedDirectory};
+        use std::{fs, time::Duration};
+
+        let base = tempfile::tempdir().unwrap();
+        let original = NativeNetwork::create(base.path().join("original"))
+            .await
+            .unwrap();
+        let anchor = original.anchor;
+        original.close().await;
+        let parent = base.path().to_owned();
+        let target = parent.join("never-published");
+        let finish_target = target.clone();
+        let (opened, entered) = tokio::sync::oneshot::channel();
+        let (release, settle) = tokio::sync::oneshot::channel();
+        let operation = tokio::spawn(async move {
+            let staging = StagedDirectory::prepare(&parent, "test", move |path| async move {
+                let store = ManagementStore::open(path.join(MANAGEMENT_DB), anchor).await?;
+                opened.send(path).unwrap();
+                settle.await.unwrap();
+                store.close().await;
+                Ok(())
+            })
+            .await?;
+            staging.publish(&finish_target, &parent)
+        });
+
+        let staging = entered.await.unwrap();
+        operation.abort();
+        assert!(operation.await.unwrap_err().is_cancelled());
+        assert!(staging.join(MANAGEMENT_DB).is_file());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fs::symlink_metadata(&staging).is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn backup_validation_error_does_not_leave_sqlite_staging() {
+        use super::NativeNetwork;
+        use std::fs;
+
+        let base = tempfile::tempdir().unwrap();
+        let source = base.path().join("source");
+        let destination = base.path().join("backup");
+        let node = NativeNetwork::create(&source).await.unwrap();
+        // Node reopening succeeds; the later service validation fails with
+        // its staged SQLite store already open.
+        fs::write(source.join("services.records"), b"not service records").unwrap();
+        assert!(node.create_backup(&destination).await.is_err());
+        assert!(!destination.exists());
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 1);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn publishing_never_replaces_an_existing_empty_directory() {

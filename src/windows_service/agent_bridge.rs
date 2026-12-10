@@ -7,19 +7,16 @@
 //! production and `tokio::io::duplex` in cross-platform automated tests.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     future::Future,
     io,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
-
-#[cfg(any(windows, test))]
-use std::collections::HashMap;
 
 #[cfg(any(windows, test))]
 use p2panda_core::VerifyingKey;
@@ -39,9 +36,10 @@ use super::{
 
 use super::{
     agent_protocol::{
-        AgentInputPacket, PriorityEgressTx, StreamInputWireEvent, VideoFragmentReassembler,
-        decode_audio_frame, decode_button, decode_cursor_update, decode_input_packet,
-        encode_desktop_release_packet, encode_input_packet, priority_egress_channel,
+        AgentInputFeedback, AgentInputPacket, InputFailure, PriorityEgressTx, StreamInputWireEvent,
+        VideoFragmentReassembler, decode_audio_frame, decode_button, decode_cursor_update,
+        decode_input_feedback, decode_input_packet, encode_desktop_release_packet,
+        encode_input_packet, priority_egress_channel,
     },
     ipc::{BinaryChannelKind, ControlMessage, FrameReader, IpcError, IpcFrame, WRITE_TIMEOUT},
     leases::LeaseRegistry,
@@ -67,6 +65,8 @@ const STREAM_TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
 const STREAM_FRAME_BUFFER: usize = 8;
 const STREAM_CONTROL_BUFFER: usize = 32;
 const STREAM_AUDIO_BUFFER: usize = 32;
+const CURSOR_FENCE_TIMEOUT: Duration = Duration::from_millis(150);
+const INPUT_ACK_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// Recorded boot-time startup recovery outcome reported by the Session N Agent.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -100,12 +100,17 @@ impl ServiceSasDispatcher {
     /// Production Windows Session 0 SAS dispatcher invoking `sas.dll!SendSAS(FALSE)`.
     #[cfg(windows)]
     pub fn system() -> Self {
-        Self::with_fn(|| match super::scm::send_sas_as_service() {
-            Ok(()) => (CtrlAltDelOutcome::Sent, None),
-            Err(err) if err.contains("SoftwareSASGeneration") => {
-                (CtrlAltDelOutcome::PolicyBlocked, Some(err))
+        use super::scm::{SasDispatchError, SasDispatched, dispatch_sas};
+        // "Sent" is dispatch only. The Session N worker independently reports
+        // the observed active desktop and input usability over the agent pipe.
+        Self::with_fn(|| match dispatch_sas() {
+            Ok(SasDispatched) => (CtrlAltDelOutcome::Sent, None),
+            Err(SasDispatchError::PolicyBlocked(message)) => {
+                (CtrlAltDelOutcome::PolicyBlocked, Some(message))
             }
-            Err(err) => (CtrlAltDelOutcome::Unavailable, Some(err)),
+            Err(SasDispatchError::Unavailable(message)) => {
+                (CtrlAltDelOutcome::Unavailable, Some(message))
+            }
         })
     }
 }
@@ -270,13 +275,72 @@ struct ActiveStreamBridge {
     cancel: CancellationToken,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum InputAck {
+    Route(u64),
+    Place { generation: u64, motion_seq: u64 },
+}
+
+#[derive(Default)]
+struct InputConfirmations {
+    agent_generation: Option<u64>,
+    next_motion_seq: u64,
+    submitted_motion_seq: u64,
+    acknowledged_motion_seq: u64,
+    physical_cursor: Point,
+    receiving: bool,
+    motion_error: Option<(u64, InputFailure)>,
+    pending: HashMap<InputAck, Option<Result<(), InputFailure>>>,
+}
+
+impl InputConfirmations {
+    fn echo(&mut self, seq: u64, point: Point) {
+        if seq > self.acknowledged_motion_seq && seq <= self.submitted_motion_seq {
+            self.physical_cursor = point;
+            self.acknowledged_motion_seq = seq;
+            if self
+                .motion_error
+                .as_ref()
+                .is_some_and(|(failed, _)| *failed <= seq)
+            {
+                self.motion_error = None;
+            }
+        }
+    }
+
+    fn observe_local_cursor(&mut self, point: Point) {
+        if self.submitted_motion_seq == self.acknowledged_motion_seq {
+            self.physical_cursor = point;
+        }
+    }
+
+    fn begin_motion(&mut self) -> u64 {
+        self.next_motion_seq += 1;
+        self.submitted_motion_seq = self.next_motion_seq;
+        self.submitted_motion_seq
+    }
+}
+
+// Synchronous DesktopHost callers cannot drive the pipe themselves. Give up
+// the Tokio executor slot in production; a current-thread caller must offload
+// to a blocking thread when the peer is on the same executor.
+fn wait_for_agent<T>(wait: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(wait)
+    } else {
+        wait()
+    }
+}
+
 struct AgentDesktopInputState {
     interactive: AtomicBool,
     capture_enabled: AtomicBool,
     focus_generation: AtomicU64,
-    motion_seq: AtomicU64,
     monitors: Mutex<Arc<[Rect]>>,
-    cursor: Mutex<(Point, u64)>,
+    confirmations: Mutex<InputConfirmations>,
+    confirmed: Condvar,
     held: Mutex<(Instant, HeldInput)>,
     active_route: Mutex<Option<(u64, FocusStop)>>,
     #[cfg(any(windows, test))]
@@ -290,9 +354,9 @@ impl Default for AgentDesktopInputState {
             interactive: AtomicBool::new(false),
             capture_enabled: AtomicBool::new(false),
             focus_generation: AtomicU64::new(0),
-            motion_seq: AtomicU64::new(0),
             monitors: Mutex::new(Arc::from([])),
-            cursor: Mutex::new((Point::default(), 0)),
+            confirmations: Mutex::new(InputConfirmations::default()),
+            confirmed: Condvar::new(),
             held: Mutex::new((Instant::now(), HeldInput::default())),
             active_route: Mutex::new(None),
             #[cfg(any(windows, test))]
@@ -304,7 +368,12 @@ impl Default for AgentDesktopInputState {
 
 impl AgentDesktopInputState {
     fn reset_on_disconnect(&self) {
-        self.interactive.store(false, Ordering::Release);
+        {
+            let mut state = self.confirmations.lock().unwrap();
+            *state = InputConfirmations::default();
+            self.interactive.store(false, Ordering::Release);
+        }
+        self.confirmed.notify_all();
         *self.monitors.lock().unwrap_or_else(|e| e.into_inner()) = Arc::from([]);
         self.focus_generation.fetch_add(1, Ordering::AcqRel);
         *self.held.lock().unwrap() = (Instant::now(), HeldInput::default());
@@ -314,32 +383,161 @@ impl AgentDesktopInputState {
     }
 
     fn apply_snapshot(&self, interactive: bool, monitors: Vec<Rect>, cursor: Point) {
-        self.interactive.store(interactive, Ordering::Release);
         *self.monitors.lock().unwrap() = Arc::from(monitors);
-        let seq = self.motion_seq.load(Ordering::Acquire);
-        *self.cursor.lock().unwrap() = (cursor, seq);
+        let mut state = self.confirmations.lock().unwrap();
+        state.observe_local_cursor(cursor);
+        self.interactive.store(interactive, Ordering::Release);
+        self.confirmed.notify_all();
     }
 
-    fn reconcile_cursor_echo(&self, point: Point, motion_seq: u64) {
-        let mut cursor = self.cursor.lock().unwrap();
-        if motion_seq >= cursor.1 {
-            *cursor = (point, motion_seq);
+    fn acknowledge(&self, ack: InputAck, result: Result<(), InputFailure>) {
+        if let Some(slot) = self.confirmations.lock().unwrap().pending.get_mut(&ack)
+            && slot.is_none()
+        {
+            *slot = Some(result);
+            self.confirmed.notify_all();
         }
     }
 
-    fn predict_motion(&self, delta: Point) -> u64 {
-        let seq = self.motion_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let monitors = self.monitors.lock().unwrap().clone();
-        let mut cursor = self.cursor.lock().unwrap();
-        let next = clamp_point_to_monitors(cursor.0, delta, &monitors);
-        *cursor = (next, seq);
-        seq
+    fn motion_failed(&self, seq: u64, error: InputFailure) {
+        let mut state = self.confirmations.lock().unwrap();
+        if seq > state.acknowledged_motion_seq
+            && seq <= state.submitted_motion_seq
+            && state
+                .motion_error
+                .as_ref()
+                .is_none_or(|(failed, _)| *failed <= seq)
+        {
+            state.motion_error = Some((seq, error));
+            self.confirmed.notify_all();
+        }
     }
 
-    fn predict_place(&self, point: Point) -> u64 {
-        let seq = self.motion_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.cursor.lock().unwrap() = (point, seq);
-        seq
+    fn wait_ack(&self, agent_generation: u64, ack: InputAck) -> io::Result<()> {
+        wait_for_agent(|| {
+            let state = self.confirmations.lock().unwrap();
+            let (mut state, _) = self
+                .confirmed
+                .wait_timeout_while(state, INPUT_ACK_TIMEOUT, |state| {
+                    state.agent_generation == Some(agent_generation)
+                        && state.pending.get(&ack).is_some_and(Option::is_none)
+                })
+                .unwrap();
+            if state.agent_generation != Some(agent_generation) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "Desktop Agent disconnected",
+                ));
+            }
+            match state.pending.remove(&ack).flatten() {
+                Some(result) => result.map_err(InputFailure::into_io_error),
+                None => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Desktop Agent input acknowledgment timed out",
+                )),
+            }
+        })
+    }
+
+    fn cursor(&self) -> io::Result<Point> {
+        let state = self.confirmations.lock().unwrap();
+        if !self.interactive.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Desktop Agent input is unavailable",
+            ));
+        }
+        let agent = state.agent_generation;
+        let target = state.submitted_motion_seq;
+        if state.acknowledged_motion_seq >= target {
+            return Ok(state.physical_cursor);
+        }
+        drop(state);
+        wait_for_agent(|| {
+            let state = self.confirmations.lock().unwrap();
+            let (state, _) = self
+                .confirmed
+                .wait_timeout_while(state, CURSOR_FENCE_TIMEOUT, |state| {
+                    state.agent_generation == agent
+                        && self.interactive.load(Ordering::Acquire)
+                        && state.acknowledged_motion_seq < target
+                        && state
+                            .motion_error
+                            .as_ref()
+                            .is_none_or(|(seq, _)| *seq < target)
+                })
+                .unwrap();
+            if state.agent_generation != agent || !self.interactive.load(Ordering::Acquire) {
+                Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "Desktop Agent input is unavailable",
+                ))
+            } else if state.acknowledged_motion_seq >= target {
+                Ok(state.physical_cursor)
+            } else if let Some((seq, error)) = &state.motion_error
+                && *seq >= target
+            {
+                Err(error.clone().into_io_error())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Desktop Agent physical cursor echo timed out",
+                ))
+            }
+        })
+    }
+
+    fn fail_focus_waiters(&self, generation: u64, reason: DesktopInputEndReason) {
+        let mut state = self.confirmations.lock().unwrap();
+        let failure = InputFailure::new(
+            "focus fence",
+            io::Error::other(format!("DesktopInput focus ended: {reason:?}")),
+        );
+        for (ack, result) in &mut state.pending {
+            let focus = match ack {
+                InputAck::Route(focus)
+                | InputAck::Place {
+                    generation: focus, ..
+                } => *focus,
+            };
+            if focus <= generation && result.as_ref().is_none_or(Result::is_ok) {
+                *result = Some(Err(failure.clone()));
+            }
+        }
+        let seq = state.submitted_motion_seq;
+        if seq > state.acknowledged_motion_seq
+            && state
+                .motion_error
+                .as_ref()
+                .is_none_or(|(failed, _)| *failed < seq)
+        {
+            state.motion_error = Some((seq, failure));
+        }
+        self.confirmed.notify_all();
+    }
+
+    fn reset_motion_fence(&self) {
+        let mut state = self.confirmations.lock().unwrap();
+        // Cancel old echoes without promoting the last prediction to a
+        // physical coordinate. New local snapshots can now update the cache.
+        let seq = state.submitted_motion_seq;
+        if seq > state.acknowledged_motion_seq {
+            if state
+                .motion_error
+                .as_ref()
+                .is_none_or(|(failed, _)| *failed < seq)
+            {
+                state.motion_error = Some((
+                    seq,
+                    InputFailure::new(
+                        "cursor fence",
+                        io::Error::other("DesktopInput focus ended before motion was confirmed"),
+                    ),
+                ));
+            }
+            state.submitted_motion_seq = state.acknowledged_motion_seq;
+            self.confirmed.notify_all();
+        }
     }
 
     fn push_captured(&self, event: AgentCapturedEvent) {
@@ -354,8 +552,14 @@ impl AgentDesktopInputState {
                     delta,
                     left_held,
                 } => {
-                    let seq = self.motion_seq.load(Ordering::Acquire);
-                    *self.cursor.lock().unwrap() = (cursor, seq);
+                    let mut state = self.confirmations.lock().unwrap();
+                    // A coalesced local hook event can arrive after the P0
+                    // landing ack. It cannot replace the incoming route's
+                    // physical position sample.
+                    if !state.receiving {
+                        state.observe_local_cursor(cursor);
+                    }
+                    drop(state);
                     #[cfg(windows)]
                     {
                         queue.push(Capture::Motion {
@@ -379,26 +583,6 @@ impl AgentDesktopInputState {
             }
         }
     }
-}
-
-fn clamp_point_to_monitors(before: Point, delta: Point, monitors: &[Rect]) -> Point {
-    let target = before.translated(delta);
-    if monitors.is_empty() || monitors.iter().any(|r| r.contains(target)) {
-        return target;
-    }
-    let anchor = monitors
-        .iter()
-        .find(|r| r.contains(before))
-        .or_else(|| monitors.first());
-    let Some(rect) = anchor else {
-        return target;
-    };
-    let max_x = rect.right.saturating_sub(1).max(rect.left);
-    let max_y = rect.bottom.saturating_sub(1).max(rect.top);
-    Point::new(
-        target.x.clamp(rect.left, max_x),
-        target.y.clamp(rect.top, max_y),
-    )
 }
 
 /// Service-side hub managing the currently connected Session N Desktop Agent
@@ -796,7 +980,15 @@ impl AgentBridgeHub {
                 if previous.is_some() {
                     self.desktop_input.reset_on_disconnect();
                 }
+                self.desktop_input
+                    .confirmations
+                    .lock()
+                    .unwrap()
+                    .agent_generation = Some(generation);
                 state.highest_generation = generation;
+                egress_tx.send_p0_control(ControlMessage::DesktopInputCapture {
+                    enabled: self.desktop_input.capture_enabled.load(Ordering::Acquire),
+                });
                 state.current = Some(ActiveAgentHandle {
                     generation,
                     egress: egress_tx.clone(),
@@ -816,11 +1008,7 @@ impl AgentBridgeHub {
             }
         }
 
-        // Replay sticky service-side state onto the new Agent generation on P0.
-        let capture_enabled = self.desktop_input.capture_enabled.load(Ordering::Acquire);
-        egress_tx.send_p0_control(ControlMessage::DesktopInputCapture {
-            enabled: capture_enabled,
-        });
+        // Replay sticky audio state onto the new Agent generation on P0.
         self.publish_initial_host_mute(&egress_tx);
         let exclude_pid = *self.audio_exclude_pid.lock().unwrap();
         egress_tx.send_p0_control(ControlMessage::StreamAudioExcludePid { pid: exclude_pid });
@@ -864,13 +1052,13 @@ impl AgentBridgeHub {
             }
         };
 
+        self.cleanup_generation(generation);
         egress_tx.close();
         link_cancel.cancel();
         if !writer_task.is_finished() {
             let _ = tokio::time::timeout(Duration::from_millis(500), writer_task).await;
         }
 
-        self.cleanup_generation(generation);
         read_result
     }
 
@@ -1030,7 +1218,12 @@ impl AgentBridgeHub {
                         .apply_snapshot(interactive, monitors, cursor);
                 }
                 ControlMessage::DesktopInputCursorEcho { point, motion_seq } => {
-                    self.desktop_input.reconcile_cursor_echo(point, motion_seq);
+                    self.desktop_input
+                        .confirmations
+                        .lock()
+                        .unwrap()
+                        .echo(motion_seq, point);
+                    self.desktop_input.confirmed.notify_all();
                 }
                 ControlMessage::DesktopInputHeldState {
                     keys,
@@ -1056,15 +1249,23 @@ impl AgentBridgeHub {
                     generation: focus_gen,
                     reason,
                 } => {
-                    self.desktop_input
+                    let before = self
+                        .desktop_input
                         .focus_generation
                         .fetch_max(focus_gen.saturating_add(1), Ordering::AcqRel);
                     let mut route = self.desktop_input.active_route.lock().unwrap();
-                    if let Some((active_gen, stop)) = route.as_ref()
-                        && *active_gen == focus_gen
-                    {
+                    let active_ended = route.as_ref().is_some_and(|(active, _)| {
+                        *active == focus_gen
+                            || (reason == DesktopInputEndReason::InputQueueFull
+                                && *active <= focus_gen)
+                    });
+                    if active_ended {
+                        let (_, stop) = route.take().expect("active route matched");
                         stop.end(reason);
-                        *route = None;
+                    }
+                    if active_ended || before <= focus_gen {
+                        self.desktop_input
+                            .fail_focus_waiters(focus_gen.max(before), reason);
                     }
                 }
                 ControlMessage::Shutdown { reason } => {
@@ -1176,44 +1377,103 @@ impl AgentBridgeHub {
                         warn!(generation, %err, "dropping malformed CursorUpdate from Agent");
                     }
                 },
-                BinaryChannelKind::DesktopInputEvent => match decode_input_packet(&bin.payload) {
-                    Ok(AgentInputPacket::DesktopCapturedMotion {
-                        cursor,
-                        delta,
-                        left_held,
-                    }) => {
-                        self.desktop_input
-                            .push_captured(AgentCapturedEvent::Motion {
-                                cursor,
-                                delta,
-                                left_held,
-                            });
+                BinaryChannelKind::DesktopInputEvent => {
+                    if let Some(feedback) = decode_input_feedback(&bin.payload) {
+                        match feedback {
+                            Ok(AgentInputFeedback::Route { generation, result }) => {
+                                self.desktop_input
+                                    .acknowledge(InputAck::Route(generation), result);
+                            }
+                            Ok(AgentInputFeedback::Place {
+                                generation,
+                                motion_seq,
+                                result,
+                            }) => {
+                                let key = InputAck::Place {
+                                    generation,
+                                    motion_seq,
+                                };
+                                let result = match result {
+                                    Ok(point) => {
+                                        self.desktop_input
+                                            .confirmations
+                                            .lock()
+                                            .unwrap()
+                                            .echo(motion_seq, point);
+                                        self.desktop_input.confirmed.notify_all();
+                                        Ok(())
+                                    }
+                                    Err(error) => {
+                                        self.desktop_input.motion_failed(motion_seq, error.clone());
+                                        Err(error)
+                                    }
+                                };
+                                self.desktop_input.acknowledge(key, result);
+                            }
+                            Ok(AgentInputFeedback::MotionFailed { motion_seq, error }) => {
+                                self.desktop_input.motion_failed(motion_seq, error);
+                            }
+                            Ok(AgentInputFeedback::Status {
+                                stream_id,
+                                desktop,
+                                result,
+                            }) => match result {
+                                Ok(()) => info!(
+                                    generation,
+                                    session_id,
+                                    ?stream_id,
+                                    ?desktop,
+                                    "Agent input is usable"
+                                ),
+                                Err(error) => {
+                                    warn!(generation, session_id, ?stream_id, ?desktop, operation = %error.operation, os_code = ?error.os_code, message = %error.message, "Agent input is unavailable")
+                                }
+                            },
+                            Err(err) => {
+                                warn!(generation, %err, "dropping malformed Agent input feedback")
+                            }
+                        }
+                        return false;
                     }
-                    Ok(AgentInputPacket::DesktopCapturedEvent {
-                        generation: focus_gen,
-                        input,
-                    }) => {
-                        self.desktop_input
-                            .push_captured(AgentCapturedEvent::Routed {
-                                generation: focus_gen,
-                                input,
-                            });
+                    match decode_input_packet(&bin.payload) {
+                        Ok(AgentInputPacket::DesktopCapturedMotion {
+                            cursor,
+                            delta,
+                            left_held,
+                        }) => {
+                            self.desktop_input
+                                .push_captured(AgentCapturedEvent::Motion {
+                                    cursor,
+                                    delta,
+                                    left_held,
+                                });
+                        }
+                        Ok(AgentInputPacket::DesktopCapturedEvent {
+                            generation: focus_gen,
+                            input,
+                        }) => {
+                            self.desktop_input
+                                .push_captured(AgentCapturedEvent::Routed {
+                                    generation: focus_gen,
+                                    input,
+                                });
+                        }
+                        Ok(other) => {
+                            warn!(
+                                generation,
+                                ?other,
+                                "ignoring unexpected DesktopInputEvent direction from Agent"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                generation,
+                                %err,
+                                "dropping malformed DesktopInputEvent from Agent"
+                            );
+                        }
                     }
-                    Ok(other) => {
-                        warn!(
-                            generation,
-                            ?other,
-                            "ignoring unexpected DesktopInputEvent direction from Agent"
-                        );
-                    }
-                    Err(err) => {
-                        warn!(
-                            generation,
-                            %err,
-                            "dropping malformed DesktopInputEvent from Agent"
-                        );
-                    }
-                },
+                }
                 other => {
                     warn!(
                         generation,
@@ -1583,8 +1843,8 @@ impl AgentDesktopStreamHost {
     }
 }
 
-/// Service-side [`DesktopHost`] adapter forwarding DesktopInput capture/routing/
-/// injection over the Agent IPC pipe without ever blocking the Tokio runtime.
+/// Service-side [`DesktopHost`] adapter. Only cursor/installation barriers
+/// wait for the worker; the pipe reader never calls back into DesktopHost.
 pub struct AgentDesktopHost {
     hub: Arc<AgentBridgeHub>,
 }
@@ -1604,21 +1864,94 @@ impl AgentDesktopHost {
         cancellation: FocusStop,
         dragging: bool,
     ) -> bool {
-        let Some(egress) = self.hub.active_egress() else {
-            return false;
+        self.install_route(
+            generation,
+            cancellation,
+            ControlMessage::DesktopInputRoute {
+                generation,
+                dragging,
+            },
+        )
+    }
+
+    fn install_route(
+        &self,
+        generation: u64,
+        cancellation: FocusStop,
+        command: ControlMessage,
+    ) -> bool {
+        let desktop = &self.hub.desktop_input;
+        let ack = InputAck::Route(generation);
+        let agent_generation = {
+            let agent = self.hub.active_agent.lock().unwrap();
+            let Some(agent) = agent.current.as_ref().filter(|_| self.interactive()) else {
+                return false;
+            };
+            desktop.reset_motion_fence();
+            desktop
+                .focus_generation
+                .store(generation, Ordering::Release);
+            *desktop.active_route.lock().unwrap() = Some((generation, cancellation));
+            let mut state = desktop.confirmations.lock().unwrap();
+            state.receiving = matches!(command, ControlMessage::DesktopInputReceiveRoute { .. });
+            state.pending.insert(ack, None);
+            if !agent.egress.send_p0_control(command) {
+                state.pending.remove(&ack);
+                state.receiving = false;
+                desktop.active_route.lock().unwrap().take();
+                return false;
+            }
+            agent.generation
         };
-        if !self.hub.desktop_input.interactive.load(Ordering::Acquire) {
+        let result = desktop.wait_ack(agent_generation, ack);
+        if let Err(error) = result {
+            warn!(generation, %error, "Desktop Agent did not install the focus route");
+            self.fence_focus(Some(agent_generation), generation, false);
             return false;
         }
-        self.hub
-            .desktop_input
+        let active = desktop.active_route.lock().unwrap();
+        active
+            .as_ref()
+            .is_some_and(|(active, _)| *active == generation)
+    }
+
+    fn fence_focus(&self, agent_generation: Option<u64>, generation: u64, recover: bool) {
+        let agent = self.hub.active_agent.lock().unwrap();
+        let Some(agent) = agent.current.as_ref().filter(|agent| {
+            agent_generation.is_none_or(|generation| agent.generation == generation)
+        }) else {
+            return;
+        };
+        let desktop = &self.hub.desktop_input;
+        let mut active = desktop.active_route.lock().unwrap();
+        let was_active = active.as_ref().is_some_and(|(g, _)| *g == generation);
+        if was_active {
+            if let Some((_, stop)) = active.take() {
+                if recover {
+                    stop.end(DesktopInputEndReason::InputQueueFull);
+                }
+            }
+        }
+        if desktop
             .focus_generation
-            .store(generation, Ordering::Release);
-        *self.hub.desktop_input.active_route.lock().unwrap() = Some((generation, cancellation));
-        egress.send_p0_control(ControlMessage::DesktopInputRoute {
-            generation,
-            dragging,
-        })
+            .fetch_max(generation.saturating_add(1), Ordering::AcqRel)
+            <= generation
+            || was_active
+        {
+            desktop.reset_motion_fence();
+            desktop.confirmations.lock().unwrap().receiving = false;
+        }
+        if recover {
+            agent
+                .egress
+                .send_p0_frame(encode_input_packet(&AgentInputPacket::DesktopRecover {
+                    focus_generation: generation,
+                }));
+        } else {
+            agent
+                .egress
+                .send_p0_control(ControlMessage::DesktopInputResumeLocal { generation });
+        }
     }
 }
 
@@ -1642,25 +1975,20 @@ impl DesktopHost for AgentDesktopHost {
         self.hub.desktop_input.monitors.lock().unwrap().clone()
     }
 
-    /// Non-blocking cached cursor position reconciled asynchronously with
-    /// Agent `DesktopInputCursorEcho` updates.
     fn cursor(&self) -> io::Result<Point> {
-        if !self.interactive() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "Windows Desktop Agent is not connected",
-            ));
-        }
-        Ok(self.hub.desktop_input.cursor.lock().unwrap().0)
+        self.hub.desktop_input.cursor()
     }
 
     fn capture(&self, enabled: bool) {
+        let agent = self.hub.active_agent.lock().unwrap();
         self.hub
             .desktop_input
             .capture_enabled
             .store(enabled, Ordering::Release);
-        if let Some(egress) = self.hub.active_egress() {
-            egress.send_p0_control(ControlMessage::DesktopInputCapture { enabled });
+        if let Some(agent) = agent.current.as_ref() {
+            agent
+                .egress
+                .send_p0_control(ControlMessage::DesktopInputCapture { enabled });
         }
     }
 
@@ -1675,106 +2003,119 @@ impl DesktopHost for AgentDesktopHost {
     }
 
     fn receive_route(&self, generation: u64, cancellation: FocusStop) -> bool {
-        let Some(egress) = self.hub.active_egress() else {
-            return false;
-        };
-        if !self.hub.desktop_input.interactive.load(Ordering::Acquire) {
-            return false;
-        }
-        self.hub
-            .desktop_input
-            .focus_generation
-            .store(generation, Ordering::Release);
-        *self.hub.desktop_input.active_route.lock().unwrap() = Some((generation, cancellation));
-        egress.send_p0_control(ControlMessage::DesktopInputReceiveRoute { generation })
+        self.install_route(
+            generation,
+            cancellation,
+            ControlMessage::DesktopInputReceiveRoute { generation },
+        )
     }
 
     fn resume_local(&self, generation: u64) {
-        self.hub
-            .desktop_input
-            .focus_generation
-            .fetch_max(generation.saturating_add(1), Ordering::AcqRel);
-        {
-            let mut active = self.hub.desktop_input.active_route.lock().unwrap();
-            if active.as_ref().is_some_and(|(g, _)| *g == generation) {
-                *active = None;
-            }
-        }
-        if let Some(egress) = self.hub.active_egress() {
-            egress.send_p0_control(ControlMessage::DesktopInputResumeLocal { generation });
-        }
+        self.fence_focus(None, generation, false);
     }
 
     fn place(&self, point: Point) -> io::Result<()> {
-        let Some(egress) = self.hub.active_egress() else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "Windows Desktop Agent is not connected",
-            ));
+        let desktop = &self.hub.desktop_input;
+        let (agent_generation, generation, ack) = {
+            let agent = self.hub.active_agent.lock().unwrap();
+            let agent = agent
+                .current
+                .as_ref()
+                .filter(|_| self.interactive())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "Desktop Agent input is unavailable",
+                    )
+                })?;
+            let generation = desktop.focus_generation.load(Ordering::Acquire);
+            let mut state = desktop.confirmations.lock().unwrap();
+            let previous_seq = state.submitted_motion_seq;
+            let motion_seq = state.begin_motion();
+            let ack = InputAck::Place {
+                generation,
+                motion_seq,
+            };
+            state.pending.insert(ack, None);
+            if !agent.egress.send_p1_reliable(IpcFrame::Control(
+                ControlMessage::DesktopInputPlace {
+                    focus_generation: generation,
+                    point,
+                    motion_seq,
+                },
+            )) {
+                state.pending.remove(&ack);
+                state.submitted_motion_seq = previous_seq;
+                let agent_generation = agent.generation;
+                drop(state);
+                // Drop the agent lock before sending recovery.
+                (agent_generation, generation, None)
+            } else {
+                (agent.generation, generation, Some(ack))
+            }
         };
-        let focus_generation = self
-            .hub
-            .desktop_input
-            .focus_generation
-            .load(Ordering::Acquire);
-        let motion_seq = self.hub.desktop_input.predict_place(point);
-        if !egress.send_p1_reliable(IpcFrame::Control(ControlMessage::DesktopInputPlace {
-            focus_generation,
-            point,
-            motion_seq,
-        })) {
+        let Some(ack) = ack else {
+            self.fence_focus(Some(agent_generation), generation, true);
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "Desktop Agent disconnected or P1 saturated",
             ));
+        };
+        let result = desktop.wait_ack(agent_generation, ack);
+        if result.is_err() {
+            self.fence_focus(Some(agent_generation), generation, false);
         }
-        Ok(())
+        result
     }
 
     fn inject(&self, input: Input) -> io::Result<()> {
-        let Some(egress) = self.hub.active_egress() else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "Windows Desktop Agent is not connected",
-            ));
-        };
-        let focus_generation = self
-            .hub
-            .desktop_input
-            .focus_generation
-            .load(Ordering::Acquire);
-        let motion_seq = match input {
-            Input::Motion(delta) => self.hub.desktop_input.predict_motion(delta),
-            _ => 0,
-        };
-        let frame = encode_input_packet(&AgentInputPacket::DesktopInject {
-            focus_generation,
-            motion_seq,
-            input,
-        });
-        if !egress.send_p1_reliable(frame) {
-            // Never silently drop discrete key/button transitions: fence and release!
-            let next_gen = self
-                .hub
-                .desktop_input
-                .focus_generation
-                .fetch_add(1, Ordering::AcqRel)
-                + 1;
-            egress.send_p0_control(ControlMessage::DesktopInputResumeLocal {
-                generation: next_gen,
+        let desktop = &self.hub.desktop_input;
+        let (agent_generation, focus_generation) = {
+            let agent_slot = self.hub.active_agent.lock().unwrap();
+            let agent = agent_slot
+                .current
+                .as_ref()
+                .filter(|_| self.interactive())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "Desktop Agent input is unavailable",
+                    )
+                })?;
+            let focus_generation = desktop.focus_generation.load(Ordering::Acquire);
+            let mut state = desktop.confirmations.lock().unwrap();
+            let previous_seq = state.submitted_motion_seq;
+            let motion_seq = if matches!(input, Input::Motion(_)) {
+                state.begin_motion()
+            } else {
+                0
+            };
+            let frame = encode_input_packet(&AgentInputPacket::DesktopInject {
+                focus_generation,
+                motion_seq,
+                input,
             });
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "Desktop Agent disconnected or P1 reliable queue saturated",
-            ));
-        }
-        Ok(())
+            if agent.egress.send_p1_reliable(frame) {
+                return Ok(());
+            }
+            state.submitted_motion_seq = previous_seq;
+            (agent.generation, focus_generation)
+        };
+        self.fence_focus(Some(agent_generation), focus_generation, true);
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "Desktop Agent disconnected or P1 reliable queue saturated",
+        ))
     }
 
     fn release(&self, input: Input) {
         if !matches!(input, Input::Key { .. } | Input::Button { .. }) {
             return;
         }
+        let agent = self.hub.active_agent.lock().unwrap();
+        let Some(agent) = agent.current.as_ref() else {
+            return;
+        };
         // Advance Service and Agent focus_generation symmetrically so queued
         // P1 ops predating this release are fenced without desynchronizing
         // future injects on the Service side.
@@ -1784,14 +2125,9 @@ impl DesktopHost for AgentDesktopHost {
             .focus_generation
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
-        let Some(frame) = encode_desktop_release_packet(next_gen, input) else {
-            return;
-        };
-        if let Some(egress) = self.hub.active_egress() {
-            // P0 priority binary DesktopRelease preserves exact `down` edge
-            // (including Escape tap `down: true` + `down: false`) and uses
-            // reserved P0 release capacity.
-            egress.send_p0_frame(frame);
+        if let Some(frame) = encode_desktop_release_packet(next_gen, input) {
+            // Preserve the exact edge, including the down half of Escape taps.
+            agent.egress.send_p0_frame(frame);
         }
     }
 }

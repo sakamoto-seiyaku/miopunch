@@ -1,7 +1,7 @@
 //! Windows owns both sides of an Explorer gesture. Only an OLE file offer at an
 //! arranged edge can hand off a held button. The receiver chooses its own path.
 use std::{
-    cell::RefCell,
+    cell::Cell,
     ffi::OsString,
     os::windows::ffi::OsStringExt,
     path::PathBuf,
@@ -12,12 +12,14 @@ use std::{
         mpsc as std_mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use tokio_util::sync::CancellationToken;
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, POINTL, WPARAM},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINTL, WPARAM},
+        Graphics::Gdi::{COLOR_WINDOW, GetSysColorBrush},
         System::{
             Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL},
             Ole::{
@@ -30,20 +32,25 @@ use windows::{
         UI::{
             Shell::{DragQueryFileW, HDROP},
             WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, DispatchMessageW, LWA_ALPHA, MSG,
-                MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
-                PostThreadMessageW, QS_ALLINPUT, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes,
-                ShowWindow, TranslateMessage, WM_APP, WM_QUIT, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HTCLIENT,
+                LWA_ALPHA, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+                PostThreadMessageW, QS_ALLINPUT, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+                SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
+                TranslateMessage, UnregisterClassW, WM_APP, WM_NCHITTEST, WM_QUIT, WNDCLASSW,
+                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
-    core::{Ref, Result, implement, w},
+    core::{PCWSTR, Ref, Result, implement, w},
+};
+use windows_sys::Win32::{
+    System::LibraryLoader::GetModuleHandleW,
+    UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
 };
 
 use crate::{
     desktop_input::Point,
-    native_desktop_input::{Capture, CaptureQueue},
+    native_desktop_input::{Capture, CaptureQueue, DRAG_EDGE_RADIUS},
 };
 
 mod explorer;
@@ -65,44 +72,104 @@ impl Drop for Apartment {
     }
 }
 
-fn cancel_live(slot: &RefCell<Option<CancellationToken>>) {
-    if let Some(token) = slot.borrow_mut().take() {
-        token.cancel();
+struct EdgeClass {
+    name: Vec<u16>,
+    instance: HINSTANCE,
+}
+
+impl EdgeClass {
+    fn register(thread_id: u32) -> Result<Self> {
+        let name: Vec<_> = format!("MioCubeDragEdge-{thread_id}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        if instance.is_null() {
+            return Err(windows::core::Error::from_thread());
+        }
+        let instance = HINSTANCE(instance);
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(edge_window_proc),
+            hInstance: instance,
+            hbrBackground: unsafe { GetSysColorBrush(COLOR_WINDOW) },
+            lpszClassName: PCWSTR(name.as_ptr()),
+            ..Default::default()
+        };
+        if unsafe { RegisterClassW(&class) } == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        Ok(Self { name, instance })
     }
+}
+
+impl Drop for EdgeClass {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnregisterClassW(PCWSTR(self.name.as_ptr()), Some(self.instance));
+        }
+    }
+}
+
+unsafe extern "system" fn edge_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_NCHITTEST {
+        return LRESULT(HTCLIENT as isize);
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+#[derive(Clone)]
+struct DesiredEdge {
+    point: Point,
+    delta: Point,
+    gesture: Arc<CancellationToken>,
 }
 
 struct EdgeWindow {
     window: HWND,
     point: Point,
-    live: Rc<RefCell<Option<CancellationToken>>>,
-    _apartment: Apartment,
+    delta: Rc<Cell<Point>>,
+    gesture: Arc<CancellationToken>,
+    live: Rc<Cell<bool>>,
+    over: Rc<Cell<bool>>,
 }
+
 impl EdgeWindow {
-    fn open(point: Point, delta: Point, events: Arc<CaptureQueue>) -> Result<Self> {
-        let apartment = Apartment::open()?;
-        // This small target exists only while a left-button gesture reaches an
-        // eligible screen edge. Keep the user's source window in the foreground.
+    fn open(class: &EdgeClass, edge: DesiredEdge, events: Arc<CaptureQueue>) -> Result<Self> {
+        // Match the native arm's physical-pixel tolerance without activating
+        // or obscuring Explorer's source window.
+        let point = edge.point;
+        let side = DRAG_EDGE_RADIUS * 2 + 1;
         let window = unsafe {
             CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
-                w!("STATIC"),
-                w!("MioCube"),
+                PCWSTR(class.name.as_ptr()),
+                w!("MioCube Drag Edge"),
                 WS_POPUP,
-                point.x - 3,
-                point.y - 3,
-                7,
-                7,
+                point.x - DRAG_EDGE_RADIUS,
+                point.y - DRAG_EDGE_RADIUS,
+                side,
+                side,
                 None,
                 None,
-                None,
+                Some(class.instance),
                 None,
             )?
         };
-        let live = Rc::new(RefCell::new(None));
+        let delta = Rc::new(Cell::new(edge.delta));
+        let live = Rc::new(Cell::new(false));
+        let over = Rc::new(Cell::new(false));
         let target: IDropTarget = EdgeTarget {
             events,
-            delta,
+            delta: delta.clone(),
+            gesture: edge.gesture.clone(),
             live: live.clone(),
+            over: over.clone(),
+            reading: Cell::new(false),
         }
         .into();
         let registered = unsafe {
@@ -110,7 +177,6 @@ impl EdgeWindow {
                 .and_then(|_| RegisterDragDrop(window, &target))
         };
         if let Err(error) = registered {
-            cancel_live(&live);
             unsafe {
                 let _ = DestroyWindow(window);
             }
@@ -122,46 +188,41 @@ impl EdgeWindow {
         Ok(Self {
             window,
             point,
+            delta,
+            gesture: edge.gesture,
             live,
-            _apartment: apartment,
+            over,
         })
     }
+
+    fn reposition(&mut self, edge: &DesiredEdge) -> Result<()> {
+        self.delta.set(edge.delta);
+        if self.point != edge.point {
+            unsafe {
+                SetWindowPos(
+                    self.window,
+                    None,
+                    edge.point.x - DRAG_EDGE_RADIUS,
+                    edge.point.y - DRAG_EDGE_RADIUS,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                )?;
+            }
+            self.point = edge.point;
+        }
+        Ok(())
+    }
 }
+
 impl Drop for EdgeWindow {
     fn drop(&mut self) {
-        cancel_live(&self.live);
+        self.gesture.cancel();
         unsafe {
             let _ = RevokeDragDrop(self.window);
             let _ = DestroyWindow(self.window);
         }
     }
-}
-
-thread_local! {
-    static EDGE: RefCell<Option<EdgeWindow>> = const { RefCell::new(None) };
-}
-pub(crate) fn update_edge(edge: Option<(Point, Point)>, events: Arc<CaptureQueue>) {
-    EDGE.with(|slot| {
-        let Some((point, delta)) = edge else {
-            slot.borrow_mut().take();
-            return;
-        };
-        if slot.borrow().as_ref().is_some_and(|edge| {
-            edge.point.x.abs_diff(point.x) <= 3 && edge.point.y.abs_diff(point.y) <= 3
-        }) {
-            return;
-        }
-        slot.borrow_mut().take();
-        match EdgeWindow::open(point, delta, events) {
-            Ok(window) => *slot.borrow_mut() = Some(window),
-            Err(error) => eprintln!("could not register the Explorer edge target: {error}"),
-        }
-    });
-}
-pub(crate) fn close_edge() {
-    EDGE.with(|slot| {
-        slot.borrow_mut().take();
-    });
 }
 
 struct StgMediumGuard(STGMEDIUM);
@@ -214,14 +275,13 @@ fn dragged_files(data: &IDataObject) -> Option<Vec<PathBuf>> {
 #[implement(IDropTarget, Agile = false)]
 struct EdgeTarget {
     events: Arc<CaptureQueue>,
-    delta: Point,
-    live: Rc<RefCell<Option<CancellationToken>>>,
+    delta: Rc<Cell<Point>>,
+    gesture: Arc<CancellationToken>,
+    live: Rc<Cell<bool>>,
+    over: Rc<Cell<bool>>,
+    reading: Cell<bool>,
 }
-impl Drop for EdgeTarget {
-    fn drop(&mut self) {
-        cancel_live(&self.live);
-    }
-}
+
 impl IDropTarget_Impl for EdgeTarget_Impl {
     fn DragEnter(
         &self,
@@ -230,16 +290,26 @@ impl IDropTarget_Impl for EdgeTarget_Impl {
         at: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
-        self.DragLeave()?;
-        if let Some(paths) = data.as_ref().and_then(dragged_files) {
-            let live = CancellationToken::new();
-            if self.events.push(Capture::FileDrag {
-                cursor: Point::new(at.x, at.y),
-                delta: self.delta,
-                source: crate::native_desktop_input::FileDragSource::LocalPaths(paths),
-                live: live.clone(),
-            }) {
-                self.live.borrow_mut().replace(live);
+        self.over.set(true);
+        // GetData can pump COM; never publish an offer invalidated while it ran.
+        if !self.live.get()
+            && !self.gesture.is_cancelled()
+            && !self.reading.get()
+            && crate::windows_desktop_input::interactive()
+        {
+            self.reading.set(true);
+            let paths = data.as_ref().and_then(dragged_files);
+            self.reading.set(false);
+            if let Some(paths) = paths
+                && !self.gesture.is_cancelled()
+                && crate::windows_desktop_input::interactive()
+            {
+                self.live.set(self.events.push(Capture::FileDrag {
+                    cursor: Point::new(at.x, at.y),
+                    delta: self.delta.get(),
+                    source: crate::native_desktop_input::FileDragSource::LocalPaths(paths),
+                    live: self.gesture.as_ref().clone(),
+                }));
             }
         }
         // Explorer must never copy or move the original into the edge window.
@@ -255,7 +325,9 @@ impl IDropTarget_Impl for EdgeTarget_Impl {
         Ok(())
     }
     fn DragLeave(&self) -> Result<()> {
-        cancel_live(&self.live);
+        // OLE may leave/reenter as a target moves under a held pointer. Only
+        // the gesture owner (or button-up fallback) invalidates its offer.
+        self.over.set(false);
         Ok(())
     }
     fn Drop(
@@ -280,10 +352,10 @@ fn mark_update(pending: &AtomicBool) -> bool {
 }
 
 /// Dedicated STA Win32 message-pump thread that hosts the Explorer edge
-/// `IDropTarget` window inside the Session N User Companion process.
+/// `IDropTarget` window, separate from the low-level input hook pump.
 pub(crate) struct EdgeTargetThread {
     thread_id: u32,
-    edge: Arc<Mutex<Option<(Point, Point)>>>,
+    edge: Arc<Mutex<Option<DesiredEdge>>>,
     stopping: Arc<AtomicBool>,
     pending: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
@@ -291,27 +363,90 @@ pub(crate) struct EdgeTargetThread {
 
 impl EdgeTargetThread {
     pub(crate) fn start(events: Arc<CaptureQueue>) -> std::io::Result<Self> {
-        let edge: Arc<Mutex<Option<(Point, Point)>>> = Arc::new(Mutex::new(None));
+        let edge: Arc<Mutex<Option<DesiredEdge>>> = Arc::new(Mutex::new(None));
         let thread_edge = edge.clone();
         let stopping = Arc::new(AtomicBool::new(false));
         let thread_stopping = stopping.clone();
         let pending = Arc::new(AtomicBool::new(false));
         let thread_pending = pending.clone();
-        let (ready_tx, ready_rx) = std_mpsc::channel::<u32>();
+        let (ready_tx, ready_rx) = std_mpsc::channel::<std::io::Result<u32>>();
         let join = thread::Builder::new()
-            .name("miocube-companion-drag-edge".into())
+            .name("miocube-drag-edge".into())
             .spawn(move || {
+                let _dpi = match crate::windows_desktop_input::PhysicalPixels::enter() {
+                    Ok(dpi) => dpi,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                let tid = unsafe { GetCurrentThreadId() };
+                let (class, _apartment) = match EdgeClass::register(tid)
+                    .and_then(|class| Ok((class, Apartment::open()?)))
+                {
+                    Ok(setup) => setup,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(std::io::Error::other(error.to_string())));
+                        return;
+                    }
+                };
                 // Force creation of the thread message queue before signaling ready.
                 let mut msg = MSG::default();
                 unsafe {
                     let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
                 }
-                let tid = unsafe { GetCurrentThreadId() };
-                let _ = ready_tx.send(tid);
+                if ready_tx.send(Ok(tid)).is_err() {
+                    return;
+                }
+                let mut window: Option<EdgeWindow> = None;
+                let mut button_up_since = None;
                 while !thread_stopping.load(Ordering::Acquire) {
-                    if thread_pending.swap(false, Ordering::AcqRel) {
-                        let desired = *thread_edge.lock().unwrap_or_else(|e| e.into_inner());
-                        update_edge(desired, events.clone());
+                    let update = {
+                        let edge = thread_edge.lock().unwrap_or_else(|e| e.into_inner());
+                        thread_pending
+                            .swap(false, Ordering::AcqRel)
+                            .then(|| edge.clone())
+                    };
+                    if let Some(desired) = update {
+                        if let Some(desired) = desired.filter(|edge| !edge.gesture.is_cancelled()) {
+                            let result = if let Some(existing) = window.as_mut()
+                                && Arc::ptr_eq(&existing.gesture, &desired.gesture)
+                            {
+                                existing.reposition(&desired)
+                            } else {
+                                drop(window.take());
+                                button_up_since = None;
+                                EdgeWindow::open(&class, desired, events.clone())
+                                    .map(|opened| window = Some(opened))
+                            };
+                            if let Err(error) = result {
+                                eprintln!("could not update the Explorer edge target: {error}");
+                            }
+                        } else {
+                            drop(window.take());
+                            button_up_since = None;
+                        }
+                    }
+                    // A stationary release may not produce another capture motion.
+                    // Off the input desktop, zero from GetAsyncKeyState is not up.
+                    if let Some(armed) = &window {
+                        let known_up = crate::windows_desktop_input::interactive()
+                            && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } >= 0;
+                        if known_up && !(armed.live.get() && armed.over.get()) {
+                            let since = button_up_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= Duration::from_millis(250) {
+                                let mut edge =
+                                    thread_edge.lock().unwrap_or_else(|e| e.into_inner());
+                                if !thread_pending.load(Ordering::Acquire) {
+                                    edge.take();
+                                    drop(edge);
+                                    drop(window.take());
+                                    button_up_since = None;
+                                }
+                            }
+                        } else {
+                            button_up_since = None;
+                        }
                     }
                     unsafe {
                         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -335,11 +470,13 @@ impl EdgeTargetThread {
                         }
                     }
                 }
-                close_edge();
+                drop(window);
             })?;
         let thread_id = ready_rx
-            .recv()
-            .map_err(|_| std::io::Error::other("companion drag edge thread exited early"))?;
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|error| {
+                std::io::Error::other(format!("drag edge STA did not start: {error}"))
+            })??;
         Ok(Self {
             thread_id,
             edge,
@@ -350,17 +487,37 @@ impl EdgeTargetThread {
     }
 
     pub(crate) fn arm(&self, cursor: Point, delta: Point) {
-        *self.edge.lock().unwrap_or_else(|e| e.into_inner()) = Some((cursor, delta));
-        self.wake_update();
+        self.set_edge(Some((cursor, delta)));
     }
 
     pub(crate) fn clear(&self) {
-        *self.edge.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.wake_update();
+        self.set_edge(None);
     }
 
-    fn wake_update(&self) {
-        if mark_update(&self.pending) {
+    fn set_edge(&self, desired: Option<(Point, Point)>) {
+        let wake = {
+            let mut edge = self.edge.lock().unwrap_or_else(|e| e.into_inner());
+            match desired {
+                Some((point, delta)) => {
+                    let gesture = edge.as_ref().map_or_else(
+                        || Arc::new(CancellationToken::new()),
+                        |edge| edge.gesture.clone(),
+                    );
+                    *edge = Some(DesiredEdge {
+                        point,
+                        delta,
+                        gesture,
+                    });
+                }
+                None => {
+                    if let Some(previous) = edge.take() {
+                        previous.gesture.cancel();
+                    }
+                }
+            }
+            mark_update(&self.pending)
+        };
+        if wake {
             unsafe {
                 let _ = PostThreadMessageW(
                     self.thread_id,
@@ -376,11 +533,13 @@ impl EdgeTargetThread {
 impl Drop for EdgeTargetThread {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
-        *self.edge.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear();
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
         }
-        if let Some(join) = self.join.take() {
+        // A provider can be stuck in synchronous GetData. Its gesture is
+        // already cancelled; don't wait for external COM on shutdown.
+        if let Some(join) = self.join.take().filter(|join| join.is_finished()) {
             let _ = join.join();
         }
     }
@@ -400,17 +559,18 @@ mod tests {
     }
 
     #[test]
-    fn edge_target_drop_cancels_live_token() {
-        let token = CancellationToken::new();
-        let live = Rc::new(RefCell::new(Some(token.clone())));
-        let target = EdgeTarget {
+    fn drag_leave_does_not_cancel_a_published_selection() {
+        let gesture = Arc::new(CancellationToken::new());
+        let target: IDropTarget = EdgeTarget {
             events: Arc::new(CaptureQueue::default()),
-            delta: Point::default(),
-            live: live.clone(),
-        };
-        assert!(!token.is_cancelled());
-        drop(target);
-        assert!(token.is_cancelled());
-        assert!(live.borrow().is_none());
+            delta: Rc::new(Cell::new(Point::default())),
+            gesture: gesture.clone(),
+            live: Rc::new(Cell::new(true)),
+            over: Rc::new(Cell::new(true)),
+            reading: Cell::new(false),
+        }
+        .into();
+        unsafe { target.DragLeave().unwrap() };
+        assert!(!gesture.is_cancelled());
     }
 }

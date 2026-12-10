@@ -148,8 +148,9 @@ impl Controller {
     }
 
     pub(in super::super) async fn serve_standalone_call(&mut self, call: StandaloneCall) {
+        // Keep the larger child futures out of the controller's inline async state.
         let result = match call.operation {
-            Operation::Request(request) => self.standalone_request(&request).await,
+            Operation::Request(request) => Box::pin(self.standalone_request(&request)).await,
             Operation::SetService(service, enabled) => {
                 self.standalone_set_service(service, enabled).await
             }
@@ -162,9 +163,9 @@ impl Controller {
                 Err(error) => Err(error),
             },
         };
-        self.refresh().await;
+        Box::pin(self.refresh()).await;
         #[cfg(windows)]
-        self.refresh_stream().await;
+        Box::pin(self.refresh_stream()).await;
         let _ = call.reply.send(result.unwrap_or_else(|error| error));
     }
 
@@ -181,7 +182,7 @@ impl Controller {
         }
         let client = client.clone();
         self.sync_job = Some(tokio::spawn(async move {
-            let _ = client.redeem_guest().await;
+            let _ = Box::pin(client.redeem_guest()).await;
         }));
     }
 
@@ -202,7 +203,7 @@ impl Controller {
             Request::Down => self.standalone_down().await,
             Request::Init { alias } => {
                 self.require_idle()?;
-                self.create_standalone(parse_alias(alias.as_deref())?.as_ref())
+                Box::pin(self.create_standalone(parse_alias(alias.as_deref())?.as_ref()))
                     .await
                     .map_err(failed("could not initialize the node"))?;
                 Ok(Response::Ok)
@@ -222,8 +223,7 @@ impl Controller {
                 if self.pairing.is_none() {
                     self.require_idle()?;
                 }
-                let code = self
-                    .pair_standalone(alias)
+                let code = Box::pin(self.pair_standalone(alias))
                     .await
                     .map_err(failed("could not start pairing"))?;
                 Ok(Response::PairingStarted {
@@ -245,7 +245,7 @@ impl Controller {
                     ));
                 }
                 let id = client.address().id.to_string();
-                manage_standalone_device(client, DeviceAction::Leave, &id)
+                Box::pin(manage_standalone_device(client, DeviceAction::Leave, &id))
                     .await
                     .map_err(failed("could not leave the network"))?;
                 Ok(Response::Ok)
@@ -253,7 +253,7 @@ impl Controller {
             Request::AcknowledgeRecoverySaved => {
                 self.local_api_client()?;
                 // LocalAPI records the export before dispatching this lifecycle request.
-                self.perform(Action::RecoverySaved)
+                Box::pin(self.perform(Action::RecoverySaved))
                     .await
                     .map_err(failed("could not acknowledge the saved recovery card"))?;
                 Ok(Response::Ok)
@@ -305,7 +305,7 @@ impl Controller {
                 ));
             }
         };
-        self.perform(action)
+        Box::pin(self.perform(action))
             .await
             .map_err(failed("could not change the service"))?;
         Ok(Response::Ok)
@@ -323,7 +323,7 @@ impl Controller {
         }
         let previous = self.state.lock().unwrap().stage.clone();
         self.change(|state| state.stage = Stage::Starting);
-        if self.open_saved_standalone().await.is_err() {
+        if Box::pin(self.open_saved_standalone()).await.is_err() {
             self.change(|state| state.stage = previous);
             return Err(error(Code::Internal, "could not reopen the saved node"));
         }
@@ -353,7 +353,7 @@ impl Controller {
             .take_standalone_client()
             .expect("checked on the controller loop");
         self.stop_session_work().await;
-        let retired = client.retire_runtime().await;
+        let retired = Box::pin(client.retire_runtime()).await;
         self.invitation = None;
         let seq = self.links.next_seq().await;
         let mut state = self.state.lock().unwrap();
@@ -385,8 +385,12 @@ impl Controller {
                 ));
             }
             self.change(|state| state.stage = Stage::Starting);
-            let result =
-                NativeClient::join_guest(&self.path, &invitation, Ipv4Addr::UNSPECIFIED).await;
+            let result = Box::pin(NativeClient::join_guest(
+                &self.path,
+                &invitation,
+                Ipv4Addr::UNSPECIFIED,
+            ))
+            .await;
             self.install(result)
                 .map_err(failed("could not initialize the node"))?;
         } else {
@@ -402,7 +406,7 @@ impl Controller {
                     "invitation does not match the selected join mode",
                 ));
             }
-            self.join_standalone(invitation, alias.as_ref())
+            Box::pin(self.join_standalone(invitation, alias.as_ref()))
                 .await
                 .map_err(failed("could not initialize the node"))?;
         }

@@ -19,6 +19,7 @@ use miocube_types::{DigestId, NetworkId, NodeId, VerifyingKeyId, host_ipc::*};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::RwLock,
+    task::JoinSet,
 };
 use tokio_util::{
     sync::CancellationToken,
@@ -29,8 +30,10 @@ use zeroize::Zeroizing;
 pub use iroh::EndpointAddr as NodeAddress;
 
 use crate::{
+    manual_admission::AdmissionStage,
     native_client::{ClientError, ClientStatus, NativeClient},
     native_pairing::NativePairing,
+    resources::ContactClass,
     windows_service::{
         ConnectionLeaseGuard, FrameKind, FrameReader, IpcError, LeaseRegistry, MAX_FRAME_BYTES,
         ServiceConfig, WRITE_TIMEOUT, ipc::write_json_frame_with_timeout,
@@ -51,6 +54,8 @@ use LocalApiStage as Stage;
 
 const BIND: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
 const OPERATOR_SETTINGS: &str = "localapi-operator.json";
+const MEMBER_SYNC_CONCURRENCY: usize = 4;
+const MEMBER_SYNC_PEER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct LocalApiConnectionContext {
@@ -145,6 +150,7 @@ pub struct LocalApiServer {
 
 struct State {
     node: Node,
+    start_saved_work: bool,
     operator: Option<String>,
     operator_is_configured: bool,
     operator_epoch: CancellationToken,
@@ -276,7 +282,10 @@ fn invalid(message: &'static str) -> Failure {
 pub(crate) fn failed(message: &'static str) -> impl FnOnce(ClientError) -> Failure {
     // SDK errors can include capability text, paths, or remote-supplied data.
     // Return the failed operation, not an unreviewed SDK error chain.
-    move |_| error(Code::Internal, message)
+    move |err| {
+        tracing::warn!(operation = message, error = %err, "local API host operation failed");
+        error(Code::Internal, message)
+    }
 }
 
 fn authorize(tier: LocalApiAccessTier, req: &Request) -> ApiResult<()> {
@@ -369,10 +378,18 @@ impl LocalApiServer {
     ) -> Self {
         let mut server = Self::new_unconfigured(data_dir, host_mode, operator, leases);
         let active = server.generation(client);
-        Arc::get_mut(&mut server.state)
+        // Standalone hosts can start before the first LocalAPI connection.
+        // A server constructed outside Tokio starts at its async entry point.
+        let start_now = host_mode == LocalApiHostMode::Standalone
+            && tokio::runtime::Handle::try_current().is_ok();
+        let state = Arc::get_mut(&mut server.state)
             .expect("new server")
-            .get_mut()
-            .node = Node::Running(active);
+            .get_mut();
+        state.node = Node::Running(active.clone());
+        state.start_saved_work = !start_now;
+        if start_now {
+            server.start_generation(active);
+        }
         server
     }
 
@@ -401,6 +418,7 @@ impl LocalApiServer {
             leases,
             state: Arc::new(RwLock::new(State {
                 node,
+                start_saved_work: false,
                 operator,
                 operator_is_configured,
                 operator_epoch: CancellationToken::new(),
@@ -554,7 +572,6 @@ impl LocalApiServer {
         };
         drop(state);
         if let Some(active) = active {
-            use crate::manual_admission::AdmissionStage;
             let status = active.client.status().await;
             set_identity(&mut snapshot, Identity::from(&status));
             snapshot.stage = if active.cancel.is_cancelled() {
@@ -615,10 +632,15 @@ impl LocalApiServer {
         )
     }
 
-    #[cfg(unix)]
     pub(crate) async fn start_saved_generation(&self) {
-        if let Ok(active) = self.active().await {
-            self.start_generation(active);
+        if self.host_hooks.is_some() {
+            return;
+        }
+        let mut state = self.state.write().await;
+        if std::mem::take(&mut state.start_saved_work)
+            && let Node::Running(active) = &state.node
+        {
+            self.start_generation(active.clone());
         }
     }
 
@@ -964,6 +986,7 @@ impl LocalApiServer {
         context: &LocalApiConnectionContext,
         request: LocalApiRequest,
     ) -> LocalApiResponse {
+        self.start_saved_generation().await;
         let tier = self.effective_tier(context).await;
         let operation = format!("{request:?}");
         let result = self
@@ -995,6 +1018,7 @@ impl LocalApiServer {
         shutdown: CancellationToken,
         idle_operator_epoch: Option<CancellationToken>,
     ) -> Result<(), IpcError> {
+        self.start_saved_generation().await;
         let revoked = async {
             match &idle_operator_epoch {
                 Some(epoch) => epoch.cancelled().await,
@@ -1304,54 +1328,197 @@ fn pairing_code(pairing: &NativePairing) -> ApiResult {
     })
 }
 
-#[cfg(windows)]
 pub(crate) async fn start_node_work(active: LocalApiLiveClient) {
     generation_work(active).await;
 }
 
 async fn generation_work(active: Active) {
-    if active.cancel.is_cancelled() {
-        return;
-    }
-    if !active.client.status().await.replacement_ready {
-        secrets::qualify_restored(active).await;
+    let status = tokio::select! {
+        biased;
+        _ = active.cancel.cancelled() => return,
+        status = active.client.status() => status,
+    };
+    if !status.replacement_ready {
+        secrets::qualify_restored(active.clone()).await;
     } else {
-        drive_admission(active).await;
+        drive_admission(&active).await;
+    }
+    sync_member_services(active).await;
+}
+
+async fn sync_member_services(Active { client, cancel }: Active) {
+    loop {
+        let status = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            status = client.status() => status,
+        };
+        if status.membership_ended || status.manual_rejected {
+            return;
+        }
+
+        let notify = client.runtime().service_sync_notify();
+        if status.admission == AdmissionStage::Complete
+            && status.recovery_saved
+            && status.replacement_ready
+        {
+            let runtime = client.runtime();
+            let prepare = async {
+                if runtime.files.has_external_backend() {
+                    use crate::native_services::NativeServices;
+
+                    let _writer = NativeServices::lock_policy_writer(&runtime.services).await;
+                    let node = runtime.node.lock().await;
+                    let mut services = runtime.services.lock().await;
+                    if let Some(enabled) = runtime.files.external_receive_enabled()
+                        && let Err(error) =
+                            services.declare_files(&node, &runtime.files, enabled).await
+                    {
+                        tracing::warn!(%error, "could not publish live Files availability");
+                    }
+                }
+                client.member_contact_peers().await
+            };
+            let peers = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                peers = prepare => peers,
+            };
+            let mut exchanges = JoinSet::new();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    exchanges.shutdown().await;
+                    return;
+                }
+                // A new local alias/ACL or attachment supersedes the snapshots
+                // in flight. Don't wait for a stalled exchange to pick it up.
+                _ = notify.notified() => {
+                    exchanges.shutdown().await;
+                    continue;
+                }
+                () = sync_member_peers(&mut exchanges, peers, move |peer| {
+                    let runtime = Arc::clone(&runtime);
+                    async move {
+                        let _ = runtime
+                            .sync_full_services(NodeAddress::new(peer), ContactClass::Background)
+                            .await;
+                    }
+                }) => {}
+            }
+        }
+
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            _ = notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+        }
     }
 }
 
-async fn drive_admission(active: Active) {
-    // The host can stay up through an approval round. Retrying waits between
-    // attempts and stops at terminal admission state or runtime retirement.
-    let client = Arc::downgrade(&active.client);
-    let cancel = active.cancel;
+async fn sync_member_peers<P, F>(
+    exchanges: &mut JoinSet<()>,
+    peers: Vec<P>,
+    mut sync_peer: impl FnMut(P) -> F,
+) where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let mut peers = peers.into_iter();
     loop {
-        {
-            let Some(client) = client.upgrade() else {
+        while exchanges.len() < MEMBER_SYNC_CONCURRENCY {
+            let Some(peer) = peers.next() else {
                 break;
             };
-            let status = client.status().await;
-            if let Ok(Some(guest)) = client.guest_status().await {
-                if guest["stage"] != "GuestPending" {
-                    break;
+            let exchange = tokio::time::timeout(MEMBER_SYNC_PEER_TIMEOUT, sync_peer(peer));
+            exchanges.spawn(async move {
+                let _ = exchange.await;
+            });
+        }
+        let Some(result) = exchanges.join_next().await else {
+            break;
+        };
+        result.expect("member service sync task failed");
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn member_sync_runs_later_peers_while_one_peer_is_stalled() {
+    let (started, mut peers) = tokio::sync::mpsc::unbounded_channel();
+    let stalled = Arc::new(tokio::sync::Notify::new());
+    let healthy = Arc::new(tokio::sync::Semaphore::new(0));
+    let pass = tokio::spawn({
+        let stalled = stalled.clone();
+        let healthy = healthy.clone();
+        async move {
+            let mut exchanges = JoinSet::new();
+            sync_member_peers(&mut exchanges, (0usize..6).collect(), |peer| {
+                let (started, stalled, healthy) =
+                    (started.clone(), stalled.clone(), healthy.clone());
+                async move {
+                    started.send(peer).unwrap();
+                    if peer == 0 {
+                        stalled.notified().await;
+                    } else {
+                        healthy.acquire().await.unwrap().forget();
+                    }
                 }
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    result = client.redeem_guest() => if result.is_ok() { break; },
-                }
-            } else if status.admission_attempt.is_none()
-                || status.manual_rejected
-                || status.membership_ended
-                || status.admission == crate::manual_admission::AdmissionStage::Complete
-            {
+            })
+            .await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut initial = Vec::new();
+        for _ in 0..MEMBER_SYNC_CONCURRENCY {
+            initial.push(peers.recv().await.unwrap());
+        }
+        initial.sort_unstable();
+        assert_eq!(initial, (0..MEMBER_SYNC_CONCURRENCY).collect::<Vec<_>>());
+        assert!(
+            peers.try_recv().is_err(),
+            "the concurrency limit was exceeded"
+        );
+        healthy.add_permits(5);
+        let mut later = [peers.recv().await.unwrap(), peers.recv().await.unwrap()];
+        later.sort_unstable();
+        assert_eq!(later, [4, 5]);
+        stalled.notify_one();
+        pass.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn drive_admission(Active { client, cancel }: &Active) {
+    // The host can stay up through an approval round. Retrying waits between
+    // attempts and stops at terminal admission state or runtime retirement.
+    loop {
+        let (status, guest) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            state = async { (client.status().await, client.guest_status().await) } => state,
+        };
+        if let Ok(Some(guest)) = guest {
+            if guest["stage"] != "GuestPending" {
                 break;
-            } else {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    _ = client.continue_admission(false) => {},
-                }
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                result = client.redeem_guest() => if result.is_ok() { break; },
+            }
+        } else if status.admission_attempt.is_none()
+            || status.manual_rejected
+            || status.membership_ended
+            || status.admission == AdmissionStage::Complete
+        {
+            break;
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = client.continue_admission(false) => {},
             }
         }
         tokio::select! {

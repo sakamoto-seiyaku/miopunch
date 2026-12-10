@@ -210,6 +210,16 @@ async fn run() -> Result<(), ClientError> {
         ),
         _ => false,
     };
+    #[cfg(windows)]
+    if let [action, target, _] = args.as_slice()
+        && action == "restore"
+    {
+        // The standalone command has no verified SCM machine-state guard.
+        // Check before HostLease creates the parent or its sibling lock.
+        miopunch_native_probe::windows_service::config::reject_machine_state_output(
+            std::path::Path::new(target),
+        )?;
+    }
     let directory_lease = if owns_directory {
         let lease = miopunch_native_probe::client_host::HostLease::acquire(&args[1])?;
         args[1] = lease

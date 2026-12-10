@@ -395,6 +395,8 @@ impl NativeSink {
             directory.join(format!(".miopunch-{:032x}.partial", rand::random::<u128>()));
         let mut options = tokio::fs::OpenOptions::new();
         options.write(true).create_new(true);
+        #[cfg(windows)]
+        options.read(true);
         #[cfg(unix)]
         options.mode(0o600);
         let file = options
@@ -1956,13 +1958,33 @@ impl NativeFiles {
         }
     }
 
+    pub(crate) fn configured_enabled(&self) -> bool {
+        self.directory.lock().unwrap().is_some()
+    }
+
+    /// External storage can detach without changing the configured receiver.
+    /// Derive the declaration from the backend, never from the previous
+    /// declaration, so reattachment can advertise Files again.
+    pub(crate) fn external_receive_enabled(&self) -> Option<bool> {
+        self.external_backend().map(|backend| {
+            self.configured_enabled()
+                && backend.attachment_id().is_some()
+                && matches!(backend.receive_directory(), Ok(Some(_)))
+        })
+    }
+
     pub fn enabled(&self) -> bool {
-        self.directory.lock().unwrap().is_some() && self.provider_declared_enabled()
+        self.external_receive_enabled()
+            .unwrap_or_else(|| self.configured_enabled())
+            && self.provider_declared_enabled()
     }
 
     /// Take the live Files authority for a clipboard body read. Deactivation
     /// invalidates the returned token before another enable can take effect.
     pub(crate) fn clipboard_read_authority(&self) -> Option<CancellationToken> {
+        if self.external_receive_enabled() == Some(false) {
+            return None;
+        }
         let directory = self.directory.lock().unwrap();
         (directory.is_some() && self.provider_declared_enabled())
             .then(|| self.clipboard_reads.lock().unwrap().clone())
@@ -3812,6 +3834,25 @@ fn file_contact_error(error: crate::native_client::ClientError) -> FileError {
 #[cfg(test)]
 mod storage_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn single_file_receive_can_identify_its_empty_windows_partial() {
+        let directory = tempfile::tempdir().unwrap();
+        let offer = checkpoint("00000000000000000000000000000000", "received.txt", b"")
+            .identity
+            .offer;
+        let mut sink = NativeSink::new(directory.path(), &offer).await.unwrap();
+        assert_eq!(
+            file_identity(sink.file.as_ref().unwrap()).unwrap(),
+            sink.identity
+        );
+        assert_eq!(
+            sink.file.as_ref().unwrap().metadata().await.unwrap().len(),
+            0
+        );
+        sink.abort().await.unwrap();
+    }
 
     fn test_gate() -> crate::admission_gate::AdmissionGate {
         let local = iroh::SecretKey::from_bytes(&[7; 32]).public();

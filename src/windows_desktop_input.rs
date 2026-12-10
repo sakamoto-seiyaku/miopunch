@@ -85,7 +85,7 @@ use crate::{
     desktop_input::{Button, DesktopInputEndReason as End, Input, PhysicalKey, Point, Rect},
     native_desktop_input::{
         Capture, CaptureQueue, DesktopDragHost, DesktopHost, DropCallbacks, FocusStop, HeldInput,
-        IncomingDrag, PendingReleaseQueue, PrepareDrop,
+        IncomingDrag, LOCAL_DRAG_GESTURE, PendingReleaseQueue, PrepareDrop,
     },
     native_file_transfer::DragSelection,
 };
@@ -140,7 +140,7 @@ struct HookState {
     alive: AtomicBool,
     marker: usize,
     pending_release: Arc<Mutex<PendingReleaseQueue>>,
-    edge: Mutex<Option<(Point, Point)>>,
+    edge: Option<crate::windows_file_drag::EdgeTargetThread>,
     message_window: AtomicIsize,
     policy: DesktopSwitchPolicy,
     bound_desktop: Mutex<Option<DesktopKind>>,
@@ -156,6 +156,7 @@ struct Router {
     route: Option<Route>,
     receiving: Option<Route>,
     drag_routed: bool,
+    drag_escaped: bool,
     remote_holds: BTreeSet<Press>,
     local_holds: BTreeSet<Press>,
 }
@@ -199,21 +200,32 @@ impl Router {
         self.local_holds.clear();
         self.remote_holds.clear();
         self.drag_routed = false;
+        self.drag_escaped = false;
         self.last_local_pointer = None;
         self.last_absolute = None;
         route
     }
 
-    /// Cancels a routed file drag on local Escape while keeping Escape in
-    /// `local_holds` so the hook lets it pass through to local Explorer.
+    /// Escape reaches Explorer and prevents a new arm until the held gesture ends.
     fn cancel_drag_on_escape(&mut self, press: Press, down: bool) -> Option<Option<Route>> {
-        if down && press == Press::Key(PhysicalKey { page: 7, usage: 0x29 }) && self.drag_routed {
-            self.drag_routed = false;
-            self.local_holds.insert(press);
-            Some(self.route.take())
-        } else {
-            None
+        if !down
+            || press
+                != Press::Key(PhysicalKey {
+                    page: 7,
+                    usage: 0x29,
+                })
+        {
+            return None;
         }
+        let left_down = self.local_holds.contains(&Press::Button(Button::Left));
+        if !self.drag_routed && (!left_down || self.active().is_some()) {
+            return None;
+        }
+        self.drag_escaped = left_down;
+        self.local_holds.insert(press);
+        let route = self.drag_routed.then(|| self.route.take()).flatten();
+        self.drag_routed = false;
+        Some(route)
     }
 }
 
@@ -230,15 +242,17 @@ enum Press {
 
 enum InjectOp {
     Place {
+        desktop: String,
         point: Point,
-        bounds: Rect,
         reply: SyncSender<io::Result<()>>,
     },
     Event {
+        desktop: String,
         event: Input,
         reply: SyncSender<io::Result<()>>,
     },
     Cursor {
+        desktop: String,
         reply: SyncSender<io::Result<Point>>,
     },
     Monitors {
@@ -263,6 +277,14 @@ struct InjectWorker {
     thread: Option<JoinHandle<()>>,
 }
 
+fn bind_for_input(binder: &mut InputDesktopBinder, expected: &str) -> io::Result<()> {
+    let bound = binder.sync()?;
+    if bound.desktop_name != expected {
+        return Err(io::Error::other("input desktop changed before dispatch"));
+    }
+    Ok(())
+}
+
 impl InjectWorker {
     fn start(
         marker: usize,
@@ -274,14 +296,12 @@ impl InjectWorker {
             .name("miocube-desktop-inject".into())
             .spawn(move || {
                 let mut binder = InputDesktopBinder::new(policy);
-                let _ = binder.sync();
                 let flush_pending = |binder: &mut InputDesktopBinder| -> bool {
                     let mut pending = pending_release.lock().unwrap_or_else(|e| e.into_inner());
                     if pending.is_empty() {
                         return true;
                     }
-                    let _ = binder.sync();
-                    if interactive_for_policy(policy) {
+                    if binder.sync().is_ok() {
                         pending.flush_in_order(|event| inject_event(marker, event))
                     } else {
                         false
@@ -309,22 +329,32 @@ impl InjectWorker {
                     };
                     match op {
                         InjectOp::Place {
+                            desktop,
                             point,
-                            bounds,
                             reply,
                         } => {
                             let _ = flush_pending(&mut binder);
-                            let _ = binder.sync();
-                            let _ = reply.send(inject_desktop_point(marker, point, bounds));
+                            let result = bind_for_input(&mut binder, &desktop).and_then(|()| {
+                                let bounds = Rect::bounds(&monitor_rects()?)
+                                    .ok_or_else(|| io::Error::other("no desktop monitor"))?;
+                                inject_desktop_point(marker, point, bounds)
+                            });
+                            let _ = reply.send(result);
                         }
-                        InjectOp::Event { event, reply } => {
+                        InjectOp::Event {
+                            desktop,
+                            event,
+                            reply,
+                        } => {
                             let _ = flush_pending(&mut binder);
-                            let _ = binder.sync();
-                            let _ = reply.send(inject_event(marker, event));
+                            let result = bind_for_input(&mut binder, &desktop)
+                                .and_then(|()| inject_event(marker, event));
+                            let _ = reply.send(result);
                         }
-                        InjectOp::Cursor { reply } => {
-                            let _ = binder.sync();
-                            let result = PhysicalPixels::enter().and_then(|_dpi| cursor());
+                        InjectOp::Cursor { desktop, reply } => {
+                            let result = bind_for_input(&mut binder, &desktop)
+                                .and_then(|()| PhysicalPixels::enter())
+                                .and_then(|_dpi| cursor());
                             let _ = reply.send(result);
                         }
                         InjectOp::Monitors { reply } => {
@@ -339,12 +369,8 @@ impl InjectWorker {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
                             let _ = pending.release_or_queue(event, |input| {
-                                let _ = binder.sync();
-                                if interactive_for_policy(policy) {
-                                    inject_event(marker, input)
-                                } else {
-                                    Err(io::Error::other("input desktop is unavailable"))
-                                }
+                                binder.sync()?;
+                                inject_event(marker, input)
                             });
                         }
                         InjectOp::FlushReleases { reply } => {
@@ -360,12 +386,13 @@ impl InjectWorker {
         })
     }
 
-    fn place(&self, point: Point, bounds: Rect) -> io::Result<()> {
+    fn place(&self, point: Point) -> io::Result<()> {
+        let (_, desktop) = InputDesktopBinder::query_active_desktop()?;
         let (reply, rx) = sync_channel(1);
         self.tx
             .send(InjectOp::Place {
+                desktop,
                 point,
-                bounds,
                 reply,
             })
             .map_err(|_| io::Error::other("desktop inject worker closed"))?;
@@ -374,18 +401,24 @@ impl InjectWorker {
     }
 
     fn inject(&self, event: Input) -> io::Result<()> {
+        let (_, desktop) = InputDesktopBinder::query_active_desktop()?;
         let (reply, rx) = sync_channel(1);
         self.tx
-            .send(InjectOp::Event { event, reply })
+            .send(InjectOp::Event {
+                desktop,
+                event,
+                reply,
+            })
             .map_err(|_| io::Error::other("desktop inject worker closed"))?;
         rx.recv()
             .map_err(|_| io::Error::other("desktop inject worker dropped reply"))?
     }
 
     fn cursor(&self) -> io::Result<Point> {
+        let (_, desktop) = InputDesktopBinder::query_active_desktop()?;
         let (reply, rx) = sync_channel(1);
         self.tx
-            .send(InjectOp::Cursor { reply })
+            .send(InjectOp::Cursor { desktop, reply })
             .map_err(|_| io::Error::other("desktop inject worker closed"))?;
         rx.recv()
             .map_err(|_| io::Error::other("desktop inject worker dropped reply"))?
@@ -453,6 +486,13 @@ impl WindowsInput {
         } else {
             monitor_rects()?
         };
+        let edge = if policy.allow_secure_desktops {
+            None // Service hosts the OLE target in its User Companion.
+        } else {
+            Some(crate::windows_file_drag::EdgeTargetThread::start(
+                events.clone(),
+            )?)
+        };
         let hook = Arc::new(HookState {
             events,
             router: Mutex::new(Router::default()),
@@ -460,7 +500,7 @@ impl WindowsInput {
             alive: AtomicBool::new(false),
             marker,
             pending_release,
-            edge: Default::default(),
+            edge,
             message_window: AtomicIsize::new(0),
             policy,
             bound_desktop: Mutex::new(None),
@@ -651,8 +691,8 @@ fn run_hook_generation(
         if let Some(route) = recycled_route {
             route.cancel.end(End::SessionLocked);
         }
-        state.clear_drag_edge();
     }
+    state.clear_drag_edge();
     drop(registration);
     if shutting_down && interactive_for_policy(policy) {
         let mut pending = state
@@ -692,6 +732,9 @@ impl DesktopHost for WindowsInput {
         if let Some(worker) = &self.inject_worker {
             return worker.cursor();
         }
+        if !self.interactive() {
+            return Err(io::Error::other("input desktop is unavailable"));
+        }
         let _dpi = PhysicalPixels::enter()?;
         cursor()
     }
@@ -720,7 +763,8 @@ impl DesktopHost for WindowsInput {
         }
         let mut router = self.hook.router.lock().unwrap_or_else(|e| e.into_inner());
         let held = if dragging {
-            router.local_holds.len() == 1
+            !router.drag_escaped
+                && router.local_holds.len() == 1
                 && router.local_holds.contains(&Press::Button(Button::Left))
                 && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0 }
         } else {
@@ -785,11 +829,11 @@ impl DesktopHost for WindowsInput {
         if !self.interactive() {
             return Err(io::Error::other("input desktop is unavailable"));
         }
+        if let Some(worker) = &self.inject_worker {
+            return worker.place(point);
+        }
         let bounds = Rect::bounds(&self.monitor_snapshot())
             .ok_or_else(|| io::Error::other("no desktop monitor"))?;
-        if let Some(worker) = &self.inject_worker {
-            return worker.place(point, bounds);
-        }
         inject_desktop_point(self.hook.marker, point, bounds)
     }
 
@@ -799,11 +843,11 @@ impl DesktopHost for WindowsInput {
         }
         // SendInput cannot identify UIPI failures. For relative moves let the
         // receive lease judge progress from the cursor, even if insertion failed.
-        let result = if let Some(worker) = &self.inject_worker {
-            worker.inject(event)
-        } else {
-            inject_event(self.hook.marker, event)
-        };
+        if let Some(worker) = &self.inject_worker {
+            // In particular, propagate a failed bind even for relative motion.
+            return worker.inject(event);
+        }
+        let result = inject_event(self.hook.marker, event);
         if matches!(event, Input::Motion(_)) {
             Ok(())
         } else {
@@ -857,16 +901,14 @@ impl DesktopDragHost for WindowsInput {
     }
 
     fn arm_drag_edge(&self, cursor: Point, delta: Point) {
-        let mut point = self.hook.edge.lock().unwrap_or_else(|e| e.into_inner());
-        if point.as_ref().is_some_and(|(at, _)| *at == cursor) {
-            return;
-        }
-        *point = Some((cursor, delta));
-        let window = self.hook.message_window.load(Ordering::Acquire) as HWND;
-        if !window.is_null() {
-            unsafe {
-                PostMessageW(window, WM_DRAG_EDGE, 0, 0);
-            }
+        let router = self.hook.router.lock().unwrap_or_else(|e| e.into_inner());
+        if router.enabled
+            && !router.drag_escaped
+            && router.local_holds.len() == 1
+            && router.local_holds.contains(&Press::Button(Button::Left))
+            && let Some(edge) = &self.hook.edge
+        {
+            edge.arm(cursor, delta);
         }
     }
 
@@ -1027,7 +1069,6 @@ impl HookRegistration {
 
 impl Drop for HookRegistration {
     fn drop(&mut self) {
-        crate::windows_file_drag::close_edge();
         if !self.keyboard.is_null() {
             unsafe {
                 UnhookWindowsHookEx(self.keyboard);
@@ -1137,7 +1178,7 @@ fn mouse_input(state: &HookState, event: &MSLLHOOKSTRUCT, message: u32) -> bool 
                 && router.local_holds.contains(&Press::Button(Button::Left));
             if let Some(previous) = router.last_local_pointer.replace(cursor)
                 && router.enabled
-                && (router.local_holds.is_empty() || left_held)
+                && (router.local_holds.is_empty() || (left_held && !router.drag_escaped))
                 && router.remote_holds.is_empty()
                 && previous != cursor
             {
@@ -1184,20 +1225,17 @@ impl HookState {
     }
 
     fn clear_drag_edge(&self) {
-        if self
-            .edge
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .is_some()
-        {
-            let window = self.message_window.load(Ordering::Acquire) as HWND;
-            if !window.is_null() {
-                unsafe {
-                    PostMessageW(window, WM_DRAG_EDGE, 0, 0);
-                }
-            }
+        if let Some(edge) = &self.edge {
+            edge.clear();
         }
+    }
+
+    fn end_local_drag(&self, input: Input) {
+        let _ = self.events.push(Capture::Event {
+            generation: LOCAL_DRAG_GESTURE,
+            captured_at: Instant::now(),
+            input,
+        });
     }
 
     fn press(&self, press: Press, down: bool, input: Input) -> bool {
@@ -1207,6 +1245,8 @@ impl HookState {
         if let Some(route) = router.cancel_drag_on_escape(press, down) {
             if let Some(route) = route {
                 route.cancel.end(End::Escape);
+            } else if router.enabled {
+                self.end_local_drag(input);
             }
             drop(router);
             self.clear_drag_edge();
@@ -1224,6 +1264,7 @@ impl HookState {
             return true;
         }
         if press == Press::Button(Button::Left) && !down {
+            router.drag_escaped = false;
             self.clear_drag_edge();
             if router.drag_routed {
                 router.drag_routed = false;
@@ -1233,6 +1274,9 @@ impl HookState {
                 }
                 // The local Explorer drag also needs its real button-up.
                 return false;
+            }
+            if router.enabled && router.active().is_none() {
+                self.end_local_drag(input);
             }
         }
         if let Some(route) = router.active() {
@@ -1270,6 +1314,7 @@ impl HookState {
         } else if router.enabled
             && (router.local_holds.is_empty()
                 || (router.local_holds.len() == 1
+                    && !router.drag_escaped
                     && router.local_holds.contains(&Press::Button(Button::Left))))
             && router.remote_holds.is_empty()
             && let Ok(cursor) = cursor()
@@ -1354,7 +1399,6 @@ unsafe extern "system" fn mouse_hook(code: i32, message: WPARAM, data: LPARAM) -
     unsafe { CallNextHookEx(null_mut(), code, message, data) }
 }
 
-const WM_DRAG_EDGE: u32 = WM_APP + 2;
 const WM_RETRY_RELEASE: u32 = WM_APP + 1;
 const RELEASE_TIMER: usize = 1;
 const DESKTOP_POLL_TIMER: usize = 2;
@@ -1441,6 +1485,7 @@ fn raw_window_message(
                 router.local_holds.clear();
                 router.remote_holds.clear();
                 router.drag_routed = false;
+                router.drag_escaped = false;
                 router.last_local_pointer = None;
                 router.last_absolute = None;
                 state.clear_drag_edge();
@@ -1450,15 +1495,6 @@ fn raw_window_message(
             }
         });
         return Some(1);
-    }
-    if message == WM_DRAG_EDGE {
-        CALLBACK.with(|slot| {
-            if let Some(state) = slot.get() {
-                let edge = *state.edge.lock().unwrap_or_else(|e| e.into_inner());
-                crate::windows_file_drag::update_edge(edge, state.events.clone());
-            }
-        });
-        return Some(0);
     }
     if message == WM_INPUT {
         let mut raw = RAWINPUT::default();
@@ -1676,9 +1712,16 @@ unsafe extern "system" fn collect_monitor(
 }
 
 pub(crate) fn interactive_for_policy(policy: DesktopSwitchPolicy) -> bool {
+    if !policy.allow_secure_desktops {
+        return default_input_desktop(unsafe { GetCurrentThreadId() });
+    }
+    visible_window_station() && InputDesktopBinder::query_active_desktop().is_ok()
+}
+
+fn visible_window_station() -> bool {
     let mut needed = 0;
     let mut station: USEROBJECTFLAGS = unsafe { zeroed() };
-    let visible = unsafe {
+    unsafe {
         GetUserObjectInformationW(
             GetProcessWindowStation(),
             UOI_FLAGS,
@@ -1687,28 +1730,31 @@ pub(crate) fn interactive_for_policy(policy: DesktopSwitchPolicy) -> bool {
             &mut needed,
         ) != 0
             && station.dwFlags & WSF_VISIBLE as u32 != 0
-    };
-    if !visible {
-        return false;
     }
-    if !policy.allow_secure_desktops {
-        let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
-        if desktop.is_null() {
-            return false;
-        }
-        let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
-        let active = default_desktop(desktop) && default_desktop(current);
-        unsafe {
-            CloseDesktop(desktop);
-        }
-        return active;
-    }
-    InputDesktopBinder::query_active_desktop().is_ok()
 }
 
 #[allow(dead_code)]
 pub(crate) fn interactive() -> bool {
     interactive_for_policy(DesktopSwitchPolicy::standalone())
+}
+
+pub(crate) fn default_input_desktop(thread_id: u32) -> bool {
+    if !visible_window_station() {
+        return false;
+    }
+    let current = unsafe { GetThreadDesktop(thread_id) };
+    if current.is_null() || !default_desktop(current) {
+        return false;
+    }
+    let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+    if desktop.is_null() {
+        return false;
+    }
+    let active = default_desktop(desktop);
+    unsafe {
+        CloseDesktop(desktop);
+    }
+    active
 }
 
 fn default_desktop(handle: HANDLE) -> bool {
@@ -1933,6 +1979,28 @@ mod tests {
         assert_eq!(pause_vk, VK_PAUSE);
         assert_eq!(pause_wscan, 0);
         assert_eq!(pause_flags, 0);
+    }
+
+    #[test]
+    fn pre_route_escape_disarms_the_held_left_gesture() {
+        let escape = Press::Key(PhysicalKey {
+            page: 7,
+            usage: 0x29,
+        });
+        let mut router = Router::default();
+        assert!(router.cancel_drag_on_escape(escape, true).is_none());
+        router.local_holds.insert(Press::Button(Button::Left));
+        assert!(matches!(
+            router.cancel_drag_on_escape(escape, true),
+            Some(None)
+        ));
+        router.local_holds.remove(&escape);
+        assert!(
+            router.drag_escaped,
+            "Escape key-up must not rearm the same grab"
+        );
+        router.recycle_generation();
+        assert!(!router.drag_escaped);
     }
 
     #[test]

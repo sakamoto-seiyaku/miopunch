@@ -160,10 +160,20 @@ impl ServiceConfig {
         self.data_dir.join("service-config.json")
     }
 
-    /// Only persisted operator policy is loaded. SCM arguments still choose
-    /// the service name and state directory. Call after securing machine state.
+    /// Loads persisted operator policy and prepares CLI staging for this SCM
+    /// start. SCM arguments still choose the service name and state directory.
     #[cfg(windows)]
     pub(crate) fn load_operator_sid(&mut self) -> Result<(), String> {
+        // This runs after machine-state verification, before the runtime
+        // starts its CLI listener. The installer does not sweep live staging.
+        crate::local_api::LocalApiServer::prepare_machine_file_staging(&self.data_dir).map_err(
+            |err| {
+                format!(
+                    "cannot prepare CLI file staging in '{}': {err}",
+                    self.data_dir.display()
+                )
+            },
+        )?;
         let path = self.settings_path();
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
@@ -348,7 +358,16 @@ fn normalize_windows_like_path(path: &Path) -> String {
 }
 
 #[cfg(windows)]
-pub(crate) use machine_data::{is_protected_machine_path, prepare_machine_data};
+pub use crate::native_files::win32_wide_path;
+
+#[cfg(windows)]
+pub use machine_data::reject_machine_state_output;
+
+#[cfg(windows)]
+pub(crate) use machine_data::{
+    create_protected_directory, create_protected_file, harden_protected_tree,
+    is_protected_machine_path, prepare_machine_data, verify_replacement_source,
+};
 
 #[cfg(windows)]
 mod machine_data {
@@ -356,14 +375,18 @@ mod machine_data {
         ffi::c_void,
         fs::{self, File, OpenOptions},
         io,
-        os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+        os::windows::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::OpenOptionsExt,
+            io::{AsRawHandle, FromRawHandle},
+        },
         path::{Component, Path, PathBuf, Prefix},
         sync::Mutex,
     };
 
     use windows::{
         Win32::{
-            Foundation::{ERROR_ALREADY_EXISTS, ERROR_SHARING_VIOLATION, HANDLE, HLOCAL, LocalFree},
+            Foundation::{ERROR_SHARING_VIOLATION, HANDLE, HLOCAL, LocalFree},
             Security::{
                 ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
                 Authorization::{
@@ -379,19 +402,21 @@ mod machine_data {
                 BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ATTRIBUTE_DIRECTORY,
                 FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
                 FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-                FILE_SHARE_READ, GetFileInformationByHandle, READ_CONTROL,
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+                READ_CONTROL, WRITE_DAC, WRITE_OWNER,
             },
             System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, MAXIMUM_ALLOWED},
         },
         core::{BOOL, PCWSTR, w},
     };
 
-    use super::ServiceConfig;
+    use super::{DEFAULT_DATA_SUBDIR, ServiceConfig, win32_wide_path};
 
     // Do not inherit the installer's token-default owner; an individual owner
     // could retain permission to rewrite the DACL without an elevated token.
     const DIRECTORY_SDDL: PCWSTR = w!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
     const FILE_SDDL: PCWSTR = w!("D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+    const NEW_FILE_SDDL: PCWSTR = w!("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)");
 
     static PROTECTED_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
@@ -417,12 +442,106 @@ mod machine_data {
         if roots.is_empty() {
             return Ok(false);
         }
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .canonicalize()?;
-        Ok(roots.iter().any(|root| parent.starts_with(root)))
+        let parent = resolve_existing_ancestors(
+            path.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(".")),
+        )?;
+        Ok(roots.iter().any(|root| path_is_in_tree(&parent, root)))
+    }
+
+    fn resolve_existing_ancestors(path: &Path) -> io::Result<PathBuf> {
+        let absolute = std::path::absolute(path)?;
+        for ancestor in absolute.ancestors() {
+            match ancestor.canonicalize() {
+                Ok(mut resolved) => {
+                    let suffix = absolute.strip_prefix(ancestor).expect("ancestor of path");
+                    if !suffix.as_os_str().is_empty() {
+                        resolved.push(suffix);
+                    }
+                    return Ok(resolved);
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::ErrorKind::NotFound.into())
+    }
+
+    fn path_is_in_tree(path: &Path, root: &Path) -> bool {
+        let mut path = path.components();
+        root.components().all(|root_part| {
+            path.next().is_some_and(|part| {
+                part.as_os_str()
+                    .as_encoded_bytes()
+                    .eq_ignore_ascii_case(root_part.as_os_str().as_encoded_bytes())
+            })
+        })
+    }
+
+    fn known_machine_root(path: &Path) -> io::Result<Option<PathBuf>> {
+        use windows_sys::Win32::{
+            System::Com::CoTaskMemFree,
+            UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath},
+        };
+
+        // Consult the Windows known folder as well as ServiceConfig's default:
+        // a caller's PROGRAMDATA environment can differ from the service's.
+        let mut value = std::ptr::null_mut();
+        let result = unsafe {
+            SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &mut value)
+        };
+        let program_data = if result >= 0 && !value.is_null() {
+            let len = (0..).take_while(|&i| unsafe { *value.add(i) != 0 }).count();
+            Some(std::ffi::OsString::from_wide(unsafe {
+                std::slice::from_raw_parts(value, len)
+            }))
+        } else {
+            None
+        };
+        unsafe { CoTaskMemFree(value.cast()) };
+        let program_data = program_data.ok_or_else(|| {
+            if result < 0 {
+                win32_error(windows::core::Error::from_hresult(windows::core::HRESULT(
+                    result,
+                )))
+            } else {
+                io::Error::other("Windows did not return the ProgramData directory")
+            }
+        })?;
+        let path = resolve_existing_ancestors(path)?;
+        for root in [
+            PathBuf::from(program_data).join(DEFAULT_DATA_SUBDIR),
+            ServiceConfig::default_data_dir(),
+        ] {
+            if root.is_absolute() {
+                let root = match resolve_existing_ancestors(&root) {
+                    // A non-elevated CLI need not be able to open the protected
+                    // directory to export to an unrelated location.
+                    Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                        resolve_existing_ancestors(root.parent().expect("ProgramData parent"))?
+                            .join(DEFAULT_DATA_SUBDIR)
+                    }
+                    result => result?,
+                };
+                if path_is_in_tree(&path, &root) {
+                    return Ok(Some(root));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Rejects user-owned output in the Windows service state tree before
+    /// a caller allocates staging or a sibling host lease.
+    pub fn reject_machine_state_output(path: &Path) -> io::Result<()> {
+        if known_machine_root(path)?.is_some() || is_protected_machine_path(path)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "choose a destination outside the protected MioCube machine state directory",
+            ));
+        }
+        Ok(())
     }
 
     struct Descriptor(PSECURITY_DESCRIPTOR);
@@ -475,25 +594,38 @@ mod machine_data {
     }
 
     fn create_directory(path: &Path, descriptor: &Descriptor) -> io::Result<()> {
-        let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        match create_directory_new(path, descriptor) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            result => result,
+        }
+    }
+
+    fn create_directory_new(path: &Path, descriptor: &Descriptor) -> io::Result<()> {
+        let path = win32_wide_path(path)?;
         let attributes = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: descriptor.0.0,
             bInheritHandle: false.into(),
         };
         // SAFETY: path is NUL-terminated and the descriptor lives through the call.
-        match unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&attributes)) } {
-            Ok(()) => Ok(()),
-            Err(err) if err.code() == ERROR_ALREADY_EXISTS.to_hresult() => Ok(()),
-            Err(err) => Err(win32_error(err)),
-        }
+        unsafe { CreateDirectoryW(PCWSTR(path.as_ptr()), Some(&attributes)) }.map_err(win32_error)
     }
 
-    fn open_object(path: &Path, access: u32) -> io::Result<File> {
+    fn open_object(path: &Path, access: u32, require_directory: bool) -> io::Result<File> {
+        // On NTFS, a directory pin needs write sharing to allow child renames.
+        // Omit delete sharing to prevent renaming or deleting the pinned object.
+        let share_mode = if require_directory {
+            FILE_SHARE_READ | FILE_SHARE_WRITE
+        } else {
+            FILE_SHARE_READ
+        };
+        open_object_with_share(path, access, share_mode.0)
+    }
+
+    fn open_object_with_share(path: &Path, access: u32, share: u32) -> io::Result<File> {
         OpenOptions::new()
             .access_mode(access)
-            // Pin objects for verification without sharing writes or renames.
-            .share_mode(FILE_SHARE_READ.0)
+            .share_mode(share)
             .custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0)
             .open(path)
     }
@@ -627,9 +759,10 @@ mod machine_data {
         files: *const ACL,
         require_directory: bool,
     ) -> io::Result<(File, bool)> {
-        // Metadata-only access does not make the share mode block renames.
+        // Keep FILE_READ_DATA: on NTFS, omitting delete sharing on a
+        // metadata-only handle does not stop renames of the pinned object.
         let read_access = (FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL).0;
-        let pin = open_object(path, read_access)?;
+        let pin = open_object(path, read_access, require_directory)?;
         let directory = object_is_dir(&pin)?;
         if require_directory && !directory {
             return Err(io::Error::other("expected a directory"));
@@ -639,12 +772,25 @@ mod machine_data {
             return Ok((pin, directory));
         }
 
-        // Only a trusted-only DACL can reach this point. Restrict the
-        // maximum-access handle to normalization itself. It may have
-        // DELETE access, which would otherwise obstruct a later install/update.
-        drop(pin);
+        // Only a trusted-only DACL can reach this point. Directory repair uses
+        // MAXIMUM_ALLOWED to suppress ACL propagation. On files, request only
+        // ACL access: a log reader need not have shared DELETE access.
+        let pin = if directory {
+            drop(pin);
+            None
+        } else {
+            Some(pin)
+        };
         {
-            let repair = open_object(path, MAXIMUM_ALLOWED)?;
+            let repair = if directory {
+                open_object(path, MAXIMUM_ALLOWED, true)?
+            } else {
+                open_object_with_share(
+                    path,
+                    (READ_CONTROL | WRITE_DAC | WRITE_OWNER).0,
+                    (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0,
+                )?
+            };
             let handle = HANDLE(repair.as_raw_handle());
             if object_is_dir(&repair)? != directory {
                 return Err(io::Error::other("service state object changed type"));
@@ -668,7 +814,10 @@ mod machine_data {
             }
         }
 
-        let pin = open_object(path, read_access)?;
+        let pin = match pin {
+            Some(pin) => pin,
+            None => open_object(path, read_access, require_directory)?,
+        };
         if object_is_dir(&pin)? != directory || !acl_matches(HANDLE(pin.as_raw_handle()), expected)?
         {
             return Err(io::Error::new(
@@ -685,14 +834,142 @@ mod machine_data {
         files: *const ACL,
     ) -> Result<(), String> {
         for entry in fs::read_dir(root).map_err(|err| path_error(root, err))? {
-            let path = entry.map_err(|err| path_error(root, err))?.path();
-            let (_pin, directory) = harden_object(&path, directories, files, false)
+            let entry = entry.map_err(|err| path_error(root, err))?;
+            let path = entry.path();
+            let require_directory = entry
+                .file_type()
+                .map_err(|err| path_error(&path, err))?
+                .is_dir();
+            let (_pin, directory) = harden_object(&path, directories, files, require_directory)
                 .map_err(|err| path_error(&path, err))?;
             if directory {
                 harden_children(&path, directories, files)?;
             }
         }
         Ok(())
+    }
+
+    /// Protects a new service state object and releases its pin before publication.
+    pub(crate) fn harden_protected_tree(path: &Path) -> io::Result<()> {
+        if !is_protected_machine_path(path)? {
+            return Ok(());
+        }
+
+        let directories = Descriptor::from_sddl(DIRECTORY_SDDL)?;
+        let files = Descriptor::from_sddl(FILE_SDDL)?;
+        let directory_dacl = directories.dacl()?;
+        let file_dacl = files.dacl()?;
+        let require_directory = fs::symlink_metadata(path)?.is_dir();
+        let (_pin, directory) = harden_object(path, directory_dacl, file_dacl, require_directory)?;
+        if directory {
+            harden_children(path, directory_dacl, file_dacl).map_err(io::Error::other)?;
+        }
+        drop(_pin);
+        Ok(())
+    }
+
+    /// Creates a new directory with the final service descriptor, never
+    /// adopting an existing path as a fresh staging directory.
+    pub(crate) fn create_protected_directory(path: &Path) -> io::Result<File> {
+        let descriptor = Descriptor::from_sddl(DIRECTORY_SDDL)?;
+        create_directory_new(path, &descriptor)?;
+        let result = pin_protected_directory(path, &descriptor);
+        if result.is_err() {
+            let _ = fs::remove_dir(path);
+        }
+        result
+    }
+
+    fn pin_protected_directory(path: &Path, descriptor: &Descriptor) -> io::Result<File> {
+        let file = open_object(
+            path,
+            (FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL).0,
+            true,
+        )?;
+        if !object_is_dir(&file)? || !acl_matches(HANDLE(file.as_raw_handle()), descriptor.dacl()?)?
+        {
+            return Err(offline_migration_required());
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn create_protected_file(path: &Path) -> io::Result<File> {
+        create_file_new(path, &Descriptor::from_sddl(NEW_FILE_SDDL)?)
+    }
+
+    fn create_file_new(path: &Path, descriptor: &Descriptor) -> io::Result<File> {
+        use windows_sys::Win32::{
+            Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE},
+            Security::SECURITY_ATTRIBUTES,
+            Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
+        };
+
+        let name = win32_wide_path(path)?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0.0,
+            bInheritHandle: 0,
+        };
+        // SAFETY: name is NUL terminated and attributes borrows a live descriptor.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: CreateFileW returned a new owned handle.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    /// Offline replacement has no SCM guard. For a service source, secure the
+    /// existing tree and keep the source directory pinned while consuming its
+    /// credentials. Never bootstrap a new machine root from an offline read.
+    pub(crate) fn verify_replacement_source(path: &Path) -> io::Result<Option<MachineDataGuard>> {
+        let key = path.join("node.key");
+        if is_protected_machine_path(&key)? {
+            return Ok(None);
+        }
+        let service_root = known_machine_root(path)?;
+        if service_root.is_none() && !super::machine_dpapi::has_envelope(&key)? {
+            return Ok(None);
+        }
+
+        let source = path.canonicalize()?;
+        let directories = Descriptor::from_sddl(DIRECTORY_SDDL)?;
+        let files = Descriptor::from_sddl(FILE_SDDL)?;
+        let directory_dacl = directories.dacl()?;
+        let file_dacl = files.dacl()?;
+        let mut pins = Vec::new();
+        // For custom roots the explicit source itself must be trustworthy.
+        // For the default root, also verify and pin the managed ancestors.
+        for directory in source.ancestors() {
+            let (pin, _) = harden_object(directory, directory_dacl, file_dacl, true)?;
+            pins.push(pin);
+            if service_root
+                .as_ref()
+                .is_none_or(|root| path_is_in_tree(root, directory))
+            {
+                break;
+            }
+        }
+        harden_children(&source, directory_dacl, file_dacl).map_err(io::Error::other)?;
+        Ok(Some(register_root(source, pins)))
+    }
+
+    fn register_root(root: PathBuf, pins: Vec<File>) -> MachineDataGuard {
+        PROTECTED_ROOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(root.clone());
+        MachineDataGuard { root, _pins: pins }
     }
 
     fn path_error(path: &Path, error: io::Error) -> String {
@@ -755,7 +1032,7 @@ mod machine_data {
             if parts.peek().is_none() {
                 break;
             }
-            let handle = match open_object(&path, (FILE_READ_DATA | FILE_READ_ATTRIBUTES).0) {
+            let handle = match open_object(&path, (FILE_READ_DATA | FILE_READ_ATTRIBUTES).0, true) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     create_directory(&path, &directories).map_err(|err| path_error(&path, err))?;
                     let (pin, _) = harden_object(&path, directory_dacl, file_dacl, true)
@@ -782,11 +1059,7 @@ mod machine_data {
         pinned.push(log_dir);
         harden_children(&path, directory_dacl, file_dacl)?;
         let root = path.canonicalize().map_err(|err| path_error(&path, err))?;
-        PROTECTED_ROOTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(root.clone());
-        Ok(MachineDataGuard { root, _pins: pinned })
+        Ok(register_root(root, pinned))
     }
 
     #[cfg(test)]
@@ -815,6 +1088,127 @@ mod machine_data {
         }
 
         #[test]
+        fn directory_pin_allows_child_publication_but_blocks_renaming_the_pin() {
+            use crate::native_files::move_windows;
+
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("machine-state");
+            let renamed = temp.path().join("renamed-state");
+            // This uses the production DACL and requires an elevated Windows token.
+            let directories = Descriptor::from_sddl(DIRECTORY_SDDL).unwrap();
+            let files = Descriptor::from_sddl(FILE_SDDL).unwrap();
+            create_directory(&root, &directories).unwrap();
+            let (pin, _) = harden_object(
+                &root,
+                directories.dacl().unwrap(),
+                files.dacl().unwrap(),
+                true,
+            )
+            .unwrap();
+
+            let staging = root.join(".miopunch-create-test");
+            fs::create_dir(&staging).unwrap();
+            move_windows(&staging, &root.join("node"), false).unwrap();
+            let error = move_windows(&root, &renamed, false).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION.0 as i32));
+
+            drop(pin);
+            move_windows(&root, &renamed, false).unwrap();
+        }
+
+        #[test]
+        fn live_publication_protects_node_tree_and_credential_writes() {
+            use crate::native_network::publish_new_directory;
+            use crate::windows_service::config::machine_dpapi::{KeyPurpose, write_file};
+
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap().join("machine-state");
+            let config = ServiceConfig::new(None, Some(root.clone())).unwrap();
+            // Keep the service's initial guard active throughout. Requires elevation.
+            let _guard = prepare_machine_data(&config).unwrap();
+            let directories = Descriptor::from_sddl(DIRECTORY_SDDL).unwrap();
+            let files = Descriptor::from_sddl(FILE_SDDL).unwrap();
+            let file_dacl = files.dacl().unwrap();
+            let assert_protected = |path: &Path, dacl, directory| {
+                let file = open_object(path, (FILE_READ_DATA | READ_CONTROL).0, directory).unwrap();
+                assert!(
+                    acl_matches(HANDLE(file.as_raw_handle()), dacl).unwrap(),
+                    "expected the protected DACL on '{}'",
+                    path.display()
+                );
+            };
+
+            let staging = root.join(".miopunch-create-test");
+            drop(create_protected_directory(&staging).unwrap());
+            crate::native_files::write_private(&staging.join("network.anchor"), b"test anchor")
+                .unwrap();
+            let node = root.join("node");
+            publish_new_directory(&staging, &node, &root).unwrap();
+            assert_protected(&node, directories.dacl().unwrap(), true);
+            assert_protected(&node.join("network.anchor"), file_dacl, false);
+
+            let key = node.join("node.key");
+            for replace in [false, true] {
+                write_file(&key, KeyPurpose::NodeKey, &[0x42; 32], replace).unwrap();
+                assert_protected(&key, file_dacl, false);
+            }
+        }
+
+        #[test]
+        fn scm_verification_normalizes_inherited_log_acl_without_delete_sharing() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap().join("machine-state");
+            let config = ServiceConfig::new(None, Some(root)).unwrap();
+            drop(prepare_machine_data(&config).unwrap());
+            let path = config.logs_dir().join("runtime.log");
+            // A service-created log initially inherits its trusted parent ACL.
+            let inherited = Descriptor::from_sddl(w!("O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)")).unwrap();
+            drop(create_file_new(&path, &inherited).unwrap());
+            let reader = OpenOptions::new()
+                .read(true)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+                .open(&path)
+                .unwrap();
+            let files = Descriptor::from_sddl(FILE_SDDL).unwrap();
+            assert!(!acl_matches(HANDLE(reader.as_raw_handle()), files.dacl().unwrap()).unwrap());
+
+            let _guard = prepare_machine_data(&config).unwrap();
+            assert!(acl_matches(HANDLE(reader.as_raw_handle()), files.dacl().unwrap()).unwrap());
+        }
+
+        #[test]
+        fn creates_and_sweeps_cli_staging_under_a_long_machine_state_path() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("a".repeat(150)).join("b".repeat(150));
+            let config = ServiceConfig::new(None, Some(root.clone())).unwrap();
+            let _guard = prepare_machine_data(&config).unwrap();
+            let old = root.join(format!(".miocube-spool-{:032x}.tmp", 1));
+            crate::native_files::write_private(&old, b"legacy upload").unwrap();
+
+            let mut config = config;
+            config.load_operator_sid().unwrap();
+            assert!(!old.exists());
+            assert!(root.join("cli-staging").is_dir());
+        }
+
+        #[test]
+        fn machine_output_preflight_rejects_missing_descendants_and_respects_component_boundaries()
+        {
+            let root = resolve_existing_ancestors(&ServiceConfig::default_data_dir()).unwrap();
+            let target = root.join("not-created").join("export.mio");
+            assert!(reject_machine_state_output(&target).is_err());
+            assert!(!target.exists());
+            assert!(!path_is_in_tree(
+                &root.with_file_name("MioCube-other"),
+                &root
+            ));
+            assert!(path_is_in_tree(
+                &root.with_file_name("mIoCuBe").join("node").join("new"),
+                &root,
+            ));
+        }
+
+        #[test]
         fn verification_handle_will_not_share_existing_file_write_access() {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("state");
@@ -823,7 +1217,7 @@ mod machine_data {
                 .create_new(true)
                 .open(&path)
                 .unwrap();
-            let error = open_object(&path, (FILE_READ_DATA | READ_CONTROL).0).unwrap_err();
+            let error = open_object(&path, (FILE_READ_DATA | READ_CONTROL).0, false).unwrap_err();
             assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION.0 as i32));
         }
     }
@@ -888,6 +1282,23 @@ pub mod machine_dpapi {
     #[cfg(windows)]
     pub use win32::{protect, unprotect};
 
+    #[cfg(windows)]
+    pub(super) fn has_envelope(path: &std::path::Path) -> io::Result<bool> {
+        use std::{fs, io::Read as _};
+
+        match fs::symlink_metadata(path) {
+            // Don't treat a raw 32-byte standalone node key that happens to
+            // start with MCDP as a machine-state signal.
+            Ok(metadata) if metadata.is_file() && metadata.len() > 32 => {}
+            Ok(_) => return Ok(false),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        }
+        let mut prefix = [0; MAGIC.len()];
+        fs::File::open(path)?.read_exact(&mut prefix)?;
+        Ok(&prefix == MAGIC)
+    }
+
     /// Reads one credential from the verified state tree. Exact-size legacy
     /// plaintext is replaced atomically; an envelope error is never a signal
     /// to retry as plaintext.
@@ -918,7 +1329,8 @@ pub mod machine_dpapi {
     }
 
     /// The caller must have verified the state tree; DPAPI machine scope is not
-    /// an access control boundary. Seal before the file publisher opens a temp.
+    /// an access control boundary. Seal before the publisher creates its
+    /// temporary file with the final service owner/DACL and renames it.
     #[cfg(windows)]
     pub(crate) fn write_file(
         path: &std::path::Path,

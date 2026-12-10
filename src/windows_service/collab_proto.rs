@@ -255,6 +255,9 @@ pub enum CollabControl {
     },
 
     // ── Clipboard: Companion -> Service events ──────────────────────────────
+    /// The clipboard STA has stopped. The first snapshot after startup is
+    /// the Ready signal and carries its baseline.
+    ClipboardUnavailable,
     ClipboardSnapshot {
         revision: u64,
         formats: Vec<Format>,
@@ -362,6 +365,10 @@ pub enum CollabControl {
         delta: Point,
     },
     DragClearEdge,
+    /// Companion -> Service: selection could not be pinned or advertised.
+    DragSelectionRejected {
+        reason: String,
+    },
     /// Companion -> Service: user dragged local files onto the armed screen edge.
     DragEdgeEntered {
         drag_selection_id: u64,
@@ -388,6 +395,11 @@ pub enum CollabControl {
     DragRelease {
         drop_id: u64,
         point: Point,
+    },
+    /// Companion -> Service: OLE resolved the release position. Files may
+    /// still be saving the drop; this only releases the pointer fence.
+    DragReleaseResolved {
+        drop_id: u64,
     },
     DragCancelDrop {
         drop_id: u64,

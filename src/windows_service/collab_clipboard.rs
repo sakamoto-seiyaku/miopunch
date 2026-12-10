@@ -15,7 +15,10 @@ use std::{
     future::Future,
     path::Path,
     pin::Pin,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -61,6 +64,14 @@ const COMPANION_FORMATS: &[Format] = &[
 // ClipboardClearRetired is a local cleanup hint. This extension names the
 // service entries that must first be retired in the companion.
 const RETIRE_ENTRIES: &str = "clipboard_retire_entries";
+
+pub(crate) fn companion_capability(ready: bool) -> ClipboardCapability {
+    if ready {
+        ClipboardCapability::with_formats("windows-service-companion", COMPANION_FORMATS)
+    } else {
+        ClipboardCapability::unavailable("windows-service-companion", UNAVAILABLE_REASON)
+    }
+}
 
 fn retire_companion_entries(conn: &CollabConn, entry_ids: Vec<u64>) {
     if !entry_ids.is_empty() {
@@ -167,7 +178,7 @@ struct ActiveServiceLease {
 
 struct ServiceClipboardState {
     attached_bridge_id: Option<u64>,
-    has_snapshot: bool,
+    companion_revision: Option<u64>,
     closed: bool,
     observed: Snapshot,
     remote_entries: HashMap<u64, ServiceRemoteEntry>,
@@ -180,7 +191,7 @@ impl ServiceClipboardState {
     fn new() -> Self {
         Self {
             attached_bridge_id: None,
-            has_snapshot: false,
+            companion_revision: None,
             closed: false,
             observed: Snapshot {
                 revision: HostRevision(0),
@@ -192,6 +203,45 @@ impl ServiceClipboardState {
             active_leases: HashMap::new(),
             on_detach: None,
         }
+    }
+
+    fn observe(&mut self, revision: u64, formats: Vec<Format>, owned: bool) {
+        // A HostRevision is an opaque service-local identity. Keep the
+        // companion's raw revision separately so a reused value on another
+        // bridge (or another host instance) can never match an old offer.
+        static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+        if self.companion_revision != Some(revision) {
+            self.observed.revision = HostRevision(NEXT_REVISION.fetch_add(1, Ordering::Relaxed));
+            self.companion_revision = Some(revision);
+        }
+        self.observed.formats = formats;
+        self.observed.owned = owned;
+    }
+
+    fn companion_revision(
+        &self,
+        bridge_id: u64,
+        revision: HostRevision,
+    ) -> Result<u64, ClipboardError> {
+        if self.attached_bridge_id != Some(bridge_id) || self.observed.revision != revision {
+            return Err(ClipboardError::SnapshotChanged);
+        }
+        self.companion_revision.ok_or(ClipboardError::Unavailable)
+    }
+
+    fn entry_mut(
+        &mut self,
+        bridge_id: u64,
+        entry_id: u64,
+        entry: &Arc<DelayedEntry>,
+    ) -> Result<&mut ServiceRemoteEntry, ClipboardError> {
+        if self.attached_bridge_id != Some(bridge_id) || self.companion_revision.is_none() {
+            return Err(ClipboardError::Unavailable);
+        }
+        self.remote_entries
+            .get_mut(&entry_id)
+            .filter(|slot| Arc::ptr_eq(&slot.entry, entry) && !entry.retired().is_cancelled())
+            .ok_or(ClipboardError::Gone)
     }
 }
 
@@ -209,6 +259,7 @@ struct PendingServiceInstall<'a> {
     host: &'a ServiceClipboardHost,
     conn: &'a CollabConn,
     entry_id: u64,
+    entry: Arc<DelayedEntry>,
     committed: bool,
 }
 
@@ -219,7 +270,12 @@ impl Drop for PendingServiceInstall<'_> {
         }
         {
             let mut state = self.host.state.lock().unwrap();
-            if state.attached_bridge_id == Some(self.conn.bridge_id()) {
+            if state.attached_bridge_id == Some(self.conn.bridge_id())
+                && state
+                    .remote_entries
+                    .get(&self.entry_id)
+                    .is_some_and(|slot| Arc::ptr_eq(&slot.entry, &self.entry))
+            {
                 state.remote_entry_order.retain(|id| *id != self.entry_id);
                 if let Some(removed) = state.remote_entries.remove(&self.entry_id) {
                     removed.entry.retire();
@@ -275,9 +331,27 @@ impl ServiceClipboardHost {
         Ok((conn.bridge_id(), conn))
     }
 
+    fn active_revision(
+        &self,
+        revision: HostRevision,
+        local_source: bool,
+    ) -> Result<(u64, Arc<CollabConn>, u64), ClipboardError> {
+        let (bridge_id, conn) = self.active_conn()?;
+        let state = self.state.lock().unwrap();
+        if state.companion_revision.is_none() {
+            return Err(ClipboardError::Unavailable);
+        }
+        let raw = state.companion_revision(bridge_id, revision)?;
+        if local_source && state.observed.owned {
+            return Err(ClipboardError::Gone);
+        }
+        Ok((bridge_id, conn, raw))
+    }
+
     fn clear_session_state(
         &self,
         expected_bridge_id: Option<u64>,
+        keep_attachment: bool,
     ) -> Option<Arc<dyn Fn() + Send + Sync>> {
         let connection = expected_bridge_id
             .is_none()
@@ -292,8 +366,11 @@ impl ServiceClipboardHost {
         if expected_bridge_id.is_none() {
             state.closed = true;
         }
-        let bridge_id = state.attached_bridge_id.take();
-        state.has_snapshot = false;
+        let bridge_id = state.attached_bridge_id;
+        if !keep_attachment {
+            state.attached_bridge_id = None;
+        }
+        state.companion_revision = None;
         state.observed = Snapshot {
             revision: HostRevision(0),
             formats: Vec::new(),
@@ -363,23 +440,25 @@ impl ServiceClipboardHost {
 
     async fn fetch_or_get_manifest(
         &self,
+        conn: &CollabConn,
         entry_id: u64,
         entry: Arc<DelayedEntry>,
     ) -> Result<FileSelectionManifest, ClipboardError> {
+        let bridge_id = conn.bridge_id();
         if let Some(cached) = self
             .state
             .lock()
             .unwrap()
-            .remote_entries
-            .get(&entry_id)
-            .and_then(|item| item.manifest.clone())
+            .entry_mut(bridge_id, entry_id, &entry)?
+            .manifest
+            .clone()
         {
             return Ok(cached);
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.render_tx
             .send(RenderRequest::Format {
-                entry,
+                entry: entry.clone(),
                 format: Format::FileSelection,
                 retained: true,
                 deadline: Instant::now() + OPERATION_TIMEOUT,
@@ -388,11 +467,19 @@ impl ServiceClipboardHost {
             .await
             .map_err(|_| ClipboardError::Stopped)?;
         self.wake.notify_one();
-        let wire = reply_rx.await.map_err(|_| ClipboardError::Gone)??;
+        let retired = entry.retired();
+        let wire = tokio::select! {
+            biased;
+            _ = conn.cancel_token().cancelled() => return Err(ClipboardError::Unavailable),
+            _ = retired.cancelled() => return Err(ClipboardError::Gone),
+            reply = reply_rx => reply.map_err(|_| ClipboardError::Gone)??,
+        };
         let manifest = FileSelectionManifest::from_wire(&wire)?;
-        if let Some(slot) = self.state.lock().unwrap().remote_entries.get_mut(&entry_id) {
-            slot.manifest = Some(manifest.clone());
-        }
+        self.state
+            .lock()
+            .unwrap()
+            .entry_mut(bridge_id, entry_id, &entry)?
+            .manifest = Some(manifest.clone());
         Ok(manifest)
     }
 }
@@ -401,7 +488,7 @@ impl ClipboardHost for ServiceClipboardHost {
     fn is_available(&self) -> bool {
         self.active_conn().is_ok_and(|(bridge_id, _)| {
             let state = self.state.lock().unwrap();
-            state.attached_bridge_id == Some(bridge_id) && state.has_snapshot
+            state.attached_bridge_id == Some(bridge_id) && state.companion_revision.is_some()
         })
     }
 
@@ -414,11 +501,7 @@ impl ClipboardHost for ServiceClipboardHost {
     }
 
     fn capability(&self) -> ClipboardCapability {
-        if self.is_available() {
-            ClipboardCapability::with_formats("windows-service-companion", COMPANION_FORMATS)
-        } else {
-            ClipboardCapability::unavailable("windows-service-companion", UNAVAILABLE_REASON)
-        }
+        companion_capability(self.is_available())
     }
 
     fn observed(&self) -> Snapshot {
@@ -426,7 +509,7 @@ impl ClipboardHost for ServiceClipboardHost {
     }
 
     fn still_current(&self, revision: HostRevision) -> bool {
-        self.is_available() && self.state.lock().unwrap().observed.revision == revision
+        self.active_revision(revision, true).is_ok()
     }
 
     fn formats(&self) -> Vec<Format> {
@@ -441,14 +524,8 @@ impl ClipboardHost for ServiceClipboardHost {
 
     fn read_if_current(&self, request: SourceRead) -> ClipboardFuture<'_, Vec<u8>> {
         Box::pin(async move {
-            let (_bridge_id, conn) = self.active_conn()?;
-            request.permit.apply(|| {
-                if request.cancel.is_cancelled() {
-                    Err(ClipboardError::Gone)
-                } else {
-                    Ok(())
-                }
-            })?;
+            let (_, conn, revision) = self.active_revision(request.revision, true)?;
+            request.authorize()?;
             let stream_id = conn.next_stream_id();
             let incoming = conn
                 .register_incoming_stream(
@@ -457,7 +534,6 @@ impl ClipboardHost for ServiceClipboardHost {
                     ClipboardChunkSubkind::CompanionToService as u8,
                 )
                 .map_err(ipc_err_to_clipboard)?;
-            let revision = request.revision.0;
             let format = request.format;
             let call_fut = conn.call(
                 move |req_id| CollabControl::ClipboardReadRequest {
@@ -478,7 +554,7 @@ impl ClipboardHost for ServiceClipboardHost {
                 _ => return Err(ClipboardError::Protocol),
             };
             let max_len = format_payload_limit(request.format);
-            match payload {
+            let data = match payload {
                 ClipboardPayloadRef::Inline { data } => {
                     drop(incoming);
                     if data.len() > max_len {
@@ -499,7 +575,10 @@ impl ClipboardHost for ServiceClipboardHost {
                         res = read_full_incoming_stream(incoming, total_len, max_len) => res,
                     }
                 }
-            }
+            }?;
+            self.active_revision(request.revision, true)?;
+            request.authorize()?;
+            Ok(data)
         })
     }
 
@@ -508,12 +587,12 @@ impl ClipboardHost for ServiceClipboardHost {
         revision: HostRevision,
     ) -> ClipboardFuture<'_, Arc<dyn PinnedFileSelection>> {
         Box::pin(async move {
-            let (bridge_id, conn) = self.active_conn()?;
+            let (bridge_id, conn, raw_revision) = self.active_revision(revision, true)?;
             let reply = conn
                 .call(
                     move |req_id| CollabControl::ClipboardPinFilesRequest {
                         req_id,
-                        revision: revision.0,
+                        revision: raw_revision,
                     },
                     OPERATION_TIMEOUT,
                 )
@@ -523,13 +602,15 @@ impl ClipboardHost for ServiceClipboardHost {
                 CollabControl::ClipboardPinFilesResponse { result, .. } => result?,
                 _ => return Err(ClipboardError::Protocol),
             };
-            manifest.validate()?;
-            Ok(Arc::new(ServicePinnedFileSelection {
+            let pinned = Arc::new(ServicePinnedFileSelection {
                 hub: self.hub.clone(),
                 bridge_id,
                 selection_id,
                 manifest,
-            }) as Arc<dyn PinnedFileSelection>)
+            });
+            pinned.manifest.validate()?;
+            self.active_revision(revision, true)?;
+            Ok(pinned as Arc<dyn PinnedFileSelection>)
         })
     }
 
@@ -540,12 +621,10 @@ impl ClipboardHost for ServiceClipboardHost {
         formats: Vec<Format>,
     ) -> ClipboardFuture<'_, ()> {
         Box::pin(async move {
-            let (bridge_id, conn) = self.active_conn()?;
+            let (bridge_id, conn, raw_revision) = self.active_revision(expected, false)?;
             let (entry_id, evicted) = {
                 let mut state = self.state.lock().unwrap();
-                if state.attached_bridge_id != Some(bridge_id) {
-                    return Err(ClipboardError::Unavailable);
-                }
+                state.companion_revision(bridge_id, expected)?;
                 let id = conn.next_clipboard_id();
                 let mut evicted_ids = Vec::new();
                 while state.remote_entry_order.len() >= MAX_RETAINED_SERVICE_ENTRIES {
@@ -559,7 +638,7 @@ impl ClipboardHost for ServiceClipboardHost {
                 state.remote_entries.insert(
                     id,
                     ServiceRemoteEntry {
-                        entry,
+                        entry: entry.clone(),
                         manifest: None,
                     },
                 );
@@ -570,6 +649,7 @@ impl ClipboardHost for ServiceClipboardHost {
                 host: self,
                 conn: &conn,
                 entry_id,
+                entry: entry.clone(),
                 committed: false,
             };
             retire_companion_entries(&conn, evicted);
@@ -578,7 +658,7 @@ impl ClipboardHost for ServiceClipboardHost {
                     move |req_id| CollabControl::ClipboardInstallDelayedRequest {
                         req_id,
                         entry_id,
-                        expected_revision: expected.0,
+                        expected_revision: raw_revision,
                         formats,
                         file_manifest: None,
                     },
@@ -587,15 +667,12 @@ impl ClipboardHost for ServiceClipboardHost {
                 .await;
             match reply {
                 Ok(CollabControl::ClipboardInstallDelayedResponse { result: Ok(()), .. }) => {
-                    let state = self.state.lock().unwrap();
-                    if state.attached_bridge_id == Some(bridge_id)
-                        && state.remote_entries.contains_key(&entry_id)
-                    {
-                        pending.committed = true;
-                        Ok(())
-                    } else {
-                        Err(ClipboardError::Gone)
-                    }
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .entry_mut(bridge_id, entry_id, &entry)?;
+                    pending.committed = true;
+                    Ok(())
                 }
                 Ok(CollabControl::ClipboardInstallDelayedResponse {
                     result: Err(err), ..
@@ -632,7 +709,7 @@ impl ClipboardHost for ServiceClipboardHost {
 
     fn close(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
-            self.clear_session_state(None);
+            self.clear_session_state(None, false);
             self.hub.unregister_handler(self);
         })
     }
@@ -644,6 +721,7 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
     }
 
     fn on_attach(&self, attachment: &CollabAttachment) {
+        let baseline = self.hub.clipboard_snapshot(attachment.bridge_id);
         let mut state = self.state.lock().unwrap();
         if state.closed
             || !attachment
@@ -654,26 +732,21 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
         {
             return;
         }
-        state.attached_bridge_id = Some(attachment.bridge_id);
+        if state.attached_bridge_id != Some(attachment.bridge_id) {
+            state.companion_revision = None;
+            state.attached_bridge_id = Some(attachment.bridge_id);
+        }
         if let Some(CollabControl::ClipboardSnapshot {
             revision,
             formats,
             owned,
-        }) = self.hub.clipboard_snapshot(attachment.bridge_id)
+        }) = baseline
         {
-            state.has_snapshot = true;
-            state.observed = Snapshot {
-                revision: HostRevision(revision),
-                formats,
-                owned,
-            };
-        } else {
-            state.has_snapshot = false;
-            state.observed = Snapshot {
-                revision: HostRevision(0),
-                formats: Vec::new(),
-                owned: false,
-            };
+            if state.companion_revision.is_some() {
+                // A readiness refresh follows live delivery of this baseline.
+                return;
+            }
+            state.observe(revision, formats, owned);
         }
         self.snapshot_tx.send_replace(state.observed.clone());
         drop(state);
@@ -681,7 +754,7 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
     }
 
     fn on_detach(&self, bridge_id: u64, _reason: &str) {
-        if let Some(on_detach) = self.clear_session_state(Some(bridge_id)) {
+        if let Some(on_detach) = self.clear_session_state(Some(bridge_id), false) {
             on_detach();
         }
     }
@@ -696,23 +769,26 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
             return false;
         }
         match message {
+            CollabControl::ClipboardUnavailable => {
+                let was_ready = self.state.lock().unwrap().companion_revision.is_some();
+                if was_ready
+                    && let Some(on_detach) = self.clear_session_state(Some(bridge_id), true)
+                {
+                    on_detach();
+                }
+                true
+            }
             CollabControl::ClipboardSnapshot {
                 revision,
                 formats,
                 owned,
             } => {
-                let snapshot = Snapshot {
-                    revision: HostRevision(*revision),
-                    formats: formats.clone(),
-                    owned: *owned,
-                };
                 let mut state = self.state.lock().unwrap();
                 if state.attached_bridge_id != Some(bridge_id) {
                     return true;
                 }
-                state.observed = snapshot.clone();
-                state.has_snapshot = true;
-                self.snapshot_tx.send_replace(snapshot);
+                state.observe(*revision, formats.clone(), *owned);
+                self.snapshot_tx.send_replace(state.observed.clone());
                 drop(state);
                 self.wake.notify_one();
                 true
@@ -760,7 +836,7 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                     if this
                         .render_tx
                         .send(RenderRequest::Format {
-                            entry,
+                            entry: entry.clone(),
                             format,
                             retained: format == Format::FileSelection,
                             deadline: Instant::now() + OPERATION_TIMEOUT,
@@ -783,25 +859,27 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                         _ = conn.cancel_token().cancelled() => Err(ClipboardError::Unavailable),
                         res = reply_rx => res.unwrap_or(Err(ClipboardError::Gone)),
                     };
-                    let result = match rendered {
-                        Ok(bytes) => {
-                            if format == Format::FileSelection
-                                && let Ok(manifest) = FileSelectionManifest::from_wire(&bytes)
-                                && let Some(slot) =
-                                    this.state.lock().unwrap().remote_entries.get_mut(&entry_id)
-                            {
-                                slot.manifest = Some(manifest);
+                    let result = async {
+                        let bytes = rendered?;
+                        let manifest = (format == Format::FileSelection)
+                            .then(|| FileSelectionManifest::from_wire(&bytes))
+                            .transpose()?;
+                        {
+                            let mut state = this.state.lock().unwrap();
+                            let slot = state.entry_mut(bridge_id, entry_id, &entry)?;
+                            if manifest.is_some() {
+                                slot.manifest = manifest;
                             }
-                            send_payload_bytes(
-                                &conn,
-                                bytes,
-                                stream_id,
-                                ClipboardChunkSubkind::RemoteToCompanion,
-                            )
-                            .await
                         }
-                        Err(err) => Err(err),
-                    };
+                        send_payload_bytes(
+                            &conn,
+                            bytes,
+                            stream_id,
+                            ClipboardChunkSubkind::RemoteToCompanion,
+                        )
+                        .await
+                    }
+                    .await;
                     let _ = conn
                         .send_control(CollabControl::ClipboardRenderFormatResponse {
                             req_id,
@@ -837,7 +915,7 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                     if this
                         .render_tx
                         .send(RenderRequest::CheckSelection {
-                            entry,
+                            entry: entry.clone(),
                             reply: reply_tx,
                         })
                         .await
@@ -857,6 +935,13 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                         _ = conn.cancel_token().cancelled() => Err(ClipboardError::Unavailable),
                         res = reply_rx => res.unwrap_or(Err(ClipboardError::Gone)),
                     };
+                    let result = result.and_then(|()| {
+                        this.state
+                            .lock()
+                            .unwrap()
+                            .entry_mut(bridge_id, entry_id, &entry)?;
+                        Ok(())
+                    });
                     let _ = conn
                         .send_control(CollabControl::ClipboardCheckSelectionResponse {
                             req_id,
@@ -920,9 +1005,9 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                     let result = match res {
                         Ok(()) if !lease.ended.is_cancelled() => {
                             let mut state = this.state.lock().unwrap();
-                            if state.attached_bridge_id != Some(bridge_id) {
+                            if let Err(error) = state.entry_mut(bridge_id, entry_id, &entry) {
                                 lease.aborted.cancel();
-                                Err(ClipboardError::Unavailable)
+                                Err(error)
                             } else {
                                 let lease_id = conn.next_clipboard_id();
                                 state.active_leases.insert(
@@ -990,7 +1075,10 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                 };
                 let this = self.clone();
                 tokio::spawn(async move {
-                    let manifest = match this.fetch_or_get_manifest(entry_id, entry.clone()).await {
+                    let manifest = match this
+                        .fetch_or_get_manifest(&conn, entry_id, entry.clone())
+                        .await
+                    {
                         Ok(manifest) => manifest,
                         Err(err) => {
                             let _ = conn
@@ -1168,6 +1256,18 @@ struct ServicePinnedFileSelection {
     manifest: FileSelectionManifest,
 }
 
+impl ServicePinnedFileSelection {
+    fn connection(&self) -> Result<Arc<CollabConn>, ClipboardError> {
+        let attachment = self.hub.active().ok_or(ClipboardError::Unavailable)?;
+        if attachment.bridge_id != self.bridge_id
+            || self.hub.clipboard_snapshot(self.bridge_id).is_none()
+        {
+            return Err(ClipboardError::Unavailable);
+        }
+        Ok(attachment.conn)
+    }
+}
+
 impl Drop for ServicePinnedFileSelection {
     fn drop(&mut self) {
         if let Some(attachment) = self.hub.active()
@@ -1184,8 +1284,10 @@ impl Drop for ServicePinnedFileSelection {
 
 impl PinnedFileSelection for ServicePinnedFileSelection {
     fn manifest(&self) -> ClipboardFuture<'_, FileSelectionManifest> {
-        let manifest = self.manifest.clone();
-        Box::pin(async move { Ok(manifest) })
+        Box::pin(async move {
+            self.connection()?;
+            Ok(self.manifest.clone())
+        })
     }
 
     fn open_stream(
@@ -1194,11 +1296,7 @@ impl PinnedFileSelection for ServicePinnedFileSelection {
         offset: u64,
     ) -> ClipboardFuture<'_, Box<dyn ClipboardLocalFileStream>> {
         Box::pin(async move {
-            let attachment = self.hub.active().ok_or(ClipboardError::Unavailable)?;
-            let conn = attachment.conn;
-            if attachment.bridge_id != self.bridge_id || !conn.is_open() {
-                return Err(ClipboardError::Unavailable);
-            }
+            let conn = self.connection()?;
             let stream_id = conn.next_stream_id();
             let incoming = conn
                 .register_incoming_stream(
@@ -1228,6 +1326,7 @@ impl PinnedFileSelection for ServicePinnedFileSelection {
             if offset > size {
                 return Err(ClipboardError::Protocol);
             }
+            self.connection()?;
             Ok(Box::new(ServiceClipboardLocalFileStream {
                 size,
                 incoming,
@@ -2200,6 +2299,7 @@ impl CompanionClipboardRunner {
                     _ = conn.cancel_token().cancelled() => break,
                     res = changes.changed() => {
                         if res.is_err() {
+                            let _ = conn.send_control(CollabControl::ClipboardUnavailable).await;
                             break;
                         }
                         let snap = changes.borrow_and_update().clone();

@@ -12,12 +12,13 @@ use crate::{
 use p2panda_core::{Hash, VerifyingKey};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 pub(crate) struct NativeServices {
     path: PathBuf,
     records: Vec<Vec<u8>>,
     policy_writer: Arc<Mutex<()>>,
+    service_sync_notify: Option<Arc<Notify>>,
     access_projection: std::sync::Mutex<Option<AccessProjection>>,
     published_access: Option<PublishedAccess>,
     pub guest: Option<GuestInvitation>,
@@ -47,6 +48,16 @@ impl NativeServices {
     pub(crate) async fn lock_policy_writer(services: &Mutex<Self>) -> tokio::sync::OwnedMutexGuard<()> {
         let writer = services.lock().await.policy_writer.clone();
         writer.lock_owned().await
+    }
+
+    pub(crate) fn set_service_sync_notify(&mut self, notify: Arc<Notify>) {
+        self.service_sync_notify = Some(notify);
+    }
+
+    fn notify_service_sync(&self) {
+        if let Some(notify) = &self.service_sync_notify {
+            notify.notify_one();
+        }
     }
 
     pub(crate) fn attach_runtimes(
@@ -189,6 +200,7 @@ impl NativeServices {
             path,
             records,
             policy_writer: Arc::default(),
+            service_sync_notify: None,
             access_projection: Default::default(),
             published_access: None,
             guest,
@@ -236,25 +248,64 @@ impl NativeServices {
         use crate::forwarding::Protocol;
         use std::sync::Weak;
 
+        let clipboard = self.clipboard.as_ref().and_then(Weak::upgrade);
+        let clipboard_enabled = clipboard
+            .as_ref()
+            .is_some_and(|clipboard| clipboard.status().enabled);
+        let probed_read = clipboard
+            .as_ref()
+            .and_then(|clipboard| clipboard.probed_capability())
+            .map(|capability| capability.read);
+        if let Some(capable) = probed_read {
+            // A companion can come and go without changing membership or the
+            // saved enable setting. Publish its live availability in full sync.
+            self.declare_clipboard(node, files, capable, capable && clipboard_enabled)
+                .await?;
+        }
         let access = self.access_shared(node)?;
         if !access.has_stale_local_declarations() {
             return Ok(());
         }
-        let clipboard_enabled = self.clipboard.as_ref().and_then(Weak::upgrade)
-            .is_some_and(|clipboard| clipboard.status().enabled);
-        let clipboard_capable = clipboard_enabled || crate::system_clipboard::current_capability().await.read;
+        let (clipboard_capable, clipboard_enabled) = match probed_read {
+            Some(capable) => (capable, capable && clipboard_enabled),
+            None => (
+                clipboard_enabled || crate::system_clipboard::current_capability().await.read,
+                clipboard_enabled,
+            ),
+        };
         let forwarding = self.forwarding.as_ref().and_then(Weak::upgrade);
-        let web_enabled = self.web.as_ref().and_then(Weak::upgrade)
+        let web_enabled = self
+            .web
+            .as_ref()
+            .and_then(Weak::upgrade)
             .is_some_and(|web| web.provider_enabled());
-        let (terminal_capable, terminal_enabled) = self.terminal.as_ref().and_then(Weak::upgrade)
+        let (terminal_capable, terminal_enabled) = self
+            .terminal
+            .as_ref()
+            .and_then(Weak::upgrade)
             .map_or((false, false), |terminal| terminal.provider_capability());
-        let (input_capable, input_enabled) = self.desktop_input.as_ref().and_then(Weak::upgrade)
+        let (input_capable, input_enabled) = self
+            .desktop_input
+            .as_ref()
+            .and_then(Weak::upgrade)
             .map_or((false, false), |input| input.capability());
         let declarations = [
             (Service::Files, true, files.enabled()),
             (Service::Clipboard, clipboard_capable, clipboard_enabled),
-            (Service::TcpForward, true, forwarding.as_ref().is_some_and(|host| host.provider_enabled(Protocol::Tcp))),
-            (Service::UdpForward, true, forwarding.as_ref().is_some_and(|host| host.provider_enabled(Protocol::Udp))),
+            (
+                Service::TcpForward,
+                true,
+                forwarding
+                    .as_ref()
+                    .is_some_and(|host| host.provider_enabled(Protocol::Tcp)),
+            ),
+            (
+                Service::UdpForward,
+                true,
+                forwarding
+                    .as_ref()
+                    .is_some_and(|host| host.provider_enabled(Protocol::Udp)),
+            ),
             (Service::Web, true, web_enabled),
             (Service::Terminal, terminal_capable, terminal_enabled),
             (Service::DesktopInput, input_capable, input_enabled),
@@ -264,7 +315,10 @@ impl NativeServices {
                 self.apply(node, files, change).await?;
             }
         }
-        let enabled = self.desktop_stream.as_ref().and_then(Weak::upgrade)
+        let enabled = self
+            .desktop_stream
+            .as_ref()
+            .and_then(Weak::upgrade)
             .is_some_and(|stream| stream.persisted_enabled());
         if let Some(change) = access.refresh_declaration(Service::DesktopStream, enabled, enabled) {
             self.apply(node, files, change).await?;
@@ -340,6 +394,9 @@ impl NativeServices {
             .author(node.anchor, &access.auth, &node.node_key, command)?;
         let id = Hash::digest(&bytes);
         self.accept(node, files, bytes).await?;
+        // Desktop declarations and policy updates also come through this
+        // writer. Merging a peer's records does not schedule another exchange.
+        self.notify_service_sync();
         Ok(id)
     }
 
@@ -372,6 +429,7 @@ impl NativeServices {
         // against the currently committed authority, not the signing snapshot.
         let access = self.access_shared(node)?;
         self.publish_access(files, access.as_ref().clone());
+        self.notify_service_sync();
         Ok(access)
     }
     pub async fn accept(
@@ -925,12 +983,8 @@ impl crate::native_client::NativeClient {
     }
     pub async fn service_status(&self) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
-        let clipboard = client_runtime.clipboard.status();
-        let clipboard_capability = if clipboard.enabled {
-            clipboard.capability
-        } else {
-            crate::system_clipboard::current_capability().await
-        };
+        let clipboard = client_runtime.clipboard.status_with_capability().await;
+        let clipboard_capability = clipboard.capability;
         let node = client_runtime.node.lock().await;
         let state = client_runtime.services.lock().await;
         let access = state.access_shared(&node)?;

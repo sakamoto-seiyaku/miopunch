@@ -5,7 +5,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     ffi::{OsString, c_void},
-    fs,
+    fs, io,
     os::windows::{
         ffi::OsStringExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -31,20 +31,28 @@ use windows::{
             CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_FILE_NOT_FOUND,
             ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
             ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE,
-            ERROR_SERVICE_SPECIFIC_ERROR, FreeLibrary, HANDLE, HLOCAL, LocalFree, NO_ERROR,
-            WAIT_OBJECT_0, WAIT_TIMEOUT,
+            ERROR_SERVICE_SPECIFIC_ERROR, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, FreeLibrary,
+            HANDLE, HLOCAL, LocalFree, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
             Authorization::{
                 ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                SDDL_REVISION_1,
+                EXPLICIT_ACCESS_W, GRANT_ACCESS, SDDL_REVISION_1, SetEntriesInAclW, TRUSTEE_IS_SID,
+                TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
             },
-            DuplicateTokenEx, GetTokenInformation, PSECURITY_DESCRIPTOR, RevertToSelf,
-            SECURITY_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ACCESS_MASK,
-            TOKEN_QUERY, TOKEN_USER, TokenPrimary, TokenSessionId, TokenUser,
+            CreateWellKnownSid, DACL_SECURITY_INFORMATION, DuplicateTokenEx, GetAce,
+            GetSecurityDescriptorDacl, GetTokenInformation, INHERIT_ONLY_ACE,
+            InitializeSecurityDescriptor, IsWellKnownSid, NO_INHERITANCE, PSECURITY_DESCRIPTOR,
+            PSID, RevertToSelf, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+            SecurityImpersonation, SetSecurityDescriptorDacl, SetTokenInformation,
+            TOKEN_ACCESS_MASK, TOKEN_QUERY, TOKEN_USER, TokenPrimary, TokenSessionId, TokenUser,
+            WinAuthenticatedUserSid,
         },
         Storage::FileSystem::{
-            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+            CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, OPEN_ALWAYS, PIPE_ACCESS_DUPLEX, READ_CONTROL, WRITE_DAC,
         },
         System::{
             JobObjects::{
@@ -68,9 +76,10 @@ use windows::{
             },
             Services::{
                 ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
-                CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-                QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART,
-                SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO,
+                CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW,
+                QueryServiceObjectSecurity, QueryServiceStatus, QueryServiceStatusEx,
+                RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
+                SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO,
                 SERVICE_ACCEPT_POWEREVENT, SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_SHUTDOWN,
                 SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
                 SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
@@ -80,12 +89,15 @@ use windows::{
                 SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
                 SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS,
                 SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
-                SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+                SERVICE_WIN32_OWN_PROCESS, SetServiceObjectSecurity, SetServiceStatus,
+                StartServiceCtrlDispatcherW,
             },
             StationsAndDesktops::{
                 CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, OpenInputDesktop,
             },
-            SystemServices::MAXIMUM_ALLOWED,
+            SystemServices::{
+                ACCESS_ALLOWED_ACE_TYPE, MAXIMUM_ALLOWED, SECURITY_DESCRIPTOR_REVISION,
+            },
             Threading::{
                 CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateMutexW,
                 CreateProcessAsUserW, GetCurrentProcess, GetCurrentThread, GetExitCodeProcess,
@@ -111,12 +123,12 @@ use super::{
     agent_worker::{AgentBridgeConfig, WindowsAgentBackend, run_agent_bridge_session},
     config::{
         ServiceConfig, prepare_machine_data, strip_verbatim_prefix,
-        validate_production_install_path, validate_service_name,
+        validate_production_install_path, validate_service_name, win32_wide_path,
     },
     ipc::{
         ControlMessage, FrameReader, HANDSHAKE_TIMEOUT, HardenedPipeListener, IpcError, PipeRole,
         WRITE_TIMEOUT, complete_agent_server_handshake, connect_named_pipe_with_retry,
-        validate_cli_pipe_client,
+        decode_win32_error_from_hresult, validate_cli_pipe_client,
     },
     leases::LeaseRegistry,
     supervisor::{
@@ -262,6 +274,19 @@ impl Drop for ScHandleGuard {
     }
 }
 
+struct LocalFreeGuard(HLOCAL);
+
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: this guard owns the allocation returned by Win32.
+            unsafe {
+                let _ = LocalFree(Some(self.0));
+            }
+        }
+    }
+}
+
 struct HandleGuard(HANDLE);
 
 // SAFETY: Win32 kernel object handles (process/token/job handles) are thread-safe to
@@ -348,11 +373,153 @@ fn append_durable_service_log(logs_dir: &Path, level: &str, message: &str) {
         "[ts={millis} pid={} level={level}] {message}\n",
         std::process::id()
     );
-    let _ = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| file.write_all(line.as_bytes()));
+    if let Err(error) = open_runtime_log(&path).and_then(|mut file| file.write_all(line.as_bytes()))
+    {
+        warn!(path = %path.display(), %error, "could not append service runtime log");
+    }
+}
+
+fn open_runtime_log(path: &Path) -> std::io::Result<fs::File> {
+    let path = win32_wide_path(path)?;
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // Match the machine-state verifier's protected regular-file ACL. Publish
+    // it at creation, not after a reader has already opened the new file.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)"),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+    }
+    .map_err(std::io::Error::other)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: false.into(),
+    };
+    // SAFETY: path is NUL terminated; the security attributes borrow a live
+    // descriptor for the duration of CreateFileW. The returned handle is owned.
+    let handle = unsafe {
+        let handle = CreateFileW(
+            PCWSTR(path.as_ptr()),
+            FILE_APPEND_DATA.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            Some(&attributes),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        );
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        handle
+    }
+    .map_err(std::io::Error::other)?;
+    Ok(unsafe { fs::File::from_raw_handle(handle.0) })
+}
+
+fn report_machine_state_failure(configured_root: &Path, error: &str) {
+    use windows_sys::Win32::Foundation::HANDLE;
+
+    // EventLog is not a manifest feature for this binary. Use its stable
+    // advapi32 ABI directly so this also links on standalone Windows GNU.
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegisterEventSourceW(server: *const u16, source: *const u16) -> HANDLE;
+        fn ReportEventW(
+            source: HANDLE,
+            kind: u16,
+            category: u16,
+            event_id: u32,
+            sid: *mut c_void,
+            string_count: u16,
+            data_size: u32,
+            strings: *const *const u16,
+            data: *const c_void,
+        ) -> i32;
+        fn DeregisterEventSource(source: HANDLE) -> i32;
+    }
+
+    // prepare_machine_data currently returns a formatted diagnostic, not a
+    // typed error. Extract only its structured path/code, never its free text.
+    let parsed = [
+        "cannot verify service state at '",
+        "cannot secure service state at '",
+    ]
+    .into_iter()
+    .find_map(|prefix| error.strip_prefix(prefix)?.split_once("': "));
+    let path = parsed.map_or_else(
+        || configured_root.to_string_lossy(),
+        |(path, _)| path.into(),
+    );
+    let path: String = path
+        .chars()
+        .take(8192)
+        .map(|ch| if ch.is_control() { '�' } else { ch })
+        .collect();
+    let code = if error.starts_with("cannot verify service state at '") {
+        // This is the verifier's dedicated ERROR_SHARING_VIOLATION message.
+        Some(ERROR_SHARING_VIOLATION.0)
+    } else {
+        parsed.and_then(|(_, detail)| {
+            detail
+                .strip_suffix(')')?
+                .rsplit_once(" (os error ")?
+                .1
+                .parse::<u32>()
+                .ok()
+        })
+    };
+    let record = format!(
+        "operation=verify_machine_state path={path} win32_error={}",
+        code.map_or_else(|| "unavailable".into(), |code| code.to_string()),
+    );
+    error!(%record, "refusing to start with unsecured service state");
+    let record = encode_wide(&record);
+    let strings = [record.as_ptr()];
+    // SAFETY: source name and insertion strings are NUL-terminated and live
+    // until the calls return. Only release a successfully registered handle.
+    unsafe {
+        let source = RegisterEventSourceW(std::ptr::null(), w!("MioCube").as_ptr());
+        if source.is_null() {
+            warn!(error = %std::io::Error::last_os_error(), "could not register MioCube Event Log source");
+            return;
+        }
+        const EVENTLOG_ERROR_TYPE: u16 = 1;
+        if ReportEventW(
+            source,
+            EVENTLOG_ERROR_TYPE,
+            0,
+            1,
+            std::ptr::null_mut(),
+            1,
+            0,
+            strings.as_ptr(),
+            std::ptr::null(),
+        ) == 0
+        {
+            warn!(error = %std::io::Error::last_os_error(), "could not report machine-state failure to Windows Event Log");
+        }
+        let _ = DeregisterEventSource(source);
+    }
+}
+
+pub(super) fn warn_local_api_failure(
+    data_dir: &Path,
+    operation: &'static str,
+    error: &(dyn std::error::Error + 'static),
+) {
+    // Error text can contain credentials. Persist only the fixed operation
+    // label and a numeric OS error code, if present in the error chain.
+    let os_error = std::iter::successors(Some(error), |&cause| cause.source())
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>()?.raw_os_error());
+    let logs_dir = data_dir.join("logs");
+    drop(tokio::task::spawn_blocking(move || {
+        let message = match os_error {
+            Some(code) => format!("local API host operation failed: {operation} (os error {code})"),
+            None => format!("local API host operation failed: {operation} (details redacted)"),
+        };
+        append_durable_service_log(&logs_dir, "WARN", &message);
+    }));
 }
 
 fn allowed_production_install_roots() -> Vec<(&'static str, PathBuf)> {
@@ -418,7 +585,7 @@ pub fn install_service(exe_path: &Path, config: &ServiceConfig) -> Result<(), St
     let wide_account = encode_wide("LocalSystem");
 
     // SAFETY: All PCWSTR pointers refer to NUL-terminated UTF-16 buffers alive across the call.
-    let service = match unsafe {
+    let (service, created) = match unsafe {
         CreateServiceW(
             scm.0,
             PCWSTR(wide_name.as_ptr()),
@@ -435,34 +602,47 @@ pub fn install_service(exe_path: &Path, config: &ServiceConfig) -> Result<(), St
             PCWSTR::null(),
         )
     } {
-        Ok(handle) => ScHandleGuard(handle),
+        Ok(handle) => (ScHandleGuard(handle), true),
         Err(err) if err.code() == ERROR_SERVICE_EXISTS.to_hresult() => {
-            // SAFETY: Service already exists; open with full access and update its config.
+            // SAFETY: The service name is NUL-terminated and lives through the call.
             let existing =
                 unsafe { OpenServiceW(scm.0, PCWSTR(wide_name.as_ptr()), SERVICE_ALL_ACCESS) }
                     .map(ScHandleGuard)
                     .map_err(|open_err| format!("OpenServiceW failed: {open_err}"))?;
-            // SAFETY: All PCWSTR buffers remain valid through ChangeServiceConfigW.
-            unsafe {
-                ChangeServiceConfigW(
-                    existing.0,
-                    SERVICE_WIN32_OWN_PROCESS,
-                    SERVICE_AUTO_START,
-                    SERVICE_ERROR_NORMAL,
-                    PCWSTR(wide_bin.as_ptr()),
-                    PCWSTR::null(),
-                    None,
-                    PCWSTR::null(),
-                    PCWSTR(wide_account.as_ptr()),
-                    PCWSTR::null(),
-                    PCWSTR(wide_display.as_ptr()),
-                )
-            }
-            .map_err(|cfg_err| format!("ChangeServiceConfigW failed: {cfg_err}"))?;
-            existing
+            (existing, false)
         }
         Err(err) => return Err(format!("CreateServiceW failed: {err}")),
     };
+
+    if let Err(err) = ensure_service_query_status_dacl(service.0) {
+        let error = format!("could not grant Authenticated Users SERVICE_QUERY_STATUS: {err}");
+        if created {
+            // SAFETY: This install created the service and still owns the full-access handle.
+            unsafe { DeleteService(service.0) }
+                .map_err(|cleanup| format!("{error}; DeleteService rollback failed: {cleanup}"))?;
+        }
+        return Err(error);
+    }
+
+    if !created {
+        // SAFETY: All PCWSTR buffers remain valid through ChangeServiceConfigW.
+        unsafe {
+            ChangeServiceConfigW(
+                service.0,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                PCWSTR(wide_bin.as_ptr()),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                PCWSTR(wide_account.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR(wide_display.as_ptr()),
+            )
+        }
+        .map_err(|cfg_err| format!("ChangeServiceConfigW failed: {cfg_err}"))?;
+    }
 
     configure_failure_actions(service.0)?;
     ensure_software_sas_policy()?;
@@ -470,6 +650,133 @@ pub fn install_service(exe_path: &Path, config: &ServiceConfig) -> Result<(), St
         register_tray_autostart(&clean_exe)?;
     }
     Ok(())
+}
+
+fn win32_io_error(err: windows::core::Error) -> io::Error {
+    io::Error::from_raw_os_error(decode_win32_error_from_hresult(err.code().0))
+}
+
+fn ensure_installed_service_query_status_dacl(service_name: &str) -> io::Result<()> {
+    let wide_name = encode_wide(service_name);
+    // SAFETY: The service name is NUL-terminated; guards close both returned handles.
+    unsafe {
+        let scm = ScHandleGuard(
+            OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+                .map_err(win32_io_error)?,
+        );
+        let service = ScHandleGuard(
+            OpenServiceW(
+                scm.0,
+                PCWSTR(wide_name.as_ptr()),
+                (READ_CONTROL | WRITE_DAC).0,
+            )
+            .map_err(win32_io_error)?,
+        );
+        ensure_service_query_status_dacl(service.0)
+    }
+}
+
+/// Let local CLI clients verify the pipe server's SCM PID even without an
+/// interactive logon. Leave the LocalAPI access-tier checks in the pipe server.
+fn ensure_service_query_status_dacl(service: SC_HANDLE) -> io::Result<()> {
+    let mut bytes = 0u32;
+    // SAFETY: The first call measures the descriptor. The second writes into
+    // aligned storage that stays alive while its DACL is read and merged.
+    unsafe {
+        match QueryServiceObjectSecurity(service, DACL_SECURITY_INFORMATION.0, None, 0, &mut bytes)
+        {
+            Err(err) if err.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
+            Err(err) => return Err(win32_io_error(err)),
+            Ok(()) => return Err(io::Error::other("service security descriptor has no data")),
+        }
+        let mut storage = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        let current = PSECURITY_DESCRIPTOR(storage.as_mut_ptr().cast());
+        QueryServiceObjectSecurity(
+            service,
+            DACL_SECURITY_INFORMATION.0,
+            Some(current),
+            bytes,
+            &mut bytes,
+        )
+        .map_err(win32_io_error)?;
+
+        let mut present = BOOL::default();
+        let mut defaulted = BOOL::default();
+        let mut dacl = std::ptr::null_mut();
+        GetSecurityDescriptorDacl(current, &mut present, &mut dacl, &mut defaulted)
+            .map_err(win32_io_error)?;
+        if !present.as_bool() || dacl.is_null() {
+            // Replacing an unrestricted DACL would also change unrelated access.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "service DACL is absent or null",
+            ));
+        }
+        let Some(merged) = grant_service_query_status(dacl)? else {
+            return Ok(());
+        };
+
+        let mut absolute = SECURITY_DESCRIPTOR::default();
+        let descriptor = PSECURITY_DESCRIPTOR((&raw mut absolute).cast());
+        InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION)
+            .map_err(win32_io_error)?;
+        SetSecurityDescriptorDacl(descriptor, true, Some(merged.0.0.cast()), false)
+            .map_err(win32_io_error)?;
+        SetServiceObjectSecurity(service, DACL_SECURITY_INFORMATION, descriptor)
+            .map_err(win32_io_error)
+    }
+}
+
+/// Returns no new ACL when an existing allow ACE already grants query status on this service.
+///
+/// # Safety
+/// `dacl` must point to a valid Win32 ACL for the duration of the call.
+unsafe fn grant_service_query_status(dacl: *const ACL) -> io::Result<Option<LocalFreeGuard>> {
+    // SAFETY: GetAce returns entries inside the caller's live ACL, and the ACE
+    // type check establishes the layout before we read the mask and inline SID.
+    unsafe {
+        for index in 0..u32::from((*dacl).AceCount) {
+            let mut ace = std::ptr::null_mut();
+            GetAce(dacl, index, &mut ace).map_err(win32_io_error)?;
+            let header = *ace.cast::<ACE_HEADER>();
+            if u32::from(header.AceType) != ACCESS_ALLOWED_ACE_TYPE
+                || u32::from(header.AceFlags) & INHERIT_ONLY_ACE.0 != 0
+            {
+                continue;
+            }
+            let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+            let sid = PSID((&raw mut (*ace).SidStart).cast());
+            if (*ace).Mask & SERVICE_QUERY_STATUS != 0
+                && IsWellKnownSid(sid, WinAuthenticatedUserSid).as_bool()
+            {
+                return Ok(None);
+            }
+        }
+
+        let mut sid_storage = [0u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()];
+        let mut sid_bytes = SECURITY_MAX_SID_SIZE;
+        let sid = PSID(sid_storage.as_mut_ptr().cast());
+        CreateWellKnownSid(WinAuthenticatedUserSid, None, Some(sid), &mut sid_bytes)
+            .map_err(win32_io_error)?;
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: SERVICE_QUERY_STATUS,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
+                ptstrName: PWSTR(sid.0.cast()),
+                ..Default::default()
+            },
+        };
+        let mut merged = std::ptr::null_mut();
+        let status = SetEntriesInAclW(Some(&[entry]), Some(dacl), &mut merged);
+        let merged = LocalFreeGuard(HLOCAL(merged.cast()));
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status.0 as i32));
+        }
+        Ok(Some(merged))
+    }
 }
 
 fn configure_failure_actions(service: SC_HANDLE) -> Result<(), String> {
@@ -918,9 +1225,18 @@ fn service_main_inner() {
     let logs_dir = bootstrap.config.logs_dir();
     let secured_state = prepare_machine_data(&bootstrap.config);
     let runtime_result = if let Err(err) = &secured_state {
-        error!(%err, "refusing to start with unsecured service state");
+        report_machine_state_failure(&bootstrap.config.data_dir, err);
         Err(err.clone())
     } else {
+        if let Err(err) = ensure_installed_service_query_status_dacl(&bootstrap.config.service_name)
+        {
+            append_durable_service_log(
+                &logs_dir,
+                "WARN",
+                &format!("could not grant Authenticated Users SERVICE_QUERY_STATUS: {err}"),
+            );
+        }
+
         append_durable_service_log(
             &logs_dir,
             "INFO",
@@ -1193,24 +1509,42 @@ fn spawn_desktop_agent_suspended(
 /// policy check passed and the SAS request was issued to Windows, not that a
 /// secure desktop transition has completed.
 pub fn send_sas_as_service() -> Result<(), String> {
-    match query_software_sas_policy()? {
+    dispatch_sas()
+        .map(|SasDispatched| ())
+        .map_err(|error| match error {
+            SasDispatchError::PolicyBlocked(message) | SasDispatchError::Unavailable(message) => {
+                message
+            }
+        })
+}
+
+pub(super) struct SasDispatched;
+
+pub(super) enum SasDispatchError {
+    PolicyBlocked(String),
+    Unavailable(String),
+}
+
+pub(super) fn dispatch_sas() -> Result<SasDispatched, SasDispatchError> {
+    use SasDispatchError::{PolicyBlocked, Unavailable};
+    match query_software_sas_policy().map_err(Unavailable)? {
         Some(policy) if (policy & 1) != 0 => {}
         Some(policy) => {
-            return Err(format!(
+            return Err(PolicyBlocked(format!(
                 "SendSAS blocked by Windows policy: HKLM\\{POLICY_SYSTEM_KEY}\\{SOFTWARE_SAS_VALUE}={policy} (expected 1 or 3)"
-            ));
+            )));
         }
         None => {
-            return Err(format!(
+            return Err(PolicyBlocked(format!(
                 "SendSAS blocked by Windows policy: HKLM\\{POLICY_SYSTEM_KEY}\\{SOFTWARE_SAS_VALUE} is not configured (expected 1 or 3)"
-            ));
+            )));
         }
     }
 
     // SAFETY: Loads `sas.dll` strictly from `%SystemRoot%\System32` via
     // `LOAD_LIBRARY_SEARCH_SYSTEM32` to prevent DLL search-order hijacking.
     let module = unsafe { LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
-        .map_err(|err| format!("LoadLibraryExW(sas.dll, SYSTEM32) failed: {err}"))?;
+        .map_err(|err| Unavailable(format!("LoadLibraryExW(sas.dll, SYSTEM32) failed: {err}")))?;
 
     // SAFETY: Resolves the documented `VOID WINAPI SendSAS(BOOL AsUser)` export.
     let proc = unsafe { GetProcAddress(module, s!("SendSAS")) };
@@ -1222,9 +1556,11 @@ pub fn send_sas_as_service() -> Result<(), String> {
             unsafe {
                 send_sas(BOOL(0));
             }
-            Ok(())
+            Ok(SasDispatched)
         }
-        None => Err("GetProcAddress(sas.dll, SendSAS) returned null".to_owned()),
+        None => Err(Unavailable(
+            "GetProcAddress(sas.dll, SendSAS) returned null".to_owned(),
+        )),
     };
 
     // SAFETY: Releases the module handle obtained from LoadLibraryExW above.
@@ -2648,6 +2984,15 @@ fn run_session_n_startup_recovery(data_dir: &Path, session_id: u32) -> ControlMe
 /// context (never Session 0), reports recovery status back to the Host service,
 /// and maintains a cancel-safe heartbeat until shutdown.
 pub fn run_desktop_agent(config: ServiceConfig) -> Result<(), String> {
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+
+    // SAFETY: This passes a predefined context before starting the agent's workers.
+    // The manifest normally sets it already, in which case Windows rejects this call.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -2681,7 +3026,7 @@ async fn desktop_agent_async_main(config: ServiceConfig) -> Result<(), String> {
     });
 
     let backend = Arc::new(
-        WindowsAgentBackend::start(config.data_dir.clone())
+        WindowsAgentBackend::start(config.data_dir.clone(), session_id)
             .map_err(|err| format!("failed to initialize WindowsAgentBackend: {err}"))?,
     );
 
@@ -2706,4 +3051,66 @@ async fn desktop_agent_async_main(config: ServiceConfig) -> Result<(), String> {
     )
     .await
     .map_err(|err| format!("Desktop agent bridge exited with error: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dacl(sddl: &str) -> (LocalFreeGuard, *const ACL) {
+        let sddl = encode_wide(sddl);
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let mut present = BOOL::default();
+        let mut defaulted = BOOL::default();
+        let mut dacl = std::ptr::null_mut();
+        // SAFETY: The SDDL is NUL-terminated. The guard keeps the resulting
+        // descriptor and its inline DACL alive for the test.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+            .unwrap();
+            let guard = LocalFreeGuard(HLOCAL(descriptor.0));
+            GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted).unwrap();
+            assert!(present.as_bool() && !dacl.is_null());
+            (guard, dacl)
+        }
+    }
+
+    // SAFETY: The ACL and its Win32-produced ACEs must remain live throughout.
+    unsafe fn ace_bytes(dacl: *const ACL) -> Vec<Vec<u8>> {
+        unsafe {
+            (0..u32::from((*dacl).AceCount))
+                .map(|index| {
+                    let mut ace = std::ptr::null_mut();
+                    GetAce(dacl, index, &mut ace).unwrap();
+                    let len = usize::from((*ace.cast::<ACE_HEADER>()).AceSize);
+                    std::slice::from_raw_parts(ace.cast::<u8>(), len).to_vec()
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn service_query_status_grant_preserves_default_aces_and_is_idempotent() {
+        let (_original, original) = test_dacl(concat!(
+            "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)",
+            "(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)",
+        ));
+        let (_query_only, query_only) = test_dacl("D:(A;;0x0004;;;AU)");
+
+        // SAFETY: The original, expected, and merged ACLs are guarded above
+        // or inside this block; none is attached to a live SCM service.
+        unsafe {
+            let merged = grant_service_query_status(original).unwrap().unwrap();
+            let updated = merged.0.0.cast::<ACL>();
+            let mut expected = ace_bytes(query_only);
+            expected.extend(ace_bytes(original));
+            assert_eq!(ace_bytes(updated), expected);
+            assert!(grant_service_query_status(updated).unwrap().is_none());
+        }
+    }
 }

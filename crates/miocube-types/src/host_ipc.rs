@@ -219,6 +219,10 @@ pub enum UserControlRequest {
     SetFilesEnabled {
         enabled: bool,
     },
+    SetFilesAccess {
+        peer: String,
+        allowed: bool,
+    },
     SetFileReceiveFolder {
         folder: FileReceiveFolderDto,
     },
@@ -478,6 +482,8 @@ pub struct ServiceJoinRequestDto {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ServiceFilesSnapshot {
     pub targets: Vec<String>,
+    #[serde(default)]
+    pub allowed_peers: Vec<String>,
     pub receiving: bool,
     pub shares: Vec<FileShareStatusDto>,
     pub tasks: Vec<FileTaskStatusDto>,

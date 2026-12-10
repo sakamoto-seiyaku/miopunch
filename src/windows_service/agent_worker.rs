@@ -11,7 +11,7 @@
 //!   drop) so video/audio bursts never stall control, input, or release.
 //! - On Windows, [`WindowsAgentBackend`] binds the real Session N media/input
 //!   subsystems (`spawn_capture_pipeline`, `start_host_audio_with_sink`,
-//!   `WindowsInputSession`, `WindowsInput`) with `DesktopSwitchPolicy::service_agent()`
+//!   `InputDesktopBinder`, `WindowsInput`) with `DesktopSwitchPolicy::service_agent()`
 //!   so UAC/Winlogon/lockscreen transitions keep capturing and injecting.
 //! - On exit (Service `Shutdown`, pipe EOF, error, or cancellation), always
 //!   stops the active stream, restores display mode & host audio mute, and
@@ -48,9 +48,9 @@ use crate::{
 
 use super::{
     agent_protocol::{
-        AgentAudioFrame, AgentCursorUpdate, AgentInputPacket, AgentVideoFrame, PriorityEgressTx,
-        decode_input_packet, decode_release_input, encode_audio_frame, encode_button,
-        encode_input_packet, priority_egress_channel,
+        AgentAudioFrame, AgentCursorUpdate, AgentInputFeedback, AgentInputPacket, AgentVideoFrame,
+        InputFailure, PriorityEgressTx, decode_input_packet, decode_release_input,
+        encode_audio_frame, encode_button, encode_input_packet, priority_egress_channel,
     },
     ipc::{
         BinaryChannelKind, ControlMessage, FrameReader, HANDSHAKE_TIMEOUT, IPC_VERSION, IpcFrame,
@@ -63,7 +63,7 @@ const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const STREAM_START_CANCEL_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_QUEUED_DESKTOP_P0_OPS: usize = 128;
 const MAX_QUEUED_DESKTOP_RELEASE_OPS: usize = 32;
-const MAX_QUEUED_DESKTOP_P1_OPS: usize = 512;
+pub(super) const MAX_QUEUED_DESKTOP_P1_OPS: usize = 512;
 
 /// Identity and session configuration for one Desktop Agent IPC connection.
 #[derive(Debug, Clone)]
@@ -284,7 +284,7 @@ impl AgentDesktopEvents {
 /// Platform-neutral backend trait executed by [`run_agent_bridge_session`].
 ///
 /// On Windows, [`WindowsAgentBackend`] backs this with DXGI capture, WASAPI
-/// loopback audio, `WindowsInputSession`, and `WindowsInput`. In cross-platform
+/// loopback audio, `InputDesktopBinder`, and `WindowsInput`. In cross-platform
 /// tests, mock backends implement this trait directly over `tokio::io::duplex`.
 pub trait AgentBackend: Send + Sync + 'static {
     fn snapshot(&self) -> AgentDesktopSnapshot;
@@ -306,9 +306,18 @@ pub trait AgentBackend: Send + Sync + 'static {
 
     fn inject(&self, input: Input) -> io::Result<Option<Point>>;
 
-    fn release(&self, input: Input);
+    fn release(&self, input: Input) -> io::Result<()>;
 
-    fn release_all_inputs(&self);
+    fn release_all_inputs(&self) -> io::Result<()>;
+
+    /// Production probes and binds the active input desktop on the desktop-ops thread.
+    fn input_desktop(&self) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn reconcile_inputs(&self) -> io::Result<()> {
+        self.release_all_inputs()
+    }
 
     fn held_input(&self) -> HeldInput;
 
@@ -337,7 +346,7 @@ impl RunningStream {
         egress.bind_idr_rearm_flag(None);
         egress.clear_media_queues();
         if let Some(mut handle) = self.handle.take() {
-            let _ = handle.release_inputs();
+            report_stream_release(egress, self.stream_id, handle.release_inputs());
             handle.shutdown().await;
         }
     }
@@ -361,7 +370,7 @@ async fn cancel_and_join_starting(starting: StartingStream, egress_tx: &Priority
     let mut task = starting.task;
     match timeout(STREAM_START_CANCEL_JOIN_TIMEOUT, &mut task).await {
         Ok(Ok(Ok(mut handle))) => {
-            let _ = handle.release_inputs();
+            report_stream_release(egress_tx, starting.stream_id, handle.release_inputs());
             handle.shutdown().await;
         }
         Ok(_) => {}
@@ -372,6 +381,17 @@ async fn cancel_and_join_starting(starting: StartingStream, egress_tx: &Priority
     }
 }
 
+fn report_stream_release(egress: &PriorityEgressTx, stream_id: u64, result: io::Result<()>) {
+    if let Err(error) = result {
+        warn!(stream_id, %error, "could not schedule release of stream input");
+        egress.send_input_feedback(AgentInputFeedback::Status {
+            stream_id: Some(stream_id),
+            desktop: None,
+            result: Err(InputFailure::new("schedule stream input release", error)),
+        });
+    }
+}
+
 enum DesktopP0Op {
     SetCapture(bool),
     Route { generation: u64, dragging: bool },
@@ -379,6 +399,7 @@ enum DesktopP0Op {
     ResumeLocal { generation: u64 },
     Release { input: Input },
     ReleaseAll,
+    Recover { generation: u64 },
     ReleaseAllAndStop,
 }
 
@@ -405,7 +426,10 @@ struct DesktopOpsQueueState {
 fn is_desktop_release(op: &DesktopP0Op) -> bool {
     matches!(
         op,
-        DesktopP0Op::ResumeLocal { .. } | DesktopP0Op::Release { .. } | DesktopP0Op::ReleaseAll
+        DesktopP0Op::ResumeLocal { .. }
+            | DesktopP0Op::Release { .. }
+            | DesktopP0Op::ReleaseAll
+            | DesktopP0Op::Recover { .. }
     )
 }
 
@@ -456,13 +480,56 @@ fn enqueue_desktop_p0(q: &mut DesktopOpsQueueState, mut op: DesktopP0Op) -> bool
     true
 }
 
+impl DesktopP1Op {
+    fn fail(self, events: &AgentDesktopEvents, error: InputFailure) {
+        let feedback = match self {
+            Self::Place {
+                focus_generation,
+                motion_seq,
+                ..
+            } => AgentInputFeedback::Place {
+                generation: focus_generation,
+                motion_seq,
+                result: Err(error),
+            },
+            Self::Inject { motion_seq, .. } if motion_seq != 0 => {
+                AgentInputFeedback::MotionFailed { motion_seq, error }
+            }
+            Self::Inject { .. } => return,
+        };
+        events.egress().send_input_feedback(feedback);
+    }
+}
+
+fn input_status(
+    events: &AgentDesktopEvents,
+    last: &mut Option<AgentInputFeedback>,
+    stream_id: Option<u64>,
+    desktop: Option<String>,
+    result: Result<(), InputFailure>,
+) {
+    let feedback = AgentInputFeedback::Status {
+        stream_id,
+        desktop,
+        result,
+    };
+    if last.as_ref() != Some(&feedback) {
+        events.egress().send_input_feedback(feedback.clone());
+        *last = Some(feedback);
+    }
+}
+
+fn desktop_changed() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "active input desktop changed")
+}
+
 fn held_input_eq(a: &HeldInput, b: &HeldInput) -> bool {
     a.dragging == b.dragging && a.keys == b.keys && a.buttons == b.buttons
 }
 
 /// Off-runtime single-worker dispatcher for all potentially blocking
 /// `AgentBackend` desktop-input & snapshot calls (Win32 `SendInput`,
-/// `GetCursorPos`, `EnumDisplayMonitors`, `OpenInputDesktop`), keeping the
+/// `GetPhysicalCursorPos`, `EnumDisplayMonitors`, `OpenInputDesktop`), keeping the
 /// async IPC read loop non-blocking while strictly preserving P0 > P1 > Snapshot
 /// priority and generation fencing.
 struct DesktopOpsWorker {
@@ -479,6 +546,7 @@ impl DesktopOpsWorker {
         events: AgentDesktopEvents,
         focus_generation: Arc<AtomicU64>,
         cancel: CancellationToken,
+        reconciled: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         let state = Arc::new((
             Mutex::new(DesktopOpsQueueState {
@@ -496,6 +564,13 @@ impl DesktopOpsWorker {
             .name("miocube-agent-desktop-ops".to_owned())
             .spawn(move || {
                 let mut last_snapshot: Option<AgentDesktopSnapshot> = None;
+                let mut last_status = None;
+                let mut route: Option<(u64, Option<String>)> = None;
+                let mut last_desktop: Option<Option<String>> = None;
+                let mut release_pending = false;
+                let report = |last: &mut Option<AgentInputFeedback>, desktop, result| {
+                    input_status(&worker_events, last, None, desktop, result);
+                };
                 let mut last_held: Option<HeldInput> = None;
                 let sync_held_if_changed =
                     |backend: &B,
@@ -539,90 +614,312 @@ impl DesktopOpsWorker {
                             q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
                     };
+                    let probe = |release_pending: bool| {
+                        if !reconciled.load(Ordering::Acquire) || release_pending {
+                            return Err(io::Error::other("agent input recovery has not completed"));
+                        }
+                        backend.input_desktop()
+                    };
                     match next {
                         NextOp::P0(DesktopP0Op::SetCapture(enabled)) => {
-                            backend.set_capture(enabled);
-                            sync_held_if_changed(&backend, &worker_events, &mut last_held, false);
+                            backend.set_capture(enabled)
                         }
-                        NextOp::P0(DesktopP0Op::Route {
-                            generation,
-                            dragging,
-                        }) => {
-                            if !backend.route(generation, dragging, worker_events.clone()) {
-                                worker_events
-                                    .send_focus_ended(generation, DesktopInputEndReason::Closed);
-                            }
-                            sync_held_if_changed(&backend, &worker_events, &mut last_held, false);
-                        }
-                        NextOp::P0(DesktopP0Op::ReceiveRoute { generation }) => {
-                            if !backend.receive_route(generation, worker_events.clone()) {
-                                worker_events
-                                    .send_focus_ended(generation, DesktopInputEndReason::Closed);
-                            }
-                            sync_held_if_changed(&backend, &worker_events, &mut last_held, false);
+                        NextOp::P0(
+                            op @ (DesktopP0Op::Route { generation, .. }
+                            | DesktopP0Op::ReceiveRoute { generation }),
+                        ) => {
+                            let result = (|| {
+                                if generation != worker_focus_gen.load(Ordering::Acquire) {
+                                    return Err(io::Error::other("stale focus generation"));
+                                }
+                                let desktop = probe(release_pending)?;
+                                let installed = match op {
+                                    DesktopP0Op::Route { dragging, .. } => {
+                                        backend.route(generation, dragging, worker_events.clone())
+                                    }
+                                    _ => backend.receive_route(generation, worker_events.clone()),
+                                };
+                                if !installed {
+                                    return Err(io::Error::other("Win32 rejected the focus route"));
+                                }
+                                let verified = backend.input_desktop().and_then(|current| {
+                                    if generation != worker_focus_gen.load(Ordering::Acquire)
+                                        || current != desktop
+                                    {
+                                        Err(desktop_changed())
+                                    } else {
+                                        Ok(())
+                                    }
+                                });
+                                if let Err(error) = verified {
+                                    backend.resume_local(generation);
+                                    return Err(error);
+                                }
+                                last_desktop = Some(desktop.clone());
+                                route = Some((generation, desktop));
+                                Ok(())
+                            })()
+                            .map_err(|error| InputFailure::new("install focus route", error));
+                            worker_events
+                                .egress()
+                                .send_input_feedback(AgentInputFeedback::Route {
+                                    generation,
+                                    result,
+                                });
                         }
                         NextOp::P0(DesktopP0Op::ResumeLocal { generation }) => {
                             backend.resume_local(generation);
-                            sync_held_if_changed(&backend, &worker_events, &mut last_held, true);
+                            if route
+                                .as_ref()
+                                .is_some_and(|(active, _)| *active == generation)
+                            {
+                                route = None;
+                            }
                         }
                         NextOp::P0(DesktopP0Op::Release { input }) => {
-                            backend.release(input);
-                            sync_held_if_changed(&backend, &worker_events, &mut last_held, true);
-                        }
-                        NextOp::P0(DesktopP0Op::ReleaseAll) => {
-                            backend.release_all_inputs();
-                            sync_held_if_changed(&backend, &worker_events, &mut last_held, true);
-                        }
-                        NextOp::P0(DesktopP0Op::ReleaseAllAndStop) => {
-                            backend.release_all_inputs();
-                            break;
-                        }
-                        NextOp::P1(DesktopP1Op::Place {
-                            focus_generation: op_gen,
-                            point,
-                            motion_seq,
-                        }) => {
-                            if op_gen < worker_focus_gen.load(Ordering::Acquire) {
-                                continue;
-                            }
-                            if let Ok(actual) = backend.place(point) {
-                                worker_events.send_cursor_echo(motion_seq, actual);
-                            }
-                        }
-                        NextOp::P1(DesktopP1Op::Inject {
-                            focus_generation: op_gen,
-                            motion_seq,
-                            input,
-                        }) => {
-                            if op_gen < worker_focus_gen.load(Ordering::Acquire) {
-                                continue;
-                            }
-                            let discrete = matches!(input, Input::Key { .. } | Input::Button { .. });
-                            if let Ok(Some(cursor)) = backend.inject(input) {
-                                worker_events.send_cursor_echo(motion_seq, cursor);
-                            }
-                            if discrete {
-                                sync_held_if_changed(
-                                    &backend,
-                                    &worker_events,
-                                    &mut last_held,
-                                    false,
+                            if let Err(error) = backend.release(input) {
+                                release_pending = true;
+                                report(
+                                    &mut last_status,
+                                    None,
+                                    Err(InputFailure::new("release input", error)),
                                 );
                             }
                         }
+                        NextOp::P0(DesktopP0Op::Recover { generation }) => {
+                            backend.resume_local(generation);
+                            if route
+                                .as_ref()
+                                .is_some_and(|(active, _)| *active == generation)
+                            {
+                                route = None;
+                            }
+                            if let Err(error) = backend.release_all_inputs() {
+                                release_pending = true;
+                                report(
+                                    &mut last_status,
+                                    None,
+                                    Err(InputFailure::new("release held input", error)),
+                                );
+                            }
+                        }
+                        NextOp::P0(DesktopP0Op::ReleaseAll) => {
+                            if let Some((generation, _)) = route.take() {
+                                backend.resume_local(generation);
+                            }
+                            if let Err(error) = backend.release_all_inputs() {
+                                release_pending = true;
+                                report(
+                                    &mut last_status,
+                                    None,
+                                    Err(InputFailure::new("release held input", error)),
+                                );
+                            }
+                        }
+                        NextOp::P0(DesktopP0Op::ReleaseAllAndStop) | NextOp::Exit => {
+                            if let Some((generation, _)) = route.take() {
+                                backend.resume_local(generation);
+                            }
+                            if let Err(error) = backend.release_all_inputs() {
+                                report(
+                                    &mut last_status,
+                                    None,
+                                    Err(InputFailure::new("shutdown release", error)),
+                                );
+                            }
+                            break;
+                        }
+                        NextOp::P1(op) => {
+                            let generation = match &op {
+                                DesktopP1Op::Place {
+                                    focus_generation, ..
+                                }
+                                | DesktopP1Op::Inject {
+                                    focus_generation, ..
+                                } => *focus_generation,
+                            };
+                            // Old P1 frames can still arrive after a P0 stop or
+                            // release. They must not touch the new desktop/focus.
+                            if generation < worker_focus_gen.load(Ordering::Acquire) {
+                                if matches!(op, DesktopP1Op::Place { .. }) {
+                                    op.fail(
+                                        &worker_events,
+                                        InputFailure::new(
+                                            "input fence",
+                                            io::Error::other("stale focus generation"),
+                                        ),
+                                    );
+                                }
+                                continue;
+                            }
+                            let mut name = None;
+                            let result = (|| {
+                                let current = probe(release_pending)?;
+                                name = current.clone();
+                                if route
+                                    .as_ref()
+                                    .map(|(_, desktop)| desktop)
+                                    .or(last_desktop.as_ref())
+                                    .is_some_and(|previous| *previous != current)
+                                {
+                                    return Err(desktop_changed());
+                                }
+                                last_desktop = Some(current.clone());
+                                let cursor = match &op {
+                                    DesktopP1Op::Place { point, .. } => {
+                                        backend.place(*point).map(Some)
+                                    }
+                                    DesktopP1Op::Inject { input, .. } => backend.inject(*input),
+                                }?;
+                                if backend.input_desktop()? != current {
+                                    return Err(desktop_changed());
+                                }
+                                Ok(cursor)
+                            })();
+                            if generation < worker_focus_gen.load(Ordering::Acquire) {
+                                if matches!(op, DesktopP1Op::Place { .. }) {
+                                    op.fail(
+                                        &worker_events,
+                                        InputFailure::new(
+                                            "input fence",
+                                            io::Error::other("focus ended during placement"),
+                                        ),
+                                    );
+                                }
+                                continue;
+                            }
+                            match result {
+                                Ok(cursor) => {
+                                    match (op, cursor) {
+                                        (DesktopP1Op::Place { motion_seq, .. }, Some(point)) => {
+                                            worker_events.egress().send_input_feedback(
+                                                AgentInputFeedback::Place {
+                                                    generation,
+                                                    motion_seq,
+                                                    result: Ok(point),
+                                                },
+                                            );
+                                        }
+                                        (DesktopP1Op::Inject { motion_seq, .. }, Some(point))
+                                            if motion_seq != 0 =>
+                                        {
+                                            worker_events.send_cursor_echo(motion_seq, point);
+                                        }
+                                        _ => {}
+                                    }
+                                    report(&mut last_status, name, Ok(()));
+                                }
+                                Err(error) => {
+                                    let operation = match &op {
+                                        DesktopP1Op::Place { .. } => "place cursor",
+                                        DesktopP1Op::Inject { .. } => "apply desktop input",
+                                    };
+                                    let error = InputFailure::new(operation, error);
+                                    op.fail(&worker_events, error.clone());
+                                    report(&mut last_status, name, Err(error));
+                                    let active =
+                                        route.take().map_or(generation, |(active, _)| active);
+                                    worker_focus_gen
+                                        .fetch_max(generation.saturating_add(1), Ordering::AcqRel);
+                                    backend.resume_local(active);
+                                    worker_events
+                                        .send_focus_ended(active, DesktopInputEndReason::Closed);
+                                    if let Err(error) = backend.release_all_inputs() {
+                                        release_pending = true;
+                                        report(
+                                            &mut last_status,
+                                            None,
+                                            Err(InputFailure::new(
+                                                "release after input failure",
+                                                error,
+                                            )),
+                                        );
+                                    }
+                                    // A failing command is never replayed on the new desktop.
+                                    // Refresh the baseline before accepting a new operation.
+                                    let (lock, _) = &*worker_state;
+                                    lock.lock().unwrap().snapshot_requested = true;
+                                }
+                            }
+                        }
                         NextOp::Snapshot => {
-                            let current = backend.snapshot();
+                            let recovering = !reconciled.load(Ordering::Acquire);
+                            if recovering {
+                                match backend.reconcile_inputs() {
+                                    Ok(()) => reconciled.store(true, Ordering::Release),
+                                    Err(error) => report(
+                                        &mut last_status,
+                                        None,
+                                        Err(InputFailure::new("reconcile agent inputs", error)),
+                                    ),
+                                }
+                            }
+                            if release_pending && reconciled.load(Ordering::Acquire) {
+                                match backend.release_all_inputs() {
+                                    Ok(()) => release_pending = false,
+                                    Err(error) => report(
+                                        &mut last_status,
+                                        None,
+                                        Err(InputFailure::new("retry held input release", error)),
+                                    ),
+                                }
+                            }
+                            let desktop = probe(release_pending);
+                            let mut current = backend.snapshot();
+                            if let Some((active, expected)) = &route
+                                && desktop.as_ref().ok() != Some(expected)
+                            {
+                                let active = *active;
+                                route = None;
+                                worker_focus_gen
+                                    .fetch_max(active.saturating_add(1), Ordering::AcqRel);
+                                backend.resume_local(active);
+                                worker_events
+                                    .send_focus_ended(active, DesktopInputEndReason::Disconnected);
+                                if let Err(error) = backend.release_all_inputs() {
+                                    release_pending = true;
+                                    report(
+                                        &mut last_status,
+                                        None,
+                                        Err(InputFailure::new(
+                                            "release after desktop switch",
+                                            error,
+                                        )),
+                                    );
+                                }
+                            }
+                            match desktop {
+                                Ok(desktop) if current.interactive && !release_pending => {
+                                    last_desktop = Some(desktop.clone());
+                                    report(&mut last_status, desktop, Ok(()));
+                                }
+                                Ok(_) => report(
+                                    &mut last_status,
+                                    None,
+                                    Err(InputFailure::new(
+                                        "probe input desktop",
+                                        io::Error::other("interactive desktop unavailable"),
+                                    )),
+                                ),
+                                Err(error) => {
+                                    if reconciled.load(Ordering::Acquire) {
+                                        report(
+                                            &mut last_status,
+                                            None,
+                                            Err(InputFailure::new("bind input desktop", error)),
+                                        );
+                                    }
+                                    current.interactive = false;
+                                }
+                            }
+                            current.interactive &= !release_pending;
                             if last_snapshot.as_ref() != Some(&current) {
                                 worker_events.send_snapshot(&current);
                                 last_snapshot = Some(current);
                             }
-                            sync_held_if_changed(&backend, &worker_events, &mut last_held, false);
-                        }
-                        NextOp::Exit => {
-                            backend.release_all_inputs();
-                            break;
                         }
                     }
+                    sync_held_if_changed(&backend, &worker_events, &mut last_held, false);
                 }
             })?;
         Ok(Self {
@@ -639,6 +936,12 @@ impl DesktopOpsWorker {
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         if q.closed {
             return;
+        }
+        if matches!(
+            op,
+            DesktopP0Op::Route { .. } | DesktopP0Op::ReceiveRoute { .. }
+        ) {
+            q.p1.clear();
         }
         if !enqueue_desktop_p0(&mut q, op) {
             let fenced_gen = self.focus_generation.fetch_add(1, Ordering::AcqRel);
@@ -659,6 +962,8 @@ impl DesktopOpsWorker {
             // Fence stale events, notify Service so active focus routes and
             // generation counters stay synchronized, and schedule a full release.
             let fenced_gen = self.focus_generation.fetch_add(1, Ordering::AcqRel);
+            // One generation-end notification fences the whole burst.
+            // Per-frame P0 failures would overflow the control lane as well.
             q.p1.clear();
             self.events
                 .send_focus_ended(fenced_gen, DesktopInputEndReason::InputQueueFull);
@@ -774,11 +1079,13 @@ where
     }
 
     let desktop_focus_generation = Arc::new(AtomicU64::new(0));
+    let input_reconciled = Arc::new(AtomicBool::new(false));
     let desktop_ops = DesktopOpsWorker::spawn(
         Arc::clone(&backend),
         events.clone(),
         Arc::clone(&desktop_focus_generation),
         session_cancel.clone(),
+        input_reconciled.clone(),
     )?;
     backend.start_desktop_input_forwarding(events.clone(), session_cancel.clone());
 
@@ -836,7 +1143,7 @@ where
                     Ok(Ok(handle)) => {
                         if starting.cancel.is_cancelled() {
                             let mut h = handle;
-                            let _ = h.release_inputs();
+                            report_stream_release(&egress_tx, starting.stream_id, h.release_inputs());
                             h.shutdown().await;
                         } else {
                             active_stream = Some(RunningStream {
@@ -1091,14 +1398,11 @@ where
                                 point,
                                 motion_seq,
                             } => {
-                                if focus_generation >= desktop_focus_generation.load(Ordering::Acquire)
-                                {
-                                    desktop_ops.push_p1(DesktopP1Op::Place {
-                                        focus_generation,
-                                        point,
-                                        motion_seq,
-                                    });
-                                }
+                                desktop_ops.push_p1(DesktopP1Op::Place {
+                                    focus_generation,
+                                    point,
+                                    motion_seq,
+                                });
                             }
                             ControlMessage::DesktopInputRelease {
                                 focus_generation,
@@ -1128,7 +1432,9 @@ where
                                     {
                                         // Generation fence: drop any P1 key/button/pointer event
                                         // that predates a P0 StreamInputRelease!
-                                        if input_generation < active.input_generation {
+                                        if input_generation < active.input_generation
+                                            || !input_reconciled.load(Ordering::Acquire)
+                                        {
                                             continue;
                                         }
                                         if let Some(handle) = active.handle.as_mut()
@@ -1169,15 +1475,11 @@ where
                                     motion_seq,
                                     input,
                                 }) => {
-                                    if focus_generation
-                                        >= desktop_focus_generation.load(Ordering::Acquire)
-                                    {
-                                        desktop_ops.push_p1(DesktopP1Op::Inject {
-                                            focus_generation,
-                                            motion_seq,
-                                            input,
-                                        });
-                                    }
+                                    desktop_ops.push_p1(DesktopP1Op::Inject {
+                                        focus_generation,
+                                        motion_seq,
+                                        input,
+                                    });
                                 }
                                 Ok(AgentInputPacket::DesktopRelease {
                                     focus_generation,
@@ -1186,6 +1488,12 @@ where
                                     desktop_focus_generation
                                         .fetch_max(focus_generation, Ordering::AcqRel);
                                     desktop_ops.push_p0(DesktopP0Op::Release { input });
+                                }
+                                Ok(AgentInputPacket::DesktopRecover { focus_generation }) => {
+                                    desktop_focus_generation.fetch_max(
+                                        focus_generation.saturating_add(1), Ordering::AcqRel,
+                                    );
+                                    desktop_ops.push_p0(DesktopP0Op::Recover { generation: focus_generation });
                                 }
                                 Ok(_) => {}
                                 Err(err) => {
@@ -1244,8 +1552,8 @@ mod windows_backend {
     use std::{
         collections::VecDeque,
         future::Future,
-        io,
-        path::PathBuf,
+        io::{self, Write},
+        path::{Path, PathBuf},
         pin::Pin,
         sync::{
             Arc, Condvar, Mutex,
@@ -1254,32 +1562,265 @@ mod windows_backend {
         thread::{self, JoinHandle},
     };
 
-    use miocube_windows_media::{DesktopCapture, desktop_switch::DesktopSwitchPolicy};
+    use miocube_windows_media::{
+        DesktopCapture,
+        desktop_switch::{DesktopSwitchPolicy, InputDesktopBinder},
+    };
     use tokio::sync::oneshot;
     use tokio_util::sync::CancellationToken;
 
     use crate::{
-        desktop_input::{Input, Point},
+        desktop_input::{Button, Input, PhysicalKey, Point, Rect},
         desktop_stream_experiment::{
             AudioFrame, AudioHostSink, AudioHostState, AudioResetReason, BacklogSignal,
-            CapturePipelineInputs, CaptureTelemetry, HostAudioWorker, HostControlItem,
-            HostStreamItem, SpawnedCapturePipeline, ViewerEvent, WindowsInputSession, WindowsMedia,
-            spawn_capture_pipeline, start_host_audio_with_sink,
+            CapturePipelineInputs, CaptureTelemetry, DisplayTopology, HostAudioWorker,
+            HostControlItem, HostStreamItem, MouseButton, SpawnedCapturePipeline, ViewerEvent,
+            WindowsMedia, display_routing::DesktopRect, spawn_capture_pipeline,
+            start_host_audio_with_sink,
         },
         native_desktop_input::{
             Capture, CaptureQueue, DesktopHost, DesktopInputEndReason, FocusStop, HeldInput,
         },
-        windows_desktop_input::WindowsInput,
+        windows_desktop_input::{
+            PhysicalPixels, WindowsInput, inject_desktop_point, inject_event, monitor_rects,
+        },
+        windows_service::config::create_protected_file,
     };
 
     use super::{
         AgentBackend, AgentDesktopEvents, AgentDesktopSnapshot, AgentStreamHandle,
-        AgentStreamStartRequest,
+        AgentStreamStartRequest, InputFailure, desktop_changed, held_input_eq, input_status,
     };
 
     const MAX_QUEUED_STREAM_INPUTS: usize = 512;
 
+    // One binder per windowless input thread. A successful probe means this
+    // thread can bind; it does not certify that a later SendInput succeeded.
+    thread_local! {
+        static INPUT_BINDER: std::cell::RefCell<InputDesktopBinder> =
+            std::cell::RefCell::new(InputDesktopBinder::new(DesktopSwitchPolicy::service_agent()));
+    }
+
+    fn bound_desktop() -> io::Result<String> {
+        INPUT_BINDER.with(|binder| {
+            binder
+                .borrow()
+                .current_name()
+                .map(str::to_owned)
+                .ok_or_else(|| io::Error::other("input thread is not bound to a desktop"))
+        })
+    }
+
+    fn ensure_active_desktop(expected: &str) -> io::Result<()> {
+        let (_, active) = InputDesktopBinder::query_active_desktop()?;
+        if active != expected {
+            return Err(desktop_changed());
+        }
+        Ok(())
+    }
+
+    fn physical_cursor(expected: &str) -> io::Result<Point> {
+        use windows_sys::Win32::{
+            Foundation::POINT, UI::WindowsAndMessaging::GetPhysicalCursorPos,
+        };
+        ensure_active_desktop(expected)?;
+        let _dpi = PhysicalPixels::enter()?;
+        let mut point = POINT::default();
+        // SAFETY: point lives for the duration of this synchronous Win32 call.
+        if unsafe { GetPhysicalCursorPos(&mut point) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Point::new(point.x, point.y))
+    }
+
+    fn bind_input_desktop() -> io::Result<String> {
+        INPUT_BINDER.with(|binder| binder.borrow_mut().sync().map(|bound| bound.desktop_name))
+    }
+
+    /// Write ahead of SendInput, and remove a hold only after an acknowledged
+    /// up. A replacement can recover even if the old agent died between
+    /// SendInput and its next pipe message. Desktop and stream holds have
+    /// separate ownership; an ordinary desktop focus reset cannot release a
+    /// running stream's inputs.
+    struct InputJournal {
+        path: PathBuf,
+        held: HeldInput,
+    }
+
+    impl InputJournal {
+        fn open(path: PathBuf) -> io::Result<Self> {
+            let held = match std::fs::read(&path) {
+                Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => HeldInput::default(),
+                Err(error) => return Err(error),
+            };
+            Ok(Self { path, held })
+        }
+
+        fn save(&mut self, held: HeldInput) -> io::Result<()> {
+            if held_input_eq(&self.held, &held) {
+                return Ok(());
+            }
+            let bytes = serde_json::to_vec(&held).map_err(io::Error::other)?;
+            let temp = self.path.with_extension("pending");
+            match std::fs::remove_file(&temp) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            let mut file = create_protected_file(&temp)?;
+            let write = file.write_all(&bytes);
+            drop(file);
+            write?;
+            crate::native_files::replace_file(&temp, &self.path)?;
+            self.held = held;
+            Ok(())
+        }
+
+        fn apply(
+            &mut self,
+            event: Input,
+            do_input: impl FnOnce(Input) -> io::Result<()>,
+        ) -> io::Result<()> {
+            let mut next = self.held.clone();
+            let down = match event {
+                Input::Key { key, down } => {
+                    if down {
+                        next.keys.insert(key);
+                    } else {
+                        next.keys.remove(&key);
+                    }
+                    down
+                }
+                Input::Button { button, down } => {
+                    if down {
+                        next.buttons.insert(button);
+                    } else {
+                        next.buttons.remove(&button);
+                    }
+                    down
+                }
+                _ => return do_input(event),
+            };
+            if down {
+                let previous = self.held.clone();
+                self.save(next)?;
+                if let Err(error) = do_input(event) {
+                    self.save(previous)?;
+                    return Err(error);
+                }
+            } else {
+                do_input(event)?;
+                self.save(next)?;
+            }
+            Ok(())
+        }
+
+        fn release_all(
+            &mut self,
+            mut inject: impl FnMut(Input) -> io::Result<()>,
+        ) -> io::Result<()> {
+            let held = self.held.clone();
+            let mut failure = None;
+            let releases = held
+                .keys
+                .into_iter()
+                .map(|key| Input::Key { key, down: false })
+                .chain(held.buttons.into_iter().map(|button| Input::Button {
+                    button,
+                    down: false,
+                }));
+            for release in releases {
+                if let Err(error) = self.apply(release, &mut inject) {
+                    failure.get_or_insert(error);
+                }
+            }
+            failure.map_or(Ok(()), Err)
+        }
+    }
+
+    fn journal_path(data_dir: &Path, session_id: u32, owner: &str) -> PathBuf {
+        data_dir.join(format!("agent-{session_id}-{owner}-held-input.json"))
+    }
+
+    fn display_target(topology: &DisplayTopology) -> Option<DesktopRect> {
+        let active = topology.active_display_id?;
+        topology
+            .displays
+            .iter()
+            .find(|display| display.id == active)
+            .map(DesktopRect::of)
+    }
+
+    fn stream_input(
+        desktop: &str,
+        marker: usize,
+        event: ViewerEvent,
+        display: Option<DesktopRect>,
+        journal: &mut InputJournal,
+    ) -> io::Result<()> {
+        let input = match event {
+            ViewerEvent::Pointer { x, y } => {
+                let display =
+                    display.ok_or_else(|| io::Error::other("stream display is unavailable"))?;
+                let (px, py) = display
+                    .map_pointer(x, y)
+                    .ok_or_else(|| io::Error::other("invalid stream display bounds"))?;
+                let (right, bottom) = display.edges().expect("mapped display has valid edges");
+                let monitors = monitor_rects()?;
+                if !monitors.contains(&Rect::new(display.x, display.y, right, bottom)) {
+                    return Err(io::Error::other(
+                        "stream display changed before pointer dispatch",
+                    ));
+                }
+                let bounds = Rect::bounds(&monitors).expect("stream display is present");
+                ensure_active_desktop(desktop)?;
+                return inject_desktop_point(marker, Point::new(px, py), bounds);
+            }
+            ViewerEvent::Key { usage, down } => {
+                let key = PhysicalKey { page: 7, usage };
+                if !down && !journal.held.keys.contains(&key) {
+                    return Ok(());
+                }
+                Input::Key { key, down }
+            }
+            ViewerEvent::Button { button, down } => {
+                let button = match button {
+                    MouseButton::Left => Button::Left,
+                    MouseButton::Middle => Button::Middle,
+                    MouseButton::Right => Button::Right,
+                };
+                if journal.held.buttons.contains(&button) == down {
+                    return Ok(());
+                }
+                Input::Button { button, down }
+            }
+            ViewerEvent::Wheel { delta } => {
+                ensure_active_desktop(desktop)?;
+                return inject_event(
+                    marker,
+                    Input::Wheel {
+                        horizontal: false,
+                        delta,
+                    },
+                );
+            }
+            ViewerEvent::ReleaseInput => {
+                return journal.release_all(|input| {
+                    ensure_active_desktop(desktop)?;
+                    inject_event(marker, input)
+                });
+            }
+            _ => return Ok(()),
+        };
+        journal.apply(input, |input| {
+            ensure_active_desktop(desktop)?;
+            inject_event(marker, input)
+        })
+    }
+
     enum StreamInputCmd {
+        Poll,
         Apply(u64, ViewerEvent),
         Release,
         Shutdown,
@@ -1328,7 +1869,13 @@ mod windows_backend {
             if let Some((generation, event)) = state.inputs.pop_front() {
                 return StreamInputCmd::Apply(generation, event);
             }
-            state = ready.wait(state).unwrap_or_else(|e| e.into_inner());
+            let (next, timeout) = ready
+                .wait_timeout(state, super::SNAPSHOT_POLL_INTERVAL)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if timeout.timed_out() {
+                return StreamInputCmd::Poll;
+            }
         }
     }
 
@@ -1375,12 +1922,14 @@ mod windows_backend {
         desktop_policy: DesktopSwitchPolicy,
         capture_queue: Arc<CaptureQueue>,
         input: Arc<WindowsInput>,
-        route_cancel: std::sync::Mutex<Option<CancellationToken>>,
-        injected_held: Arc<std::sync::Mutex<HeldInput>>,
+        route_cancel: std::sync::Mutex<Option<(u64, CancellationToken)>>,
+        desktop_holds: Arc<Mutex<InputJournal>>,
+        stream_holds: Arc<Mutex<InputJournal>>,
+        input_marker: usize,
     }
 
     impl WindowsAgentBackend {
-        pub fn start(data_dir: PathBuf) -> io::Result<Self> {
+        pub fn start(data_dir: PathBuf, session_id: u32) -> io::Result<Self> {
             let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
                 io::Error::other("WindowsAgentBackend::start requires an active Tokio runtime")
             })?;
@@ -1392,6 +1941,15 @@ mod windows_backend {
                 desktop_policy,
             )?);
             Ok(Self {
+                desktop_holds: Arc::new(Mutex::new(InputJournal::open(journal_path(
+                    &data_dir, session_id, "desktop",
+                ))?)),
+                stream_holds: Arc::new(Mutex::new(InputJournal::open(journal_path(
+                    &data_dir, session_id, "stream",
+                ))?)),
+                // Match WindowsInput's hook marker so agent-injected controls
+                // cannot cancel an incoming route or be recaptured as local input.
+                input_marker: 0x4d69_6f43 ^ std::process::id() as usize,
                 data_dir,
                 runtime,
                 media,
@@ -1399,22 +1957,25 @@ mod windows_backend {
                 capture_queue,
                 input,
                 route_cancel: std::sync::Mutex::new(None),
-                injected_held: Arc::new(std::sync::Mutex::new(HeldInput::default())),
             })
         }
 
-        fn replace_route_cancel(&self) -> CancellationToken {
+        fn replace_route_cancel(&self, generation: u64) -> CancellationToken {
             let next = CancellationToken::new();
             let mut slot = self.route_cancel.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev) = slot.replace(next.clone()) {
+            if let Some((_, prev)) = slot.replace((generation, next.clone())) {
                 prev.cancel();
             }
             next
         }
 
-        fn cancel_route_waiter(&self) {
+        fn cancel_route_waiter(&self, generation: u64) {
             let mut slot = self.route_cancel.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev) = slot.take() {
+            if slot
+                .as_ref()
+                .is_some_and(|(active, _)| *active == generation)
+                && let Some((_, prev)) = slot.take()
+            {
                 prev.cancel();
             }
         }
@@ -1515,10 +2076,11 @@ mod windows_backend {
 
     impl AgentBackend for WindowsAgentBackend {
         fn snapshot(&self) -> AgentDesktopSnapshot {
+            let cursor = bound_desktop().and_then(|desktop| physical_cursor(&desktop));
             AgentDesktopSnapshot {
-                interactive: self.input.interactive(),
-                monitors: self.input.monitors().unwrap_or_default(),
-                cursor: self.input.cursor().unwrap_or(Point::new(0, 0)),
+                interactive: self.input.interactive() && cursor.is_ok(),
+                monitors: monitor_rects().unwrap_or_default(),
+                cursor: cursor.unwrap_or_default(),
             }
         }
 
@@ -1538,7 +2100,7 @@ mod windows_backend {
                     ready,
                     mut frames,
                     mut controls,
-                    active_monitor,
+                    active_monitor: _,
                     worker_done,
                 } = spawn_capture_pipeline(
                     move |capture: &DesktopCapture, parameters| {
@@ -1616,31 +2178,66 @@ mod windows_backend {
                 let input_queue: SharedStreamInputQueue =
                     Arc::new((Mutex::new(StreamInputQueue::default()), Condvar::new()));
                 let worker_input_queue = Arc::clone(&input_queue);
+                let stream_target = Arc::new(Mutex::new(display_target(&topology)));
+                let worker_target = Arc::clone(&stream_target);
+                let worker_holds = Arc::clone(&self.stream_holds);
+                let input_events = events.clone();
+                let stream_id = req.stream_id;
+                let marker = self.input_marker;
                 let input_thread = match thread::Builder::new()
                     .name("miocube-agent-stream-input".to_owned())
                     .spawn(move || {
-                        let mut session = WindowsInputSession::with_monitor_and_policy(
-                            active_monitor,
-                            desktop_policy,
-                        );
+                        let mut last_status = None;
+                        let mut desktop: Option<String> = None;
+                        let mut release_pending = false;
+                        let mut cmd = StreamInputCmd::Poll;
                         loop {
-                            match next_stream_input(&worker_input_queue) {
-                                StreamInputCmd::Apply(gen_id, event) => {
-                                    if gen_id < worker_input_fence.load(Ordering::Acquire) {
-                                        continue;
+                            if !matches!(cmd, StreamInputCmd::Apply(generation, _) if generation < worker_input_fence.load(Ordering::Acquire)) {
+                                let mut name = None;
+                                let mut operation = "bind stream input desktop";
+                                let result = (|| {
+                                    let current = bind_input_desktop()?;
+                                    let changed = desktop.as_deref().is_some_and(|old| old != current);
+                                    desktop = Some(current.clone());
+                                    name = Some(current.clone());
+                                    let mut holds = worker_holds.lock().unwrap();
+                                    if changed || release_pending || matches!(cmd, StreamInputCmd::Release | StreamInputCmd::Shutdown) {
+                                        operation = "release stream input";
+                                        holds.release_all(|input| {
+                                            ensure_active_desktop(&current)?;
+                                            inject_event(marker, input)
+                                        })?;
+                                        release_pending = false;
                                     }
-                                    let _ = session.apply(event);
+                                    if changed {
+                                        return Err(desktop_changed());
+                                    }
+                                    if let StreamInputCmd::Apply(_, event) = cmd {
+                                        operation = "apply stream input";
+                                        let target = *worker_target.lock().unwrap();
+                                        stream_input(&current, marker, event, target, &mut holds)?;
+                                    }
+                                    Ok(())
+                                })();
+                                if result.is_err() {
+                                    // Never replay a queued press/click across
+                                    // a switch. Retry only ups that we own.
+                                    let (lock, _) = &*worker_input_queue;
+                                    let mut queue = lock.lock().unwrap();
+                                    worker_input_fence.fetch_add(1, Ordering::AcqRel);
+                                    queue.inputs.clear();
+                                    release_pending = true;
                                 }
-                                StreamInputCmd::Release => {
-                                    let _ = session.release();
-                                }
-                                StreamInputCmd::Shutdown => {
-                                    let _ = session.release();
-                                    break;
-                                }
+                                input_status(
+                                    &input_events, &mut last_status, Some(stream_id), name,
+                                    result.map_err(|error| InputFailure::new(operation, error)),
+                                );
                             }
+                            if matches!(cmd, StreamInputCmd::Shutdown) { break; }
+                            cmd = next_stream_input(&worker_input_queue);
                         }
-                    }) {
+                    })
+                {
                     Ok(handle) => handle,
                     Err(err) => {
                         stream_cancel.cancel();
@@ -1677,6 +2274,7 @@ mod windows_backend {
                                 };
                                 match control {
                                     HostControlItem::Displays(topology) => {
+                                        *stream_target.lock().unwrap() = display_target(&topology);
                                         let _ = forward_events
                                             .send_stream_displays(stream_id, topology);
                                     }
@@ -1709,6 +2307,9 @@ mod windows_backend {
                                         on_epoch_switch,
                                     }) => {
                                         reconfigure_epoch = reconfigure_epoch.saturating_add(1);
+                                        if let Some(topology) = &topology {
+                                            *stream_target.lock().unwrap() = display_target(topology);
+                                        }
                                         if !forward_events.send_stream_reconfigured(
                                             stream_id,
                                             reconfigure_epoch,
@@ -1762,7 +2363,7 @@ mod windows_backend {
             if !self.input.route(generation, stop.clone(), dragging) {
                 return false;
             }
-            let route_cancel = self.replace_route_cancel();
+            let route_cancel = self.replace_route_cancel(generation);
             self.runtime.spawn(async move {
                 tokio::select! {
                     biased;
@@ -1783,7 +2384,7 @@ mod windows_backend {
             if !self.input.receive_route(generation, stop.clone()) {
                 return false;
             }
-            let route_cancel = self.replace_route_cancel();
+            let route_cancel = self.replace_route_cancel(generation);
             self.runtime.spawn(async move {
                 tokio::select! {
                     biased;
@@ -1800,105 +2401,64 @@ mod windows_backend {
         }
 
         fn resume_local(&self, generation: u64) {
-            self.cancel_route_waiter();
+            self.cancel_route_waiter(generation);
             self.input.resume_local(generation);
         }
 
         fn place(&self, point: Point) -> io::Result<Point> {
-            self.input.place(point)?;
-            self.input.cursor()
+            let desktop = bound_desktop()?;
+            let bounds = Rect::bounds(&monitor_rects()?)
+                .ok_or_else(|| io::Error::other("no desktop monitor"))?;
+            ensure_active_desktop(&desktop)?;
+            inject_desktop_point(self.input_marker, point, bounds)?;
+            physical_cursor(&desktop)
         }
 
         fn inject(&self, input: Input) -> io::Result<Option<Point>> {
-            let needs_cursor_echo = matches!(input, Input::Motion(_));
-            self.input.inject(input)?;
-            match input {
-                Input::Key { key, down: true } => {
-                    self.injected_held
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .keys
-                        .insert(key);
-                }
-                Input::Key { key, down: false } => {
-                    self.injected_held
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .keys
-                        .remove(&key);
-                }
-                Input::Button { button, down: true } => {
-                    self.injected_held
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .buttons
-                        .insert(button);
-                }
-                Input::Button {
-                    button,
-                    down: false,
-                } => {
-                    self.injected_held
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .buttons
-                        .remove(&button);
-                }
-                Input::Motion(_) | Input::Wheel { .. } => {}
-            }
-            if needs_cursor_echo {
-                Ok(self.input.cursor().ok())
+            let desktop = bound_desktop()?;
+            self.desktop_holds.lock().unwrap().apply(input, |event| {
+                ensure_active_desktop(&desktop)?;
+                inject_event(self.input_marker, event)
+            })?;
+            if matches!(input, Input::Motion(_)) {
+                physical_cursor(&desktop).map(Some)
             } else {
                 Ok(None)
             }
         }
 
-        fn release(&self, input: Input) {
-            match input {
-                Input::Key { key, .. } => {
-                    self.injected_held
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .keys
-                        .remove(&key);
-                }
-                Input::Button { button, .. } => {
-                    self.injected_held
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .buttons
-                        .remove(&button);
-                }
-                Input::Motion(_) | Input::Wheel { .. } => {}
-            }
-            self.input.release(input);
+        fn release(&self, input: Input) -> io::Result<()> {
+            let desktop = bind_input_desktop()?;
+            self.desktop_holds.lock().unwrap().apply(input, |event| {
+                ensure_active_desktop(&desktop)?;
+                inject_event(self.input_marker, event)
+            })
         }
 
-        fn release_all_inputs(&self) {
-            self.cancel_route_waiter();
-            self.input.capture(false);
-            let mut to_release =
-                std::mem::take(&mut *self.injected_held.lock().unwrap_or_else(|e| e.into_inner()));
-            let (_, hook_held) = self.input.held_input();
-            to_release.keys.extend(hook_held.keys);
-            to_release.buttons.extend(hook_held.buttons);
-            for key in to_release.keys {
-                self.input.release(Input::Key { key, down: false });
-            }
-            for button in to_release.buttons {
-                self.input.release(Input::Button {
-                    button,
-                    down: false,
-                });
-            }
+        fn release_all_inputs(&self) -> io::Result<()> {
+            self.desktop_holds.lock().unwrap().release_all(|event| {
+                let desktop = bind_input_desktop()?;
+                ensure_active_desktop(&desktop)?;
+                inject_event(self.input_marker, event)
+            })
+        }
+
+        fn input_desktop(&self) -> io::Result<Option<String>> {
+            bind_input_desktop().map(Some)
+        }
+
+        fn reconcile_inputs(&self) -> io::Result<()> {
+            let desktop = self.release_all_inputs();
+            let stream = self.stream_holds.lock().unwrap().release_all(|event| {
+                let desktop = bind_input_desktop()?;
+                ensure_active_desktop(&desktop)?;
+                inject_event(self.input_marker, event)
+            });
+            desktop.and(stream)
         }
 
         fn held_input(&self) -> HeldInput {
-            let mut merged = self
-                .injected_held
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut merged = self.desktop_holds.lock().unwrap().held.clone();
             let (_, hook_held) = self.input.held_input();
             merged.keys.extend(hook_held.keys);
             merged.buttons.extend(hook_held.buttons);
@@ -1913,29 +2473,27 @@ mod windows_backend {
         ) {
             let queue = Arc::clone(&self.capture_queue);
             let input = Arc::clone(&self.input);
-            let injected_held = Arc::clone(&self.injected_held);
+            let desktop_holds = Arc::clone(&self.desktop_holds);
             tokio::spawn(async move {
                 let mut last_held: Option<HeldInput> = None;
-                let sync_held = |events: &AgentDesktopEvents,
-                                 input: &WindowsInput,
-                                 injected_held: &std::sync::Mutex<HeldInput>,
-                                 last_held: &mut Option<HeldInput>| {
-                    let mut merged = injected_held
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    let (_, hook_held) = input.held_input();
-                    merged.keys.extend(hook_held.keys);
-                    merged.buttons.extend(hook_held.buttons);
-                    merged.dragging |= hook_held.dragging;
-                    if last_held
-                        .as_ref()
-                        .is_none_or(|prev| !super::held_input_eq(prev, &merged))
-                    {
-                        let _ = events.send_held_state(&merged);
-                        *last_held = Some(merged);
-                    }
-                };
+                let sync_held =
+                    |events: &AgentDesktopEvents,
+                     input: &WindowsInput,
+                     desktop_holds: &Mutex<InputJournal>,
+                     last_held: &mut Option<HeldInput>| {
+                        let mut merged = desktop_holds.lock().unwrap().held.clone();
+                        let (_, hook_held) = input.held_input();
+                        merged.keys.extend(hook_held.keys);
+                        merged.buttons.extend(hook_held.buttons);
+                        merged.dragging |= hook_held.dragging;
+                        if last_held
+                            .as_ref()
+                            .is_none_or(|prev| !super::held_input_eq(prev, &merged))
+                        {
+                            let _ = events.send_held_state(&merged);
+                            *last_held = Some(merged);
+                        }
+                    };
                 loop {
                     tokio::select! {
                         biased;
@@ -1947,7 +2505,7 @@ mod windows_backend {
                                     delta,
                                     left_held,
                                 } => {
-                                    sync_held(&events, &input, &injected_held, &mut last_held);
+                                    sync_held(&events, &input, &desktop_holds, &mut last_held);
                                     if !events.send_captured_motion(cursor, delta, left_held) {
                                         cancel.cancel();
                                         break;
@@ -1956,7 +2514,7 @@ mod windows_backend {
                                 Capture::Event {
                                     generation, input: captured_input, ..
                                 } => {
-                                    sync_held(&events, &input, &injected_held, &mut last_held);
+                                    sync_held(&events, &input, &desktop_holds, &mut last_held);
                                     if !events.send_captured_event(generation, captured_input) {
                                         cancel.cancel();
                                         break;

@@ -67,6 +67,7 @@ pub(crate) struct Snapshot {
     selection: Option<SelectionRef>,
     targets: Vec<String>,
     receiving: bool,
+    pub(crate) allowed_peers: Vec<String>,
     shares: Vec<FileShareStatus>,
     receive_folder: Option<Result<(FileReceiveFolder, PathBuf), String>>,
     tasks: Vec<FileTaskStatus>,
@@ -162,6 +163,7 @@ impl Snapshot {
             selection: None,
             targets,
             receiving,
+            allowed_peers: Vec::new(),
             shares,
             receive_folder: Some(Ok((
                 FileReceiveFolder::SystemDownloads,
@@ -312,6 +314,7 @@ pub enum Action {
     },
     CancelShare(u64),
     Receive(bool),
+    Access(String, bool),
     SetReceiveFolder(FileReceiveFolder),
     SavedPath {
         task: String,
@@ -335,6 +338,7 @@ pub enum Action {
 pub(crate) struct Inventory {
     pub(crate) targets: Vec<String>,
     pub(crate) receiving: bool,
+    pub(crate) allowed_peers: Vec<String>,
     pub(crate) receive_folder: Option<Result<(FileReceiveFolder, PathBuf), String>>,
     pub(crate) shares: Vec<FileShareStatus>,
     pub(crate) tasks: Vec<FileTaskStatus>,
@@ -364,6 +368,7 @@ impl RateTracker {
             selection,
             targets: inventory.targets,
             receiving: inventory.receiving,
+            allowed_peers: inventory.allowed_peers,
             receive_folder: inventory
                 .receive_folder
                 .map(|result| result.map_err(|error| file_action_error(&error))),
@@ -392,10 +397,42 @@ pub(crate) fn accept_drop(ui: Ui, event: &element::FileDropEvent) {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct ReceiveAccess {
+    peer: String,
+    name: String,
+    allowed: bool,
+}
+
+impl ReceiveAccess {
+    fn label(&self) -> String {
+        let verb = if self.allowed { "禁止" } else { "允许" };
+        format!("{verb} {} 发送文件", self.name)
+    }
+
+    fn toggle(&self) -> Action {
+        Action::Access(self.peer.clone(), !self.allowed)
+    }
+}
+
 pub(crate) fn panel(ui: Ui) -> AnyElement {
     let send = move |action| ui.send(crate::node::Action::Files(action));
     let folder = computed(move || ui.state.with(|state| state.files.receive_folder.clone()));
     let receiving = computed(move || ui.state.with(|state| state.files.receiving));
+    let receive_access = computed(move || {
+        ui.state.with(|state| {
+            state
+                .devices
+                .iter()
+                .filter(|peer| !peer.own)
+                .map(|peer| ReceiveAccess {
+                    peer: peer.id.clone(),
+                    name: peer_label(&state.devices, &peer.id),
+                    allowed: state.files.allowed_peers.contains(&peer.id),
+                })
+                .collect::<Vec<_>>()
+        })
+    });
     let selections = computed(move || {
         ui.state
             .with(|state| state.files.selection.iter().cloned().collect::<Vec<_>>())
@@ -440,6 +477,16 @@ pub(crate) fn panel(ui: Ui) -> AnyElement {
             })
             .otherwise(move || control("开启文件接收", move || send(Action::Receive(true)))),
         )
+        .child(each(
+            receive_access,
+            |access| access.peer.clone(),
+            move |access, _| {
+                control(
+                    move || access.with(ReceiveAccess::label),
+                    move || send(access.with(ReceiveAccess::toggle)),
+                )
+            },
+        ))
         .child(
             view()
                 .gap_2()
@@ -1086,6 +1133,21 @@ fn open_saved_path(ui: Ui, task: String, open_parent: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_receive_access_button_labels_and_actions_match_current_permission() {
+        let mut access = ReceiveAccess {
+            peer: "peer-1".into(),
+            name: "设备 A".into(),
+            allowed: false,
+        };
+        assert_eq!(access.label(), "允许 设备 A 发送文件");
+        assert!(matches!(access.toggle(), Action::Access(peer, true) if peer == "peer-1"));
+
+        access.allowed = true;
+        assert_eq!(access.label(), "禁止 设备 A 发送文件");
+        assert!(matches!(access.toggle(), Action::Access(peer, false) if peer == "peer-1"));
+    }
 
     fn sample_task(id: &str, state: FileState, bytes: u64, size: u64) -> FileTaskStatus {
         FileTaskStatus {

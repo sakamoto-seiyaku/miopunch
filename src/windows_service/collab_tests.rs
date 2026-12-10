@@ -11,8 +11,8 @@ use std::{
 };
 
 use miocube_types::host_ipc::{
-    HostControl, UserControlEnvelope, UserControlRequest, UserControlResponse,
-    UserControlServerMessage,
+    HostControl, ServiceNodeStage, ServiceUiSnapshot, UserControlEnvelope, UserControlRequest,
+    UserControlResponse, UserControlServerMessage,
 };
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -25,12 +25,14 @@ use crate::{
     clipboard_files::SelectionRoots,
     desktop_input::Point,
     desktop_stream_experiment::CtrlAltDelOutcome,
+    manual_admission::AdmissionStage,
     native_client::{ClientError, NativeClient},
     native_desktop_input::{
         Capture, CaptureQueue, DesktopDragHost, DropCallbacks, FileDragSource, FocusStop,
         IncomingDrag, NativeDesktopInput, PrepareDrop,
     },
     native_file_transfer::{DragFile, DragSelection},
+    service_policy::{RuleStatus, Service},
     system_clipboard::{
         ClipboardFuture, ClipboardHost, ClipboardLocalFileStream, DelayedEntry, FileChunk,
         PeerPermit, PinnedFileSelection, RenderRequest, Snapshot, SourceRead,
@@ -244,6 +246,20 @@ async fn conn1_clipboard_enable_uses_the_conn3_host() -> Result<(), ClientError>
     let (control, conn1) = hub
         .connect_control_duplex(1001, 1, shutdown.clone())
         .await?;
+    let assert_idle_capability = |status: serde_json::Value, attached| {
+        assert_eq!(status["enabled"], false);
+        assert_eq!(status["capability"]["backend"], "windows-service-companion");
+        assert_eq!(status["capability"]["read"], attached);
+        assert_eq!(status["capability"]["write"], attached);
+    };
+    assert_idle_capability(
+        service_snapshot(&control)
+            .await
+            .clipboard
+            .unwrap()
+            .clipboard_status,
+        false,
+    );
     let detached = control
         .call(UserControlRequest::SetClipboardEnabled { enabled: true })
         .await?;
@@ -251,7 +267,37 @@ async fn conn1_clipboard_enable_uses_the_conn3_host() -> Result<(), ClientError>
         if message == super::user_bridge::SERVICE_CLIPBOARD_UNAVAILABLE));
 
     let (companion, _messages, conn3) =
-        connect_collab_pair(hub.collab_hub().clone(), shutdown.clone()).await;
+        connect_collab_pair(hub.collab_hub().clone(), shutdown.child_token()).await;
+    assert!(
+        companion
+            .conn()
+            .capabilities()
+            .iter()
+            .any(|cap| cap == CAP_CLIPBOARD_V1)
+    );
+    assert!(!hub.collab_hub().clipboard_ready());
+    companion
+        .conn()
+        .send_control(CollabControl::ClipboardUnavailable)
+        .await?;
+    assert!(matches!(
+        control.call(UserControlRequest::SetClipboardEnabled { enabled: true }).await?,
+        UserControlResponse::Error { message, .. }
+            if message == super::user_bridge::SERVICE_CLIPBOARD_UNAVAILABLE
+    ));
+    publish_clipboard_baseline(hub.collab_hub(), &companion, 0).await;
+    assert_eq!(
+        hub.collab_hub().active().unwrap().bridge_id,
+        companion.conn().bridge_id()
+    );
+    assert_idle_capability(
+        service_snapshot(&control)
+            .await
+            .clipboard
+            .unwrap()
+            .clipboard_status,
+        true,
+    );
     for enabled in [true, false, true] {
         let result = control
             .call(UserControlRequest::SetClipboardEnabled { enabled })
@@ -263,13 +309,177 @@ async fn conn1_clipboard_enable_uses_the_conn3_host() -> Result<(), ClientError>
             assert_eq!(status.capability.backend, "windows-service-companion");
         }
     }
+    companion.close("test_complete").await;
+    conn3.await?;
+    let status = service_snapshot(&control)
+        .await
+        .clipboard
+        .unwrap()
+        .clipboard_status;
+    assert_eq!(status["capability"]["backend"], "windows-service-companion");
+    assert_eq!(status["capability"]["read"], false);
+    assert_eq!(status["capability"]["write"], false);
     drop(client);
     control.disconnect();
     shutdown.cancel();
-    companion.close("test_complete").await;
     conn1.await??;
-    conn3.await?;
     host.shutdown().await;
+    Ok(())
+}
+
+async fn service_snapshot(control: &UserControlClient) -> ServiceUiSnapshot {
+    let response = control
+        .call(UserControlRequest::GetUiSnapshot)
+        .await
+        .unwrap();
+    let UserControlResponse::UiSnapshot { snapshot } = response else {
+        panic!("expected service snapshot, got {response:?}");
+    };
+    *snapshot
+}
+
+#[tokio::test]
+async fn conn1_files_access_updates_policy_and_snapshot() -> Result<(), ClientError> {
+    use std::net::Ipv4Addr;
+
+    use iroh_relay::server::{RelayConfig, Server, ServerConfig};
+
+    use crate::resources::{Resource, ResourceConfig, ResourceTable, ResourceUse};
+
+    let temp = tempfile::tempdir()?;
+    let shutdown = CancellationToken::new();
+    let hub = UserBridgeHub::with_service_node_host(
+        ServiceConfig::new(Some("MioCubeFilesAclTest".into()), Some(temp.path().into()))?,
+        AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+            (CtrlAltDelOutcome::Unavailable, None)
+        }))),
+        LeaseRegistry::new(),
+        None,
+        Arc::new(Mutex::new(None)),
+        shutdown.clone(),
+    );
+    let mut relay_config = ServerConfig::default();
+    relay_config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
+    let relay = Server::spawn(relay_config).await?;
+    let resources = ResourceConfig {
+        udp_direct_disabled: true,
+        tcp_direct_disabled: true,
+        ..ResourceConfig::with_defaults(ResourceTable {
+            revision: 1,
+            resources: vec![Resource {
+                url: format!("http://{}/", relay.http_addr().unwrap()),
+                uses: [ResourceUse::DataRelay].into(),
+                limitation: "local file access test".into(),
+            }],
+        })
+    };
+    let client = Arc::new(
+        NativeClient::create_with_resources(
+            temp.path().join("node"),
+            Ipv4Addr::LOCALHOST,
+            resources.clone(),
+        )
+        .await?,
+    );
+    client.mark_recovery_exported().await?;
+    client.acknowledge_recovery_saved().await?;
+    let invitation = client.invitation().await?;
+    let peer = NativeClient::join_with_resources(
+        temp.path().join("peer"),
+        &invitation,
+        Ipv4Addr::LOCALHOST,
+        resources,
+    )
+    .await?;
+    assert_eq!(
+        peer.request_admission(&invitation).await?,
+        AdmissionStage::AwaitingApproval
+    );
+    let requests = client.requests().await?;
+    client.approve(&requests[0]).await?;
+    assert_eq!(
+        peer.request_admission(&invitation).await?,
+        AdmissionStage::Complete
+    );
+    let provider_id = client.status().await.node.node_id;
+    let peer_id = peer.status().await.node.node_id;
+
+    let host = hub.service_node_host().unwrap();
+    host.set_external_client(Some(client.clone())).await;
+    let (control, conn1) = hub
+        .connect_control_duplex(1001, 1, shutdown.clone())
+        .await?;
+    for allowed in [true, false, true] {
+        let response = control
+            .call(UserControlRequest::SetFilesAccess {
+                peer: peer_id.to_string(),
+                allowed,
+            })
+            .await?;
+        assert!(matches!(response, UserControlResponse::Ok), "{response:?}");
+        let status = client.service_status().await?;
+        let files = status["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["service"] == "files")
+            .unwrap();
+        let policy: RuleStatus = serde_json::from_value(files["policy"].clone())?;
+        assert_eq!(policy.provider, provider_id);
+        assert_eq!(policy.rule.allowed.contains(&peer_id), allowed);
+        assert_eq!(policy.rule.denied.contains(&peer_id), !allowed);
+        let snapshot = service_snapshot(&control).await;
+        let expected = if allowed {
+            vec![peer_id.to_string()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(snapshot.files.unwrap().allowed_peers, expected);
+    }
+
+    // The raw peer does not initiate a full exchange. The service worker must
+    // deliver the alias and the most recent ACL revision without a manual sync.
+    let alias = "Service ACL test host";
+    client.set_device_display_name(alias).await?;
+    let expected_revision = {
+        let runtime = client.runtime();
+        let node = runtime.node.lock().await;
+        let services = runtime.services.lock().await;
+        services
+            .access_shared(&node)?
+            .ledger
+            .rule(provider_id, Service::Files)
+            .revision
+    };
+    assert!(expected_revision.is_some());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut ticks = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            ticks.tick().await;
+            let names = peer.status().await.member_display_names;
+            let runtime = peer.runtime();
+            let node = runtime.node.lock().await;
+            let services = runtime.services.lock().await;
+            let policy = services
+                .access_shared(&node)?
+                .ledger
+                .rule(provider_id, Service::Files);
+            if names.get(&provider_id).is_some_and(|name| name == alias)
+                && policy.revision == expected_revision
+            {
+                assert!(policy.rule.allows_member(peer_id));
+                return Ok::<(), ClientError>(());
+            }
+        }
+    })
+    .await??;
+    control.disconnect();
+    shutdown.cancel();
+    conn1.await??;
+    drop(client);
+    host.shutdown().await;
+    peer.close().await?;
+    drop(relay);
     Ok(())
 }
 
@@ -329,11 +539,47 @@ async fn recovery_export_upgrade_rejects_legacy_on_live_conn1_and_exports_encryp
         control.call(UserControlRequest::AcknowledgeRecoverySaved).await.unwrap(),
         UserControlResponse::Error { .. },
     ));
+    let waiting = service_snapshot(&control).await;
+    assert_eq!(waiting.stage, ServiceNodeStage::RecoveryRequired);
+    assert!(!waiting.desktop_input.unwrap().capable);
+    assert!(!waiting.desktop_stream.unwrap().enabled);
+
+    assert!(matches!(
+        control
+            .call(UserControlRequest::MarkRecoveryExported)
+            .await
+            .unwrap(),
+        UserControlResponse::Ok,
+    ));
+    assert!(matches!(
+        control
+            .call(UserControlRequest::AcknowledgeRecoverySaved)
+            .await
+            .unwrap(),
+        UserControlResponse::Ok,
+    ));
+    let host = hub.service_node_host().unwrap();
+    #[cfg(windows)]
+    {
+        use crate::local_api::LocalApiHostHooks as _;
+        use miocube_types::host_ipc::{LocalApiRequest, LocalApiResponse};
+
+        assert!(host.active_client().unwrap().desktop_input_status().capable);
+        assert!(matches!(
+            host.clone()
+                .lifecycle(&LocalApiRequest::AcknowledgeRecoverySaved)
+                .await,
+            LocalApiResponse::Ok,
+        ));
+    }
+    let ready = service_snapshot(&control).await;
+    assert_eq!(ready.stage, ServiceNodeStage::Ready);
+    assert!(!ready.desktop_stream.unwrap().enabled);
 
     control.disconnect();
     shutdown.cancel();
     server.await.unwrap().unwrap();
-    hub.service_node_host().unwrap().shutdown().await;
+    host.shutdown().await;
 }
 
 #[tokio::test]
@@ -455,6 +701,25 @@ async fn connect_collab_pair(
         .expect("CollabAttached must publish the bridge");
     assert_eq!(active.bridge_id, client.conn().bridge_id());
     (client, inbox, server_task)
+}
+
+async fn publish_clipboard_baseline(hub: &CollabHub, companion: &CollabClient, revision: u64) {
+    companion
+        .conn()
+        .send_control(CollabControl::ClipboardSnapshot {
+            revision,
+            formats: vec![Format::PlainUtf8],
+            owned: false,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !hub.clipboard_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("clipboard baseline reached the hub");
 }
 
 fn deterministic_bytes(len: usize, seed: u8) -> Vec<u8> {
@@ -728,6 +993,7 @@ struct MockCompanionDragBackend {
     save_dir: PathBuf,
     save_done_tx: Mutex<Option<oneshot::Sender<Result<(), String>>>>,
     auto_save_on_release: AtomicBool,
+    default_desktop: AtomicBool,
 }
 
 impl MockCompanionDragBackend {
@@ -740,11 +1006,16 @@ impl MockCompanionDragBackend {
             save_dir,
             save_done_tx: Mutex::new(None),
             auto_save_on_release: AtomicBool::new(true),
+            default_desktop: AtomicBool::new(true),
         })
     }
 }
 
 impl CompanionDragBackend for MockCompanionDragBackend {
+    fn input_desktop_active(&self) -> bool {
+        self.default_desktop.load(Ordering::Acquire)
+    }
+
     fn arm_drag_edge(&self, cursor: Point, delta: Point) {
         self.armed_edges.lock().unwrap().push((cursor, delta));
     }
@@ -944,12 +1215,17 @@ async fn cancelling_delayed_install_retires_the_sent_entry_without_closing_conn3
     );
     hub.register_handler(host.clone());
     let shutdown = CancellationToken::new();
-    let (companion, mut messages, server) = connect_collab_pair(hub, shutdown.clone()).await;
+    let (companion, mut messages, server) =
+        connect_collab_pair(hub.clone(), shutdown.clone()).await;
+    publish_clipboard_baseline(&hub, &companion, 0).await;
     let entry = make_test_delayed_entry(1);
 
     tokio::time::timeout(Duration::from_secs(2), async {
-        let mut install =
-            Box::pin(host.install_delayed(entry.clone(), HostRevision(0), vec![Format::PlainUtf8]));
+        let mut install = Box::pin(host.install_delayed(
+            entry.clone(),
+            host.observed().revision,
+            vec![Format::PlainUtf8],
+        ));
         let entry_id = tokio::select! {
             outcome = &mut install => panic!("install finished before a reply: {outcome:?}"),
             message = messages.recv() => {
@@ -982,6 +1258,103 @@ async fn cancelling_delayed_install_retires_the_sent_entry_without_closing_conn3
     shutdown.cancel();
     companion.close("test_complete").await;
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn clipboard_reconnect_rejects_old_revisions_with_reused_wire_ids() {
+    let hub = Arc::new(CollabHub::new());
+    let (render_tx, _) = mpsc::channel(1);
+    let (host, _) = ServiceClipboardHost::new(
+        hub.clone(),
+        render_tx,
+        Arc::new(Notify::new()),
+        Arc::new(|_| {}),
+    );
+    hub.register_handler(host.clone());
+    let (old, mut old_inbox, old_server) =
+        connect_collab_pair(hub.clone(), CancellationToken::new()).await;
+    publish_clipboard_baseline(&hub, &old, 7).await;
+    let old_revision = host.observed().revision;
+
+    async fn install(
+        host: &ServiceClipboardHost,
+        companion: &CollabClient,
+        inbox: &mut mpsc::Receiver<CollabControl>,
+        entry: Arc<DelayedEntry>,
+    ) -> u64 {
+        let mut operation =
+            host.install_delayed(entry, host.observed().revision, vec![Format::PlainUtf8]);
+        let message = tokio::select! {
+            outcome = &mut operation => panic!("install finished early: {outcome:?}"),
+            message = inbox.recv() => message,
+        };
+        let Some(CollabControl::ClipboardInstallDelayedRequest {
+            req_id,
+            entry_id,
+            expected_revision,
+            ..
+        }) = message
+        else {
+            panic!("expected clipboard install")
+        };
+        assert_eq!(expected_revision, 7);
+        companion
+            .conn()
+            .send_control(CollabControl::ClipboardInstallDelayedResponse {
+                req_id,
+                result: Ok(()),
+            })
+            .await
+            .unwrap();
+        operation.await.unwrap();
+        entry_id
+    }
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let old_entry = make_test_delayed_entry(1);
+        let entry_id = install(&host, &old, &mut old_inbox, old_entry.clone()).await;
+        let read = |revision| SourceRead {
+            revision,
+            format: Format::PlainUtf8,
+            permit: Arc::new(PeerPermit::companion_local()),
+            cancel: CancellationToken::new(),
+        };
+        let mut old_read = host.read_if_current(read(old_revision));
+        tokio::select! {
+            result = &mut old_read => panic!("read finished early: {result:?}"),
+            message = old_inbox.recv() => assert!(matches!(
+                message, Some(CollabControl::ClipboardReadRequest { revision: 7, .. })
+            )),
+        }
+        assert!(hub.detach(old.conn().bridge_id(), "reconnect"));
+        assert!(old_entry.retired().is_cancelled());
+        assert!(!host.still_current(old_revision));
+        assert!(old_read.await.is_err());
+
+        let (new, mut new_inbox, new_server) =
+            connect_collab_pair(hub.clone(), CancellationToken::new()).await;
+        publish_clipboard_baseline(&hub, &new, 7).await;
+        assert!(new.conn().bridge_id() > old.conn().bridge_id());
+        assert_ne!(old_revision, host.observed().revision);
+        assert_eq!(
+            host.read_if_current(read(old_revision)).await,
+            Err(ClipboardError::SnapshotChanged),
+        );
+        let new_entry = make_test_delayed_entry(1);
+        assert_eq!(
+            install(&host, &new, &mut new_inbox, new_entry.clone()).await,
+            entry_id
+        );
+        assert!(!hub.detach(old.conn().bridge_id(), "late old teardown"));
+        assert!(!new_entry.retired().is_cancelled());
+        assert!(host.still_current(host.observed().revision));
+        new.close("done").await;
+        new_server.await.unwrap();
+        old.close("done").await;
+        old_server.await.unwrap();
+    })
+    .await
+    .expect("clipboard generation isolation");
 }
 
 #[tokio::test]
@@ -1029,7 +1402,7 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
     let inline_text = b"hello miocube collab clipboard!".to_vec();
     let large_png = deterministic_bytes(192 * 1024, 0x77); // > 64 KiB -> ClipboardChunk stream
 
-    let rev = backend.set_local(
+    backend.set_local(
         vec![
             (Format::PlainUtf8, inline_text.clone()),
             (Format::ImagePng, large_png.clone()),
@@ -1038,10 +1411,11 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
     );
 
     // Wait for snapshot to propagate to ServiceClipboardHost.
-    tokio::time::timeout(Duration::from_secs(2), async {
+    let rev = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if clip_host.observed().revision == rev {
-                break;
+            let snapshot = clip_host.observed();
+            if snapshot.formats.contains(&Format::FileSelection) {
+                break snapshot.revision;
             }
             changes_rx.changed().await.unwrap();
         }
@@ -1376,6 +1750,8 @@ async fn bridged_file_drag_outgoing_and_incoming_roundtrip() {
     // ── Incoming FileDrag (Service -> Companion) with Save Roundtrip ──
     let (save_done_tx, save_done_rx) = oneshot::channel();
     *drag_backend.save_done_tx.lock().unwrap() = Some(save_done_tx);
+    let (finish_save, held_save) = oneshot::channel();
+    let (save_started, saving) = oneshot::channel();
 
     let saved_dir = Arc::new(Mutex::new(None::<PathBuf>));
     let saved_dir_cb = saved_dir.clone();
@@ -1391,9 +1767,8 @@ async fn bridged_file_drag_outgoing_and_incoming_roundtrip() {
                 claim: Box::new(|| CancellationToken::new().drop_guard()),
                 save: Box::new(move |dir| {
                     *saved_dir_cb.lock().unwrap() = Some(dir);
-                    let (tx, rx) = oneshot::channel();
-                    let _ = tx.send(Ok(()));
-                    Ok(rx)
+                    let _ = save_started.send(());
+                    Ok(held_save)
                 }),
                 discard: Box::new(move || {
                     discarded_cb.store(true, Ordering::Release);
@@ -1415,6 +1790,18 @@ async fn bridged_file_drag_outgoing_and_incoming_roundtrip() {
     let focus_stop = FocusStop::new_for_agent();
     incoming.release(Point::new(400, 300), &focus_stop);
     assert!(incoming.release_pending());
+    tokio::time::timeout(Duration::from_secs(2), saving)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !incoming.release_pending(),
+        "pointer fence must clear while Files is still saving"
+    );
+    // The NativeDesktopInput motion loop drops this handle after release
+    // resolution; doing so must not discard the still-running save.
+    drop(incoming);
+    finish_save.send(Ok(())).unwrap();
 
     let save_outcome = tokio::time::timeout(Duration::from_secs(2), save_done_rx)
         .await
@@ -1433,10 +1820,12 @@ async fn bridged_file_drag_outgoing_and_incoming_roundtrip() {
         .store(false, Ordering::Release);
     let inflight_discarded = Arc::new(AtomicBool::new(false));
     let inflight_discard_cb = inflight_discarded.clone();
-    let _inflight = drag_host
+    drag_backend.activated.store(false, Ordering::Release);
+    let incoming_gesture = CancellationToken::new();
+    let mut inflight = drag_host
         .prepare_drop(
             sample_drag_selection(),
-            CancellationToken::new(),
+            incoming_gesture.clone(),
             DropCallbacks {
                 #[cfg(windows)]
                 claim: Box::new(|| CancellationToken::new().drop_guard()),
@@ -1448,6 +1837,33 @@ async fn bridged_file_drag_outgoing_and_incoming_roundtrip() {
         )
         .await
         .expect("second prepare_drop");
+
+    inflight.activate().expect("second activate_drop");
+    drag_runner
+        .emit_edge_entered(cursor, delta, dragged_paths, CancellationToken::new())
+        .await
+        .unwrap();
+    let Capture::FileDrag {
+        live: outgoing_gesture,
+        ..
+    } = tokio::time::timeout(Duration::from_secs(2), outgoing_capture.recv())
+        .await
+        .unwrap()
+    else {
+        panic!("expected outgoing drag")
+    };
+    assert!(!outgoing_gesture.is_cancelled());
+    assert!(!incoming_gesture.is_cancelled());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !drag_backend.activated.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second drag activated before detach");
+    assert!(hub.detach(client.conn().bridge_id(), "test_detach"));
+    assert!(incoming_gesture.is_cancelled());
+    assert!(outgoing_gesture.is_cancelled());
 
     cancel.cancel();
     client.close("test_detach").await;
@@ -1466,6 +1882,98 @@ async fn bridged_file_drag_outgoing_and_incoming_roundtrip() {
 
     runner_loop.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn companion_drag_accepts_more_files_than_the_concurrent_rpc_limit() {
+    let hub = Arc::new(CollabHub::new());
+    let host = CompanionDesktopDragHost::new(hub.clone());
+    let captures = Arc::new(CaptureQueue::default());
+    host.set_outgoing_capture(captures.clone());
+    hub.register_handler(host);
+    let (client, _inbox, server) = connect_collab_pair(hub, CancellationToken::new()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let count = super::collab_proto::COLLAB_MAX_INFLIGHT_RPCS + 1;
+    let paths = (0..count)
+        .map(|index| {
+            let path = dir.path().join(format!("{index}.txt"));
+            std::fs::write(&path, b"hello").unwrap();
+            path
+        })
+        .collect();
+    let runner = CompanionDragRunner::new(
+        client.conn().clone(),
+        MockCompanionDragBackend::new(dir.path().into()),
+    );
+    let live = CancellationToken::new();
+    runner
+        .emit_stream_selection(Point::new(10, 10), Point::new(1, 0), paths, live.clone())
+        .await
+        .expect("65 valid files fit the drag metadata budget");
+    let capture = tokio::time::timeout(Duration::from_secs(2), captures.recv())
+        .await
+        .unwrap();
+    let Capture::FileDrag {
+        source: FileDragSource::Companion(selection),
+        ..
+    } = capture
+    else {
+        panic!("expected a streamed drag selection");
+    };
+    assert_eq!(selection.descriptor.items.len(), count);
+    drop(selection);
+    live.cancel();
+    client.close("done").await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn companion_declines_and_cancels_uncommitted_drags_off_default_desktop() {
+    let hub = Arc::new(CollabHub::new());
+    let host = CompanionDesktopDragHost::new(hub.clone());
+    hub.register_handler(host.clone());
+    let (client, mut inbox, server) = connect_collab_pair(hub, CancellationToken::new()).await;
+    let backend = MockCompanionDragBackend::new(PathBuf::new());
+    let runner = CompanionDragRunner::new(client.conn().clone(), backend.clone());
+    let dispatch = tokio::spawn(async move {
+        while let Some(control) = inbox.recv().await {
+            runner.handle_control(control).await;
+        }
+    });
+    let callbacks = || DropCallbacks {
+        #[cfg(windows)]
+        claim: Box::new(|| CancellationToken::new().drop_guard()),
+        save: Box::new(|_| Err("unexpected save".into())),
+        discard: Box::new(|| {}),
+    };
+    backend.default_desktop.store(false, Ordering::Release);
+    let rejected = host
+        .prepare_drop(
+            sample_drag_selection(),
+            CancellationToken::new(),
+            callbacks(),
+        )
+        .await
+        .err()
+        .expect("secure desktop must reject preparation");
+    assert!(rejected.to_string().contains("Default input desktop"));
+    assert_eq!(backend.prepared_count.load(Ordering::Acquire), 0);
+
+    backend.default_desktop.store(true, Ordering::Release);
+    let gesture = CancellationToken::new();
+    let mut prepared = host
+        .prepare_drop(sample_drag_selection(), gesture.clone(), callbacks())
+        .await
+        .expect("Default desktop accepts preparation");
+    backend.default_desktop.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(2), gesture.cancelled())
+        .await
+        .expect("switch away must cancel a prepared drop before commit");
+    assert!(prepared.activate().is_err());
+    assert!(!backend.activated.load(Ordering::Acquire));
+    client.close("done").await;
+    server.await.unwrap();
+    dispatch.await.unwrap();
 }
 
 // ============================================================================

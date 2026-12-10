@@ -21,7 +21,7 @@ use crate::{
     data_stream::DataStream,
     encrypted_envelope,
     native_client::{ClientError, NativeClient},
-    native_network::NativeNetwork,
+    native_network::{CredentialFile, NativeNetwork},
     node_backup::{
         MAX_NODE_BACKUP_FILE_LEN, NodeBackup, PortableNode, PortableSettings, ReplacementPackage,
         ReplacementReceipt, RestoredNode,
@@ -103,6 +103,12 @@ async fn export_paused(
     destination: &Path,
     passphrase: &str,
 ) -> Result<Value, ClientError> {
+    #[cfg(windows)]
+    let source_directory = source.canonicalize()?;
+    #[cfg(windows)]
+    let source = source_directory.as_path();
+    #[cfg(windows)]
+    let _machine_state = crate::windows_service::config::verify_replacement_source(source)?;
     let pause: SourcePause = serde_json::from_slice(&std::fs::read(source.join(SOURCE))?)?;
     let node = NativeNetwork::open_migration_context(source).await?;
     let result = async {
@@ -363,7 +369,11 @@ impl NativeClient {
         receipt: &ReplacementReceipt,
     ) -> Result<Value, ClientError> {
         let source_directory = replacement_source_directory(source.as_ref())?;
+        #[cfg(windows)]
+        let source_directory = source_directory.canonicalize()?;
         let source = source_directory.as_path();
+        #[cfg(windows)]
+        let _machine_state = crate::windows_service::config::verify_replacement_source(source)?;
         let mut already_finalized = false;
         if let Ok(bytes) = std::fs::read(source.join(RETIRED)) {
             let prior: ReplacementReceipt = serde_json::from_slice(&bytes)?;
@@ -375,20 +385,17 @@ impl NativeClient {
         let pause: SourcePause = serde_json::from_slice(&std::fs::read(source.join(SOURCE))?)?;
         receipt.verify(&pause.package)?;
         if !already_finalized {
-            let bytes = Zeroizing::new(std::fs::read(source.join("node.key"))?);
-            let key: &[u8; 32] = bytes.as_slice()
-                .try_into()
-                .map_err(|_| "invalid source key")?;
-            if SigningKey::from_bytes(key).verifying_key() != pause.package.identity {
+            let key = CredentialFile::NodeKey.read::<32>(source)?;
+            if SigningKey::from_bytes(&key).verifying_key() != pause.package.identity {
                 return Err("source identity changed".into());
             }
+            // Publish the non-secret tombstone first. Retrying cleanup remains
+            // possible after a partial delete, while ordinary open stays blocked.
+            crate::native_files::write_private_atomic(
+                &source.join(RETIRED),
+                &serde_json::to_vec(receipt)?,
+            )?;
         }
-        // Publish the non-secret tombstone first. Retrying cleanup remains
-        // possible after a partial delete, while ordinary open stays blocked.
-        crate::native_files::write_private_atomic(
-            &source.join(RETIRED),
-            &serde_json::to_vec(receipt)?,
-        )?;
         let mut removed = Vec::new();
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
@@ -612,7 +619,6 @@ mod restore_staging {
         fs::{File, OpenOptions},
         io,
         os::windows::{
-            ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt},
             io::{AsRawHandle, FromRawHandle, OwnedHandle},
         },
@@ -807,14 +813,7 @@ mod restore_staging {
     }
 
     fn create_directory(path: &Path, descriptor: &Descriptor) -> io::Result<()> {
-        let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
-        if wide.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path contains NUL",
-            ));
-        }
-        wide.push(0);
+        let wide = crate::native_files::win32_wide_path(path)?;
         let attributes = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: descriptor.0.0,
@@ -916,6 +915,12 @@ mod restore_staging {
 }
 
 async fn import_native(backup: &NodeBackup, target: &Path) -> Result<NativeNetwork, ClientError> {
+    #[cfg(windows)]
+    let protected = crate::windows_service::config::is_protected_machine_path(target)?;
+    #[cfg(windows)]
+    if !protected {
+        crate::windows_service::config::reject_machine_state_output(target)?;
+    }
     backup.verify()?;
     if target.symlink_metadata().is_ok() {
         return Err("replacement target already exists".into());
@@ -936,15 +941,31 @@ async fn import_native(backup: &NodeBackup, target: &Path) -> Result<NativeNetwo
     let absolute_parent = parent.canonicalize()?;
     #[cfg(windows)]
     let parent = absolute_parent.as_path();
+    #[cfg(windows)]
+    let absolute_target = parent.join(target.file_name().ok_or("replacement target has no name")?);
+    #[cfg(windows)]
+    let target = absolute_target.as_path();
+    #[cfg(windows)]
+    if protected {
+        if !crate::windows_service::config::is_protected_machine_path(target)? {
+            return Err("replacement target left the verified machine state directory".into());
+        }
+    } else {
+        crate::windows_service::config::reject_machine_state_output(target)?;
+    }
     let staging = parent.join(format!(".miopunch-restore-{:032x}", rand::random::<u128>()));
     #[cfg(windows)]
-    let staging_guard = restore_staging::create(&staging)?;
+    let staging_guard = if protected {
+        crate::windows_service::config::create_protected_directory(&staging)?
+    } else {
+        restore_staging::create(&staging)?
+    };
     #[cfg(not(windows))]
     create_restore_staging(&staging)?;
     let result = async {
         let n = &backup.node;
         let write = |name: &str, bytes: &[u8]| crate::native_network::write_private(&staging.join(name),bytes);
-        write("node.key", &n.key)?;
+        CredentialFile::NodeKey.write(&staging, &n.key, false)?;
         let mut anchor = n.network.root.as_bytes().to_vec(); anchor.extend_from_slice(n.network.genesis.as_bytes());
         write("network.anchor", &anchor)?;
         let contact = n.complete_invitation.as_ref().map(|i| i.address().id)
@@ -959,7 +980,7 @@ async fn import_native(backup: &NodeBackup, target: &Path) -> Result<NativeNetwo
             let mut bytes = Zeroizing::new([0; 64]);
             bytes[..32].copy_from_slice(seed);
             bytes[32..].copy_from_slice(n.network.genesis.as_bytes());
-            write("genesis.credential", &*bytes)?;
+            CredentialFile::GenesisCredential.write(&staging, &*bytes, false)?;
         }
         // SQLite derives WAL permissions from the database file. Establish its
         // mode before handing creation and subsequent writes to SQLite.
@@ -1109,6 +1130,72 @@ mod tests {
         assert!(config.allows("stun://global.stun.twilio.com:3478/", ResourceUse::Observation));
         assert!(!config.allows_member_data_relay());
         assert!(config.allowed_mqtt_facilities().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn machine_restore_and_offline_retry_and_finalize_use_sealed_credentials() {
+        use crate::windows_service::config::{ServiceConfig, prepare_machine_data};
+
+        // The production descriptors require an elevated Windows test token.
+        let temp = tempfile::tempdir().unwrap();
+        let machine = temp.path().canonicalize().unwrap().join("machine-state");
+        let config = ServiceConfig::new(None, Some(machine.clone())).unwrap();
+        let guard = prepare_machine_data(&config).unwrap();
+        let source = machine.join("source");
+        let node = NativeNetwork::create(&source).await.unwrap();
+        let package = ReplacementPackage::new(node.status().node_id, node.anchor);
+        let pause = SourcePause {
+            package: package.clone(),
+            settings: PortableSettings {
+                source: SourceRuntime::Native,
+                native: Some(serde_json::to_value(ResourceConfig::default()).unwrap()),
+                browser: None,
+                contact: Default::default(),
+                path_selection: Default::default(),
+                maintenance: Value::Null,
+            },
+        };
+        crate::native_files::write_private_atomic(
+            &source.join(SOURCE),
+            &serde_json::to_vec(&pause).unwrap(),
+        )
+        .unwrap();
+        let receipt =
+            ReplacementReceipt::sign(package, [4; 16], node.store.tips(), &node.node_key).unwrap();
+        node.close().await;
+        drop(guard);
+        assert!(
+            fs::read(source.join("node.key"))
+                .unwrap()
+                .starts_with(b"MCDP")
+        );
+
+        let archive = temp.path().join("replacement.mio");
+        let passphrase = "a local replacement test passphrase";
+        NativeClient::retry_node_replacement_backup(&source, &archive, passphrase)
+            .await
+            .unwrap();
+        let backup =
+            NodeBackup::import_encrypted(&fs::read_to_string(archive).unwrap(), passphrase)
+                .unwrap();
+        let guard = prepare_machine_data(&config).unwrap();
+        let target = machine.join("node");
+        let restored = import_native(&backup, &target).await.unwrap();
+        assert_eq!(restored.status().node_id, pause.package.identity);
+        restored.close().await;
+        drop(guard);
+        for name in ["node.key", "genesis.credential"] {
+            assert!(fs::read(target.join(name)).unwrap().starts_with(b"MCDP"));
+        }
+        // Exercise the same recursive ACL check as an SCM restart.
+        drop(prepare_machine_data(&config).unwrap());
+
+        NativeClient::finalize_node_replacement(&source, &receipt).unwrap();
+        assert!(source.join(RETIRED).exists());
+        assert!(!source.join("node.key").exists());
+        assert!(NativeClient::finalize_node_replacement(&source, &receipt).unwrap()["already_finalized"]
+            .as_bool().unwrap());
     }
 
     #[cfg(unix)]

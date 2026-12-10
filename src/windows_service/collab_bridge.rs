@@ -82,6 +82,8 @@ struct ConnSharedState {
     outgoing_streams: Mutex<HashMap<u64, Arc<OutgoingStreamState>>>,
     pending_credits: Mutex<HashMap<u64, u32>>,
     credit_notify: Notify,
+    desired_drag_edge: Mutex<Option<CollabControl>>,
+    drag_edge_notify: Notify,
 }
 
 impl ConnSharedState {
@@ -94,6 +96,8 @@ impl ConnSharedState {
             outgoing_streams: Mutex::new(HashMap::new()),
             pending_credits: Mutex::new(HashMap::new()),
             credit_notify: Notify::new(),
+            desired_drag_edge: Mutex::new(None),
+            drag_edge_notify: Notify::new(),
         }
     }
 
@@ -364,6 +368,20 @@ impl CollabConn {
         self.outbound_tx
             .try_send(IpcFrame::Control(ControlMessage::CollabMessage { message }))
             .map_err(|_| closed_err())
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn set_drag_edge(
+        &self,
+        edge: Option<(crate::desktop_input::Point, crate::desktop_input::Point)>,
+    ) {
+        if self.is_open() {
+            *self.shared.desired_drag_edge.lock().unwrap() = Some(match edge {
+                Some((cursor, delta)) => CollabControl::DragArmEdge { cursor, delta },
+                None => CollabControl::DragClearEdge,
+            });
+            self.shared.drag_edge_notify.notify_one();
+        }
     }
 
     /// Reliable non-blocking enqueue for RPC replies and lifecycle cleanup
@@ -770,6 +788,11 @@ impl OutgoingCollabStream {
     pub async fn finish_err(self, error: impl Into<String>) -> Result<(), IpcError> {
         self.finish(Some(error.into())).await
     }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn reject(mut self, error: String) {
+        self.terminal_error = Some(error);
+    }
 }
 
 impl Drop for OutgoingCollabStream {
@@ -808,6 +831,12 @@ where
             _ = shared.credit_notify.notified() => match shared.take_credit() {
                 Some(message) => IpcFrame::Control(ControlMessage::CollabMessage { message }),
                 None => continue,
+            },
+            _ = shared.drag_edge_notify.notified() => {
+                let Some(message) = shared.desired_drag_edge.lock().unwrap().take() else {
+                    continue;
+                };
+                IpcFrame::Control(ControlMessage::CollabMessage { message })
             },
         };
         let res = write_frame_with_timeout(&mut writer, &frame, WRITE_TIMEOUT).await;
@@ -1038,7 +1067,8 @@ pub trait CollabSubsystemHandler: Send + Sync {
         &[]
     }
 
-    /// Invoked immediately when a new Conn #3 generation attaches.
+    /// Invoked when a new Conn #3 generation attaches. Clipboard handlers
+    /// also receive the same attachment when backend readiness changes.
     fn on_attach(&self, attachment: &CollabAttachment);
     /// Invoked immediately when `bridge_id` detaches (generation-fenced).
     fn on_detach(&self, bridge_id: u64, reason: &str);
@@ -1055,7 +1085,12 @@ pub trait CollabSubsystemHandler: Send + Sync {
 struct ActiveCollabBridge {
     attachment: CollabAttachment,
     cancel: CancellationToken,
-    clipboard_snapshot: Option<CollabControl>,
+    clipboard: ClipboardBackendState,
+}
+
+enum ClipboardBackendState {
+    Unavailable,
+    Ready(CollabControl),
 }
 
 #[derive(Default)]
@@ -1114,7 +1149,12 @@ impl CollabHub {
             .active
             .as_ref()
             .filter(|active| active.attachment.bridge_id == bridge_id)
-            .and_then(|active| active.clipboard_snapshot.clone())
+            .and_then(|active| match &active.clipboard {
+                ClipboardBackendState::Ready(snapshot) if active.attachment.conn.is_open() => {
+                    Some(snapshot.clone())
+                }
+                _ => None,
+            })
     }
 
     pub(crate) fn unregister_handler(&self, handler: &dyn CollabSubsystemHandler) {
@@ -1127,12 +1167,15 @@ impl CollabHub {
     }
 
     fn dispatch_control(&self, conn: &Arc<CollabConn>, message: &CollabControl) -> bool {
-        let clipboard_snapshot = matches!(message, CollabControl::ClipboardSnapshot { .. });
+        let clipboard_state = matches!(
+            message,
+            CollabControl::ClipboardSnapshot { .. } | CollabControl::ClipboardUnavailable
+        );
         // Replay and live delivery of the clipboard baseline must be ordered
         // when a host is registered after enabling clipboard on an open Conn #3.
         let _lifecycle =
-            clipboard_snapshot.then(|| self.lifecycle.lock().unwrap_or_else(|e| e.into_inner()));
-        let handlers = {
+            clipboard_state.then(|| self.lifecycle.lock().unwrap_or_else(|e| e.into_inner()));
+        let (handlers, readiness_changed) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(active) = state.active.as_mut() else {
                 return false;
@@ -1140,7 +1183,8 @@ impl CollabHub {
             if active.attachment.bridge_id != conn.bridge_id() {
                 return false;
             }
-            if clipboard_snapshot {
+            let mut readiness_changed = None;
+            if clipboard_state {
                 if !conn
                     .capabilities()
                     .iter()
@@ -1148,14 +1192,37 @@ impl CollabHub {
                 {
                     return false;
                 }
-                active.clipboard_snapshot = Some(message.clone());
+                let was_ready = matches!(&active.clipboard, ClipboardBackendState::Ready(_));
+                let ready = matches!(message, CollabControl::ClipboardSnapshot { .. });
+                active.clipboard = if ready {
+                    ClipboardBackendState::Ready(message.clone())
+                } else {
+                    ClipboardBackendState::Unavailable
+                };
+                if was_ready != ready {
+                    readiness_changed = Some(active.attachment.clone());
+                }
             }
-            state.handlers.clone()
+            (state.handlers.clone(), readiness_changed)
         };
+        if clipboard_state {
+            for handler in handlers {
+                if handler.capabilities().contains(&CAP_CLIPBOARD_V1) {
+                    handler
+                        .clone()
+                        .handle_message(conn.bridge_id(), conn, message);
+                    // Refresh clipboard capability observers (including when
+                    // the relay is disabled). Do not reattach the drag host.
+                    if let Some(attachment) = &readiness_changed {
+                        handler.on_attach(attachment);
+                    }
+                }
+            }
+            return true;
+        }
         handlers
             .into_iter()
             .any(|handler| handler.handle_message(conn.bridge_id(), conn, message))
-            || clipboard_snapshot
     }
 
     /// Returns the currently attached Conn #3 bridge, if any.
@@ -1167,6 +1234,20 @@ impl CollabHub {
             .as_ref()
             .filter(|a| a.attachment.conn.is_open())
             .map(|a| a.attachment.clone())
+    }
+
+    /// True only when the active attachment negotiated clipboard and its STA
+    /// supplied a baseline. Drag can remain attached while clipboard retries.
+    pub fn clipboard_ready(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .is_some_and(|active| {
+                active.attachment.conn.is_open()
+                    && matches!(&active.clipboard, ClipboardBackendState::Ready(_))
+            })
     }
 
     /// Subscribes to attach/detach updates.
@@ -1187,7 +1268,7 @@ impl CollabHub {
             let prev = state.active.replace(ActiveCollabBridge {
                 attachment: attachment.clone(),
                 cancel,
-                clipboard_snapshot: None,
+                clipboard: ClipboardBackendState::Unavailable,
             });
             let handlers = state.handlers.clone();
             self.attachment_tx.send_replace(Some(attachment.clone()));
@@ -1310,7 +1391,10 @@ impl CollabHub {
             }
         };
 
-        let bridge_id = self.next_bridge_id.fetch_add(1, Ordering::AcqRel);
+        let bridge_id = self
+            .next_bridge_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("Conn #3 bridge generations exhausted");
         let negotiated_caps = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             capabilities
@@ -1706,51 +1790,63 @@ pub async fn run_windows_companion_collab_session(
     let (client, drag) = start_companion_drag(client, WindowsCompanionDragBackend::start).await?;
     let conn = client.conn();
     let bridge_id = conn.bridge_id();
-    let mut forwarders = Vec::new();
-    let clipboard = if conn
+    let clipboard_negotiated = conn
         .capabilities()
         .iter()
-        .any(|cap| cap == CAP_CLIPBOARD_V1)
-    {
-        match RelayHostCompanionBackend::start() {
-            Ok((backend, snapshots)) => {
-                let runner = CompanionClipboardRunner::new(conn.clone(), backend.clone());
-                forwarders.push(runner.spawn_snapshot_forwarder(snapshots));
-                Some((runner, backend))
-            }
-            Err(error) => {
-                warn!(bridge_id, subsystem = "clipboard", %error, "Conn #3 companion backend unavailable");
-                None
-            }
-        }
-    } else {
-        None
-    };
+        .any(|cap| cap == CAP_CLIPBOARD_V1);
+    let mut clipboard = None;
+    let mut clipboard_start = tokio::task::JoinSet::new();
+    let mut retry_clipboard = tokio::time::interval(Duration::from_secs(2));
+    retry_clipboard.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let drag = drag.map(|backend| {
         let events = backend.events();
         let runner = CompanionDragRunner::new(conn.clone(), backend);
-        forwarders.push(runner.spawn_capture_forwarder(events));
-        runner
+        let forwarder = runner.spawn_capture_forwarder(events);
+        (runner, forwarder)
     });
 
-    let result = if clipboard.is_none() && drag.is_none() && !session.is_cancelled() {
+    let result = if !clipboard_negotiated && drag.is_none() && !session.is_cancelled() {
         Err(std::io::Error::other("no Conn #3 companion backend available").into())
     } else {
         loop {
             let control = tokio::select! {
                 biased;
                 _ = session.cancelled() => break,
+                _ = retry_clipboard.tick(), if clipboard_negotiated && clipboard.is_none() && clipboard_start.is_empty() => {
+                    // STA initialization waits for a Win32 thread. Keep reading
+                    // drag controls while it starts or the clipboard is busy.
+                    clipboard_start.spawn_blocking(RelayHostCompanionBackend::start);
+                    continue;
+                }
+                attempt = clipboard_start.join_next(), if !clipboard_start.is_empty() => {
+                    match attempt.expect("clipboard startup in flight") {
+                        Ok(Ok((backend, snapshots))) => {
+                            let runner = CompanionClipboardRunner::new(conn.clone(), backend.clone());
+                            let forwarder = runner.spawn_snapshot_forwarder(snapshots);
+                            clipboard = Some((runner, backend, forwarder));
+                        }
+                        Ok(Err(error)) => {
+                            // Unavailable is already the attachment's state.
+                            // A retry must not block drag dispatch to report it again.
+                            debug!(bridge_id, %error, "Conn #3 clipboard STA unavailable; retrying");
+                        }
+                        Err(error) => {
+                            warn!(bridge_id, %error, "Conn #3 clipboard STA startup task failed");
+                        }
+                    }
+                    continue;
+                }
                 control = inbox.recv() => match control {
                     Some(control) => control,
                     None => break,
                 },
             };
-            if let Some((runner, _)) = &clipboard
+            if let Some((runner, _, _)) = &clipboard
                 && runner.handle_control(control.clone()).await
             {
                 continue;
             }
-            if let Some(runner) = &drag
+            if let Some((runner, _)) = &drag
                 && runner.handle_control(control.clone()).await
             {
                 continue;
@@ -1765,14 +1861,13 @@ pub async fn run_windows_companion_collab_session(
     };
 
     session.cancel();
-    if let Some((runner, backend)) = clipboard {
+    if let Some((runner, forwarder)) = drag {
+        runner.cancel_all();
+        let _ = forwarder.await;
+    }
+    if let Some((runner, backend, forwarder)) = clipboard {
         backend.shutdown();
         runner.clear_pinned();
-    }
-    if let Some(runner) = drag {
-        runner.cancel_all();
-    }
-    for forwarder in forwarders {
         let _ = forwarder.await;
     }
     client.close("companion_collab_stopped").await;
@@ -1924,17 +2019,65 @@ mod tests {
         };
         let old = create_host();
         assert!(old.is_available());
-        assert_eq!(old.observed().revision.0, 3);
+        assert!(old.still_current(old.observed().revision));
+        assert_eq!(
+            old.observed().formats,
+            [crate::clipboard::Format::PlainUtf8]
+        );
+        let old_revision = old.observed().revision;
         old.close().await;
         assert!(!old.is_available());
         assert!(hub.dispatch_control(&conn, &snapshot(4)));
         let new = create_host();
         assert!(new.is_available());
-        assert_eq!(new.observed().revision.0, 4);
+        assert_ne!(new.observed().revision, old_revision);
+        assert!(!new.still_current(old_revision));
         assert!(hub.detach(conn.bridge_id(), "test"));
         assert!(!new.is_available());
         assert!(new.observed().formats.is_empty());
         new.close().await;
+    }
+
+    #[tokio::test]
+    async fn saturated_outbound_queue_does_not_drop_the_latest_drag_edge() {
+        let (conn, outbound) = test_conn(1);
+        conn.outbound_tx
+            .try_send(IpcFrame::Control(ControlMessage::Ping { seq: 1 }))
+            .unwrap();
+        let cursor = crate::desktop_input::Point::new(1, 2);
+        let delta = crate::desktop_input::Point::new(1, 0);
+        conn.set_drag_edge(Some((cursor, delta)));
+        conn.set_drag_edge(None);
+        assert!(conn.is_open());
+
+        let (writer, mut reader) = tokio::io::duplex(8192);
+        let task = tokio::spawn(run_writer_loop(
+            writer,
+            outbound,
+            conn.shared.clone(),
+            conn.cancel.clone(),
+        ));
+        let mut frames = FrameReader::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut saw_clear = false;
+            let mut saw_ping = false;
+            for _ in 0..2 {
+                match frames.read_control(&mut reader).await.unwrap() {
+                    ControlMessage::Ping { seq: 1 } => saw_ping = true,
+                    ControlMessage::CollabMessage {
+                        message: CollabControl::DragClearEdge,
+                    } => {
+                        saw_clear = true;
+                    }
+                    other => panic!("unexpected outbound frame: {other:?}"),
+                }
+            }
+            assert!(saw_clear && saw_ping);
+        })
+        .await
+        .unwrap();
+        conn.cancel.cancel();
+        task.await.unwrap().unwrap();
     }
 
     #[test]

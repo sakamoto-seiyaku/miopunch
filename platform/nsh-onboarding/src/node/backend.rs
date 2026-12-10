@@ -220,6 +220,29 @@ impl NodeBackend<'_> {
 
 #[cfg(any(windows, test))]
 impl NodeBackend<'_> {
+    async fn files_access(&self, peer: String, allowed: bool) -> Result<(), ClientError> {
+        match self {
+            Self::Standalone(client) => {
+                let mut policy = files_policy(&client.service_status().await?)?;
+                let peer = peer.parse()?;
+                if allowed {
+                    policy.rule.denied.remove(&peer);
+                    policy.rule.allowed.insert(peer);
+                } else {
+                    policy.rule.allowed.remove(&peer);
+                    policy.rule.denied.insert(peer);
+                }
+                client
+                    .set_service_rule(policy.provider, Service::Files, policy.revision, policy.rule)
+                    .await?;
+                Ok(())
+            }
+            Self::Service(control) => {
+                rpc_ok(*control, UserControlRequest::SetFilesAccess { peer, allowed }).await
+            }
+        }
+    }
+
     pub(crate) async fn desktop_input(
         &self,
         action: crate::desktop_input::Action,
@@ -387,16 +410,25 @@ pub(crate) struct ClipboardSnapshot {
     pub(crate) peers: Vec<(String, bool)>,
 }
 
-fn clipboard_policy(status: &Value) -> Result<RuleStatus, ClientError> {
+fn local_service_policy(
+    status: &Value,
+    name: &str,
+    missing: &'static str,
+) -> Result<RuleStatus, ClientError> {
     let service = status["services"]
         .as_array()
-        .and_then(|services| {
-            services
-                .iter()
-                .find(|entry| entry["service"] == "clipboard")
-        })
-        .ok_or("找不到本机的剪贴板权限")?;
+        .and_then(|services| services.iter().find(|entry| entry["service"] == name))
+        .ok_or(missing)?;
     Ok(serde_json::from_value(service["policy"].clone())?)
+}
+
+fn clipboard_policy(status: &Value) -> Result<RuleStatus, ClientError> {
+    local_service_policy(status, "clipboard", "找不到本机的剪贴板权限")
+}
+
+#[cfg(any(windows, test))]
+fn files_policy(status: &Value) -> Result<RuleStatus, ClientError> {
+    local_service_policy(status, "files", "找不到本机的文件接收权限")
 }
 
 fn clipboard_snapshot(
@@ -631,6 +663,7 @@ impl FileController {
                     error
                 }
             }),
+            Action::Access(peer, allowed) => host.files_access(peer, allowed).await,
             Action::SetReceiveFolder(folder) => match host {
                 NodeBackend::Standalone(client) => {
                     client.set_file_receive_folder(folder).await.map(|_| ())
@@ -755,7 +788,25 @@ impl FileController {
         Ok(())
     }
 
-    async fn read(&mut self, client: &NativeClient) -> shares::Snapshot {
+    async fn read(&mut self, client: &NativeClient, devices: &[Device]) -> shares::Snapshot {
+        let allowed_peers = client
+            .service_status()
+            .await
+            .ok()
+            .and_then(|status| files_policy(&status).ok())
+            .map_or_else(Vec::new, |policy| {
+                devices
+                    .iter()
+                    .filter(|device| {
+                        !device.own
+                            && device
+                                .id
+                                .parse()
+                                .is_ok_and(|key| policy.rule.allows_member(key))
+                    })
+                    .map(|device| device.id.clone())
+                    .collect()
+            });
         let inventory = shares::Inventory {
             targets: client
                 .file_targets()
@@ -765,6 +816,7 @@ impl FileController {
                 .map(|peer| peer.to_string())
                 .collect(),
             receiving: client.files_enabled(),
+            allowed_peers,
             receive_folder: Some(
                 client
                     .file_receive_folder()
@@ -791,6 +843,7 @@ impl From<miocube_types::host_ipc::ServiceFilesSnapshot> for shares::Inventory {
         Self {
             targets: dto.targets,
             receiving: dto.receiving,
+            allowed_peers: dto.allowed_peers,
             receive_folder: dto
                 .receive_folder
                 .map(|result| result.map(|(folder, path)| (folder.into(), path))),
@@ -2411,7 +2464,7 @@ impl Controller {
         let holds_genesis = self.path.join("genesis.credential").is_file();
         #[cfg(any(windows, test))]
         let mut files = if stage == Stage::Ready {
-            self.shares.read(&client).await
+            self.shares.read(&client, &devices).await
         } else {
             Default::default()
         };
@@ -2799,30 +2852,38 @@ mod tests {
         service_policy::ServiceRule, windows_service::user_bridge::VerifyingKey,
     };
 
-    #[test]
-    fn file_receive_actions_use_host_control_and_surface_host_errors() {
+    #[tokio::test]
+    async fn file_receive_actions_use_host_control_and_surface_host_errors() {
         use miocube_types::host_ipc::{
             HostControl, HostControlCall, UserControlRequest, UserControlResponse,
         };
 
         #[derive(Default)]
-        struct FakeHost(std::sync::Mutex<Vec<bool>>);
+        struct FakeHost {
+            enabled: Mutex<Vec<bool>>,
+            access: Mutex<Vec<(String, bool)>>,
+        }
 
         impl HostControl for FakeHost {
             fn call(&self, request: UserControlRequest) -> HostControlCall<'_> {
-                let UserControlRequest::SetFilesEnabled { enabled } = request else {
-                    panic!("unexpected host request: {request:?}");
-                };
-                self.0.lock().unwrap().push(enabled);
-                Box::pin(async move {
-                    Ok(if enabled {
-                        UserControlResponse::Error {
-                            message: "folder unavailable".into(),
+                let response = match request {
+                    UserControlRequest::SetFilesEnabled { enabled } => {
+                        self.enabled.lock().unwrap().push(enabled);
+                        if enabled {
+                            UserControlResponse::Error {
+                                message: "folder unavailable".into(),
+                            }
+                        } else {
+                            UserControlResponse::Ok
                         }
-                    } else {
+                    }
+                    UserControlRequest::SetFilesAccess { peer, allowed } => {
+                        self.access.lock().unwrap().push((peer, allowed));
                         UserControlResponse::Ok
-                    })
-                })
+                    }
+                    other => panic!("unexpected host request: {other:?}"),
+                };
+                Box::pin(async move { Ok(response) })
             }
 
             fn try_force_release_desktop_input(&self) -> bool {
@@ -2831,22 +2892,42 @@ mod tests {
         }
 
         let host = FakeHost::default();
+        let host_control = NodeBackend::Service(&host);
         let mut controller = FileController::default();
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let error = controller
-                    .perform(&NodeBackend::Service(&host), shares::Action::Receive(true))
-                    .await
-                    .unwrap_err();
-                assert_eq!(error.to_string(), "无法开启文件接收：folder unavailable");
-                controller
-                    .perform(&NodeBackend::Service(&host), shares::Action::Receive(false))
-                    .await
-                    .unwrap();
-            });
-        assert_eq!(*host.0.lock().unwrap(), [true, false]);
+        let error = controller
+            .perform(&host_control, shares::Action::Receive(true))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "无法开启文件接收：folder unavailable");
+        controller
+            .perform(&host_control, shares::Action::Receive(false))
+            .await
+            .unwrap();
+        for allowed in [true, false] {
+            controller
+                .perform(&host_control, shares::Action::Access("peer".into(), allowed))
+                .await
+                .unwrap();
+        }
+        assert_eq!(*host.enabled.lock().unwrap(), [true, false]);
+        assert_eq!(
+            *host.access.lock().unwrap(),
+            [("peer".to_owned(), true), ("peer".to_owned(), false)],
+        );
+    }
+
+    #[test]
+    fn service_file_snapshot_keeps_peer_access_when_receiving_is_off() {
+        let dto = miocube_types::host_ipc::ServiceFilesSnapshot {
+            targets: Vec::new(),
+            receiving: false,
+            allowed_peers: vec!["peer".into()],
+            receive_folder: None,
+            shares: Vec::new(),
+            tasks: Vec::new(),
+        };
+        let files = FileController::default().snapshot(dto.into());
+        assert_eq!(files.allowed_peers, vec!["peer".to_owned()]);
     }
 
     #[test]

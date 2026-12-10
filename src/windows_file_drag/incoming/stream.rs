@@ -1,4 +1,4 @@
-use super::{ApartmentLifetime, STAGE_WAIT_TIMEOUT, SaveDrop};
+use super::{ApartmentLifetime, STAGE_INACTIVITY_TIMEOUT, SaveDrop, data::Extraction};
 use crate::{
     native_client::ClientError,
     native_file_transfer::tree_fs,
@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Condvar, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
+use tokio_util::sync::CancellationToken;
 use windows::{
     Win32::{
         Foundation::{
@@ -33,18 +34,53 @@ use windows::{
 };
 
 const STAGE_WAIT_SLICE: Duration = Duration::from_millis(25);
+const STAGE_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+struct StagingStatus {
+    outcome: Option<bool>,
+    bytes: u64,
+    last_progress: Instant,
+}
+
+impl StagingStatus {
+    fn new(outcome: Option<bool>) -> Self {
+        Self {
+            outcome,
+            bytes: 0,
+            last_progress: Instant::now(),
+        }
+    }
+
+    fn remaining(&self, now: Instant, timeout: Duration) -> Duration {
+        timeout.saturating_sub(now.saturating_duration_since(self.last_progress))
+    }
+
+    fn observe(&mut self, bytes: u64, now: Instant) -> bool {
+        // A resumed writer may truncate back to a checkpoint. Start measuring
+        // new bytes from there immediately, not from its previous high-water mark.
+        let advanced = bytes > self.bytes;
+        self.bytes = bytes;
+        if advanced {
+            self.last_progress = now;
+        }
+        advanced
+    }
+}
 
 pub(super) struct StagedSelection {
     directory: PathBuf,
-    result: Mutex<Option<bool>>,
+    status: Mutex<StagingStatus>,
     ready: Condvar,
-    _lifetime: Arc<ApartmentLifetime>,
+    cancel: CancellationToken,
+    lifetime: Arc<ApartmentLifetime>,
 }
 
 impl StagedSelection {
     pub(super) fn receive(
         save: SaveDrop,
         lifetime: Arc<ApartmentLifetime>,
+        cancel: CancellationToken,
+        extraction: Arc<Extraction>,
         executor: &tokio::runtime::Handle,
     ) -> std::result::Result<Arc<Self>, ClientError> {
         let directory = std::env::temp_dir().join(format!(
@@ -55,20 +91,50 @@ impl StagedSelection {
         lifetime.note_activity();
         let staged = Arc::new(Self {
             directory,
-            result: Mutex::new(None),
+            status: Mutex::new(StagingStatus::new(None)),
             ready: Condvar::new(),
-            _lifetime: lifetime,
+            cancel,
+            lifetime,
         });
-        let result = save(staged.directory.clone())?;
-        let running = StagingCompletion(staged.clone());
+        let mut result = save(staged.directory.clone())?;
+        let running = StagingCompletion {
+            staged: staged.clone(),
+            extraction,
+        };
         executor.spawn(async move {
-            running.complete(matches!(result.await, Ok(Ok(()))));
+            let staged = &running.staged;
+            let _io = staged.lifetime.begin_io();
+            let mut probe = tokio::time::interval(STAGE_PROGRESS_INTERVAL);
+            let saved = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut result => break matches!(result, Ok(Ok(()))),
+                    _ = staged.cancel.cancelled() => break false,
+                    _ = probe.tick() => {
+                        if staged.lifetime.stopping.load(Ordering::Acquire) {
+                            break false;
+                        }
+                        let directory = staged.directory.clone();
+                        let bytes = tokio::task::spawn_blocking(move || staged_bytes(&directory)).await;
+                        let mut status = staged.status.lock().unwrap();
+                        let now = Instant::now();
+                        if let Ok(Some(bytes)) = bytes && status.observe(bytes, now) {
+                            staged.lifetime.note_activity();
+                            staged.ready.notify_all();
+                        }
+                        if status.remaining(now, STAGE_INACTIVITY_TIMEOUT).is_zero() {
+                            break false;
+                        }
+                    }
+                }
+            };
+            running.complete(saved);
         });
         Ok(staged)
     }
 
     pub(super) fn stream(self: &Arc<Self>, name: &str, size: u64) -> IStream {
-        self._lifetime.note_activity();
+        self.lifetime.note_activity();
         FileStream {
             cursor: Mutex::new(FileCursor::default()),
             staged: self.clone(),
@@ -78,37 +144,60 @@ impl StagedSelection {
         .into()
     }
 
-    fn wait_for_staging(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let on_sta = self._lifetime.thread_id != 0
-            && unsafe { GetCurrentThreadId() } == self._lifetime.thread_id;
+    fn open(&self, name: &str, size: u64) -> Result<File> {
+        self.open_with_timeout(name, size, STAGE_INACTIVITY_TIMEOUT)
+    }
+
+    fn open_with_timeout(&self, name: &str, size: u64, timeout: Duration) -> Result<File> {
+        let parts = safe_staged_components(name)?;
+        let _io = self.lifetime.begin_io();
+        let on_sta = self.lifetime.thread_id != 0
+            && unsafe { GetCurrentThreadId() } == self.lifetime.thread_id;
         loop {
+            let status = self.status.lock().unwrap();
+            let outcome = status.outcome;
+            if outcome == Some(false)
+                || (outcome.is_none() && self.cancel.is_cancelled())
+                || self.lifetime.stopping.load(Ordering::Acquire)
             {
-                let guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(saved) = *guard {
-                    return saved;
-                }
-                if self._lifetime.stopping.load(Ordering::Acquire) {
-                    return false;
-                }
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    return false;
-                };
-                let (next_guard, _) = self
-                    .ready
-                    .wait_timeout(guard, remaining.min(STAGE_WAIT_SLICE))
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(saved) = *next_guard {
-                    return saved;
-                }
+                return Err(STG_E_READFAULT.into());
             }
+            // Files publishes a root only after verifying it. A flat file
+            // can be read immediately; a nested file waits for its tree's
+            // atomic publication, never an unpublished .partial path.
+            if let Some(file) = find_staged_file(&self.directory, &parts)? {
+                if file.metadata().map_err(read_error)?.len() != size {
+                    return Err(STG_E_READFAULT.into());
+                }
+                return Ok(file);
+            }
+            if outcome == Some(true) {
+                return Err(STG_E_READFAULT.into());
+            }
+            let remaining = status.remaining(Instant::now(), timeout);
+            if remaining.is_zero() {
+                drop(status);
+                self.cancel.cancel();
+                return Err(STG_E_READFAULT.into());
+            }
+            drop(
+                self.ready
+                    .wait_timeout(status, remaining.min(STAGE_WAIT_SLICE))
+                    .unwrap(),
+            );
             if on_sta {
+                // Do not drain an unbounded queue before checking cancellation
+                // again. No stream cursor or staging state is borrowed here.
                 let mut message = MSG::default();
                 unsafe {
-                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    for _ in 0..32 {
+                        if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                            break;
+                        }
                         if message.message == WM_QUIT {
-                            self._lifetime.stopping.store(true, Ordering::Release);
-                            return false;
+                            self.lifetime.stopping.store(true, Ordering::Release);
+                            self.cancel.cancel();
+                            return Err(STG_E_READFAULT.into());
                         }
                         let _ = TranslateMessage(&message);
                         DispatchMessageW(&message);
@@ -117,20 +206,30 @@ impl StagedSelection {
             }
         }
     }
+}
 
-    fn open(&self, name: &str) -> Result<File> {
-        self.open_with_timeout(name, STAGE_WAIT_TIMEOUT)
-    }
-
-    fn open_with_timeout(&self, name: &str, timeout: Duration) -> Result<File> {
-        let parts = safe_staged_components(name)?;
-        self._lifetime.note_activity();
-        if !self.wait_for_staging(timeout) {
-            return Err(STG_E_READFAULT.into());
+// Probe the private Files staging directory for byte progress, including
+// partial trees. Only the separately validated final paths are ever read by OLE.
+fn staged_bytes(directory: &Path) -> Option<u64> {
+    let mut pending = vec![open_staged_root(directory).ok()?];
+    let mut bytes = 0u64;
+    while let Some(dir) = pending.pop() {
+        for name in tree_fs::names(&dir).ok()? {
+            let file = match tree_fs::open_child(&dir, &name) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(_) => continue,
+            };
+            let metadata = file.metadata().ok()?;
+            check_staged_object(&metadata).ok()?;
+            if metadata.is_dir() {
+                pending.push(file);
+            } else if metadata.is_file() {
+                bytes = bytes.saturating_add(metadata.len());
+            }
         }
-        let _io = self._lifetime.begin_io();
-        open_staged_file(&self.directory, &parts)
     }
+    Some(bytes)
 }
 
 fn safe_staged_components(name: &str) -> Result<Vec<&str>> {
@@ -195,47 +294,66 @@ fn open_staged_root(root: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn open_staged_file(root: &Path, parts: &[&str]) -> Result<File> {
+fn find_staged_file(root: &Path, parts: &[&str]) -> Result<Option<File>> {
     let Some((leaf, dirs)) = parts.split_last() else {
         return Err(STG_E_ACCESSDENIED.into());
     };
+    let child = |parent: &File, name: &str| match tree_fs::open_child(parent, name) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(read_error(error)),
+    };
     let mut handle = open_staged_root(root)?;
     for dir in dirs {
-        handle = tree_fs::open_child(&handle, dir).map_err(read_error)?;
-        let metadata = handle.metadata().map_err(read_error)?;
+        let Some(next) = child(&handle, dir)? else {
+            return Ok(None);
+        };
+        let metadata = next.metadata().map_err(read_error)?;
         check_staged_object(&metadata)?;
         if !metadata.is_dir() {
             return Err(STG_E_READFAULT.into());
         }
+        handle = next;
     }
-    let file = tree_fs::open_child(&handle, leaf).map_err(read_error)?;
+    let Some(file) = child(&handle, leaf)? else {
+        return Ok(None);
+    };
     let metadata = file.metadata().map_err(read_error)?;
     check_staged_object(&metadata)?;
     if !metadata.is_file() {
         return Err(STG_E_READFAULT.into());
     }
-    Ok(file)
+    Ok(Some(file))
+}
+
+#[cfg(test)]
+fn open_staged_file(root: &Path, parts: &[&str]) -> Result<File> {
+    find_staged_file(root, parts)?.ok_or_else(|| STG_E_READFAULT.into())
 }
 
 // Release synchronous COM readers even if runtime shutdown drops the job.
-struct StagingCompletion(Arc<StagedSelection>);
+struct StagingCompletion {
+    staged: Arc<StagedSelection>,
+    extraction: Arc<Extraction>,
+}
 
 impl StagingCompletion {
-    fn complete(self, saved: bool) {
-        *self.0.result.lock().unwrap() = Some(saved);
-        self.0._lifetime.note_activity();
-        self.0.ready.notify_all();
+    fn complete(&self, saved: bool) {
+        let mut status = self.staged.status.lock().unwrap();
+        if status.outcome.is_some() {
+            return;
+        }
+        status.outcome = Some(saved);
+        drop(status);
+        self.staged.lifetime.note_activity();
+        self.staged.ready.notify_all();
+        self.extraction.staging_finished(saved);
     }
 }
 
 impl Drop for StagingCompletion {
     fn drop(&mut self) {
-        let mut result = self.0.result.lock().unwrap();
-        if result.is_none() {
-            *result = Some(false);
-            self.0._lifetime.note_activity();
-            self.0.ready.notify_all();
-        }
+        self.complete(false);
     }
 }
 
@@ -280,7 +398,7 @@ impl ISequentialStream_Impl for FileStream_Impl {
         if needs_open {
             // Wait for staging without holding `cursor` so STA pumping cannot
             // deadlock on a reentrant IStream call.
-            let opened = match self.staged.open(&self.name) {
+            let opened = match self.staged.open(&self.name, self.size) {
                 Ok(file) => file,
                 Err(error) => return error.code(),
             };
@@ -289,7 +407,7 @@ impl ISequentialStream_Impl for FileStream_Impl {
                 cursor.file = Some(opened);
             }
         }
-        let _io = self.staged._lifetime.begin_io();
+        let _io = self.staged.lifetime.begin_io();
         let mut cursor = self.cursor.lock().unwrap();
         let cursor = &mut *cursor;
         // Opening an empty file still verifies that staging succeeded.
@@ -307,16 +425,21 @@ impl ISequentialStream_Impl for FileStream_Impl {
         // Read into initialized Rust storage before copying to that buffer.
         let mut chunk = [0u8; 64 * 1024];
         let mut total = 0;
-        while total < count {
-            let limit = (count - total).min(chunk.len() as u32) as usize;
+        let readable = (self.size - position).min(u64::from(count)) as u32;
+        while total < readable {
+            let limit = (readable - total).min(chunk.len() as u32) as usize;
             match file.read(&mut chunk[..limit]) {
-                Ok(0) => break,
+                Ok(0) => {
+                    cursor.position += u64::from(total);
+                    unsafe { write_if_present(read, total) };
+                    return STG_E_READFAULT;
+                }
                 Ok(length) => {
                     unsafe {
                         copy_chunk(&chunk[..length], buffer, total as usize);
                     }
                     total += length as u32;
-                    self.staged._lifetime.note_activity();
+                    self.staged.lifetime.note_activity();
                 }
                 Err(_) => {
                     cursor.position += u64::from(total);
@@ -338,7 +461,7 @@ impl ISequentialStream_Impl for FileStream_Impl {
 
 impl IStream_Impl for FileStream_Impl {
     fn Seek(&self, offset: i64, origin: STREAM_SEEK, position: *mut u64) -> Result<()> {
-        self.staged._lifetime.note_activity();
+        self.staged.lifetime.note_activity();
         let mut cursor = self.cursor.lock().unwrap();
         let at = match origin {
             STREAM_SEEK_SET => u64::try_from(offset).ok(),
@@ -421,6 +544,65 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
+    fn inactivity_deadline_tracks_bytes_instead_of_selection_age() {
+        let start = Instant::now();
+        let mut status = StagingStatus {
+            last_progress: start,
+            ..StagingStatus::new(None)
+        };
+        let inactivity = Duration::from_secs(120);
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert!(status.observe(1024, at(115)));
+        assert_eq!(
+            status.remaining(at(150), inactivity),
+            Duration::from_secs(85)
+        );
+        assert!(!status.observe(512, at(151)), "a rewind is not progress");
+        assert!(
+            status.observe(768, at(160)),
+            "new bytes after resuming count immediately"
+        );
+        assert!(
+            !status.observe(768, at(220)),
+            "a stationary partial cannot renew the deadline"
+        );
+        assert!(status.remaining(at(280), inactivity).is_zero());
+    }
+
+    #[test]
+    fn verified_file_is_readable_while_the_rest_of_selection_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("staged");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(".miopunch-example.partial"), b"unpublished").unwrap();
+        fs::write(root.join("ready.txt"), b"ready").unwrap();
+        assert_eq!(staged_bytes(&root), Some(16));
+        let staged = StagedSelection {
+            directory: root,
+            status: Mutex::new(StagingStatus::new(None)),
+            ready: Condvar::new(),
+            cancel: CancellationToken::new(),
+            lifetime: Arc::new(ApartmentLifetime {
+                thread_id: 0,
+                stopping: Arc::new(AtomicBool::new(false)),
+            }),
+        };
+        let mut contents = String::new();
+        staged
+            .open("ready.txt", 5)
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
+        assert_eq!(contents, "ready");
+        assert!(staged.status.lock().unwrap().outcome.is_none());
+        staged.cancel.cancel();
+        assert_eq!(
+            staged.open("pending.txt", 11).unwrap_err().code(),
+            STG_E_READFAULT
+        );
+    }
+
+    #[test]
     fn staged_open_bounds_wait_and_rejects_path_escape() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("staged");
@@ -437,9 +619,10 @@ mod tests {
         let stopping = Arc::new(AtomicBool::new(false));
         let staged = StagedSelection {
             directory: root,
-            result: Mutex::new(None),
+            status: Mutex::new(StagingStatus::new(None)),
             ready: Condvar::new(),
-            _lifetime: Arc::new(ApartmentLifetime {
+            cancel: CancellationToken::new(),
+            lifetime: Arc::new(ApartmentLifetime {
                 thread_id: 0,
                 stopping: stopping.clone(),
             }),
@@ -448,7 +631,7 @@ mod tests {
         // Timeout returns STG_E_READFAULT instead of blocking indefinitely.
         assert_eq!(
             staged
-                .open_with_timeout("ok.txt", Duration::from_millis(20))
+                .open_with_timeout("ok.txt", 0, Duration::from_millis(20))
                 .unwrap_err()
                 .code(),
             STG_E_READFAULT
@@ -459,7 +642,7 @@ mod tests {
         let started = Instant::now();
         assert_eq!(
             staged
-                .open_with_timeout("ok.txt", Duration::from_secs(10))
+                .open_with_timeout("ok.txt", 0, Duration::from_secs(10))
                 .unwrap_err()
                 .code(),
             STG_E_READFAULT
@@ -478,9 +661,10 @@ mod tests {
 
         let staged = Arc::new(StagedSelection {
             directory: root.clone(),
-            result: Mutex::new(Some(true)),
+            status: Mutex::new(StagingStatus::new(Some(true))),
             ready: Condvar::new(),
-            _lifetime: Arc::new(ApartmentLifetime {
+            cancel: CancellationToken::new(),
+            lifetime: Arc::new(ApartmentLifetime {
                 thread_id: 0,
                 stopping: Arc::new(AtomicBool::new(false)),
             }),
@@ -551,9 +735,10 @@ mod tests {
 
         let staged = Arc::new(StagedSelection {
             directory: root,
-            result: Mutex::new(Some(true)),
+            status: Mutex::new(StagingStatus::new(Some(true))),
             ready: Condvar::new(),
-            _lifetime: Arc::new(ApartmentLifetime {
+            cancel: CancellationToken::new(),
+            lifetime: Arc::new(ApartmentLifetime {
                 thread_id: tid,
                 stopping: stopping.clone(),
             }),

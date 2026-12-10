@@ -453,6 +453,7 @@ impl Window {
         expected: HostRevision,
         formats: Vec<Format>,
     ) -> Result<(), ClipboardError> {
+        let ole_guard;
         let installed_sequence = if formats.contains(&Format::FileSelection) {
             interactive()?;
             let data_object = files::create(
@@ -473,33 +474,66 @@ impl Window {
             delayed.apply(|| Ok(()))?;
             self.check_revision(expected)?;
             let previous_sequence = sequence();
+            let previous_owner = unsafe { GetClipboardOwner() };
             drop(guard);
-            if sequence() != previous_sequence {
+            if unsafe { GetClipboardOwner() } != previous_owner || sequence() != previous_sequence {
                 return Err(ClipboardError::SnapshotChanged);
             }
-            // OLE can reenter WM_DESTROYCLIPBOARD. Hold no entry or window
-            // state lock across this call.
+            // This is not a compare-and-set: OLE acquires the clipboard
+            // after our last check. Abort on any change we can observe, but
+            // a writer that wins that remaining gap cannot be recovered.
+            // OLE can reenter WM_DESTROYCLIPBOARD; hold no state lock here.
             let installed = unsafe { OleSetClipboard(&data_object) }.is_ok();
             let installed_sequence = sequence();
             let ole_owner = unsafe { GetClipboardOwner() } as usize;
-            let current = ole_is_current_clipboard(&data_object);
-            if !installed && current != Some(true) {
-                return Err(ClipboardError::Write);
+            match ole_is_current_clipboard(&data_object) {
+                Some(false) => {
+                    delayed.retire();
+                    return Err(if installed || sequence() != previous_sequence {
+                        ClipboardError::SnapshotChanged
+                    } else {
+                        ClipboardError::Write
+                    });
+                }
+                None => {
+                    delayed.retire();
+                    return Err(ClipboardError::Write);
+                }
+                Some(true) => {}
+            }
+            if unsafe { GetClipboardOwner() } as usize != ole_owner {
+                delayed.retire();
+                return Err(ClipboardError::SnapshotChanged);
             }
             self.detach_installed();
             self.installed.replace(Some(Installed {
                 entry: delayed.clone(),
                 pending: Vec::new(),
                 cache: RenderCache::default(),
-                ole_data: Some((data_object, ole_owner)),
+                ole_data: Some((data_object.clone(), ole_owner)),
             }));
-            if !installed || current != Some(true) {
+            // Hold the clipboard while validating and publishing the result.
+            // It is safe to clean up only if the exact OLE object still owns it.
+            let guard = ClipboardGuard::try_open(ole_owner as Handle);
+            if !installed
+                || guard.is_none()
+                || unsafe { GetClipboardOwner() } as usize != ole_owner
+                || sequence() != installed_sequence
+                || ole_is_current_clipboard(&data_object) != Some(true)
+            {
+                drop(guard);
                 delayed.retire();
                 self.discard_retired(window);
-                return Err(ClipboardError::Write);
+                return Err(if installed {
+                    ClipboardError::SnapshotChanged
+                } else {
+                    ClipboardError::Write
+                });
             }
+            ole_guard = guard;
             installed_sequence
         } else {
+            ole_guard = None;
             let _guard = ClipboardGuard::open(window)?;
             self.check_revision(expected)?;
             let pending = self.formats.render_slots(&formats);
@@ -530,6 +564,7 @@ impl Window {
             sequence()
         };
         if let Err(error) = delayed.apply(|| Ok(())) {
+            drop(ole_guard);
             self.discard_retired(window);
             return Err(error);
         }

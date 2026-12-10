@@ -252,7 +252,9 @@ STDIN_RUNNER_COMMAND = (
     "$OutputEncoding=[Text.Encoding]::UTF8;"
     "$ErrorActionPreference='Stop';"
     "$ProgressPreference='SilentlyContinue';"
-    "$b=[Console]::In.ReadLine().Trim();"
+    "$sb=[Text.StringBuilder]::new();"
+    'while(($l=[Console]::In.ReadLine()) -ne $null -and $l -ne "."){[void]$sb.Append($l.Trim())};'
+    "$b=$sb.ToString();"
     "$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b)).TrimStart([char]0xFEFF);"
     "& ([scriptblock]::Create($s))"
 )
@@ -309,6 +311,34 @@ def ssh_control_options(control_dir: Path = SSH_CONTROL_DIR) -> list[str]:
     ]
 
 
+def _multiplexed_ssh_options() -> list[str]:
+    # Win32-OpenSSH can deadlock when PowerShell and Session-1 bridge channels share a mux.
+    if os.environ.get("MIOCUBE_SSH_CONTROL_MASTER") != "1":
+        return list(SSH_OPTIONS)
+    # OpenSSH uses the first value it encounters for each option.
+    inherited = [
+        opt for flag, value in zip(SSH_OPTIONS[::2], SSH_OPTIONS[1::2])
+        if value.split("=", 1)[0].lower() not in ("controlmaster", "controlpath", "controlpersist")
+        for opt in (flag, value)
+    ]
+    return [*inherited, *ssh_control_options()]
+
+
+class PsTransportError(RuntimeError):
+    """The remote reply was lost; a submitted command may have run."""
+
+
+def remaining_time(deadline: float) -> float:
+    return max(0.0, deadline - time.monotonic())
+
+
+def _rpc_budget(deadline: float, command: str) -> float:
+    remaining = remaining_time(deadline)
+    if not remaining:
+        raise subprocess.TimeoutExpired(command, 0)
+    return remaining
+
+
 def _build_ps_command(target: WindowsTarget, ps_args: list[str]) -> list[str]:
     if target.transport == "wsl":
         if not WSL_POWERSHELL.is_file():
@@ -319,8 +349,7 @@ def _build_ps_command(target: WindowsTarget, ps_args: list[str]) -> list[str]:
         "rtk",
         "proxy",
         "ssh",
-        *SSH_OPTIONS,
-        *ssh_control_options(),
+        *_multiplexed_ssh_options(),
         "-o",
         "ServerAliveInterval=10",
         "-o",
@@ -332,7 +361,7 @@ def _build_ps_command(target: WindowsTarget, ps_args: list[str]) -> list[str]:
 
 
 class _PersistentPsSession:
-    """Reusable outer PowerShell process (over WSL interop or SSH ControlMaster) for a single host."""
+    """Reusable outer PowerShell process (over WSL interop or SSH) for a single host."""
 
     def __init__(self, target: WindowsTarget, sta: bool) -> None:
         self.target = target
@@ -384,14 +413,16 @@ class _PersistentPsSession:
         self._queue = out_q
         self._stderr_lines = stderr_lines
 
-    def close(self) -> None:
+    def close(self, *, force: bool = False) -> None:
         proc = self._proc
         self._proc = None
         self._queue = None
         if proc is None:
             return
         try:
-            if proc.poll() is None and proc.stdin is not None:
+            if force and proc.poll() is None:
+                proc.kill()
+            elif proc.poll() is None and proc.stdin is not None:
                 proc.stdin.write('{"op":"exit"}\n')
                 proc.stdin.flush()
                 proc.stdin.close()
@@ -429,27 +460,27 @@ class _PersistentPsSession:
                 self._proc.stdin.flush()
             except OSError as exc:
                 self.close()
-                raise RuntimeError(f"persistent shell write failed: {exc}") from exc
+                raise PsTransportError(f"persistent shell write failed: {exc}") from exc
 
             deadline = time.monotonic() + timeout
             extra_out: list[str] = []
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    self.close()
+                    self.close(force=True)
                     raise subprocess.TimeoutExpired(cmd=f"persistent-ps:{self.target.name}", timeout=timeout)
                 try:
                     line = self._queue.get(timeout=remaining)
                 except queue.Empty:
-                    self.close()
+                    self.close(force=True)
                     raise subprocess.TimeoutExpired(cmd=f"persistent-ps:{self.target.name}", timeout=timeout)
                 if line is None:
-                    rc = self._proc.wait(timeout=3) if self._proc is not None else 1
+                    rc = self._proc.poll() if self._proc is not None else 1
                     err_txt = "".join(self._stderr_lines).strip()
-                    self.close()
+                    self.close(force=True)
                     return subprocess.CompletedProcess(
                         args=[self.target.name],
-                        returncode=rc if rc != 0 else 1,
+                        returncode=rc or 1,
                         stdout="".join(extra_out),
                         stderr=err_txt or "persistent PowerShell session closed unexpectedly",
                     )
@@ -503,12 +534,14 @@ def _run_powershell_oneshot(
     script: str,
     *,
     sta: bool = False,
-    timeout: int = 120,
-    attempts: int = 3,
+    timeout: float = 120,
+    attempts: int = 1,
 ) -> subprocess.CompletedProcess[str]:
     # Feed UTF-8 script as pure-ASCII Base64 on stdin so cmd.exe's 8191-char
     # command-line limit and Windows OEM stdin codepage can never break execution.
-    payload_b64 = base64.b64encode(script.encode("utf-8")).decode("ascii") + "\n"
+    # Short lines avoid Win32-OpenSSH stdin stalls. A dot ends the frame without EOF.
+    payload_b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    payload_stdin = "\n".join(payload_b64[i:i + 512] for i in range(0, len(payload_b64), 512)) + "\n.\n"
     encoded_runner = base64.b64encode(STDIN_RUNNER_COMMAND.encode("utf-16le")).decode("ascii")
     ps_args = ["-NoLogo", "-NoProfile", "-NonInteractive"]
     if sta:
@@ -516,22 +549,23 @@ def _run_powershell_oneshot(
     ps_args.extend(["-EncodedCommand", encoded_runner])
     cmd = _build_ps_command(target, ps_args)
     proc: subprocess.CompletedProcess[str] | None = None
+    deadline = time.monotonic() + timeout
     for attempt in range(attempts):
         try:
             proc = subprocess.run(
                 cmd,
-                input=payload_b64,
+                input=payload_stdin,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 env=wsl_interop_env() if target.transport == "wsl" else None,
-                timeout=timeout,
+                timeout=_rpc_budget(deadline, target.name),
             )
         except subprocess.TimeoutExpired:
             if attempt + 1 >= attempts:
                 raise
-            time.sleep(1.5)
+            time.sleep(min(0.3, remaining_time(deadline)))
             continue
         transient_ssh = target.transport == "ssh" and proc.returncode == 255
         transient_wsl = (
@@ -541,7 +575,7 @@ def _run_powershell_oneshot(
         )
         if (not transient_ssh and not transient_wsl) or attempt + 1 >= attempts:
             return proc
-        time.sleep(1.5)
+        time.sleep(min(0.3, remaining_time(deadline)))
     assert proc is not None
     return proc
 
@@ -551,67 +585,57 @@ def run_powershell(
     script: str,
     *,
     sta: bool = False,
-    timeout: int = 120,
+    timeout: float = 120,
+    read_only: bool = False,
+    use_bridge: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    # Win32-OpenSSH wraps `cmd.exe /c powershell.exe` in a ConPTY that stops flushing
-    # stdin after line 0, so persistent outer shells are used for WSL (`main`) while
-    # SSH targets multiplex over OpenSSH ControlMaster — and whenever a run-scoped
-    # `_SshSession1Bridge` is already open for this host, piggyback on it (`~4ms`)
-    # instead of spawning a fresh cold `ssh powershell.exe` (~1.2s).
-    if USE_PERSISTENT_SHELL and target.transport == "ssh":
-        bridge = _get_open_ssh_bridge(target)
-        if bridge is not None:
-            try:
-                res = bridge.eval_script(script, timeout=timeout)
-                return subprocess.CompletedProcess(
-                    args=[target.name],
-                    returncode=int(res.get("exit") or 0),
-                    stdout=str(res.get("stdout") or ""),
-                    stderr=str(res.get("stderr") or ""),
-                )
-            except Exception:
-                pass
-    if not USE_PERSISTENT_SHELL or target.transport != "wsl":
-        return _run_powershell_oneshot(target, script, sta=sta, timeout=timeout)
-    attempts = 3
-    last_proc: subprocess.CompletedProcess[str] | None = None
-    for attempt in range(attempts):
-        sess = _get_persistent_session(target, sta)
+    deadline = time.monotonic() + timeout
+    bridge = _get_open_ssh_bridge(target) if use_bridge and USE_PERSISTENT_SHELL and target.transport == "ssh" else None
+    if bridge is not None:
         try:
-            proc = sess.run(script, timeout=timeout)
-        except (subprocess.TimeoutExpired, RuntimeError):
-            if attempt + 1 >= attempts:
+            res = bridge.eval_script(script, timeout=_rpc_budget(deadline, target.name))
+            return subprocess.CompletedProcess(
+                args=[target.name], returncode=int(res.get("exit") or 0),
+                stdout=str(res.get("stdout") or ""), stderr=str(res.get("stderr") or ""),
+            )
+        except (PsTransportError, subprocess.TimeoutExpired):
+            if not read_only:
                 raise
-            time.sleep(1.0)
-            continue
-        last_proc = proc
-        transient_ssh = target.transport == "ssh" and (
-            proc.returncode == 255 or "closed unexpectedly" in (proc.stderr or "")
+    if not use_bridge or target.transport != "wsl" or not USE_PERSISTENT_SHELL:
+        return _run_powershell_oneshot(
+            target, script, sta=sta, timeout=_rpc_budget(deadline, target.name),
+            attempts=3 if read_only else 1,
         )
-        transient_wsl = (
-            target.transport == "wsl"
-            and proc.returncode != 0
-            and ("UtilAcceptVsock" in (proc.stderr or "") or "closed unexpectedly" in (proc.stderr or ""))
-        )
-        if (not transient_ssh and not transient_wsl) or attempt + 1 >= attempts:
+    sess = _get_persistent_session(target, sta)
+    try:
+        proc = sess.run(script, timeout=_rpc_budget(deadline, target.name))
+    except (PsTransportError, subprocess.TimeoutExpired):
+        if not read_only:
+            raise
+    else:
+        if not read_only or "closed unexpectedly" not in (proc.stderr or ""):
             return proc
-        sess.close()
-        time.sleep(1.0)
-    assert last_proc is not None
-    return last_proc
+    return _run_powershell_oneshot(
+        target, script, sta=sta, timeout=_rpc_budget(deadline, target.name), attempts=2,
+    )
 
 
-def run_powershell_json(target: WindowsTarget, script: str, *, sta: bool = False, timeout: int = 120) -> dict:
-    proc = run_powershell(target, script, sta=sta, timeout=timeout)
+def run_powershell_json(
+    target: WindowsTarget, script: str, *, sta: bool = False, timeout: float = 120,
+    read_only: bool = False, use_bridge: bool = True,
+) -> dict:
+    proc = run_powershell(target, script, sta=sta, timeout=timeout, read_only=read_only, use_bridge=use_bridge)
     return _parse_powershell_json(target, proc)
 
 
 def _parse_powershell_json(target: WindowsTarget, proc: subprocess.CompletedProcess[str]) -> dict:
+    if proc.returncode == 255 and target.transport == "ssh":
+        raise PsTransportError(f"[{target.name}] SSH reply unavailable: {(proc.stderr or proc.stdout).strip()}")
     if proc.returncode != 0:
         raise RuntimeError(
             f"[{target.name}] PowerShell exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}"
         )
-    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip().startswith("{")]
+    lines = [line.strip() for line in proc.stdout.lstrip("\ufeff").splitlines() if line.strip().startswith("{")]
     if not lines:
         raise RuntimeError(f"[{target.name}] expected JSON line on stdout, got: {proc.stdout!r}")
     return json.loads(lines[-1])
@@ -808,7 +832,7 @@ $zipPath = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-stage-' + [guid]::NewGuid
                 zf.write(item, arcname=f"media-runtime/{item.name}")
         bundle_sha = sha256_file(bundle)
         remote_zip = prep["zipPath"].replace("\\", "/")
-        scp_cmd = ["rtk", "proxy", "scp", *SSH_OPTIONS, *ssh_control_options(), str(bundle), f"{target.ssh_host}:{remote_zip}"]
+        scp_cmd = ["rtk", "proxy", "scp", *_multiplexed_ssh_options(), str(bundle), f"{target.ssh_host}:{remote_zip}"]
         try:
             scp = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=600)
             if scp.returncode != 0:
@@ -880,25 +904,68 @@ function Invoke-MioServiceRegistration([string]$flag) {{
 }}
 """
 
-_SERVICE_STATUS_PS = r"""
-function Get-MioServiceStatus {
+NATIVE_CLI_UTF8_PS = r"""
+function Invoke-MioNativeCli([string]$path, [string[]]$arguments, [int]$timeoutMs = 85000) {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $path
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false, $true)
+    $psi.StandardErrorEncoding = [Text.UTF8Encoding]::new($false, $true)
+    $argv = foreach ($arg in $arguments) {
+        # Windows argv: escape quotes and double preceding/trailing backslashes inside quotes.
+        '"' + (($arg -creplace '(\\*)"', '$1$1\"') -creplace '(\\+)$', '$1$1') + '"'
+    }
+    $psi.Arguments = $argv -join ' '
+    $proc = [Diagnostics.Process]::Start($psi)
+    try {
+        $stdout = $proc.StandardOutput.ReadToEndAsync()
+        $stderr = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($timeoutMs)) { throw "native CLI $($arguments[0]) timed out" }
+        @{ exit = $proc.ExitCode; stdout = $stdout.GetAwaiter().GetResult()
+           stderr = $stderr.GetAwaiter().GetResult() }
+    } finally {
+        try { if (-not $proc.HasExited) { $proc.Kill() } }
+        finally { $proc.Dispose() }
+    }
+}
+
+function Read-MioNativeTerminal([string]$stream) {
+    $line = ($stream -split '\r?\n' | Where-Object { $_.Trim() } | Select-Object -Last 1)
+    if (-not $line) { return $null }
+    $line | ConvertFrom-Json
+}
+
+function Test-MioStartupUnavailable($native, $response) {
+    $native.exit -eq 3 -and $response.status -ceq 'error' -and $response.code -ceq 'unavailable' -and
+        $response.message -cmatch '^cannot connect to LocalAPI at .*MioCube\.Cli\.MioCubeHostService: .*\(os error (2|231)\)$'
+}
+"""
+
+_SERVICE_STATUS_PS = NATIVE_CLI_UTF8_PS + r"""
+function Get-MioServiceStatus([switch]$WaitForPipe) {
     $registered = Get-MioService
     $state = if ($registered) { $registered.State } else { 'NotInstalled' }
     $status = $null
     if ($state -eq 'Running') {
         Assert-MioServicePath $registered
         if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) { throw "missing $cli" }
-        $oldExit = $global:LASTEXITCODE
-        try {
-            $raw = & $cli status --json
-            $code = $global:LASTEXITCODE
-        } finally { $global:LASTEXITCODE = $oldExit }
-        $status = $raw | Out-String | ConvertFrom-Json
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $native = Invoke-MioNativeCli $cli @('status', '--service-name', 'MioCubeHostService', '--json') 4000
+            $status = Read-MioNativeTerminal $native.stdout
+            if ($status) { break }
+            $errorResponse = Read-MioNativeTerminal $native.stderr
+            if (-not $WaitForPipe -or -not (Test-MioStartupUnavailable $native $errorResponse)) { break }
+            Start-Sleep -Milliseconds 180
+        } while ($clock.Elapsed.TotalSeconds -lt 20)
         $snapshot = $status.snapshot
-        if ($status.status -ne 'status' -or $snapshot.host_mode -ne 'windows_service' -or
-            -not (($code -eq 0 -and $snapshot.stage -and $snapshot.stage -ne 'unconfigured') -or
-                  ($code -eq 3 -and $snapshot.stage -eq 'unconfigured'))) {
-            throw "miocube status --json returned no valid service snapshot (exit $code)"
+        if ($status.status -cne 'status' -or $snapshot.host_mode -ne 'windows_service' -or
+            -not (($native.exit -eq 0 -and $snapshot.stage -and $snapshot.stage -ne 'unconfigured') -or
+                  ($native.exit -eq 3 -and $snapshot.stage -eq 'unconfigured'))) {
+            throw "miocube status --json returned no valid service snapshot (exit $($native.exit)): $($errorResponse.message)"
         }
     }
     [ordered]@{ service = $state; status = $status }
@@ -986,41 +1053,80 @@ function Stop-MioService {{
     if (-not $registered) {{ return }}
     Assert-MioServicePath $registered
     $current = Get-Service -Name '{SERVICE_NAME}' -ErrorAction Stop
-    if ($current.Status -ne 'Stopped') {{
-        Stop-Service -InputObject $current -ErrorAction Stop
-        $current.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
-    }}
+    try {{
+        if ($current.Status -ne 'Stopped') {{
+            Stop-Service -InputObject $current -ErrorAction Stop
+            $current.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+        }}
+    }} finally {{ $current.Dispose() }}
     $true
 }}
 
 function Restore-MioDeploy($journal) {{
-    if ($journal.hadService -or $journal.registrationAttempted) {{
-        if ((Stop-MioService) -and -not $journal.hadService) {{
-            Invoke-MioServiceRegistration '--uninstall-service'
+    $errors = New-Object 'System.Collections.Generic.List[string]'
+    $quiescent = $true
+    $registrationPending = $false
+    try {{
+        if ($journal.hadService -or $journal.registrationAttempted) {{
+            $quiescent = $false
+            $present = Stop-MioService
+            $quiescent = $true
+            if ($present -and -not $journal.hadService) {{
+                $registrationPending = $true
+                Invoke-MioServiceRegistration '--uninstall-service'
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                while (Get-MioService) {{
+                    if ($clock.Elapsed.TotalSeconds -ge 8) {{ throw 'SCM registration still exists after uninstall' }}
+                    Start-Sleep -Milliseconds 150
+                }}
+                $registrationPending = $false
+            }}
         }}
-    }}
+    }} catch {{ $errors.Add("SCM: $_") }}
     foreach ($item in $journal.changed) {{
-        if ($item.existed) {{ Copy-Item -LiteralPath $item.saved -Destination $item.dest -Force }}
-        elseif (Test-Path -LiteralPath $item.dest) {{ Remove-Item -LiteralPath $item.dest -Force }}
+        try {{
+            if (-not $quiescent -or ($registrationPending -and $item.dest -ieq $exe)) {{ continue }}
+            if ($item.existed) {{ Copy-Item -LiteralPath $item.saved -Destination $item.dest -Force }}
+            elseif (Test-Path -LiteralPath $item.dest) {{ Remove-Item -LiteralPath $item.dest -Force }}
+        }} catch {{ $errors.Add("file $($item.dest): $_") }}
     }}
     if ($journal.registry) {{
-        # Assert-ColdFixture proved this machine state did not exist before install.
-        if (Test-Path -LiteralPath $stateDir) {{ Remove-Item -LiteralPath $stateDir -Recurse -Force }}
+        try {{
+            if ($quiescent -and (Test-Path -LiteralPath $stateDir)) {{ Remove-Item -LiteralPath $stateDir -Recurse -Force }}
+        }} catch {{ $errors.Add("state directory: $_") }}
+        $hivePrefix = 'HKLM:\'
         foreach ($entry in $journal.registry) {{
-            $key = Get-Item -LiteralPath $entry.key
-            if ($entry.kind) {{ $key.SetValue($entry.name, $entry.value, $entry.kind) }}
-            else {{ $key.DeleteValue($entry.name, $false) }}
+            try {{
+                if (-not $entry.key.StartsWith($hivePrefix, [StringComparison]::OrdinalIgnoreCase)) {{
+                    throw "expected an HKLM registry key in the rollback journal: '$($entry.key)'"
+                }}
+                $subKey = $entry.key.Substring($hivePrefix.Length)
+                $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($subKey, $true)
+                if ($null -eq $key) {{ throw 'key not found or not writable' }}
+                try {{
+                    if ($entry.kind) {{
+                        $key.SetValue($entry.name, $entry.value, [Microsoft.Win32.RegistryValueKind]$entry.kind)
+                    }} else {{
+                        $key.DeleteValue($entry.name, $false)
+                    }}
+                }} finally {{ $key.Dispose() }}
+            }} catch {{ $errors.Add("registry $($entry.key) / $($entry.name): $_") }}
         }}
     }}
-    if ($journal.wasRunning) {{
-        Start-Service -Name '{SERVICE_NAME}'
-        (Get-Service -Name '{SERVICE_NAME}').WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+    if ($journal.wasRunning -and $quiescent) {{
+        try {{
+            Start-Service -Name '{SERVICE_NAME}'
+            (Get-Service -Name '{SERVICE_NAME}').WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+        }} catch {{ $errors.Add("restart: $_") }}
     }}
-    foreach ($dir in $journal.createdDirs) {{
-        if ((Test-Path -LiteralPath $dir) -and -not (Get-ChildItem -LiteralPath $dir -Force)) {{
-            [IO.Directory]::Delete($dir)
-        }}
+    foreach ($dir in ($journal.createdDirs | Sort-Object Length -Descending)) {{
+        try {{
+            if ($quiescent -and -not $registrationPending -and (Test-Path -LiteralPath $dir)) {{
+                [IO.Directory]::Delete($dir)
+            }}
+        }} catch {{ $errors.Add("directory $dir : $_") }}
     }}
+    if ($errors.Count) {{ throw ($errors -join '; ') }}
 }}
 """
 
@@ -1032,41 +1138,64 @@ def preflight_cold_service_host(target: WindowsTarget, install_dir: str | None) 
     )
 
 
+_SERVICE_DEPLOY_LOCK_PS = r"""
+$deployLock = [Threading.Mutex]::new($false, 'Global\MioCube.WindowsOps.ServiceDeploy')
+$locked = $false
+try {
+    try { $locked = $deployLock.WaitOne(90000) }
+    catch [Threading.AbandonedMutexException] { $locked = $true }
+    if (-not $locked) { throw 'another service deploy or rollback is still active' }
+"""
+_SERVICE_DEPLOY_UNLOCK_PS = """
+} finally {
+    if ($locked) { $deployLock.ReleaseMutex() }
+    $deployLock.Dispose()
+}
+"""
+
+
+def _service_work_ps(work_name: str) -> str:
+    # Store recovery outside the install directory: that directory may not exist yet.
+    return f"$work = Join-Path $env:ProgramFiles {ps_quote('MioCube' + work_name)}\n" + (
+        "$journalFile = Join-Path $work 'journal.xml'\n"
+    )
+
+
 def finish_cold_service_host(
     target: WindowsTarget, install_dir: str | None, cold_run: str, *, rollback: bool,
 ) -> None:
     restore = """
 if (-not (Test-Path -LiteralPath $journalFile -PathType Leaf)) {
-    # No completed deployment owned by this run; an incomplete or failed
-    # rollback may still have its backup on disk.
+    # Under the deploy lock, no published journal means no install mutations began.
+    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
     @{ finished = $false } | ConvertTo-Json -Compress
     return
 }
 try {
     $journal = Import-Clixml -LiteralPath $journalFile
-    Restore-MioDeploy $journal
-}
-catch { throw "cold-install rollback failed: $_; backup retained at $work" }
-""" if rollback else "if (-not (Test-Path -LiteralPath $journalFile -PathType Leaf)) { throw 'cold-install journal not found' }\n"
-    remove_install_dir = """
-if ($journal.removeInstallDir -and -not (Get-ChildItem -LiteralPath $installDir -Force)) {
-    [IO.Directory]::Delete($installDir)
-}
-""" if rollback else ""
+    if ($journal.installDir -ne $installDir) { throw 'journal belongs to a different install directory' }
+    if ($journal.phase -ne 'staging') { Restore-MioDeploy $journal }
+} catch { throw "cold-install rollback failed: $_; backup retained at $work" }
+""" if rollback else """
+if (-not (Test-Path -LiteralPath $journalFile -PathType Leaf)) { throw 'cold-install journal not found' }
+$journal = Import-Clixml -LiteralPath $journalFile
+if ($journal.installDir -ne $installDir -or $journal.phase -ne 'verified') { throw 'cold-install journal is not verified for this directory' }
+"""
     run_service_powershell_json(
-        target, _service_prefix_ps(install_dir) + _COLD_INSTALL_PS + _SERVICE_ROLLBACK_PS +
-        f"\n$work = Join-Path $installDir {ps_quote('.deploy-' + cold_run)}\n" +
-        "$journalFile = Join-Path $work 'journal.xml'\n" +
-        restore +
-        "Remove-Item -LiteralPath $work -Recurse -Force\n" + remove_install_dir +
-        "@{ finished = $true } | ConvertTo-Json -Compress\n",
+        target, _service_prefix_ps(install_dir) + _COLD_INSTALL_PS + _SERVICE_ROLLBACK_PS
+        + _service_work_ps(".deploy-" + cold_run) + _SERVICE_DEPLOY_LOCK_PS + restore
+        + "Remove-Item -LiteralPath $work -Recurse -Force\n"
+        + "@{ finished = $true } | ConvertTo-Json -Compress\n" + _SERVICE_DEPLOY_UNLOCK_PS,
+        timeout=200,
     )
 
 
 def build_deploy_service_ps(
     install_dir: str | None, remote_zip: str, bundle_sha: str, work_name: str, *, cold: bool,
 ) -> str:
-    return _service_prefix_ps(install_dir) + _SERVICE_STATUS_PS + _COLD_INSTALL_PS + _SERVICE_ROLLBACK_PS + rf"""
+    return (
+        _service_prefix_ps(install_dir) + _SERVICE_STATUS_PS + _COLD_INSTALL_PS + _SERVICE_ROLLBACK_PS
+        + _service_work_ps(work_name) + _SERVICE_DEPLOY_LOCK_PS + rf"""
 $programFiles = [IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\') + '\'
 if (-not $exe.StartsWith($programFiles, [StringComparison]::OrdinalIgnoreCase) -or
     $exe -eq (Join-Path $env:ProgramFiles 'MioCube-Onboarding.exe')) {{ throw 'service install directory must be under Program Files' }}
@@ -1076,64 +1205,77 @@ $service = Get-MioService
 Assert-MioServicePath $service
 $cold = {'$true' if cold else '$false'}
 if ($cold) {{ Assert-ColdFixture $service }}
-$work = Join-Path $installDir {ps_quote(work_name)}
+if (Test-Path -LiteralPath $work) {{ throw "deployment work directory already exists: $work" }}
 $staged = Join-Path $work 'staged'
 $backup = Join-Path $work 'backup'
 $journal = @{{
+    phase = 'staging'
+    installDir = $installDir
     hadService = [bool]$service
-    registrationAttempted = $false
+    registrationAttempted = -not $service
     wasRunning = $service -and $service.State -ne 'Stopped'
     changed = New-Object System.Collections.ArrayList
     createdDirs = New-Object System.Collections.ArrayList
-    removeInstallDir = -not (Test-Path -LiteralPath $installDir)
-    registry = $null
+    registry = if ($cold) {{ @(Save-InstallRegistry) }} else {{ $null }}
 }}
-[IO.Directory]::CreateDirectory($installDir) | Out-Null
-if (Test-Path -LiteralPath $work) {{ throw "deployment work directory already exists: $work" }}
-[IO.Directory]::CreateDirectory($work) | Out-Null
+function Publish-DeployJournal {{
+    $pendingJournal = $journalFile + '.new'
+    Export-Clixml -InputObject $journal -LiteralPath $pendingJournal -Depth 8
+    if (Test-Path -LiteralPath $journalFile) {{ [IO.File]::Replace($pendingJournal, $journalFile, [NullString]::Value) }}
+    else {{ [IO.File]::Move($pendingJournal, $journalFile) }}
+}}
 $keepWork = $false
 $verification = $null
 try {{
-    [IO.Directory]::CreateDirectory($backup) | Out-Null
+    [IO.Directory]::CreateDirectory($work) | Out-Null
+    if ($cold) {{
+        Publish-DeployJournal
+        $keepWork = $true
+    }}
     Expand-Archive -LiteralPath $zip -DestinationPath $staged
+    foreach ($file in Get-ChildItem -LiteralPath $staged -Recurse -File) {{
+        $relative = $file.FullName.Substring($staged.Length).TrimStart('\')
+        $dest = Join-Path $installDir $relative
+        $saved = Join-Path $backup $relative
+        $existed = Test-Path -LiteralPath $dest -PathType Leaf
+        if ($existed) {{
+            [IO.Directory]::CreateDirectory((Split-Path -Parent $saved)) | Out-Null
+            Copy-Item -LiteralPath $dest -Destination $saved -Force
+        }}
+        $null = $journal.changed.Add(@{{ source = $file.FullName; dest = $dest; saved = $saved; existed = $existed }})
+        $parent = Split-Path -Parent $dest
+        while (-not (Test-Path -LiteralPath $parent)) {{
+            if ($journal.createdDirs -notcontains $parent) {{ $null = $journal.createdDirs.Add($parent) }}
+            $parent = Split-Path -Parent $parent
+        }}
+    }}
+    # All backups and rollback decisions are durable before touching the installed state.
+    if ($cold) {{
+        $journal.phase = 'applying'
+        Publish-DeployJournal
+    }}
     try {{
         if ($journal.wasRunning) {{ Stop-MioService | Out-Null }}
-        foreach ($file in Get-ChildItem -LiteralPath $staged -Recurse -File) {{
-            $relative = $file.FullName.Substring($staged.Length).TrimStart('\')
-            $dest = Join-Path $installDir $relative
-            $saved = Join-Path $backup $relative
-            $existed = Test-Path -LiteralPath $dest -PathType Leaf
-            if ($existed) {{
-                [IO.Directory]::CreateDirectory((Split-Path -Parent $saved)) | Out-Null
-                Copy-Item -LiteralPath $dest -Destination $saved -Force
-            }}
-            $null = $journal.changed.Add(@{{ dest = $dest; saved = $saved; existed = $existed }})
-            $parent = Split-Path -Parent $dest
-            if (-not (Test-Path -LiteralPath $parent)) {{
-                $null = $journal.createdDirs.Add($parent)
-                [IO.Directory]::CreateDirectory($parent) | Out-Null
-            }}
-            Copy-Item -LiteralPath $file.FullName -Destination $dest -Force
+        foreach ($item in $journal.changed) {{
+            [IO.Directory]::CreateDirectory((Split-Path -Parent $item.dest)) | Out-Null
+            Copy-Item -LiteralPath $item.source -Destination $item.dest -Force
         }}
-        if (-not $service) {{
-            if ($cold) {{ $journal.registry = @(Save-InstallRegistry) }}
-            $journal.registrationAttempted = $true
+        if ($journal.registrationAttempted) {{
             Invoke-MioServiceRegistration '--install-service'
         }}
         Start-Service -Name '{SERVICE_NAME}'
         (Get-Service -Name '{SERVICE_NAME}').WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
-        $verification = Get-MioServiceStatus
+        $verification = Get-MioServiceStatus -WaitForPipe
         if ($verification.service -ne 'Running') {{ throw 'SCM service stopped before readiness verification' }}
         if ($cold) {{
-            $pendingJournal = Join-Path $work 'journal.xml.new'
-            Export-Clixml -InputObject $journal -LiteralPath $pendingJournal -Depth 8
-            [IO.File]::Move($pendingJournal, (Join-Path $work 'journal.xml'))
-            $keepWork = $true
+            $journal.phase = 'verified'
+            Publish-DeployJournal
         }}
     }} catch {{
         $failure = $_
         try {{
             Restore-MioDeploy $journal
+            $keepWork = $false
         }} catch {{
             $keepWork = $true
             throw "deployment failed: $failure; rollback failed: $_; backup retained at $work"
@@ -1141,15 +1283,13 @@ try {{
         throw $failure
     }}
 }} finally {{
-    if (-not $keepWork) {{
-        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
-        if (-not $verification -and $journal.removeInstallDir -and -not (Get-ChildItem -LiteralPath $installDir -Force)) {{
-            [IO.Directory]::Delete($installDir)
-        }}
+    if (-not $keepWork -and (Test-Path -LiteralPath $work)) {{
+        Remove-Item -LiteralPath $work -Recurse -Force
     }}
 }}
-[ordered]@{{ installDir = $installDir; service = 'Running'; verification = $verification }} | ConvertTo-Json -Compress -Depth 20
-"""
+[ordered]@{{ installDir = $installDir; service = 'Running'; verification = $verification; journal = if ($cold) {{ $journalFile }} }} | ConvertTo-Json -Compress -Depth 20
+""" + _SERVICE_DEPLOY_UNLOCK_PS
+    )
 
 
 def deploy_service_host(
@@ -1172,9 +1312,11 @@ $zip = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-stage-' + [guid]::NewGuid().T
                 shutil.copyfile(archive, windows_to_wsl_path(remote_zip))
             else:
                 assert target.ssh_host is not None
-                command = ["rtk", "proxy", "scp", *SSH_OPTIONS, *ssh_control_options(), str(archive),
+                command = ["rtk", "proxy", "scp", *_multiplexed_ssh_options(), str(archive),
                            f"{target.ssh_host}:{remote_zip.replace(chr(92), '/')}"]
-                result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+                # At least 256 KiB/s of compressed traffic plus setup/latency headroom.
+                upload_timeout = 60 + (archive.stat().st_size + 262143) // 262144
+                result = subprocess.run(command, capture_output=True, text=True, timeout=upload_timeout)
                 if result.returncode:
                     raise RuntimeError(f"[{target.name}] scp failed: {result.stderr.strip()}")
             script = build_deploy_service_ps(
@@ -1187,19 +1329,23 @@ $zip = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-stage-' + [guid]::NewGuid().T
         raise
     finally:
         try:
-            run_service_powershell_json(
+            removed = run_service_powershell_json(
                 target,
-                f"Remove-Item -LiteralPath {ps_quote(remote_zip)} -Force -ErrorAction SilentlyContinue; "
-                "@{ removed = $true } | ConvertTo-Json -Compress",
-                timeout=30,
+                f"$zip = {ps_quote(remote_zip)}; "
+                "if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force -ErrorAction Stop }; "
+                "@{ removed = -not (Test-Path -LiteralPath $zip) } | ConvertTo-Json -Compress",
+                timeout=45,
             )
+            if removed.get("removed") is not True:
+                raise RuntimeError("staging ZIP still exists")
+            if failure is None:
+                deployed["uploadRemoved"] = True
         except Exception as error:
             if failure is None:
-                # The verified install has already completed. Return its receipt,
-                # including any cold rollback journal, even if zip cleanup failed.
+                deployed["uploadRemoved"] = False
                 deployed["uploadCleanupError"] = f"{remote_zip}: {error}"
             else:
-                failure.add_note(f"[{target.name}] service upload cleanup: {error}")
+                failure.add_note(f"[{target.name}] service upload cleanup for {remote_zip}: {error}")
     return deployed
 
 
@@ -1374,7 +1520,7 @@ for ($idx = $startIdx; $idx -lt $allLines.Count; $idx++) {{
     lines = $cleanLines
 }} | ConvertTo-Json -Compress -Depth 3
 """
-    return run_powershell_json(target, ps, timeout=45)
+    return run_powershell_json(target, ps, timeout=45, read_only=True)
 
 
 def summarize_link_log_lines(lines: list[str]) -> dict:
@@ -1554,9 +1700,12 @@ def _exec_ps_oneshot_session1(
     body: str,
     *,
     sta: bool,
-    timeout: int,
+    timeout: float,
 ) -> dict:
     payload_b64 = base64.b64encode(body.encode("utf-8-sig")).decode("ascii")
+    if timeout <= 6:
+        raise subprocess.TimeoutExpired(f"Session-1 task staging: {target.name}", timeout)
+    execution_seconds = int(timeout - 5)
     task_name = "miocube-ps-" + uuid.uuid4().hex[:12]
     runner = f"""
 $stem = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-s1ps-' + [guid]::NewGuid().ToString('N'))
@@ -1565,6 +1714,9 @@ $wrapPs1 = $stem + '.wrap.ps1'
 $outFile = $stem + '.stdout.txt'
 $errFile = $stem + '.stderr.txt'
 $codeFile = $stem + '.exit.txt'
+$task = $null
+$taskName = {ps_quote(task_name)}
+try {{
 $stem64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($stem))
 [IO.File]::WriteAllBytes($userPs1, [Convert]::FromBase64String({ps_quote(payload_b64)}))
 $wrapBody = @"
@@ -1573,14 +1725,16 @@ $wrapBody = @"
 `$out = `$stem + '.stdout.txt'
 `$err = `$stem + '.stderr.txt'
 `$code = `$stem + '.exit.txt'
+if ((Get-Process -Id `$PID).SessionId -ne 1) {{ throw 'scheduled probe is not in Session 1' }}
 try {{
     & (`$stem + '.user.ps1') > `$out 2> `$err
     `$ec = if (`$null -ne `$LASTEXITCODE) {{ `$LASTEXITCODE }} else {{ 0 }}
-    Set-Content -LiteralPath `$code -Value `$ec -Encoding ASCII
 }} catch {{
-    Add-Content -LiteralPath `$err -Value (`$_ | Out-String) -Encoding UTF8
-    Set-Content -LiteralPath `$code -Value 1 -Encoding ASCII
+    Add-Content -LiteralPath `$err -Value (`$_ | Out-String)
+    `$ec = 1
 }}
+[IO.File]::WriteAllText((`$code + '.new'), [string]`$ec, [Text.Encoding]::ASCII)
+[IO.File]::Move((`$code + '.new'), `$code)
 "@
 [IO.File]::WriteAllText($wrapPs1, $wrapBody, (New-Object System.Text.UTF8Encoding($true)))
 $scheduler = New-Object -ComObject Schedule.Service
@@ -1592,16 +1746,14 @@ $def.Principal.LogonType = 3
 $def.Principal.RunLevel = 0
 $def.Settings.DisallowStartIfOnBatteries = $false
 $def.Settings.StopIfGoingOnBatteries = $false
-$def.Settings.ExecutionTimeLimit = 'PT0S'
+$def.Settings.ExecutionTimeLimit = 'PT{execution_seconds}S'
 $action = $def.Actions.Create(0)
 $action.Path = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'
 $action.Arguments = '-NoLogo -NoProfile {'-Sta ' if sta else ''}-WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $wrapPs1 + '"'
-$taskName = {ps_quote(task_name)}
 $task = $folder.RegisterTaskDefinition($taskName, $def, 2, $null, $null, 3, $null)
-try {{
-    $inst = $task.Run($null)
+    $inst = $task.RunEx($null, 4, 1, $null)
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    while ($sw.Elapsed.TotalSeconds -lt {int(timeout)}) {{
+    while ($sw.Elapsed.TotalSeconds -lt {execution_seconds}) {{
         if (Test-Path -LiteralPath $codeFile) {{ break }}
         Start-Sleep -Milliseconds 150
     }}
@@ -1610,8 +1762,8 @@ try {{
         throw 'Session-1 PowerShell script timed out'
     }}
     $exitCode = [int](Get-Content -LiteralPath $codeFile -Raw).Trim()
-    $stdout = if (Test-Path -LiteralPath $outFile) {{ (Get-Content -LiteralPath $outFile -Raw -Encoding UTF8) }} else {{ '' }}
-    $stderr = if (Test-Path -LiteralPath $errFile) {{ (Get-Content -LiteralPath $errFile -Raw -Encoding UTF8) }} else {{ '' }}
+    $stdout = if (Test-Path -LiteralPath $outFile) {{ (Get-Content -LiteralPath $outFile -Raw) }} else {{ '' }}
+    $stderr = if (Test-Path -LiteralPath $errFile) {{ (Get-Content -LiteralPath $errFile -Raw) }} else {{ '' }}
     [ordered]@{{
         host = {ps_quote(target.name)}
         exit = $exitCode
@@ -1619,11 +1771,17 @@ try {{
         stderr = if ($stderr) {{ $stderr.TrimEnd() }} else {{ '' }}
     }} | ConvertTo-Json -Compress
 }} finally {{
-    try {{ $folder.DeleteTask($taskName, 0) }} catch {{}}
-    Remove-Item -LiteralPath $userPs1,$wrapPs1,$outFile,$errFile,$codeFile -Force -ErrorAction SilentlyContinue
+    try {{
+        if ($task) {{
+            try {{ if ($task.State -eq 4) {{ $task.Stop(0) }} }}
+            finally {{ $folder.DeleteTask($taskName, 0) }}
+        }}
+    }} finally {{
+        Remove-Item -LiteralPath $userPs1,$wrapPs1,$outFile,$errFile,$codeFile,($codeFile + '.new') -Force -ErrorAction SilentlyContinue
+    }}
 }}
 """
-    return run_powershell_json(target, runner, timeout=timeout + 20)
+    return run_powershell_json(target, runner, timeout=timeout, use_bridge=False)
 
 
 def build_session1_worker_ps(pipe_name: str) -> str:
@@ -1726,7 +1884,7 @@ try {{
     )
 
 
-def build_session1_bridge_open_ps(pipe_name: str) -> str:
+def build_session1_bridge_open_ps(pipe_name: str, *, boot_seconds: int = 15) -> str:
     """Outer PS snippet that opens (or reuses) the 1-to-1 Session-1 Named Pipe bridge for this run."""
     worker_b64 = base64.b64encode(build_session1_worker_ps(pipe_name).encode("utf-8-sig")).decode("ascii")
     task_name = "miocube-s1run-" + uuid.uuid4().hex[:10]
@@ -1738,6 +1896,10 @@ if ($global:MioS1Client -and $global:MioS1Client.IsConnected) {{
 Add-Type -AssemblyName System.Core
 $pipeName = {ps_quote(pipe_name)}
 $workerPath = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-s1run-' + $pipeName + '.ps1')
+$task = $null
+$client = $null
+$ready = $false
+try {{
 [IO.File]::WriteAllBytes($workerPath, [Convert]::FromBase64String({ps_quote(worker_b64)}))
 $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()
@@ -1754,14 +1916,9 @@ $action.Path = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\powersh
 $action.Arguments = '-NoLogo -NoProfile -Sta -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $workerPath + '"'
 $taskName = {ps_quote(task_name)}
 $task = $folder.RegisterTaskDefinition($taskName, $def, 2, $null, $null, 3, $null)
-try {{
-    $null = $task.Run($null)
-}} finally {{
-    try {{ $folder.DeleteTask($taskName, 0) }} catch {{}}
-}}
-$client = $null
+$null = $task.RunEx($null, 4, 1, $null)
 $swBoot = [Diagnostics.Stopwatch]::StartNew()
-while ($swBoot.Elapsed.TotalSeconds -lt 15) {{
+while ($swBoot.Elapsed.TotalSeconds -lt {boot_seconds}) {{
     $cand = New-Object System.IO.Pipes.NamedPipeClientStream('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
     try {{
         $cand.Connect(250)
@@ -1773,7 +1930,6 @@ while ($swBoot.Elapsed.TotalSeconds -lt 15) {{
     }}
 }}
 if ($null -eq $client) {{
-    Remove-Item -LiteralPath $workerPath -Force -ErrorAction SilentlyContinue
     throw "failed to connect to run-scoped Session-1 bridge on $pipeName"
 }}
 $utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -1793,6 +1949,20 @@ $global:MioS1Writer = $writer
 $global:MioS1Pid = $hello.pid
 $global:MioS1SessionId = $hello.sessionId
 [ordered]@{{ ready = $true; reused = $false; pid = $hello.pid; sessionId = $hello.sessionId; pipeName = $pipeName }} | ConvertTo-Json -Compress
+$ready = $true
+}} finally {{
+    try {{
+        if ($task) {{
+            try {{ if (-not $ready -and $task.State -eq 4) {{ $task.Stop(0) }} }}
+            finally {{ $folder.DeleteTask($taskName, 0) }}
+        }}
+    }} finally {{
+        if (-not $ready) {{
+            if ($client) {{ $client.Dispose() }}
+            if (Test-Path -LiteralPath $workerPath) {{ Remove-Item -LiteralPath $workerPath -Force }}
+        }}
+    }}
+}}
 """
 
 
@@ -1804,7 +1974,7 @@ def build_session1_bridge_eval_ps(body_b64: str, timeout_seconds: int) -> str:
 if (-not $global:MioS1Client -or -not $global:MioS1Client.IsConnected) {{
     throw 'S1_BRIDGE_DISCONNECTED'
 }}
-$timeoutMs = {int(max(5, timeout_seconds) * 1000)}
+$timeoutMs = {max(1, int(timeout_seconds * 1000))}
 $global:MioS1Writer.WriteLine({ps_quote(req_json)})
 $readTask = $global:MioS1Reader.ReadLineAsync()
 if (-not $readTask.Wait($timeoutMs)) {{
@@ -1839,8 +2009,9 @@ $sessionId = (Get-Process -Id $PID).SessionId
 $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
 $listener.Start()
 $port = $listener.LocalEndpoint.Port
-[IO.File]::WriteAllText($portFile, [string]$port, [System.Text.Encoding]::ASCII)
 try {{
+    [IO.File]::WriteAllText(($portFile + '.new'), [string]$port, [Text.Encoding]::ASCII)
+    [IO.File]::Move(($portFile + '.new'), $portFile)
     $acceptTask = $listener.AcceptTcpClientAsync()
     if (-not $acceptTask.Wait(20000)) {{
         return
@@ -1855,7 +2026,9 @@ try {{
         $sw.NewLine = "`n"
         $sw.AutoFlush = $true
         try {{
-            $authLine = $sr.ReadLine()
+            $authTask = $sr.ReadLineAsync()
+            if (-not $authTask.Wait(10000)) {{ return }}
+            $authLine = $authTask.Result
             if ($null -eq $authLine) {{ return }}
             $auth = $authLine | ConvertFrom-Json
             if ([string]$auth.token -ne $authToken) {{ return }}
@@ -1912,7 +2085,7 @@ try {{
     }}
 }} finally {{
     try {{ $listener.Stop() }} catch {{}}
-    Remove-Item -LiteralPath $portFile -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $portFile,($portFile + '.new') -Force -ErrorAction SilentlyContinue
     if ($PSCommandPath) {{
         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
     }}
@@ -1936,7 +2109,7 @@ class _SshSession1Bridge:
     def _is_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
-    def close(self) -> None:
+    def close(self, *, force: bool = False) -> None:
         proc = self._proc
         self._proc = None
         self._queue = None
@@ -1945,7 +2118,9 @@ class _SshSession1Bridge:
         if proc is None:
             return
         try:
-            if proc.poll() is None and proc.stdin is not None:
+            if force and proc.poll() is None:
+                proc.kill()
+            elif proc.poll() is None and proc.stdin is not None:
                 proc.stdin.write('{"op":"exit"}\n')
                 proc.stdin.flush()
                 proc.stdin.close()
@@ -1963,8 +2138,11 @@ class _SshSession1Bridge:
                 except Exception:
                     pass
 
-    def ensure_open(self, *, timeout: int = 30) -> dict:
-        with self._lock:
+    def ensure_open(self, *, timeout: float = 30) -> dict:
+        deadline = time.monotonic() + timeout
+        if not self._lock.acquire(timeout=remaining_time(deadline)):
+            raise subprocess.TimeoutExpired(f"Session-1 bridge startup:{self.target.name}", timeout)
+        try:
             if self._is_alive():
                 return {
                     "host": self.target.name,
@@ -1975,25 +2153,46 @@ class _SshSession1Bridge:
                 }
             self.close()
             assert self.target.ssh_host is not None
-            run_id = uuid.uuid4().hex[:12]
-            auth_token = uuid.uuid4().hex
-            # Resolve %LOCALAPPDATA%\Temp paths on target, stage worker script, and launch once in Session 1.
-            placeholder_port = f"__MIOCUBE_PORT_FILE_{run_id}__"
-            worker_template = build_ssh_session1_tcp_worker_ps(placeholder_port, auth_token)
-            placeholder_b64 = base64.b64encode(placeholder_port.encode("utf-8")).decode("ascii")
-            worker_b64 = base64.b64encode(worker_template.encode("utf-8")).decode("ascii")
-            task_name = "miocube-s1tcp-" + run_id[:10]
-            boot_ps = f"""
-$stem = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-s1tcp-' + {ps_quote(run_id)})
-$workerPath = $stem + '.ps1'
-$portFile = $stem + '.port'
-Remove-Item -LiteralPath $portFile -Force -ErrorAction SilentlyContinue
-$body = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String({ps_quote(worker_b64)}))
-$body = $body.Replace('{placeholder_b64}', [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($portFile)))
-[IO.File]::WriteAllText($workerPath, $body, (New-Object System.Text.UTF8Encoding($true)))
+            stale_runs: list[str] = []
+            for attempt in range(3):
+                run_id = uuid.uuid4().hex[:12]
+                auth_token = uuid.uuid4().hex
+                placeholder_port = f"__MIOCUBE_PORT_FILE_{run_id}__"
+                worker_template = build_ssh_session1_tcp_worker_ps(placeholder_port, auth_token)
+                placeholder_b64 = base64.b64encode(placeholder_port.encode("utf-8")).decode("ascii")
+                worker_b64 = base64.b64encode(worker_template.encode("utf-8")).decode("ascii")
+                task_name = "miocube-s1tcp-" + run_id[:10]
+                attempt_timeout = min(15.0, _rpc_budget(deadline, self.target.name))
+                publish_seconds = max(1, int(attempt_timeout - 2))
+                # The remote script may have started before the SSH reply was lost.
+                # Clean up only this bridge's timed-out attempts before staging a new worker.
+                stale_run_expr = ", ".join(ps_quote(stale_run) for stale_run in stale_runs)
+                boot_ps = f"""
 $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()
 $folder = $scheduler.GetFolder('\\')
+foreach ($staleRun in @({stale_run_expr})) {{
+    $staleTaskName = 'miocube-s1tcp-' + $staleRun.Substring(0, 10)
+    $staleTask = $folder.GetTasks(1) | Where-Object Name -EQ $staleTaskName
+    if ($staleTask) {{
+        try {{ if ($staleTask.State -eq 4) {{ $staleTask.Stop(0) }} }}
+        finally {{ $folder.DeleteTask($staleTaskName, 0) }}
+    }}
+    $staleStem = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-s1tcp-' + $staleRun)
+    foreach ($path in @(($staleStem + '.ps1'), ($staleStem + '.port'), ($staleStem + '.port.new'))) {{
+        try {{ Remove-Item -LiteralPath $path -Force }}
+        catch [Management.Automation.ItemNotFoundException] {{}}
+    }}
+}}
+$stem = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-s1tcp-' + {ps_quote(run_id)})
+$workerPath = $stem + '.ps1'
+$portFile = $stem + '.port'
+$task = $null
+$published = $false
+try {{
+$body = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String({ps_quote(worker_b64)}))
+$body = $body.Replace('{placeholder_b64}', [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($portFile)))
+[IO.File]::WriteAllText($workerPath, $body, (New-Object System.Text.UTF8Encoding($true)))
 $def = $scheduler.NewTask(0)
 $def.Principal.UserId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $def.Principal.LogonType = 3
@@ -2006,33 +2205,51 @@ $action.Path = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\powersh
 $action.Arguments = '-NoLogo -NoProfile -Sta -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $workerPath + '"'
 $taskName = {ps_quote(task_name)}
 $task = $folder.RegisterTaskDefinition($taskName, $def, 2, $null, $null, 3, $null)
-try {{
-    $null = $task.Run($null)
-}} finally {{
-    try {{ $folder.DeleteTask($taskName, 0) }} catch {{}}
-}}
+$null = $task.RunEx($null, 4, 1, $null)
 $sw = [Diagnostics.Stopwatch]::StartNew()
-while ($sw.Elapsed.TotalSeconds -lt 15) {{
+while ($sw.Elapsed.TotalSeconds -lt {publish_seconds}) {{
     if (Test-Path -LiteralPath $portFile) {{
         $txt = (Get-Content -LiteralPath $portFile -Raw -ErrorAction SilentlyContinue)
         if ($txt -and $txt.Trim() -match '^\\d+$') {{
+            $published = $true
             [ordered]@{{ port = [int]$txt.Trim() }} | ConvertTo-Json -Compress
             return
         }}
     }}
     Start-Sleep -Milliseconds 100
 }}
-Remove-Item -LiteralPath $workerPath,$portFile -Force -ErrorAction SilentlyContinue
-throw 'Session-1 TCP bridge did not publish a loopback port within 15s'
+throw 'Session-1 TCP bridge did not publish a loopback port within {publish_seconds}s'
+}} finally {{
+    try {{
+        if ($task) {{
+            try {{ if (-not $published -and $task.State -eq 4) {{ $task.Stop(0) }} }}
+            finally {{ $folder.DeleteTask($taskName, 0) }}
+        }}
+    }} finally {{
+        if (-not $published) {{
+            foreach ($path in @($workerPath, $portFile, ($portFile + '.new'))) {{
+                if (Test-Path -LiteralPath $path) {{ Remove-Item -LiteralPath $path -Force }}
+            }}
+        }}
+    }}
+}}
 """
-            boot = run_powershell_json(self.target, boot_ps, timeout=timeout)
+                try:
+                    result = _run_powershell_oneshot(self.target, boot_ps, timeout=attempt_timeout, attempts=1)
+                except subprocess.TimeoutExpired:
+                    if attempt == 2 or not remaining_time(deadline):
+                        raise
+                    stale_runs.append(run_id)
+                else:
+                    boot = _parse_powershell_json(self.target, result)
+                    break
             port = int(boot["port"])
+            _rpc_budget(deadline, self.target.name)
             cmd = [
                 "rtk",
                 "proxy",
                 "ssh",
-                *SSH_OPTIONS,
-                *ssh_control_options(),
+                *_multiplexed_ssh_options(),
                 "-o",
                 "ServerAliveInterval=10",
                 "-o",
@@ -2079,16 +2296,16 @@ throw 'Session-1 TCP bridge did not publish a loopback port within 15s'
             proc.stdin.write(json.dumps({"token": auth_token}, separators=(",", ":")) + "\n")
             proc.stdin.flush()
             try:
-                hello_line = out_q.get(timeout=min(15, timeout))
-            except queue.Empty as exc:
-                self.close()
-                raise RuntimeError(f"[{self.target.name}] timed out waiting for ssh -W Session-1 handshake") from exc
+                hello_line = out_q.get(timeout=min(15, _rpc_budget(deadline, self.target.name)))
+            except (queue.Empty, subprocess.TimeoutExpired) as exc:
+                self.close(force=True)
+                raise PsTransportError(f"[{self.target.name}] timed out waiting for ssh -W Session-1 handshake") from exc
             if not hello_line:
                 err_txt = "".join(stderr_lines).strip()
                 self.close()
                 raise RuntimeError(f"[{self.target.name}] ssh -W Session-1 bridge closed during handshake: {err_txt}")
             hello = json.loads(hello_line)
-            if not hello.get("ready"):
+            if not hello.get("ready") or hello.get("sessionId") != 1:
                 self.close()
                 raise RuntimeError(f"[{self.target.name}] unexpected Session-1 handshake: {hello!r}")
             self.pid = hello.get("pid")
@@ -2100,13 +2317,16 @@ throw 'Session-1 TCP bridge did not publish a loopback port within 15s'
                 "pid": self.pid,
                 "sessionId": self.session_id,
             }
+        finally:
+            self._lock.release()
 
     def is_open(self) -> bool:
         proc = self._proc
         return proc is not None and proc.poll() is None
 
     def eval_script(self, body: str, *, timeout: int) -> dict:
-        self.ensure_open(timeout=max(30, timeout))
+        deadline = time.monotonic() + timeout
+        self.ensure_open(timeout=_rpc_budget(deadline, self.target.name))
         with self._lock:
             assert self._proc is not None and self._proc.stdin is not None and self._queue is not None
             req_id = uuid.uuid4().hex[:12]
@@ -2122,24 +2342,23 @@ throw 'Session-1 TCP bridge did not publish a loopback port within 15s'
                 self._proc.stdin.write(req + "\n")
                 self._proc.stdin.flush()
             except OSError as exc:
-                self.close()
-                raise RuntimeError(f"[{self.target.name}] Session-1 bridge write failed: {exc}") from exc
+                self.close(force=True)
+                raise PsTransportError(f"[{self.target.name}] Session-1 bridge write failed: {exc}") from exc
 
-            deadline = time.monotonic() + timeout
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    self.close()
-                    raise RuntimeError(f"[{self.target.name}] Session-1 bridge request timed out after {timeout}s")
+                    self.close(force=True)
+                    raise PsTransportError(f"[{self.target.name}] Session-1 bridge request timed out after {timeout}s")
                 try:
                     line = self._queue.get(timeout=remaining)
                 except queue.Empty as exc:
-                    self.close()
-                    raise RuntimeError(f"[{self.target.name}] Session-1 bridge request timed out after {timeout}s") from exc
+                    self.close(force=True)
+                    raise PsTransportError(f"[{self.target.name}] Session-1 bridge request timed out after {timeout}s") from exc
                 if line is None:
                     err_txt = "".join(self._stderr_lines).strip()
-                    self.close()
-                    raise RuntimeError(f"[{self.target.name}] Session-1 bridge closed unexpectedly: {err_txt}")
+                    self.close(force=True)
+                    raise PsTransportError(f"[{self.target.name}] Session-1 bridge closed unexpectedly: {err_txt}")
                 line = line.strip()
                 if not line.startswith("{"):
                     continue
@@ -2200,9 +2419,11 @@ def exec_ps_on_host(
     *,
     session1: bool,
     sta: bool,
-    timeout: int,
+    timeout: float,
     use_bridge: bool = True,
+    read_only: bool = False,
 ) -> dict:
+    deadline = time.monotonic() + timeout
     if session1 and target.companion_pid is not None:
         body = f"$MioCubeCompanionPid = {int(target.companion_pid)}\n" + body
         if target.service_pid is not None:
@@ -2220,41 +2441,39 @@ try {{
     Remove-Item -LiteralPath $tmpPs1 -Force -ErrorAction SilentlyContinue
 }}
 """
-        return run_powershell_json(target, runner, sta=sta, timeout=timeout + 15)
+        return run_powershell_json(target, runner, sta=sta, timeout=_rpc_budget(deadline, target.name),
+                                   use_bridge=use_bridge, read_only=read_only)
 
     if use_bridge and USE_PERSISTENT_SHELL and USE_SESSION1_BRIDGE:
         if target.transport == "ssh":
             bridge = _get_ssh_bridge(target)
-            for attempt in range(2):
-                try:
-                    return bridge.eval_script(body, timeout=timeout)
-                except RuntimeError as exc:
-                    if "timed out" in str(exc).lower():
-                        raise
-                    bridge.close()
-                    if attempt >= 1:
-                        break
+            try:
+                return bridge.eval_script(body, timeout=_rpc_budget(deadline, target.name))
+            except (PsTransportError, subprocess.TimeoutExpired):
+                if not read_only:
+                    raise
         else:
             body_utf8_b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
-            eval_ps = build_session1_bridge_eval_ps(body_utf8_b64, timeout)
-            for attempt in range(2):
-                try:
-                    raw = run_powershell_json(target, eval_ps, timeout=timeout + 20)
-                    return {
-                        "host": target.name,
-                        "exit": int(raw.get("exit") or 0),
-                        "stdout": base64.b64decode(raw.get("stdoutB64") or "").decode("utf-8", errors="replace"),
-                        "stderr": base64.b64decode(raw.get("stderrB64") or "").decode("utf-8", errors="replace"),
-                        "workerPid": raw.get("pid"),
-                        "sessionId": raw.get("sessionId"),
-                    }
-                except RuntimeError as exc:
-                    if "timed out" in str(exc).lower():
-                        raise
-                    if attempt >= 1:
-                        break
-                    ensure_session1_bridge(target, timeout=30)
-    return _exec_ps_oneshot_session1(target, body, sta=sta, timeout=timeout)
+            budget = _rpc_budget(deadline, target.name)
+            open_ps = build_session1_bridge_open_ps(
+                "MioCube.OpsRun." + uuid.uuid4().hex[:12], boot_seconds=max(1, min(15, int(budget - 3))),
+            )
+            eval_ps = build_session1_bridge_eval_ps(body_utf8_b64, max(0.001, budget - 0.3))
+            try:
+                raw = run_powershell_json(target, "& {\n" + open_ps + "\n} | Out-Null\n" + eval_ps, timeout=budget)
+            except RuntimeError as error:
+                if not read_only or "S1_BRIDGE_DISCONNECTED" not in str(error):
+                    raise
+            else:
+                return {
+                    "host": target.name,
+                    "exit": int(raw.get("exit") or 0),
+                    "stdout": base64.b64decode(raw.get("stdoutB64") or "").decode("utf-8", errors="replace"),
+                    "stderr": base64.b64decode(raw.get("stderrB64") or "").decode("utf-8", errors="replace"),
+                    "workerPid": raw.get("pid"),
+                    "sessionId": raw.get("sessionId"),
+                }
+    return _exec_ps_oneshot_session1(target, body, sta=sta, timeout=_rpc_budget(deadline, target.name))
 
 
 def build_ui_helpers_ps() -> str:
@@ -2268,19 +2487,72 @@ Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public static class MioWin32Ui {
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, IntPtr pid);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint thread, uint other, bool attach);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll", SetLastError=true)] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll", SetLastError=true)] public static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SetProp(IntPtr hwnd, string key, IntPtr value);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr hwnd, string key);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
     [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 }
 "@ -ErrorAction SilentlyContinue
 }
 
-function Get-MioCubeMainWindow([string]$windowContains = $null) {
+function Invoke-MioPhysicalUi([scriptblock]$body) {
+    $previous = [MioWin32Ui]::SetThreadDpiAwarenessContext([IntPtr](-4))
+    if ($previous -eq [IntPtr]::Zero) { throw 'could not set per-monitor-v2 DPI context' }
+    try { & $body }
+    finally {
+        if ([MioWin32Ui]::SetThreadDpiAwarenessContext($previous) -eq [IntPtr]::Zero) {
+            throw 'could not restore the UI thread DPI context'
+        }
+    }
+}
+
+function Set-MioForeground([IntPtr]$hwnd, [int]$show = 9) {
+    [MioWin32Ui]::ShowWindow($hwnd, $show) | Out-Null
+    if ([MioWin32Ui]::GetForegroundWindow() -ne $hwnd) {
+        $activated = [MioWin32Ui]::SetForegroundWindow($hwnd)
+        if (-not $activated) {
+            $foreground = [MioWin32Ui]::GetForegroundWindow()
+            $other = [MioWin32Ui]::GetWindowThreadProcessId($foreground, [IntPtr]::Zero)
+            $thread = [MioWin32Ui]::GetCurrentThreadId()
+            if ($other -and $other -ne $thread -and [MioWin32Ui]::AttachThreadInput($thread, $other, $true)) {
+                try { [MioWin32Ui]::SetForegroundWindow($hwnd) | Out-Null }
+                finally { [void][MioWin32Ui]::AttachThreadInput($thread, $other, $false) }
+            }
+        }
+        Start-Sleep -Milliseconds 120
+    }
+    if ([MioWin32Ui]::GetForegroundWindow() -ne $hwnd) { throw "window $hwnd did not take foreground" }
+}
+
+function Get-MioPhysicalWindowRect([IntPtr]$hwnd) {
+    $rect = New-Object MioWin32Ui+RECT
+    if (-not [MioWin32Ui]::GetWindowRect($hwnd, [ref]$rect) -or
+        $rect.Right -le $rect.Left -or $rect.Bottom -le $rect.Top) {
+        throw "could not measure window $hwnd"
+    }
+    $rect
+}
+
+function Get-MioCubeMainWindow([string]$windowContains = $null, [switch]$NoActivate) {
     if ($null -ne $MioCubeCompanionPid) {
         if ($null -ne $MioCubeServicePid) {
             $service = Get-Process -Id $MioCubeServicePid -ErrorAction Stop
@@ -2352,7 +2624,7 @@ function Get-MioCubeMainWindow([string]$windowContains = $null) {
     if ($hwnd -eq [IntPtr]::Zero) {
         $hwnd = $p.MainWindowHandle
     }
-    if ([MioWin32Ui]::GetForegroundWindow() -ne $hwnd) {
+    if (-not $NoActivate -and [MioWin32Ui]::GetForegroundWindow() -ne $hwnd) {
         [MioWin32Ui]::ShowWindow($hwnd, 9) | Out-Null
         [MioWin32Ui]::SetForegroundWindow($hwnd) | Out-Null
         Start-Sleep -Milliseconds 120
@@ -2419,7 +2691,7 @@ def parse_exec_ps_json(result: dict, host: str) -> dict:
             f"[{host}] Session-1 PS failed (exit={result.get('exit')}): "
             f"{result.get('stderr') or result.get('stdout') or ''}"
         )
-    stdout = result.get("stdout") or ""
+    stdout = (result.get("stdout") or "").lstrip("\ufeff")
     lines = [line.strip() for line in stdout.splitlines() if line.strip().startswith("{")]
     if not lines:
         raise RuntimeError(f"[{host}] expected JSON output from Session-1 PS, got: {stdout!r}")
@@ -2442,10 +2714,10 @@ def ui_dump(
 ) -> dict:
     win_expr = ps_quote(window_contains) if window_contains else "$null"
     body = _ensure_ui_helpers_ps() + f"""
-$w = Get-MioCubeMainWindow {win_expr}
+Invoke-MioPhysicalUi {{
+$w = Get-MioCubeMainWindow {win_expr} -NoActivate
 $items = Walk-UiElements $w.Root
-$rect = New-Object MioWin32Ui+RECT
-[void][MioWin32Ui]::GetWindowRect($w.Hwnd, [ref]$rect)
+$rect = Get-MioPhysicalWindowRect $w.Hwnd
 $controls = @()
 $texts = @()
 foreach ($it in $items) {{
@@ -2474,8 +2746,9 @@ foreach ($it in $items) {{
     texts = $texts
     controls = $controls
 }} | ConvertTo-Json -Compress -Depth 5
+}}
 """
-    res = exec_ps_on_host(target, body, session1=True, sta=True, timeout=timeout)
+    res = exec_ps_on_host(target, body, session1=True, sta=True, timeout=timeout, read_only=True)
     return parse_exec_ps_json(res, target.name)
 
 
@@ -2486,42 +2759,47 @@ def ui_click(
     contains: bool = False,
     after_text: str | None = None,
     after_exact: bool = False,
+    stop_at: str | None = None,
     window_contains: str | None = None,
     index: int = 0,
     timeout: int = 45,
 ) -> dict:
     after_expr = ps_quote(after_text) if after_text else "$null"
     win_expr = ps_quote(window_contains) if window_contains else "$null"
+    stop_expr = ps_quote(stop_at) if stop_at else "$null"
     contains_expr = "$true" if contains else "$false"
     after_exact_expr = "$true" if after_exact else "$false"
     body = _ensure_ui_helpers_ps() + f"""
+Invoke-MioPhysicalUi {{
 $needle = {ps_quote(text)}
 $contains = {contains_expr}
 $afterText = {after_expr}
 $afterExact = {after_exact_expr}
 $targetIndex = {int(index)}
-$w = Get-MioCubeMainWindow {win_expr}
+$stop = {stop_expr}
+$w = Get-MioCubeMainWindow {win_expr} -NoActivate
 $items = Walk-UiElements $w.Root
 $seenAfter = [string]::IsNullOrEmpty($afterText)
-$matches = @()
+$matchedControls = @()
 foreach ($it in $items) {{
     $n = ($it.Name -replace "\\r?\\n", " ").Trim()
     if (-not $n) {{ continue }}
     if (-not $seenAfter) {{
-        $anchorHit = if ($afterExact) {{ $n -eq $afterText }} else {{ $n.Contains($afterText) }}
+        $anchorHit = if ($afterExact) {{ $n -ceq $afterText }} else {{ $n.Contains($afterText) }}
         if ($anchorHit) {{ $seenAfter = $true }}
         continue
     }}
-    $hit = if ($contains) {{ $n.Contains($needle) }} else {{ $n -eq $needle }}
-    if ($hit) {{ $matches += $it }}
+    if ($stop -and $n -cmatch $stop) {{ break }}
+    $hit = if ($contains) {{ $n.Contains($needle) }} else {{ $n -ceq $needle }}
+    if ($hit) {{ $matchedControls += $it }}
 }}
-if ($matches.Count -eq 0 -and -not [string]::IsNullOrEmpty($afterText)) {{
+if ($matchedControls.Count -eq 0 -and -not [string]::IsNullOrEmpty($afterText)) {{
     throw "UI control not found after '$afterText': $needle"
 }}
-if ($matches.Count -le $targetIndex) {{
-    throw "UI control not found (matches=$($matches.Count), index=$targetIndex): $needle"
+if ($matchedControls.Count -le $targetIndex) {{
+    throw "UI control not found (matches=$($matchedControls.Count), index=$targetIndex): $needle"
 }}
-$chosen = $matches[$targetIndex]
+$chosen = $matchedControls[$targetIndex]
 $method = $null
 if ($chosen.CanInvoke) {{
     $pat = $chosen.Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
@@ -2534,8 +2812,20 @@ if ($chosen.CanInvoke) {{
 }} elseif ($chosen.Rect -and $chosen.Rect.w -gt 0 -and $chosen.Rect.h -gt 0) {{
     $cx = $chosen.Rect.x + [int]($chosen.Rect.w / 2)
     $cy = $chosen.Rect.y + [int]($chosen.Rect.h / 2)
-    [MioWin32Ui]::SetCursorPos($cx, $cy) | Out-Null
+    Set-MioForeground $w.Hwnd
+    if (-not [MioWin32Ui]::SetCursorPos($cx, $cy)) {{ throw "could not move cursor to '$needle'" }}
     Start-Sleep -Milliseconds 60
+    $point = New-Object MioWin32Ui+POINT
+    if (-not [MioWin32Ui]::GetCursorPos([ref]$point) -or $point.X -ne $cx -or $point.Y -ne $cy -or
+        [MioWin32Ui]::GetAncestor([MioWin32Ui]::WindowFromPoint($point), 2) -ne $w.Hwnd -or
+        [MioWin32Ui]::GetForegroundWindow() -ne $w.Hwnd) {{
+        throw "cursor did not reach '$needle' in the foreground window"
+    }}
+    Add-Type -AssemblyName WindowsBase
+    $hit = [Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($cx, $cy))
+    $walker = [Windows.Automation.TreeWalker]::RawViewWalker
+    while ($hit -and -not $hit.Equals($chosen.Element)) {{ $hit = $walker.GetParent($hit) }}
+    if (-not $hit) {{ throw "another UI element covers '$needle'" }}
     [MioWin32Ui]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
     [MioWin32Ui]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
     $method = 'mouse'
@@ -2548,8 +2838,9 @@ Start-Sleep -Milliseconds 200
     clicked = ($chosen.Name -replace "\\r?\\n", " ").Trim()
     controlType = $chosen.ControlType
     method = $method
-    matchCount = $matches.Count
+    matchCount = $matchedControls.Count
 }} | ConvertTo-Json -Compress
+}}
 """
     res = exec_ps_on_host(target, body, session1=True, sta=True, timeout=timeout)
     return parse_exec_ps_json(res, target.name)
@@ -2571,6 +2862,7 @@ def build_ui_screenshot_ps(
     full_expr = "$true" if full_screen else "$false"
     win_expr = ps_quote(window_contains) if window_contains else "$null"
     body = _ensure_ui_helpers_ps() + f"""
+Invoke-MioPhysicalUi {{
 $fullScreen = {full_expr}
 $bmp = $null
 $rectObj = $null
@@ -2583,8 +2875,7 @@ if ($fullScreen) {{
     $rectObj = [ordered]@{{ x = $bounds.Left; y = $bounds.Top; w = $bounds.Width; h = $bounds.Height }}
 }} else {{
     $w = Get-MioCubeMainWindow {win_expr}
-    $r = New-Object MioWin32Ui+RECT
-    [void][MioWin32Ui]::GetWindowRect($w.Hwnd, [ref]$r)
+    $r = Get-MioPhysicalWindowRect $w.Hwnd
     $width = [Math]::Max(1, $r.Right - $r.Left)
     $height = [Math]::Max(1, $r.Bottom - $r.Top)
     $bmp = {_SCREENSHOT_BITMAP_PS.format(w="$width", h="$height")}
@@ -2593,6 +2884,7 @@ if ($fullScreen) {{
     $printed = [MioWin32Ui]::PrintWindow($w.Hwnd, $hdc, 2)
     $g.ReleaseHdc($hdc)
     if (-not $printed) {{
+        Set-MioForeground $w.Hwnd
         $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
     }}
     $g.Dispose()
@@ -2609,6 +2901,7 @@ $bmp.Dispose()
     bytes = $bytes.Length
     pngBase64 = [Convert]::ToBase64String($bytes)
 }} | ConvertTo-Json -Compress
+}}
 """
     return body
 

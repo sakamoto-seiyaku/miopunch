@@ -1,4 +1,4 @@
-use super::{ApartmentLifetime, SaveDrop, stream::StagedSelection};
+use super::{ApartmentLifetime, Release, SaveDrop, stream::StagedSelection};
 use crate::{
     native_file_transfer::DragSelection,
     windows_clipboard_com::{
@@ -10,6 +10,7 @@ use std::{
     mem::ManuallyDrop,
     sync::{Arc, Mutex, OnceLock},
 };
+use tokio_util::sync::CancellationToken;
 use windows::{
     Win32::{
         Foundation::{
@@ -53,16 +54,38 @@ struct Activity {
 }
 
 #[derive(Default)]
-pub(super) struct Extraction(Mutex<Activity>);
+pub(super) struct Extraction(
+    Mutex<Activity>,
+    CancellationToken,
+    Option<Arc<Mutex<Release>>>,
+);
 
 impl Extraction {
     pub(super) fn for_release(
         claim: Box<dyn FnOnce() -> tokio_util::sync::DropGuard + Send>,
+        release: Arc<Mutex<Release>>,
     ) -> Self {
-        Self(Mutex::new(Activity {
-            claim: Some(claim),
-            ..Activity::default()
-        }))
+        Self(
+            Mutex::new(Activity {
+                claim: Some(claim),
+                ..Activity::default()
+            }),
+            CancellationToken::new(),
+            Some(release),
+        )
+    }
+
+    pub(super) fn cancel_staging(&self) {
+        self.1.cancel();
+    }
+
+    pub(super) fn staging_finished(&self, saved: bool) {
+        if let Some(release) = &self.2 {
+            let discard = release.lock().unwrap().discard.take();
+            if !saved && let Some(discard) = discard {
+                discard();
+            }
+        }
     }
     pub(super) fn begin_drop(&self) {
         let mut state = self.0.lock().unwrap();
@@ -79,6 +102,7 @@ impl Extraction {
         state.phase = if copied && state.phase == Phase::Dropping {
             Phase::Accepted
         } else {
+            self.cancel_staging();
             state.holder.take();
             Phase::Closed
         };
@@ -191,6 +215,7 @@ pub(super) fn create(
             save,
             staged: OnceLock::new(),
             lifetime: lifetime.clone(),
+            extraction: extraction.clone(),
             executor,
         })
     });
@@ -220,6 +245,7 @@ pub(super) struct Attachment {
     save: Arc<Mutex<Option<SaveDrop>>>,
     staged: OnceLock<Result<Arc<StagedSelection>>>,
     lifetime: Arc<ApartmentLifetime>,
+    extraction: Arc<Extraction>,
     executor: tokio::runtime::Handle,
 }
 
@@ -228,8 +254,17 @@ impl Attachment {
         self.staged
             .get_or_init(|| {
                 let save = self.save.lock().unwrap().take().ok_or(STG_E_READFAULT)?;
-                StagedSelection::receive(save, self.lifetime.clone(), &self.executor)
-                    .map_err(|_| STG_E_READFAULT.into())
+                StagedSelection::receive(
+                    save,
+                    self.lifetime.clone(),
+                    self.extraction.1.clone(),
+                    self.extraction.clone(),
+                    &self.executor,
+                )
+                .map_err(|_| {
+                    self.extraction.staging_finished(false);
+                    STG_E_READFAULT.into()
+                })
             })
             .as_ref()
             .map_err(Clone::clone)

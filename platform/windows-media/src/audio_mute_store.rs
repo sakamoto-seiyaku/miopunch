@@ -505,13 +505,23 @@ fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
         Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
         core::PCWSTR,
     };
-    let wide = |path: &Path| -> Vec<u16> {
-        path.as_os_str()
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        // Canonicalize the existing parent into extended-length form without
+        // resolving the entry being replaced (which need not exist).
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .canonicalize()?;
+        Ok(parent
+            .join(name)
+            .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
-            .collect()
-    };
-    let (source, target) = (wide(source), wide(target));
+            .collect())
+    }
+    let (source, target) = (wide(source)?, wide(target)?);
     // SAFETY: both buffers are NUL-terminated and outlive the call.
     unsafe {
         MoveFileExW(
@@ -520,7 +530,16 @@ fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
     }
-    .map_err(io::Error::from)
+    .map_err(|error| {
+        let hr = error.code().0;
+        // Preserve non-Win32 HRESULTs and unwrap HRESULT_FROM_WIN32.
+        let code = if hr as u32 & 0xFFFF_0000 == 0x8007_0000 {
+            hr & 0xFFFF
+        } else {
+            hr
+        };
+        io::Error::from_raw_os_error(code)
+    })
 }
 
 #[cfg(not(windows))]
@@ -658,6 +677,37 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         AudioMuteRestoreStore::in_dir(dir)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_long_path_replacement_reports_raw_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows::Win32::{
+            Foundation::ERROR_SHARING_VIOLATION,
+            Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE},
+        };
+
+        let base = temp_store("long-rename");
+        let root = base.path().parent().unwrap();
+        let directory = root.join("a".repeat(150)).join("b".repeat(150));
+        fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("target");
+        let source = directory.join("staging");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(&source)
+            .unwrap();
+        let error = replace_file(&source, &target).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION.0 as i32));
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        drop(reader);
+        replace_file(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

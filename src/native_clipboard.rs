@@ -8,9 +8,10 @@ use crate::{
     },
     channel_stream::{ChannelStream, MemberPair},
     clipboard::{
-        self, ClipboardError, ClipboardFileOpen, ClipboardStatus, ENTRY_TTL, EntryRef,
-        EntryVersion, FileReceipt, Format, HostRevision, LocalCurrent, OPERATION_TIMEOUT, Offer,
-        PASTE_LEASE_TTL, PASTE_TIMEOUT, Reply, Request, WireVersion, sanitize_clipboard_error,
+        self, ClipboardCapability, ClipboardError, ClipboardFileOpen, ClipboardStatus, ENTRY_TTL,
+        EntryRef, EntryVersion, FileReceipt, Format, HostRevision, LocalCurrent, OPERATION_TIMEOUT,
+        Offer, PASTE_LEASE_TTL, PASTE_TIMEOUT, Reply, Request, WireVersion,
+        sanitize_clipboard_error,
     },
     data_stream::{CHUNK_BYTES, DataStream},
     forwarding::ChannelReady,
@@ -348,8 +349,15 @@ struct FileChannelRuntime {
     tasks: JoinSet<()>,
 }
 
+pub(crate) type ClipboardCapabilityProbe = Arc<dyn Fn() -> ClipboardCapability + Send + Sync>;
+
+tokio::task_local! {
+    pub(crate) static CLIPBOARD_CAPABILITY_PROBE: ClipboardCapabilityProbe;
+}
+
 pub(crate) struct NativeClipboard {
     state: SyncMutex<RelayState>,
+    capability_probe: SyncMutex<Option<ClipboardCapabilityProbe>>,
     running: SyncMutex<Option<Running>>,
     setup: Mutex<()>,
     receiving: Semaphore,
@@ -381,9 +389,13 @@ impl NativeClipboard {
         files: Arc<NativeFiles>,
         channel_budget: Arc<ChannelContext>,
     ) -> Arc<Self> {
+        let probe = CLIPBOARD_CAPABILITY_PROBE.try_with(Arc::clone).ok();
+        let capability = probe
+            .as_ref()
+            .map_or_else(system_clipboard::capability, |probe| probe());
         Arc::new(Self {
             state: SyncMutex::new(RelayState {
-                status: ClipboardStatus::new(system_clipboard::capability()),
+                status: ClipboardStatus::new(capability),
                 local: LocalCurrent::new(local, rand::random()),
                 access: None,
                 enforced_pullable_peers: std::collections::BTreeSet::new(),
@@ -397,6 +409,7 @@ impl NativeClipboard {
                 pending: None,
                 installed: None,
             }),
+            capability_probe: SyncMutex::new(probe),
             running: SyncMutex::new(None),
             setup: Mutex::new(()),
             receiving: Semaphore::new(8),
@@ -421,6 +434,33 @@ impl NativeClipboard {
             #[cfg(test)]
             test_file_channel_resumes: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    pub(crate) fn set_clipboard_capability_probe(&self, probe: ClipboardCapabilityProbe) {
+        *self.capability_probe.lock().unwrap() = Some(probe);
+    }
+
+    pub(crate) fn probed_capability(&self) -> Option<ClipboardCapability> {
+        let probe = self.capability_probe.lock().unwrap().clone()?;
+        Some(probe())
+    }
+
+    pub(crate) async fn idle_capability(&self) -> ClipboardCapability {
+        match self.probed_capability() {
+            Some(capability) => capability,
+            None => system_clipboard::current_capability().await,
+        }
+    }
+
+    pub(crate) async fn status_with_capability(&self) -> ClipboardStatus {
+        let mut status = self.status();
+        status.capability = if let Some(session) = self.session() {
+            status.enabled &= session.host.is_available();
+            session.host.capability()
+        } else {
+            self.idle_capability().await
+        };
+        status
     }
 
     fn channel_budget(&self) -> Arc<ChannelContext> {
@@ -617,9 +657,8 @@ impl NativeClipboard {
         }
     }
 
-    /// Retires all user-session clipboard state immediately when the Session N
-    /// User Companion disconnects (console switch / logoff / UI exit), while
-    /// keeping the Service clipboard relay enabled and ready for reattach.
+    /// Retires user-session clipboard state when the Conn #3 clipboard
+    /// backend disappears. The relay remains configured for reattach.
     pub(crate) fn retire_companion_state(&self) {
         let host_capability = self.session().map(|s| s.host.capability());
         let mut state = self.state.lock().unwrap();
@@ -866,6 +905,7 @@ impl NativeClipboard {
     ) -> Option<EntryRef> {
         let mut state = self.state.lock().unwrap();
         if !state.status.enabled
+            || session.cancel.is_cancelled()
             || !session.host.is_available()
             || !session.host.still_current(snapshot.revision)
         {
@@ -5118,6 +5158,10 @@ impl NativeClipboard {
             host.close().await;
             return Ok(self.status());
         }
+        if !host.is_available() {
+            host.close().await;
+            return Err(ClipboardError::Unavailable.into());
+        }
         // The startup observation is just a baseline. Do not read or publish it.
         changes.borrow_and_update();
         {
@@ -5157,6 +5201,7 @@ impl NativeClipboard {
         session.wake.notify_one();
         let task = tokio::spawn(self.clone().monitor(session.clone(), changes, renders));
         *self.running.lock().unwrap() = Some(Running { session, task });
+        runtime.notify_service_sync();
         Ok(self.status())
     }
 
@@ -5209,13 +5254,19 @@ impl NativeClient {
 
     pub(crate) async fn enable_clipboard_with_host(
         &self,
-        host: Arc<dyn ClipboardHost>,
+        host: Arc<crate::windows_service::collab_clipboard::ServiceClipboardHost>,
         changes: watch::Receiver<Snapshot>,
         renders: mpsc::Receiver<RenderRequest>,
         wake: Arc<Notify>,
     ) -> Result<serde_json::Value, ClientError> {
         let runtime = self.runtime();
         runtime.require_ready()?;
+        let clipboard = Arc::downgrade(&runtime.clipboard);
+        host.set_on_detach(Arc::new(move || {
+            if let Some(clipboard) = clipboard.upgrade() {
+                clipboard.retire_companion_state();
+            }
+        }));
         runtime
             .clipboard
             .enable_with_host(&runtime, host, changes, renders, wake)
@@ -5228,12 +5279,7 @@ impl NativeClient {
     }
 
     pub async fn clipboard_status(&self) -> Result<serde_json::Value, ClientError> {
-        let mut status = self.runtime().clipboard.status();
-        if let Some(session) = self.runtime().clipboard.session() {
-            status.capability = session.host.capability();
-        } else if !status.enabled {
-            status.capability = system_clipboard::current_capability().await;
-        }
+        let status = self.runtime().clipboard.status_with_capability().await;
         Ok(serde_json::to_value(status)?)
     }
 }
@@ -5243,19 +5289,20 @@ impl NativeClientRuntime {
         self.clipboard.stop_now();
         let _setup = self.clipboard.setup.lock().await;
         self.clipboard.close_locked().await;
+        let capable = self.clipboard.probed_capability().map_or_else(
+            || system_clipboard::capability().read,
+            |capability| capability.read,
+        );
         let _writer =
             crate::native_services::NativeServices::lock_policy_writer(&self.services).await;
         let node = self.node.lock().await;
         self.services
             .lock()
             .await
-            .declare_clipboard(
-                &node,
-                &self.files,
-                system_clipboard::capability().read,
-                false,
-            )
-            .await
+            .declare_clipboard(&node, &self.files, capable, false)
+            .await?;
+        self.notify_service_sync();
+        Ok(())
     }
 }
 

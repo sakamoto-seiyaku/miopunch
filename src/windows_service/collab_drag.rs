@@ -29,6 +29,7 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 #[cfg(not(test))]
 use tracing::debug;
+use tracing::warn;
 
 use crate::{
     desktop_input::Point,
@@ -64,6 +65,10 @@ pub const SERVICE_DRAG_FILE_IO_UNAVAILABLE: &str =
     "Session 0 service refuses direct file drag I/O; file transfer must run in the User Companion process";
 const DRAG_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAG_SAVE_RPC_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+// Same serialized DragSelection budget as native_desktop_input::write_entry.
+// The shared descriptor validator has no file-count cap.
+const SELECTION_METADATA_LIMIT: usize = 1024 * 1024;
+const MAX_ACTIVE_DRAG_SESSIONS: usize = 64;
 
 const DRAG_STREAM_KIND: &str = "file_drag_stream_v1";
 const DROP_RECORD: u64 = u64::MAX;
@@ -586,7 +591,9 @@ struct ActiveServiceDrop {
     #[cfg(windows)]
     _claim_guard: Option<tokio_util::sync::DropGuard>,
     discard: Option<Box<dyn FnOnce() + Send>>,
+    gesture: CancellationToken,
     cancel: CancellationToken,
+    release_sent: Arc<AtomicBool>,
     release_pending: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
 }
@@ -595,6 +602,9 @@ impl ActiveServiceDrop {
     fn finish(mut self, accepted: bool) {
         self.release_pending.store(false, Ordering::Release);
         self.finished.store(true, Ordering::Release);
+        if !accepted && !self.release_sent.load(Ordering::Acquire) {
+            self.gesture.cancel();
+        }
         self.cancel.cancel();
         #[cfg(test)]
         let _ = self.save.take();
@@ -806,11 +816,22 @@ impl CompanionDesktopDragHost {
             if !descriptor.valid() {
                 let _ =
                     conn.send_control_reliable(DragStreamControl::ReleaseSelection { id }.encode());
+                warn!(
+                    bridge_id,
+                    "Conn #3 drag selection rejected: invalid descriptor"
+                );
                 return;
             }
-            if state.outgoing_drags.contains_key(&id)
-                || state.outgoing_drags.len() >= COLLAB_MAX_INFLIGHT_RPCS
-            {
+            if state.outgoing_drags.contains_key(&id) {
+                return;
+            }
+            if state.outgoing_drags.len() >= MAX_ACTIVE_DRAG_SESSIONS {
+                let _ =
+                    conn.send_control_reliable(DragStreamControl::ReleaseSelection { id }.encode());
+                warn!(
+                    bridge_id,
+                    "Conn #3 drag selection rejected: too many active selections"
+                );
                 return;
             }
             let live = conn.cancel_token().child_token();
@@ -865,13 +886,23 @@ pub(crate) struct RemoteIncomingDrag {
     state: Arc<Mutex<ServiceDragState>>,
     conn: Arc<CollabConn>,
     drop_id: u64,
+    release_sent: Arc<AtomicBool>,
     release_pending: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
 }
 
 impl IncomingDrag for RemoteIncomingDrag {
     fn activate(&mut self) -> Result<(), ClientError> {
-        if self.finished.load(Ordering::Acquire) || !self.conn.is_open() {
+        let prepared = self
+            .state
+            .lock()
+            .unwrap()
+            .active_drops
+            .get(&self.drop_id)
+            .is_some_and(|active| {
+                active.bridge_id == self.conn.bridge_id() && !active.cancel.is_cancelled()
+            });
+        if !prepared || !self.conn.is_open() {
             finish_service_drop(&self.state, self.drop_id, false);
             return Err(FILE_DRAG_UNAVAILABLE_ERROR.into());
         }
@@ -888,14 +919,23 @@ impl IncomingDrag for RemoteIncomingDrag {
 
     fn release(&self, point: Point, focus: &FocusStop) {
         let sent = focus.while_active(|| {
-            if self.finished.load(Ordering::Acquire) || !self.conn.is_open() {
+            let state = self.state.lock().unwrap();
+            if !self.conn.is_open()
+                || !state.active_drops.get(&self.drop_id).is_some_and(|active| {
+                    active.bridge_id == self.conn.bridge_id() && !active.cancel.is_cancelled()
+                })
+            {
                 return false;
+            }
+            if self.release_sent.swap(true, Ordering::AcqRel) {
+                return true;
             }
             self.release_pending.store(true, Ordering::Release);
             if !self.conn.send_control_reliable(CollabControl::DragRelease {
                 drop_id: self.drop_id,
                 point,
             }) {
+                self.release_sent.store(false, Ordering::Release);
                 self.release_pending.store(false, Ordering::Release);
                 return false;
             }
@@ -913,7 +953,7 @@ impl IncomingDrag for RemoteIncomingDrag {
 
 impl Drop for RemoteIncomingDrag {
     fn drop(&mut self) {
-        if !self.finished.load(Ordering::Acquire) && !self.release_pending.load(Ordering::Acquire) {
+        if !self.finished.load(Ordering::Acquire) && !self.release_sent.load(Ordering::Acquire) {
             let _ = self
                 .conn
                 .send_control_reliable(CollabControl::DragCancelDrop {
@@ -936,13 +976,13 @@ impl DesktopDragHost for CompanionDesktopDragHost {
 
     fn arm_drag_edge(&self, cursor: Point, delta: Point) {
         if let Some((_bridge_id, conn)) = self.active_conn() {
-            let _ = conn.try_send_control(CollabControl::DragArmEdge { cursor, delta });
+            conn.set_drag_edge(Some((cursor, delta)));
         }
     }
 
     fn clear_drag_edge(&self) {
         if let Some((_bridge_id, conn)) = self.active_conn() {
-            let _ = conn.send_control_reliable(CollabControl::DragClearEdge);
+            conn.set_drag_edge(None);
         }
     }
 }
@@ -973,6 +1013,7 @@ impl CompanionDesktopDragHost {
         };
 
         let release_pending = Arc::new(AtomicBool::new(false));
+        let release_sent = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let drop_cancel = focus.child_token();
         let drop_id = {
@@ -1002,7 +1043,9 @@ impl CompanionDesktopDragHost {
                     #[cfg(windows)]
                     _claim_guard: None,
                     discard: Some(discard),
+                    gesture: focus.clone(),
                     cancel: drop_cancel.clone(),
+                    release_sent: release_sent.clone(),
                     release_pending: release_pending.clone(),
                     finished: finished.clone(),
                 },
@@ -1032,44 +1075,40 @@ impl CompanionDesktopDragHost {
             );
             let reply = tokio::select! {
                 biased;
-                _ = focus.cancelled() => {
+                _ = drop_cancel.cancelled() => {
                     return Err("file drag cancelled before preparation completed".into());
                 }
                 res = call_fut => res,
             };
             match reply {
                 Ok(CollabControl::DragPrepareDropReply { result: Ok(()), .. }) => {
+                    if drop_cancel.is_cancelled() || !conn.is_open() {
+                        return Err(FILE_DRAG_UNAVAILABLE_ERROR.into());
+                    }
                     preparation.prepared = true;
                     let state = preparation.state.clone();
                     // Watch `focus` cancellation; if focus ends while not releasing,
                     // cancel the Companion OLE drag and clean up unclaimed drop callbacks.
                     let watch_state = state.clone();
                     let watch_conn = conn.clone();
-                    let watch_release = release_pending.clone();
+                    let watch_release = release_sent.clone();
                     let watch_finished = finished.clone();
                     let watch_cancel = drop_cancel.clone();
                     tokio::spawn(async move {
-                        tokio::select! {
-                            biased;
-                            _ = watch_cancel.cancelled() => {
-                                if !watch_finished.load(Ordering::Acquire)
-                                    && !watch_release.load(Ordering::Acquire)
-                                {
-                                    let _ = watch_conn.send_control_reliable(
-                                        CollabControl::DragCancelDrop { drop_id },
-                                    );
-                                    finish_service_drop(&watch_state, drop_id, false);
-                                }
-                            }
-                            _ = watch_conn.cancel_token().cancelled() => {
-                                finish_service_drop(&watch_state, drop_id, false);
-                            }
+                        watch_cancel.cancelled().await;
+                        if !watch_finished.load(Ordering::Acquire)
+                            && !watch_release.load(Ordering::Acquire)
+                        {
+                            let _ = watch_conn
+                                .send_control_reliable(CollabControl::DragCancelDrop { drop_id });
+                            finish_service_drop(&watch_state, drop_id, false);
                         }
                     });
                     Ok(Box::new(RemoteIncomingDrag {
                         state,
                         conn,
                         drop_id,
+                        release_sent,
                         release_pending,
                         finished,
                     }) as Box<dyn IncomingDrag>)
@@ -1095,6 +1134,14 @@ impl CollabSubsystemHandler for CompanionDesktopDragHost {
     }
 
     fn on_attach(&self, attachment: &CollabAttachment) {
+        if !attachment
+            .conn
+            .capabilities()
+            .iter()
+            .any(|cap| cap == CAP_FILE_DRAG_V1)
+        {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
         state.attached_bridge_id = Some(attachment.bridge_id);
         drop(state);
@@ -1118,13 +1165,16 @@ impl CollabSubsystemHandler for CompanionDesktopDragHost {
             (desktop_input, outgoing, drops)
         };
 
-        // Immediately clear drag_host so subsequent EnterSelection declines cleanly
-        // while leaving DesktopHost keyboard/mouse crossing unaffected.
-        if let Some(desktop_input) = desktop_input {
-            desktop_input.set_drag_host(None);
-        }
         for token in outgoing {
             token.cancel();
+        }
+        for active in &drops {
+            active.gesture.cancel();
+        }
+        // Removing the host ends the generation's owned DesktopInput focus,
+        // including a drag still negotiating prepare/commit.
+        if let Some(desktop_input) = desktop_input {
+            desktop_input.set_drag_host(None);
         }
         for active in drops {
             active.finish(false);
@@ -1138,6 +1188,22 @@ impl CollabSubsystemHandler for CompanionDesktopDragHost {
         message: &CollabControl,
     ) -> bool {
         match message {
+            CollabControl::DragSelectionRejected { reason } => {
+                if self.state.lock().unwrap().attached_bridge_id == Some(bridge_id) {
+                    warn!(bridge_id, %reason, "Conn #3 companion rejected the drag selection");
+                }
+                true
+            }
+            CollabControl::DragReleaseResolved { drop_id } => {
+                let state = self.state.lock().unwrap();
+                if let Some(active) = state.active_drops.get(drop_id)
+                    && active.bridge_id == bridge_id
+                    && active.release_sent.load(Ordering::Acquire)
+                {
+                    active.release_pending.store(false, Ordering::Release);
+                }
+                true
+            }
             CollabControl::Extension {
                 kind, payload_json, ..
             } if kind == DRAG_STREAM_KIND => {
@@ -1199,7 +1265,7 @@ impl CollabSubsystemHandler for CompanionDesktopDragHost {
                     if paths.is_empty() {
                         return true;
                     }
-                    let live = CancellationToken::new();
+                    let live = conn.cancel_token().child_token();
                     if let Some(prior) = state
                         .outgoing_drags
                         .insert(*drag_selection_id, live.clone())
@@ -1360,7 +1426,9 @@ impl CollabSubsystemHandler for DragHostAttachAdapter {
 
     fn on_attach(&self, attachment: &CollabAttachment) {
         self.host.on_attach(attachment);
-        self.desktop_input.set_drag_host(Some(self.host.clone()));
+        if self.host.active_conn().is_some() {
+            self.desktop_input.set_drag_host(Some(self.host.clone()));
+        }
     }
 
     fn on_detach(&self, bridge_id: u64, reason: &str) {
@@ -1383,6 +1451,10 @@ impl CollabSubsystemHandler for DragHostAttachAdapter {
 
 /// Platform or test OLE drag backend owned by the Session N User Companion.
 pub(crate) trait CompanionDragBackend: Send + Sync {
+    fn input_desktop_active(&self) -> bool {
+        true
+    }
+
     fn arm_drag_edge(&self, cursor: Point, delta: Point);
     fn clear_drag_edge(&self);
     fn prepare_drop(
@@ -1418,6 +1490,10 @@ impl WindowsCompanionDragBackend {
 
 #[cfg(windows)]
 impl CompanionDragBackend for WindowsCompanionDragBackend {
+    fn input_desktop_active(&self) -> bool {
+        crate::windows_desktop_input::interactive()
+    }
+
     fn arm_drag_edge(&self, cursor: Point, delta: Point) {
         self.edge_thread.arm(cursor, delta);
     }
@@ -1452,6 +1528,7 @@ struct CompanionDropEntry {
     token: CancellationToken,
     incoming: Option<CompanionIncoming>,
     selection: DragSelection,
+    resolved: bool,
     destination: Option<PathBuf>,
     opened: HashSet<String>,
 }
@@ -1485,7 +1562,7 @@ impl CompanionDrops {
         if self.active.contains_key(&drop_id) || self.finished.contains(&drop_id) {
             return Err("duplicate drag drop ID");
         }
-        if self.active.len() == COLLAB_MAX_INFLIGHT_RPCS {
+        if self.active.len() == MAX_ACTIVE_DRAG_SESSIONS {
             return Err("too many active file drops");
         }
         self.active.insert(drop_id, entry);
@@ -1591,14 +1668,14 @@ impl CompanionDragRunner {
         Ok(drag_selection_id)
     }
 
-    async fn emit_stream_selection(
+    pub(super) async fn emit_stream_selection(
         &self,
         cursor: Point,
         delta: Point,
         paths: Vec<PathBuf>,
         live: CancellationToken,
     ) -> Result<u64, ClientError> {
-        if paths.is_empty() || paths.len() > COLLAB_MAX_INFLIGHT_RPCS {
+        if paths.is_empty() {
             return Err(FileError::InvalidFile.into());
         }
         let cancel_open = self.conn.cancel_token().child_token();
@@ -1626,16 +1703,27 @@ impl CompanionDragRunner {
             }
             Ok::<_, ClientError>((DragSelection { items }, files))
         });
-        let (descriptor, files) = tokio::select! {
+        let (mut descriptor, files) = tokio::select! {
             biased;
             _ = live.cancelled() => return Err(FileError::Cancelled.into()),
             _ = self.conn.cancel_token().cancelled() => return Err(FILE_DRAG_UNAVAILABLE_ERROR.into()),
             result = open => result??,
         };
+        if !descriptor.valid() {
+            return Err(FileError::InvalidFile.into());
+        }
+        if serde_json::to_vec(&descriptor)?.len() > SELECTION_METADATA_LIMIT {
+            for item in &mut descriptor.items {
+                item.preview = None;
+            }
+            if serde_json::to_vec(&descriptor)?.len() > SELECTION_METADATA_LIMIT {
+                return Err("drag selection metadata too large".into());
+            }
+        }
         let id = self.next_selection_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut selections = self.selections.lock().unwrap();
-            if selections.len() >= COLLAB_MAX_INFLIGHT_RPCS {
+            if selections.len() >= MAX_ACTIVE_DRAG_SESSIONS {
                 return Err(FileError::Busy.into());
             }
             selections.insert(id, files);
@@ -1690,9 +1778,19 @@ impl CompanionDragRunner {
                     live,
                 } = event
                 {
-                    let _ = runner
-                        .emit_stream_selection(cursor, delta, paths, live)
-                        .await;
+                    if let Err(error) = runner
+                        .emit_stream_selection(cursor, delta, paths, live.clone())
+                        .await
+                        && !live.is_cancelled()
+                        && runner.conn.is_open()
+                    {
+                        let _ = runner
+                            .conn
+                            .send_control(CollabControl::DragSelectionRejected {
+                                reason: error.to_string(),
+                            })
+                            .await;
+                    }
                 }
             }
         })
@@ -1733,7 +1831,11 @@ impl CompanionDragRunner {
                 true
             }
             CollabControl::DragArmEdge { cursor, delta } => {
-                self.backend.arm_drag_edge(cursor, delta);
+                if self.backend.input_desktop_active() {
+                    self.backend.arm_drag_edge(cursor, delta);
+                } else {
+                    self.backend.clear_drag_edge();
+                }
                 true
             }
             CollabControl::DragClearEdge => {
@@ -1745,6 +1847,16 @@ impl CompanionDragRunner {
                 drop_id,
                 selection,
             } => {
+                if !self.backend.input_desktop_active() {
+                    let _ = self
+                        .conn
+                        .send_control(CollabControl::DragPrepareDropReply {
+                            req_id,
+                            result: Err("the Default input desktop is not active".into()),
+                        })
+                        .await;
+                    return true;
+                }
                 let selection = DragSelection::from(selection);
                 let focus_token = self.conn.cancel_token().child_token();
                 let begin = self.drops.lock().unwrap().begin(
@@ -1754,6 +1866,7 @@ impl CompanionDragRunner {
                         token: focus_token.clone(),
                         incoming: None,
                         selection: selection.clone(),
+                        resolved: false,
                         destination: None,
                         opened: HashSet::new(),
                     },
@@ -1768,6 +1881,7 @@ impl CompanionDragRunner {
                         .await;
                     return true;
                 }
+                self.watch_drop_desktop(drop_id, focus_token.clone());
                 let this = self.clone();
                 tokio::spawn(async move {
                     let callbacks = this.drop_callbacks(drop_id, &focus_token);
@@ -1810,10 +1924,11 @@ impl CompanionDragRunner {
                 true
             }
             CollabControl::DragActivateDrop { drop_id } => {
-                if let Some((_, incoming)) = self.incoming(drop_id)
-                    && incoming.lock().unwrap().activate().is_err()
-                    && finish_companion_drop(&self.drops, drop_id)
-                {
+                let activated = self.backend.input_desktop_active()
+                    && self
+                        .incoming(drop_id)
+                        .is_some_and(|(_, incoming)| incoming.lock().unwrap().activate().is_ok());
+                if !activated && finish_companion_drop(&self.drops, drop_id) {
                     let _ = self
                         .conn
                         .send_control_reliable(CollabControl::DragDropEnded {
@@ -1824,7 +1939,9 @@ impl CompanionDragRunner {
                 true
             }
             CollabControl::DragRelease { drop_id, point } => {
-                if let Some((focus, incoming)) = self.incoming(drop_id) {
+                if !self.backend.input_desktop_active() {
+                    self.cancel_unresolved_drop(drop_id);
+                } else if let Some((focus, incoming)) = self.incoming(drop_id) {
                     incoming.lock().unwrap().release(point, &focus);
                 }
                 true
@@ -1867,6 +1984,7 @@ impl CompanionDragRunner {
             return;
         };
         let Ok(slot) = self.source_slots.clone().try_acquire_owned() else {
+            sender.reject(FileError::Busy.to_string());
             return;
         };
         let source = self.selected_source(id, index);
@@ -1909,6 +2027,7 @@ impl CompanionDragRunner {
             return;
         };
         let Ok(slot) = self.source_slots.clone().try_acquire_owned() else {
+            sender.reject(FileError::Busy.to_string());
             return;
         };
         let source = self.selected_source(id, index);
@@ -1984,6 +2103,78 @@ impl CompanionDragRunner {
         Some((entry.focus.clone(), entry.incoming.clone()?))
     }
 
+    fn watch_drop_desktop(self: &Arc<Self>, drop_id: u64, gesture: CancellationToken) {
+        let runner = self.clone();
+        tokio::spawn(async move {
+            let mut desktop = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = gesture.cancelled() => break,
+                    _ = desktop.tick() => {}
+                }
+                if !runner
+                    .drops
+                    .lock()
+                    .unwrap()
+                    .active
+                    .get(&drop_id)
+                    .is_some_and(|entry| !entry.resolved)
+                {
+                    break;
+                }
+                if !runner.backend.input_desktop_active() {
+                    runner.cancel_unresolved_drop(drop_id);
+                    break;
+                }
+            }
+        });
+    }
+
+    fn cancel_unresolved_drop(&self, drop_id: u64) {
+        let removed = {
+            let mut drops = self.drops.lock().unwrap();
+            if !drops
+                .active
+                .get(&drop_id)
+                .is_some_and(|entry| !entry.resolved)
+            {
+                return;
+            }
+            drops.finish(drop_id)
+        };
+        if let Some(entry) = removed {
+            entry.cancel();
+            let _ = self
+                .conn
+                .send_control_reliable(CollabControl::DragDropEnded {
+                    drop_id,
+                    accepted: false,
+                });
+        }
+    }
+
+    fn resolve_release(
+        conn: &CollabConn,
+        drops: &std::sync::Weak<Mutex<CompanionDrops>>,
+        drop_id: u64,
+    ) -> bool {
+        let Some(drops) = drops.upgrade() else {
+            return false;
+        };
+        let mut drops = drops.lock().unwrap();
+        let Some(entry) = drops.active.get_mut(&drop_id) else {
+            return false;
+        };
+        if !entry.resolved {
+            if !conn.send_control_reliable(CollabControl::DragReleaseResolved { drop_id }) {
+                return false;
+            }
+            entry.resolved = true;
+        }
+        true
+    }
+
     fn drop_callbacks(&self, drop_id: u64, focus_token: &CancellationToken) -> DropCallbacks {
         let handle = tokio::runtime::Handle::current();
         let save_conn = self.conn.clone();
@@ -1991,6 +2182,11 @@ impl CompanionDragRunner {
         let save_handle = handle.clone();
         let save_cancel = focus_token.clone();
         let save: SaveDrop = Box::new(move |directory: PathBuf| {
+            // Explorer has already latched a destination. Do not wait for
+            // path validation, transfer admission, or a Files save receipt.
+            if !Self::resolve_release(&save_conn, &save_drops, drop_id) {
+                return Err(FILE_DRAG_UNAVAILABLE_ERROR.into());
+            }
             let (tx, rx) = oneshot::channel();
             save_handle.spawn(async move {
                 let job = async {
@@ -2048,6 +2244,10 @@ impl CompanionDragRunner {
             let claim_cancel = focus_token.clone();
             Box::new(move || {
                 let guard = CancellationToken::new();
+                if !Self::resolve_release(&claim_conn, &claim_drops, drop_id) {
+                    guard.cancel();
+                    return guard.drop_guard();
+                }
                 let released = guard.clone();
                 handle.spawn(async move {
                     let result = claim_conn
@@ -3107,6 +3307,7 @@ mod tests {
                         token: token.child_token(),
                         incoming: Some(Arc::new(Mutex::new(Box::new(DummyIncoming)))),
                         selection: sample_drag_selection(),
+                        resolved: false,
                         destination: None,
                         opened: HashSet::new(),
                     },

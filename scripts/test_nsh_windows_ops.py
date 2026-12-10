@@ -5,6 +5,9 @@ import base64
 from contextlib import ExitStack, redirect_stdout
 import io
 import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 import re
 import tempfile
@@ -170,6 +173,14 @@ class NshWindowsOpsTests(unittest.TestCase):
         self.assertIn("PrintWindow", ps)
         self.assertIn("NativeWindowHandle", ps)
         self.assertIn("ProcessIdProperty", ps)
+        self.assertIn(
+            '[DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);',
+            ps,
+        )
+        self.assertIn(
+            '[DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);',
+            ps,
+        )
         parsed = ops.parse_exec_ps_json(
             {"exit": 0, "stdout": "noise\n{\"host\":\"main\",\"ok\":true}\n", "stderr": ""},
             "main",
@@ -311,9 +322,12 @@ class NshWindowsOpsTests(unittest.TestCase):
                     operation, payload = "init", {"created": True}
                 elif "Confirm-PrivateState" in script:
                     operation, payload = "state", {"session": 0, "protectedDacl": True,
-                                                     "dpapiEnvelopeFiles": ["node.key"]}
+                                                     "dpapiEnvelopeFiles": ["node.key"],
+                                                     "originalServicePid": 77, "restartedServicePid": 88}
                 else:
                     self.assertIn("Invoke-MioCli @('status')", script)
+                    if "Invoke-MioCli @('status') -ProbeStartup" in script:
+                        self.assertIn("$expectedServicePid = 88", script)
                     operation, payload = "status", {
                         "host_mode": "windows_service", "node_id": target.name, "stage": "running",
                     }
@@ -326,7 +340,7 @@ class NshWindowsOpsTests(unittest.TestCase):
                 self.assertEqual(install_dir, None if rollback else r"C:\Program Files\MioCube")
                 self.assertEqual(cold_run, run_ids[0])
                 if rollback and target.name == "laptop" and fail_at == "deploy":
-                    events.append((target.name, "no completed journal"))
+                    events.append((target.name, "no published journal"))
                     return
                 events.append((target.name, "rollback" if rollback else "commit"))
                 if rollback and target.name == "laptop":
@@ -354,7 +368,7 @@ class NshWindowsOpsTests(unittest.TestCase):
             cold = summary["results"]["cold-install"]
             self.assertTrue(cold["checks"]["main"]["initialized"])
             if fail_at == "deploy":
-                self.assertEqual(events[len(prefix):], [("laptop", "no completed journal"), ("main", "rollback")])
+                self.assertEqual(events[len(prefix):], [("laptop", "no published journal"), ("main", "rollback")])
                 self.assertIn("verification", cold["error"])
             elif fail_at == "init":
                 self.assertEqual(events[len(prefix):],
@@ -440,13 +454,13 @@ class NshWindowsOpsTests(unittest.TestCase):
         self.assertIn("Get-CimInstance Win32_Service", status)
         self.assertIn("else { 'NotInstalled' }", status)
         self.assertIn("if ($state -eq 'Running')", status)
-        self.assertIn("$code -eq 3 -and $snapshot.stage -eq 'unconfigured'", status)
+        self.assertIn("$native.exit -eq 3 -and $snapshot.stage -eq 'unconfigured'", status)
         self.assertIn("service = $state; status = $status", status)
         for action_script in (install, uninstall):
             self.assertLess(action_script.index("Assert-MioServicePath $service"),
                             action_script.index("Invoke-MioServiceRegistration '--"))
             self.assertIn("[IO.Path]::GetFullPath($registered).Equals($exe", action_script)
-        self.assertIn("& $cli status --json", status)
+        self.assertIn("Invoke-MioNativeCli $cli @('status', '--service-name'", status)
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp)
             (bundle / "MioCube-Onboarding.exe").write_bytes(b"exe")
@@ -460,14 +474,17 @@ class NshWindowsOpsTests(unittest.TestCase):
                 scripts.append(script)
                 if "zipPath = $zip" in script:
                     return {"zipPath": r"C:\Temp\miocube-stage-abc.zip"}
-                return {"ok": True}
-            def scp(command, **_kwargs):
-                with zipfile.ZipFile(command[-2]) as archive:
+                return {"removed": True} if "@{ removed =" in script else {"ok": True}
+            def scp(command, **kwargs):
+                archive_path = Path(command[-2])
+                self.assertEqual(kwargs["timeout"], 60 + (archive_path.stat().st_size + 262143) // 262144)
+                with zipfile.ZipFile(archive_path) as archive:
                     uploaded.extend(archive.namelist())
                 return mock.Mock(returncode=0, stderr="")
             with mock.patch.object(ops, "run_service_powershell_json", side_effect=run_ps), \
                  mock.patch.object(ops.subprocess, "run", side_effect=scp):
-                ops.deploy_service_host(target, bundle, None)
+                result = ops.deploy_service_host(target, bundle, None)
+            self.assertTrue(result["uploadRemoved"])
             self.assertEqual(uploaded, ["MioCube-Onboarding.exe", "miocube.exe"])
             self.assertIn("--install-service", "\n".join(scripts))
             self.assertIn("Start-Service", "\n".join(scripts))
@@ -491,21 +508,52 @@ class NshWindowsOpsTests(unittest.TestCase):
         deploy = script.split("    try {\n        if ($journal.wasRunning)", 1)[1]
         verify = deploy.index("$verification = Get-MioServiceStatus")
         rollback = deploy.index("Restore-MioDeploy $journal")
-        delete = deploy.index("if (-not $keepWork) {\n        Remove-Item -LiteralPath $work")
+        delete = deploy.index("if (-not $keepWork -and (Test-Path -LiteralPath $work))")
         self.assertLess(verify, rollback)
         self.assertLess(rollback, delete)
         self.assertIn("} catch {\n        $failure = $_\n        try {\n            Restore-MioDeploy $journal", deploy)
         self.assertIn("throw $failure", deploy[rollback:delete])
 
-    def test_cold_rollback_requires_a_completed_journal_for_this_run(self):
+    def test_cold_rollback_consumes_the_pre_mutation_journal_for_this_run(self):
         target = ops.resolve_target("laptop")
         with mock.patch.object(ops, "run_service_powershell_json") as remote:
             ops.finish_cold_service_host(target, None, "one-run", rollback=True)
         script = remote.call_args.args[1]
-        self.assertIn(".deploy-one-run", ps_data(script))
+        self.assertIn("MioCube.deploy-one-run", ps_data(script))
         cleanup = script.split("$journalFile = Join-Path $work 'journal.xml'", 1)[1]
         self.assertLess(cleanup.index("@{ finished = $false }"), cleanup.index("Restore-MioDeploy $journal"))
-        self.assertLess(cleanup.index("backup retained at $work"), cleanup.index("Remove-Item -LiteralPath $work"))
+        self.assertLess(cleanup.index("backup retained at $work"), cleanup.rindex("Remove-Item -LiteralPath $work"))
+        self.assertLess(cleanup.index("$deployLock.WaitOne"), cleanup.index("Import-Clixml"))
+        deploy = ops.build_deploy_service_ps(None, r"C:\Test\x.zip", "digest", ".deploy-one-run", cold=True)
+        first_publish = deploy.index("Publish-DeployJournal", deploy.index("[IO.Directory]::CreateDirectory($work)"))
+        self.assertLess(first_publish, deploy.index("Expand-Archive"))
+        publish = deploy.index("Publish-DeployJournal", deploy.index("$journal.phase = 'applying'"))
+        self.assertLess(deploy.index("Copy-Item -LiteralPath $dest -Destination $saved"), publish)
+        self.assertLess(deploy.index("@(Save-InstallRegistry)"), publish)
+        for mutation in ("if ($journal.wasRunning) { Stop-MioService", "Copy-Item -LiteralPath $item.source",
+                         "Invoke-MioServiceRegistration '--install-service'", "Start-Service -Name"):
+            self.assertGreater(deploy.index(mutation, publish - 1), publish)
+
+    def test_service_rollback_restores_values_through_a_writable_registry_handle(self):
+        script = ops.build_deploy_service_ps(None, r"C:\Test\x.zip", "digest", ".deploy-test", cold=True)
+        restore = script.split("function Restore-MioDeploy($journal) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("Get-Item -LiteralPath $entry.key", restore)
+        self.assertIn(r"$hivePrefix = 'HKLM:\'", restore)
+        self.assertIn("$subKey = $entry.key.Substring($hivePrefix.Length)", restore)
+        writable = restore.index("[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($subKey, $true)")
+        set_value = restore.index("$key.SetValue($entry.name, $entry.value, [Microsoft.Win32.RegistryValueKind]$entry.kind)")
+        delete_value = restore.index("$key.DeleteValue($entry.name, $false)")
+        dispose = restore.index("$key.Dispose()")
+        self.assertLess(writable, set_value)
+        self.assertLess(writable, delete_value)
+        self.assertLess(max(set_value, delete_value), dispose)
+
+    def test_service_rollback_removes_created_directories_deepest_first(self):
+        script = ops.build_deploy_service_ps(None, r"C:\Test\x.zip", "digest", ".deploy-test", cold=True)
+        restore = script.split("function Restore-MioDeploy($journal) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(restore.index("Sort-Object Length -Descending"), restore.index("[IO.Directory]::Delete"))
+        self.assertLess(restore.index("[IO.Directory]::Delete"), restore.index("if ($errors.Count)"))
+
 
     def test_service_rollback_stop_failure_keeps_backup_and_only_cleans_upload(self):
         target = ops.resolve_target("laptop")
@@ -522,11 +570,11 @@ class NshWindowsOpsTests(unittest.TestCase):
                 for operation in ("Get-MioService", "Get-Service -Name", "Stop-Service", ".WaitForStatus('Stopped'"):
                     self.assertIn(operation, stop)
                 restore = script.split("function Restore-MioDeploy", 1)[1]
-                self.assertLess(restore.index("(Stop-MioService)"), restore.index("foreach ($item in $journal.changed)"))
-                self.assertIn(
-                    "try {\n            Restore-MioDeploy $journal\n        } catch {\n            $keepWork = $true",
-                    script,
-                )
+                self.assertLess(restore.index("$present = Stop-MioService"), restore.index("foreach ($item in $journal.changed)"))
+                self.assertIn('catch { $errors.Add("SCM: $_") }', restore)
+                self.assertIn('catch { $errors.Add("registry ', restore)
+                self.assertLess(script.index("$keepWork = $true", script.index("Restore-MioDeploy $journal", script.index("$failure = $_"))),
+                                script.index("rollback failed: $_; backup retained"))
                 raise error
             return {"removed": True}
 
@@ -543,12 +591,15 @@ class NshWindowsOpsTests(unittest.TestCase):
         self.assertEqual(ps_data(calls[-1]), [zip_path])
         self.assertNotIn("$work", calls[-1])
 
-    def test_cli_child_denial_preserves_the_worker_exit_code(self):
+    def test_cli_native_output_has_separate_utf8_streams_and_terminal_kind(self):
         script = e2e._SERVICE_CLI_PS
-        self.assertLess(script.index("$oldExit = $global:LASTEXITCODE"), script.index("& $cli @Arguments"))
-        self.assertLess(script.index("$code = $global:LASTEXITCODE"),
-                        script.index("$global:LASTEXITCODE = $oldExit"))
-        self.assertIn("if ($code -ne $ExpectedExit)", script)
+        self.assertIn("$psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false, $true)", script)
+        self.assertIn("$psi.StandardErrorEncoding = [Text.UTF8Encoding]::new($false, $true)", script)
+        self.assertIn("$proc.StandardOutput.ReadToEndAsync()", script)
+        self.assertIn("$proc.StandardError.ReadToEndAsync()", script)
+        self.assertIn("$result.status -cne $kind", script)
+        self.assertIn("$native.exit -ne $expectedExit", script)
+        self.assertIn("'ping' { 'peer_ping' }", script)
         self.assertIn("(Invoke-MioCli @('forward', 'rm', '0') 4).code", e2e._CLI_DENIAL_PS)
         self.assertIn("(Invoke-MioCli @('set', '--clear-operator') 4).code", e2e._CLI_DENIAL_PS)
 
@@ -609,6 +660,9 @@ class NshWindowsOpsTests(unittest.TestCase):
             cleanup(events.append, (binding.target.name, "restore policy"))
             return True, {}
 
+        def allow_sender(binding, _sender_name, cleanup):
+            cleanup(events.append, (binding.target.name, "restore sender ACL"))
+
         def console(binding, script, **kwargs):
             values = ps_data(script)
             events.append((binding.target.name, "clean fixture"))
@@ -619,6 +673,7 @@ class NshWindowsOpsTests(unittest.TestCase):
             return {"cleaned": True}
 
         def handoff(target, script, **kwargs):
+            allow_files_sender.assert_called_once_with(receiver, "sender", mock.ANY)
             self.assertEqual(target, sender.target)
             self.assertIn("$shareArgs += @('--share', $sharePath)", script)
             self.assertIn("& $exe @shareArgs | Out-Null", script)
@@ -627,14 +682,50 @@ class NshWindowsOpsTests(unittest.TestCase):
             return {"exit": 1, "stderr": "share launch failed after staging"}
 
         with mock.patch.object(e2e, "_enable_fixture_setting", side_effect=enable), \
+             mock.patch.object(e2e, "_allow_fixture_files_sender", side_effect=allow_sender) as allow_files_sender, \
              mock.patch.object(e2e, "_detect_peer_receive_dir", return_value=receive_dir), \
              mock.patch.object(e2e, "_service_console", side_effect=console), \
              mock.patch.object(e2e, "exec_ps_on_host", side_effect=handoff):
             with self.assertRaisesRegex(RuntimeError, "share launch failed after staging") as raised:
-                e2e.run_files_scenario(sender, receiver, {"laptop": "peer"}, Path("."), file_mb=1, screenshots=False)
-        self.assertEqual(events, [("laptop", "clean fixture"), ("main", "clean fixture"),
-                                  ("laptop", "restore policy"), ("main", "restore policy")])
+                e2e.run_files_scenario(
+                    sender, receiver, {"main": "sender", "laptop": "peer"}, Path("."), file_mb=1, screenshots=False,
+                )
+        self.assertEqual(events, [
+            ("laptop", "clean fixture"),
+            ("main", "clean fixture"),
+            ("laptop", "restore sender ACL"),
+            ("laptop", "restore policy"),
+            ("main", "restore policy"),
+        ])
         self.assertIn("receiver cleanup denied", raised.exception.__notes__[0])
+
+    def test_allow_fixture_files_sender_restores_only_a_permission_it_changes(self):
+        receiver = ops.HostBinding(ops.resolve_target("laptop"))
+        allow, revoke = "允许 Sender 发送文件", "禁止 Sender 发送文件"
+
+        for button in (allow, revoke):
+            dumps = [{"texts": ["允许 Sender Extra 发送文件", button]}]
+            if button == allow:
+                dumps.extend([{"texts": [revoke]}, {"texts": ["分享文件"]}, {"texts": [revoke]}, {"texts": [allow]}])
+
+            with self.subTest(button=button), \
+                 mock.patch.object(e2e, "ui_dump", side_effect=dumps), \
+                 mock.patch.object(e2e, "ui_click") as click:
+                with e2e._fixture_cleanup() as cleanup:
+                    register = mock.Mock(wraps=cleanup)
+                    e2e._allow_fixture_files_sender(receiver, "sender", register)
+                    if button == revoke:
+                        register.assert_not_called()
+                    else:
+                        click.assert_called_once_with(receiver.target, text=allow)
+                        register.assert_called_once_with(
+                            e2e._click_fixture_setting, receiver, "分享文件", revoke, allow, restore=True,
+                        )
+                self.assertEqual(click.call_args_list, [] if button == revoke else [
+                    mock.call(receiver.target, text=allow),
+                    mock.call(receiver.target, text="分享文件"),
+                    mock.call(receiver.target, text=revoke),
+                ])
 
     def test_setting_restore_is_registered_before_a_partly_successful_ui_click(self):
         binding = ops.HostBinding(ops.resolve_target("main"))
@@ -652,51 +743,747 @@ class NshWindowsOpsTests(unittest.TestCase):
                 state = off
 
         with mock.patch.object(e2e, "ui_click", side_effect=click), \
-             mock.patch.object(e2e, "ui_dump", side_effect=lambda _target: {"texts": [state]}):
+             mock.patch.object(e2e, "ui_dump", side_effect=lambda _target, **_: {"texts": ["分享文件", state]}):
             with self.assertRaisesRegex(RuntimeError, "UI reply lost"):
                 with e2e._fixture_cleanup() as cleanup:
                     e2e._enable_fixture_setting(binding, "分享文件", off, on, cleanup)
         self.assertEqual(state, off)
         self.assertEqual(actions, ["分享文件", off, "分享文件", on])
 
-    def test_secure_desktop_check_counts_only_fresh_presentations(self):
-        viewer = ops.HostBinding(ops.resolve_target("laptop"))
-        line = "实时观看 · 编码 h264_nvenc · 解码 h264/d3d11va · {} FPS · 512 kbps"
-        before = line.format(60)
-        clock = SimpleNamespace(now=0.0)
+    def test_virtual_clipboard_requires_ole_and_async_capability(self):
+        script = e2e._CLIP_PASTE_PS
+        self.assertRegex(
+            script, r'\[DllImport\("ole32\.dll"\)\]\s+public static extern int OleInitialize\(IntPtr pvReserved\);',
+        )
+        self.assertRegex(script, r"int hr = OleInitialize\(IntPtr\.Zero\);\s+if \(hr < 0\) throw new COMException\(")
+        for method in ("HasDescriptor", "PasteFirstFile"):
+            with self.subTest(method=method):
+                self.assertRegex(
+                    script,
+                    rf"public static \w+ {method}\([^\n]*\) \{{\s+EnsureOle\(\);"
+                    r"[^}]*OleGetClipboard\(out ",
+                )
+        self.assertRegex(
+            script,
+            r"asyncCap = dataObj as IDataObjectAsyncCapability;\s+"
+            r"if \(asyncCap == null\)\s+throw new InvalidOperationException\(",
+        )
 
-        def sleep(seconds):
-            clock.now += seconds
+    def test_virtual_clipboard_nonces_and_files_direction(self):
+        initiator, peer = ops.resolve_bindings(pair=None, hosts="main,laptop")
+        marker = "ac" * 8
+        token = f"miocube-e2e-html-{marker}"
+        name = f"miocube-{marker}.bin"
+        good_png = {"sha256": "fresh", "marker": marker, "hasPng": True, "pngMagic": True,
+                    "width": 4, "height": 4, "corners": {
+                        key: dict(zip(("r", "g", "b", "a"), color[2:]))
+                        for key, color in e2e.RGBA_PNG_CORNERS.items()
+                    }}
+        calls = mock.Mock()
+        calls.enable.return_value = (True, {})
+        calls.execute.side_effect = [
+            {"stdout": json.dumps(result)} for result in (
+                {"sha256": "fresh"}, {**good_png, "marker": "0" * 16}, good_png, {},
+                {"hasHtml": True, "html": f"<p><b>{token}</b> <i>alpha</i></p>", "plain": f"{token} alpha"},
+                {"sha256": "fixture"}, {"entryName": name, "copiedBytes": 1024**2, "sha256": "fixture",
+                                       "seconds": 1, "mbPerSec": 1, "spoolsDuringPaste": [], "spoolsAfterPaste": []},
+            )
+        ]
+        calls.window.return_value = {"samples": 90, "seconds": 10}
+        cleanup = mock.Mock()
+        with mock.patch.multiple(
+            e2e, _prep_clipboard_host=mock.Mock(return_value=False), _enable_fixture_setting=calls.enable,
+            _allow_fixture_files_sender=calls.allow, ui_click=calls.click, exec_ps_on_host=calls.execute,
+            _set_fixture_clipboard_text=calls.write, _clipboard_denial_window=calls.window,
+            _read_clipboard_text=mock.Mock(side_effect=[f"miocube-e2e-text-{marker}", f"miocube-e2e-reallowed-{marker}"]),
+            _click_fixture_setting=calls.setting, ui_dump=mock.Mock(return_value={"texts": ["禁止 Reader"]}),
+        ), mock.patch.object(e2e.uuid, "uuid4", return_value=SimpleNamespace(hex=marker)), \
+                mock.patch.object(e2e.time, "sleep"):
+            receipt = e2e._run_clipboard_scenario(
+                initiator, peer, {"main": "Source", "laptop": "Reader"}, Path("."), 1, False, cleanup,
+            )
+        calls.allow.assert_called_once_with(initiator, "Reader", cleanup)
+        prep, paste = calls.execute.call_args_list[-2:]
+        self.assertIn(name, ps_data(prep.args[1]))
+        self.assertIn(marker, ps_data(prep.args[1]))
+        self.assertIn(name, ps_data(paste.args[1]))
+        self.assertLess(paste.args[1].index("ReadDescriptor(dataObj"), paste.args[1].index("GetData(ref fmtCont"))
+        self.assertFalse(paste.kwargs["use_bridge"])
+        calls.window.assert_called_once_with(peer, f"miocube-e2e-revoked-{marker}")
+        self.assertEqual(receipt["revocation"]["postReallowNonce"], f"miocube-e2e-reallowed-{marker}")
+        self.assertEqual(receipt["rgbaPngRelay"]["marker"], marker)
 
-        for samples, expected in (([before], None), ([before, line.format(0), line.format(21), line.format(19)], 40)):
-            with self.subTest(samples=samples), \
-                 mock.patch.object(e2e.time, "monotonic", side_effect=lambda: clock.now), \
-                 mock.patch.object(e2e.time, "sleep", side_effect=sleep), \
-                 mock.patch.object(e2e, "ui_dump", side_effect=(
-                     (lambda _: {"texts": samples}) if expected is None else [{"texts": [s]} for s in samples]
-                 )):
-                if expected is None:
-                    with self.assertRaisesRegex(RuntimeError, "advancing viewer presentations"):
-                        e2e._secure_desktop_presentations(viewer, "h264", lambda: True, before)
-                else:
-                    status = e2e._secure_desktop_presentations(viewer, "h264", lambda: True, before)
-                    self.assertEqual(status["presentedFramesAtLeast"], expected)
-                    self.assertEqual(status["samples"], samples[-2:])
+    def test_drag_uses_receiver_feedback_and_restores_layout_and_owned_windows(self):
+        source, receiver = ops.resolve_bindings(pair=None, hosts="laptop,main")
+        names = {"laptop": "Source", "main": "Receiver"}
+        dest = {"hwnd": 101, "width": 1920, "height": 1080, "left": 0, "top": 0,
+                "pane": {"left": 328, "top": 180, "right": 1918, "bottom": 1008}}
+        src = {"hwnd": 102, "width": 3072, "height": 1920, "left": 0, "top": 0}
+        y = e2e._drag_safe_y(src, dest)
+        self.assertGreater(y, dest["pane"]["top"] + 60)
+        self.assertLess(y, min(1080 - 140, dest["pane"]["bottom"] - 60))
+        self.assertLess(e2e._drag_safe_y(dest, {**src, "pane": dest["pane"]}), 1080 - 140)
+        with self.assertRaisesRegex(RuntimeError, "no safe physical drop interior"):
+            e2e._drag_safe_y(src, {**dest, "pane": {**dest["pane"], "top": 960}})
+        def cursor(x, row=y, **extra):
+            return {"x": x, "y": row, "foregroundHwnd": 101, "overExplorer": True, **extra}
+        states = [cursor(900, 650), cursor(1), cursor(210), cursor(510)]
+        self.assertFalse(e2e._drag_pane_hit(cursor(100), dest))
+        self.assertFalse(e2e._drag_pane_hit({**cursor(510), "foregroundHwnd": 99}, dest))
+        self.assertFalse(e2e._drag_pane_hit({**cursor(510), "overExplorer": False}, dest))
+        calls = mock.Mock()
+        selected = {"texts": ["右侧", "已选 Receiver", "禁止 Receiver 控制此设备", "布局 v3 · 已同步"]}
+        calls.dump.side_effect = [
+            selected, selected,
+            {"texts": ["布局 v4 · 已同步", "已保存的边缘偏移：28 像素"]},
+            {"texts": ["布局 v5 · 已同步", "已保存的边缘偏移：0 像素"]},
+        ]
+        calls.prepare.side_effect = [dest, src]
+        calls.cursor.side_effect = states
+        calls.console.side_effect = [{"buttonUp": True}, {"exactDropBytes": True}]
+        calls.start.return_value = {"x": 3070, "y": y}
+        calls.snap.side_effect = [{"backup": "snap1", "path": "layout1"}, {"backup": "snap2", "path": "layout2"}]
+        with mock.patch.multiple(
+            e2e, _enable_fixture_setting=mock.Mock(side_effect=[
+                (False, {"texts": ["禁止 Receiver 控制此设备"]}),
+                (False, {"texts": ["禁止 Source 控制此设备"]}), (False, {}),
+            ]), _allow_fixture_files_sender=calls.allow, _snapshot_drag_layout=calls.snap,
+            _restore_drag_layouts=calls.restore, _prepare_drag_explorer=calls.prepare,
+            _start_physical_drag=calls.start, _forward_drag_motion=calls.forward, _drag_receiver_cursor=calls.cursor,
+            _service_console=calls.console, _drag_focus_cleanup=calls.release, _cleanup_drag_fixture=calls.close,
+            ui_dump=calls.dump, ui_click=calls.click,
+        ), mock.patch.object(e2e.time, "sleep", calls.sleep):
+            receipt = e2e._exercise_service_drag(source, receiver, names)
+        self.assertEqual(receipt["receiverEntry"], states[1])
+        self.assertEqual(receipt["receiverRelease"], states[3])
+        self.assertEqual(receipt["sourceApproach"], {"x": 3070, "y": y})
+        self.assertEqual(receipt["receiverUIItemsView"], dest["pane"])
+        self.assertTrue(receipt["exactDropBytes"])
+        self.assertEqual([call.args[0] for call in calls.prepare.call_args_list], [receiver, source])
+        self.assertEqual([call.args[0] for call in calls.forward.call_args_list], [source, source])
+        calls.assert_has_calls([
+            mock.call.cursor(receiver, dest["hwnd"], mock.ANY),
+            mock.call.sleep(0.35),
+            mock.call.console(source, mock.ANY),
+            mock.call.console(receiver, mock.ANY, timeout=mock.ANY),
+            mock.call.release(source, receiver, dest, mock.ANY),
+            mock.call.close(source, mock.ANY), mock.call.close(receiver, mock.ANY),
+            mock.call.restore([(source, {"backup": "snap1", "path": "layout1"}),
+                               (receiver, {"backup": "snap2", "path": "layout2"})], [True]),
+        ])
+        self.assertIn("mouse_event(4,", calls.console.call_args_list[0].args[1])
+        self.assertIn("Test-MioExactBytes", calls.console.call_args_list[-1].args[1])
 
-    def test_sas_verifies_dismissal_even_when_media_check_fails(self):
+    def test_drag_powershell_targets_only_exact_list_item_and_never_steers_receiver(self):
+        source, receiver = ops.resolve_bindings(pair=None, hosts="laptop,main")
+        with mock.patch.object(e2e, "_service_console") as invoke:
+            e2e._prepare_drag_explorer(receiver, "fixture")
+            e2e._start_physical_drag(source, {"hwnd": 55}, "fixture-payload", {"x": 3070, "y": 910})
+            e2e._drag_receiver_cursor(receiver, 22)
+        prepare, drag, probe = [call.args[1].partition(ops.build_ui_helpers_ps())[2] for call in invoke.call_args_list]
+        self.assertIn("'UIItemsView'", prepare)
+        self.assertIn("Set-MioForeground $handle 3", prepare)
+        self.assertIn("[Windows.Automation.ControlType]::ListItem", drag)
+        self.assertEqual(ps_data(drag), ["fixture-payload"])
+        self.assertIn("[Windows.Point]::new(0, 0)", drag)
+        self.assertNotIn("[Windows.Point]::new()", drag)
+        self.assertIn("GetCursorPos", probe)
+        self.assertNotIn("SetCursorPos", probe)
+
+    def test_secure_desktop_presentations_allow_equal_counters_in_disjoint_windows(self):
         host, viewer = ops.resolve_bindings(pair=None, hosts="main,laptop")
-        with mock.patch.object(e2e, "_service_admin", side_effect=[
-                {"active": False}, {"active": True}, {"active": True}, {"active": False},
+        line = "实时观看 · 编码 h264_nvenc · 解码 h264/d3d11va · {} FPS · 512 kbps"
+        for fps, result in ((0, None), (21, 42)):
+            elapsed = [0.0]
+            def advance(seconds):
+                elapsed[0] += seconds
+
+            def dump(_target, *, timeout):
+                self.assertGreater(timeout, 0)
+                advance(2.4)  # A real WAN observation need not fit in a one-second sample.
+                return {"texts": [line.format(fps)]}
+
+            with self.subTest(fps=fps), \
+                 mock.patch.object(e2e.time, "monotonic", side_effect=lambda: elapsed[0]), \
+                 mock.patch.object(e2e.time, "sleep", side_effect=advance), \
+                 mock.patch.object(e2e, "_sas_desktop", return_value={"desktop": "secure"}), \
+                 mock.patch.object(e2e, "ui_dump", side_effect=dump):
+                if result is None:
+                    with self.assertRaisesRegex(RuntimeError, "advancing viewer presentations"):
+                        e2e._secure_desktop_presentations(viewer, "h264", host)
+                else:
+                    status = e2e._secure_desktop_presentations(viewer, "h264", host)
+                    self.assertEqual(status["presentedFramesAtLeast"], result)
+                    self.assertEqual(status["samples"], [line.format(fps), line.format(fps)])
+
+    def test_sas_reconciles_a_lost_click_reply_before_viewer_can_close(self):
+        host, viewer = ops.resolve_bindings(pair=None, hosts="main,laptop")
+        with mock.patch.object(e2e, "_sas_desktop", side_effect=[
+                {"desktop": "default", "stayedDefault": True}, {"desktop": "secure", "stayedDefault": False},
+                {"desktop": "default", "stayedDefault": True},
              ]) as probe, \
              mock.patch.object(e2e, "_service_console") as escape, \
              mock.patch.object(e2e, "_wait_stream_alive", return_value="pre-SAS"), \
-             mock.patch.object(e2e, "ui_click"), \
-             mock.patch.object(e2e, "_poll_ui", return_value=(True, {})), \
-             mock.patch.object(e2e, "_secure_desktop_presentations", side_effect=RuntimeError("no new frames")):
-            with self.assertRaisesRegex(RuntimeError, "no new frames"):
+             mock.patch.object(e2e, "ui_click", side_effect=ops.PsTransportError("SAS click reply lost")):
+            with self.assertRaisesRegex(RuntimeError, "SAS click reply lost"):
                 e2e._exercise_service_sas(host, viewer, "h264")
-        self.assertIn("SendWait('{ESC}')", escape.call_args.args[1])
-        self.assertEqual(probe.call_count, 4)
+        self.assertEqual(probe.call_args_list[1].kwargs["observe_seconds"], 16)
+        escape.assert_called_once_with(viewer, mock.ANY)
+        self.assertIn("[MioWin32Ui]::keybd_event(0x1B, 0x01, 0", escape.call_args.args[1])
+        self.assertEqual(probe.call_count, 3)
+
+    def test_ltsc_cli_exercises_three_tokens_and_verifies_live_pipe_pid(self):
+        src, dst = ops.resolve_bindings(pair=None, hosts="laptop,u22sz")
+        args = e2e.build_parser().parse_args(["--service-mode"])
+        self.assertFalse(args.require_rdp_session)
+        self.assertTrue(e2e.build_parser().parse_args(["--require-rdp-session"]).require_rdp_session)
+        physical = {"sid": "S-1-5-21-99-1001", "sessionId": 1,
+                    "consoleLogon": True, "logonSid": "S-1-5-5-1-2"}
+        batch = {"sid": "S-1-5-21-99-1012", "sessionId": 0, "administratorsEnabled": False,
+                 "batch": True, "interactive": False}
+        admin = {"access_tier": "admin", "stage": "running", "network_id": "same",
+                 "node_id": "local", "operator": None}
+        positive = {"token": physical, "status": {**admin, "access_tier": "operator"},
+                    "peers": [{"node_id": "peer"}]}
+        def denied(token):
+            return {"token": token, "nodeId": "local", "tier": "read_only", "denial": "permission_denied",
+                    "operatorExit": 4, "adminDenial": "permission_denied", "adminExit": 4}
+
+        calls = mock.Mock()
+        calls.admin.side_effect = [{"servicePid": 77}, {"servicePid": 77, "protected": True}, {"servicePid": 77}]
+        calls.console.side_effect = [physical, positive, denied(physical), {"code": "permission_denied"}]
+        calls.batch.return_value = denied(batch)
+        calls.cli.side_effect = [
+            {"status": "peer_ping"}, {"report": {"diagnostics_redacted": True}},
+            {"entries": []}, {"result": {}}, {"result": {}},
+        ]
+        evidence = {}
+        with mock.patch.multiple(
+            e2e, _console_preflight=mock.Mock(), _service_admin=calls.admin, _service_console=calls.console,
+            _create_cli_fixture_user=mock.Mock(return_value=batch["sid"]), _remove_cli_fixture_user=calls.remove,
+            _set_service_operator=calls.configure, _scheduled_cli_denial=calls.batch, _service_rdp_denial=calls.rdp,
+            _service_status=mock.Mock(side_effect=[admin, {**admin, "node_id": "peer"}]), _cli_json=calls.cli,
+            _cli_foreground_forward=mock.Mock(return_value={"bound": True}),
+        ):
+            e2e._service_cli(args, [src, dst], Path("."), evidence)
+        dacl_probe = calls.admin.call_args_list[1]
+        self.assertEqual(dacl_probe.args[0].target.service_pid, 77)
+        self.assertIn("GetNamedPipeServerProcessId", dacl_probe.args[1])
+        self.assertIn("DiscretionaryAclProtected", dacl_probe.args[1])
+        self.assertIn("0x0012019b", dacl_probe.args[1])
+        self.assertIn("-band 0x4", dacl_probe.args[1])
+        self.assertEqual([c.args[1] for c in calls.configure.call_args_list],
+                         [physical["sid"], batch["sid"], physical["sid"], None])
+        self.assertEqual(calls.batch.call_args.args[3], batch["sid"])
+        self.assertEqual(calls.remove.call_args.args[1], calls.batch.call_args.args[2])
+        calls.rdp.assert_not_called()
+        self.assertEqual(evidence["operator"]["token"], evidence["nonOperator"]["token"])
+        self.assertEqual(evidence["batch"]["token"], batch)
+        with self.assertRaisesRegex(RuntimeError, "read-only CLI authorization"):
+            e2e._check_cli_denial({**denied(batch), "adminExit": 0}, "local", batch["sid"])
+
+    def test_cli_physical_token_requires_console_membership_and_native_logon_sid(self):
+        probe = e2e._CLI_PHYSICAL_TOKEN_PS
+        token, guard = probe.split("if ($token.sessionId -ne 1", 1)
+        self.assertIn("consoleLogon = $principal.IsInRole([Security.Principal.SecurityIdentifier]::new('S-1-2-1'))", token)
+        self.assertIn("logonSid = [MioE2eToken]::GetLogonSid($identity.AccessToken)", token)
+        self.assertIn("GetTokenInformation(token, TokenLogonSid,", token)
+        self.assertIn("ConvertSidToStringSidW(sid, out text)", token)
+        self.assertIn("if (error == ERROR_NOT_FOUND) return null;", token)
+        self.assertNotIn("$identity.Groups", token)
+        self.assertIn("-not $token.consoleLogon -or $token.logonSid -notlike 'S-1-5-5-*'", guard)
+
+    def test_create_cli_fixture_user_grants_batch_logon_after_adding_to_users(self):
+        binding = ops.HostBinding(ops.resolve_target("laptop"))
+        sid = "S-1-5-21-20-19"
+        with mock.patch.object(e2e, "_service_admin", return_value={"sid": sid}) as admin:
+            self.assertEqual(e2e._create_cli_fixture_user(binding, "MioCli-Fixture", "fixture-password"), sid)
+
+        admin.assert_called_once_with(binding, mock.ANY)
+        script = admin.call_args.args[1]
+        self.assertIn('if (-not ("MioE2eLsa" -as [type]))', script)
+        self.assertIn("'S-1-5-32-545'", script)
+        grant = script.index('[MioE2eLsa]::Grant($user.SID.Value, "SeBatchLogonRight")')
+        self.assertLess(script.index("Add-LocalGroupMember -SID $users -Member $user"), grant)
+        self.assertLess(grant, script.index("@{ sid = $user.SID.Value }"))
+
+    def test_remove_cli_fixture_user_revokes_batch_logon_before_deleting_user(self):
+        binding = ops.HostBinding(ops.resolve_target("laptop"))
+        with mock.patch.object(e2e, "_service_admin") as admin:
+            e2e._remove_cli_fixture_user(binding, "MioCli-Fixture")
+
+        admin.assert_called_once_with(binding, mock.ANY)
+        helper, body = admin.call_args.args[1].split("\n$user = Get-LocalUser", 1)
+        self.assertIn('if (-not ("MioE2eLsa" -as [type]))', helper)
+        profile_cleanup, user_cleanup = body.split("} finally {", 1)
+        self.assertIn("Remove-CimInstance -InputObject $profile", profile_cleanup)
+        self.assertLess(user_cleanup.index('[MioE2eLsa]::Revoke($user.SID.Value, "SeBatchLogonRight")'),
+                        user_cleanup.index("Remove-LocalUser -SID $user.SID"))
+
+    def test_remove_cli_fixture_user_bounds_profile_deletion_retries(self):
+        binding = ops.HostBinding(ops.resolve_target("laptop"))
+        with mock.patch.object(e2e, "_service_admin") as admin:
+            e2e._remove_cli_fixture_user(binding, "MioCli-Fixture")
+
+        script = admin.call_args.args[1]
+        loop, tail = script.split("        do {", 1)[1].split(
+            "} while ($clock.ElapsedMilliseconds -lt 15000)", 1)
+        delete = loop.index("Remove-CimInstance -InputObject $profile -ErrorAction Stop")
+        for check in ("Get-CimInstance Win32_UserProfile", "$profile.Loaded",
+                      "Get-Process -IncludeUserName", "fixture user still owns process"):
+            self.assertLess(loop.index(check), delete)
+        self.assertIn("$profileError = $_", loop)
+        self.assertIn("[Math]::Min(500, 15000 - $clock.ElapsedMilliseconds)", loop)
+        self.assertIn("Start-Sleep -Milliseconds $sleepMs", loop)
+        self.assertIn("if ($profileError) { throw $profileError }", tail.split("} finally {", 1)[0])
+
+    def test_session0_ole_pattern_ignores_json_role_but_keeps_real_errors(self):
+        source = Path(e2e.__file__).read_text(encoding="utf-8")
+        pattern = re.compile(re.search(r"^\$ole = '([^']+)'$", source, re.MULTILINE)[1])
+        for line in ('"result":"failed","role":"responder"', "pole unavailable",
+                     "local roles", "roles fallback"):
+            with self.subTest(line=line):
+                self.assertIsNone(pattern.search(line))
+        for line in ("OLE error occurred", "failed to initialize OLE", "failed RegisterDragDrop",
+                     "local OLE fallback", "local ole", "OLE using fallback",
+                     "CLIPBRD_E_CANT_OPEN", "0x800401d0"):
+            with self.subTest(line=line):
+                self.assertIsNotNone(pattern.search(line))
+
+    def test_batch_cli_checks_actual_noninteractive_token_before_request(self):
+        binding = ops.HostBinding(ops.resolve_target("laptop"))
+        with mock.patch.object(e2e, "_service_admin") as admin:
+            e2e._scheduled_cli_denial(binding, "peer-id", "MioCli-Fixture", "S-1-5-21-20-19",
+                                      password="disposable-fixture-password")
+        script = admin.call_args.args[1]
+        child = next(s for s in ps_data(script) if "unexpected scheduled CLI token" in s)
+        self.assertIn("S-1-5-21-20-19", ps_data(child))
+        self.assertIn("peer-id", ps_data(child))
+        self.assertIn("$token.sessionId -eq $token.consoleSessionId", child)
+        self.assertLess(child.index("expected a noninteractive batch logon"), child.index("Invoke-MioCli @('status')"))
+        self.assertIn("[IO.File]::Move(($output + '.new'), $output)", script)
+        self.assertIn("$folder.DeleteTask($taskName, 0)", script)
+
+    def test_batch_cli_launches_profile_free_token_without_scheduling_its_password(self):
+        binding = ops.HostBinding(ops.resolve_target("laptop"))
+        password = "disposable-fixture-password"
+        with mock.patch.object(e2e, "_service_admin") as admin:
+            e2e._scheduled_cli_denial(binding, "peer-id", "MioCli-Fixture", "S-1-5-21-20-19",
+                                      password=password)
+        script = admin.call_args.args[1]
+        self.assertIn("$def.Principal.UserId = 'S-1-5-18'", script)
+        self.assertIn("$def.Principal.LogonType = 5", script)
+        self.assertIn("$def.Principal.RunLevel = 1", script)
+        self.assertIn("RegisterTaskDefinition($taskName, $def, 2, 'S-1-5-18', $null, 5, $null)", script)
+        action = next(line.strip() for line in script.splitlines() if "$action.Arguments =" in line)
+        self.assertEqual(action, '$action.Arguments = \'-NoProfile -NonInteractive '
+                                 '-ExecutionPolicy Bypass -File "\' + $launcher + \'"\'')
+        self.assertIn("$task.Run($null)", script)
+        staging = [line for line in script.splitlines() if "icacls.exe $secretDir" in line]
+        self.assertEqual(staging, [
+            "    & icacls.exe $secretDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null"
+        ])
+        password_line, = [line for line in script.splitlines() if password in ps_data(line)]
+        self.assertIn("[IO.File]::WriteAllText((Join-Path $secretDir 'password.txt'),", password_line)
+        self.assertLess(script.index(staging[0]), script.index(password_line))
+        self.assertNotIn(password, script)
+
+        launcher, = [value for value in ps_data(script) if "LogonUserW(" in value]
+        self.assertNotIn(password, launcher)
+        self.assertNotIn(password, ps_data(launcher))
+        self.assertIn("LOGON32_LOGON_BATCH = 4", launcher)
+        self.assertIn('LogonUserW(user, ".", password, LOGON32_LOGON_BATCH, 0, out token)', launcher)
+        self.assertIn("CreateEnvironmentBlock(out env, token, false)", launcher)
+        self.assertIn("CreateProcessAsUserW(token, app, cmdLine,", launcher)
+        self.assertIn('lpDesktop = ""', launcher)
+        self.assertIn("0x08000400u", launcher)
+        self.assertNotIn("LoadUserProfile", launcher)
+        self.assertRegex(launcher, r"ReadAllText\(\$passwordFile\)\s*\}\s*finally\s*\{"
+                                   r"\s*Remove-Item -LiteralPath \$passwordFile")
+        self.assertIn("[IO.File]::Move(($launchStatus + '.new'), $launchStatus)", launcher)
+        self.assertIn("if ((Test-Path -LiteralPath $launchStatus)) { break }", script)
+        self.assertLess(script.index('throw "batch CLI launcher: $($launchResult.error)"'),
+                        script.index("Get-Content -LiteralPath $out"))
+
+        wrapped = script.split("$wrapped = @'\n", 1)[1].split("\n'@", 1)[0]
+        self.assertIn("$env:TEMP = Join-Path $resultDir 'tmp'", wrapped)
+        self.assertIn("$env:TMP = $env:TEMP", wrapped)
+        self.assertLess(wrapped.index("New-Item -ItemType Directory -Path $env:TEMP -Force"),
+                        wrapped.index("__PROBE_BODY__"))
+
+    def test_rdp_cli_uses_existing_interactive_logon_in_requested_session(self):
+        binding = ops.HostBinding(ops.resolve_target("laptop"))
+        account = r"HOST\RdpFixture"
+        with mock.patch.object(e2e, "_service_admin") as admin:
+            e2e._scheduled_cli_denial(binding, "peer-id", account, "S-1-5-21-20-20", session_id=7)
+        script = admin.call_args.args[1]
+        principal = next(line for line in script.splitlines() if "$def.Principal.UserId =" in line)
+        self.assertEqual(ps_data(principal), [account])
+        self.assertIn("$def.Principal.LogonType = 3", script)
+        self.assertIn("$def.Principal.RunLevel = 0", script)
+        self.assertIn("RegisterTaskDefinition($taskName, $def, 2, $def.Principal.UserId, $null, 3, $null)", script)
+        self.assertIn("$task.RunEx($null, 4, 7, $null)", script)
+        self.assertNotIn("$secretDir", script)
+        self.assertNotIn("$env:TEMP", script)
+        child = next(s for s in ps_data(script) if "unexpected scheduled CLI token" in s)
+        self.assertIn("$token.sessionId -ne 7", child)
+
+    def test_remote_poll_uses_one_budget_retries_transport_and_rejects_late_evidence(self):
+        elapsed = [0.0]
+        budgets = []
+        def check(budget):
+            budgets.append(budget)
+            elapsed[0] += 2.4
+            if len(budgets) == 1:
+                raise ops.PsTransportError("first request lost")
+            return {"ready": True}
+
+        with mock.patch.object(e2e.time, "monotonic", side_effect=lambda: elapsed[0]), \
+             mock.patch.object(e2e.time, "sleep", side_effect=lambda n: elapsed.__setitem__(0, elapsed[0] + n)):
+            self.assertEqual(e2e._poll_service(check, "fixture ready", seconds=6), {"ready": True})
+            self.assertEqual(budgets, [6, 3.4])
+            with self.assertRaisesRegex(RuntimeError, "timed out waiting for fixture ready"):
+                e2e._poll_service(check, "fixture ready", seconds=2)
+            terminal = mock.Mock(side_effect=RuntimeError("signature mismatch"))
+            with self.assertRaisesRegex(RuntimeError, "signature mismatch"):
+                e2e._poll_service(terminal, "fixture ready")
+            terminal.assert_called_once()
+
+    def test_transport_does_not_replay_mutations_and_bypass_is_end_to_end(self):
+        target = ops.resolve_target("u22sz")
+        failed = ops.PsTransportError("reply lost, outcome unknown")
+        bridge = mock.Mock()
+        bridge.eval_script.side_effect = failed
+        with mock.patch.object(ops, "_get_open_ssh_bridge", return_value=bridge), \
+             mock.patch.object(ops, "_run_powershell_oneshot") as fallback:
+            with self.assertRaises(ops.PsTransportError):
+                ops.run_powershell(target, "mutate")
+            bridge.eval_script.assert_called_once()
+            fallback.assert_not_called()
+            ops.run_powershell(target, "inspect", read_only=True)
+            self.assertEqual(fallback.call_args.kwargs["attempts"], 3)
+        with mock.patch.object(ops, "run_powershell_json") as runner, \
+             mock.patch.object(ops, "_get_ssh_bridge") as get_bridge:
+            ops.exec_ps_on_host(target, "'数据'", session1=True, sta=True, use_bridge=False, timeout=30)
+        get_bridge.assert_not_called()
+        self.assertFalse(runner.call_args.kwargs["use_bridge"])
+        self.assertLessEqual(runner.call_args.kwargs["timeout"], 30)
+        script = runner.call_args.args[1]
+        self.assertLess(script.index("try {"), script.index("[IO.File]::WriteAllBytes($userPs1"))
+        self.assertIn("$task.RunEx($null, 4, 1, $null)", script)
+        self.assertNotIn("'PT0S'", script)
+        self.assertIn("[IO.File]::Move(($code + '.new'), $code)", script.replace(chr(96), ""))
+
+    def test_ssh_session1_bridge_retries_timed_out_bootstrap(self):
+        target = ops.resolve_target("laptop")
+        bridge = ops._SshSession1Bridge(target)
+        elapsed = 0.0
+        budgets = []
+
+        def boot(_target, _script, *, timeout, attempts, sta=False):
+            nonlocal elapsed
+            self.assertEqual(attempts, 1)
+            budgets.append(timeout)
+            if len(budgets) == 1:
+                elapsed += timeout
+                raise subprocess.TimeoutExpired("bootstrap", timeout)
+            return subprocess.CompletedProcess("bootstrap", 0, '{"port":12345}', "")
+
+        tunnel = mock.Mock(
+            stdin=io.StringIO(), stdout=io.StringIO('{"ready":true,"sessionId":1,"pid":41}\n'),
+            stderr=io.StringIO(),
+        )
+        tunnel.poll.return_value = None
+        self.addCleanup(bridge.close, force=True)
+        with mock.patch.object(ops.time, "monotonic", side_effect=lambda: elapsed), \
+             mock.patch.object(ops, "_run_powershell_oneshot", side_effect=boot) as runner, \
+             mock.patch.object(ops, "_multiplexed_ssh_options", return_value=[]), \
+             mock.patch.object(ops.subprocess, "Popen", return_value=tunnel) as popen:
+            self.assertEqual(bridge.ensure_open(timeout=23),
+                             {"host": "laptop", "ready": True, "reused": False, "pid": 41, "sessionId": 1})
+
+        self.assertEqual(budgets, [15.0, 8.0])
+        self.assertIn("127.0.0.1:12345", popen.call_args.args[0])
+        first, retry = (call.args[1] for call in runner.call_args_list)
+        first_run = next(value for value in ps_data(first) if re.fullmatch(r"[a-f0-9]{12}", value))
+        cleanup, stage = retry.split("[IO.File]::WriteAllText($workerPath", 1)
+        self.assertIn(first_run, ps_data(cleanup))
+        self.assertIn("$folder.DeleteTask($staleTaskName, 0)", cleanup)
+        self.assertIn("($staleStem + '.port.new')", cleanup)
+        self.assertIn("RegisterTaskDefinition", stage)
+
+    def test_ssh_session1_bridge_raises_when_bootstrap_attempts_time_out(self):
+        target = ops.resolve_target("laptop")
+        for timeout, expected in ((50, [15.0, 15.0, 15.0]), (5, [5.0])):
+            with self.subTest(timeout=timeout):
+                bridge = ops._SshSession1Bridge(target)
+                elapsed = 0.0
+                errors = []
+
+                def stall(_target, _script, *, timeout, attempts, sta=False):
+                    nonlocal elapsed
+                    self.assertEqual(attempts, 1)
+                    elapsed += timeout
+                    errors.append(subprocess.TimeoutExpired("bootstrap", timeout))
+                    raise errors[-1]
+
+                with mock.patch.object(ops.time, "monotonic", side_effect=lambda: elapsed), \
+                     mock.patch.object(ops, "_run_powershell_oneshot", side_effect=stall) as runner, \
+                     mock.patch.object(ops.subprocess, "Popen") as popen:
+                    with self.assertRaises(subprocess.TimeoutExpired) as ctx:
+                        bridge.ensure_open(timeout=timeout)
+
+                self.assertEqual([call.kwargs["timeout"] for call in runner.call_args_list], expected)
+                self.assertIs(ctx.exception, errors[-1])
+                self.assertFalse(bridge.is_open())
+                popen.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("ssh"), "OpenSSH client not available")
+    def test_ssh_g_resolves_u22sz_safe_default_and_opt_in_multiplexing(self):
+        target = ops.resolve_target("u22sz")
+        for value in (None, "0", "1"):
+            with self.subTest(control_master=value):
+                env = {} if value is None else {"MIOCUBE_SSH_CONTROL_MASTER": value}
+                with mock.patch.dict(os.environ, env, clear=True):
+                    cmd = ops._build_ps_command(target, ["-NoLogo"])
+                config = subprocess.run(["ssh", "-G", "-F", "/dev/null", *cmd[3:-3], target.ssh_host],
+                                        capture_output=True, text=True, check=True).stdout
+                effective = dict(line.split(" ", 1) for line in config.splitlines() if " " in line)
+                self.assertEqual(effective["batchmode"], "yes")
+                self.assertEqual(effective["serveraliveinterval"], "10")
+                if value == "1":
+                    self.assertEqual(effective["controlmaster"], "auto")
+                    self.assertEqual(effective["controlpersist"], "600")
+                    self.assertNotIn("ControlMaster=no", cmd)
+                    self.assertNotIn("ControlPath=none", cmd)
+                else:
+                    self.assertEqual(effective["controlmaster"], "false")
+                    self.assertIn("ControlMaster=no", cmd)
+                    self.assertIn("ControlPath=none", cmd)
+
+    def test_restart_readiness_retries_only_explicit_startup_result_on_pinned_pid(self):
+        binding = ops.HostBinding(ops.WindowsTarget("laptop", "ssh", "laptop", service_pid=47))
+        ready = {"host_mode": "windows_service", "node_id": "node"}
+        with mock.patch.object(e2e, "run_service_powershell_json",
+                               side_effect=[{"startupUnavailable": True}, ready]) as run, \
+             mock.patch.object(e2e.time, "sleep"):
+            self.assertIs(e2e._poll_service(
+                lambda budget: e2e._service_status(binding, restarting=True, timeout=budget),
+                "service startup",
+            ), ready)
+        for call in run.call_args_list:
+            self.assertIn("$expectedServicePid = 47", call.args[1])
+            self.assertIn("Invoke-MioCli @('status') -ProbeStartup", call.args[1])
+        self.assertIn("os error (2|231)", ops.NATIVE_CLI_UTF8_PS)
+
+    def test_files_reads_configured_path_and_requires_exact_terminal_task_row(self):
+        dump = {"texts": ["系统下载目录 · \\\\nas\\familia\\下載", "other · 来自设备 A", "已保存 · 1 / 1 字节",
+                          "打开文件", "打开所在目录", "file · 来自设备 A extra", "已保存 · 1 / 1 字节",
+                          "打开文件", "打开所在目录", "file · 来自设备 A", "传输中 · 1 / 2 字节",
+                          "latest · 来自设备 A", "已保存 · 1 / 1 字节", "打开文件", "打开所在目录"]}
+        self.assertEqual(e2e._receive_directory(dump), r"\\nas\familia\下載")
+        self.assertIsNone(e2e._receive_directory({"texts": ["path C:\\Users\\someone\\Downloads"]}))
+        self.assertFalse(e2e._file_received(dump, "file", "A", "打开文件"))
+        self.assertTrue(e2e._file_received(dump, "latest", "A", "打开文件"))
+        sent = {"texts": ["发给设备 B · 已保存 1 / 1 个文件", "file → file (2)", "已保存 · 1 / 1 字节",
+                          "发给设备 B extra · 已保存 1 / 1 个文件", "file → file (3)", "已保存 · 1 / 1 字节"]}
+        self.assertEqual([(label, state) for label, state, _ in e2e._file_send_rows(sent, "file", "B")],
+                         [("file → file (2)", "已保存")])
+
+    def test_files_sender_completes_exact_batch_and_service_rows(self):
+        original, collision = "name.txt", "name (2).txt"
+        batch = "发给设备 B · 已保存 1 / 1 个文件"
+        progress = "已保存 · 47 / 47 字节"
+        for saved, texts in (
+            (original, [batch, original, "已保存"]),
+            (collision, [batch, f"{original} → {collision}", "已保存"]),
+            (original, [f"{original} · 发给设备 B", progress]),
+            (collision, [f"{collision} · 发给设备 B", progress]),
+            (collision, [f"{original} → {collision} · 发给设备 B", progress]),
+        ):
+            with self.subTest(saved=saved, texts=texts):
+                self.assertTrue(e2e._file_sent({"texts": texts}, original, "B", saved))
+
+    def test_files_sender_requires_saved_name_and_own_progress(self):
+        original, collision = "name.txt", "name (2).txt"
+        batch = "发给设备 B · 已保存 1 / 1 个文件"
+        progress = "已保存 · 47 / 47 字节"
+        previous = [f"{original} · 发给设备 B", progress]
+        for saved, texts in (
+            (collision, [batch, original, "已保存"]),
+            (collision, [batch, collision, "已保存"]),
+            (collision, [batch, f"{original} → name (3).txt", "已保存"]),
+            (collision, previous),
+            (collision, [f"{collision} · 发给设备 B extra", progress, *previous]),
+            (collision, [f"{collision} · 来自设备 B", progress, *previous]),
+            (collision, [f"{collision} · 发给设备 B", "已保存", *previous]),
+            (collision, [f"{collision} · 发给设备 B", "传输中 · 1 / 47 字节", *previous]),
+            (collision, [f"{collision} · 发给设备 B", *previous]),
+            (original, [f"{collision} · 发给设备 B", progress]),
+            (original, [batch, f"{original} → {collision}", "已保存"]),
+        ):
+            with self.subTest(saved=saved, texts=texts):
+                self.assertFalse(e2e._file_sent({"texts": texts}, original, "B", saved))
+
+    def test_conn4_read_deadline_and_full_frame_are_required(self):
+        script = e2e._CONN4_DETACHED_PS
+        self.assertIn("[IO.Pipes.PipeOptions]::Asynchronous", script)
+        self.assertIn("$read.Wait((Remaining-McipMs))", script)
+        self.assertIn("$offset -lt $count", script)
+        self.assertIn("MCIP frame truncated", script)
+        self.assertLess(script.index("$len -gt 262144"), script.index("Read-McipBytes ([int]$len)"))
+        self.assertIn("$pidFromPipe -ne $MioCubeServicePid", script)
+
+    def test_conn4_cleanup_proves_replacement_attachment_not_just_ui_launch(self):
+        sender, receiver = ops.resolve_bindings(pair=None, hosts="laptop,u22sz")
+        receiver = e2e.replace(receiver, target=e2e.replace(receiver.target, companion_pid=21, service_pid=15))
+        replacement = e2e.replace(receiver, target=e2e.replace(receiver.target, companion_pid=32))
+        receipt = {}
+        with mock.patch.multiple(
+            e2e, _service_layout=mock.Mock(side_effect=[([sender, receiver], {}), ([replacement], {})]),
+            run_files_scenario=mock.Mock(return_value={"ok": True}), _open_fixture_tab=mock.Mock(),
+            _service_console=mock.Mock(side_effect=[{"sid": "S-1-5-21-99-9"},
+                                                   {"servicePid": 15, "code": "companion_detaching"},
+                                                   {"servicePid": 15, "code": "NO_INTERACTIVE_COMPANION"}]),
+            _service_admin=mock.Mock(side_effect=[{"companionPid": 21, "servicePid": 15},
+                                                 {"companionPid": 32, "servicePid": 15}]),
+        ), mock.patch.object(e2e, "_detect_peer_receive_dir", return_value=r"C:\我的接收目录") as live, \
+             mock.patch.object(e2e.time, "sleep"):
+            e2e._service_files(SimpleNamespace(file_mb=1, screenshots=False), [sender, receiver], Path("."), receipt)
+        live.assert_called_once_with(replacement)
+        self.assertIn("leaseReleaseSeconds", receipt["detached"])
+        self.assertEqual(receipt["companionRestored"],
+                         {"conn4ReceiveDirectory": r"C:\我的接收目录", "companionPid": 32, "servicePid": 15})
+
+    def test_files_cleanup_does_not_accept_old_collision_task_as_settled(self):
+        sender, receiver = ops.resolve_bindings(pair=None, hosts="laptop,u22sz")
+        old_send = {"texts": ["发给设备 B · 已保存 1 / 1 个文件", "name.txt", "已保存 · 1 / 1 字节"]}
+        old_recv = {"texts": ["name.txt · 来自设备 A", "已保存 · 1 / 1 字节", "打开文件", "打开所在目录"]}
+        elapsed = [0.0]
+        with mock.patch.object(e2e, "ui_dump", side_effect=lambda t, **_: old_send if t == sender.target else old_recv), \
+             mock.patch.object(e2e.time, "monotonic", side_effect=lambda: elapsed[0]), \
+             mock.patch.object(e2e.time, "sleep", side_effect=lambda n: elapsed.__setitem__(0, elapsed[0] + n)):
+            with self.assertRaisesRegex(RuntimeError, "settle before deleting its paths"):
+                e2e._settle_fixture_files(sender, receiver, {"laptop": "A", "u22sz": "B"}, "name.txt", [
+                    {"saved": "name.txt", "settled": True}, {"saved": "name (2).txt", "settled": False},
+                ])
+
+    def test_files_cleanup_settles_collision_using_service_sender_saved_name(self):
+        sender, receiver = ops.resolve_bindings(pair=None, hosts="laptop,u22sz")
+        original, collision = "name.txt", "name (2).txt"
+        progress = "已保存 · 47 / 47 字节"
+        outgoing = {"texts": [f"{collision} · 发给设备 B", progress, f"{original} · 发给设备 B", progress]}
+        incoming = {"texts": [f"{collision} · 来自设备 A", progress, f"{original} · 来自设备 A", progress]}
+        with mock.patch.object(e2e, "ui_dump", side_effect=lambda t, **_: outgoing if t == sender.target else incoming), \
+             mock.patch.object(e2e, "_poll_service",
+                               side_effect=lambda check, _, *, seconds: self.assertTrue(check(seconds))):
+            e2e._settle_fixture_files(sender, receiver, {"laptop": "A", "u22sz": "B"}, original, [
+                {"saved": original, "settled": True}, {"saved": collision, "settled": False},
+            ])
+
+    def test_ui_click_stop_at_keeps_controls_out_of_powershell_matches(self):
+        target = ops.resolve_target("main")
+        stop_at = r"^Previous transfer"
+        with mock.patch.object(ops, "exec_ps_on_host", return_value={"stdout": "{}"}) as execute:
+            ops.ui_click(target, text="Send", stop_at=stop_at)
+        script = execute.call_args.args[1]
+        self.assertIn(f"$stop = {quote(stop_at)}", script)
+        self.assertIn("$n -cmatch $stop", script)
+        self.assertNotRegex(script, r"(?i)\$(?:matches\b|\{matches\})")
+
+    def test_screenshot_and_mouse_fallback_share_checked_physical_coordinates(self):
+        target = ops.resolve_target("main")
+        with mock.patch.object(ops, "exec_ps_on_host", return_value={"stdout": "{}"}) as execute:
+            ops.ui_click(target, text="许可")
+            ops.ui_dump(target, timeout=9.6)
+        click, dump = execute.call_args_list
+        self.assertEqual(dump.kwargs["timeout"], 9.6)
+        self.assertTrue(dump.kwargs["read_only"])
+        source = click.args[1]
+        physical = source.index("Invoke-MioPhysicalUi {")
+        self.assertLess(physical, source.index("[MioWin32Ui]::SetCursorPos($cx, $cy)"))
+        self.assertLess(source.index("Set-MioForeground $w.Hwnd"), source.index("::SetCursorPos($cx, $cy)"))
+        self.assertLess(source.index("::WindowFromPoint($point)"), source.index("::mouse_event(0x0002"))
+        self.assertIn("SetThreadDpiAwarenessContext($previous)", source)
+        self.assertIn("Get-MioPhysicalWindowRect", dump.args[1])
+        screenshot = ops.build_ui_screenshot_ps("main")
+        self.assertIn("Invoke-MioPhysicalUi {", screenshot)
+        self.assertIn("$r = Get-MioPhysicalWindowRect $w.Hwnd", screenshot)
+        self.assertIn("Set-MioForeground $w.Hwnd", screenshot)
+
+    def test_zip_cleanup_failure_is_reported_without_claiming_removal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            for name in ("MioCube-Onboarding.exe", "miocube.exe"):
+                (bundle / name).write_bytes(b"fixture")
+            with mock.patch.object(ops, "run_service_powershell_json", side_effect=[
+                    {"zipPath": r"C:\temp\unique.zip"}, {"service": "Running"}, {"removed": False},
+                 ]) as remote, mock.patch.object(ops.subprocess, "run", return_value=mock.Mock(returncode=0)):
+                result = ops.deploy_service_host(ops.resolve_target("u22sz"), bundle, None)
+        self.assertFalse(result["uploadRemoved"])
+        self.assertIn("unique.zip", result["uploadCleanupError"])
+        self.assertIn("Remove-Item -LiteralPath $zip -Force -ErrorAction Stop", remote.call_args.args[1])
+
+    @unittest.skipUnless(os.environ.get("MIOCUBE_PS51_TEST_HOST"), "requires an unlocked Windows PS 5.1 fixture")
+    def test_windows_powershell_51_fixture_task_runs_real_contracts(self):
+        # Opt-in: use the real Session-1 one-shot runner, including its BOM,
+        # scheduled task pinning, atomic exit marker, and JSON transport.
+        target = ops.resolve_target(os.environ["MIOCUBE_PS51_TEST_HOST"])
+        fixture = (
+            e2e._SERVICE_CLI_PS + e2e._CLI_DACL_RULES_PS + e2e._CLIP_PASTE_PS + e2e._BYTE_EQUAL_PS + r"""
+if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+    throw 'Windows PowerShell 5.1 required'
+}
+Add-Type -AssemblyName WindowsBase
+$point = [Windows.Point]::new(9, 15)
+if ($point.X -ne 9 -or $point.Y -ne 15) { throw 'Windows.Point binding failed' }
+foreach ($method in [MioClipPaste+IDataObjectAsyncCapability].GetMethods()) {
+    if (-not ($method.GetMethodImplementationFlags() -band [Reflection.MethodImplAttributes]::PreserveSig)) {
+        throw "$($method.Name) lost its HRESULT-preserving COM binding"
+    }
+}
+
+$child = @'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::Out.WriteLine('{"status":"peer_ping","summary_zh":"实测数据"}')
+[Console]::Error.WriteLine('{"event":"ping_reply"}')
+'@
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child))
+$executable = Join-Path $PSHOME 'powershell.exe'
+$native = Invoke-MioNativeCli $executable @('-NoProfile', '-EncodedCommand', $encoded)
+$result = Read-MioCliTerminal $native 'peer_ping' 0
+if ($native.stderr -notmatch 'ping_reply' -or $result.summary_zh -cne '实测数据') {
+    throw 'native UTF-8 output was not decoded from the correct stream'
+}
+$invalid = @{ exit = 0; stdout = '{"event":"ping_reply"}'; stderr = $native.stderr }
+try { $null = Read-MioCliTerminal $invalid 'peer_ping' 0; throw 'accepted intermediate event' }
+catch { if ($_ -notlike '*expected exit 0/peer_ping*') { throw } }
+
+$good = [Security.AccessControl.RawSecurityDescriptor]::new('D:P(A;;GA;;;SY)(A;;0x0012019b;;;AU)')
+$null = Confirm-MioCliDacl $good
+foreach ($dacl in @('D:(A;;GA;;;SY)(A;;0x0012019b;;;AU)', 'D:P(A;;GA;;;SY)(A;;0x0012019f;;;AU)',
+                   'D:P(A;;GA;;;SY)(A;;0x0012019b;;;AU)(A;;0x1;;;WD)')) {
+    $rejected = $false
+    try { $null = Confirm-MioCliDacl ([Security.AccessControl.RawSecurityDescriptor]::new($dacl)) }
+    catch { $rejected = $true }
+    if (-not $rejected) { throw "accepted broad DACL $dacl" }
+}
+
+$path = Join-Path $env:LOCALAPPDATA ('Temp\miocube-byte-compare-' + [Guid]::NewGuid().ToString('N'))
+try {
+    [IO.File]::WriteAllBytes($path, [byte[]](65, 195, 169))
+    if (-not (Test-MioExactBytes $path ([byte[]](65, 195, 169))) -or
+        (Test-MioExactBytes $path ([byte[]](97, 195, 169))) -or
+        (Test-MioExactBytes $path ([byte[]](65, 195)))) { throw 'byte equality mismatch' }
+} finally { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+@{ summary = $result.summary_zh; nested = @{ rows = @(1, 2) }; session = (Get-Process -Id $PID).SessionId } |
+    ConvertTo-Json -Compress -Depth 5
+"""
+        )
+        raw = ops.exec_ps_on_host(target, "$installDir = $PSHOME\n" + fixture,
+                                  session1=True, sta=True, use_bridge=False, timeout=45)
+        data = ops.parse_exec_ps_json(raw, target.name)
+        self.assertEqual(data, {"summary": "实测数据", "nested": {"rows": [1, 2]}, "session": 1})
 
     def test_service_actions_dispatch_to_host_helpers(self):
         target = ops.WindowsTarget("main", "wsl")
@@ -712,8 +1499,33 @@ class NshWindowsOpsTests(unittest.TestCase):
             self.assertEqual(ops.main(["deploy-service", "--hosts", "main", "--bundle-dir", "bundle"]), 0)
             deploy.assert_called_with(target, Path("bundle"), None)
 
-    def test_anchor_skips_diagnostic_strip_and_stdin_uses_readline(self):
-        self.assertIn("ReadLine()", ops.STDIN_RUNNER_COMMAND)
+    def test_oneshot_powershell_roundtrips_wrapped_stdin_payload(self):
+        target = ops.resolve_target("laptop")
+        script = "\ufeff" + "Write-Output '剪贴板'\n" * 800 + "#"
+        # A full 512-character Base64 line encodes 384 bytes; leave a 3-byte tail.
+        script += " " * (-len(script.encode("utf-8")) % 384) + "DCC"
+        with mock.patch.dict(os.environ, {"MIOCUBE_SSH_CONTROL_MASTER": "0"}), \
+             mock.patch.object(ops.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess("powershell.exe", 0, "", "")
+            self.assertIs(ops._run_powershell_oneshot(target, script), run.return_value)
+
+        cmd = run.call_args.args[0]
+        payload = run.call_args.kwargs["input"]
+        runner = base64.b64decode(cmd[cmd.index("-EncodedCommand") + 1]).decode("utf-16le")
+        self.assertEqual(runner, ops.STDIN_RUNNER_COMMAND)
+        self.assertIn('while(($l=[Console]::In.ReadLine()) -ne $null -and $l -ne ".")', runner)
+        self.assertNotIn("ReadToEnd()", runner)
+        self.assertIn(".TrimStart([char]0xFEFF)", runner)
+        self.assertIn("ControlMaster=no", cmd)
+        self.assertTrue(payload.endswith("\n.\n"))
+        *lines, sentinel = payload.splitlines()
+        self.assertEqual(sentinel, ".")
+        self.assertGreater(len(lines), 8)
+        self.assertTrue(all(len(line) == 512 for line in lines[:-1]))
+        self.assertEqual(lines[-1], "REND")
+        self.assertEqual(base64.b64decode("".join(lines), validate=True).decode("utf-8"), script)
+
+    def test_anchor_skips_diagnostic_strip(self):
         dump = {
             "texts": [
                 "链路：会话 1/2 · LAPTOP 直连 · 内网（private-lan）",

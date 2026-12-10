@@ -42,6 +42,7 @@ use super::{
         MAX_HELLO_FRAME_BYTES, ValidatedPipeClient, write_frame_with_timeout,
     },
     leases::{ConnectionId, ConnectionLeaseGuard},
+    user_protocol::FileReceiveFolderDto,
 };
 
 pub const ERR_NO_INTERACTIVE_COMPANION: &str = "NO_INTERACTIVE_COMPANION";
@@ -68,6 +69,26 @@ const OUTBOUND_CAPACITY: usize = 32;
 const MAX_STREAMS: usize = 32;
 const STREAM_CLOSED: &str = "companion file stream closed";
 const PARTIAL_DIR: &str = ".miocube-partial";
+// Optional Conn #4 Hello metadata; older peers can ignore the marker.
+const RECEIVE_FOLDER_CHOSEN: &str = "files-receive-folder-chosen";
+
+#[derive(Clone, Default)]
+struct ReceiveDirectoryState {
+    path: Option<PathBuf>,
+    chosen: bool,
+}
+
+impl ReceiveDirectoryState {
+    fn folder(self) -> Option<(FileReceiveFolderDto, PathBuf)> {
+        let path = self.path?;
+        let mode = if self.chosen {
+            FileReceiveFolderDto::ChosenDirectory { path: path.clone() }
+        } else {
+            FileReceiveFolderDto::SystemDownloads
+        };
+        Some((mode, path))
+    }
+}
 
 fn protocol(message: impl Into<String>) -> IpcError {
     IpcError::ProtocolViolation(message.into())
@@ -93,6 +114,15 @@ fn incomplete() -> io::Error {
         io::ErrorKind::UnexpectedEof,
         "file stream ended before its declared length",
     )
+}
+
+fn warn_storage_error(operation: &'static str, error: &io::Error) {
+    tracing::warn!(
+        operation,
+        error_kind = ?error.kind(),
+        raw_os_error = ?error.raw_os_error(),
+        "Conn #4 storage operation failed"
+    );
 }
 
 fn wire_path(path: &Path) -> Result<String, IpcError> {
@@ -135,6 +165,7 @@ struct Incoming {
 struct Outgoing {
     credits: Arc<Semaphore>,
     ready_to_finish: AtomicBool,
+    cancel: CancellationToken,
 }
 
 #[derive(Default)]
@@ -273,6 +304,7 @@ impl FileLink {
         let route = Arc::new(Outgoing {
             credits: Arc::new(Semaphore::new(0)),
             ready_to_finish: AtomicBool::new(false),
+            cancel: self.cancel.child_token(),
         });
         routes.outgoing.insert(id, route.clone());
         Ok(route)
@@ -295,6 +327,7 @@ impl FileLink {
         let mut routes = self.routes.lock().unwrap();
         routes.incoming.remove(&id);
         if let Some(route) = routes.outgoing.remove(&id) {
+            route.cancel.cancel();
             route.credits.close();
         }
     }
@@ -659,7 +692,7 @@ struct Attachment {
     id: ConnectionId,
     _client: ValidatedPipeClient,
     _capabilities: Vec<String>,
-    receive_dir: Mutex<Option<PathBuf>>,
+    receive_dir: Mutex<ReceiveDirectoryState>,
     link: Option<Arc<FileLink>>,
 }
 
@@ -688,6 +721,12 @@ impl ServiceFileDataHub {
         if self.link().is_ok() {
             let files = client.runtime().files.clone();
             tokio::spawn(async move { files.reconcile_companion_storage().await });
+        }
+    }
+
+    fn notify_service_sync(&self) {
+        if let Some(client) = self.client.lock().unwrap().upgrade() {
+            client.notify_service_sync();
         }
     }
 
@@ -730,15 +769,25 @@ impl ServiceFileDataHub {
         if active.as_ref().is_some_and(|active| active.id >= id) {
             return Err(protocol("stale file data attachment"));
         }
+        let chosen = capabilities.iter().any(|cap| cap == RECEIVE_FOLDER_CHOSEN);
+        let has_link = link.is_some();
         let old = active.replace(Arc::new(Attachment {
             id,
             _client: client,
             _capabilities: capabilities,
-            receive_dir: Mutex::new(receive_dir),
+            receive_dir: Mutex::new(ReceiveDirectoryState {
+                path: receive_dir,
+                chosen,
+            }),
             link,
         }));
-        if let Some(link) = old.as_ref().and_then(|attachment| attachment.link.as_ref()) {
+        let old_link = old.as_ref().and_then(|attachment| attachment.link.as_ref());
+        if let Some(link) = old_link {
             link.close();
+        }
+        drop(active);
+        if has_link || old_link.is_some() {
+            self.notify_service_sync();
         }
         Ok(())
     }
@@ -752,8 +801,13 @@ impl ServiceFileDataHub {
         {
             return false;
         }
-        if let Some(link) = active.take().and_then(|attachment| attachment.link.clone()) {
+        let link = active.take().and_then(|attachment| attachment.link.clone());
+        if let Some(link) = &link {
             link.close();
+        }
+        drop(active);
+        if link.is_some() {
+            self.notify_service_sync();
         }
         true
     }
@@ -785,7 +839,13 @@ impl ServiceFileDataHub {
     }
 
     pub fn receive_dir(&self) -> Result<Option<PathBuf>, IpcError> {
-        Ok(self.current()?.receive_dir.lock().unwrap().clone())
+        Ok(self.current()?.receive_dir.lock().unwrap().path.clone())
+    }
+
+    pub(crate) fn receive_folder(
+        &self,
+    ) -> Result<Option<(FileReceiveFolderDto, PathBuf)>, IpcError> {
+        Ok(self.current()?.receive_dir.lock().unwrap().clone().folder())
     }
 
     pub async fn set_receive_dir(
@@ -797,6 +857,7 @@ impl ServiceFileDataHub {
             .link
             .as_ref()
             .ok_or(IpcError::NoInteractiveCompanion)?;
+        let chosen = path.is_some();
         let path = path.as_deref().map(wire_path).transpose()?;
         match link
             .call(self.next_id(), FileDataControl::SetReceiveDir { path })
@@ -804,7 +865,11 @@ impl ServiceFileDataHub {
         {
             FileDataControl::ReceiveDirSet { path } => {
                 let path = path.map(PathBuf::from);
-                *active.receive_dir.lock().unwrap() = path.clone();
+                *active.receive_dir.lock().unwrap() = ReceiveDirectoryState {
+                    path: path.clone(),
+                    chosen,
+                };
+                self.notify_service_sync();
                 Ok(path)
             }
             _ => Err(protocol("expected a receive-directory response")),
@@ -1408,8 +1473,7 @@ impl ExternalFileTransferBackend for NativeFileDataBackend {
         if active.link.is_none() {
             return Err(companion_detached());
         }
-        let directory = active.receive_dir.lock().unwrap().clone();
-        Ok(directory)
+        Ok(active.receive_dir.lock().unwrap().path.clone())
     }
 
     fn set_receive_directory(&self, directory: Option<PathBuf>) -> FileBackendCall<'_, PathBuf> {
@@ -1993,16 +2057,19 @@ impl CompanionFileDataClient {
         shutdown: CancellationToken,
     ) -> Result<(), IpcError> {
         let mut reader = FrameReader::new();
-        let receive_dir = self
+        let (receive_dir, chosen) = self
             .storage
-            .receive_dir()?
-            .as_deref()
-            .map(wire_path)
-            .transpose()?;
+            .receive_folder()
+            .inspect_err(|error| warn_storage_error("receive_dir", error))?;
+        let receive_dir = receive_dir.as_deref().map(wire_path).transpose()?;
+        let mut capabilities = vec![CAP_FILE_TRANSFER_V1.into()];
+        if chosen {
+            capabilities.push(RECEIVE_FOLDER_CHOSEN.into());
+        }
         let hello = control(
             None,
             FileDataControl::HelloCapabilities {
-                capabilities: vec![CAP_FILE_TRANSFER_V1.into()],
+                capabilities,
                 receive_dir,
             },
         );
@@ -2117,11 +2184,14 @@ impl CompanionFileDataClient {
             _ = shutdown.cancelled() => return Ok(()),
             result = connect => result?,
         };
-        let storage = windows_file_storage(service_name);
+        let storage = windows_file_storage(service_name)?;
         if let Some(path) = receive_dir.as_deref()
-            && storage.receive_dir()?.as_deref() != Some(path)
+            && storage.receive_folder()? != (Some(path.to_owned()), true)
         {
-            storage.set_receive_dir(Some(path)).await?;
+            storage
+                .set_receive_dir(Some(path))
+                .await
+                .inspect_err(|error| warn_storage_error("set_receive_dir", error))?;
         }
         Self::new(storage).run(pipe, shutdown).await
     }
@@ -2207,6 +2277,17 @@ struct ReceiveJob {
     result: oneshot::Receiver<io::Result<()>>,
 }
 
+enum ReadSource {
+    ApprovedShare,
+    Partial(String),
+    Saved,
+}
+
+struct PartialReadJob {
+    task: String,
+    done: oneshot::Receiver<()>,
+}
+
 struct LegacyRecovery {
     record: serde_json::Value,
     entries: Vec<serde_json::Value>,
@@ -2216,6 +2297,7 @@ struct CompanionCommands {
     storage: Arc<dyn CompanionFileStorageBackend>,
     link: Arc<FileLink>,
     receives: HashMap<u64, ReceiveJob>,
+    partial_reads: HashMap<u64, PartialReadJob>,
     legacy: HashMap<String, LegacyRecovery>,
     shares: HashMap<String, usize>,
     jobs: JoinSet<()>,
@@ -2227,6 +2309,7 @@ impl CompanionCommands {
             storage,
             link,
             receives: HashMap::new(),
+            partial_reads: HashMap::new(),
             legacy: HashMap::new(),
             shares: HashMap::new(),
             jobs: JoinSet::new(),
@@ -2302,7 +2385,8 @@ impl CompanionCommands {
                 let path = self
                     .storage
                     .set_receive_dir(path.as_deref().map(Path::new))
-                    .await?;
+                    .await
+                    .inspect_err(|error| warn_storage_error("set_receive_dir", error))?;
                 ReceiveDirSet {
                     path: path
                         .as_deref()
@@ -2345,7 +2429,14 @@ impl CompanionCommands {
                     .open_approved_send(&task_id, entry_index, None, Path::new(&path), offset)
                     .await?;
                 return self
-                    .start_read(request_id, stream_id, reader, offset, total)
+                    .start_read(
+                        request_id,
+                        stream_id,
+                        ReadSource::ApprovedShare,
+                        reader,
+                        offset,
+                        total,
+                    )
                     .await;
             }
             OpenTreeSendStream {
@@ -2368,7 +2459,14 @@ impl CompanionCommands {
                     )
                     .await?;
                 return self
-                    .start_read(request_id, stream_id, reader, offset, total)
+                    .start_read(
+                        request_id,
+                        stream_id,
+                        ReadSource::ApprovedShare,
+                        reader,
+                        offset,
+                        total,
+                    )
                     .await;
             }
             DescribeShareEntry {
@@ -2411,7 +2509,8 @@ impl CompanionCommands {
                 tree,
             } => {
                 self.storage
-                    .bind_receive_directory(&task_id, Path::new(&directory), tree)?;
+                    .bind_receive_directory(&task_id, Path::new(&directory), tree)
+                    .inspect_err(|error| warn_storage_error("bind_receive_directory", error))?;
                 ReceiveDirectoryBound
             }
             MakeTreeDirectory {
@@ -2420,7 +2519,8 @@ impl CompanionCommands {
             } => {
                 self.storage
                     .make_tree_directory(&task_id, Path::new(&relative_path))
-                    .await?;
+                    .await
+                    .inspect_err(|error| warn_storage_error("make_tree_directory", error))?;
                 TreeEntryReady
             }
             VerifyTreeFile {
@@ -2438,14 +2538,17 @@ impl CompanionCommands {
                         digest,
                         &self.link.cancel,
                     )
-                    .await?;
+                    .await
+                    .inspect_err(|error| warn_storage_error("verify_tree_file", error))?;
                 TreeEntryReady
             }
             PublishTree { task_id, name } => {
+                self.stop_partial_reads(&task_id).await;
                 let saved = self
                     .storage
                     .publish_tree(&task_id, &name, &self.link.cancel)
-                    .await?;
+                    .await
+                    .inspect_err(|error| warn_storage_error("publish_tree", error))?;
                 TreePublished {
                     saved_path: wire_path(&saved).map_err(io::Error::other)?,
                 }
@@ -2469,7 +2572,8 @@ impl CompanionCommands {
                 }
                 self.storage
                     .checkpoint_receive(&task_id, Path::new(&relative_path), offset)
-                    .await?;
+                    .await
+                    .inspect_err(|error| warn_storage_error("checkpoint_receive", error))?;
                 ReceiveCheckpointed
             }
             OpenPartialRead {
@@ -2481,9 +2585,17 @@ impl CompanionCommands {
                 let reader = self
                     .storage
                     .open_partial_read(&task_id, Path::new(&relative_path), prefix_bytes)
-                    .await?;
+                    .await
+                    .inspect_err(|error| warn_storage_error("open_partial_read", error))?;
                 return self
-                    .start_read(request_id, stream_id, reader, 0, prefix_bytes)
+                    .start_read(
+                        request_id,
+                        stream_id,
+                        ReadSource::Partial(task_id),
+                        reader,
+                        0,
+                        prefix_bytes,
+                    )
                     .await;
             }
             TrimPartial {
@@ -2501,7 +2613,8 @@ impl CompanionCommands {
                         digest,
                         &self.link.cancel,
                     )
-                    .await?;
+                    .await
+                    .inspect_err(|error| warn_storage_error("trim_partial", error))?;
                 ReceiveCheckpointed
             }
             RecoverLegacyPage {
@@ -2547,7 +2660,8 @@ impl CompanionCommands {
                                 recovery.entries,
                             )
                         })
-                        .await?,
+                        .await
+                        .inspect_err(|error| warn_storage_error("recover_legacy", error))?,
                     )
                 } else {
                     None
@@ -2563,7 +2677,8 @@ impl CompanionCommands {
                 let path = self
                     .storage
                     .lookup_published(&task_id, &name, size, tree)
-                    .await?;
+                    .await
+                    .inspect_err(|error| warn_storage_error("lookup_published", error))?;
                 PublishedPath {
                     path: path
                         .as_deref()
@@ -2581,9 +2696,10 @@ impl CompanionCommands {
                 let (total, reader) = self
                     .storage
                     .open_saved(&task_id, Path::new(&path), &receipt)
-                    .await?;
+                    .await
+                    .inspect_err(|error| warn_storage_error("open_saved", error))?;
                 return self
-                    .start_read(request_id, stream_id, reader, 0, total)
+                    .start_read(request_id, stream_id, ReadSource::Saved, reader, 0, total)
                     .await;
             }
             OpenReceiveStream {
@@ -2616,6 +2732,7 @@ impl CompanionCommands {
                     .storage
                     .open_receive(&task_id, &path, expected_bytes, offset)
                     .await
+                    .inspect_err(|error| warn_storage_error("open_receive", error))
                 {
                     Ok((written_bytes, writer)) if written_bytes == offset => writer,
                     result => {
@@ -2672,10 +2789,12 @@ impl CompanionCommands {
                     .ok_or_else(|| invalid("unknown receive stream"))?;
                 self.link.remove_stream(stream_id);
                 job.result.await.map_err(io::Error::other)??;
+                self.stop_partial_reads(&job.task).await;
                 let path = self
                     .storage
                     .finish_receive(&job.task, &job.path, blake3_hex.as_deref())
-                    .await?;
+                    .await
+                    .inspect_err(|error| warn_storage_error("finish_receive", error))?;
                 StreamFinished {
                     stream_id,
                     saved_path: Some(wire_path(&path).map_err(io::Error::other)?),
@@ -2693,7 +2812,11 @@ impl CompanionCommands {
                         .abort_stream(id, "partial cleanup requested".into());
                     let _ = self.receives.remove(&id).unwrap().result.await;
                 }
-                self.storage.cleanup_partial(&task_id).await?;
+                self.stop_partial_reads(&task_id).await;
+                self.storage
+                    .cleanup_partial(&task_id)
+                    .await
+                    .inspect_err(|error| warn_storage_error("cleanup_partial", error))?;
                 PartialCleaned { task_id }
             }
             _ => return Err(invalid("unexpected companion file data request")),
@@ -2716,6 +2839,7 @@ impl CompanionCommands {
         &mut self,
         request_id: u64,
         stream_id: u64,
+        source: ReadSource,
         reader: FileDataReader,
         offset: u64,
         total_bytes: u64,
@@ -2732,14 +2856,70 @@ impl CompanionCommands {
             },
         )
         .await?;
+        let (operation, done) = match source {
+            ReadSource::ApprovedShare => (None, None),
+            ReadSource::Saved => (Some("read_saved"), None),
+            ReadSource::Partial(task) => {
+                self.prune_partial_reads();
+                let (done, result) = oneshot::channel();
+                self.partial_reads
+                    .insert(stream_id, PartialReadJob { task, done: result });
+                (Some("read_partial"), Some(done))
+            }
+        };
         let link = self.link.clone();
         self.jobs.spawn(async move {
-            match send_file(&link, &route, stream_id, reader, offset, total_bytes).await {
+            let transfer = send_file(
+                &link,
+                &route,
+                stream_id,
+                reader,
+                offset,
+                total_bytes,
+                operation,
+            );
+            let result = if done.is_some() {
+                // Let any in-flight disk read complete before releasing the staging handle.
+                transfer.await
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = route.cancel.cancelled() => Ok(()),
+                    result = transfer => result,
+                }
+            };
+            match result {
                 Ok(()) => link.remove_stream(stream_id),
                 Err(error) => link.abort_stream(stream_id, error.to_string()),
             }
+            if let Some(done) = done {
+                let _ = done.send(());
+            }
         });
         Ok(())
+    }
+
+    fn prune_partial_reads(&mut self) {
+        self.partial_reads.retain(|_, job| {
+            matches!(
+                job.done.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            )
+        });
+    }
+
+    async fn stop_partial_reads(&mut self, task: &str) {
+        self.prune_partial_reads();
+        let streams: Vec<_> = self
+            .partial_reads
+            .iter()
+            .filter(|(_, job)| job.task == task)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in streams {
+            self.link.abort_stream(id, "staged file read closed".into());
+            let _ = self.partial_reads.remove(&id).unwrap().done.await;
+        }
     }
 
     fn check_offer(
@@ -2749,7 +2929,12 @@ impl CompanionCommands {
         total: u64,
     ) -> io::Result<()> {
         task_component(task_id)?;
-        if self.storage.receive_dir()?.is_none() {
+        if self
+            .storage
+            .receive_dir()
+            .inspect_err(|error| warn_storage_error("receive_dir", error))?
+            .is_none()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "no receive directory configured",
@@ -2790,25 +2975,45 @@ async fn send_file(
     mut reader: FileDataReader,
     mut offset: u64,
     end: u64,
+    operation: Option<&'static str>,
 ) -> Result<(), IpcError> {
-    let transfer = async {
-        let mut bytes = vec![0; COLLAB_CHUNK_MAX_PAYLOAD];
-        while offset < end {
-            let permit = route.credits.acquire().await.map_err(|_| stream_closed())?;
-            let count = (end - offset).min(bytes.len() as u64) as usize;
-            reader.read_exact(&mut bytes[..count]).await?;
-            let frame = chunk(id, offset, FileChunkSubkind::SendRead, &bytes[..count])?;
-            permit.forget();
-            link.send(frame).await?;
-            offset += count as u64;
-        }
-        Ok(())
-    };
-    tokio::select! {
-        biased;
-        _ = link.cancel.cancelled() => Ok(()),
-        result = transfer => result,
+    if offset == end {
+        return Ok(());
     }
+    let send = |frame| async move {
+        tokio::select! {
+            biased;
+            _ = route.cancel.cancelled() => Ok(()),
+            result = link.send(frame) => result,
+        }
+    };
+    let mut bytes = vec![0; COLLAB_CHUNK_MAX_PAYLOAD];
+    let last = loop {
+        let permit = tokio::select! {
+            biased;
+            _ = route.cancel.cancelled() => return Ok(()),
+            permit = route.credits.acquire() => permit.map_err(|_| stream_closed())?,
+        };
+        let count = (end - offset).min(bytes.len() as u64) as usize;
+        reader
+            .read_exact(&mut bytes[..count])
+            .await
+            .inspect_err(|error| {
+                if let Some(operation) = operation {
+                    warn_storage_error(operation, error);
+                }
+            })?;
+        let frame = chunk(id, offset, FileChunkSubkind::SendRead, &bytes[..count])?;
+        permit.forget();
+        offset += count as u64;
+        if offset == end {
+            break frame;
+        }
+        send(frame).await?;
+    };
+    // The consumer can publish the partial as soon as it receives this frame.
+    drop(reader);
+    send(last).await
 }
 
 async fn receive_file(
@@ -2822,7 +3027,10 @@ async fn receive_file(
         let mut consumed = 0;
         while remaining != 0 {
             let bytes = frames.recv().await.ok_or_else(incomplete)?;
-            writer.write_all(&bytes).await?;
+            writer
+                .write_all(&bytes)
+                .await
+                .inspect_err(|error| warn_storage_error("write_receive", error))?;
             remaining -= bytes.len() as u64;
             consumed += 1;
             if consumed == COLLAB_REPLENISH_THRESHOLD {
@@ -2836,7 +3044,12 @@ async fn receive_file(
         Ok(())
     }
     .await;
-    let flush = writer.shutdown().await;
+    let flush = writer
+        .shutdown()
+        .await
+        .inspect_err(|error| warn_storage_error("flush_receive", error));
+    // The result lets the command handler reopen, publish or delete the file.
+    drop(writer);
     transfer.and(flush)
 }
 
@@ -2844,6 +3057,11 @@ async fn receive_file(
 /// and symlinks/reparse points without resolving outside the receive root.
 pub trait CompanionFileStorageBackend: Send + Sync + 'static {
     fn receive_dir(&self) -> io::Result<Option<PathBuf>>;
+
+    /// Resolved path and whether the user explicitly chose it.
+    fn receive_folder(&self) -> io::Result<(Option<PathBuf>, bool)> {
+        Ok((self.receive_dir()?, false))
+    }
 
     /// `None` selects the interactive user's platform default.
     fn set_receive_dir<'a>(
@@ -3280,22 +3498,30 @@ fn windows_share_sources() -> &'static Arc<ShareSources> {
 }
 
 #[cfg(windows)]
-fn windows_file_storage(service_name: &str) -> Arc<LocalFsFileStorageBackend> {
-    // Keep the companion's chosen directory and task roots across sibling
-    // pipe reconnects. Neither is resolved or reopened by Session 0.
+fn windows_file_storage(service_name: &str) -> io::Result<Arc<LocalFsFileStorageBackend>> {
+    // Called only after verifying the current process is in a user session.
+    // Keep task roots across reconnects; recover the folder choice from that
+    // user's profile on process restart.
     static STORAGE: std::sync::OnceLock<Mutex<HashMap<String, Arc<LocalFsFileStorageBackend>>>> =
         std::sync::OnceLock::new();
-    STORAGE
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap()
-        .entry(service_name.to_ascii_lowercase())
-        .or_insert_with(|| {
-            let mut storage = LocalFsFileStorageBackend::new(None);
-            storage.sources = windows_share_sources().clone();
-            Arc::new(storage)
-        })
-        .clone()
+    let service_name = service_name.to_ascii_lowercase();
+    let mut storages = STORAGE.get_or_init(Mutex::default).lock().unwrap();
+    if let Some(storage) = storages.get(&service_name) {
+        return Ok(storage.clone());
+    }
+    let profile = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is unavailable"))?;
+    let preference = profile
+        .join("MioCube")
+        .join(format!("receive-dir-{service_name}.json"));
+    let mut storage = LocalFsFileStorageBackend::with_receive_preference(preference)
+        .inspect_err(|error| warn_storage_error("load_receive_folder", error))?;
+    storage.sources = windows_share_sources().clone();
+    let storage = Arc::new(storage);
+    storages.insert(service_name, storage.clone());
+    Ok(storage)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3352,22 +3578,43 @@ struct PartialTask {
 
 /// Production backend; always run as the interactive user.
 pub struct LocalFsFileStorageBackend {
-    receive_dir: Mutex<Option<PathBuf>>,
+    receive_dir: Arc<Mutex<ReceiveDirectoryState>>,
+    receive_preference: Option<PathBuf>,
     partials: Mutex<HashMap<String, PartialTask>>,
     sources: Arc<ShareSources>,
 }
 
 impl LocalFsFileStorageBackend {
     pub fn new(receive_dir: Option<PathBuf>) -> Self {
+        let chosen = receive_dir.is_some();
         Self {
-            receive_dir: Mutex::new(receive_dir.or_else(|| {
-                crate::native_files::FileReceiveFolder::SystemDownloads
-                    .directory()
-                    .ok()
+            receive_dir: Arc::new(Mutex::new(ReceiveDirectoryState {
+                path: receive_dir.or_else(|| {
+                    crate::native_files::FileReceiveFolder::SystemDownloads
+                        .directory()
+                        .ok()
+                }),
+                chosen,
             })),
+            receive_preference: None,
             partials: Mutex::default(),
             sources: Arc::default(),
         }
+    }
+
+    #[cfg(any(windows, test))]
+    fn with_receive_preference(preference: PathBuf) -> io::Result<Self> {
+        let chosen = match std::fs::read(&preference) {
+            Ok(bytes) => match serde_json::from_slice(&bytes)? {
+                FileReceiveFolderDto::SystemDownloads => None,
+                FileReceiveFolderDto::ChosenDirectory { path } => Some(normalized_absolute(&path)?),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let mut storage = Self::new(chosen);
+        storage.receive_preference = Some(preference);
+        Ok(storage)
     }
 
     /// The caller is the interactive user-side selection flow, never a service RPC.
@@ -3395,7 +3642,12 @@ impl LocalFsFileStorageBackend {
 
 impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
     fn receive_dir(&self) -> io::Result<Option<PathBuf>> {
-        Ok(self.receive_dir.lock().unwrap().clone())
+        Ok(self.receive_dir.lock().unwrap().path.clone())
+    }
+
+    fn receive_folder(&self) -> io::Result<(Option<PathBuf>, bool)> {
+        let state = self.receive_dir.lock().unwrap();
+        Ok((state.path.clone(), state.chosen))
     }
 
     fn set_receive_dir<'a>(
@@ -3404,18 +3656,33 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
     ) -> FileStorageCall<'a, Option<PathBuf>> {
         Box::pin(async move {
             let path = path.map(Path::to_owned);
-            let dir = filesystem(move || {
+            let state = self.receive_dir.clone();
+            let preference = self.receive_preference.clone();
+            filesystem(move || {
+                let chosen = path.is_some();
                 let path = match path {
                     Some(path) => path,
                     None => crate::native_files::FileReceiveFolder::SystemDownloads.directory()?,
                 };
                 let path = normalized_absolute(&path)?;
                 open_absolute(&path, true)?;
-                Ok(path)
+                let mut state = state.lock().unwrap();
+                let next = ReceiveDirectoryState {
+                    path: Some(path.clone()),
+                    chosen,
+                };
+                if let Some(preference) = preference {
+                    let (folder, _) = next.clone().folder().expect("resolved receive directory");
+                    std::fs::create_dir_all(preference.parent().expect("profile directory"))?;
+                    crate::native_files::write_private_atomic(
+                        &preference,
+                        &serde_json::to_vec(&folder)?,
+                    )?;
+                }
+                *state = next;
+                Ok(Some(path))
             })
-            .await?;
-            *self.receive_dir.lock().unwrap() = Some(dir.clone());
-            Ok(Some(dir))
+            .await
         })
     }
 
@@ -3600,6 +3867,8 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                 let tree = storage_fs::directory(&parent, "tree", true)?;
                 let key = storage_fs::key(&tree)?;
                 verify_tree_inventory(&tree, &objects, &cancel)?;
+                // NTFS needs the verification handle closed before the DELETE open.
+                drop(tree);
                 let units = if cfg!(windows) {
                     NameUnits::Utf16
                 } else {
@@ -4051,7 +4320,23 @@ fn partial_parent(
         let tree = storage_fs::directory(&partial, "tree", create)?;
         Ok((walk_dirs(&tree, dirs, false)?, (*name).to_owned()))
     } else {
-        Ok((walk_dirs(&partial, dirs, create)?, format!("{name}.part")))
+        let parent = walk_dirs(&partial, dirs, create)?;
+        let staging = format!(".file-{}.partial", blake3::hash(name.as_bytes()).to_hex());
+        // Keep pre-upgrade paused receives resumable. A new task never appends
+        // an extension to its offered basename.
+        let legacy = format!("{name}.part");
+        let units = if cfg!(windows) {
+            NameUnits::Utf16
+        } else {
+            NameUnits::Bytes
+        };
+        if units.len(&legacy) <= MAX_BASENAME
+            && storage_fs::destination_exists(&parent, &legacy)?
+            && !storage_fs::destination_exists(&parent, &staging)?
+        {
+            return Ok((parent, legacy));
+        }
+        Ok((parent, staging))
     }
 }
 
@@ -4242,15 +4527,7 @@ mod storage_fs {
 
     pub(super) fn destination_exists(parent: &File, name: &str) -> io::Result<bool> {
         match fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat)
-                if matches!(
-                    fs::FileType::from_raw_mode(stat.st_mode),
-                    fs::FileType::RegularFile | fs::FileType::Directory
-                ) =>
-            {
-                Ok(true)
-            }
-            Ok(_) => Err(invalid("destination is not a regular file or directory")),
+            Ok(_) => Ok(true),
             Err(rustix::io::Errno::NOENT) => Ok(false),
             Err(error) => Err(error.into()),
         }
@@ -4376,7 +4653,7 @@ mod storage_fs {
         Win32::{
             Foundation::{
                 GENERIC_READ, GENERIC_WRITE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
-                UNICODE_STRING,
+                STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, UNICODE_STRING,
             },
             Storage::FileSystem::*,
             System::IO::IO_STATUS_BLOCK,
@@ -4505,14 +4782,72 @@ mod storage_fs {
     }
 
     pub(super) fn destination_exists(parent: &File, name: &str) -> io::Result<bool> {
-        match child(
-            parent,
-            name,
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nt::FILE_OPEN,
-            0,
-        ) {
+        if !valid_component(name) {
+            return Err(invalid("invalid Windows file component"));
+        }
+        let mut wide: Vec<_> = name.encode_utf16().collect();
+        let len = u16::try_from(wide.len() * 2).map_err(io::Error::other)?;
+        let name = UNICODE_STRING {
+            Length: len,
+            MaximumLength: len,
+            Buffer: wide.as_mut_ptr(),
+        };
+        // Query the directory, not the child: even a dangling link, an
+        // exclusively opened file or a cloud placeholder occupies its name.
+        // The parent need not have list access. Open it by its empty relative
+        // name to get a fresh handle with its own NT filename filter.
+        let empty_name = UNICODE_STRING {
+            Length: 0,
+            MaximumLength: 0,
+            Buffer: ptr::null_mut(),
+        };
+        let attrs = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent.as_raw_handle(),
+            ObjectName: &empty_name,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            ..Default::default()
+        };
+        let mut handle = ptr::null_mut();
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY: the parent handle and all buffers live through the synchronous open.
+        nt_result(unsafe {
+            nt::NtOpenFile(
+                &mut handle,
+                FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                &attrs,
+                &mut status,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nt::FILE_DIRECTORY_FILE
+                    | nt::FILE_SYNCHRONOUS_IO_NONALERT
+                    | nt::FILE_OPEN_REPARSE_POINT,
+            )
+        })?;
+        // SAFETY: successful NtOpenFile transfers an owned directory handle.
+        let directory = unsafe { File::from_raw_handle(handle) };
+        let mut status = IO_STATUS_BLOCK::default();
+        // Aligned FILE_NAMES_INFORMATION buffer, including a 255-unit name.
+        let mut entry = [0u64; 68];
+        // SAFETY: all buffers and the directory handle outlive this query.
+        let result = unsafe {
+            nt::NtQueryDirectoryFile(
+                directory.as_raw_handle(),
+                ptr::null_mut(),
+                None,
+                ptr::null(),
+                &mut status,
+                entry.as_mut_ptr().cast(),
+                size_of_val(&entry) as u32,
+                nt::FileNamesInformation,
+                true,
+                &name,
+                true,
+            )
+        };
+        if matches!(result, STATUS_NO_SUCH_FILE | STATUS_NO_MORE_FILES) {
+            return Ok(false);
+        }
+        match nt_result(result) {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
@@ -4743,6 +5078,71 @@ mod tests {
         );
         storage.release_share(&share);
         assert_eq!(storage.sources.0.lock().unwrap().submitted.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn publish_tree_moves_nested_files_and_empty_directory_and_records_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalFsFileStorageBackend::new(Some(dir.path().into()));
+        let task = "nested-tree";
+        let name = "received";
+        let cancel = CancellationToken::new();
+        storage
+            .bind_receive_directory(task, dir.path(), Some(true))
+            .unwrap();
+        for path in ["sub", "sub/empty_nested"] {
+            storage
+                .make_tree_directory(task, Path::new(path))
+                .await
+                .unwrap();
+        }
+
+        let files = [
+            ("sub/first.txt", b"first file".as_slice()),
+            ("sub/second.txt", b"second file".as_slice()),
+        ];
+        let mut total_bytes = 0;
+        for (path, bytes) in files {
+            let path = Path::new(path);
+            let size = bytes.len() as u64;
+            let (offset, mut writer) = storage.open_receive(task, path, size, 0).await.unwrap();
+            assert_eq!(offset, 0);
+            writer.write_all(bytes).await.unwrap();
+            writer.shutdown().await.unwrap();
+            drop(writer);
+            storage
+                .verify_tree_file(task, path, size, blake3::hash(bytes), &cancel)
+                .await
+                .unwrap();
+            total_bytes += size;
+        }
+
+        let saved = storage.publish_tree(task, name, &cancel).await.unwrap();
+        assert_eq!(saved, dir.path().join(name));
+        for (path, bytes) in files {
+            assert_eq!(fs::read(saved.join(path)).unwrap(), bytes);
+        }
+        assert!(
+            fs::read_dir(saved.join("sub/empty_nested"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert!(
+            !dir.path()
+                .join(PARTIAL_DIR)
+                .join(task)
+                .join("tree")
+                .exists()
+        );
+        let reopened = LocalFsFileStorageBackend::new(Some(dir.path().into()));
+        assert_eq!(
+            reopened
+                .lookup_published(task, name, total_bytes, true)
+                .await
+                .unwrap(),
+            Some(saved)
+        );
     }
 
     #[tokio::test]
@@ -5182,15 +5582,40 @@ mod tests {
                     .unwrap();
                 stream.writer.shutdown().await.unwrap();
             }
+            // Hold a staged reader open by withholding credits. Cleanup has to
+            // close it before requesting DELETE access to the partial on Windows.
+            let read_id = hub.next_id();
+            let opened = hub
+                .link()
+                .unwrap()
+                .call(
+                    hub.next_id(),
+                    FileDataControl::OpenPartialRead {
+                        stream_id: read_id,
+                        task_id: "discard".into(),
+                        relative_path: "nested/file.txt".into(),
+                        prefix_bytes: 2,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                opened,
+                FileDataControl::StreamOpened {
+                    stream_id,
+                    progress: FileDataStreamOpened::Send { total_bytes: 2 },
+                } if stream_id == read_id
+            ));
             hub.cleanup_partial("discard").await.unwrap();
             hub.cleanup_partial("discard").await.unwrap();
             assert!(!dir.path().join(PARTIAL_DIR).join("discard").exists());
-            assert!(
-                dir.path()
-                    .join(PARTIAL_DIR)
-                    .join("keep/nested/file.txt.part")
-                    .is_file()
-            );
+            let kept = dir.path().join(PARTIAL_DIR).join("keep/nested");
+            let entries: Vec<_> = fs::read_dir(kept)
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(fs::read(entries[0].path()).unwrap(), b"ke");
             assert!(saved.is_file());
         })
         .await
@@ -5241,7 +5666,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn rejects_links_in_staging_and_at_final_destination() {
+    async fn rejects_links_in_staging_and_skips_links_at_final_destination() {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
@@ -5254,46 +5679,146 @@ mod tests {
         symlink(&outside_file, task.join("linked.part")).unwrap();
         fs::hard_link(&outside_file, task.join("hard.part")).unwrap();
         symlink(outside.path(), dir.path().join("redirect")).unwrap();
-        symlink(&outside_file, dir.path().join("final")).unwrap();
+        symlink(outside.path().join("missing"), dir.path().join("final")).unwrap();
 
         let storage = Arc::new(LocalFsFileStorageBackend::new(Some(dir.path().into())));
         let hub = Arc::new(ServiceFileDataHub::new());
         let session = Session::start(&hub, &LeaseRegistry::new(), storage).await;
         tokio::time::timeout(WAIT, async {
-            for path in [
-                "staging-redirect/new",
-                "redirect/new",
-                "final",
-                "linked",
-                "hard",
-            ] {
+            for path in ["staging-redirect/new", "redirect/new", "linked", "hard"] {
                 assert!(
                     hub.open_receive_stream("linked", Path::new(path), 1, 0)
                         .await
                         .is_err()
                 );
             }
-            let mut stream = hub
-                .open_receive_stream("final-link", Path::new("late-link"), 1, 0)
-                .await
-                .unwrap();
-            stream.writer.write_all(b"x").await.unwrap();
-            stream.writer.shutdown().await.unwrap();
-            symlink(&outside_file, dir.path().join("late-link")).unwrap();
-            assert!(
-                hub.finish_receive_stream(
-                    stream.stream_id,
-                    Some(&blake3::hash(b"x").to_hex().to_string())
-                )
-                .await
-                .is_err()
-            );
+            for name in ["final", "late-link"] {
+                let mut stream = hub
+                    .open_receive_stream(name, Path::new(name), 1, 0)
+                    .await
+                    .unwrap();
+                stream.writer.write_all(b"x").await.unwrap();
+                stream.writer.shutdown().await.unwrap();
+                if name == "late-link" {
+                    symlink(&outside_file, dir.path().join(name)).unwrap();
+                }
+                let saved = hub
+                    .finish_receive_stream(
+                        stream.stream_id,
+                        Some(&blake3::hash(b"x").to_hex().to_string()),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(saved, dir.path().join(format!("{name} (2)")));
+                assert_eq!(fs::read(saved).unwrap(), b"x");
+                assert!(
+                    fs::symlink_metadata(dir.path().join(name))
+                        .unwrap()
+                        .is_symlink()
+                );
+            }
             assert_eq!(fs::read(outside_file).unwrap(), b"outside");
             assert!(!outside.path().join("new").exists());
         })
         .await
         .unwrap();
         session.stop().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_max_length_receive_skips_an_exclusively_open_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let storage = LocalFsFileStorageBackend::new(Some(directory.path().to_owned()));
+        for units in 251..=255 {
+            let task = format!("receive-{units}");
+            let name = format!("{units}-{}💾.txt", "a".repeat(units - 10));
+            assert_eq!(name.encode_utf16().count(), units);
+            let relative = Path::new(&name);
+            let occupied = directory.path().join(relative);
+            fs::write(&occupied, b"existing").unwrap();
+            let blocker = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&occupied)
+                .unwrap();
+            let (_, mut writer) = storage.open_receive(&task, relative, 1, 0).await.unwrap();
+            writer.write_all(b"x").await.unwrap();
+            writer.shutdown().await.unwrap();
+            drop(writer);
+            let digest = blake3::hash(b"x").to_hex().to_string();
+            let saved = storage
+                .finish_receive(&task, relative, Some(&digest))
+                .await
+                .unwrap();
+            let saved_name = saved.file_name().unwrap().to_str().unwrap();
+            assert!(saved_name.ends_with(" (2).txt"), "{saved_name}");
+            assert!(saved_name.encode_utf16().count() <= 255);
+            assert_eq!(fs::read(saved).unwrap(), b"x");
+            drop(blocker);
+            assert_eq!(fs::read(occupied).unwrap(), b"existing");
+        }
+    }
+
+    #[tokio::test]
+    async fn receive_preference_survives_recreating_the_companion_and_service() {
+        use crate::native_file_transfer::{NativeFiles, ReceiveDirectory};
+
+        let dir = tempfile::tempdir().unwrap();
+        let preference = dir.path().join("profile").join("receive-dir.json");
+        let chosen = dir.path().join("chosen");
+        fs::create_dir(&chosen).unwrap();
+        let chosen = normalized_absolute(&chosen).unwrap();
+        let run = |hub| {
+            let storage = Arc::new(
+                LocalFsFileStorageBackend::with_receive_preference(preference.clone()).unwrap(),
+            );
+            async move { Session::start(&hub, &LeaseRegistry::new(), storage).await }
+        };
+        let hub = Arc::new(ServiceFileDataHub::new());
+        let first = run(hub.clone()).await;
+        hub.set_receive_dir(Some(chosen.clone())).await.unwrap();
+        let files = NativeFiles::open_with_backend(
+            crate::admission_gate::AdmissionGate::new(
+                iroh::SecretKey::from_bytes(&[7; 32]).public(),
+                crate::admission_proof::AdmissionScope::new([1; 32], 1),
+                None,
+            ),
+            crate::business_channel::ChannelContext::new(Default::default()).unwrap(),
+            dir.path(),
+            None,
+            Some(hub.into_native_file_transfer_backend()),
+        )
+        .unwrap();
+        files
+            .enable(ReceiveDirectory::Fixed(chosen.clone()))
+            .await
+            .unwrap();
+        assert_eq!(files.external_receive_enabled(), Some(true));
+        first.stop().await;
+        assert!(files.configured_enabled());
+        assert!(!files.enabled());
+        assert_eq!(files.external_receive_enabled(), Some(false));
+        let reattached = run(hub.clone()).await;
+        assert_eq!(files.external_receive_enabled(), Some(true));
+        reattached.stop().await;
+        drop(files);
+        drop(hub);
+
+        let hub = Arc::new(ServiceFileDataHub::new());
+        let restarted = run(hub.clone()).await;
+        assert_eq!(
+            hub.receive_folder().unwrap(),
+            Some((
+                FileReceiveFolderDto::ChosenDirectory {
+                    path: chosen.clone()
+                },
+                chosen
+            ))
+        );
+        restarted.stop().await;
     }
 
     #[tokio::test]

@@ -19,7 +19,10 @@ use iroh::{EndpointAddr, endpoint::Connection};
 use p2panda_core::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{
+    sync::{Mutex, Notify},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -142,6 +145,7 @@ pub struct NativeClient {
 /// The services bound to one native network.
 pub(crate) struct NativeClientRuntime {
     pub(crate) service_handles: Arc<AtomicU64>,
+    service_sync_notify: Arc<Notify>,
     pub(crate) link_probes: Arc<crate::native_link_throughput::Probes>,
     pub(crate) node: Arc<Mutex<NativeNetwork>>,
     pub(crate) resources: Arc<ResourceEndpoint>,
@@ -311,6 +315,19 @@ impl NativeClient {
         self.migration.completed_runtime()
     }
 
+    pub(crate) fn notify_service_sync(&self) {
+        self.runtime().notify_service_sync();
+    }
+
+    pub(crate) async fn member_contact_peers(&self) -> Vec<EndpointId> {
+        self.runtime()
+            .node
+            .lock()
+            .await
+            .admission_gate()
+            .member_contact_peers()
+    }
+
     pub async fn state_snapshot(&self) -> Result<ClientStateSnapshot, ClientError> {
         let _transition = self.migration.transition.lock().await;
         let mut snapshot = self.runtime().runtime_snapshot().await?;
@@ -342,6 +359,14 @@ impl NativeClient {
 }
 
 impl NativeClientRuntime {
+    pub(crate) fn notify_service_sync(&self) {
+        self.service_sync_notify.notify_one();
+    }
+
+    pub(crate) fn service_sync_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.service_sync_notify)
+    }
+
     pub(crate) async fn start(
         shared_node: Arc<Mutex<NativeNetwork>>,
         bind: Ipv4Addr,
@@ -449,6 +474,12 @@ impl NativeClientRuntime {
             node.directory.join("desktop-input.json"),
         )?;
         let desktop_stream = Arc::new(crate::desktop_stream_experiment::Provider::default());
+        let clipboard = crate::native_clipboard::NativeClipboard::new(
+            node.admission_gate().clone(),
+            node.node_key.verifying_key(),
+            files.clone(),
+            forwarding.channel_budget.clone(),
+        );
         services
             .declare_desktop_input(&node, &files, desktop_input.capability())
             .await?;
@@ -457,7 +488,7 @@ impl NativeClientRuntime {
             .declare_clipboard(
                 &node,
                 &files,
-                crate::system_clipboard::current_capability().await.read,
+                clipboard.idle_capability().await.read,
                 false,
             )
             .await?;
@@ -483,12 +514,6 @@ impl NativeClientRuntime {
             services.apply(&node, &files, change).await?;
         }
         let access = services.access(&node).await?;
-        let clipboard = crate::native_clipboard::NativeClipboard::new(
-            node.admission_gate().clone(),
-            node.node_key.verifying_key(),
-            files.clone(),
-            forwarding.channel_budget.clone(),
-        );
         let web = crate::native_web::NativeWeb::new(
             node.admission_gate().clone(),
             service_handles.clone(),
@@ -508,6 +533,8 @@ impl NativeClientRuntime {
             &desktop_stream,
             access,
         );
+        let service_sync_notify = Arc::new(Notify::new());
+        services.set_service_sync_notify(Arc::clone(&service_sync_notify));
         let services = Arc::new(Mutex::new(services));
         before_bind.await?;
         // Keep the transport bind future out of the caller's startup stack.
@@ -886,6 +913,7 @@ impl NativeClientRuntime {
         let drop_cancel = cancel.clone().drop_guard();
         Ok(Self {
             service_handles,
+            service_sync_notify,
             node,
             resources,
             _file_owner: crate::native_file_transfer::FileOwner(files.clone()),
@@ -1048,6 +1076,7 @@ impl NativeClient {
         let client_runtime = self.runtime();
         let mut node = client_runtime.node.lock().await;
         node.set_device_alias(&alias)?;
+        client_runtime.notify_service_sync();
         Ok(())
     }
 
@@ -1058,6 +1087,7 @@ impl NativeClient {
         let client_runtime = self.runtime();
         let mut node = client_runtime.node.lock().await;
         node.use_system_device_name(&name)?;
+        client_runtime.notify_service_sync();
         Ok(())
     }
 }
@@ -1268,6 +1298,7 @@ impl NativeClient {
             client_runtime.files.disable().await;
             return Err(error);
         }
+        client_runtime.notify_service_sync();
         Ok(())
     }
 }
@@ -1282,7 +1313,9 @@ impl NativeClientRuntime {
             .lock()
             .await
             .declare_files(&node, &self.files, false)
-            .await
+            .await?;
+        self.notify_service_sync();
+        Ok(())
     }
 }
 
@@ -2344,6 +2377,7 @@ impl NativeClient {
         save_recovery_state(&node, &state)?;
         client_runtime.recovery_saved.store(true, Ordering::Release);
         node.store.changes.publish();
+        client_runtime.notify_service_sync();
         Ok(())
     }
 }

@@ -891,11 +891,6 @@ impl ClipboardCompanion {
         )
         .await
         .unwrap();
-        let enabled = control
-            .call(UserControlRequest::SetClipboardEnabled { enabled: true })
-            .await
-            .unwrap();
-        assert!(matches!(enabled, UserControlResponse::Ok), "{enabled:?}");
         // The real companion forwards a baseline even when the clipboard is empty.
         collab
             .conn()
@@ -917,6 +912,11 @@ impl ClipboardCompanion {
         })
         .await
         .expect("clipboard host did not observe the companion baseline");
+        let enabled = control
+            .call(UserControlRequest::SetClipboardEnabled { enabled: true })
+            .await
+            .unwrap();
+        assert!(matches!(enabled, UserControlResponse::Ok), "{enabled:?}");
         Self {
             hub,
             stop,

@@ -253,10 +253,7 @@ fn create_private_file(path: &Path) -> io::Result<File> {
 #[cfg(windows)]
 fn windows_create_private_file(path: &Path, delete_on_close: bool) -> io::Result<File> {
     use std::{
-        os::windows::{
-            ffi::OsStrExt,
-            io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        },
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
         ptr::null_mut,
     };
     use windows_sys::Win32::{
@@ -323,14 +320,7 @@ fn windows_create_private_file(path: &Path, delete_on_close: bool) -> io::Result
         lpSecurityDescriptor: sd,
         bInheritHandle: 0,
     };
-    let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
-    if name.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "NUL in spool path",
-        ));
-    }
-    name.push(0);
+    let name = crate::native_files::win32_wide_path(path)?;
     let (extra_access, flags) = if delete_on_close {
         (DELETE, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE)
     } else {
@@ -383,24 +373,13 @@ fn windows_create_private_file(path: &Path, delete_on_close: bool) -> io::Result
 /// Removes old, regular files created by [`SpoolFile::create_in`] from `root`.
 /// Run at startup in a dedicated directory before starting any spool writers;
 /// file age alone cannot distinguish an orphan from an idle live writer.
+/// A zero age removes all recognized spools, regardless of timestamp.
 pub fn cleanup_stale_spools(root: &Path, min_age: Duration) -> io::Result<usize> {
     let now = SystemTime::now();
     let mut removed = 0;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let Some(id) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(SPOOL_PREFIX))
-            .and_then(|name| name.strip_suffix(SPOOL_SUFFIX))
-        else {
-            continue;
-        };
-        if id.len() != 32
-            || !id
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if !is_spool_name(&entry.file_name()) {
             continue;
         }
 
@@ -412,9 +391,10 @@ pub fn cleanup_stale_spools(root: &Path, min_age: Duration) -> io::Result<usize>
             Err(err) => return Err(err),
         };
         if !metadata.is_file()
-            || !now
-                .duration_since(metadata.modified()?)
-                .is_ok_and(|age| age >= min_age)
+            || (!min_age.is_zero()
+                && !now
+                    .duration_since(metadata.modified()?)
+                    .is_ok_and(|age| age >= min_age))
         {
             continue;
         }
@@ -433,6 +413,13 @@ pub fn cleanup_stale_spools(root: &Path, min_age: Duration) -> io::Result<usize>
         }
     }
     Ok(removed)
+}
+
+pub(crate) fn is_spool_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(SPOOL_PREFIX))
+        .and_then(|name| name.strip_suffix(SPOOL_SUFFIX))
+        .is_some_and(|id| crate::file_transfer::is_lowercase_hex(id, 32))
 }
 
 #[cfg(test)]

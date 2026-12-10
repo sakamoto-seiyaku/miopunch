@@ -1353,6 +1353,13 @@ fn run_window(
     waiting_title: Vec<u16>,
     started: mpsc::SyncSender<io::Result<()>>,
 ) -> io::Result<()> {
+    let _dpi = match crate::windows_desktop_input::PhysicalPixels::enter() {
+        Ok(dpi) => dpi,
+        Err(error) => {
+            let _ = started.send(Err(io::Error::other(error.to_string())));
+            return Err(error);
+        }
+    };
     let initial_hide = shared.lock_state().prefs.hide_floating_button;
     let mut state = Box::new(WindowState {
         shared,
@@ -1708,7 +1715,21 @@ unsafe fn window_proc_inner(
             state.report_monitor(window);
         }
         WM_DPICHANGED => {
+            // SetWindowPos generates WM_SIZE with the new physical client size.
+            let suggested = unsafe { &*(lparam as *const RECT) };
+            unsafe {
+                SetWindowPos(
+                    window,
+                    null_mut(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             state.sync_overlay(window, true);
+            return 0;
         }
         WM_KILLFOCUS | WM_CANCELMODE | WM_ENTERMENULOOP | WM_ENTERSIZEMOVE | WM_CAPTURECHANGED => {
             state.release(if message == WM_KILLFOCUS {

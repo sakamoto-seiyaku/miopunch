@@ -102,6 +102,65 @@ const INPUT_TAG_CAPTURED_EVENT_MOTION: u8 = 21;
 const INPUT_TAG_CAPTURED_EVENT_KEY: u8 = 22;
 const INPUT_TAG_CAPTURED_EVENT_BUTTON: u8 = 23;
 const INPUT_TAG_CAPTURED_EVENT_WHEEL: u8 = 24;
+const INPUT_TAG_DESKTOP_RECOVER: u8 = 25;
+const INPUT_TAG_FEEDBACK: u8 = 30;
+
+/// Session-local agent feedback. The pipe generation scopes every message;
+/// focus generation and motion sequence identify the specific operation.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum AgentInputFeedback {
+    Route {
+        generation: u64,
+        result: Result<(), InputFailure>,
+    },
+    Place {
+        generation: u64,
+        motion_seq: u64,
+        result: Result<Point, InputFailure>,
+    },
+    MotionFailed {
+        motion_seq: u64,
+        error: InputFailure,
+    },
+    Status {
+        stream_id: Option<u64>,
+        desktop: Option<String>,
+        result: Result<(), InputFailure>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct InputFailure {
+    pub(crate) operation: String,
+    pub(crate) message: String,
+    pub(crate) os_code: Option<i32>,
+}
+
+impl InputFailure {
+    pub(crate) fn new(operation: &str, error: std::io::Error) -> Self {
+        Self {
+            operation: operation.into(),
+            message: error.to_string(),
+            os_code: error.raw_os_error(),
+        }
+    }
+
+    pub(crate) fn into_io_error(self) -> std::io::Error {
+        match self.os_code {
+            Some(code) => std::io::Error::from_raw_os_error(code),
+            None => std::io::Error::other(format!("{}: {}", self.operation, self.message)),
+        }
+    }
+}
+
+pub(crate) fn decode_input_feedback(
+    payload: &[u8],
+) -> Option<Result<AgentInputFeedback, IpcError>> {
+    let body = payload.strip_prefix(&[INPUT_TAG_FEEDBACK])?;
+    Some(serde_json::from_slice(body).map_err(|error| {
+        IpcError::ProtocolViolation(format!("invalid Agent input feedback: {error}"))
+    }))
+}
 
 /// Decoded binary video frame transferred Agent -> Service.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -162,10 +221,9 @@ pub enum AgentInputPacket {
     /// Service -> Agent: P0 DesktopInput release event (key or button with
     /// explicit `down` edge preserved so Escape tap `down: true` + `down: false`
     /// is never rewritten into two `down: false` frames) fenced by `focus_generation`.
-    DesktopRelease {
-        focus_generation: u64,
-        input: Input,
-    },
+    DesktopRelease { focus_generation: u64, input: Input },
+    /// Service -> Agent (P0): fence a saturated focus and release owned inputs.
+    DesktopRecover { focus_generation: u64 },
     /// Agent -> Service: local pointer motion observed while capture is active (edge crossing).
     DesktopCapturedMotion {
         cursor: Point,
@@ -914,6 +972,10 @@ pub fn encode_input_packet(packet: &AgentInputPacket) -> IpcFrame {
                 debug_assert!(false, "DesktopRelease only encodes Key or Button inputs");
             }
         },
+        AgentInputPacket::DesktopRecover { focus_generation } => {
+            payload.push(INPUT_TAG_DESKTOP_RECOVER);
+            payload.extend_from_slice(&focus_generation.to_le_bytes());
+        }
         AgentInputPacket::DesktopCapturedMotion {
             cursor,
             delta,
@@ -1075,6 +1137,9 @@ pub fn decode_input_packet(payload: &[u8]) -> Result<AgentInputPacket, IpcError>
                 left_held: decode_bool(body[16], "captured_motion.left_held")?,
             })
         }
+        INPUT_TAG_DESKTOP_RECOVER if body.len() == 8 => Ok(AgentInputPacket::DesktopRecover {
+            focus_generation: u64::from_le_bytes(body.try_into().unwrap()),
+        }),
         INPUT_TAG_CAPTURED_EVENT_MOTION if body.len() == 16 => {
             Ok(AgentInputPacket::DesktopCapturedEvent {
                 generation: u64::from_le_bytes(body[0..8].try_into().unwrap()),
@@ -1260,7 +1325,11 @@ fn is_p0_release(frame: &IpcFrame) -> bool {
             payload,
         }) => matches!(
             payload.first().copied(),
-            Some(INPUT_TAG_DESKTOP_RELEASE_KEY | INPUT_TAG_DESKTOP_RELEASE_BUTTON)
+            Some(
+                INPUT_TAG_DESKTOP_RELEASE_KEY
+                    | INPUT_TAG_DESKTOP_RELEASE_BUTTON
+                    | INPUT_TAG_DESKTOP_RECOVER
+            )
         ),
         _ => false,
     }
@@ -1287,6 +1356,19 @@ fn p0_coalescing_key(frame: &IpcFrame) -> Option<(u8, u64)> {
 }
 
 impl PriorityEgressTx {
+    pub(crate) fn send_input_feedback(&self, feedback: AgentInputFeedback) -> bool {
+        // Acks and failures are reliable P0 frames; motion success still uses
+        // the coalesced P1 cursor echo.
+        let mut payload = vec![INPUT_TAG_FEEDBACK];
+        let Ok(()) = serde_json::to_writer(&mut payload, &feedback) else {
+            return false;
+        };
+        self.send_p0_frame(IpcFrame::Binary(BinaryFrame {
+            channel: BinaryChannelKind::DesktopInputEvent,
+            payload,
+        }))
+    }
+
     /// Attaches an external keyframe request flag that is automatically set to
     /// `true` whenever a P3 video frame is dropped under backpressure.
     pub fn bind_idr_rearm_flag(&self, flag: Option<Arc<AtomicBool>>) {

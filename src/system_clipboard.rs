@@ -271,7 +271,7 @@ pub(crate) struct SourceRead {
 }
 
 impl SourceRead {
-    #[cfg(target_os = "windows")]
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     pub fn authorize(&self) -> Result<(), ClipboardError> {
         self.permit.apply(|| {
             if self.cancel.is_cancelled() {

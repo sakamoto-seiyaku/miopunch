@@ -18,6 +18,9 @@ use super::*;
 
 const FILE_CHUNK: usize = 64 * 1024;
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024; // Shared native spool budget.
+const HOST_FILE_PREFIX: &str = ".localapi-file-";
+#[cfg(windows)]
+const MACHINE_FILE_STAGING: &str = "cli-staging";
 static HOST_FILE_BYTES: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(MAX_FILE_BYTES as usize);
 static DISK_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -190,7 +193,7 @@ impl HostFile {
         let budget = HOST_FILE_BYTES
             .try_acquire_many(size as u32)
             .map_err(|_| error(Code::Busy, "the host file staging budget is exhausted"))?;
-        let directory = parent.join(format!(".localapi-file-{:032x}", rand::random::<u128>()));
+        let directory = parent.join(format!("{HOST_FILE_PREFIX}{:032x}", rand::random::<u128>()));
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -227,6 +230,71 @@ impl Drop for HostFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
         let _ = std::fs::remove_dir(&self.directory);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn sweep_file_staging(root: &Path) -> io::Result<()> {
+    use std::{fs, time::Duration};
+
+    // At service startup there are no live writers. Ignore clock skew and
+    // remove even newly created orphans from the previous process.
+    crate::spool_file::cleanup_stale_spools(root, Duration::ZERO)?;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(HOST_FILE_PREFIX))
+            .is_some_and(|id| file_transfer::is_lowercase_hex(id, 32))
+        {
+            continue;
+        }
+        let directory = entry.path();
+        if !is_plain_staging_object(&fs::symlink_metadata(&directory)?, true) {
+            continue;
+        }
+        // A crash can leave "file", an empty directory, or an unpublished
+        // spool. Do not remove anything else merely because its parent name
+        // resembles one of our staging directories.
+        let mut files = Vec::new();
+        let mut recognized = true;
+        for child in fs::read_dir(&directory)? {
+            let child = child?;
+            let name = child.file_name();
+            let path = child.path();
+            if (name != "file" && !crate::spool_file::is_spool_name(&name))
+                || !is_plain_staging_object(&fs::symlink_metadata(&path)?, false)
+            {
+                recognized = false;
+                break;
+            }
+            files.push(path);
+        }
+        if recognized {
+            for path in files {
+                fs::remove_file(path)?;
+            }
+            fs::remove_dir(directory)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn is_plain_staging_object(metadata: &std::fs::Metadata, directory: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    if directory {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
     }
 }
 
@@ -410,7 +478,9 @@ impl Resource {
         let source = upload.source.take().expect("upload spool");
         let target = NodeAddress::new(commands::endpoint(upload.target)?);
         let (id, host_file) = if let Some(hooks) = server.managed_file_hooks() {
-            let staged = source.into_host_path(&server.data_dir, upload.size).await?;
+            let staged = source
+                .into_host_path(&server.file_staging_directory()?, upload.size)
+                .await?;
             let id = hooks
                 .send_cli_staged_file(target, &upload.name, &staged.path)
                 .ok_or_else(|| {
@@ -750,6 +820,44 @@ async fn send_terminal_input(
 }
 
 impl LocalApiServer {
+    #[cfg(windows)]
+    pub(crate) fn prepare_machine_file_staging(data_dir: &Path) -> io::Result<()> {
+        use crate::windows_service::config::{
+            create_protected_directory, is_protected_machine_path,
+        };
+
+        let staging = data_dir.join(MACHINE_FILE_STAGING);
+        if !is_protected_machine_path(&staging)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "CLI staging requires verified machine state",
+            ));
+        }
+        match create_protected_directory(&staging) {
+            Ok(pin) => drop(pin),
+            // Existing staging was inspected by the SCM state-tree check.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        sweep_file_staging(&staging)?;
+        // Earlier service builds allocated these same private names directly
+        // in data_dir. Reclaim those after the SCM verified the whole tree.
+        sweep_file_staging(data_dir)
+    }
+
+    fn file_staging_directory(&self) -> ApiResult<PathBuf> {
+        #[cfg(windows)]
+        if self.host_mode == LocalApiHostMode::WindowsService {
+            let staging = self.data_dir.join(MACHINE_FILE_STAGING);
+            let machine = crate::windows_service::config::is_protected_machine_path(&staging)
+                .map_err(|_| error(Code::Internal, "could not resolve CLI file staging"))?;
+            if machine {
+                return Ok(staging);
+            }
+        }
+        Ok(self.data_dir.clone())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn serve_dedicated<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
@@ -1102,7 +1210,7 @@ impl LocalApiServer {
                     return Err(invalid("invalid file name, size, or SHA-256"));
                 }
                 let target = commands::resolve(client, peer).await?;
-                let dir = self.data_dir.clone();
+                let dir = self.file_staging_directory()?;
                 let permit = disk_permit().await;
                 let source = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
@@ -1151,7 +1259,7 @@ impl LocalApiServer {
                     return Err(error(Code::Conflict, "invalid saved file receipt"));
                 }
                 let host_file = if let Some(hooks) = self.managed_file_hooks() {
-                    let dir = self.data_dir.clone();
+                    let dir = self.file_staging_directory()?;
                     let size = receipt.size;
                     let permit = disk_permit().await;
                     let file = tokio::task::spawn_blocking(move || {
@@ -1185,7 +1293,7 @@ impl LocalApiServer {
                 .to_owned();
                 let receipt = receipt.clone();
                 let expected = receipt.clone();
-                let dir = self.data_dir.clone();
+                let dir = self.file_staging_directory()?;
                 let copy_cancel = cancel.child_token();
                 let _abort_copy = copy_cancel.clone().drop_guard();
                 // Serve only a private snapshot matching the receipt, never
@@ -1341,6 +1449,53 @@ async fn send_binary<S: AsyncWrite + Unpin>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn startup_sweep_reclaims_only_recognizable_file_staging() {
+        use super::{HOST_FILE_PREFIX, sweep_file_staging};
+        use std::{
+            fs,
+            time::{Duration, SystemTime},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let spool = root.join(format!(".miocube-spool-{:032x}.tmp", 1));
+        let future = fs::File::create(&spool).unwrap();
+        future
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        drop(future);
+        let committed = root.join(format!("{HOST_FILE_PREFIX}{:032x}", 2));
+        let interrupted = root.join(format!("{HOST_FILE_PREFIX}{:032x}", 3));
+        let unknown = root.join(format!("{HOST_FILE_PREFIX}{:032x}", 4));
+        for dir in [&committed, &interrupted, &unknown] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(committed.join("file"), b"unfinished transfer").unwrap();
+        fs::write(
+            interrupted.join(format!(".miocube-spool-{:032x}.tmp", 5)),
+            b"",
+        )
+        .unwrap();
+        fs::write(unknown.join("unrelated"), b"keep").unwrap();
+        fs::write(root.join("management.sqlite"), b"keep").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&unknown, root.join(format!("{HOST_FILE_PREFIX}{:032x}", 6)))
+            .unwrap();
+
+        sweep_file_staging(root).unwrap();
+        assert!(!spool.exists());
+        assert!(!committed.exists());
+        assert!(!interrupted.exists());
+        assert_eq!(fs::read(unknown.join("unrelated")).unwrap(), b"keep");
+        assert_eq!(fs::read(root.join("management.sqlite")).unwrap(), b"keep");
+        #[cfg(unix)]
+        assert!(
+            root.join(format!("{HOST_FILE_PREFIX}{:032x}", 6))
+                .is_symlink()
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -169,15 +169,32 @@ impl AtomicOutput {
         Self::create_with(destination, create_staging_file)
     }
 
+    fn create_credential(destination: &Path) -> Result<(Self, File)> {
+        #[cfg(windows)]
+        let destination = {
+            use miopunch_native_probe::windows_service::config::reject_machine_state_output;
+
+            let context = || format!("inspect credential destination {}", destination.display());
+            let parent = output_parent(destination)
+                .canonicalize()
+                .map_err(|error| CliError::io(error, context()))?;
+            let name = destination
+                .file_name()
+                .ok_or_else(|| CliError::usage("destination must have a valid file name"))?;
+            let destination = parent.join(name);
+            reject_machine_state_output(&destination)
+                .map_err(|error| CliError::io(error, context()))?;
+            destination
+        };
+        Self::create_with(destination.as_ref(), create_credential_staging_file)
+    }
+
     fn create_with(
         destination: &Path,
         create: impl Fn(&Path) -> io::Result<File>,
     ) -> Result<(Self, File)> {
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-        let parent = destination
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+        let parent = output_parent(destination);
         if destination
             .file_name()
             .and_then(|name| name.to_str())
@@ -224,18 +241,57 @@ impl AtomicOutput {
         }
     }
 
-    fn publish(self) -> Result<()> {
-        // Same-directory hard link is atomic and never replaces an existing
-        // entry, including a symlink created after the preflight check.
-        fs::hard_link(&self.temp, &self.destination)
-            .map_err(|error| CliError::io(error, format!("publish {}", self.destination.display())))
+    fn publish(mut self) -> Result<()> {
+        publish_no_replace(&self.temp, &self.destination).map_err(|error| {
+            CliError::io(error, format!("publish {}", self.destination.display()))
+        })?;
+        // On Windows a successful rename consumed the temporary entry.
+        if cfg!(windows) {
+            self.temp.clear();
+        }
+        Ok(())
     }
 }
 
 impl Drop for AtomicOutput {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.temp);
+        if !self.temp.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.temp);
+        }
     }
+}
+
+fn output_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(not(windows))]
+fn publish_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::hard_link(source, destination)
+}
+
+#[cfg(windows)]
+fn publish_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    use miopunch_native_probe::windows_service::config::win32_wide_path;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+    let source = win32_wide_path(source)?;
+    let destination = win32_wide_path(destination)?;
+    // Same-directory rename, without replace or copy fallback. This also
+    // works on volumes without hard links (e.g. exFAT).
+    if unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn create_staging_file(path: &Path) -> io::Result<File> {
@@ -256,7 +312,7 @@ use create_staging_file as create_credential_staging_file;
 fn create_credential_staging_file(path: &Path) -> io::Result<File> {
     use std::{
         mem::size_of,
-        os::windows::{ffi::OsStrExt as _, io::FromRawHandle as _},
+        os::windows::io::FromRawHandle as _,
         ptr::{null, null_mut},
     };
     use windows_sys::Win32::{
@@ -274,6 +330,7 @@ fn create_credential_staging_file(path: &Path) -> io::Result<File> {
         System::SystemServices::FILE_PERSISTENT_ACLS,
     };
 
+    let wide = miopunch_native_probe::windows_service::config::win32_wide_path(path)?;
     let sid = crate::transport::current_user_sid()?;
     let sddl: Vec<_> = format!("O:{sid}D:P(A;;FA;;;{sid})")
         .encode_utf16()
@@ -297,7 +354,6 @@ fn create_credential_staging_file(path: &Path) -> io::Result<File> {
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: wide is NUL-terminated and the protected descriptor remains live.
     let handle = unsafe {
         CreateFileW(
@@ -594,8 +650,7 @@ pub(crate) fn export_credential(
             ));
         }
     };
-    let (pending, mut file) =
-        AtomicOutput::create_with(destination, create_credential_staging_file)?;
+    let (pending, mut file) = AtomicOutput::create_credential(destination)?;
     // Close the handle before cleanup/publication on Windows, even on error.
     let result = file.write_all(&bytes).and_then(|()| file.sync_all());
     drop(file);
@@ -728,5 +783,34 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_windows_outputs_rename_without_replacement_and_keep_credential_staging() {
+        use std::os::windows::ffi::OsStrExt as _;
+
+        let dir = crate::tests::Scratch::new();
+        let parent = dir.path().join("a".repeat(150)).join("b".repeat(150));
+        fs::create_dir_all(&parent).unwrap();
+        assert!(parent.as_os_str().encode_wide().count() > 260);
+
+        let path = parent.join("download");
+        let (pending, mut file) = AtomicOutput::create(&path).unwrap();
+        file.write_all(b"download").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let temporary = pending.temp.clone();
+        pending.publish().unwrap();
+        assert!(!temporary.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"download");
+
+        let credential = parent.join("backup.mio");
+        let (pending, mut file) = AtomicOutput::create_credential(&credential).unwrap();
+        file.write_all(b"backup").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        pending.publish().unwrap();
+        assert_eq!(fs::read(&credential).unwrap(), b"backup");
     }
 }
