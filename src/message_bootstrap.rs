@@ -20,10 +20,7 @@ fn debug_relay_check(
     let selected_kind = match selected.as_ref().map(|path| path.remote_addr()) {
         Some(TransportAddr::Relay(_)) => "relay",
         Some(TransportAddr::Custom(address))
-            if matches!(
-                address.id(),
-                crate::mqtt_datagram::TRANSPORT_ID | crate::irc_datagram::TRANSPORT_ID
-            ) =>
+            if address.id() == crate::member_transport::TRANSPORT_ID =>
         {
             "signal"
         }

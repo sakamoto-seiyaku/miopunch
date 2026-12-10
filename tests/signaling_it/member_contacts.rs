@@ -282,7 +282,6 @@ async fn loopback_member_contacts() {
         Some(code.encode()),
         BootstrapContact {
             relays: vec![relay_url],
-            ..Default::default()
         },
     )
     .unwrap();

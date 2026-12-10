@@ -354,7 +354,11 @@ pub trait MemberPathAdapter<C: AuthenticatedControl + ?Sized = Connection> {
     fn active_diagnostic(&self, _original: &C, _control: &C, _stage: &'static str) {}
     /// An optional Native fixture yield after real authenticated Ready input.
     /// Default adapters introduce no hold and no change to the wire protocol.
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     fn after_actual_ready_input_fixture<'a>(
         &'a self,
         _original: usize,
@@ -2705,7 +2709,11 @@ fn decode_active_hello(frame: &[u8]) -> io::Result<ActiveHello> {
     })
 }
 
-#[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "rtc-probe",
+    any(test, feature = "miopunch-test-hooks"),
+    not(target_arch = "wasm32")
+))]
 fn observe_actual_active_frame(
     stage: &'static str,
     original: usize,
@@ -2739,7 +2747,11 @@ async fn write_active_frame(
     frame[5] = kind;
     frame[6..22].copy_from_slice(&attempt);
     frame[22..].copy_from_slice(&watermark.to_be_bytes());
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     observe_actual_active_frame(
         "sdk-frame-generated",
         _original_id,
@@ -2754,7 +2766,11 @@ async fn write_active_frame(
         &frame,
     )
     .await?;
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     observe_actual_active_frame(
         "quic-stream-write-accepted",
         _original_id,
@@ -2782,7 +2798,11 @@ async fn read_active_frame<C: AuthenticatedControl + ?Sized, A: MemberPathAdapte
     {
         return Err(ControlFailure::InvalidControl.into_io());
     }
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     if expected_kind == ACTIVE_READY_KIND {
         _adapter
             .after_actual_ready_input_fixture(
@@ -2794,7 +2814,11 @@ async fn read_active_frame<C: AuthenticatedControl + ?Sized, A: MemberPathAdapte
             )
             .await?;
     }
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     observe_actual_active_frame(
         "peer-frame-parsed-and-attempt-validated",
         _original_id,
@@ -3238,7 +3262,7 @@ pub async fn improve_existing<E: ActiveEndpoint, A: MemberPathAdapter<E::Session
 
 /// Fault fixture using the real active hello framing on an authenticated C.
 /// A deliberately different original exporter must fail before candidate setup.
-#[cfg(feature = "rtc-probe")]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
 pub async fn wrong_active_binding_fixture(
     original: &Connection,
     control: &(impl AuthenticatedControl + ?Sized),

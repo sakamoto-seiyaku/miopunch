@@ -386,7 +386,7 @@ pub(crate) async fn recover_member_path(
                         "repair contact facility unavailable",
                     ));
                 }
-                let route_deadline = core::contact_deadline(&contact, deadline);
+                let route_deadline = core::contact_deadline(deadline);
                 let contact_endpoint = FusedRecovery {
                     endpoint: endpoint.endpoint(),
                     tcp: endpoint.tcp_transport(),
@@ -531,14 +531,7 @@ pub(crate) async fn serve_path_recovery(
     fused: bool,
 ) -> io::Result<()> {
     let started = n0_future::time::Instant::now();
-    let contact = EndpointAddr::new(control.remote_id()).with_addrs(
-        control
-            .paths()
-            .iter()
-            .filter(|path| path.is_selected())
-            .map(|path| path.remote_addr().clone()),
-    );
-    let maximum = core::contact_deadline(&contact, endpoint.contact_deadline());
+    let maximum = core::contact_deadline(endpoint.contact_deadline());
     let mut deadline = maximum;
     let serve = async {
         let restricted_carrier = || {

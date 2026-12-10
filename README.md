@@ -15,7 +15,7 @@ the [switch to NSH](docs/adr/0022-native-shell-ux.md). Use the
 ## Run or inspect a node
 
 - [NSH onboarding](platform/nsh-onboarding/README.md): create or join a network and manage devices in the Windows and Android experiment.
-- [Linux headless host](platform/linux/README.md) or [self-hosted browser entry](platform/browser/README.md): start a node without the desktop interface.
+- [Linux daemon and CLI](platform/linux/README.md) or [self-hosted browser entry](platform/browser/README.md): operate a node without the desktop interface.
 - [Linux/browser service demo](demo/README.md): exercise file, clipboard, forwarding, Web and terminal operations through the demo hosts.
 - [Network observation demo](demo/network/README.md): inspect member traffic, selected paths and recovery after an access-network change.
 

@@ -4,23 +4,23 @@ mod delayed_relay;
 use delayed_relay::delay_relay;
 
 use iroh::{
-    EndpointAddr, TransportAddr,
     endpoint::{Connection, ControlExchange},
+    EndpointAddr, TransportAddr,
 };
 use miocube_core::connection_recovery_core::{
+    batches::{Offer, FORMAT},
     RepairConfirmation, RepairRequest,
-    batches::{FORMAT, Offer},
 };
 use miopunch_native_probe::{
-    admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
+    admission_gate::{ProtocolScope, ADMISSION_REQUEST_ALPN},
     resources::ResourceEndpoint,
 };
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 #[path = "../rtc_it/path_maintenance_fixture.rs"]
 mod maintenance_fixture;
 use maintenance_fixture::{
-    BUSINESS, Pair, REPAIR_MESSAGE, connect, connect_control, default_repair_wire,
-    reserve_loopback_udp, silent_udp_addrs, tcp_target,
+    connect, connect_control, default_repair_wire, reserve_loopback_udp, silent_udp_addrs,
+    tcp_target, Pair, BUSINESS, REPAIR_MESSAGE,
 };
 
 #[tokio::test]
@@ -136,12 +136,8 @@ async fn repair_uses_the_ninth_candidate_on_the_original_stream() {
     pair.close().await;
 }
 
-#[path = "../support/relay_contact_broker.rs"]
-#[allow(dead_code)]
-mod batch_broker;
-
 #[tokio::test]
-async fn slow_signaling_repairs_from_a_second_batch_after_three_seconds() {
+async fn member_signaling_repairs_from_a_delayed_second_batch() {
     delayed_second_batch(BatchTiming::Slow).await;
 }
 
@@ -229,19 +225,11 @@ async fn delayed_second_batch(timing: BatchTiming) {
     let fast_first = matches!(timing, BatchTiming::FastThenSlow);
     let usable_first = matches!(timing, BatchTiming::UsableFirst);
     use miopunch_native_probe::{
-        connection_recovery::CONNECTION_RECOVERY_ALPN,
-        mqtt_transport::TRANSPORT_ID,
-        resources::{Resource, ResourceUse},
+        connection_recovery::CONNECTION_RECOVERY_ALPN, member_transport::TRANSPORT_ID,
     };
-    let broker = batch_broker::Broker::new().await;
     let mut pair = Pair::new(true).await;
-    pair.reconfigure_with(
-        vec![Resource {
-            url: format!("mqtt://{}", broker.address),
-            uses: [ResourceUse::Signaling].into(),
-            limitation: "owned delayed candidate signaling".into(),
-        }],
-        |builder| {
+    let forwarding = pair
+        .with_signaling(|builder| {
             // Keep IDs for the original TCP path, eight silent candidates,
             // the late UDP candidate and the spare required for path opening.
             builder.transport_config(
@@ -249,9 +237,8 @@ async fn delayed_second_batch(timing: BatchTiming) {
                     .max_concurrent_multipath_paths(12)
                     .build(),
             )
-        },
-    )
-    .await;
+        })
+        .await;
     let (client, server) = pair.business().await;
     let ids = (client.stable_id(), server.stable_id());
     let (mut send, mut recv) = client.open_bi().await.unwrap();
@@ -270,10 +257,13 @@ async fn delayed_second_batch(timing: BatchTiming) {
         .unwrap();
     let mut contact =
         EndpointAddr::new(pair.server.endpoint().id()).with_addrs([TransportAddr::Custom(route)]);
-    if fast_first {
-        contact.addrs.extend(tcp_target(&pair.server).addrs);
-    }
     let good = TransportAddr::Ip(pair.server.endpoint().bound_sockets()[0]);
+    if fast_first {
+        // IP sorts before custom carriers in EndpointAddr. Leave the first
+        // authenticated control unanswered and prove the member carrier gets
+        // its own turn within the original caller deadline.
+        contact.addrs.insert(good.clone());
+    }
     let silent = reserve_loopback_udp(8);
     let started = tokio::time::Instant::now();
     let deadline = started + Duration::from_secs(7);
@@ -289,7 +279,7 @@ async fn delayed_second_batch(timing: BatchTiming) {
                 .await
                 .unwrap()
         };
-        // Leave the first authenticated TCP request unanswered. Observe fallback
+        // Leave the first authenticated direct UDP request unanswered. Observe fallback
         // at the next request, independently of when QUIC reports the old close.
         let _parked = if fast_first {
             let first = accept().await;
@@ -309,17 +299,16 @@ async fn delayed_second_batch(timing: BatchTiming) {
                 matches!(path.remote_addr(), TransportAddr::Custom(route) if route.id() == TRANSPORT_ID)
             })
             .await
-            .expect("slow repair request arrived over MQTT");
+            .expect("repair request arrived over the admitted forwarding member");
         let slow_started = tokio::time::Instant::now();
         let header = control.accept_control_exchange().await.unwrap();
         let request: RepairRequest =
             serde_json::from_slice(&header.recv_message(REPAIR_MESSAGE).await.unwrap()).unwrap();
         assert!(request.batched && request.require_confirmation);
         let budget = request.budget_ms.unwrap();
-        let maximum = if fast_first { 4000 } else { 7000 };
         assert!(
-            (3001..=maximum).contains(&budget),
-            "remaining slow budget: {budget} ms"
+            (2000..=3000).contains(&budget),
+            "the independent signaling attempt shares the caller clock and has its own cap: {budget} ms"
         );
         header
             .send_message(
@@ -346,7 +335,7 @@ async fn delayed_second_batch(timing: BatchTiming) {
                 .await
                 .expect("first usable batch validates before the second batch is sent");
         }
-        tokio::time::sleep_until(slow_started + Duration::from_millis(3300)).await;
+        tokio::time::sleep_until(slow_started + Duration::from_millis(1800)).await;
         assert!(client.close_reason().is_none() && server.close_reason().is_none());
         BatchFrame::Candidates(usable).send(&frames).await;
         if !usable_first {
@@ -367,7 +356,7 @@ async fn delayed_second_batch(timing: BatchTiming) {
     let (result, ()) = tokio::time::timeout_at(deadline, async { tokio::join!(recover, serve) })
         .await
         .expect("all contacts and batches share the original seven-second clock");
-    assert!(started.elapsed() >= Duration::from_millis(if fast_first { 6300 } else { 3300 }));
+    assert!(started.elapsed() >= Duration::from_millis(if fast_first { 4800 } else { 1800 }));
     assert!(result.peer_confirmed);
     assert_eq!(result.path, good);
     assert_eq!(result.stable_id, ids.0);
@@ -379,7 +368,7 @@ async fn delayed_second_batch(timing: BatchTiming) {
     chunk(&mut reply, &mut recv, b"there").await;
     assert_eq!((client.stable_id(), server.stable_id()), ids);
     pair.close().await;
-    broker.close().await;
+    forwarding.close().await;
 }
 
 #[tokio::test]
@@ -407,11 +396,10 @@ async fn candidate_specific_refusal_does_not_block_another_permitted_original_pa
     send.write_all(b"before").await.unwrap();
     let (_, mut recv) = server.accept_bi().await.unwrap();
     recv.read_exact(&mut [0; 6]).await.unwrap();
-    assert!(
-        pair.joining
-            .admission_gate()
-            .allows(&client, ProtocolScope::Member)
-    );
+    assert!(pair
+        .joining
+        .admission_gate()
+        .allows(&client, ProtocolScope::Member));
     let refused = tcp_target(&pair.server).addrs.into_iter().next().unwrap();
     assert!(
         !pair
@@ -446,11 +434,10 @@ async fn candidate_specific_refusal_does_not_block_another_permitted_original_pa
             .unwrap()
             .await
             .unwrap();
-        assert!(
-            pair.admin
-                .admission_gate()
-                .allows_member_path_upgrade(&control)
-        );
+        assert!(pair
+            .admin
+            .admission_gate()
+            .allows_member_path_upgrade(&control));
         let exchange = control.accept_control_exchange().await.unwrap();
         let _: serde_json::Value =
             serde_json::from_slice(&exchange.recv_message(REPAIR_MESSAGE).await.unwrap()).unwrap();
@@ -567,12 +554,10 @@ async fn old_literal_repair_request_is_accepted_on_protected_original_member() {
             offer.addrs.len() <= 8,
             "an old requester retains its historical bounded single offer"
         );
-        assert!(
-            offer
-                .addrs
-                .iter()
-                .any(|address| matches!(address,TransportAddr::Ip(ip) if addresses.contains(ip)))
-        );
+        assert!(offer
+            .addrs
+            .iter()
+            .any(|address| matches!(address,TransportAddr::Ip(ip) if addresses.contains(ip))));
         control.close(0u32.into(), b"legacy request completed");
     };
     let (_, served) = tokio::join!(
@@ -611,12 +596,10 @@ async fn protected_repair_confirms_each_ends_distinct_receiving_address_on_origi
     recv.read_exact(&mut [0; 6]).await.unwrap();
     let requester_receive = pair.client.addr();
     let responder_receive = pair.server.addr();
-    assert!(
-        requester_receive
-            .addrs
-            .iter()
-            .all(|address| !responder_receive.addrs.contains(address))
-    );
+    assert!(requester_receive
+        .addrs
+        .iter()
+        .all(|address| !responder_receive.addrs.contains(address)));
     let serve = async {
         let control = pair
             .server
@@ -651,7 +634,7 @@ async fn protected_repair_confirms_each_ends_distinct_receiving_address_on_origi
     let result = result.unwrap();
     assert_eq!(result.stable_id, id);
     assert!(result.peer_confirmed);
-    assert!(served.is_ok());
+    served.expect("the responder must finish the protected repair exchange");
     send.write_all(b"after").await.unwrap();
     let mut bytes = [0; 5];
     recv.read_exact(&mut bytes).await.unwrap();
@@ -664,7 +647,7 @@ async fn protected_repair_confirms_each_ends_distinct_receiving_address_on_origi
 #[tokio::test]
 async fn repair_caller_deadline_does_not_wait_for_the_default_or_close_original_stream() {
     use miopunch_native_probe::connection_recovery::{
-        CONNECTION_RECOVERY_ALPN, ConnectionPathRecoveryError,
+        ConnectionPathRecoveryError, CONNECTION_RECOVERY_ALPN,
     };
     let mut pair = Pair::new(false).await;
     let (client, server) = pair.business().await;
@@ -707,6 +690,51 @@ async fn repair_caller_deadline_does_not_wait_for_the_default_or_close_original_
 }
 
 impl Pair {
+    async fn with_signaling(
+        &mut self,
+        configure: impl Fn(iroh::endpoint::Builder) -> iroh::endpoint::Builder,
+    ) -> crate::member_signaling_fixture::ForwardingMember {
+        use crate::member_signaling_fixture::{admit_forwarder, bind_outer, ForwardingMember};
+
+        let member = admit_forwarder(
+            &mut self.admin,
+            &mut self.joining,
+            &self._dir.path().join("forwarder"),
+        )
+        .await;
+        let mut forwarding = ForwardingMember::new(member).await;
+        let server_transport = forwarding.carrier(&self.admin);
+        let client_transport = forwarding.carrier(&self.joining);
+        let builder = || {
+            configure(
+                iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                    .clear_ip_transports()
+                    .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                    .unwrap(),
+            )
+        };
+        let server = self
+            .admin
+            .bind_configured_endpoint_with(builder().add_custom_transport(server_transport.clone()))
+            .await
+            .unwrap();
+        let client = self
+            .joining
+            .bind_configured_endpoint_with(builder().add_custom_transport(client_transport.clone()))
+            .await
+            .unwrap();
+        server
+            .endpoint()
+            .set_alpns(vec![ADMISSION_REQUEST_ALPN.to_vec(), BUSINESS.to_vec()]);
+        let server_outer = bind_outer(&self.admin, &self._dir.path().join("admin")).await;
+        let client_outer = bind_outer(&self.joining, &self._dir.path().join("joining")).await;
+        forwarding.attach_endpoint(server_outer, &server_transport).await;
+        forwarding.attach_endpoint(client_outer, &client_transport).await;
+        std::mem::replace(&mut self.server, server).close().await;
+        std::mem::replace(&mut self.client, client).close().await;
+        forwarding
+    }
+
     async fn reconfigure(&mut self, resources: Vec<miopunch_native_probe::resources::Resource>) {
         self.reconfigure_with(resources, |builder| builder).await;
     }
@@ -811,12 +839,10 @@ async fn first_same_stream_survives_validated_tcp_to_udp_switch() {
         .await
         .unwrap();
     wait_paths(&client, |c| c.paths().iter().any(|p| p.is_ip())).await;
-    assert!(
-        client
-            .paths()
-            .iter()
-            .any(|p| matches!(p.remote_addr(), TransportAddr::Custom(_)))
-    );
+    assert!(client
+        .paths()
+        .iter()
+        .any(|p| matches!(p.remote_addr(), TransportAddr::Custom(_))));
     for path in client
         .paths()
         .iter()
@@ -1121,18 +1147,9 @@ async fn living_paths_are_reevaluated_when_real_latency_changes() {
 
 #[tokio::test]
 async fn restricted_control_paths_do_not_displace_business_quality_selection() {
-    use miopunch_native_probe::{
-        mqtt_transport::TRANSPORT_ID,
-        resources::{Resource, ResourceUse},
-    };
-    let broker = batch_broker::Broker::new().await;
+    use miopunch_native_probe::member_transport::TRANSPORT_ID;
     let mut pair = Pair::new(false).await;
-    pair.reconfigure(vec![Resource {
-        url: format!("mqtt://{}", broker.address),
-        uses: std::collections::BTreeSet::from([ResourceUse::Signaling]),
-        limitation: "owned controlled test broker".into(),
-    }])
-    .await;
+    let forwarding = pair.with_signaling(|builder| builder).await;
     let route = pair
         .server
         .endpoint()
@@ -1215,18 +1232,16 @@ async fn restricted_control_paths_do_not_displace_business_quality_selection() {
     assert_eq!((client.stable_id(), server.stable_id()), ids);
     assert!(control.close_reason().is_none());
     assert!(control_server.close_reason().is_none());
-    assert!(
-        client.paths().iter().all(
-            |p| !matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == TRANSPORT_ID)
-        )
-    );
-    assert!(
-        pair.client
-            .endpoint()
-            .open_data_transport_path(&client, TransportAddr::Custom(route))
-            .await
-            .is_err()
-    );
+    assert!(client
+        .paths()
+        .iter()
+        .all(|p| !matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == TRANSPORT_ID)));
+    assert!(pair
+        .client
+        .endpoint()
+        .open_data_transport_path(&client, TransportAddr::Custom(route))
+        .await
+        .is_err());
     chunk(
         &mut send,
         &mut receive,
@@ -1237,7 +1252,7 @@ async fn restricted_control_paths_do_not_displace_business_quality_selection() {
         "MIO47_ISOLATION same_stream=true stable_ids={ids:?} control_alive=true signaling_business_paths=0"
     );
     pair.close().await;
-    broker.close().await;
+    forwarding.close().await;
     first.close().await;
     second.close().await;
 }
@@ -1399,11 +1414,10 @@ async fn direct_blackhole_with_relay(
     let target = EndpointAddr::new(pair.server.endpoint().id()).with_addrs([direct]);
     let (client, server) = connect(&mut pair.client, &pair.server, target, BUSINESS).await;
     let ids = (client.stable_id(), server.stable_id());
-    assert!(
-        pair.joining
-            .admission_gate()
-            .allows(&client, ProtocolScope::Member)
-    );
+    assert!(pair
+        .joining
+        .admission_gate()
+        .allows(&client, ProtocolScope::Member));
     let (mut send, mut answers) = client.open_bi().await.unwrap();
     send.write_all(&0u64.to_be_bytes()).await.unwrap();
     let (mut echo, mut requests) = server.accept_bi().await.unwrap();
@@ -1895,12 +1909,10 @@ async fn quality_selects_better_native_relay_and_keeps_tcp_as_existing_backup() 
         .map(|p| (p.remote_addr().clone(), p.rtt(), p.is_selected()))
         .collect::<Vec<_>>();
     eprintln!("MIO47_RELAY_QUALITY before_cut={paths:?}");
-    assert!(
-        client
-            .paths()
-            .iter()
-            .any(|p| matches!(p.remote_addr(), TransportAddr::Custom(_)))
-    );
+    assert!(client
+        .paths()
+        .iter()
+        .any(|p| matches!(p.remote_addr(), TransportAddr::Custom(_))));
     chunk(
         &mut send,
         &mut receive,
@@ -1935,18 +1947,10 @@ async fn quality_selects_better_native_relay_and_keeps_tcp_as_existing_backup() 
 #[tokio::test]
 async fn control_paths_recover_a_new_tcp_carrier_within_the_original_connection_window() {
     use miopunch_native_probe::{
-        connection_recovery::CONNECTION_RECOVERY_ALPN,
-        mqtt_transport::TRANSPORT_ID,
-        resources::{Resource, ResourceUse},
+        connection_recovery::CONNECTION_RECOVERY_ALPN, member_transport::TRANSPORT_ID,
     };
-    let broker = batch_broker::Broker::new().await;
     let mut pair = Pair::new(false).await;
-    pair.reconfigure(vec![Resource {
-        url: format!("mqtt://{}", broker.address),
-        uses: std::collections::BTreeSet::from([ResourceUse::Signaling]),
-        limitation: "owned broker for protected path repair".into(),
-    }])
-    .await;
+    let forwarding = pair.with_signaling(|builder| builder).await;
     pair.server
         .endpoint()
         .set_alpns(vec![BUSINESS.to_vec(), CONNECTION_RECOVERY_ALPN.to_vec()]);
@@ -2017,35 +2021,26 @@ async fn control_paths_recover_a_new_tcp_carrier_within_the_original_connection_
     )
     .await;
     assert_eq!((client.stable_id(), server.stable_id()), ids);
-    assert!(
-        client.paths().iter().all(
-            |p| !matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == TRANSPORT_ID)
-        )
-    );
+    assert!(client
+        .paths()
+        .iter()
+        .all(|p| !matches!(p.remote_addr(), TransportAddr::Custom(a) if a.id() == TRANSPORT_ID)));
     eprintln!(
         "MIO47_CONTROL_RECOVERY stable_ids={ids:?} same_stream=true new_carrier={:?} elapsed_ms={}",
         recovered.path,
         started.elapsed().as_millis()
     );
     pair.close().await;
-    broker.close().await;
+    forwarding.close().await;
 }
 
 #[tokio::test]
 async fn control_paths_never_recover_a_closed_business_connection() {
     use miopunch_native_probe::{
-        connection_recovery::ConnectionPathRecoveryError,
-        mqtt_transport::TRANSPORT_ID,
-        resources::{Resource, ResourceUse},
+        connection_recovery::ConnectionPathRecoveryError, member_transport::TRANSPORT_ID,
     };
-    let broker = batch_broker::Broker::new().await;
     let mut pair = Pair::new(false).await;
-    pair.reconfigure(vec![Resource {
-        url: format!("mqtt://{}", broker.address),
-        uses: std::collections::BTreeSet::from([ResourceUse::Signaling]),
-        limitation: "owned control-only broker".into(),
-    }])
-    .await;
+    let forwarding = pair.with_signaling(|builder| builder).await;
     let route = pair
         .server
         .endpoint()
@@ -2109,7 +2104,7 @@ async fn control_paths_never_recover_a_closed_business_connection() {
         replacement.stable_id()
     );
     pair.close().await;
-    broker.close().await;
+    forwarding.close().await;
 }
 
 #[tokio::test]
@@ -2222,12 +2217,10 @@ async fn explicit_direct_preference_wins_even_when_permitted_relay_is_faster() {
         relay < tcp,
         "actual relay must be better in this fixture: {relay:?} vs {tcp:?}"
     );
-    assert!(
-        client
-            .paths()
-            .iter()
-            .any(|p| matches!(p.remote_addr(), TransportAddr::Custom(_)) && p.is_selected())
-    );
+    assert!(client
+        .paths()
+        .iter()
+        .any(|p| matches!(p.remote_addr(), TransportAddr::Custom(_)) && p.is_selected()));
     let (mut send, _) = client.open_bi().await.unwrap();
     send.write_all(b"explicit preference").await.unwrap();
     let (_, mut receive) = server.accept_bi().await.unwrap();
@@ -2290,21 +2283,10 @@ async fn disabled_relay_is_never_opened_or_selected_even_with_explicit_relay_pre
 #[tokio::test]
 async fn control_paths_stay_live_while_physical_business_loss_ends_queued_bytes() {
     use miopunch_native_probe::{
-        connection_recovery::ConnectionPathRecoveryError,
-        mqtt_transport::TRANSPORT_ID,
-        resources::{Resource, ResourceUse},
+        connection_recovery::ConnectionPathRecoveryError, member_transport::TRANSPORT_ID,
     };
-    let broker = batch_broker::Broker::new().await;
     let mut pair = Pair::new(false).await;
-    pair.reconfigure_with(
-        vec![Resource {
-            url: format!("mqtt://{}", broker.address),
-            uses: std::collections::BTreeSet::from([ResourceUse::Signaling]),
-            limitation: "owned control-only broker".into(),
-        }],
-        short_session_lifetime,
-    )
-    .await;
+    let forwarding = pair.with_signaling(short_session_lifetime).await;
     let route = pair
         .server
         .endpoint()
@@ -2380,24 +2362,16 @@ async fn control_paths_stay_live_while_physical_business_loss_ends_queued_bytes(
         started.elapsed().as_millis()
     );
     pair.close().await;
-    broker.close().await;
+    forwarding.close().await;
 }
 
 #[tokio::test]
 async fn control_paths_reject_an_unknown_original_tls_binding_without_changing_business() {
     use miopunch_native_probe::{
-        connection_recovery::CONNECTION_RECOVERY_ALPN,
-        mqtt_transport::TRANSPORT_ID,
-        resources::{Resource, ResourceUse},
+        connection_recovery::CONNECTION_RECOVERY_ALPN, member_transport::TRANSPORT_ID,
     };
-    let broker = batch_broker::Broker::new().await;
     let mut pair = Pair::new(false).await;
-    pair.reconfigure(vec![Resource {
-        url: format!("mqtt://{}", broker.address),
-        uses: std::collections::BTreeSet::from([ResourceUse::Signaling]),
-        limitation: "owned broker for binding rejection".into(),
-    }])
-    .await;
+    let forwarding = pair.with_signaling(|builder| builder).await;
     pair.server
         .endpoint()
         .set_alpns(vec![BUSINESS.to_vec(), CONNECTION_RECOVERY_ALPN.to_vec()]);
@@ -2470,24 +2444,16 @@ async fn control_paths_reject_an_unknown_original_tls_binding_without_changing_b
         "MIO47_BINDING unknown_binding=rejected offered_candidates=0 original_business=usable stable_ids={ids:?}"
     );
     pair.close().await;
-    broker.close().await;
+    forwarding.close().await;
 }
 
 #[tokio::test]
 async fn control_paths_recover_when_the_original_accepting_side_initiates() {
     use miopunch_native_probe::{
-        connection_recovery::CONNECTION_RECOVERY_ALPN,
-        mqtt_transport::TRANSPORT_ID,
-        resources::{Resource, ResourceUse},
+        connection_recovery::CONNECTION_RECOVERY_ALPN, member_transport::TRANSPORT_ID,
     };
-    let broker = batch_broker::Broker::new().await;
     let mut pair = Pair::new(false).await;
-    pair.reconfigure(vec![Resource {
-        url: format!("mqtt://{}", broker.address),
-        uses: std::collections::BTreeSet::from([ResourceUse::Signaling]),
-        limitation: "owned broker for accepting-side repair".into(),
-    }])
-    .await;
+    let forwarding = pair.with_signaling(|builder| builder).await;
     pair.client
         .endpoint()
         .set_alpns(vec![CONNECTION_RECOVERY_ALPN.to_vec()]);
@@ -2555,7 +2521,7 @@ async fn control_paths_recover_when_the_original_accepting_side_initiates() {
         "MIO47_REVERSE_CONTROL same_stream=true original_stable_ids={ids:?} repaired_by=original_dialing_peer"
     );
     pair.close().await;
-    broker.close().await;
+    forwarding.close().await;
 }
 
 fn short_session_lifetime(builder: iroh::endpoint::Builder) -> iroh::endpoint::Builder {
@@ -2568,22 +2534,12 @@ fn short_session_lifetime(builder: iroh::endpoint::Builder) -> iroh::endpoint::B
 #[tokio::test]
 async fn control_paths_do_not_report_stale_same_address_as_recovered() {
     use miopunch_native_probe::{
-        connection_recovery::{CONNECTION_RECOVERY_ALPN, ConnectionPathRecoveryError},
-        mqtt_transport::TRANSPORT_ID,
-        resources::{Resource, ResourceUse},
+        connection_recovery::{ConnectionPathRecoveryError, CONNECTION_RECOVERY_ALPN},
+        member_transport::TRANSPORT_ID,
         tcp_transport::TcpTransport,
     };
-    let broker = batch_broker::Broker::new().await;
     let mut pair = Pair::new(false).await;
-    pair.reconfigure_with(
-        vec![Resource {
-            url: format!("mqtt://{}", broker.address),
-            uses: std::collections::BTreeSet::from([ResourceUse::Signaling]),
-            limitation: "owned broker for unchanged-address outage".into(),
-        }],
-        short_session_lifetime,
-    )
-    .await;
+    let forwarding = pair.with_signaling(short_session_lifetime).await;
     pair.server
         .endpoint()
         .set_alpns(vec![BUSINESS.to_vec(), CONNECTION_RECOVERY_ALPN.to_vec()]);
@@ -2632,7 +2588,7 @@ async fn control_paths_do_not_report_stale_same_address_as_recovered() {
     assert_eq!(result.unwrap().path, original_address);
     served.unwrap();
     chunk(&mut send, &mut receive, b"fresh unchanged path").await;
-    // TCP owns the only shutdown handler in this fixture. The MQTT control
+    // TCP owns the only shutdown handler in this fixture. The member signaling control
     // remains live and the original TCP address stays in the protected offer.
     pair.server
         .endpoint()
@@ -2646,12 +2602,10 @@ async fn control_paths_do_not_report_stale_same_address_as_recovered() {
     .await
     .expect("real listener stopped");
     assert!(client.close_reason().is_none());
-    assert!(
-        client
-            .paths()
-            .iter()
-            .any(|p| p.remote_addr() == &original_address)
-    );
+    assert!(client
+        .paths()
+        .iter()
+        .any(|p| p.remote_addr() == &original_address));
     assert!(
         pair.server.addr().addrs.contains(&original_address),
         "unchanged peer offer"
@@ -2701,7 +2655,7 @@ async fn control_paths_do_not_report_stale_same_address_as_recovered() {
         "MIO47_SAME_ADDRESS_FINAL original={old} close={reason:?} retryable_then_terminal=true false_success=false"
     );
     pair.close().await;
-    broker.close().await;
+    forwarding.close().await;
 }
 
 #[tokio::test]
@@ -2793,20 +2747,12 @@ async fn a_second_fast_contact_gets_its_attempt_inside_the_original_caller_windo
 }
 
 #[tokio::test]
-async fn slow_repair_responder_accepts_requester_candidates_after_three_seconds() {
+async fn repair_responder_accepts_delayed_requester_candidates_over_member_signaling() {
     use miopunch_native_probe::{
-        connection_recovery::CONNECTION_RECOVERY_ALPN,
-        mqtt_transport::TRANSPORT_ID,
-        resources::{Resource, ResourceUse},
+        connection_recovery::CONNECTION_RECOVERY_ALPN, member_transport::TRANSPORT_ID,
     };
-    let broker = batch_broker::Broker::new().await;
     let mut pair = Pair::new(true).await;
-    pair.reconfigure(vec![Resource {
-        url: format!("mqtt://{}", broker.address),
-        uses: [ResourceUse::Signaling].into(),
-        limitation: "owned delayed requester candidate signaling".into(),
-    }])
-    .await;
+    let forwarding = pair.with_signaling(|builder| builder).await;
     let (client, server) = pair.business().await;
     let ids = (client.stable_id(), server.stable_id());
     let (mut send, mut recv) = client.open_bi().await.unwrap();
@@ -2878,7 +2824,7 @@ async fn slow_repair_responder_accepts_requester_candidates_after_three_seconds(
             .await
             .unwrap();
         let proof = probe_batch_path(&client, good).await;
-        tokio::time::sleep_until(started + Duration::from_millis(3300)).await;
+        tokio::time::sleep_until(started + Duration::from_millis(1800)).await;
         let remote = TransportAddr::Ip(pair.client.endpoint().bound_sockets()[0]);
         let own = EndpointAddr::new(pair.client.endpoint().id()).with_addrs([remote.clone()]);
         BatchFrame::Candidates(own).send(&frames).await;
@@ -2901,5 +2847,5 @@ async fn slow_repair_responder_accepts_requester_candidates_after_three_seconds(
     out.close(0u32.into(), b"fixture complete");
     incoming.close(0u32.into(), b"fixture complete");
     pair.close().await;
-    broker.close().await;
+    forwarding.close().await;
 }

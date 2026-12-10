@@ -29,8 +29,15 @@ pub(super) async fn verify_card(
     card_text: &str,
     passphrase: Option<RecoveryPassphrase>,
 ) -> ApiResult {
+    let network_id = verified_card_network(card_text.to_owned().into(), passphrase).await?;
+    Ok(Response::RecoveryCardVerified { network_id })
+}
+
+async fn verified_card_network(
+    text: LocalApiSecret,
+    passphrase: Option<RecoveryPassphrase>,
+) -> ApiResult<NetworkId> {
     let worker = passphrase.as_ref().map(|_| reserve_worker()).transpose()?;
-    let text = Zeroizing::new(card_text.to_owned());
     let card = tokio::task::spawn_blocking(move || {
         let _worker = worker;
         match passphrase {
@@ -41,9 +48,60 @@ pub(super) async fn verify_card(
     .await
     .map_err(|_| error(Code::Internal, "recovery card verification worker stopped"))?
     .map_err(|_| invalid("invalid recovery card or passphrase"))?;
-    Ok(Response::RecoveryCardVerified {
-        network_id: network_id(card.anchor()),
+    Ok(network_id(card.anchor()))
+}
+
+pub async fn verify_host_recovery_card(
+    payload: LocalApiSecret,
+    passphrase: Option<RecoveryPassphrase>,
+) -> VerifyRecoveryOutcome {
+    let result = if payload.len() <= RECOVERY_CARD_INPUT_LIMIT {
+        verified_card_network(payload, passphrase).await
+    } else {
+        Err(invalid("recovery card input is too large"))
+    };
+    match result {
+        Ok(network_id) => VerifyRecoveryOutcome {
+            ok: true,
+            network_id: Some(network_id),
+            message: "恢复卡验证通过。".into(),
+        },
+        Err(Failure(_, message)) => VerifyRecoveryOutcome {
+            ok: false,
+            network_id: None,
+            message,
+        },
+    }
+}
+
+const RECOVERY_CARD_INPUT_LIMIT: usize = 16 * 1024;
+
+/// Resolve a path only in the user process, never in the service RPC handler.
+pub async fn read_recovery_card_input(input: LocalApiSecret) -> ApiResult<LocalApiSecret> {
+    let text = input.trim();
+    if text.starts_with('{') || text.starts_with("miopunch-recovery") {
+        return Ok(input);
+    }
+    tokio::task::spawn_blocking(move || {
+        use io::Read as _;
+        let unavailable = || invalid("could not read the selected recovery card");
+        let file = std::fs::File::open(input.trim()).map_err(|_| unavailable())?;
+        if !file.metadata().map_err(|_| unavailable())?.is_file() {
+            return Err(unavailable());
+        }
+        let mut bytes = Zeroizing::new(Vec::with_capacity(RECOVERY_CARD_INPUT_LIMIT + 1));
+        file.take((RECOVERY_CARD_INPUT_LIMIT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| unavailable())?;
+        if bytes.len() > RECOVERY_CARD_INPUT_LIMIT {
+            return Err(invalid("recovery card input is too large"));
+        }
+        let text =
+            std::str::from_utf8(&bytes).map_err(|_| invalid("invalid recovery card text"))?;
+        Ok(text.to_owned().into())
     })
+    .await
+    .map_err(|_| error(Code::Internal, "recovery card reader stopped"))?
 }
 
 pub(super) async fn export_card(
@@ -149,11 +207,21 @@ pub(super) async fn export_backup(
     client: &NativeClient,
     passphrase: RecoveryPassphrase,
 ) -> ApiResult {
+    let text = encrypted_backup(client, passphrase).await?;
+    Ok(Response::Backup {
+        bytes_b64: encode_archive(&text)?,
+    })
+}
+
+async fn encrypted_backup(
+    client: &NativeClient,
+    passphrase: RecoveryPassphrase,
+) -> ApiResult<LocalApiSecret> {
     validate_passphrase(&passphrase)?;
     let worker = reserve_worker()?;
     let handle = tokio::runtime::Handle::current();
     let runtime = client.runtime();
-    let backup = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let _worker = worker;
         let backup = handle
             .block_on(async {
@@ -211,15 +279,64 @@ pub(super) async fn export_backup(
                 })
             })
             .map_err(failed("could not snapshot portable node state"))?;
-        let text =
-            Zeroizing::new(backup.export_encrypted(&passphrase).map_err(|_| {
-                error(Code::Internal, "could not encrypt the portable node backup")
-            })?);
-        encode_archive(&text)
+        backup
+            .export_encrypted(&passphrase)
+            .map(Into::into)
+            .map_err(|_| error(Code::Internal, "could not encrypt the portable node backup"))
     })
     .await
-    .map_err(|_| error(Code::Internal, "backup export worker stopped"))??;
-    Ok(Response::Backup { bytes_b64: backup })
+    .map_err(|_| error(Code::Internal, "backup export worker stopped"))?
+}
+
+/// Session 0 can prepare portable encrypted bytes without receiving a path.
+pub async fn prepare_host_backup(
+    client: &NativeClient,
+    passphrase: RecoveryPassphrase,
+) -> ApiResult<LocalApiSecret> {
+    let envelope = encrypted_backup(client, passphrase).await?;
+    // The compact cryptographic envelope is printable ASCII JSON. Account
+    // for the extra JSON string escaping and the outer response framing.
+    let escapes = envelope
+        .bytes()
+        .filter(|byte| matches!(*byte, b'"' | b'\\'))
+        .count();
+    if envelope.len() + escapes > MAX_FRAME_BYTES - 1024 {
+        return Err(invalid("backup is too large for a UserControl frame"));
+    }
+    Ok(envelope)
+}
+
+/// Verify the Session 0 envelope and save it from the interactive companion.
+pub async fn save_host_backup(
+    path: PathBuf,
+    envelope: LocalApiSecret,
+    passphrase: RecoveryPassphrase,
+) -> ApiResult<()> {
+    let worker = reserve_worker()?;
+    tokio::task::spawn_blocking(move || {
+        let _worker = worker;
+        NodeBackup::import_encrypted(&envelope, &passphrase)
+            .map_err(|_| invalid("invalid encrypted backup returned by the host"))?;
+        write_backup(&path, &envelope)
+    })
+    .await
+    .map_err(|_| error(Code::Internal, "backup writer stopped"))?
+}
+
+fn write_backup(path: &Path, envelope: &LocalApiSecret) -> ApiResult<()> {
+    crate::native_files::write_private_new_atomic(path, envelope.as_bytes())
+        .map_err(|_| error(Code::Internal, "could not save the encrypted backup"))
+}
+
+pub async fn export_host_backup(
+    client: &NativeClient,
+    path: PathBuf,
+    passphrase: RecoveryPassphrase,
+) -> ApiResult<()> {
+    let envelope = encrypted_backup(client, passphrase).await?;
+    tokio::task::spawn_blocking(move || write_backup(&path, &envelope))
+        .await
+        .map_err(|_| error(Code::Internal, "backup writer stopped"))?
 }
 
 impl LocalApiServer {

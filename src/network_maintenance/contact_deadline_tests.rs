@@ -3,7 +3,10 @@ use crate::{
     daily_management::ManagementAction, manual_admission::ManualExchange,
     member_contacts::MemberContacts, resources::LanDiscovery,
 };
-use iroh::endpoint::{BeforeConnectOutcome, EndpointHooks};
+use iroh::{
+    TransportAddr,
+    endpoint::{BeforeConnectOutcome, EndpointHooks},
+};
 use std::{io, path::Path, sync::Mutex, thread::JoinHandle};
 
 fn configure(node: &NativeNetwork, standby: usize, timeout_ms: u64) {

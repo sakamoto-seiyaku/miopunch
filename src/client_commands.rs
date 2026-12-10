@@ -615,7 +615,10 @@ async fn enable_forwarding(
     }
     client
         .set_serve_whitelist(ServeWhitelist::try_from(rules)?)
-        .await
+        .await?;
+    // Install the requested peer and target grants before opening the master
+    // switch, so a preceding disable cannot briefly re-enable old grants.
+    client.set_forwarding_master(protocol, true).await
 }
 
 fn admission_request_json(request: &AdmissionRequest, name: Option<&str>) -> Value {

@@ -6,9 +6,10 @@ rust-version = "1.96"
 publish = false
 
 [features]
-rtc-probe = ["miocube-core/rtc-probe"]
+rtc-probe = ["miocube-core/rtc-probe", "web-sys/RtcSessionDescriptionInit"]
 probe-demo = []
 member-data-test-hooks = ["miocube-core/member-data-test-hooks"]
+miopunch-test-hooks = ["miocube-core/miopunch-test-hooks"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -39,7 +40,7 @@ hex = "0.4.3"
 wasm-bindgen = "=0.2.129"
 wasm-bindgen-futures = "0.4.79"
 js-sys = { version = "0.3.106", features = ["miocube-browser-executor"] }
-web-sys = { version = "0.3.79", features = ["Window", "Storage", "WebSocket", "BinaryType", "CloseEvent", "Event", "MessageEvent", "Performance", "RtcPeerConnection", "RtcPeerConnectionState", "RtcConfiguration", "RtcDataChannel", "RtcDataChannelInit", "RtcDataChannelState", "RtcDataChannelType", "RtcSdpType", "RtcSessionDescription", "RtcSessionDescriptionInit", "RtcIceGatheringState", "RtcIceConnectionState", "RtcStatsReport"] }
+web-sys = { version = "0.3.79", features = ["Window", "Storage", "Event", "MessageEvent", "Performance", "RtcPeerConnection", "RtcPeerConnectionState", "RtcConfiguration", "RtcDataChannel", "RtcDataChannelInit", "RtcDataChannelState", "RtcDataChannelType", "RtcSdpType", "RtcSessionDescription", "RtcIceGatheringState", "RtcIceConnectionState", "RtcStatsReport"] }
 
 p2panda-sync.workspace = true
 futures-util = { version = "0.3.32", features = ["sink"] }
@@ -50,3 +51,7 @@ blake3 = "1"
 n0-watcher = "1.0.0"
 noq-udp = "=1.6.0"
 send_wrapper = { version = "0.6.0", features = ["futures"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+# Browser unit tests do not propagate cfg(test) to the core dependency.
+miocube-core = { path = "../crates/miocube-core", features = ["miopunch-test-hooks"] }

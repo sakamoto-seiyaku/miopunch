@@ -1,261 +1,69 @@
-//! One native startup recovery operation; candidate hints use the endpoint's
-//! address book and contact budget, then the existing durable LogSync consumer.
-use crate::control_protocol::{AuthenticatedControl, OwnedControl};
+//! Serve durable replica recovery over a committed IP path.
 use crate::{
-    admission_gate::ProtocolScope,
-    mqtt_discovery::{self, TaggedCandidate},
-    mqtt_transport::{self, TRANSPORT_ID},
-    native_network::{NativeNetwork, NodeError},
-    offline_replica::{ReplicaError, ReplicaOutcome},
-    resources::{ContactClass, ResourceEndpoint},
+    control_protocol::OwnedControl,
+    native_network::NativeNetwork,
+    offline_replica::ReplicaError,
+    resources::ResourceEndpoint,
 };
-use futures_util::StreamExt;
-use iroh::{EndpointAddr, TransportAddr};
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    time::Duration,
-};
+use iroh::TransportAddr;
+use std::{net::SocketAddr, time::Duration};
 
 pub const RECOVERY_REPLICA_ALPN: &[u8] = b"miopunch/recovery-replica/1";
 const PATH_TIMEOUT: Duration = Duration::from_secs(12);
 
-#[derive(Debug)]
-pub enum RecoveryStatus {
-    /// This source's required history has been verified, saved and applied;
-    /// both endpoint identities are current members. No global freshness claim.
-    Ready(ReplicaOutcome),
-    /// No qualified member/path yet; retry the startup operation
-    /// after backoff, new clues or a resource/network change.
-    Waiting,
-    /// Transport has finished and records are saved, but some source-scope
-    /// records remain unapplied. A later exchange can provide causal dependencies.
-    WaitingForDependencies(ReplicaOutcome),
-}
-
-pub struct NetworkRecovery {
-    pub resources: ResourceEndpoint,
-    pub status: RecoveryStatus,
-}
-
-async fn broker_address(resource: &iroh::RelayUrl) -> std::io::Result<SocketAddr> {
-    let host = resource
-        .host_str()
-        .ok_or_else(|| std::io::Error::other("MQTT host absent"))?;
-    let port = resource.port().unwrap_or(1883);
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::net::lookup_host((host, port)),
-    )
-    .await
-    .map_err(|_| std::io::Error::other("MQTT host lookup timed out"))??
-    .find(SocketAddr::is_ipv4)
-    .ok_or_else(|| std::io::Error::other("MQTT IPv4 profile unavailable"))
-}
-
 pub(crate) async fn commit_ip(
-    endpoint: &iroh::endpoint::RestrictedEndpoint,
+    resources: &ResourceEndpoint,
     connection: &(impl OwnedControl + ?Sized),
+    udp_hints: &[SocketAddr],
 ) -> Result<(), ReplicaError> {
-    let handle = connection.retain_control().path_handle(endpoint);
-    tokio::time::timeout(PATH_TIMEOUT, async {
-        loop {
-            if connection.close_reason().is_some() {
-                return Err(ReplicaError::Transport);
+    if !resources.recovery_udp_allowed() {
+        return Err(ReplicaError::Rejected);
+    }
+    let handle = connection.retain_control().path_handle(resources.endpoint());
+    let timeout =
+        PATH_TIMEOUT.min(crate::connection_budget::remaining(connection.caller_deadline()));
+    tokio::time::timeout(timeout, async {
+        if connection.side().is_client()
+            && !handle.paths().iter().any(|path| path.remote_addr().is_ip())
+        {
+            // Restricted recovery does not start automatic traversal. Only
+            // the dialer can open an explicit UDP path on this connection.
+            for &remote in udp_hints {
+                let _ = handle.open_data_path(remote).await;
             }
-            if connection
-                .paths()
-                .iter()
-                .any(|path| matches!(path.remote_addr(), TransportAddr::Ip(_)))
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        handle
+            .paths_stream()
+            .wait_any(|path| path.remote_addr().is_ip())
+            .await
+            .ok_or(ReplicaError::Transport)?;
         handle
             .commit_data_path()
             .await
             .map_err(|_| ReplicaError::Transport)?;
-        // Committing installs the packet gate synchronously, but the public
-        // path snapshot follows QUIC's path events. Wait for that observation
-        // before the replica consumer applies its IP-only history boundary.
-        let mut paths = handle.paths_stream();
-        while let Some(paths) = paths.next().await {
-            if !paths.is_empty()
-                && paths
-                    .iter()
-                    .all(|path| matches!(path.remote_addr(), TransportAddr::Ip(_)))
-            {
-                return Ok(());
+        // The commit installs the IP-only packet filter and retires custom
+        // carriers. An iroh relay may still appear as an open QUIC path.
+        for path in handle.paths().iter() {
+            if matches!(path.remote_addr(), TransportAddr::Relay(_)) {
+                // The peer may have already abandoned this path.
+                let _ = path.close();
             }
         }
-        Err(ReplicaError::Transport)
+        let mut paths = handle.paths_stream();
+        let snapshot = paths
+            .wait_none(|path| !path.remote_addr().is_ip())
+            .await
+            .ok_or(ReplicaError::Transport)?;
+        if snapshot.is_empty() || connection.close_reason().is_some() {
+            return Err(ReplicaError::Transport);
+        }
+        Ok(())
     })
     .await
     .unwrap_or(Err(ReplicaError::Transport))
 }
 
 impl NativeNetwork {
-    /// Start online candidate answering only from qualified saved resources.
-    /// Each query rechecks the current credential/member view and live route.
-    pub(crate) async fn start_recovery_discovery(&self, resources: &mut ResourceEndpoint) {
-        if !resources.recovery_udp_allowed() {
-            return;
-        }
-        let starts = resources.recovery_origins().into_iter().map(|resource| {
-            let endpoint = resources.endpoint().clone();
-            let gate = self.gate.clone();
-            let scope = self.scope.clone();
-            async move {
-                let origin = crate::resources::resource_origin(resource.as_str())?;
-                let service = mqtt_transport::service_tag(&resource).ok()?;
-                let broker = broker_address(&resource).await.ok()?;
-                let current_scope = scope.clone();
-                let responder = mqtt_discovery::respond_live(broker, scope, move || {
-                    if !gate.discovery_current(&current_scope) {
-                        return None;
-                    }
-                    let address = endpoint.custom_addrs().into_iter().find(|address| {
-                        address.id() == TRANSPORT_ID
-                            && address.data().len() == 32
-                            && address.data()[..16] == service
-                    })?;
-                    let udp_addr = endpoint.addr().ip_addrs().find_map(|addr| match addr {
-                        SocketAddr::V4(addr) => Some(*addr),
-                        _ => None,
-                    })?;
-                    Some(TaggedCandidate {
-                        id: endpoint.id(),
-                        route: address.data().try_into().ok()?,
-                        udp_addr,
-                    })
-                })
-                .await
-                .ok()?;
-                Some((origin, responder))
-            }
-        });
-        resources.add_recovery_responders(
-            futures_util::future::join_all(starts)
-                .await
-                .into_iter()
-                .flatten(),
-        );
-    }
-
-    /// Client startup entry. Recovery begins without a business request or a
-    /// caller-supplied peer identity, broker topic, discovery loop or proof pack.
-    pub async fn resume_network(
-        &mut self,
-        bind_ip: Ipv4Addr,
-    ) -> Result<NetworkRecovery, NodeError> {
-        let mut resources = self.bind_configured_endpoint(bind_ip).await?;
-        let status = self.recover_network(&mut resources).await;
-        Ok(NetworkRecovery { resources, status })
-    }
-
-    /// Retry on the same configured endpoint; saved consent and scoped contact
-    /// backoff remain in force. Only a complete durable source scope is Ready.
-    pub async fn recover_network(&mut self, resources: &mut ResourceEndpoint) -> RecoveryStatus {
-        if resources.endpoint().id().as_bytes() != self.node_key.verifying_key().as_bytes()
-            || self.secret.is_none()
-            || !resources.recovery_udp_allowed()
-        {
-            return RecoveryStatus::Waiting;
-        }
-        let candidates = self.discover_recovery_candidates(resources).await;
-        let mut pending = None;
-        for candidate in candidates {
-            let target = EndpointAddr::new(candidate.id).with_addrs([TransportAddr::Custom(
-                iroh_base::CustomAddr::from_parts(TRANSPORT_ID, &candidate.route),
-            )]);
-            resources.remember(target.clone(), ContactClass::Background);
-            let Ok((connection, attempt)) = resources
-                .connect_control_attempt(target, RECOVERY_REPLICA_ALPN, ContactClass::Background)
-                .await
-            else {
-                continue;
-            };
-            let result = async {
-                if !self.gate.allows(&connection, ProtocolScope::Bootstrap) {
-                    return Err(ReplicaError::Rejected);
-                }
-                connection
-                    .path_handle(resources.endpoint())
-                    .open_data_path(candidate.udp_addr.into())
-                    .await
-                    .map_err(|_| ReplicaError::Transport)?;
-                commit_ip(resources.endpoint(), &connection).await?;
-                let outcome = self.sync_replica(&connection).await?;
-                if outcome.complete() && !self.gate.allows_member_path_upgrade(&connection) {
-                    return Err(ReplicaError::Rejected);
-                }
-                Ok(outcome)
-            }
-            .await;
-            connection.close(0u32.into(), b"startup replica exchange ended");
-            if let Ok(outcome) = result {
-                if !outcome.complete() {
-                    pending = Some(outcome);
-                    continue;
-                }
-                // The authenticated physical path replaces temporary carrier
-                // routing in the same endpoint address book for ordinary dials.
-                resources.remember(
-                    EndpointAddr::new(candidate.id).with_ip_addr(candidate.udp_addr.into()),
-                    ContactClass::Background,
-                );
-                attempt.succeeded();
-                return RecoveryStatus::Ready(outcome);
-            }
-            attempt.failed("candidate recovery did not complete".into());
-        }
-        pending
-            .map(RecoveryStatus::WaitingForDependencies)
-            .unwrap_or(RecoveryStatus::Waiting)
-    }
-
-    /// Qualified hints for the single node-level maintenance coordinator.
-    pub(crate) async fn discover_recovery_candidates(
-        &self,
-        resources: &ResourceEndpoint,
-    ) -> Vec<TaggedCandidate> {
-        if !resources.recovery_udp_allowed() || self.secret.is_none() {
-            return Vec::new();
-        }
-        let queries = resources.recovery_origins().into_iter().map(|resource| {
-            let scope = self.scope.clone();
-            async move {
-                let service = mqtt_transport::service_tag(&resource).ok()?;
-                let broker = broker_address(&resource).await.ok()?;
-                let found = mqtt_discovery::discover_routes::<32>(broker, &scope)
-                    .await
-                    .ok()?;
-                Some(
-                    found
-                        .into_iter()
-                        .filter(|hint| hint.route[..16] == service)
-                        .collect::<Vec<_>>(),
-                )
-            }
-        });
-        let mut candidates = Vec::new();
-        for found in futures_util::future::join_all(queries)
-            .await
-            .into_iter()
-            .flatten()
-        {
-            for hint in found {
-                if hint.id != resources.endpoint().id()
-                    && !candidates.contains(&hint)
-                    && candidates.len() < 16
-                {
-                    candidates.push(hint);
-                }
-            }
-        }
-        candidates
-    }
-
     /// The online member's router handler. Secret possession is restricted
     /// bootstrap access; a new/removed identity receives no history manifest.
     pub async fn serve_network_recovery(
@@ -289,11 +97,10 @@ impl NativeNetwork {
             if resources.endpoint().id().as_bytes() != self.node_key.verifying_key().as_bytes()
                 || connection.alpn() != RECOVERY_REPLICA_ALPN
                 || !self.gate.allows_member_path_upgrade(connection)
-                || !resources.recovery_udp_allowed()
             {
                 return Err(ReplicaError::Rejected);
             }
-            commit_ip(resources.endpoint(), connection).await?;
+            commit_ip(resources, connection, &[]).await?;
             self.serve_replica_records(connection, records).await?;
             // Retain the provider's handle until the receiver observes its final
             // acknowledgement and closes; dropping it earlier can discard ACK.

@@ -37,17 +37,17 @@ use super::{
 use super::{
     agent_protocol::{
         AgentInputFeedback, AgentInputPacket, InputFailure, PriorityEgressTx, StreamInputWireEvent,
-        VideoFragmentReassembler, decode_audio_frame, decode_button, decode_cursor_update,
-        decode_input_feedback, decode_input_packet, encode_desktop_release_packet,
-        encode_input_packet, priority_egress_channel,
+        decode_button, decode_cursor_update, decode_input_feedback, decode_input_packet,
+        encode_desktop_release_packet, encode_input_packet, priority_egress_channel,
     },
     ipc::{BinaryChannelKind, ControlMessage, FrameReader, IpcError, IpcFrame, WRITE_TIMEOUT},
     leases::LeaseRegistry,
+    media_mux::{AudioIn, AudioInbox, EpochScope, MediaReceiver, MediaWire, SessionScope},
 };
 use crate::{
     desktop_input::{Input, PhysicalKey, Point, Rect},
-    desktop_stream_experiment::{
-        AudioFrame, AudioHostState, AudioResetReason, Codec, CtrlAltDelOutcome, DesktopStreamHost,
+    desktop_stream::{
+        AudioHostState, AudioResetReason, Codec, CtrlAltDelOutcome, DesktopStreamHost,
         DisplayTopology, HostControlItem, HostSession, HostStreamItem, SasDispatcher,
         StreamSettings, ViewerEvent, ViewerPrefsStore, cursor_sync::CursorUpdate,
     },
@@ -208,71 +208,85 @@ impl CoalescedCursorSlot {
 }
 
 async fn pump_reliable_controls(
-    mut displays_rx: mpsc::UnboundedReceiver<DisplayTopology>,
+    mut displays_rx: watch::Receiver<Option<DisplayTopology>>,
     cursor_slot: Arc<CoalescedCursorSlot>,
     controls_tx: mpsc::Sender<HostControlItem>,
     cancel: CancellationToken,
 ) {
     loop {
-        if let Ok(topology) = displays_rx.try_recv() {
-            if controls_tx
-                .send(HostControlItem::Displays(topology))
-                .await
-                .is_err()
-            {
-                break;
-            }
-            continue;
-        }
-        if let Some(cursor) = cursor_slot.take() {
-            if controls_tx
-                .send(HostControlItem::Cursor(cursor))
-                .await
-                .is_err()
-            {
-                break;
-            }
-            continue;
-        }
-        let notified = cursor_slot.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if let Some(cursor) = cursor_slot.take() {
-            if controls_tx
-                .send(HostControlItem::Cursor(cursor))
-                .await
-                .is_err()
-            {
-                break;
-            }
-            continue;
-        }
-        tokio::select! {
+        let display_changed = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            disp = displays_rx.recv() => {
-                let Some(topology) = disp else { break; };
-                if controls_tx.send(HostControlItem::Displays(topology)).await.is_err() {
-                    break;
-                }
+            changed = displays_rx.changed() => {
+                if changed.is_err() { break; }
+                true
             }
-            _ = notified => {}
+            _ = cursor_slot.notify.notified() => false,
+        };
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            permit = controls_tx.reserve() => {
+                let Ok(permit) = permit else { break; };
+                permit
+            }
+        };
+        if display_changed {
+            // Read after reserving downstream space so updates that arrive
+            // while the consumer is blocked collapse to the newest topology.
+            if let Some(topology) = displays_rx.borrow_and_update().clone() {
+                permit.send(HostControlItem::Displays(topology));
+            }
+        } else if let Some(cursor) = cursor_slot.take() {
+            permit.send(HostControlItem::Cursor(cursor));
         }
     }
 }
 
 struct ActiveStreamBridge {
-    stream_id: u64,
+    session: SessionScope,
     agent_generation: u64,
     ready_tx: Option<oneshot::Sender<Result<StreamReadyInfo, io::Error>>>,
     frames_tx: mpsc::Sender<io::Result<HostStreamItem>>,
-    displays_tx: mpsc::UnboundedSender<DisplayTopology>,
+    // Reserve room for a terminal error even when video fills its backlog.
+    failure_tx: Option<mpsc::OwnedPermit<io::Result<HostStreamItem>>>,
+    displays_tx: watch::Sender<Option<DisplayTopology>>,
     cursor_slot: Arc<CoalescedCursorSlot>,
-    audio_frame_tx: mpsc::Sender<AudioFrame>,
-    audio_control_tx: mpsc::UnboundedSender<AgentAudioControl>,
-    video_reassembler: VideoFragmentReassembler,
+    audio: Arc<AudioInbox<AgentAudioControl>>,
+    media: MediaReceiver,
     pending_reconfigure: Option<PendingStreamReconfigure>,
     cancel: CancellationToken,
+}
+
+impl ActiveStreamBridge {
+    fn fail(&mut self, err: io::Error) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        if let Some(tx) = self.ready_tx.take() {
+            let _ = tx.send(Err(err));
+        } else if let Some(permit) = self.failure_tx.take() {
+            drop(permit.send(Err(err)));
+        }
+        self.cancel.cancel();
+    }
+
+    fn push_audio_control(&mut self, control: AgentAudioControl) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        let reset = match &control {
+            AgentAudioControl::Reset(_) => Some(self.media.next_audio_epoch()),
+            AgentAudioControl::State { .. } => None,
+        };
+        if !self.audio.push_control(control, reset) {
+            self.fail(io::Error::other(
+                "Desktop Agent audio control backlog exhausted",
+            ));
+        } else if let Some(epoch) = reset {
+            self.media.reset_audio(epoch);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1120,7 +1134,7 @@ impl AgentBridgeHub {
                 } => {
                     let mut slot = self.active_stream.lock().unwrap();
                     if let Some(stream) = slot.as_mut()
-                        && stream.stream_id == stream_id
+                        && stream.session.stream_id == stream_id
                         && stream.agent_generation == generation
                         && let Some(tx) = stream.ready_tx.take()
                     {
@@ -1135,16 +1149,10 @@ impl AgentBridgeHub {
                 ControlMessage::StreamFailed { stream_id, message } => {
                     let mut slot = self.active_stream.lock().unwrap();
                     if let Some(stream) = slot.as_mut()
-                        && stream.stream_id == stream_id
+                        && stream.session.stream_id == stream_id
                         && stream.agent_generation == generation
                     {
-                        let err = io::Error::other(message);
-                        if let Some(tx) = stream.ready_tx.take() {
-                            let _ = tx.send(Err(err));
-                        } else {
-                            let _ = stream.frames_tx.try_send(Err(err));
-                            stream.cancel.cancel();
-                        }
+                        stream.fail(io::Error::other(message));
                     }
                 }
                 ControlMessage::StreamReconfigured {
@@ -1158,8 +1166,10 @@ impl AgentBridgeHub {
                 } => {
                     let mut slot = self.active_stream.lock().unwrap();
                     if let Some(stream) = slot.as_mut()
-                        && stream.stream_id == stream_id
+                        && stream.session.stream_id == stream_id
                         && stream.agent_generation == generation
+                        && !stream.cancel.is_cancelled()
+                        && stream.media.reset_video(reconfigure_epoch)
                     {
                         stream.pending_reconfigure = Some(PendingStreamReconfigure {
                             reconfigure_epoch,
@@ -1177,10 +1187,11 @@ impl AgentBridgeHub {
                 } => {
                     let slot = self.active_stream.lock().unwrap();
                     if let Some(stream) = slot.as_ref()
-                        && stream.stream_id == stream_id
+                        && stream.session.stream_id == stream_id
                         && stream.agent_generation == generation
+                        && !stream.cancel.is_cancelled()
                     {
-                        let _ = stream.displays_tx.send(topology);
+                        stream.displays_tx.send_replace(Some(topology));
                     }
                 }
                 ControlMessage::StreamAudioState {
@@ -1188,25 +1199,21 @@ impl AgentBridgeHub {
                     state,
                     host_muted,
                 } => {
-                    let slot = self.active_stream.lock().unwrap();
-                    if let Some(stream) = slot.as_ref()
-                        && stream.stream_id == stream_id
+                    let mut slot = self.active_stream.lock().unwrap();
+                    if let Some(stream) = slot.as_mut()
+                        && stream.session.stream_id == stream_id
                         && stream.agent_generation == generation
                     {
-                        let _ = stream
-                            .audio_control_tx
-                            .send(AgentAudioControl::State { state, host_muted });
+                        stream.push_audio_control(AgentAudioControl::State { state, host_muted });
                     }
                 }
                 ControlMessage::StreamAudioReset { stream_id, reason } => {
-                    let slot = self.active_stream.lock().unwrap();
-                    if let Some(stream) = slot.as_ref()
-                        && stream.stream_id == stream_id
+                    let mut slot = self.active_stream.lock().unwrap();
+                    if let Some(stream) = slot.as_mut()
+                        && stream.session.stream_id == stream_id
                         && stream.agent_generation == generation
                     {
-                        let _ = stream
-                            .audio_control_tx
-                            .send(AgentAudioControl::Reset(reason));
+                        stream.push_audio_control(AgentAudioControl::Reset(reason));
                     }
                 }
                 ControlMessage::DesktopInputSnapshot {
@@ -1293,29 +1300,35 @@ impl AgentBridgeHub {
                         let mut slot = self.active_stream.lock().unwrap();
                         if let Some(stream) = slot.as_mut()
                             && stream.agent_generation == generation
+                            && !stream.cancel.is_cancelled()
                         {
-                            match stream.video_reassembler.push(&bin.payload) {
-                                Ok(Some(video)) if video.stream_id == stream.stream_id => {
-                                    let is_reconf_delivery =
-                                        stream.pending_reconfigure.as_ref().is_some_and(|reconf| {
-                                            video.frame.random_access
-                                                && video.reconfig_epoch >= reconf.reconfigure_epoch
-                                        });
-                                    let item = if is_reconf_delivery {
-                                        let reconf =
-                                            stream.pending_reconfigure.as_ref().unwrap().clone();
-                                        HostStreamItem::Reconfigured {
-                                            codec: reconf.codec,
-                                            encoder_implementation: reconf.encoder_implementation,
-                                            width: reconf.width,
-                                            height: reconf.height,
-                                            first_frame: video.frame,
-                                            topology: reconf.topology,
-                                            on_epoch_switch: None,
+                            match stream.media.video(&bin.payload) {
+                                Ok(Some(video)) => {
+                                    let video = video.media;
+                                    let pending = stream.pending_reconfigure.as_ref();
+                                    let item = match pending {
+                                        Some(reconf)
+                                            if video.frame.random_access
+                                                && video.scope.epoch
+                                                    == reconf.reconfigure_epoch =>
+                                        {
+                                            HostStreamItem::Reconfigured {
+                                                codec: reconf.codec,
+                                                encoder_implementation: reconf
+                                                    .encoder_implementation
+                                                    .clone(),
+                                                width: reconf.width,
+                                                height: reconf.height,
+                                                first_frame: video.frame,
+                                                topology: reconf.topology.clone(),
+                                                on_epoch_switch: None,
+                                            }
                                         }
-                                    } else {
-                                        HostStreamItem::Frame(video.frame)
+                                        // Don't deliver new-epoch deltas before their IDR.
+                                        Some(_) => return false,
+                                        None => HostStreamItem::Frame(video.frame),
                                     };
+                                    let is_reconf_delivery = pending.is_some();
                                     match stream.frames_tx.try_send(Ok(item)) {
                                         Ok(()) => {
                                             if is_reconf_delivery {
@@ -1325,19 +1338,20 @@ impl AgentBridgeHub {
                                         Err(mpsc::error::TrySendError::Full(_)) => {
                                             // Keep pending_reconfigure sticky and re-arm an IDR
                                             // keyframe back at the Agent on Service-side drops!
-                                            request_idr_stream = Some(video.stream_id);
+                                            request_idr_stream =
+                                                Some(video.scope.session.stream_id);
                                         }
                                         Err(mpsc::error::TrySendError::Closed(_)) => {}
                                     }
                                 }
-                                Ok(Some(_)) | Ok(None) => {}
+                                Ok(None) => {}
                                 Err(err) => {
                                     warn!(
                                         generation,
                                         %err,
                                         "dropping malformed VideoFrame fragment from Agent"
                                     );
-                                    request_idr_stream = Some(stream.stream_id);
+                                    request_idr_stream = Some(stream.session.stream_id);
                                 }
                             }
                         }
@@ -1349,26 +1363,28 @@ impl AgentBridgeHub {
                         });
                     }
                 }
-                BinaryChannelKind::AudioFrame => match decode_audio_frame(&bin.payload) {
-                    Ok(audio) => {
-                        let slot = self.active_stream.lock().unwrap();
-                        if let Some(stream) = slot.as_ref()
-                            && stream.stream_id == audio.stream_id
-                            && stream.agent_generation == generation
-                        {
-                            let _ = stream.audio_frame_tx.try_send(audio.frame);
+                BinaryChannelKind::AudioFrame => {
+                    let mut slot = self.active_stream.lock().unwrap();
+                    if let Some(stream) = slot.as_mut()
+                        && stream.agent_generation == generation
+                        && !stream.cancel.is_cancelled()
+                    {
+                        match stream.media.audio(&bin.payload) {
+                            Ok(Some(packet)) => stream.audio.push(packet),
+                            Ok(None) => {}
+                            Err(err) => {
+                                warn!(generation, %err, "dropping malformed AudioFrame from Agent");
+                            }
                         }
                     }
-                    Err(err) => {
-                        warn!(generation, %err, "dropping malformed AudioFrame from Agent");
-                    }
-                },
+                }
                 BinaryChannelKind::CursorUpdate => match decode_cursor_update(&bin.payload) {
                     Ok(cursor) => {
                         let slot = self.active_stream.lock().unwrap();
                         if let Some(stream) = slot.as_ref()
-                            && stream.stream_id == cursor.stream_id
+                            && stream.session.stream_id == cursor.stream_id
                             && stream.agent_generation == generation
+                            && !stream.cancel.is_cancelled()
                         {
                             stream.cursor_slot.push(cursor.update);
                         }
@@ -1491,13 +1507,7 @@ impl AgentBridgeHub {
         if let Some(stream) = slot.as_mut()
             && stream.agent_generation == generation
         {
-            let err = io::Error::new(io::ErrorKind::BrokenPipe, reason.to_owned());
-            if let Some(tx) = stream.ready_tx.take() {
-                let _ = tx.send(Err(err));
-            } else {
-                let _ = stream.frames_tx.try_send(Err(err));
-            }
-            stream.cancel.cancel();
+            stream.fail(io::Error::new(io::ErrorKind::BrokenPipe, reason.to_owned()));
             slot.take();
         }
     }
@@ -1568,15 +1578,22 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
 
             let (ready_tx, ready_rx) = oneshot::channel();
             let (frames_tx, frames_rx) =
-                mpsc::channel::<io::Result<HostStreamItem>>(STREAM_FRAME_BUFFER);
+                mpsc::channel::<io::Result<HostStreamItem>>(STREAM_FRAME_BUFFER + 1);
+            let failure_tx = frames_tx
+                .clone()
+                .try_reserve_owned()
+                .expect("new stream channel");
             let (controls_tx, controls_rx) =
                 mpsc::channel::<HostControlItem>(STREAM_CONTROL_BUFFER);
-            let (displays_tx, displays_rx) = mpsc::unbounded_channel::<DisplayTopology>();
+            let (displays_tx, displays_rx) = watch::channel(None);
             let cursor_slot = CoalescedCursorSlot::new();
-            let (audio_frame_tx, mut audio_frame_rx) =
-                mpsc::channel::<AudioFrame>(STREAM_AUDIO_BUFFER);
-            let (audio_control_tx, mut audio_control_rx) =
-                mpsc::unbounded_channel::<AgentAudioControl>();
+            let session_scope = SessionScope { stream_id };
+            let audio = Arc::new(AudioInbox::new(
+                session_scope,
+                0,
+                STREAM_AUDIO_BUFFER,
+                STREAM_CONTROL_BUFFER,
+            ));
             let bridge_cancel = session.cancellation().child_token();
 
             {
@@ -1585,15 +1602,19 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
                     previous.cancel.cancel();
                 }
                 *slot = Some(ActiveStreamBridge {
-                    stream_id,
+                    session: session_scope,
                     agent_generation,
                     ready_tx: Some(ready_tx),
                     frames_tx,
+                    failure_tx: Some(failure_tx),
                     displays_tx,
                     cursor_slot: Arc::clone(&cursor_slot),
-                    audio_frame_tx,
-                    audio_control_tx,
-                    video_reassembler: VideoFragmentReassembler::new(),
+                    audio: Arc::clone(&audio),
+                    media: MediaReceiver::new(
+                        MediaWire::Agent,
+                        session_scope,
+                        EpochScope::default(),
+                    ),
                     pending_reconfigure: None,
                     cancel: bridge_cancel.clone(),
                 });
@@ -1612,15 +1633,11 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
 
             let ready = tokio::select! {
                 biased;
-                _ = bridge_cancel.cancelled() => {
-                    egress.send_p0_control(ControlMessage::StreamStop { stream_id });
-                    self.cleanup_stream(stream_id);
-                    return Ok(());
-                }
                 res = tokio::time::timeout(STREAM_START_TIMEOUT, ready_rx) => {
                     match res {
                         Ok(Ok(Ok(info))) => info,
                         Ok(Ok(Err(err))) => {
+                            egress.send_p0_control(ControlMessage::StreamStop { stream_id });
                             self.cleanup_stream(stream_id);
                             return Err(err);
                         }
@@ -1641,6 +1658,11 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
                         }
                     }
                 }
+                _ = bridge_cancel.cancelled() => {
+                    egress.send_p0_control(ControlMessage::StreamStop { stream_id });
+                    self.cleanup_stream(stream_id);
+                    return Ok(());
+                }
             };
 
             session.set_displays(ready.topology);
@@ -1655,25 +1677,39 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
 
             let mut audio_sender = session.audio_sender();
             let audio_cancel = bridge_cancel.child_token();
+            let audio_hub = Arc::clone(&self.hub);
             let audio_task = tokio::spawn(async move {
                 loop {
-                    tokio::select! {
+                    let result = tokio::select! {
                         biased;
                         _ = audio_cancel.cancelled() => break,
-                        ctrl = audio_control_rx.recv() => {
-                            let Some(ctrl) = ctrl else { break; };
-                            match ctrl {
-                                AgentAudioControl::State { state, host_muted } => {
-                                    let _ = audio_sender.update_host_state(state, host_muted).await;
+                        result = async {
+                            match audio.next().await {
+                                Some(AudioIn::Control(AgentAudioControl::State { state, host_muted })) => {
+                                    audio_sender.update_host_state(state, host_muted).await.map(|()| true)
                                 }
-                                AgentAudioControl::Reset(reason) => {
-                                    let _ = audio_sender.reset_epoch(reason).await;
+                                Some(AudioIn::Control(AgentAudioControl::Reset(reason))) => {
+                                    audio_sender.reset_epoch(reason).await.map(|_| true)
                                 }
+                                Some(AudioIn::Frame(packet)) => {
+                                    let _ = audio_sender.enqueue_frame(packet.frame);
+                                    Ok(true)
+                                }
+                                None => Ok(false),
                             }
-                        }
-                        frame = audio_frame_rx.recv() => {
-                            let Some(frame) = frame else { break; };
-                            let _ = audio_sender.enqueue_frame(frame);
+                        } => result,
+                    };
+                    match result {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(err) => {
+                            let mut slot = audio_hub.active_stream.lock().unwrap();
+                            if let Some(stream) = slot.as_mut()
+                                && stream.session.stream_id == stream_id
+                            {
+                                stream.fail(err);
+                            }
+                            break;
                         }
                     }
                 }
@@ -1837,7 +1873,10 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
 impl AgentDesktopStreamHost {
     fn cleanup_stream(&self, stream_id: u64) {
         let mut slot = self.hub.active_stream.lock().unwrap();
-        if slot.as_ref().is_some_and(|s| s.stream_id == stream_id) {
+        if slot
+            .as_ref()
+            .is_some_and(|s| s.session.stream_id == stream_id)
+        {
             slot.take();
         }
     }
@@ -2634,7 +2673,7 @@ pub(crate) struct TestStreamHandle {
 #[cfg(test)]
 #[derive(Debug)]
 pub(crate) enum TestAudioEvent {
-    Frame(AudioFrame),
+    Frame(crate::desktop_stream::AudioFrame),
     State {
         state: AudioHostState,
         host_muted: bool,
@@ -2741,27 +2780,35 @@ impl AgentBridgeHub {
         };
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let (ready_tx, ready_rx) = oneshot::channel();
-        let (frames_tx, video_rx) = mpsc::channel(STREAM_FRAME_BUFFER);
+        let (frames_tx, video_rx) = mpsc::channel(STREAM_FRAME_BUFFER + 1);
+        let failure_tx = frames_tx
+            .clone()
+            .try_reserve_owned()
+            .expect("new stream channel");
         let (controls_tx, control_rx) = mpsc::channel(STREAM_CONTROL_BUFFER);
-        let (displays_tx, displays_rx) = mpsc::unbounded_channel::<DisplayTopology>();
+        let (displays_tx, displays_rx) = watch::channel(None);
         let cursor_slot = CoalescedCursorSlot::new();
-        let (audio_frame_tx, mut audio_frame_rx) = mpsc::channel::<AudioFrame>(STREAM_AUDIO_BUFFER);
-        let (audio_control_tx, mut audio_control_rx) =
-            mpsc::unbounded_channel::<AgentAudioControl>();
+        let session_scope = SessionScope { stream_id };
+        let audio = Arc::new(AudioInbox::new(
+            session_scope,
+            0,
+            STREAM_AUDIO_BUFFER,
+            STREAM_CONTROL_BUFFER,
+        ));
         let bridge_cancel = CancellationToken::new();
 
         {
             let mut slot = self.active_stream.lock().unwrap();
             if let Some(prev) = slot.replace(ActiveStreamBridge {
-                stream_id,
+                session: session_scope,
                 agent_generation: generation,
                 ready_tx: Some(ready_tx),
                 frames_tx,
+                failure_tx: Some(failure_tx),
                 displays_tx,
                 cursor_slot: Arc::clone(&cursor_slot),
-                audio_frame_tx,
-                audio_control_tx,
-                video_reassembler: VideoFragmentReassembler::new(),
+                audio: Arc::clone(&audio),
+                media: MediaReceiver::new(MediaWire::Agent, session_scope, EpochScope::default()),
                 pending_reconfigure: None,
                 cancel: bridge_cancel.clone(),
             }) {
@@ -2798,21 +2845,23 @@ impl AgentBridgeHub {
                 tokio::select! {
                     biased;
                     _ = audio_cancel.cancelled() => break,
-                    ctrl = audio_control_rx.recv() => {
-                        let Some(ctrl) = ctrl else { break; };
-                        let mapped = match ctrl {
-                            AgentAudioControl::State { state, host_muted } => {
+                    item = audio.next() => {
+                        let event = match item {
+                            Some(AudioIn::Control(AgentAudioControl::State { state, host_muted })) => {
                                 TestAudioEvent::State { state, host_muted }
                             }
-                            AgentAudioControl::Reset(reason) => TestAudioEvent::Reset(reason),
+                            Some(AudioIn::Control(AgentAudioControl::Reset(reason))) => {
+                                TestAudioEvent::Reset(reason)
+                            }
+                            Some(AudioIn::Frame(packet)) => TestAudioEvent::Frame(packet.frame),
+                            None => break,
                         };
-                        if test_audio_tx.send(mapped).await.is_err() {
-                            break;
-                        }
-                    }
-                    frame = audio_frame_rx.recv() => {
-                        let Some(frame) = frame else { break; };
-                        if test_audio_tx.send(TestAudioEvent::Frame(frame)).await.is_err() {
+                        let sent = tokio::select! {
+                            biased;
+                            _ = audio_cancel.cancelled() => break,
+                            sent = test_audio_tx.send(event) => sent,
+                        };
+                        if sent.is_err() {
                             break;
                         }
                     }
@@ -2837,7 +2886,10 @@ impl AgentBridgeHub {
 
     pub(crate) fn cleanup_stream(&self, stream_id: u64) {
         let mut slot = self.active_stream.lock().unwrap();
-        if slot.as_ref().is_some_and(|s| s.stream_id == stream_id) {
+        if slot
+            .as_ref()
+            .is_some_and(|s| s.session.stream_id == stream_id)
+        {
             if let Some(prev) = slot.take() {
                 prev.cancel.cancel();
             }
@@ -2849,6 +2901,106 @@ impl AgentBridgeHub {
 mod generation_state_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn audio_control_backpressure_reserves_a_reset_and_fails_the_whole_stream_on_overflow() {
+        let session = SessionScope { stream_id: 1 };
+        let (frames_tx, mut frames_rx) = mpsc::channel(2);
+        let failure_tx = frames_tx
+            .clone()
+            .try_reserve_owned()
+            .expect("new stream channel");
+        frames_tx
+            .try_send(Ok(HostStreamItem::Frame(
+                crate::desktop_stream_wire::Frame {
+                    sequence: 1,
+                    capture_us: 0,
+                    random_access: true,
+                    data: vec![1],
+                },
+            )))
+            .ok()
+            .expect("fill the video backlog");
+        let mut stream = ActiveStreamBridge {
+            session,
+            agent_generation: 1,
+            ready_tx: None,
+            frames_tx,
+            failure_tx: Some(failure_tx),
+            displays_tx: watch::channel(None).0,
+            cursor_slot: CoalescedCursorSlot::new(),
+            audio: Arc::new(AudioInbox::new(session, 0, 1, 1)),
+            media: MediaReceiver::new(MediaWire::Agent, session, EpochScope::default()),
+            pending_reconfigure: None,
+            cancel: CancellationToken::new(),
+        };
+        stream.push_audio_control(AgentAudioControl::State {
+            state: AudioHostState::Unavailable,
+            host_muted: false,
+        });
+        stream.push_audio_control(AgentAudioControl::Reset(AudioResetReason::DeviceChanged));
+        assert_eq!(stream.media.next_audio_epoch(), 2);
+        assert!(!stream.cancel.is_cancelled());
+
+        stream.push_audio_control(AgentAudioControl::Reset(AudioResetReason::SendBacklog));
+        assert_eq!(stream.media.next_audio_epoch(), 2);
+        assert!(stream.cancel.is_cancelled());
+        assert!(matches!(
+            frames_rx.try_recv(),
+            Ok(Ok(HostStreamItem::Frame(_)))
+        ));
+        assert!(matches!(frames_rx.try_recv(), Ok(Err(err))
+            if err.to_string() == "Desktop Agent audio control backlog exhausted"));
+    }
+
+    #[tokio::test]
+    async fn blocked_topology_forwarding_keeps_only_the_latest_update_and_cancels() {
+        let (displays_tx, displays_rx) = watch::channel(None);
+        let (controls_tx, mut controls_rx) = mpsc::channel(1);
+        let blocking_permit = controls_tx.reserve().await.unwrap();
+        let cursor = CoalescedCursorSlot::new();
+        let cancel = CancellationToken::new();
+        let pump = pump_reliable_controls(displays_rx, cursor, controls_tx.clone(), cancel.clone());
+        tokio::pin!(pump);
+        let publish = |id| {
+            displays_tx.send_replace(Some(DisplayTopology {
+                active_display_id: Some(id),
+                ..DisplayTopology::default()
+            }));
+        };
+        publish(1);
+        // Poll the pump until it is waiting for the downstream slot.
+        std::future::poll_fn(|cx| {
+            assert!(pump.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        publish(2);
+        publish(3);
+        drop(blocking_permit);
+        std::future::poll_fn(|cx| {
+            assert!(pump.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(
+            matches!(controls_rx.try_recv(), Ok(HostControlItem::Displays(topology))
+            if topology.active_display_id == Some(3))
+        );
+        assert!(controls_rx.try_recv().is_err());
+
+        let _blocking_permit = controls_tx.reserve().await.unwrap();
+        publish(4);
+        std::future::poll_fn(|cx| {
+            assert!(pump.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), pump)
+            .await
+            .expect("cancellation must interrupt a blocked downstream reserve");
+    }
 
     #[test]
     fn stale_frames_and_disconnects_cannot_replace_current_desktop_state() {

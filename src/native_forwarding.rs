@@ -21,6 +21,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     net::SocketAddr,
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -107,10 +108,73 @@ enum ChannelOpen {
     Decline(ChannelReady),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ServeConfig {
+    rules: ServeWhitelist,
+    tcp_enabled: bool,
+    udp_enabled: bool,
+}
+
+impl Default for ServeConfig {
+    fn default() -> Self {
+        Self {
+            rules: ServeWhitelist::default(),
+            // First-time rule configuration is usable without a separate
+            // enable step. An empty whitelist never authorizes a target.
+            tcp_enabled: true,
+            udp_enabled: true,
+        }
+    }
+}
+
+impl ServeConfig {
+    const FILE: &'static str = "serve.json";
+
+    pub(crate) fn load(directory: &Path) -> Result<Self, ClientError> {
+        match std::fs::read(directory.join(Self::FILE)) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn save(&self, directory: &Path) -> Result<(), ClientError> {
+        crate::native_files::replace_private_contents(
+            &directory.join(Self::FILE),
+            &serde_json::to_vec(self)?,
+        )?;
+        Ok(())
+    }
+
+    fn master_enabled(&self, protocol: Protocol) -> bool {
+        match protocol {
+            Protocol::Tcp => self.tcp_enabled,
+            Protocol::Udp => self.udp_enabled,
+        }
+    }
+
+    fn set_master_enabled(&mut self, protocol: Protocol, enabled: bool) {
+        match protocol {
+            Protocol::Tcp => self.tcp_enabled = enabled,
+            Protocol::Udp => self.udp_enabled = enabled,
+        }
+    }
+
+    pub(crate) fn provider_enabled(&self, protocol: Protocol) -> bool {
+        self.master_enabled(protocol)
+            && self
+                .rules
+                .rules()
+                .iter()
+                .any(|rule| rule.enabled && rule.protocol == protocol.into())
+    }
+}
+
 #[derive(Default)]
 struct State {
     access: Option<ServiceAccess>,
-    serve: ServeWhitelist,
+    serve: ServeConfig,
     listeners: BTreeMap<u64, Listener>,
     flows: BTreeMap<u64, Flow>,
     receivers: BTreeMap<u64, Receiver>,
@@ -119,19 +183,12 @@ struct State {
 }
 
 impl State {
-    fn provider_enabled(&self, protocol: Protocol) -> bool {
-        self.serve
-            .rules()
-            .iter()
-            .any(|rule| rule.enabled && rule.protocol == protocol.into())
-    }
-
     fn check_provider(
         &self,
         peer: VerifyingKey,
         protocol: Protocol,
     ) -> Result<(), ServiceDeniedReason> {
-        if self.closed || !self.provider_enabled(protocol) {
+        if self.closed || !self.serve.provider_enabled(protocol) {
             return Err(ServiceDeniedReason::Disabled);
         }
         let access = self
@@ -149,7 +206,7 @@ impl State {
         target: SocketAddr,
     ) -> Result<&ServeRule, ClientError> {
         self.check_provider(peer, protocol)?;
-        Ok(self.serve.authorize_target(peer, target, protocol.into())?)
+        Ok(self.serve.rules.authorize_target(peer, target, protocol.into())?)
     }
 
     fn still_serves(
@@ -339,10 +396,8 @@ impl NativeForwarding {
         }
     }
 
-    fn replace_serve_whitelist(&self, whitelist: ServeWhitelist) {
-        let mut state = self.state.lock().unwrap();
-        state.serve = whitelist;
-        state.retire_unauthorized();
+    pub(crate) fn restore_serve_config(&self, config: ServeConfig) {
+        self.state.lock().unwrap().serve = config;
     }
     /// Transfer a long-lived service flow out of the generic ingress handler.
     /// Full business capacity must leave normal policy/control receipt usable.
@@ -646,13 +701,14 @@ impl NativeForwarding {
     pub fn status(&self) -> Value {
         let state = self.state.lock().unwrap();
         json!({"channel_buffers":self.channel_budget.status(),"native_listener":true,"provider":true,"max_listeners":MAX_LISTENERS,"max_flows":MAX_FLOWS,
-            "serve_rules":state.serve,"active_flows":state.flows.len(),"provider_workers":state.receivers.len(),"max_provider_workers":MAX_FLOWS + state.channels.len(),
+            "serve_rules":state.serve.rules,"active_flows":state.flows.len(),"provider_workers":state.receivers.len(),"max_provider_workers":MAX_FLOWS + state.channels.len(),
             "services":([Protocol::Tcp,Protocol::Udp].map(|protocol| {
-                let targets: BTreeSet<_> = state.serve.rules().iter()
-                    .filter(|rule| rule.enabled && rule.protocol == protocol.into())
+                let master_enabled = state.serve.master_enabled(protocol);
+                let targets: BTreeSet<_> = state.serve.rules.rules().iter()
+                    .filter(|rule| master_enabled && rule.enabled && rule.protocol == protocol.into())
                     .map(|rule| rule.target).collect();
                 let enabled = !targets.is_empty();
-                json!({"protocol":protocol,"enabled":enabled,"targets":enabled.then_some(targets)})
+                json!({"protocol":protocol,"enabled":enabled,"master_enabled":master_enabled,"targets":enabled.then_some(targets)})
             })),
             "flows":state.flows.iter().map(|(id,flow)|json!({"id":id.to_string(),"protocol":flow.protocol,"peer":flow.peer,
                 "target":flow.target,"provider":flow.serve_rule.is_some(),"serve_rule":flow.serve_rule,"channel":flow.channel,"dropped_datagrams":flow.dropped_datagrams,"transport":flow.connection.as_ref().map(ServiceTransport::status)})).collect::<Vec<_>>(),
@@ -661,7 +717,15 @@ impl NativeForwarding {
                 "counters":*l.counters.lock().unwrap()})).collect::<Vec<_>>()})
     }
     pub(crate) fn provider_enabled(&self, protocol: Protocol) -> bool {
-        self.state.lock().unwrap().provider_enabled(protocol)
+        self.state.lock().unwrap().serve.provider_enabled(protocol)
+    }
+
+    pub(crate) fn provider_status(&self, protocol: Protocol) -> (bool, bool) {
+        let state = self.state.lock().unwrap();
+        (
+            state.serve.master_enabled(protocol),
+            state.serve.provider_enabled(protocol),
+        )
     }
     async fn serve(
         self: &Arc<Self>,
@@ -1326,19 +1390,21 @@ impl NativeClient {
             return Err("invalid forwarding targets".into());
         }
         let targets: BTreeSet<_> = targets.into_iter().collect();
-        self.update_serve_whitelist(move |current| {
+        self.update_serve_config(move |config| {
             // This entry point sets targets, not peer permissions. Preserve
             // grants for retained targets; new rules have no authorized peers.
-            let mut rules = current.rules().iter()
+            let mut rules = config
+                .rules
+                .rules()
+                .iter()
                 .filter(|rule| rule.protocol != protocol.into() || targets.contains(&rule.target))
                 .cloned()
                 .collect::<Vec<_>>();
             for target in targets {
-                if let Some(rule) = rules.iter_mut().find(|rule| {
-                    rule.protocol == protocol.into() && rule.target == target
-                }) {
-                    rule.enabled = true;
-                } else {
+                if !rules
+                    .iter()
+                    .any(|rule| rule.protocol == protocol.into() && rule.target == target)
+                {
                     let mut rule = ServeRule::new(
                         format!("{protocol:?}/{target}"),
                         target.to_string(),
@@ -1349,79 +1415,106 @@ impl NativeClient {
                     rules.push(rule);
                 }
             }
-            Ok(ServeWhitelist::try_from(rules)?)
-        }).await
+            config.rules = ServeWhitelist::try_from(rules)?;
+            config.set_master_enabled(protocol, true);
+            Ok(())
+        })
+        .await
     }
 
     pub fn serve_whitelist(&self) -> ServeWhitelist {
-        self.runtime().forwarding.state.lock().unwrap().serve.clone()
+        self.runtime()
+            .forwarding
+            .state
+            .lock()
+            .unwrap()
+            .serve
+            .rules
+            .clone()
     }
 
     /// Apply a local whitelist and await teardown of the flows it revokes.
-    pub async fn set_serve_whitelist(&self, whitelist: ServeWhitelist) -> Result<Value, ClientError> {
-        self.update_serve_whitelist(|_| Ok(whitelist)).await
+    pub async fn set_serve_whitelist(
+        &self,
+        whitelist: ServeWhitelist,
+    ) -> Result<Value, ClientError> {
+        self.update_serve_config(|config| {
+            config.rules = whitelist;
+            Ok(())
+        })
+        .await
     }
 
-    async fn update_serve_whitelist(
+    pub(crate) async fn set_forwarding_master(
         &self,
-        update: impl FnOnce(&ServeWhitelist) -> Result<ServeWhitelist, ClientError> + Send,
+        protocol: Protocol,
+        enabled: bool,
+    ) -> Result<Value, ClientError> {
+        self.update_serve_config(|config| {
+            config.set_master_enabled(protocol, enabled);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_serve_config(
+        &self,
+        update: impl FnOnce(&mut ServeConfig) -> Result<(), ClientError> + Send,
     ) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         let forwarding = &client_runtime.forwarding;
         let _setup = forwarding.setup.lock().await;
-        let whitelist = update(&forwarding.state.lock().unwrap().serve)?;
+        let _writer =
+            crate::native_services::NativeServices::lock_policy_writer(&client_runtime.services)
+                .await;
         let node = client_runtime.node.lock().await;
         let mut services = client_runtime.services.lock().await;
-        let access = services.access(&node).await?;
+        let access = services.access_shared(&node)?;
         if !access.member(access.local) {
             return Err("forward provider requires membership".into());
         }
-        let services_enabled = [Protocol::Tcp, Protocol::Udp].map(|protocol| {
-            let enabled = whitelist.rules().iter()
-                .any(|rule| rule.enabled && rule.protocol == protocol.into());
-            (protocol, enabled)
-        });
-        for (protocol, _) in services_enabled.into_iter().filter(|(_, enabled)| *enabled) {
-            if let Some(change) = access.declaration_change(protocol.service(), true, true) {
-                services.apply(&node, &client_runtime.files, change).await?;
+        let changed = {
+            let mut state = forwarding.state.lock().unwrap();
+            if state.closed {
+                return Err("forwarding host closed".into());
             }
-        }
-        forwarding.replace_serve_whitelist(whitelist);
-        // A failure to save an off declaration must not keep an old local
-        // grant alive. Its flows have already been cancelled above.
-        for (protocol, _) in services_enabled.into_iter().filter(|(_, enabled)| !*enabled) {
-            if let Some(change) = access.declaration_change(protocol.service(), true, false) {
-                services.apply(&node, &client_runtime.files, change).await?;
+            let mut config = state.serve.clone();
+            update(&mut config)?;
+            if state.serve != config {
+                config.save(&node.directory)?;
+                state.serve = config;
+                state.retire_unauthorized();
+                true
+            } else {
+                false
             }
-        }
+        };
+        // Once the rename succeeds, runtime follows it even if the
+        // subsequent directory flush reports an error.
+        let directory_sync = if changed {
+            crate::native_files::sync_directory(&node.directory)
+        } else {
+            Ok(())
+        };
+        // The signed declaration is a projection. Commit local authorization
+        // (including revocations) before publishing it to peers.
+        let declared = services
+            .declare_forwarding(&node, &client_runtime.files)
+            .await;
+        drop(services);
+        drop(node);
+        drop(_writer);
         for protocol in [Protocol::Tcp, Protocol::Udp] {
             forwarding.join_retired(protocol).await?;
         }
+        directory_sync?;
+        declared?;
         Ok(forwarding.status())
     }
+
     pub async fn disable_forwarding(&self, protocol: Protocol) -> Result<Value, ClientError> {
-        let client_runtime = self.runtime();
-        let forwarding = &client_runtime.forwarding;
-        let _setup = forwarding.setup.lock().await;
-        {
-            let mut state = forwarding.state.lock().unwrap();
-            let ids = state.serve.rules().iter()
-                .filter(|rule| rule.enabled && rule.protocol == protocol.into())
-                .map(|rule| rule.id.clone()).collect::<Vec<_>>();
-            for id in ids {
-                state.serve.set_enabled(&id, false)?;
-            }
-            state.retire_unauthorized();
-        }
-        let node = client_runtime.node.lock().await;
-        let mut services = client_runtime.services.lock().await;
-        let access = services.access(&node).await?;
-        if let Some(change) = access.declaration_change(protocol.service(), true, false) {
-            services.apply(&node, &client_runtime.files, change).await?;
-        }
-        forwarding.join_retired(protocol).await?;
-        Ok(forwarding.status())
+        self.set_forwarding_master(protocol, false).await
     }
     pub fn forwarding_status(&self) -> Value {
         let client_runtime = self.runtime();
@@ -1694,7 +1787,7 @@ mod tests {
         let mut peer_revoked = allowed.clone();
         assert!(peer_revoked.revoke_peer(&target_id, peer)?);
 
-        for revoked in [deleted, disabled, peer_revoked] {
+        for revoked in [deleted, disabled.clone(), peer_revoked] {
             provider.set_serve_whitelist(allowed.clone()).await?;
             let (mut app_a, mut socket_a) = established_forward(listens[0], &target).await?;
             let (mut app_b, mut socket_b) = established_forward(listens[0], &target).await?;
@@ -1707,6 +1800,17 @@ mod tests {
             assert_forward_denied(&consumer, &provider, &target).await?;
             assert_forward_payload(&mut other_app, &mut other_socket).await?;
         }
+
+        provider.set_serve_whitelist(disabled.clone()).await?;
+        provider.disable_forwarding(Protocol::Tcp).await?;
+        assert_forward_closed(&mut other_socket).await?;
+        assert_forward_closed(&mut other_app).await?;
+        assert_eq!(provider.forwarding_status()["active_flows"], 0);
+        assert_eq!(provider.serve_whitelist(), disabled);
+        provider.set_forwarding_master(Protocol::Tcp, true).await?;
+        assert_eq!(provider.serve_whitelist(), disabled);
+        assert_forward_denied(&consumer, &provider, &target).await?;
+        let (mut other_app, mut other_socket) = established_forward(listens[1], &unaffected).await?;
 
         // Revoke the signed ACL while the surviving target still grants this peer.
         provider.set_service_rule(

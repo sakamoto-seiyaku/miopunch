@@ -1,17 +1,7 @@
 use super::*;
-use iroh::endpoint::{
-    RelayResourceUse,
-    transports::{CustomEndpoint, CustomTransport},
-};
-use iroh_base::CustomAddr;
-use miopunch_native_probe::irc_transport::IrcTransport;
-use miopunch_native_probe::mqtt_transport::{MqttTransport, Traffic};
-use n0_watcher::{Direct, Watcher};
+use crate::common::MemberSignalingFixture;
+use miopunch_native_probe::member_transport::MemberSignalingTransport;
 use tokio::net::TcpListener;
-
-#[path = "relay_contact_broker.rs"]
-#[allow(dead_code)]
-mod broker;
 
 #[derive(Debug)]
 struct Route {
@@ -64,17 +54,6 @@ impl Drop for Settlement {
     }
 }
 
-fn mqtt_port(broker: &broker::Broker) -> Arc<MqttTransport> {
-    Arc::new(MqttTransport::new(
-        broker.address,
-        Arc::new(Traffic::default()),
-    ))
-}
-
-fn mqtt_address(mqtt: &MqttTransport) -> iroh_base::CustomAddr {
-    MqttTransport::address(&mqtt.route().unwrap()).unwrap()
-}
-
 async fn reply_once(server: &MemberFusionEndpoint, peer: EndpointId) -> usize {
     let connection = server.accept().await.unwrap().unwrap();
     assert_eq!(connection.remote_id(), peer);
@@ -94,164 +73,6 @@ async fn refused_relay() -> RelayUrl {
         .unwrap()
 }
 
-#[derive(Debug)]
-struct ObservedIrc {
-    transport: Arc<IrcTransport>,
-    addresses: Mutex<Option<Direct<Vec<CustomAddr>>>>,
-}
-
-impl CustomTransport for ObservedIrc {
-    fn resource(&self) -> Option<(RelayUrl, RelayResourceUse)> {
-        self.transport.resource()
-    }
-
-    fn bind(&self) -> std::io::Result<Box<dyn CustomEndpoint>> {
-        let endpoint = self.transport.bind()?;
-        *self.addresses.lock().unwrap() = Some(endpoint.watch_local_addrs());
-        Ok(endpoint)
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires the owned real IRCd supplied by MIOPUNCH_IRC_SERVER"]
-async fn ready_irc_precedes_a_raw_mqtt_sender_whose_subscription_is_pending() {
-    use super::super::{Resource, ResourceUse};
-
-    let irc_url: RelayUrl = format!(
-        "irc://{}/",
-        std::env::var("MIOPUNCH_IRC_SERVER").expect("owned real IRCd required")
-    )
-    .parse()
-    .unwrap();
-    let broker = broker::Broker::new().await;
-    let gate = broker::RelayGate::new(broker.address).await;
-    gate.hold_new();
-    let relay = relay().await;
-    let dir = tempfile::tempdir().unwrap();
-    let (admin, member_id) = admitted_pair(dir.path(), &relay.http_url().unwrap()).await;
-    let member = NativeNetwork::open(dir.path().join("joining"))
-        .await
-        .unwrap();
-    let caller_mqtt = Arc::new(MqttTransport::new(
-        gate.address,
-        Arc::new(Traffic::default()),
-    ));
-    let receiver_mqtt = mqtt_port(&broker);
-    let caller_irc = Arc::new(IrcTransport::from_resource(irc_url.clone()).unwrap());
-    let receiver_irc = Arc::new(ObservedIrc {
-        transport: Arc::new(IrcTransport::from_resource(irc_url.clone()).unwrap()),
-        addresses: Mutex::new(None),
-    });
-    let signaling = |mqtt| {
-        [format!("mqtt://{mqtt}/"), irc_url.to_string()]
-            .map(|url| Resource {
-                url,
-                uses: [ResourceUse::Signaling].into(),
-                limitation: "owned signaling fixture".into(),
-            })
-            .into()
-    };
-    for (node, mqtt) in [(&admin, broker.address), (&member, gate.address)] {
-        let mut policy = node.resource_configuration().unwrap();
-        policy.udp_direct_disabled = false;
-        policy.replacement = Some(signaling(mqtt));
-        node.save_resource_configuration(&policy).unwrap();
-    }
-    let builder = || {
-        Endpoint::builder(presets::Minimal)
-            .clear_ip_transports()
-            .bind_addr(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .unwrap()
-    };
-    let server = admin
-        .bind_member_fusion_endpoint_with(
-            builder()
-                .add_custom_transport(receiver_mqtt.clone())
-                .add_custom_transport(receiver_irc.clone()),
-            SETUP,
-        )
-        .await
-        .unwrap();
-    let client = member
-        .bind_member_fusion_endpoint_with(
-            builder()
-                .add_custom_transport(caller_mqtt.clone())
-                .add_custom_transport(caller_irc.clone()),
-            SETUP,
-        )
-        .await
-        .unwrap();
-    receiver_mqtt.wait_ready().await.unwrap();
-    receiver_irc.transport.wait_ready().await.unwrap();
-    caller_irc.wait_ready().await.unwrap();
-    time::timeout(SETUP, async {
-        while gate.active() == 0 {
-            time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the caller opened TCP and is waiting for the broker");
-    assert!(!caller_mqtt.diagnostics().1);
-    let mqtt = mqtt_address(&receiver_mqtt);
-    let irc = receiver_irc
-        .addresses
-        .lock()
-        .unwrap()
-        .as_mut()
-        .unwrap()
-        .get()[0]
-        .clone();
-    let timeline = Timeline::default();
-    let deadline = Instant::now() + SETUP;
-    let options = timeline.observe(
-        MemberDialOptions::default().with_restricted_contacts(vec![mqtt, irc.clone()]),
-        deadline,
-    );
-    let cancel = CancellationToken::new();
-    let (caller, responder) = time::timeout_at(deadline, async {
-        tokio::join!(
-            async {
-                let connection = client
-                    .connect_with_routes_until(
-                        EndpointAddr::new(server.id()),
-                        options,
-                        deadline,
-                        &cancel,
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(connection.remote_id(), server.id());
-                assert!(connection.initial_data_path().is_ip());
-                request(&connection).await;
-                connection.stable_id()
-            },
-            reply_once(&server, member_id),
-        )
-    })
-    .await
-    .unwrap();
-    assert!(!caller_mqtt.diagnostics().1);
-    assert_eq!(caller_mqtt.traffic().sent_packets(), 0);
-    assert!(caller_irc.traffic().sent_packets() > 0);
-    client.close().await;
-    server.close().await;
-    member.close().await;
-    admin.close().await;
-    gate.close().await;
-    broker.close().await;
-    relay.shutdown().await.unwrap();
-    let routes = timeline.0.lock().unwrap();
-    println!("MIO149 raw MQTT pending; caller={caller} responder={responder} routes={routes:?}");
-    assert_eq!(
-        routes
-            .iter()
-            .map(|route| &route.address)
-            .collect::<Vec<_>>(),
-        vec![&TransportAddr::Custom(irc)],
-        "the ready IRC is the only candidate started while MQTT is pending"
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn physical_relays_leave_one_contact_opportunity_in_the_original_dial() {
     let healthy_server = relay().await;
@@ -267,7 +88,6 @@ async fn physical_relays_leave_one_contact_opportunity_in_the_original_dial() {
     let dead_a = refused_relay().await;
     let dead_b = refused_relay().await;
     let denied = refused_relay().await;
-    let broker = broker::Broker::new().await;
     let dir = tempfile::tempdir().unwrap();
     let (mut admin, member_id) = admitted_pair(dir.path(), &healthy).await;
     let member = NativeNetwork::open(dir.path().join("joining"))
@@ -275,15 +95,9 @@ async fn physical_relays_leave_one_contact_opportunity_in_the_original_dial() {
         .unwrap();
     let mut server_policy = admin.resource_configuration().unwrap();
     server_policy.udp_direct_disabled = false;
-    let mqtt_resource = super::super::Resource {
-        url: format!("mqtt://{}/", broker.address),
-        uses: [super::super::ResourceUse::Signaling].into(),
-        limitation: "owned MQTT contact broker".into(),
-    };
-    server_policy.defaults.resources.push(mqtt_resource.clone());
     admin.save_resource_configuration(&server_policy).unwrap();
     let normal = Duration::from_secs(4);
-    // The short dial reserves much less than the MQTT business qualification
+    // The short dial reserves much less than member contact business qualification
     // took in the production test. Its observed milestones are asserted
     // separately from cases that require a successful business reply.
     let short = Duration::from_millis(960);
@@ -292,7 +106,7 @@ async fn physical_relays_leave_one_contact_opportunity_in_the_original_dial() {
         Duration::from_millis(100),
     )
     .await;
-    let late_gate = broker::RelayGate::new(healthy_server.http_addr().unwrap()).await;
+    let late_gate = delayed_relay::RelayGate::new(healthy_server.http_addr().unwrap()).await;
     let late_relay: RelayUrl = format!("http://{}", late_gate.address).parse().unwrap();
     late_gate.hold_new();
     let cases = [
@@ -386,20 +200,19 @@ async fn physical_relays_leave_one_contact_opportunity_in_the_original_dial() {
         let mut provider_policy = server_policy.clone();
         provider_policy.udp_direct_disabled = udp_disabled;
         admin.save_resource_configuration(&provider_policy).unwrap();
-        let builder = |mqtt: Arc<MqttTransport>| {
+        let signaling = MemberSignalingFixture::new().await;
+        let builder = |carrier: Arc<MemberSignalingTransport>| {
             Endpoint::builder(presets::Minimal)
                 .clear_ip_transports()
                 .bind_addr(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
                 .unwrap()
-                .add_custom_transport(mqtt)
+                .add_custom_transport(carrier)
         };
-        let receiver_mqtt = mqtt_port(&broker);
         let server = admin
-            .bind_member_fusion_endpoint_with(builder(receiver_mqtt.clone()), SETUP)
+            .bind_member_fusion_endpoint_with(builder(signaling.transports[1].clone()), SETUP)
             .await
             .unwrap();
         time::timeout(SETUP, server.online()).await.unwrap();
-        receiver_mqtt.wait_ready().await.unwrap();
 
         let mut config = server_policy.clone();
         config.udp_direct_disabled = udp_disabled;
@@ -408,16 +221,14 @@ async fn physical_relays_leave_one_contact_opportunity_in_the_original_dial() {
                 .iter()
                 .filter(|url| **url != denied)
                 .map(resource)
-                .chain([mqtt_resource.clone()])
                 .collect(),
         );
         member.save_resource_configuration(&config).unwrap();
-        let sender_mqtt = mqtt_port(&broker);
         let client = member
-            .bind_member_fusion_endpoint_with(builder(sender_mqtt.clone()), SETUP)
+            .bind_member_fusion_endpoint_with(builder(signaling.transports[0].clone()), SETUP)
             .await
             .unwrap();
-        sender_mqtt.wait_ready().await.unwrap();
+        let leases = signaling.attach().await;
         if matches!(label, "locally-registered" | "identity-before-admission") {
             time::timeout(SETUP, client.online()).await.unwrap();
             assert_eq!(
@@ -425,17 +236,21 @@ async fn physical_relays_leave_one_contact_opportunity_in_the_original_dial() {
                 vec![&relays[0]]
             );
         }
-        let mqtt_route = if label == "late-relay-wins" {
-            MqttTransport::address("00000000000000000000000000000000").unwrap()
+        let contact = signaling.transports[1].address().unwrap();
+        let contact = if label == "late-relay-wins" {
+            // Valid carrier and forwarding identity, no matching registration.
+            let mut unregistered = contact.data().to_vec();
+            unregistered[47] ^= 1;
+            iroh_base::CustomAddr::from_parts(contact.id(), &unregistered)
         } else {
-            mqtt_address(&receiver_mqtt)
+            contact
         };
         let target = EndpointAddr::new(server.id()).with_relay_url(relays[0].clone());
         let timeline = Timeline::default();
         let deadline = Instant::now() + budget;
         let options = timeline.observe(
             MemberDialOptions::new(Vec::new(), Vec::new(), relays.clone())
-                .with_restricted_contacts(vec![mqtt_route.clone()]),
+                .with_restricted_contacts(vec![contact.clone()]),
             deadline,
         );
         let cancel = CancellationToken::new();
@@ -490,6 +305,7 @@ async fn physical_relays_leave_one_contact_opportunity_in_the_original_dial() {
         };
         client.close().await;
         server.close().await;
+        signaling.close(leases).await;
 
         let events = timeline.0.lock().unwrap();
         assert!(
@@ -507,7 +323,7 @@ async fn physical_relays_leave_one_contact_opportunity_in_the_original_dial() {
         );
         let entries: Vec<_> = events
             .iter()
-            .filter(|route| route.address == TransportAddr::Custom(mqtt_route.clone()))
+            .filter(|route| route.address == TransportAddr::Custom(contact.clone()))
             .collect();
         let anchor = events[0].started;
         if let Some((expected, tolerance)) = backup {
@@ -585,5 +401,4 @@ async fn physical_relays_leave_one_contact_opportunity_in_the_original_dial() {
     late_gate.close().await;
     registration_only.shutdown().await.unwrap();
     healthy_server.shutdown().await.unwrap();
-    broker.close().await;
 }

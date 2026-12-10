@@ -153,16 +153,6 @@ fn main() -> Result<(), ClientError> {
 #[cfg_attr(not(windows), tokio::main)]
 async fn run() -> Result<(), ClientError> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
-    #[cfg(target_os = "linux")]
-    if let [action, directory, socket] = args.as_slice() {
-        if action == "serve" {
-            return miopunch_native_probe::headless_host::serve(
-                directory.as_ref(),
-                socket.as_ref(),
-            )
-            .await;
-        }
-    }
     let password_path = if args.first().is_some_and(|action| {
         matches!(
             action.as_str(),

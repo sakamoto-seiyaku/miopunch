@@ -23,8 +23,6 @@ pub use miocube_core::credential_custody;
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::custody_protocol;
 #[cfg(target_arch = "wasm32")]
-mod custom_datagram;
-#[cfg(target_arch = "wasm32")]
 pub use miocube_core::data_stream;
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::device_operation;
@@ -80,10 +78,6 @@ pub use miocube_core::clipboard;
 use miocube_core::connection_recovery_core;
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::invitation_pairing;
-#[cfg(target_arch = "wasm32")]
-mod irc;
-#[cfg(target_arch = "wasm32")]
-pub use miocube_core::irc_datagram;
 #[allow(dead_code)] // Durable native-store helpers are outside this platform adapter.
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::management_auth;
@@ -102,10 +96,6 @@ use miocube_core::shared_member_relay;
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::member_path_protocol;
 #[cfg(target_arch = "wasm32")]
-mod mqtt;
-#[cfg(target_arch = "wasm32")]
-pub use miocube_core::mqtt_datagram;
-#[cfg(target_arch = "wasm32")]
 mod network;
 #[cfg(target_arch = "wasm32")]
 use miocube_core::path_selection;
@@ -113,8 +103,6 @@ use miocube_core::path_selection;
 pub use miocube_core::recovery_card;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use miocube_core::session_maintenance;
-#[cfg(target_arch = "wasm32")]
-pub use mqtt::BrowserMqttDatagram;
 #[cfg(target_arch = "wasm32")]
 pub use network::{BrowserMemberAcceptAttempt, BrowserMemberConnection, BrowserNetwork};
 
@@ -235,7 +223,7 @@ use miocube_core::rtc_association;
 #[cfg(feature = "rtc-probe")]
 #[cfg(target_arch = "wasm32")]
 use miocube_core::rtc_ice_profile;
-#[cfg(feature = "rtc-probe")]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
 #[cfg(target_arch = "wasm32")]
 use miocube_core::rtc_invalidation_fixture;
 #[cfg(feature = "rtc-probe")]

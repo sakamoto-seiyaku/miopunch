@@ -1,4 +1,6 @@
-use miocube_types::desktop_stream::{AudioHostState, DisplayDescriptor};
+//! Stream labels for the NSH UI, independent of the host runtime.
+
+use miocube_types::desktop_stream::{AudioHostState, DisplayDescriptor, clamp_audio_volume_percent};
 
 /// Full label for lists: `显示器 2 · 2560×1440 @144Hz · 主屏`.
 pub fn display_label(display: &DisplayDescriptor) -> String {
@@ -12,7 +14,7 @@ pub fn display_label(display: &DisplayDescriptor) -> String {
     label
 }
 
-/// Shared label of the immersive system-key toggle (overlay and NSH panel).
+/// Label of the immersive system-key toggle.
 pub fn immersive_keys_label(enabled: bool) -> &'static str {
     if enabled {
         "沉浸热键 · 已开启"
@@ -21,7 +23,7 @@ pub fn immersive_keys_label(enabled: bool) -> &'static str {
     }
 }
 
-/// Shared label of the constant-FPS toggle (overlay and NSH panel).
+/// Label of the constant-FPS toggle.
 pub fn constant_fps_label(enabled: bool) -> &'static str {
     if enabled {
         "恒定帧率 · 已开启"
@@ -30,7 +32,7 @@ pub fn constant_fps_label(enabled: bool) -> &'static str {
     }
 }
 
-/// Shared label of the host auto-mute toggle (NSH host panel).
+/// Label of the host auto-mute toggle.
 pub fn host_mute_label(enabled: bool) -> &'static str {
     if enabled {
         "被观看时自动静音本机扬声器 · 已开启"
@@ -39,7 +41,7 @@ pub fn host_mute_label(enabled: bool) -> &'static str {
     }
 }
 
-/// Shared label of the viewer sound toggle (overlay and NSH viewer panel).
+/// Label of the viewer sound toggle.
 pub fn viewer_sound_label(enabled: bool) -> &'static str {
     if enabled {
         "声音：开"
@@ -48,9 +50,9 @@ pub fn viewer_sound_label(enabled: bool) -> &'static str {
     }
 }
 
-/// Shared label of a viewer playback volume step.
+/// Label of a viewer playback volume step.
 pub fn audio_volume_label(percent: u8) -> &'static str {
-    match percent {
+    match clamp_audio_volume_percent(percent) {
         25 => "25%",
         50 => "50%",
         75 => "75%",

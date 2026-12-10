@@ -766,7 +766,7 @@ struct Binding {
     outbound: Option<mpsc::Receiver<Packet>>,
 }
 /// Bind this adapter on the endpoint, then attach an existing member link to
-/// `via`. Both ends use the same ordinary connect/accept interface as MQTT.
+/// `via`. Both ends use the ordinary connect/accept interface.
 #[derive(Debug)]
 pub struct MemberSignalingTransport {
     carrier: Carrier,

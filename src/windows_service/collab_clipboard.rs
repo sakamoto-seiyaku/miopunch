@@ -65,6 +65,12 @@ const COMPANION_FORMATS: &[Format] = &[
 // service entries that must first be retired in the companion.
 const RETIRE_ENTRIES: &str = "clipboard_retire_entries";
 
+/// Copies secret text on the interactive Windows desktop without sharing it.
+#[cfg(windows)]
+pub fn copy_local_only_secret_text(text: &str) -> Result<(), ClipboardError> {
+    crate::system_clipboard::RelayHost::copy_local_only_secret_text(text)
+}
+
 pub(crate) fn companion_capability(ready: bool) -> ClipboardCapability {
     if ready {
         ClipboardCapability::with_formats("windows-service-companion", COMPANION_FORMATS)
@@ -229,6 +235,17 @@ impl ServiceClipboardState {
         self.companion_revision.ok_or(ClipboardError::Unavailable)
     }
 
+    fn check_local_source(&self, format: Option<Format>) -> Result<(), ClipboardError> {
+        // A marked Win32 clipboard has no advertised formats. Refuse all
+        // payload and file pin requests before sending them to Session N.
+        if self.observed.owned
+            || format.is_some_and(|format| !self.observed.formats.contains(&format))
+        {
+            return Err(ClipboardError::Gone);
+        }
+        Ok(())
+    }
+
     fn entry_mut(
         &mut self,
         bridge_id: u64,
@@ -335,6 +352,7 @@ impl ServiceClipboardHost {
         &self,
         revision: HostRevision,
         local_source: bool,
+        format: Option<Format>,
     ) -> Result<(u64, Arc<CollabConn>, u64), ClipboardError> {
         let (bridge_id, conn) = self.active_conn()?;
         let state = self.state.lock().unwrap();
@@ -342,8 +360,8 @@ impl ServiceClipboardHost {
             return Err(ClipboardError::Unavailable);
         }
         let raw = state.companion_revision(bridge_id, revision)?;
-        if local_source && state.observed.owned {
-            return Err(ClipboardError::Gone);
+        if local_source {
+            state.check_local_source(format)?;
         }
         Ok((bridge_id, conn, raw))
     }
@@ -509,7 +527,7 @@ impl ClipboardHost for ServiceClipboardHost {
     }
 
     fn still_current(&self, revision: HostRevision) -> bool {
-        self.active_revision(revision, true).is_ok()
+        self.active_revision(revision, true, None).is_ok()
     }
 
     fn formats(&self) -> Vec<Format> {
@@ -524,7 +542,8 @@ impl ClipboardHost for ServiceClipboardHost {
 
     fn read_if_current(&self, request: SourceRead) -> ClipboardFuture<'_, Vec<u8>> {
         Box::pin(async move {
-            let (_, conn, revision) = self.active_revision(request.revision, true)?;
+            let (_, conn, revision) =
+                self.active_revision(request.revision, true, Some(request.format))?;
             request.authorize()?;
             let stream_id = conn.next_stream_id();
             let incoming = conn
@@ -576,7 +595,7 @@ impl ClipboardHost for ServiceClipboardHost {
                     }
                 }
             }?;
-            self.active_revision(request.revision, true)?;
+            self.active_revision(request.revision, true, Some(request.format))?;
             request.authorize()?;
             Ok(data)
         })
@@ -587,7 +606,8 @@ impl ClipboardHost for ServiceClipboardHost {
         revision: HostRevision,
     ) -> ClipboardFuture<'_, Arc<dyn PinnedFileSelection>> {
         Box::pin(async move {
-            let (bridge_id, conn, raw_revision) = self.active_revision(revision, true)?;
+            let (bridge_id, conn, raw_revision) =
+                self.active_revision(revision, true, Some(Format::FileSelection))?;
             let reply = conn
                 .call(
                     move |req_id| CollabControl::ClipboardPinFilesRequest {
@@ -609,7 +629,7 @@ impl ClipboardHost for ServiceClipboardHost {
                 manifest,
             });
             pinned.manifest.validate()?;
-            self.active_revision(revision, true)?;
+            self.active_revision(revision, true, Some(Format::FileSelection))?;
             Ok(pinned as Arc<dyn PinnedFileSelection>)
         })
     }
@@ -621,7 +641,7 @@ impl ClipboardHost for ServiceClipboardHost {
         formats: Vec<Format>,
     ) -> ClipboardFuture<'_, ()> {
         Box::pin(async move {
-            let (bridge_id, conn, raw_revision) = self.active_revision(expected, false)?;
+            let (bridge_id, conn, raw_revision) = self.active_revision(expected, false, None)?;
             let (entry_id, evicted) = {
                 let mut state = self.state.lock().unwrap();
                 state.companion_revision(bridge_id, expected)?;
@@ -2560,6 +2580,22 @@ impl CompanionClipboardRunner {
 #[cfg(test)]
 mod vfile_integrity_tests {
     use super::*;
+
+    #[test]
+    fn an_empty_companion_snapshot_cannot_be_read_as_a_clipboard_source() {
+        let mut state = ServiceClipboardState::new();
+        state.observe(1, COMPANION_FORMATS.to_vec(), false);
+        for &format in COMPANION_FORMATS {
+            assert!(state.check_local_source(Some(format)).is_ok());
+        }
+        state.observe(2, Vec::new(), false);
+        for &format in COMPANION_FORMATS {
+            assert!(matches!(
+                state.check_local_source(Some(format)),
+                Err(ClipboardError::Gone)
+            ));
+        }
+    }
 
     #[test]
     fn validates_chunk_offsets_and_declared_size() {

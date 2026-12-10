@@ -1,163 +1,30 @@
-//! Public startup recovery with independent durable identities and a real broker.
+//! Public startup recovery with independent durable identities and owned relay contacts.
 #[path = "../support/native_connections.rs"]
 mod native_connections;
 
 use super::{create_local_node, join_local_node};
-use crate::common::{local_custom_resource_config, mqtt_broker::Broker};
-use bytes::BytesMut;
+use crate::common::{spawn_local_relay_config, wait_for_maintenance};
 use iroh::{
     EndpointAddr,
-    endpoint::{Connection, ControlConnection, RestrictedEndpoint},
+    endpoint::{ControlConnection, RestrictedEndpoint},
 };
 use miopunch_native_probe::{
     admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
     manual_admission::ManualExchange,
     native_network::NativeNetwork,
-    network_recovery::RecoveryStatus,
-    resources::{Resource, ResourceUse},
+    network_maintenance::{MaintainedNetwork, MaintenanceState},
+    network_recovery::RECOVERY_REPLICA_ALPN,
+    resources::{ResourceConfig, ResourceUse},
 };
-use rumqttc::{Packet, mqttbytes};
-use std::{
-    collections::BTreeSet,
-    io,
-    net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    task::{JoinHandle, JoinSet},
-};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 const BUSINESS: &[u8] = b"miopunch/recovery-business/1";
-
-type Publications = Vec<(String, Vec<u8>)>;
-
-struct RecoveryBroker {
-    address: SocketAddr,
-    local: Option<Broker>,
-    capture: Option<(Arc<Mutex<Publications>>, JoinHandle<()>)>,
-}
-
-impl RecoveryBroker {
-    async fn new() -> Self {
-        let (address, local) = match std::env::var("MIOPUNCH_MQTT_BROKER") {
-            Ok(address) => (address.parse().expect("MQTT broker socket address"), None),
-            Err(std::env::VarError::NotPresent) => {
-                let broker = Broker::new().await;
-                (broker.address, Some(broker))
-            }
-            Err(error) => panic!("invalid MIOPUNCH_MQTT_BROKER: {error}"),
-        };
-        Self {
-            address,
-            local,
-            capture: None,
-        }
-    }
-
-    async fn recording() -> Self {
-        let mut broker = Self::new().await;
-        // The loopback broker routes exact topics only. Observe real publishes
-        // before forwarding them, including the reply topic's random nonce.
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let upstream = broker.address;
-        broker.address = listener.local_addr().unwrap();
-        let publications = Arc::new(Mutex::new(Vec::new()));
-        let captured = publications.clone();
-        let task = tokio::spawn(async move {
-            let mut sessions = JoinSet::new();
-            loop {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        let (client, _) = accepted.unwrap();
-                        let captured = captured.clone();
-                        sessions.spawn(async move {
-                            let _ = record_session(client, upstream, captured).await;
-                        });
-                    }
-                    Some(result) = sessions.join_next() => result.unwrap(),
-                }
-            }
-        });
-        broker.capture = Some((publications, task));
-        broker
-    }
-
-    fn publications(&self) -> Publications {
-        let (publications, task) = self.capture.as_ref().unwrap();
-        assert!(
-            !task.is_finished(),
-            "MQTT capture stopped before inspection"
-        );
-        publications.lock().unwrap().clone()
-    }
-}
-
-impl Drop for RecoveryBroker {
-    fn drop(&mut self) {
-        if let Some((_, task)) = &self.capture {
-            task.abort();
-        }
-        if let Some(broker) = &self.local {
-            broker.disconnect();
-        }
-    }
-}
-
-async fn record_session(
-    client: TcpStream,
-    upstream: SocketAddr,
-    captured: Arc<Mutex<Publications>>,
-) -> io::Result<()> {
-    let (mut client_read, mut client_write) = client.into_split();
-    let (mut upstream_read, mut upstream_write) = TcpStream::connect(upstream).await?.into_split();
-    let upload = async {
-        let mut chunk = [0; 4096];
-        let mut pending = BytesMut::new();
-        loop {
-            let count = client_read.read(&mut chunk).await?;
-            if count == 0 {
-                return upstream_write.shutdown().await;
-            }
-            pending.extend_from_slice(&chunk[..count]);
-            loop {
-                match Packet::read(&mut pending, 8192) {
-                    Ok(Packet::Publish(publish)) if publish.topic.starts_with("miopunch/") => {
-                        captured
-                            .lock()
-                            .unwrap()
-                            .push((publish.topic, publish.payload.to_vec()));
-                    }
-                    Ok(_) => {}
-                    Err(mqttbytes::Error::InsufficientBytes(_)) => break,
-                    Err(error) => panic!("could not decode recovery MQTT packet: {error}"),
-                }
-            }
-            upstream_write.write_all(&chunk[..count]).await?;
-        }
-    };
-    let download = async {
-        tokio::io::copy(&mut upstream_read, &mut client_write).await?;
-        client_write.shutdown().await
-    };
-    tokio::try_join!(upload, download)?;
-    Ok(())
-}
-
-async fn connect(
-    client: &RestrictedEndpoint,
-    server: &RestrictedEndpoint,
-    alpn: &[u8],
-) -> (Connection, Connection) {
-    native_connections::member_pair(client, server, alpn).await
-}
 
 async fn accept_recovery(endpoint: &RestrictedEndpoint) -> Arc<ControlConnection> {
     let incoming = endpoint.accept().await.unwrap().accept_control().unwrap();
     Arc::new(incoming.await.unwrap())
 }
+
 async fn join(c: &mut NativeNetwork, path: &std::path::Path) -> NativeNetwork {
     let mut node = join_local_node(path, c.manual_invitation().unwrap()).await;
     let ce = c.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
@@ -188,218 +55,207 @@ async fn join(c: &mut NativeNetwork, path: &std::path::Path) -> NativeNetwork {
     node
 }
 
-fn configure(node: &NativeNetwork, broker: SocketAddr) {
-    let config = local_custom_resource_config(
-        vec![Resource {
-            url: format!("mqtt://{broker}/"),
-            uses: BTreeSet::from([ResourceUse::Signaling, ResourceUse::Lookup]),
-            limitation: "owned real MQTT recovery fixture; signaling only".into(),
-        }],
-        true,
-    );
-    node.save_resource_configuration(&config).unwrap();
-    node.admission_gate()
-        .register_protocol(BUSINESS, ProtocolScope::Member);
+fn configure(nodes: &[&NativeNetwork], config: &ResourceConfig) {
+    for node in nodes {
+        node.save_resource_configuration(config).unwrap();
+        node.admission_gate()
+            .register_protocol(BUSINESS, ProtocolScope::Member);
+    }
 }
 
-#[tokio::test]
-async fn old_member_recovers_from_the_only_online_unknown_member_at_startup() {
-    let broker = RecoveryBroker::recording().await;
-    let dir = tempfile::tempdir().unwrap();
-    let mut b = create_local_node(dir.path().join("b")).await;
-    let a = join(&mut b, &dir.path().join("a")).await;
-    a.close().await; // A misses C's later authorization, preserving its stale local view.
-    let c = join(&mut b, &dir.path().join("c")).await;
-    b.close().await; // B and the original author remain offline throughout recovery.
-    let mut a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
-    configure(&a, broker.address);
-    configure(&c, broker.address);
+async fn start(node: NativeNetwork) -> MaintainedNetwork {
+    node.maintain_network_with_endpoint(Ipv4Addr::LOCALHOST, |builder| builder, |router| router)
+        .await
+        .unwrap()
+}
+
+async fn recovered(node: &MaintainedNetwork, source: iroh::EndpointId) {
+    wait_for_maintenance(node, |status| {
+        status
+            .last_sync
+            .as_ref()
+            .is_some_and(|sync| sync.source == source && sync.complete())
+    })
+    .await;
+}
+
+async fn waiting(node: &MaintainedNetwork, attempts: u64) {
+    let status = wait_for_maintenance(node, |status| {
+        status.state == MaintenanceState::TemporarilyUnreachable
+            && status.contact_attempts >= attempts
+    })
+    .await;
+    assert!(
+        status.last_sync.is_none(),
+        "no history should have been fetched"
+    );
+    assert!(status.neighbors.is_empty());
+    assert_eq!(status.contact_attempts, attempts);
+}
+
+async fn stale_pair(dir: &std::path::Path) -> (NativeNetwork, NativeNetwork) {
+    let mut b = create_local_node(dir.join("b")).await;
+    join(&mut b, &dir.join("a")).await.close().await;
+    let c = join(&mut b, &dir.join("c")).await;
+    b.close().await;
+    let a = NativeNetwork::open(dir.join("a")).await.unwrap();
     assert!(
         !a.status()
             .members
             .iter()
-            .any(|(id, _)| id.as_bytes() == c.status().node_id.as_bytes())
+            .any(|(id, _)| *id == c.status().node_id)
     );
-    let c_endpoint = c
+    (a, c)
+}
+
+async fn relay_hint(endpoint: &RestrictedEndpoint, url: &str) -> EndpointAddr {
+    tokio::time::timeout(Duration::from_secs(8), endpoint.online())
+        .await
+        .expect("source registered at the owned relay");
+    let url = url.parse().unwrap();
+    assert!(
+        endpoint
+            .addr()
+            .relay_urls()
+            .any(|candidate| candidate == &url)
+    );
+    EndpointAddr::new(endpoint.id()).with_relay_url(url)
+}
+
+async fn recovery_hint(endpoint: &RestrictedEndpoint, url: &str) -> EndpointAddr {
+    let udp = endpoint
+        .bound_sockets()
+        .into_iter()
+        .find(|addr| addr.is_ipv4() && addr.ip().is_loopback())
+        .expect("recovery provider has a loopback UDP socket");
+    relay_hint(endpoint, url).await.with_ip_addr(udp)
+}
+
+#[tokio::test]
+async fn old_member_recovers_from_the_only_online_unknown_member_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, c) = stale_pair(dir.path()).await;
+    let (relay, url, config) = spawn_local_relay_config(true).await;
+    configure(&[&a, &c], &config);
+    let a_gate = a.admission_gate();
+    let a = start(a).await;
+    let ce = c
         .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
         .await
         .unwrap();
-    c_endpoint.endpoint().set_alpns(vec![
-        miopunch_native_probe::network_recovery::RECOVERY_REPLICA_ALPN.to_vec(),
-        BUSINESS.to_vec(),
-    ]);
+    ce.endpoint()
+        .set_alpns(vec![RECOVERY_REPLICA_ALPN.to_vec(), BUSINESS.to_vec()]);
+    let hint = recovery_hint(ce.endpoint(), &url).await;
+    a.offer_contact(hint).await.unwrap();
     let serving = async {
-        let connection = accept_recovery(c_endpoint.endpoint()).await;
-        c.serve_network_recovery(&c_endpoint, &connection)
-            .await
-            .unwrap();
+        let connection = accept_recovery(ce.endpoint()).await;
+        assert!(
+            c.admission_gate()
+                .allows(&connection, ProtocolScope::Bootstrap)
+        );
+        assert!(
+            !c.admission_gate()
+                .allows(&connection, ProtocolScope::Member)
+        );
+        c.serve_network_recovery(&ce, &connection).await.unwrap();
     };
-    let (recovered, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(a.resume_network(Ipv4Addr::LOCALHOST), serving)
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(recovered(&a, ce.endpoint().id()), serving);
     })
     .await
     .unwrap();
-    let recovered = recovered.unwrap();
-    let RecoveryStatus::Ready(outcome) = &recovered.status else {
-        panic!("startup must automatically discover C and verify/save its replica");
-    };
-    assert_eq!(outcome.source, c_endpoint.endpoint().id());
-    assert!(outcome.complete());
-    let source = outcome.source;
-    let (business, accepted) = tokio::join!(
-        recovered
-            .resources
-            .connect(EndpointAddr::new(source), BUSINESS),
-        async { c_endpoint.endpoint().accept().await.unwrap().await }
-    );
-    let business = business.unwrap();
-    let accepted = accepted.unwrap();
-    assert!(a.admission_gate().allows(&business, ProtocolScope::Member));
-    let sender = async {
-        let mut stream = business.open_uni().await.unwrap();
-        stream
-            .write_all(b"member communication after recovery")
+    let c_id = c.status().node_id;
+    assert!(a.node_status().members.iter().any(|(id, _)| *id == c_id));
+
+    let ((business, _activity), accepted) = tokio::time::timeout(Duration::from_secs(12), async {
+        let (business, accepted) = tokio::join!(
+            a.connect(EndpointAddr::new(ce.endpoint().id()), BUSINESS),
+            async { ce.endpoint().accept().await.unwrap().await }
+        );
+        (business.unwrap(), accepted.unwrap())
+    })
+    .await
+    .expect("verified contact supports authorized business without a second hint");
+    assert!(a_gate.allows(&business, ProtocolScope::Member));
+    let exchange = async {
+        let mut send = business.open_uni().await.unwrap();
+        send.write_all(b"member communication after recovery")
             .await
             .unwrap();
-        stream.finish().unwrap();
+        send.finish().unwrap();
     };
-    let receiver = async {
-        let mut stream = accepted.accept_uni().await.unwrap();
+    let receive = async {
+        let mut recv = accepted.accept_uni().await.unwrap();
         assert_eq!(
-            stream.read_to_end(64).await.unwrap(),
+            recv.read_to_end(64).await.unwrap(),
             b"member communication after recovery"
         );
     };
-    tokio::join!(sender, receiver);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(exchange, receive)
+    })
+    .await
+    .unwrap();
     business.close(0u32.into(), b"done");
     accepted.close(0u32.into(), b"done");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let publications = broker.publications();
-    let secret = std::fs::read(dir.path().join("b/admission.secret")).unwrap();
-    let queries: Vec<_> = publications
-        .iter()
-        .filter(|(_, bytes)| bytes.starts_with(b"MDQ1"))
-        .collect();
-    assert_eq!(queries.len(), 1);
-    assert_eq!(queries[0].1.len(), 20);
-    let response = publications
-        .iter()
-        .find(|(_, bytes)| {
-            bytes.starts_with(b"MDR2") && &bytes[20..52] == c_endpoint.endpoint().id().as_bytes()
-        })
-        .unwrap();
-    assert_eq!(response.1.len(), 90);
-    assert_eq!(&response.1[4..20], &queries[0].1[4..20]);
-    let route = c_endpoint
-        .endpoint()
-        .custom_addrs()
-        .into_iter()
-        .find(|address| address.id() == miopunch_native_probe::mqtt_transport::TRANSPORT_ID)
-        .unwrap();
-    assert_eq!(&response.1[52..84], route.data());
-    let c_ip = *c_endpoint.addr().ip_addrs().next().unwrap();
-    let SocketAddr::V4(c_ip) = c_ip else {
-        panic!("IPv4 profile");
-    };
-    assert_eq!(&response.1[84..88], &c_ip.ip().octets());
-    assert_eq!(&response.1[88..90], &c_ip.port().to_be_bytes());
-    assert!(
-        publications
-            .iter()
-            .all(|(topic, bytes)| !topic.contains(&hex::encode(&secret))
-                && !bytes.windows(secret.len()).any(|value| value == secret))
-    );
-    assert!(
-        publications
-            .iter()
-            .all(|(_, bytes)| bytes.starts_with(b"MDQ1")
-                || bytes.starts_with(b"MDR2")
-                || bytes.starts_with(b"MIO1"))
-    );
-    println!(
-        "RECOVERY_PUBLIC_FIELDS query=20 response=90 route=32 private_secret_exposed=0 publishes={}",
-        publications.len()
-    );
-    println!(
-        "UNKNOWN_RECOVERY a_knows_c_initially=0 b_online=0 real_mqtt=1 durable_logsync=1 authorized_business=1"
-    );
-    recovered.resources.close().await;
-    c_endpoint.close().await;
-    let c_id = c.status().node_id;
+
     a.close().await;
+    ce.close().await;
     c.close().await;
     let reopened = NativeNetwork::open(dir.path().join("a")).await.unwrap();
     assert!(reopened.status().members.iter().any(|(id, _)| *id == c_id));
-    println!("UNKNOWN_RECOVERY_REOPEN verified_c_membership_saved=1");
     reopened.close().await;
+    relay.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn old_secret_with_a_new_identity_keeps_only_bootstrap_scope() {
-    let broker = RecoveryBroker::new().await;
     let dir = tempfile::tempdir().unwrap();
-    let mut b = create_local_node(dir.path().join("b")).await;
-    let a = join(&mut b, &dir.path().join("a")).await;
-    let c = join(&mut b, &dir.path().join("c")).await;
+    let (a, c) = stale_pair(dir.path()).await;
     a.close().await;
-    b.close().await;
-    // A former holder preserves all previously valid private admission material
-    // but adopts a fresh independent device identity. This grants no membership.
     let fresh = p2panda_core::SigningKey::generate();
     std::fs::write(dir.path().join("a/node.key"), fresh.as_bytes()).unwrap();
-    let mut outsider = NativeNetwork::open(dir.path().join("a")).await.unwrap();
-    configure(&outsider, broker.address);
-    configure(&c, broker.address);
+    let outsider = NativeNetwork::open(dir.path().join("a")).await.unwrap();
     let before = outsider.status();
-    let c_endpoint = c
+    let (relay, url, config) = spawn_local_relay_config(true).await;
+    configure(&[&outsider, &c], &config);
+    let ce = c
         .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
         .await
         .unwrap();
-    c_endpoint.endpoint().set_alpns(vec![
-        miopunch_native_probe::network_recovery::RECOVERY_REPLICA_ALPN.to_vec(),
-        BUSINESS.to_vec(),
-    ]);
+    ce.endpoint()
+        .set_alpns(vec![RECOVERY_REPLICA_ALPN.to_vec(), BUSINESS.to_vec()]);
+    let outsider = start(outsider).await;
+    outsider
+        .offer_contact(relay_hint(ce.endpoint(), &url).await)
+        .await
+        .unwrap();
     let serve = async {
-        let incoming = accept_recovery(c_endpoint.endpoint()).await;
-        assert!(
-            c.admission_gate()
-                .allows(&incoming, ProtocolScope::Bootstrap)
-        );
-        assert!(c.admission_gate().proof_for(&incoming).is_some());
-        assert!(!c.admission_gate().allows(&incoming, ProtocolScope::Member));
-        assert!(
-            c.serve_network_recovery(&c_endpoint, &incoming)
-                .await
-                .is_err()
-        );
+        let incoming = accept_recovery(ce.endpoint()).await;
+        let gate = c.admission_gate();
+        assert!(gate.allows(&incoming, ProtocolScope::Bootstrap));
+        assert!(gate.proof_for(&incoming).is_some());
+        assert!(!gate.allows(&incoming, ProtocolScope::Member));
+        assert!(c.serve_network_recovery(&ce, &incoming).await.is_err());
     };
-    let (recovered, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(outsider.resume_network(Ipv4Addr::LOCALHOST), serve)
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(waiting(&outsider, 1), serve);
     })
     .await
     .unwrap();
-    let recovered = recovered.unwrap();
-    assert!(matches!(recovered.status, RecoveryStatus::Waiting));
-    assert_eq!(outsider.status(), before); // no C record was disclosed or saved
+    assert_eq!(outsider.node_status(), before);
     let (business, incoming) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(
-            recovered
-                .resources
-                .endpoint()
-                .connect(c_endpoint.addr(), BUSINESS),
-            async { c_endpoint.endpoint().accept().await.unwrap().await }
-        )
+        tokio::join!(outsider.endpoint().connect(ce.addr(), BUSINESS), async {
+            ce.endpoint().accept().await.unwrap().await
+        })
     })
     .await
     .unwrap();
     assert!(business.is_err() && incoming.is_err());
-    println!(
-        "UNKNOWN_RECOVERY_REJECTION old_secret=1 new_identity=1 scoped_scram=1 history_disclosed=0 member_connection=0"
-    );
-    recovered.resources.close().await;
-    c_endpoint.close().await;
     outsider.close().await;
+    ce.close().await;
     c.close().await;
+    relay.shutdown().await.unwrap();
 }
 
 #[cfg(feature = "replica-test-hooks")]
@@ -407,7 +263,6 @@ async fn old_secret_with_a_new_identity_keeps_only_bootstrap_scope() {
 async fn missing_causal_dependency_waits_then_recovers_from_the_saved_source() {
     use miopunch_native_probe::offline_replica::REPLICA_ALPN;
     use p2panda_core::Hash;
-    let broker = RecoveryBroker::new().await;
     let dir = tempfile::tempdir().unwrap();
     let mut b = create_local_node(dir.path().join("b")).await;
     let a = join(&mut b, &dir.path().join("a")).await;
@@ -440,7 +295,7 @@ async fn missing_causal_dependency_waits_then_recovers_from_the_saved_source() {
     let be = b.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
     be.set_alpns(vec![REPLICA_ALPN.to_vec()]);
     let ce = c.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
-    let (client, server) = connect(&ce, &be, REPLICA_ALPN).await;
+    let (client, server) = native_connections::member_pair(&ce, &be, REPLICA_ALPN).await;
     let (received, served) = tokio::join!(c.sync_replica(&client), b.serve_replica(&server));
     assert!(received.unwrap().complete());
     served.unwrap();
@@ -449,13 +304,16 @@ async fn missing_causal_dependency_waits_then_recovers_from_the_saved_source() {
     ce.close().await;
     be.close().await;
     b.close().await;
-    let mut a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
-    configure(&a, broker.address);
-    configure(&c, broker.address);
+    let a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
+    let (relay, url, config) = spawn_local_relay_config(true).await;
+    configure(&[&a, &c], &config);
     let endpoint = c
         .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
         .await
         .unwrap();
+    endpoint
+        .endpoint()
+        .set_alpns(vec![RECOVERY_REPLICA_ALPN.to_vec()]);
     let incomplete: Vec<_> = c
         .management_history()
         .await
@@ -463,193 +321,117 @@ async fn missing_causal_dependency_waits_then_recovers_from_the_saved_source() {
         .into_iter()
         .filter(|record| Hash::digest(record.header()) != missing)
         .collect();
+    let a = start(a).await;
+    a.offer_contact(recovery_hint(endpoint.endpoint(), &url).await)
+        .await
+        .unwrap();
     let serving = async {
         let connection = accept_recovery(endpoint.endpoint()).await;
         c.serve_network_recovery_fixture(&endpoint, &connection, &incomplete)
             .await
             .unwrap();
     };
-    let (recovered, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(a.resume_network(Ipv4Addr::LOCALHOST), serving)
+    let (partial, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            wait_for_maintenance(&a, |status| status.state
+                == MaintenanceState::WaitingForDependencies),
+            serving,
+        )
     })
     .await
     .unwrap();
-    let mut recovered = recovered.unwrap();
-    assert!(
-        matches!(recovered.status, RecoveryStatus::WaitingForDependencies(_)),
-        "transport Done with missing causal history must explicitly wait for dependencies"
-    );
-    assert!(a.management_record(pending).await.unwrap().is_none());
+    let partial = partial.last_sync.unwrap();
+    assert!(partial.transport_done);
+    assert!(!partial.complete());
+    let store = miopunch_native_probe::management_store::ManagementStore::open(
+        dir.path().join("a/management.sqlite"),
+        a.node_status().anchor,
+    )
+    .await
+    .unwrap();
+    assert!(store.get_record(pending).await.unwrap().is_none());
+    store.close().await;
+
+    // Reuse the same contact and endpoint after the source can supply the missing record.
+    let stable_endpoint = a.endpoint().id();
+    a.network_changed().await.unwrap();
     let serving = async {
         let connection = accept_recovery(endpoint.endpoint()).await;
         c.serve_network_recovery(&endpoint, &connection)
             .await
             .unwrap();
     };
-    let (status, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(a.recover_network(&mut recovered.resources), serving)
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(recovered(&a, endpoint.endpoint().id()), serving);
     })
     .await
     .unwrap();
-    let RecoveryStatus::Ready(outcome) = status else {
-        panic!("missing record must be fetched by a fresh source exchange");
-    };
-    assert!(outcome.complete());
+    assert_eq!(a.endpoint().id(), stable_endpoint);
+    a.close().await;
+    endpoint.close().await;
+    c.close().await;
+    relay.shutdown().await.unwrap();
+    let a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
     assert!(a.management_record(missing).await.unwrap().is_some());
     assert!(a.management_record(pending).await.unwrap().is_some());
-    println!(
-        "UNKNOWN_RECOVERY_DEPENDENCY partial_saved=1 causal_wait=1 retried_source=1 complete=1"
-    );
-    recovered.resources.close().await;
-    endpoint.close().await;
     a.close().await;
-    c.close().await;
 }
 
 #[tokio::test]
 async fn no_online_candidate_waits_and_new_contact_recovers_on_the_same_endpoint() {
-    let broker = RecoveryBroker::new().await;
     let dir = tempfile::tempdir().unwrap();
-    let mut b = create_local_node(dir.path().join("b")).await;
-    let a = join(&mut b, &dir.path().join("a")).await;
-    a.close().await;
-    let c = join(&mut b, &dir.path().join("c")).await;
-    b.close().await;
-    let mut a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
-    configure(&a, broker.address);
-    configure(&c, broker.address);
-    let mut recovered = a.resume_network(Ipv4Addr::LOCALHOST).await.unwrap();
-    assert!(matches!(recovered.status, RecoveryStatus::Waiting));
-    let id = recovered.resources.endpoint().id();
-    let c_endpoint = c
-        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+    let (a, c) = stale_pair(dir.path()).await;
+    let (relay, url, config) = spawn_local_relay_config(true).await;
+    configure(&[&a, &c], &config);
+    let a = start(a).await;
+    waiting(&a, 0).await;
+    let id = a.endpoint().id();
+    let c = start(c).await;
+    a.offer_contact(recovery_hint(c.endpoint(), &url).await)
         .await
         .unwrap();
-    let serving = async {
-        let connection = accept_recovery(c_endpoint.endpoint()).await;
-        c.serve_network_recovery(&c_endpoint, &connection)
-            .await
-            .unwrap();
-    };
-    let (status, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(a.recover_network(&mut recovered.resources), serving)
-    })
-    .await
-    .unwrap();
-    assert!(matches!(status, RecoveryStatus::Ready(_)));
-    assert_eq!(id, recovered.resources.endpoint().id());
-    println!("UNKNOWN_RECOVERY_RETRY no_candidate_wait=1 new_contact=1 same_endpoint=1");
-    recovered.resources.close().await;
-    c_endpoint.close().await;
+    recovered(&a, c.endpoint().id()).await;
+    assert_eq!(id, a.endpoint().id());
     a.close().await;
     c.close().await;
+    relay.shutdown().await.unwrap();
 }
 
 async fn entry_condition(duplicate_hint: bool) {
-    use miopunch_native_probe::{
-        admission_proof::AdmissionScope,
-        mqtt_discovery::{Candidate, respond},
-        mqtt_transport::TRANSPORT_ID,
-    };
-    let broker = if duplicate_hint {
-        RecoveryBroker::new().await
-    } else {
-        // A loopback proxy also supports MIOPUNCH_MQTT_BROKER on another host.
-        RecoveryBroker::recording().await
-    };
     let dir = tempfile::tempdir().unwrap();
-    let mut b = create_local_node(dir.path().join("b")).await;
-    let a = join(&mut b, &dir.path().join("a")).await;
-    a.close().await;
-    let c = join(&mut b, &dir.path().join("c")).await;
-    b.close().await;
-    let mut a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
-    configure(&a, broker.address);
-    configure(&c, broker.address);
-    let _unavailable = if !duplicate_hint {
-        // Keep the failed origin first regardless of the allocated ports. Both
-        // peers must use the same healthy origin to agree on its route tag.
-        let healthy_url = format!("mqtt://localhost:{}/", broker.address.port());
-        for node in [&a, &c] {
-            let mut config = node.resource_configuration().unwrap();
-            config.replacement.as_mut().unwrap()[0].url = healthy_url.clone();
-            node.save_resource_configuration(&config).unwrap();
+    let (a, c) = stale_pair(dir.path()).await;
+    let (relay, url, mut config) = spawn_local_relay_config(true).await;
+    // A silent identity at a live relay must exhaust the dial budget before
+    // maintenance can publish the failed attempt. Fit it inside waiting().
+    config.maintenance.contact_timeout_ms = 3_000;
+    configure(&[&a, &c], &config);
+    let a = start(a).await;
+    let c = start(c).await;
+    let hint = recovery_hint(c.endpoint(), &url).await;
+    if duplicate_hint {
+        for _ in 0..3 {
+            a.offer_contact(hint.clone()).await.unwrap();
         }
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        let unused = socket.local_addr().unwrap();
-        let unavailable_url = format!("mqtt://{unused}/");
-        assert!(unavailable_url < healthy_url);
-        let mut config = a.resource_configuration().unwrap();
-        config.replacement.as_mut().unwrap().push(Resource {
-            url: unavailable_url,
-            uses: BTreeSet::from([ResourceUse::Lookup, ResourceUse::Signaling]),
-            limitation: "deliberately unavailable owned entry".into(),
-        });
-        a.save_resource_configuration(&config).unwrap();
-        Some(socket)
     } else {
-        None
-    };
-    let c_endpoint = c
-        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
-        .await
-        .unwrap();
-    let route = c_endpoint
-        .endpoint()
-        .custom_addrs()
-        .into_iter()
-        .find(|addr| addr.id() == TRANSPORT_ID)
-        .unwrap();
-    let SocketAddr::V4(udp_addr) = *c_endpoint.addr().ip_addrs().next().unwrap() else {
-        panic!("IPv4 profile");
-    };
-    let candidate = Candidate::<32> {
-        id: c_endpoint.endpoint().id(),
-        route: route.data().try_into().unwrap(),
-        udp_addr,
-    };
-    let duplicate = if duplicate_hint {
-        Some(
-            respond(
-                broker.address,
-                AdmissionScope::new(*c.status().anchor.root.as_bytes(), 0),
-                candidate,
-            )
-            .await
-            .unwrap(),
-        )
-    } else {
-        None
-    };
-    let serving = async {
-        let connection = accept_recovery(c_endpoint.endpoint()).await;
-        c.serve_network_recovery(&c_endpoint, &connection)
-            .await
-            .unwrap();
-    };
-    let (recovered, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(a.resume_network(Ipv4Addr::LOCALHOST), serving)
-    })
-    .await
-    .unwrap();
-    let recovered = recovered.unwrap();
-    let RecoveryStatus::Ready(outcome) = &recovered.status else {
-        panic!("another allowed entry must remain usable");
-    };
-    assert!(outcome.complete());
-    assert_eq!(a.status().applied_count, c.status().applied_count);
-    if let Some(duplicate) = duplicate {
-        duplicate.abort();
+        // A registered relay with no session for this identity is a real failed route.
+        let unavailable = EndpointAddr::new(iroh::SecretKey::generate().public())
+            .with_relay_url(url.parse().unwrap());
+        a.offer_contact(unavailable).await.unwrap();
+        waiting(&a, 1).await;
+        a.offer_contact(hint).await.unwrap();
     }
-    println!(
-        "UNKNOWN_RECOVERY_ENTRIES partial_failure={} duplicate_hints={} authorized_source=1",
-        !duplicate_hint, duplicate_hint
-    );
-    recovered.resources.close().await;
-    c_endpoint.close().await;
+    recovered(&a, c.endpoint().id()).await;
+    let status = a.maintenance_status();
+    assert_eq!(status.node.applied_count, c.node_status().applied_count);
+    if duplicate_hint {
+        assert_eq!(
+            status.contact_attempts, 1,
+            "identical hints must not restart recovery"
+        );
+    }
     a.close().await;
     c.close().await;
+    relay.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -658,185 +440,116 @@ async fn a_failed_entry_does_not_prevent_recovery() {
 }
 
 #[tokio::test]
-async fn duplicate_tagged_hints_do_not_prevent_recovery() {
+async fn duplicate_contact_hints_do_not_prevent_recovery() {
     entry_condition(true).await;
 }
 
 #[tokio::test]
 async fn a_false_candidate_without_the_network_secret_never_supplies_history() {
-    use miopunch_native_probe::{
-        admission_proof::AdmissionScope,
-        mqtt_discovery::{Candidate, respond},
-        mqtt_transport::TRANSPORT_ID,
-    };
-    let broker = RecoveryBroker::new().await;
     let dir = tempfile::tempdir().unwrap();
-    let mut b = create_local_node(dir.path().join("b")).await;
-    let a = join(&mut b, &dir.path().join("a")).await;
-    a.close().await;
-    let c = join(&mut b, &dir.path().join("c")).await;
-    b.close().await;
+    let (a, c) = stale_pair(dir.path()).await;
     let fake = create_local_node(dir.path().join("fake")).await;
-    configure(&fake, broker.address);
+    let (relay, url, config) = spawn_local_relay_config(true).await;
+    configure(&[&a, &c, &fake], &config);
+    let before = a.status();
     let fake_endpoint = fake
         .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
         .await
         .unwrap();
-    let route = fake_endpoint
+    fake_endpoint
         .endpoint()
-        .custom_addrs()
-        .into_iter()
-        .find(|addr| addr.id() == TRANSPORT_ID)
-        .unwrap();
-    let SocketAddr::V4(udp_addr) = *fake_endpoint.addr().ip_addrs().next().unwrap() else {
-        panic!("IPv4");
-    };
-    let false_hint = respond(
-        broker.address,
-        AdmissionScope::new(*c.status().anchor.root.as_bytes(), 0),
-        Candidate::<32> {
-            id: fake_endpoint.endpoint().id(),
-            route: route.data().try_into().unwrap(),
-            udp_addr,
-        },
-    )
-    .await
-    .unwrap();
-    let mut a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
-    configure(&a, broker.address);
-    configure(&c, broker.address);
-    let before = a.status();
-    let rejecting = async {
-        assert!(
-            fake_endpoint
-                .endpoint()
-                .accept()
-                .await
-                .unwrap()
-                .await
-                .is_err()
-        );
-    };
-    let (recovered, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(a.resume_network(Ipv4Addr::LOCALHOST), rejecting)
-    })
-    .await
-    .unwrap();
-    let mut recovered = recovered.unwrap();
-    assert!(matches!(recovered.status, RecoveryStatus::Waiting));
-    assert_eq!(a.status(), before);
-    false_hint.abort();
-    fake_endpoint.close().await;
-    fake.close().await;
-    let ce = c
-        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+        .set_alpns(vec![RECOVERY_REPLICA_ALPN.to_vec()]);
+    let a = start(a).await;
+    a.offer_contact(relay_hint(fake_endpoint.endpoint(), &url).await)
         .await
         .unwrap();
-    let serving = async {
-        let connection = accept_recovery(ce.endpoint()).await;
-        c.serve_network_recovery(&ce, &connection).await.unwrap();
+    let reject = async {
+        let incoming = fake_endpoint.endpoint().accept().await.unwrap();
+        assert!(incoming.accept_control().unwrap().await.is_err());
     };
-    let (status, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(a.recover_network(&mut recovered.resources), serving)
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(waiting(&a, 1), reject);
     })
     .await
     .unwrap();
-    assert!(matches!(status, RecoveryStatus::Ready(_)));
-    println!(
-        "UNKNOWN_RECOVERY_FALSE_HINT false_candidate=1 no_secret=1 saved_history=0 subsequent_legitimate_recovery=1"
-    );
-    recovered.resources.close().await;
-    ce.close().await;
+    assert_eq!(a.node_status(), before);
+    fake_endpoint.close().await;
+    fake.close().await;
+    let c = start(c).await;
+    a.offer_contact(recovery_hint(c.endpoint(), &url).await)
+        .await
+        .unwrap();
+    recovered(&a, c.endpoint().id()).await;
     a.close().await;
     c.close().await;
+    relay.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn disabling_lookup_does_not_reenable_discovery_via_signaling() {
-    let broker = RecoveryBroker::recording().await;
+async fn disabling_lookup_requires_an_explicit_contact_even_with_a_shared_relay() {
     let dir = tempfile::tempdir().unwrap();
-    let mut b = create_local_node(dir.path().join("b")).await;
-    let a = join(&mut b, &dir.path().join("a")).await;
-    a.close().await;
-    let c = join(&mut b, &dir.path().join("c")).await;
-    b.close().await;
-    let mut a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
-    configure(&a, broker.address);
-    configure(&c, broker.address);
-    let mut config = a.resource_configuration().unwrap();
+    let (a, c) = stale_pair(dir.path()).await;
+    let (relay, url, mut config) = spawn_local_relay_config(true).await;
     config.disabled_uses.insert(ResourceUse::Lookup);
-    a.save_resource_configuration(&config).unwrap();
-    let ce = c
-        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+    config.maintenance.contact_timeout_ms = 3_000;
+    configure(&[&a, &c], &config);
+    let a = start(a).await;
+    let c = start(c).await;
+    relay_hint(a.endpoint(), &url).await;
+    waiting(&a, 0).await;
+    let relay_only = relay_hint(c.endpoint(), &url).await;
+    a.offer_contact(relay_only).await.unwrap();
+    waiting(&a, 1).await;
+    a.offer_contact(recovery_hint(c.endpoint(), &url).await)
         .await
         .unwrap();
-    let recovered = a.resume_network(Ipv4Addr::LOCALHOST).await.unwrap();
-    assert!(matches!(recovered.status, RecoveryStatus::Waiting));
-    assert!(
-        broker
-            .publications()
-            .iter()
-            .all(|(_, bytes)| !bytes.starts_with(b"MDQ1"))
-    );
-    assert!(
-        recovered
-            .resources
-            .endpoint()
-            .custom_addrs()
-            .iter()
-            .any(|route| route.id() == miopunch_native_probe::mqtt_transport::TRANSPORT_ID)
-    );
-    println!("UNKNOWN_RECOVERY_CONSENT lookup_disabled=1 signaling_live=1 discovery_queries=0");
-    recovered.resources.close().await;
-    ce.close().await;
+    recovered(&a, c.endpoint().id()).await;
     a.close().await;
     c.close().await;
+    relay.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn missing_admission_material_cannot_start_network_history_recovery() {
-    let broker = RecoveryBroker::new().await;
     let dir = tempfile::tempdir().unwrap();
     let b = create_local_node(dir.path().join("b")).await;
-    let mut pending =
-        join_local_node(dir.path().join("pending"), b.manual_invitation().unwrap()).await;
-    configure(&pending, broker.address);
-    configure(&b, broker.address);
-    let be = b
-        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+    let pending_path = dir.path().join("pending");
+    let pending = join_local_node(&pending_path, b.manual_invitation().unwrap()).await;
+    let (relay, url, config) = spawn_local_relay_config(true).await;
+    configure(&[&pending, &b], &config);
+    let pending = start(pending).await;
+    let b = start(b).await;
+    pending
+        .offer_contact(relay_hint(b.endpoint(), &url).await)
         .await
         .unwrap();
-    let recovered = pending.resume_network(Ipv4Addr::LOCALHOST).await.unwrap();
-    assert!(matches!(recovered.status, RecoveryStatus::Waiting));
-    assert!(pending.management_history().await.unwrap().is_empty());
-    println!("UNKNOWN_RECOVERY_MATERIAL no_secret=1 no_history=1 waiting=1");
-    recovered.resources.close().await;
-    be.close().await;
+    waiting(&pending, 1).await;
     pending.close().await;
     b.close().await;
+    relay.shutdown().await.unwrap();
+    let pending = NativeNetwork::open(pending_path).await.unwrap();
+    assert!(pending.management_history().await.unwrap().is_empty());
+    pending.close().await;
 }
 
 #[tokio::test]
 async fn another_network_on_the_same_entry_is_never_a_recovery_source() {
-    let broker = RecoveryBroker::new().await;
     let dir = tempfile::tempdir().unwrap();
-    let mut a = create_local_node(dir.path().join("a")).await;
+    let a = create_local_node(dir.path().join("a")).await;
     let c = create_local_node(dir.path().join("c")).await;
-    configure(&a, broker.address);
-    configure(&c, broker.address);
-    let ce = c
-        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+    let before = a.status();
+    let (relay, url, config) = spawn_local_relay_config(true).await;
+    configure(&[&a, &c], &config);
+    let a = start(a).await;
+    let c = start(c).await;
+    a.offer_contact(relay_hint(c.endpoint(), &url).await)
         .await
         .unwrap();
-    let before = a.status();
-    let recovered = a.resume_network(Ipv4Addr::LOCALHOST).await.unwrap();
-    assert!(matches!(recovered.status, RecoveryStatus::Waiting));
-    assert_eq!(a.status(), before);
-    println!("UNKNOWN_RECOVERY_NETWORK wrong_network=1 source_accepted=0");
-    recovered.resources.close().await;
-    ce.close().await;
+    waiting(&a, 1).await;
+    assert_eq!(a.node_status(), before);
     a.close().await;
     c.close().await;
+    relay.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -845,7 +558,6 @@ async fn a_mismatched_saved_generation_does_not_fetch_current_member_history() {
         admission_proof::{AdmissionScope, AdmissionSecret},
         management_store::ManagementStore,
     };
-    let broker = RecoveryBroker::new().await;
     let dir = tempfile::tempdir().unwrap();
     let mut b = create_local_node(dir.path().join("b")).await;
     let a = join(&mut b, &dir.path().join("a")).await;
@@ -870,22 +582,20 @@ async fn a_mismatched_saved_generation_does_not_fetch_current_member_history() {
         .await
         .unwrap();
     store.close().await;
-    let mut a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
-    configure(&a, broker.address);
-    configure(&c, broker.address);
-    let ce = c
-        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+    let a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
+    let before = a.status();
+    let (relay, url, config) = spawn_local_relay_config(true).await;
+    configure(&[&a, &c], &config);
+    let a = start(a).await;
+    let c = start(c).await;
+    a.offer_contact(relay_hint(c.endpoint(), &url).await)
         .await
         .unwrap();
-    let before = a.status();
-    let recovered = a.resume_network(Ipv4Addr::LOCALHOST).await.unwrap();
-    assert!(matches!(recovered.status, RecoveryStatus::Waiting));
-    assert_eq!(a.status(), before);
-    println!("UNKNOWN_RECOVERY_GENERATION wrong_generation=1 source_accepted=0");
-    recovered.resources.close().await;
-    ce.close().await;
+    waiting(&a, 1).await;
+    assert_eq!(a.node_status(), before);
     a.close().await;
     c.close().await;
+    relay.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -896,7 +606,6 @@ async fn a_known_revoked_candidate_is_rejected_before_any_history_request() {
         group::{GroupAction, GroupMember},
     };
     use p2panda_core::{Hash, Header, SigningKey};
-    let broker = RecoveryBroker::recording().await;
     let dir = tempfile::tempdir().unwrap();
     let mut b = create_local_node(dir.path().join("b")).await;
     let mut a = join(&mut b, &dir.path().join("a")).await;
@@ -931,27 +640,31 @@ async fn a_known_revoked_candidate_is_rejected_before_any_history_request() {
         .encode();
     a.ingest_management_record(&removal, None).await.unwrap();
     b.close().await;
-    configure(&a, broker.address);
-    configure(&c, broker.address);
+    let (relay, url, config) = spawn_local_relay_config(true).await;
+    configure(&[&a, &c], &config);
     let ce = c
         .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
         .await
         .unwrap();
+    ce.endpoint()
+        .set_alpns(vec![RECOVERY_REPLICA_ALPN.to_vec()]);
     let before = a.status();
-    let recovered = a.resume_network(Ipv4Addr::LOCALHOST).await.unwrap();
-    assert!(matches!(recovered.status, RecoveryStatus::Waiting));
-    assert_eq!(a.status(), before);
-    let packets = broker.publications();
-    assert!(
-        packets.iter().any(|(_, bytes)| bytes.starts_with(b"MDR2")
-            && &bytes[20..52] == ce.endpoint().id().as_bytes())
-    );
-    assert!(packets.iter().all(|(_, bytes)| !bytes.starts_with(b"MIO1")));
-    println!(
-        "UNKNOWN_RECOVERY_REVOCATION advertised_candidate=1 known_removed=1 handshake_packets=0 history_requested=0"
-    );
-    recovered.resources.close().await;
-    ce.close().await;
+    let a = start(a).await;
+    a.offer_contact(relay_hint(ce.endpoint(), &url).await)
+        .await
+        .unwrap();
+    let no_connection = async {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), ce.endpoint().accept())
+                .await
+                .is_err(),
+            "a known revoked candidate must not receive a recovery handshake",
+        );
+    };
+    tokio::join!(waiting(&a, 1), no_connection);
+    assert_eq!(a.node_status(), before);
     a.close().await;
+    ce.close().await;
     c.close().await;
+    relay.shutdown().await.unwrap();
 }

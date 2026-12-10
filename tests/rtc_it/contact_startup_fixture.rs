@@ -1,27 +1,21 @@
-//! Controlled SDK startup through the actual NodeMaintenance and Router owner.
-//! These owned loopback cases do not qualify public facilities or RTC data.
-use miopunch_native_probe::control_protocol::AuthenticatedControl;
+//! Maintained contact uses the same restricted Router and admitted member session.
+
+use crate::{
+    common::{local_custom_resource_config, spawn_local_relay_config},
+    member_signaling_fixture::{admit_forwarder, contact, join, ForwardingMember},
+};
+use iroh::{EndpointAddr, EndpointId, RelayUrl};
 use miopunch_native_probe::{
-    admission_gate::{AdmissionGate, CONTROL_ALPN, ProtocolScope},
-    connection_coordinator::{AttemptContext, MEMBER_ALPN, SessionPurpose},
-    contact_listener::ContactListenerPhase,
-    manual_admission::ManualExchange,
-    mqtt_datagram::MqttFacility,
-    mqtt_transport::{MqttTransport, Traffic},
+    admission_gate::{AdmissionGate, ProtocolScope, CONTROL_ALPN},
+    connection_coordinator::{AttemptContext, SessionPurpose, MEMBER_ALPN},
     native_network::NativeNetwork,
     network_maintenance::{MaintainedNetwork, MaintenanceState},
-    resources::{Resource, ResourceUse},
 };
 use std::{
-    collections::BTreeSet,
     net::Ipv4Addr,
     sync::{Arc, Mutex},
     time::Duration,
 };
-#[path = "../support/member_contact_observation.rs"]
-pub(super) mod member_contact_observation;
-#[path = "../support/member_priority_broker.rs"]
-pub(super) mod member_priority_broker;
 
 #[derive(Debug)]
 struct Control {
@@ -80,98 +74,12 @@ impl iroh::protocol::ProtocolHandler for Echo {
     }
 }
 
-async fn admit(admin: &mut NativeNetwork, directory: &std::path::Path) -> NativeNetwork {
-    let mut peer = NativeNetwork::join(directory, admin.manual_invitation().unwrap())
-        .await
-        .unwrap();
-    // Both admission endpoints use the fixture's local-only resource configuration.
-    peer.save_resource_configuration(&admin.resource_configuration().unwrap())
-        .unwrap();
-    let loopback = || {
-        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-            .clear_ip_transports()
-            .bind_addr((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-    };
-    let server = admin
-        .bind_configured_endpoint_with(loopback())
-        .await
-        .unwrap();
-    let client = peer
-        .bind_configured_endpoint_with(loopback())
-        .await
-        .unwrap();
-    // Admission seeds the two identities before the maintained hosts start.
-    // Their configured endpoints are already bound, even before publishing addresses.
-    let socket = server
-        .endpoint()
-        .bound_sockets()
-        .into_iter()
-        .find(|addr| addr.is_ipv4())
-        .expect("bound IPv4 admission socket");
-    let target = iroh::EndpointAddr::new(server.endpoint().id())
-        .with_ip_addr((Ipv4Addr::LOCALHOST, socket.port()).into());
-    let server_coordinator = server.coordinator();
-    let client_coordinator = client.coordinator();
-    let deadline = n0_future::time::Instant::now() + Duration::from_secs(12);
-    let cancellation = tokio_util::sync::CancellationToken::new();
-    let (outgoing, incoming) = tokio::join!(
-        client_coordinator.connect_control(
-            target,
-            SessionPurpose::AdmissionRequest,
-            AttemptContext::new(deadline, cancellation.clone()),
-        ),
-        async {
-            let incoming = tokio::time::timeout_at(deadline, server.endpoint().accept())
-                .await
-                .expect("startup admission must reach the loopback server")
-                .unwrap();
-            server_coordinator
-                .accept_control(
-                    incoming,
-                    SessionPurpose::AdmissionRequest,
-                    AttemptContext::new(deadline, cancellation),
-                )
-                .await
-        }
-    );
-    let outgoing = outgoing.unwrap();
-    let incoming = incoming.unwrap();
-    let (request, served) = tokio::join!(
-        peer.request_manual_admission(&outgoing),
-        admin.serve_manual_admission(&incoming)
-    );
-    assert!(matches!(request.unwrap(), ManualExchange::AwaitingApproval));
-    served.unwrap();
-    let request = admin.manual_requests().await.unwrap().pop().unwrap();
-    admin.approve_manual_admission(&request).await.unwrap();
-    let receive = async {
-        let ManualExchange::Materials(material) =
-            peer.request_manual_admission(&outgoing).await.unwrap()
-        else {
-            panic!("approved materials required")
-        };
-        peer.complete_manual_admission(material).await.unwrap();
-    };
-    let (_, served) = tokio::join!(receive, admin.serve_manual_admission(&incoming));
-    served.unwrap();
-    outgoing.close(0u32.into(), b"owned admission ended");
-    incoming.close(0u32.into(), b"owned admission ended");
-    drop(outgoing);
-    drop(incoming);
-    client.close().await;
-    server.close().await;
-    peer
-}
-
 pub(super) struct StartupEndpoint {
     node: NativeNetwork,
-    contact: Arc<MqttTransport>,
-    reserved: tokio::net::UdpSocket,
-    expected: iroh::EndpointId,
-    control_facts: Arc<Mutex<serde_json::Value>>,
-    member_facts: Arc<Mutex<serde_json::Value>>,
-    control_closed: Arc<tokio::sync::Notify>,
+    transport: Arc<miopunch_native_probe::member_transport::MemberSignalingTransport>,
+    reserved: std::net::UdpSocket,
+    control: Control,
+    echo: Echo,
 }
 
 impl StartupEndpoint {
@@ -179,179 +87,131 @@ impl StartupEndpoint {
         self,
     ) -> (
         NativeNetwork,
-        Arc<MqttTransport>,
         impl FnOnce(iroh::endpoint::Builder) -> iroh::endpoint::Builder,
         impl FnOnce(iroh::protocol::RestrictedRouterBuilder) -> iroh::protocol::RestrictedRouterBuilder,
     ) {
         let Self {
             node,
-            contact,
+            transport,
             reserved,
-            expected,
-            control_facts,
-            member_facts,
-            control_closed,
+            control,
+            echo,
         } = self;
-        let gate = node.admission_gate();
         let bind = reserved.local_addr().unwrap();
         let configure = move |builder: iroh::endpoint::Builder| {
             drop(reserved);
-            builder.clear_ip_transports().bind_addr(bind).unwrap()
+            builder
+                .clear_ip_transports()
+                .bind_addr(bind)
+                .unwrap()
+                .add_custom_transport(transport)
         };
         let routes = move |router: iroh::protocol::RestrictedRouterBuilder| {
             router
-                .accept_control(
-                    CONTROL_ALPN,
-                    Control {
-                        gate: gate.clone(),
-                        expected,
-                        observed: control_facts,
-                        closed: control_closed,
-                    },
-                )
-                .accept(
-                    MEMBER_ALPN,
-                    Echo {
-                        gate,
-                        expected,
-                        observed: member_facts,
-                    },
-                )
+                .accept_control(CONTROL_ALPN, control)
+                .accept(MEMBER_ALPN, echo)
         };
-        (node, contact, configure, routes)
+        (node, configure, routes)
     }
 }
 
-pub(super) async fn startup_story(
-    with_rtc: bool,
-    disable_contact: bool,
-    maintain: impl AsyncFn(StartupEndpoint) -> MaintainedNetwork,
-) {
-    tokio::time::timeout(
-        Duration::from_secs(60),
-        run_startup_story(with_rtc, disable_contact, maintain),
-    )
-    .await
-    .expect("local maintained-contact story must finish, including shutdown");
-}
-
-async fn run_startup_story(
-    with_rtc: bool,
-    disable_contact: bool,
-    maintain: impl AsyncFn(StartupEndpoint) -> MaintainedNetwork,
-) {
-    let directory = tempfile::tempdir().unwrap();
-    let broker =
-        member_priority_broker::Broker::new(member_contact_observation::Events::default()).await;
-    let mut receiver = NativeNetwork::create(directory.path().join("receiver"))
+pub(super) async fn startup_story(maintain: impl AsyncFn(StartupEndpoint) -> MaintainedNetwork) {
+    tokio::time::timeout(Duration::from_secs(30), run_startup_story(maintain))
         .await
+        .expect("maintained contact and shutdown share the fixture deadline");
+}
+
+async fn run_startup_story(maintain: impl AsyncFn(StartupEndpoint) -> MaintainedNetwork) {
+    let directory = tempfile::tempdir().unwrap();
+    let receiver_path = directory.path().join("receiver");
+    let caller_path = directory.path().join("caller");
+    let mut receiver = NativeNetwork::create(&receiver_path).await.unwrap();
+    receiver
+        .save_resource_configuration(&local_custom_resource_config(vec![], true))
         .unwrap();
-    let mut config = crate::common::local_custom_resource_config(vec![], true);
-    receiver.save_resource_configuration(&config).unwrap();
-    let caller = admit(&mut receiver, &directory.path().join("caller")).await;
-    config.replacement = Some(vec![Resource {
-        url: format!("mqtt://{}/", broker.address),
-        uses: BTreeSet::from([ResourceUse::Signaling]),
-        limitation: "owned maintained startup fixture; no public qualification".into(),
-    }]);
-    let facility = MqttFacility::new(
-        "owned-live-disable".into(),
-        format!("mqtt://{}/", broker.address),
-        "wss://127.0.0.1:443/owned-live-disable".into(),
+    let mut caller = join(&mut receiver, &caller_path).await;
+    let hub = admit_forwarder(
+        &mut receiver,
+        &mut caller,
+        &directory.path().join("forwarder"),
     )
-    .unwrap();
-    if disable_contact {
-        config.mqtt_facilities = vec![facility.clone()];
-    }
+    .await;
+    let mut forwarding = ForwardingMember::new(hub).await;
+    let (relay, url, mut config) = spawn_local_relay_config(true).await;
+    config
+        .disabled_uses
+        .remove(&miopunch_native_probe::resources::ResourceUse::Signaling);
     for node in [&receiver, &caller] {
         node.save_resource_configuration(&config).unwrap();
     }
     let receiver_id = receiver.status().node_id;
     let caller_id = caller.status().node_id;
-    receiver.close().await;
-    caller.close().await;
-    let receiver = NativeNetwork::open(directory.path().join("receiver"))
-        .await
-        .unwrap();
-    let caller = NativeNetwork::open(directory.path().join("caller"))
-        .await
-        .unwrap();
+    tokio::join!(receiver.close(), caller.close());
+
+    let receiver = NativeNetwork::open(&receiver_path).await.unwrap();
+    let caller = NativeNetwork::open(&caller_path).await.unwrap();
     assert_eq!(receiver.status().node_id, receiver_id);
     assert_eq!(caller.status().node_id, caller_id);
+    let receiver_gate = receiver.admission_gate();
     let caller_gate = caller.admission_gate();
-    let contact = || {
-        Arc::new(if disable_contact {
-            MqttTransport::from_facility(&facility, &[], Arc::new(Traffic::default()), None)
-                .unwrap()
-        } else {
-            MqttTransport::new(broker.address, Arc::new(Traffic::default()))
-        })
-    };
-    let receiver_contact = contact();
-    let caller_contact = contact();
+    let (rt, ct) = (forwarding.carrier(&receiver), forwarding.carrier(&caller));
+    let (receiver_outer, caller_outer) = tokio::join!(
+        receiver.bind_endpoint(Ipv4Addr::LOCALHOST),
+        caller.bind_endpoint(Ipv4Addr::LOCALHOST),
+    );
     let control_facts = Arc::new(Mutex::new(serde_json::Value::Null));
     let member_facts = Arc::new(Mutex::new(serde_json::Value::Null));
     let control_closed = Arc::new(tokio::sync::Notify::new());
     let start = async |fixture: StartupEndpoint| {
-        let bind = fixture.reserved.local_addr().unwrap();
+        let bound = fixture.reserved.local_addr().unwrap();
         let node = maintain(fixture).await;
-        assert!(
-            node.addr().ip_addrs().any(|value| *value == bind),
-            "actual configured socket must belong to the maintained endpoint"
-        );
-        node
+        assert!(node.endpoint().bound_sockets().contains(&bound));
+        (node, bound)
     };
-    let receiver = start(StartupEndpoint {
+    let (receiver, receiver_bind) = start(StartupEndpoint {
         node: receiver,
-        contact: receiver_contact.clone(),
-        reserved: tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap(),
-        expected: iroh::EndpointId::from_bytes(caller_id.as_bytes()).unwrap(),
-        control_facts: control_facts.clone(),
-        member_facts: member_facts.clone(),
-        control_closed: control_closed.clone(),
+        transport: rt.clone(),
+        reserved: std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+        control: Control {
+            gate: receiver_gate.clone(),
+            expected: EndpointId::from_bytes(caller_id.as_bytes()).unwrap(),
+            observed: control_facts.clone(),
+            closed: control_closed.clone(),
+        },
+        echo: Echo {
+            gate: receiver_gate,
+            expected: EndpointId::from_bytes(caller_id.as_bytes()).unwrap(),
+            observed: member_facts.clone(),
+        },
     })
     .await;
-    let caller = start(StartupEndpoint {
+    let (caller, caller_bind) = start(StartupEndpoint {
         node: caller,
-        contact: caller_contact.clone(),
-        reserved: tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap(),
-        expected: receiver.endpoint().id(),
-        control_facts: Arc::default(),
-        member_facts: Arc::default(),
-        control_closed: Arc::new(tokio::sync::Notify::new()),
+        transport: ct.clone(),
+        reserved: std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+        control: Control {
+            gate: caller_gate.clone(),
+            expected: receiver.endpoint().id(),
+            observed: Arc::default(),
+            closed: Arc::default(),
+        },
+        echo: Echo {
+            gate: caller_gate.clone(),
+            expected: receiver.endpoint().id(),
+            observed: Arc::default(),
+        },
     })
     .await;
-    for node in [&receiver, &caller] {
-        let status = node.maintenance_status().contact_listener.unwrap();
-        assert_eq!(status.phase, ContactListenerPhase::Ready);
-        assert!(status.generation > 0 && status.ready_routes > 0);
-        let observed = node.contact_listener_traffic().unwrap();
-        assert_eq!(observed["driver_active"], 1);
-        assert_eq!(observed["protocol"]["connack"], 0);
-        assert_eq!(observed["protocol"]["suback_codes"], serde_json::json!([0]));
-    }
-    let receiver_ready = receiver.maintenance_status().contact_listener.unwrap();
-    let route = receiver
+    forwarding
+        .attach_endpoint(receiver_outer.unwrap(), &rt)
+        .await;
+    forwarding.attach_endpoint(caller_outer.unwrap(), &ct).await;
+
+    let control = caller
         .endpoint()
-        .custom_addrs()
-        .into_iter()
-        .find(|route| route.id() == miopunch_native_probe::mqtt_transport::TRANSPORT_ID)
+        .connect_control(contact(&rt, receiver.endpoint().id()), CONTROL_ALPN)
+        .await
         .unwrap();
-    let control = tokio::time::timeout(
-        Duration::from_secs(3),
-        caller.endpoint().connect_control(
-            iroh::EndpointAddr::new(receiver.endpoint().id())
-                .with_addrs([iroh::TransportAddr::Custom(route)]),
-            CONTROL_ALPN,
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
     assert!(caller_gate.allows(&control, ProtocolScope::Bootstrap));
     assert!(!caller_gate.allows(&control, ProtocolScope::Member));
     let exchange = control.open_control_exchange().await.unwrap();
@@ -361,37 +221,43 @@ async fn run_startup_story(
     drop(exchange);
     control.close(0u32.into(), b"owned restricted control ended");
     drop(control);
-    tokio::time::timeout(Duration::from_secs(1), control_closed.notified())
-        .await
-        .unwrap();
+    control_closed.notified().await;
     assert_eq!(
         *control_facts.lock().unwrap(),
         serde_json::json!({"identityMatched":true,"bootstrapGate":true,"ordinaryMemberGate":false})
     );
+
+    tokio::join!(receiver.endpoint().online(), caller.endpoint().online());
+    let relay_url: RelayUrl = url.parse().unwrap();
+    let target = EndpointAddr::new(receiver.endpoint().id()).with_relay_url(relay_url);
     let caller_activity = caller.business_activity();
     let receiver_activity = receiver.business_activity();
-    let coordinator = caller.coordinator();
     let cancel = tokio_util::sync::CancellationToken::new();
-    let deadline = n0_future::time::Instant::now() + Duration::from_secs(12);
-    let started = tokio::time::Instant::now();
-    let member = coordinator
+    let member = caller
+        .coordinator()
         .connect(
-            receiver.addr(),
+            target.clone(),
             SessionPurpose::MemberBusiness,
-            AttemptContext::new(deadline, cancel.clone()),
+            AttemptContext::new(
+                n0_future::time::Instant::now() + Duration::from_secs(10),
+                cancel.clone(),
+            ),
         )
         .await
         .unwrap();
-    drop(coordinator);
-    let caller_ms = started.elapsed().as_millis();
     assert_eq!(member.remote_id(), receiver.endpoint().id());
     assert!(caller_gate.allows(&member, ProtocolScope::Member));
-    let (mut send, mut recv) = member.open_bi().await.unwrap();
-    send.write_all(b"PING").await.unwrap();
-    send.finish().unwrap();
-    assert_eq!(recv.read_to_end(64).await.unwrap(), b"PONG");
-    drop(send);
-    drop(recv);
+    assert!(member
+        .paths()
+        .iter()
+        .any(|path| path.is_selected() && path.is_relay()));
+    let ping = async || {
+        let (mut send, mut recv) = member.open_bi().await.unwrap();
+        send.write_all(b"PING").await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(recv.read_to_end(64).await.unwrap(), b"PONG");
+    };
+    ping().await;
     assert_eq!(
         *member_facts.lock().unwrap(),
         serde_json::json!({"identityMatched":true,"memberGate":true,"strictV1":true})
@@ -401,212 +267,45 @@ async fn run_startup_story(
         caller.maintenance_status().state,
         MaintenanceState::BusinessPriority
     );
-    let mut disable_facts = serde_json::Value::Null;
-    if disable_contact {
-        let stable = member.stable_id();
-        let mut original_binding = [0; 32];
+
+    let stable = member.stable_id();
+    let binding = || {
+        let mut bytes = [0; 32];
         member
-            .export_keying_material(
-                &mut original_binding,
-                b"miopunch/test/disable-continuity/1",
-                &[],
-            )
+            .export_keying_material(&mut bytes, b"miopunch/test/signaling-retirement", &[])
             .unwrap();
-        let before = receiver.contact_listener_traffic().unwrap();
-        // Corrupt only the saved facility mapping to ensure the running carrier
-        // cannot borrow permission from a native URL with a different WSS entry.
-        let saved_path = directory.path().join("receiver/resources.json");
-        let mut mismatched = config.clone();
-        mismatched.mqtt_facilities[0].wss_url = "wss://127.0.0.1:443/other".into();
-        std::fs::write(&saved_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
-        assert!(receiver.disable_contact_signaling().await.is_err());
-        assert_eq!(
-            receiver
-                .maintenance_status()
-                .contact_listener
-                .unwrap()
-                .phase,
-            ContactListenerPhase::Ready
-        );
-        assert_eq!(
-            receiver.contact_listener_traffic().unwrap()["driver_active"],
-            1
-        );
-        assert_eq!(
-            serde_json::from_slice::<miopunch_native_probe::resources::ResourceConfig>(
-                &std::fs::read(&saved_path).unwrap(),
-            )
-            .unwrap(),
-            mismatched
-        );
-        std::fs::write(&saved_path, serde_json::to_vec(&config).unwrap()).unwrap();
-        let disabled_at = tokio::time::Instant::now();
-        receiver.disable_contact_signaling().await.unwrap();
-        let disabled_ms = disabled_at.elapsed().as_millis();
-        let stopped = receiver.maintenance_status().contact_listener.unwrap();
-        assert_eq!(stopped.phase, ContactListenerPhase::Stopped);
-        assert_eq!(stopped.ready_routes, 0);
-        assert_eq!(stopped.generation, receiver_ready.generation);
-        assert!(
-            !receiver
-                .endpoint()
-                .custom_addrs()
-                .iter()
-                .any(|route| { route.id() == miopunch_native_probe::mqtt_transport::TRANSPORT_ID })
-        );
-        let after = receiver.contact_listener_traffic().unwrap();
-        assert_eq!(after["driver_active"], 0);
-        assert_eq!(after["queued_packets"], 0);
-        // A second completed owner command is a FIFO barrier after the network
-        // events, rather than an arbitrary delay or a private listener call.
-        receiver.network_changed().await.unwrap();
-        receiver.network_changed().await.unwrap();
-        receiver.disable_contact_signaling().await.unwrap();
-        let settled = receiver.maintenance_status().contact_listener.unwrap();
-        assert_eq!(settled.phase, ContactListenerPhase::Stopped);
-        assert_eq!(settled.starts, stopped.starts);
-        assert_eq!(settled.ready_routes, 0);
-        assert!(
-            !receiver
-                .endpoint()
-                .custom_addrs()
-                .iter()
-                .any(|route| { route.id() == miopunch_native_probe::mqtt_transport::TRANSPORT_ID })
-        );
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while broker.active.load(std::sync::atomic::Ordering::SeqCst) != 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        // Retain the original admitted M and its real exporter. Signaling-only
-        // retirement must leave its independently permitted native data usable.
-        let (mut send, mut recv) = member.open_bi().await.unwrap();
-        send.write_all(b"PING").await.unwrap();
-        send.finish().unwrap();
-        let after_disable_pong = recv.read_to_end(64).await.unwrap() == b"PONG";
-        assert!(after_disable_pong);
-        let mut current_binding = [0; 32];
-        member
-            .export_keying_material(
-                &mut current_binding,
-                b"miopunch/test/disable-continuity/1",
-                &[],
-            )
-            .unwrap();
-        assert_eq!(member.stable_id(), stable);
-        assert_eq!(current_binding, original_binding);
-        assert!(caller_gate.allows(&member, ProtocolScope::Member));
-        config
-            .disabled
-            .insert((facility.native_url.clone(), ResourceUse::Signaling));
-        config
-            .disabled
-            .insert((facility.wss_url.clone(), ResourceUse::Signaling));
-        disable_facts = serde_json::json!({
-            "before":before,"after":after,"stopped":stopped,"afterNetworkEvents":settled,
-            "completedMs":disabled_ms,"remainingBrokerSockets":broker.active.load(std::sync::atomic::Ordering::SeqCst),
-            "sameM":member.stable_id()==stable,"bindingMatched":current_binding==original_binding,
-            "memberGate":caller_gate.allows(&member, ProtocolScope::Member),"sameMPong":after_disable_pong,
-        });
-    }
-    let bound = [
-        *receiver.addr().ip_addrs().next().unwrap(),
-        *caller.addr().ip_addrs().next().unwrap(),
-    ];
-    let receiver_updates = receiver.watch_maintenance();
-    let caller_updates = caller.watch_maintenance();
-    member.close(0u32.into(), b"owned maintained story ended");
-    drop(member);
+        bytes
+    };
+    let before = binding();
+    forwarding.retire().await;
+    assert!(rt.address().is_err() && ct.address().is_err());
+    ping().await;
+    assert_eq!((member.stable_id(), binding()), (stable, before));
+
+    caller.offer_contact(target).await.unwrap();
     drop(caller_activity);
-    drop(receiver_activity);
-    let cleanup = tokio::time::Instant::now();
-    caller.close().await;
-    receiver.close().await;
-    for updates in [&receiver_updates, &caller_updates] {
-        assert_eq!(updates.borrow().state, MaintenanceState::Stopped);
-        let status = updates.borrow().contact_listener.clone().unwrap();
-        assert_eq!(status.phase, ContactListenerPhase::Stopped);
-        assert_eq!(status.ready_routes, 0);
-    }
-    for contact in [&receiver_contact, &caller_contact] {
-        contact.wait_driver_closed().await.unwrap();
-        assert_eq!(contact.traffic().snapshot()["driver_active"], 0);
-        assert_eq!(contact.traffic().snapshot()["queued_packets"], 0);
-    }
-    let immediate: Vec<_> = bound
-        .iter()
-        .map(|addr| std::net::UdpSocket::bind(addr).is_ok())
-        .collect();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let late: Vec<_> = bound
-        .iter()
-        .map(|addr| std::net::UdpSocket::bind(addr).is_ok())
-        .collect();
-    assert!(immediate.iter().chain(&late).all(|value| *value));
-    let mqtt = broker.retired().await;
-    assert_eq!(mqtt["lateActiveSockets"], 0);
-    assert_eq!(mqtt["lateSubscriptions"], 0);
-    let receiver_reopened = NativeNetwork::open(directory.path().join("receiver"))
+    let mut updates = caller.watch_maintenance();
+    updates
+        .wait_for(|status| !status.neighbors.is_empty())
         .await
         .unwrap();
-    assert_eq!(receiver_reopened.status().node_id, receiver_id);
-    assert_eq!(receiver_reopened.resource_configuration().unwrap(), config);
-    if disable_contact {
-        let reopened = receiver_reopened
-            .maintain_network(Ipv4Addr::LOCALHOST)
-            .await
-            .unwrap();
-        assert!(reopened.maintenance_status().contact_listener.is_none());
-        assert!(
-            reopened
-                .endpoint()
-                .custom_addrs()
-                .iter()
-                .all(|route| { route.id() != miopunch_native_probe::mqtt_transport::TRANSPORT_ID })
-        );
-        assert!(reopened.disable_contact_signaling().await.is_err());
-        reopened.close().await;
-        let fresh_traffic = Arc::new(Traffic::default());
-        let fresh_contact = Arc::new(
-            MqttTransport::from_facility(&facility, &[], fresh_traffic.clone(), None).unwrap(),
-        );
-        let reopened = NativeNetwork::open(directory.path().join("receiver"))
-            .await
-            .unwrap();
-        assert!(
-            reopened
-                .maintain_network_with_contact(
-                    Ipv4Addr::LOCALHOST,
-                    fresh_contact,
-                    |builder| builder,
-                    |router| router,
-                )
-                .await
-                .is_err()
-        );
-        assert_eq!(fresh_traffic.snapshot()["generation"], 0);
-        assert_eq!(fresh_traffic.snapshot()["driver_active"], 0);
-        assert_eq!(fresh_traffic.snapshot()["queued_packets"], 0);
-        let no_sockets = broker.retired().await;
-        assert_eq!(no_sockets["lateActiveSockets"], 0);
-        assert_eq!(no_sockets["lateSubscriptions"], 0);
-        disable_facts["reopenedExplicitTraffic"] = fresh_traffic.snapshot();
-        disable_facts["reopenedBrokerRetirement"] = no_sockets;
-    } else {
-        receiver_reopened.close().await;
+    let receiver_updates = receiver.watch_maintenance();
+    member.close(0u32.into(), b"owned maintained story ended");
+    // Closing a QUIC connection does not drop its transport references.
+    drop(member);
+    drop(receiver_activity);
+    tokio::join!(caller.close(), receiver.close());
+    for updates in [&updates, &receiver_updates] {
+        assert_eq!(updates.borrow().state, MaintenanceState::Stopped);
     }
-    println!(
-        "MAINTAINED_STARTUP_RECEIPT {}",
-        serde_json::json!({
-            "actualNodeMaintenanceOwner":true,"sameConfiguredRouter":true,"independentSavedReopenedMembers":2,
-            "canonicalContactObserver":true,"receiverListener":receiver_ready,"controlFacts":*control_facts.lock().unwrap(),
-            "memberFacts":*member_facts.lock().unwrap(),"ordinaryHandle":true,"streamMatched":true,"callerMs":caller_ms,
-            "savedPolicyUnchanged":!disable_contact,"liveDisable":disable_facts,"foregroundBudgetProjection":false,"optionalRtcInstalled":with_rtc,"rtcDataQualified":false,
-            "cleanupMs":cleanup.elapsed().as_millis(),"udpImmediateEmpty":immediate,"udpLate100MsEmpty":late,
-            "mqttRetirement":mqtt,"listenerStopped":true,"driverActive":0,"queuedPackets":0,
-        })
-    );
-    broker.close().await;
+    for bound in [receiver_bind, caller_bind] {
+        assert!(std::net::UdpSocket::bind(bound).is_ok());
+    }
+    forwarding.close().await;
+    relay.shutdown().await.unwrap();
+
+    let receiver = NativeNetwork::open(receiver_path).await.unwrap();
+    assert_eq!(receiver.status().node_id, receiver_id);
+    assert_eq!(receiver.resource_configuration().unwrap(), config);
+    receiver.close().await;
 }

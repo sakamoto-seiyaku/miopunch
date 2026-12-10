@@ -24,7 +24,7 @@ use crate::{
     },
     clipboard_files::SelectionRoots,
     desktop_input::Point,
-    desktop_stream_experiment::CtrlAltDelOutcome,
+    desktop_stream::CtrlAltDelOutcome,
     manual_admission::AdmissionStage,
     native_client::{ClientError, NativeClient},
     native_desktop_input::{

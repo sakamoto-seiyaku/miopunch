@@ -2452,7 +2452,6 @@ mod unified_path_selection_tests {
     use crate::transport_ids::{
         MEMBER_DATA_TRANSPORT_ID, MEMBER_SIGNALING_TRANSPORT_ID, TCP_DATA_TRANSPORT_ID, tcp_address,
     };
-    use crate::{irc_datagram as irc_transport, mqtt_datagram as mqtt_transport};
 
     use iroh::endpoint::transports::FourTuple;
     use std::time::Duration;
@@ -2563,13 +2562,8 @@ mod unified_path_selection_tests {
 
     #[test]
     fn signaling_unknown_and_uninstalled_rtc_receive_no_carrier_bias() {
-        // Real signaling carrier IDs remain absent from the installed DATA classes.
-        for signal in [
-            MEMBER_SIGNALING_TRANSPORT_ID,
-            mqtt_transport::TRANSPORT_ID,
-            irc_transport::TRANSPORT_ID,
-            UNKNOWN,
-        ] {
+        // The member signaling carrier remains absent from the installed DATA classes.
+        for signal in [MEMBER_SIGNALING_TRANSPORT_ID, UNKNOWN] {
             let path = custom(signal);
             assert!(
                 !score(&path, 1, PathPreference::PreferDirect).should_replace(Some(score(
@@ -2670,21 +2664,15 @@ mod unified_path_selection_tests {
                 score(&installed, &rtc, 1, PathPreference::PreferRelay)
             ))
         );
-        for signal in [
-            MEMBER_SIGNALING_TRANSPORT_ID,
-            mqtt_transport::TRANSPORT_ID,
-            irc_transport::TRANSPORT_ID,
-        ] {
-            assert!(
-                !score(
-                    &installed,
-                    &custom(signal),
-                    90,
-                    PathPreference::PreferDirect
-                )
-                .should_replace(Some(current))
-            );
-        }
+        assert!(
+            !score(
+                &installed,
+                &custom(MEMBER_SIGNALING_TRANSPORT_ID),
+                90,
+                PathPreference::PreferDirect
+            )
+            .should_replace(Some(current))
+        );
         let quality = score(&installed, &relay(), 20, PathPreference::Quality);
         assert!(
             !score(&installed, &rtc, 16, PathPreference::Quality).should_replace(Some(quality))

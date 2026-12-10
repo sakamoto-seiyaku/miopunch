@@ -62,12 +62,20 @@ struct Registry {
     #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
     resource_withdrawal: Mutex<Option<Arc<ResourceWithdrawal>>>,
     active_pumps: AtomicUsize,
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     control_fixture: Mutex<Option<Arc<crate::rtc_invalidation_fixture::ControlFixture>>>,
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     actual_dequeue_fixture:
         Mutex<Option<Arc<crate::rtc_actual_dequeue_fixture::ActualDequeueBarrier>>>,
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     ready_input_fixture:
         Mutex<Option<Arc<crate::rtc_invalidation_fixture::CommonReadyInputFixture>>>,
 }
@@ -102,7 +110,11 @@ impl Registry {
             self.retired.store(true, Ordering::Release);
             routes.values().cloned().collect()
         };
-        #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+        #[cfg(all(
+            feature = "rtc-probe",
+            any(test, feature = "miopunch-test-hooks"),
+            not(target_arch = "wasm32")
+        ))]
         if let Some(fixture) = self.ready_input_fixture.lock().unwrap().take() {
             fixture.release();
         }
@@ -116,6 +128,11 @@ impl Registry {
 struct Route {
     registry: Weak<Registry>,
     original: iroh::endpoint::WeakControlConnection,
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     original_peer: iroh_base::EndpointId,
     connection_id: usize,
     local: CustomAddr,
@@ -124,7 +141,11 @@ struct Route {
     /// A weak diagnostic handle for this route's exact RTC association. It
     /// never keeps the peer connection alive or owns its cleanup.
     peer_connection: Mutex<Option<Weak<dyn webrtc::peer_connection::PeerConnection>>>,
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pump_observation: Mutex<Option<Arc<dyn Fn() -> serde_json::Value + Send + Sync>>>,
     current: Box<dyn Fn() -> bool + Send + Sync>,
     ready: AtomicBool,
@@ -230,7 +251,11 @@ impl Route {
         self.qualified.store(false, Ordering::Release);
         #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
         self.peer_connection.lock().unwrap().take();
-        #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+        #[cfg(all(
+            feature = "rtc-probe",
+            any(test, feature = "miopunch-test-hooks"),
+            not(target_arch = "wasm32")
+        ))]
         {
             let observer = self.pump_observation.lock().unwrap().take();
             drop(observer);
@@ -280,11 +305,19 @@ impl RtcTransport {
             #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
             resource_withdrawal: Mutex::new(None),
             active_pumps: AtomicUsize::new(0),
-            #[cfg(feature = "rtc-probe")]
+            #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
             control_fixture: Mutex::new(None),
-            #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                feature = "rtc-probe",
+                any(test, feature = "miopunch-test-hooks"),
+                not(target_arch = "wasm32")
+            ))]
             actual_dequeue_fixture: Mutex::new(None),
-            #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                feature = "rtc-probe",
+                any(test, feature = "miopunch-test-hooks"),
+                not(target_arch = "wasm32")
+            ))]
             ready_input_fixture: Mutex::new(None),
         })))
     }
@@ -293,7 +326,11 @@ impl RtcTransport {
     }
     /// Native fixture only: delay completion of one actual, matching protected
     /// Common Ready read for this M. No candidate or carrier bytes are created.
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pub fn arm_common_ready_input_fixture(&self, original: usize) -> io::Result<()> {
         if self.0.retired.load(Ordering::Acquire) || !self.resource_allowed() {
             return Err(invalid("RTC fixture transport unavailable"));
@@ -310,26 +347,42 @@ impl RtcTransport {
         ));
         Ok(())
     }
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pub fn common_ready_input_fixture_snapshot(&self) -> Option<serde_json::Value> {
         let fixture = self.0.ready_input_fixture.lock().unwrap().clone();
         fixture.and_then(|fixture| fixture.snapshot())
     }
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pub fn release_common_ready_input_fixture(&self) {
         let fixture = self.0.ready_input_fixture.lock().unwrap().clone();
         if let Some(fixture) = fixture {
             fixture.release();
         }
     }
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pub fn clear_common_ready_input_fixture(&self) {
         let fixture = self.0.ready_input_fixture.lock().unwrap().take();
         if let Some(fixture) = fixture {
             fixture.release();
         }
     }
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pub async fn after_actual_common_ready_input_fixture(
         &self,
         original: usize,
@@ -396,13 +449,22 @@ impl RtcTransport {
         let route = Arc::new(Route {
             registry: Arc::downgrade(&self.0),
             original: connection.revocation_handle(),
+            #[cfg(all(
+                feature = "rtc-probe",
+                any(test, feature = "miopunch-test-hooks"),
+                not(target_arch = "wasm32")
+            ))]
             original_peer: connection.remote_id(),
             connection_id: connection.stable_id(),
             local: CustomAddr::from_parts(TRANSPORT_ID, &rand::random::<[u8; 16]>()),
             remote: Mutex::new(None),
             #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
             peer_connection: Mutex::new(None),
-            #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                feature = "rtc-probe",
+                any(test, feature = "miopunch-test-hooks"),
+                not(target_arch = "wasm32")
+            ))]
             pump_observation: Mutex::new(None),
             current: Box::new(current),
             ready: AtomicBool::new(false),
@@ -513,7 +575,11 @@ impl RtcTransport {
     /// Arm only this actual selected, qualified original-M RTC route. The
     /// matcher must read bounded PRIVATE actual encoder diagnostics only;
     /// never capture a strong M/PC/lease/transport or guess ciphertext class.
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pub fn arm_actual_dequeue_fixture(
         &self,
         original: &Connection,
@@ -591,13 +657,21 @@ impl RtcTransport {
         Ok(())
     }
 
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pub fn actual_dequeue_fixture_snapshot(&self) -> Option<serde_json::Value> {
         let fixture = self.0.actual_dequeue_fixture.lock().unwrap().clone()?;
         Some(fixture.snapshot())
     }
 
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pub fn release_actual_dequeue_fixture(&self) -> io::Result<()> {
         let fixture = self
             .0
@@ -614,7 +688,11 @@ impl RtcTransport {
 
     /// Signal scheduler release outside locks; keep waiting-state diagnostics
     /// until actual wait Drop is observed. Cleanup neither revives nor sends.
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pub fn clear_actual_dequeue_fixture(&self) -> io::Result<Option<serde_json::Value>> {
         let fixture = self.0.actual_dequeue_fixture.lock().unwrap().clone();
         let Some(fixture) = fixture else {
@@ -641,7 +719,7 @@ impl RtcTransport {
     }
 
     /// Optional one-shot hold for this owned test transport, not runtime policy.
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     pub fn arm_control_fixture(
         &self,
         stage: crate::rtc_invalidation_fixture::ControlCheckpointStage,
@@ -651,7 +729,7 @@ impl RtcTransport {
 
     /// Owned cleanup scheduling fault; the actual PC closes after explicit
     /// release or the original setup deadline. Existing QUIC IO retires first.
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     pub fn arm_control_fixture_with_cleanup_hold(
         &self,
         stage: crate::rtc_invalidation_fixture::ControlCheckpointStage,
@@ -659,7 +737,7 @@ impl RtcTransport {
         self.arm_control_fixture_inner(stage, true)
     }
 
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     fn arm_control_fixture_inner(
         &self,
         stage: crate::rtc_invalidation_fixture::ControlCheckpointStage,
@@ -678,7 +756,7 @@ impl RtcTransport {
         Ok(())
     }
 
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     pub fn control_fixture_snapshot(&self) -> Option<serde_json::Value> {
         let fixture = self.0.control_fixture.lock().unwrap().clone()?;
         let mut snapshot = fixture.snapshot()?;
@@ -686,7 +764,7 @@ impl RtcTransport {
         Some(snapshot)
     }
 
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     pub fn published_routes_fixture(&self) -> Vec<String> {
         self.0
             .addresses
@@ -698,7 +776,11 @@ impl RtcTransport {
 
     /// Read-only owned Native pump facts. Callback cloning and invocation are
     /// separated from route/registry locks; raw route IDs stay private.
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pub fn pump_observations_fixture(&self) -> Vec<serde_json::Value> {
         let routes: Vec<_> = self.0.routes.lock().unwrap().values().cloned().collect();
         let mut values = Vec::new();
@@ -722,7 +804,7 @@ impl RtcTransport {
         values
     }
 
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     pub fn release_control_fixture(&self, attempt: &str) -> io::Result<()> {
         let fixture = self
             .0
@@ -734,14 +816,14 @@ impl RtcTransport {
         fixture.release(attempt)
     }
 
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     pub fn clear_control_fixture(&self) {
         if let Some(fixture) = self.0.control_fixture.lock().unwrap().take() {
             fixture.clear();
         }
     }
 
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     pub async fn before_pc_close_fixture(
         &self,
         original: usize,
@@ -753,7 +835,7 @@ impl RtcTransport {
         }
     }
 
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     pub fn release_cleanup_fixture(&self, attempt: &str) -> io::Result<()> {
         let fixture = self
             .0
@@ -765,7 +847,7 @@ impl RtcTransport {
         fixture.release_cleanup(attempt)
     }
 
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     pub fn holds_cleanup_fixture(&self) -> bool {
         self.0
             .control_fixture
@@ -775,7 +857,7 @@ impl RtcTransport {
             .is_some_and(|fixture| fixture.holds_cleanup())
     }
 
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     pub fn record_cleanup_details_fixture(&self, original: usize, details: serde_json::Value) {
         let fixture = self.0.control_fixture.lock().unwrap().clone();
         if let Some(fixture) = fixture {
@@ -783,7 +865,7 @@ impl RtcTransport {
         }
     }
 
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     pub async fn control_fixture_checkpoint(
         &self,
         stage: crate::rtc_invalidation_fixture::ControlCheckpointStage,
@@ -908,7 +990,11 @@ impl RtcRouteLease {
     }
     /// Attach one read-only Native production-pump diagnostic. The callback
     /// must capture only pump statistics, never a strong M/PC/transport/lease.
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pub fn attach_pump_observation(
         &self,
         observer: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
@@ -996,13 +1082,13 @@ impl RtcRouteLease {
         budget: crate::rtc_association::RtcDeadline,
     ) -> io::Result<RtcPathProbe> {
         let probe = self.start_probe(connection)?;
-        #[cfg(feature = "rtc-probe")]
+        #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
         let fixture = self
             .0
             .registry
             .upgrade()
             .and_then(|registry| registry.control_fixture.lock().unwrap().clone());
-        #[cfg(feature = "rtc-probe")]
+        #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
         if let Some(fixture) = &fixture {
             fixture.record_release_probe(connection.stable_id(), serde_json::json!({
                 "pathId":probe.path_id(),"watermark":probe.watermark(),"startedMs":budget.elapsed_ms(),"acknowledged":false,
@@ -1023,7 +1109,7 @@ impl RtcRouteLease {
                     "original RTC release probe deadline",
                 )
             })???;
-        #[cfg(feature = "rtc-probe")]
+        #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
         if let Some(fixture) = &fixture {
             fixture.record_release_probe(connection.stable_id(), serde_json::json!({
                 "pathId":probe.path_id(),"watermark":probe.watermark(),"acknowledgedMs":budget.elapsed_ms(),"acknowledged":true,
@@ -1079,7 +1165,11 @@ impl Drop for RtcPumpGuard {
     }
 }
 impl RtcDatagramIo {
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     fn actual_dequeue_fixture(
         &self,
     ) -> Option<Arc<crate::rtc_actual_dequeue_fixture::ActualDequeueBarrier>> {
@@ -1090,7 +1180,11 @@ impl RtcDatagramIo {
 
     /// Called only AFTER the genuine packet occupies production pending,
     /// INSIDE existing while_active. No nested route watcher or fake queue.
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pub async fn after_actual_pending_fixture(&self, packet: &[u8]) -> io::Result<()> {
         let Some(fixture) = self.actual_dequeue_fixture() else {
             return Ok(());
@@ -1109,7 +1203,11 @@ impl RtcDatagramIo {
             .await
     }
 
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     pub fn observe_actual_pending_work_end(&self, packet: Option<&[u8]>) {
         if let Some(fixture) = self.actual_dequeue_fixture() {
             fixture.observe_work_ended_pending(self, &self.0.local, packet);

@@ -128,7 +128,6 @@ impl BrowserNetwork {
         let card = onboarding::import_recovery_card(&card, passphrase.as_deref(), paper_confirmed)?;
         Self::start_onboarding(
             configuration,
-            None,
             Startup::Recovery(card, contact.parse().map_err(error)?),
         )
         .await

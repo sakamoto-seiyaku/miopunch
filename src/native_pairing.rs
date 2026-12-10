@@ -53,7 +53,6 @@ impl NativePairing {
         if path.as_ref().exists() {
             return Err("pairing target already exists".into());
         }
-        config.validate_contact_facilities()?;
         let key = iroh_base::SecretKey::generate();
         let builder = crate::endpoint_crypto::prefer_product_cipher(
             iroh::Endpoint::builder(presets::Minimal),
@@ -90,7 +89,6 @@ impl NativePairing {
                 .into_iter()
                 .map(|url| url.to_string())
                 .collect(),
-            ..Default::default()
         };
         let info = PairingInfo::new(bound_pairing_addrs(address, &bootstrap)?, bootstrap);
         let saved = Arc::new(Mutex::new(None::<Vec<u8>>));
@@ -315,7 +313,6 @@ mod tests {
                 "https://relay-a.example/".into(),
                 "https://relay-b.example/".into(),
             ],
-            ..Default::default()
         };
         let mut address = EndpointAddr::from_parts(
             id,
@@ -359,7 +356,6 @@ mod tests {
         let id = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
         let bootstrap = BootstrapContact {
             relays: vec!["https://relay.example/".into()],
-            ..Default::default()
         };
         let mut address = EndpointAddr::new(id)
             .with_relay_url(bootstrap.relays[0].parse().unwrap())

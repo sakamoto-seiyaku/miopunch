@@ -337,6 +337,7 @@ fn start_worker(
                     loop {
                         tokio::select! {
                             response = node.poll.wait() => node.finish_poll(response).await,
+                            result = node.features.wait() => node.finish_feature(result),
                             _ = async {
                                 #[cfg(windows)]
                                 stream_clock.tick().await;

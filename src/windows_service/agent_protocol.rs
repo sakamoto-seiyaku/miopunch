@@ -11,7 +11,7 @@
 //!   saturation) plus loss-safe coalesced slots for pointer motion and cursor
 //!   updates (preserving cursor shapes across visibility-only updates).
 //! - **P2 (Audio)**: bounded latest ring (drops oldest on congestion).
-//! - **P3 (Video)**: bounded latest queue fragmented into 64 KiB IPC chunks so
+//! - **P3 (Video)**: bounded, IDR-first queue fragmented into 64 KiB IPC chunks so
 //!   P0/P1 traffic preempts large keyframes mid-frame; eviction arms immediate
 //!   IDR recovery and preserves sticky reconfigure markers until a matching IDR
 //!   is actually dequeued for transmission.
@@ -28,19 +28,22 @@ use std::{
 use tokio::{io::AsyncWrite, sync::Notify};
 use tokio_util::sync::CancellationToken;
 
-use super::ipc::{
-    AgentReleaseKind, BinaryChannelKind, BinaryFrame, ControlMessage, IpcError, IpcFrame,
-    MAX_FRAME_BYTES, write_frame_with_timeout,
+use super::{
+    AgentAudioFrame, AgentVideoFrame,
+    ipc::{
+        AgentReleaseKind, BinaryChannelKind, BinaryFrame, ControlMessage, IpcError, IpcFrame,
+        MAX_FRAME_BYTES, write_frame_with_timeout,
+    },
+    media_mux::{
+        ControlQueue, EpochScope, MediaEgress, MediaOut, MediaWire, ScopedFrame, SessionScope,
+        TrackScope,
+    },
 };
 use crate::{
     desktop_input::{Button, Input, PhysicalKey, Point},
-    desktop_stream_experiment::{
-        AudioFrame, Frame, MouseButton, ViewerEvent,
+    desktop_stream::{
+        MouseButton, ViewerEvent,
         cursor_sync::{CursorShape, CursorShapeKind, CursorUpdate, MAX_CURSOR_BYTES},
-    },
-    desktop_stream_wire::{
-        AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_SILENCE_HEARTBEAT, MAX_AUDIO_FRAME_BYTES,
-        MAX_MEDIA_FRAME_BYTES,
     },
 };
 
@@ -55,26 +58,8 @@ pub const P2_AUDIO_CAPACITY: usize = 8;
 /// Maximum queued P3 video frames; drops stale frame and arms IDR when full.
 pub const P3_VIDEO_CAPACITY: usize = 2;
 
-/// Maximum video payload bytes per single IPC fragment so the single writer
-/// re-evaluates P0/P1 queues between every 64 KiB chunk of a large keyframe.
-pub const VIDEO_FRAGMENT_BYTES: usize = 64 * 1024;
-/// Maximum reassembled video frame payload matching the wire contract (4 MiB).
-pub const MAX_VIDEO_FRAME_BYTES: usize = MAX_MEDIA_FRAME_BYTES;
-/// Maximum audio frame payload matching the wire contract (4,096 bytes).
-pub const MAX_AGENT_AUDIO_FRAME_BYTES: usize = MAX_AUDIO_FRAME_BYTES;
-
 /// Total bounded wall-clock budget for draining queued P0 frames on shutdown.
 const SHUTDOWN_DRAIN_DEADLINE: Duration = Duration::from_secs(1);
-
-// stream_id(8) + seq(8) + capture_us(8) + flags(1) + frag_idx(2) + frag_count(2)
-// + total_len(4) + reconfig_epoch(8) = 41 bytes.
-const VIDEO_HEADER_LEN: usize = 41;
-const VIDEO_FLAG_KEYFRAME: u8 = 0x01;
-const VIDEO_FLAG_RECONFIGURED: u8 = 0x02;
-const VIDEO_FLAGS_VALID_MASK: u8 = VIDEO_FLAG_KEYFRAME | VIDEO_FLAG_RECONFIGURED;
-
-const AUDIO_HEADER_LEN: usize = 21; // stream_id(8) + seq(4) + timestamp_us(8) + flags(1)
-const AUDIO_FLAGS_VALID_MASK: u8 = AUDIO_FLAG_SILENCE_HEARTBEAT | AUDIO_FLAG_DISCONTINUITY;
 
 const CURSOR_HEADER_LEN: usize = 9; // stream_id(8) + flags(1)
 const CURSOR_FLAG_VISIBLE: u8 = 0x01;
@@ -160,40 +145,6 @@ pub(crate) fn decode_input_feedback(
     Some(serde_json::from_slice(body).map_err(|error| {
         IpcError::ProtocolViolation(format!("invalid Agent input feedback: {error}"))
     }))
-}
-
-/// Decoded binary video frame transferred Agent -> Service.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AgentVideoFrame {
-    pub stream_id: u64,
-    pub frame: Frame,
-    /// Marks the first IDR frame belonging to the immediately preceding
-    /// [`ControlMessage::StreamReconfigured`] control message.
-    pub reconfigured: bool,
-    /// Stream reconfiguration epoch associated with `reconfigured == true`.
-    pub reconfig_epoch: u64,
-}
-
-/// Decoded single video fragment on the wire before reassembly.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct VideoFragment<'a> {
-    pub stream_id: u64,
-    pub sequence: u64,
-    pub capture_us: u64,
-    pub random_access: bool,
-    pub reconfigured: bool,
-    pub reconfig_epoch: u64,
-    pub frag_index: u16,
-    pub frag_count: u16,
-    pub total_len: usize,
-    pub chunk: &'a [u8],
-}
-
-/// Decoded binary audio frame transferred Agent -> Service.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AgentAudioFrame {
-    pub stream_id: u64,
-    pub frame: AudioFrame,
 }
 
 /// Decoded binary cursor update transferred Agent -> Service.
@@ -358,390 +309,6 @@ fn decode_mouse_button(raw: u8) -> Result<MouseButton, IpcError> {
             "invalid stream MouseButton code {other}"
         ))),
     }
-}
-
-fn validate_video_frame(msg: &AgentVideoFrame) -> Result<(), IpcError> {
-    if msg.frame.data.is_empty() {
-        return Err(IpcError::ProtocolViolation(
-            "empty video frame payload is not allowed".to_owned(),
-        ));
-    }
-    if msg.frame.data.len() > MAX_VIDEO_FRAME_BYTES {
-        return Err(IpcError::FrameTooLarge {
-            size: msg.frame.data.len(),
-            limit: MAX_VIDEO_FRAME_BYTES,
-        });
-    }
-    if msg.reconfigured && !msg.frame.random_access {
-        return Err(IpcError::ProtocolViolation(
-            "reconfigured video frame must carry random_access (IDR)".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-/// Encodes `msg` into one or more bounded (`<= VIDEO_FRAGMENT_BYTES`) IPC binary
-/// video fragments so the single writer can re-check P0/P1 between every 64 KiB chunk.
-pub fn encode_video_frame_fragments(msg: &AgentVideoFrame) -> Result<Vec<IpcFrame>, IpcError> {
-    validate_video_frame(msg)?;
-    let total_len = msg.frame.data.len();
-    let total_len_u32 = u32::try_from(total_len).map_err(|_| IpcError::FrameTooLarge {
-        size: total_len,
-        limit: MAX_VIDEO_FRAME_BYTES,
-    })?;
-    let frag_count = total_len.div_ceil(VIDEO_FRAGMENT_BYTES);
-    let frag_count_u16 = u16::try_from(frag_count).map_err(|_| IpcError::FrameTooLarge {
-        size: total_len,
-        limit: MAX_VIDEO_FRAME_BYTES,
-    })?;
-
-    let mut flags = 0u8;
-    if msg.frame.random_access {
-        flags |= VIDEO_FLAG_KEYFRAME;
-    }
-    if msg.reconfigured {
-        flags |= VIDEO_FLAG_RECONFIGURED;
-    }
-
-    let mut out = Vec::with_capacity(frag_count);
-    for (idx, chunk) in msg.frame.data.chunks(VIDEO_FRAGMENT_BYTES).enumerate() {
-        let mut payload = Vec::with_capacity(VIDEO_HEADER_LEN + chunk.len());
-        payload.extend_from_slice(&msg.stream_id.to_le_bytes());
-        payload.extend_from_slice(&msg.frame.sequence.to_le_bytes());
-        payload.extend_from_slice(&msg.frame.capture_us.to_le_bytes());
-        payload.push(flags);
-        payload.extend_from_slice(&(idx as u16).to_le_bytes());
-        payload.extend_from_slice(&frag_count_u16.to_le_bytes());
-        payload.extend_from_slice(&total_len_u32.to_le_bytes());
-        payload.extend_from_slice(&msg.reconfig_epoch.to_le_bytes());
-        payload.extend_from_slice(chunk);
-        out.push(IpcFrame::Binary(BinaryFrame {
-            channel: BinaryChannelKind::VideoFrame,
-            payload,
-        }));
-    }
-    Ok(out)
-}
-
-/// Convenience helper for single-fragment frames (`<= VIDEO_FRAGMENT_BYTES`).
-pub fn encode_video_frame(msg: &AgentVideoFrame) -> Result<IpcFrame, IpcError> {
-    let mut frags = encode_video_frame_fragments(msg)?;
-    if frags.len() != 1 {
-        return Err(IpcError::FrameTooLarge {
-            size: msg.frame.data.len(),
-            limit: VIDEO_FRAGMENT_BYTES,
-        });
-    }
-    Ok(frags.remove(0))
-}
-
-/// Validates and decodes one wire video fragment WITHOUT copying the payload.
-pub fn decode_video_fragment(payload: &[u8]) -> Result<VideoFragment<'_>, IpcError> {
-    if payload.len() < VIDEO_HEADER_LEN {
-        return Err(IpcError::ProtocolViolation(format!(
-            "truncated video binary frame: {} bytes",
-            payload.len()
-        )));
-    }
-    let stream_id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-    let sequence = u64::from_le_bytes(payload[8..16].try_into().unwrap());
-    let capture_us = u64::from_le_bytes(payload[16..24].try_into().unwrap());
-    let flags = payload[24];
-    if (flags & !VIDEO_FLAGS_VALID_MASK) != 0 {
-        return Err(IpcError::ProtocolViolation(format!(
-            "unknown video frame flags: 0x{flags:02x}"
-        )));
-    }
-    let random_access = (flags & VIDEO_FLAG_KEYFRAME) != 0;
-    let reconfigured = (flags & VIDEO_FLAG_RECONFIGURED) != 0;
-    if reconfigured && !random_access {
-        return Err(IpcError::ProtocolViolation(
-            "reconfigured video fragment must carry random_access (IDR)".to_owned(),
-        ));
-    }
-    let frag_index = u16::from_le_bytes(payload[25..27].try_into().unwrap());
-    let frag_count = u16::from_le_bytes(payload[27..29].try_into().unwrap());
-    let total_len = u32::from_le_bytes(payload[29..33].try_into().unwrap()) as usize;
-    let reconfig_epoch = u64::from_le_bytes(payload[33..41].try_into().unwrap());
-    let chunk = &payload[VIDEO_HEADER_LEN..];
-
-    if total_len == 0 {
-        return Err(IpcError::ProtocolViolation(
-            "empty video frame total_len=0".to_owned(),
-        ));
-    }
-    if total_len > MAX_VIDEO_FRAME_BYTES {
-        return Err(IpcError::FrameTooLarge {
-            size: total_len,
-            limit: MAX_VIDEO_FRAME_BYTES,
-        });
-    }
-    if frag_count == 0 || frag_index >= frag_count {
-        return Err(IpcError::ProtocolViolation(format!(
-            "invalid video fragment index {frag_index}/{frag_count}"
-        )));
-    }
-    let expected_frag_count = total_len.div_ceil(VIDEO_FRAGMENT_BYTES);
-    if usize::from(frag_count) != expected_frag_count {
-        return Err(IpcError::ProtocolViolation(format!(
-            "video fragment count {frag_count} does not match expected {expected_frag_count} for total_len={total_len}"
-        )));
-    }
-    if chunk.is_empty() || chunk.len() > VIDEO_FRAGMENT_BYTES {
-        return Err(IpcError::ProtocolViolation(format!(
-            "invalid video fragment chunk size {} bytes",
-            chunk.len()
-        )));
-    }
-    if frag_index + 1 < frag_count && chunk.len() != VIDEO_FRAGMENT_BYTES {
-        return Err(IpcError::ProtocolViolation(format!(
-            "non-final video fragment {frag_index}/{frag_count} must be {VIDEO_FRAGMENT_BYTES} bytes, got {}",
-            chunk.len()
-        )));
-    }
-    if chunk.len() > total_len {
-        return Err(IpcError::ProtocolViolation(format!(
-            "video fragment chunk {} exceeds declared total_len {}",
-            chunk.len(),
-            total_len
-        )));
-    }
-
-    Ok(VideoFragment {
-        stream_id,
-        sequence,
-        capture_us,
-        random_access,
-        reconfigured,
-        reconfig_epoch,
-        frag_index,
-        frag_count,
-        total_len,
-        chunk,
-    })
-}
-
-/// Decodes a single-fragment (`frag_count == 1`) video binary payload.
-pub fn decode_video_frame(payload: &[u8]) -> Result<AgentVideoFrame, IpcError> {
-    let frag = decode_video_fragment(payload)?;
-    if frag.frag_count != 1 || frag.frag_index != 0 || frag.chunk.len() != frag.total_len {
-        return Err(IpcError::ProtocolViolation(format!(
-            "expected complete single-fragment video frame, got frag {}/{} ({}/{})",
-            frag.frag_index,
-            frag.frag_count,
-            frag.chunk.len(),
-            frag.total_len
-        )));
-    }
-    Ok(AgentVideoFrame {
-        stream_id: frag.stream_id,
-        frame: Frame {
-            sequence: frag.sequence,
-            capture_us: frag.capture_us,
-            random_access: frag.random_access,
-            data: frag.chunk.to_vec(),
-        },
-        reconfigured: frag.reconfigured,
-        reconfig_epoch: frag.reconfig_epoch,
-    })
-}
-
-struct InFlightVideoFrame {
-    stream_id: u64,
-    sequence: u64,
-    capture_us: u64,
-    random_access: bool,
-    reconfigured: bool,
-    reconfig_epoch: u64,
-    frag_count: u16,
-    next_frag_index: u16,
-    total_len: usize,
-    data: Vec<u8>,
-}
-
-/// Bounded in-order reassembler for 64 KiB fragmented video frames.
-#[derive(Default)]
-pub struct VideoFragmentReassembler {
-    in_flight: Option<InFlightVideoFrame>,
-}
-
-impl VideoFragmentReassembler {
-    pub fn new() -> Self {
-        Self { in_flight: None }
-    }
-
-    pub fn clear(&mut self) {
-        self.in_flight = None;
-    }
-
-    /// Feeds one validated IPC `VideoFrame` binary payload, returning
-    /// `Ok(Some(AgentVideoFrame))` once all fragments of a frame have arrived.
-    pub fn push(&mut self, payload: &[u8]) -> Result<Option<AgentVideoFrame>, IpcError> {
-        let frag = decode_video_fragment(payload)?;
-        if frag.frag_count == 1 {
-            if frag.chunk.len() != frag.total_len {
-                return Err(IpcError::ProtocolViolation(format!(
-                    "single-fragment video length mismatch: chunk={} total={}",
-                    frag.chunk.len(),
-                    frag.total_len
-                )));
-            }
-            self.in_flight = None;
-            return Ok(Some(AgentVideoFrame {
-                stream_id: frag.stream_id,
-                frame: Frame {
-                    sequence: frag.sequence,
-                    capture_us: frag.capture_us,
-                    random_access: frag.random_access,
-                    data: frag.chunk.to_vec(),
-                },
-                reconfigured: frag.reconfigured,
-                reconfig_epoch: frag.reconfig_epoch,
-            }));
-        }
-
-        if frag.frag_index == 0 {
-            let mut data = Vec::with_capacity(frag.total_len);
-            data.extend_from_slice(frag.chunk);
-            self.in_flight = Some(InFlightVideoFrame {
-                stream_id: frag.stream_id,
-                sequence: frag.sequence,
-                capture_us: frag.capture_us,
-                random_access: frag.random_access,
-                reconfigured: frag.reconfigured,
-                reconfig_epoch: frag.reconfig_epoch,
-                frag_count: frag.frag_count,
-                next_frag_index: 1,
-                total_len: frag.total_len,
-                data,
-            });
-            return Ok(None);
-        }
-
-        let Some(state) = self.in_flight.as_mut() else {
-            return Err(IpcError::ProtocolViolation(format!(
-                "unexpected non-zero video fragment {}/{} without fragment 0",
-                frag.frag_index, frag.frag_count
-            )));
-        };
-
-        if state.stream_id != frag.stream_id
-            || state.sequence != frag.sequence
-            || state.capture_us != frag.capture_us
-            || state.frag_count != frag.frag_count
-            || state.total_len != frag.total_len
-            || state.random_access != frag.random_access
-            || state.reconfigured != frag.reconfigured
-            || state.reconfig_epoch != frag.reconfig_epoch
-            || state.next_frag_index != frag.frag_index
-        {
-            self.in_flight = None;
-            return Err(IpcError::ProtocolViolation(format!(
-                "mismatched or out-of-order video fragment seq={} idx={}/{}",
-                frag.sequence, frag.frag_index, frag.frag_count
-            )));
-        }
-
-        if state.data.len().saturating_add(frag.chunk.len()) > state.total_len {
-            self.in_flight = None;
-            return Err(IpcError::ProtocolViolation(
-                "video fragments exceeded declared total_len".to_owned(),
-            ));
-        }
-
-        state.data.extend_from_slice(frag.chunk);
-        state.next_frag_index += 1;
-
-        if state.next_frag_index == state.frag_count {
-            let completed = self.in_flight.take().unwrap();
-            if completed.data.len() != completed.total_len {
-                return Err(IpcError::ProtocolViolation(format!(
-                    "reassembled video length {} != declared total_len {}",
-                    completed.data.len(),
-                    completed.total_len
-                )));
-            }
-            return Ok(Some(AgentVideoFrame {
-                stream_id: completed.stream_id,
-                frame: Frame {
-                    sequence: completed.sequence,
-                    capture_us: completed.capture_us,
-                    random_access: completed.random_access,
-                    data: completed.data,
-                },
-                reconfigured: completed.reconfigured,
-                reconfig_epoch: completed.reconfig_epoch,
-            }));
-        }
-
-        Ok(None)
-    }
-}
-
-fn validate_audio_fields(flags: u8, payload_len: usize) -> Result<(), IpcError> {
-    if (flags & !AUDIO_FLAGS_VALID_MASK) != 0 {
-        return Err(IpcError::ProtocolViolation(format!(
-            "unknown audio frame flags: 0x{flags:02x}"
-        )));
-    }
-    if payload_len > MAX_AGENT_AUDIO_FRAME_BYTES {
-        return Err(IpcError::FrameTooLarge {
-            size: payload_len,
-            limit: MAX_AGENT_AUDIO_FRAME_BYTES,
-        });
-    }
-    let is_silence = (flags & AUDIO_FLAG_SILENCE_HEARTBEAT) != 0;
-    if is_silence && payload_len != 0 {
-        return Err(IpcError::ProtocolViolation(format!(
-            "audio silence heartbeat must carry empty payload, got {payload_len} bytes"
-        )));
-    }
-    if !is_silence && payload_len == 0 {
-        return Err(IpcError::ProtocolViolation(
-            "non-silence audio frame must carry non-empty Opus payload".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-pub fn encode_audio_frame(msg: &AgentAudioFrame) -> Result<IpcFrame, IpcError> {
-    validate_audio_fields(msg.frame.flags, msg.frame.payload.len())?;
-    let total = AUDIO_HEADER_LEN.saturating_add(msg.frame.payload.len());
-    let mut payload = Vec::with_capacity(total);
-    payload.extend_from_slice(&msg.stream_id.to_le_bytes());
-    payload.extend_from_slice(&msg.frame.seq.to_le_bytes());
-    payload.extend_from_slice(&msg.frame.timestamp_us.to_le_bytes());
-    payload.push(msg.frame.flags);
-    payload.extend_from_slice(&msg.frame.payload);
-    Ok(IpcFrame::Binary(BinaryFrame {
-        channel: BinaryChannelKind::AudioFrame,
-        payload,
-    }))
-}
-
-pub fn decode_audio_frame(payload: &[u8]) -> Result<AgentAudioFrame, IpcError> {
-    if payload.len() < AUDIO_HEADER_LEN {
-        return Err(IpcError::ProtocolViolation(format!(
-            "truncated audio binary frame: {} bytes",
-            payload.len()
-        )));
-    }
-    let stream_id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-    let seq = u32::from_le_bytes(payload[8..12].try_into().unwrap());
-    let timestamp_us = u64::from_le_bytes(payload[12..20].try_into().unwrap());
-    let flags = payload[20];
-    let body = &payload[AUDIO_HEADER_LEN..];
-    // Validate BEFORE copying payload into a new Vec.
-    validate_audio_fields(flags, body.len())?;
-    Ok(AgentAudioFrame {
-        stream_id,
-        frame: AudioFrame {
-            seq,
-            timestamp_us,
-            flags,
-            payload: body.to_vec(),
-        },
-    })
 }
 
 pub fn encode_cursor_update(msg: &AgentCursorUpdate) -> Result<IpcFrame, IpcError> {
@@ -1207,13 +774,8 @@ enum PriorityLane {
     P3,
 }
 
-enum QueuedVideo {
-    Structured(AgentVideoFrame),
-    Raw(IpcFrame),
-}
-
 struct PriorityQueues {
-    p0_control: VecDeque<IpcFrame>,
+    p0_control: ControlQueue<IpcFrame>,
     /// Reliable FIFO for discrete key/button/wheel/route transitions. Never silently evicted.
     p1_reliable: VecDeque<IpcFrame>,
     /// Coalescable latest stream pointer coordinate (`stream_id, input_gen, x, y`).
@@ -1224,13 +786,7 @@ struct PriorityQueues {
     p1_cursor_update: Option<AgentCursorUpdate>,
     /// Coalescable local edge-crossing motion delta.
     p1_captured_motion: Option<(Point, Point, bool)>,
-    p2_audio: VecDeque<IpcFrame>,
-    /// Remaining 64 KiB fragments of the video frame currently being transmitted.
-    p3_pending_fragments: VecDeque<IpcFrame>,
-    p3_video: VecDeque<QueuedVideo>,
-    /// Sticky `(stream_id, reconfig_epoch)` retained across P3 evictions until
-    /// a matching random-access (IDR) frame is actually popped for transmission.
-    sticky_reconfigured: Option<(u64, u64)>,
+    media: Option<MediaEgress>,
     closed: bool,
     p1_cap: usize,
     p2_cap: usize,
@@ -1276,16 +832,13 @@ pub fn priority_egress_channel_with_capacities(
 ) -> (PriorityEgressTx, PriorityEgressRx) {
     let shared = Arc::new(PriorityShared {
         queues: Mutex::new(PriorityQueues {
-            p0_control: VecDeque::new(),
+            p0_control: ControlQueue::new(P0_CONTROL_CAPACITY, P0_RELEASE_CAPACITY),
             p1_reliable: VecDeque::new(),
             p1_stream_pointer: None,
             p1_cursor_echo: None,
             p1_cursor_update: None,
             p1_captured_motion: None,
-            p2_audio: VecDeque::new(),
-            p3_pending_fragments: VecDeque::new(),
-            p3_video: VecDeque::new(),
-            sticky_reconfigured: None,
+            media: None,
             closed: false,
             p1_cap: p1_cap.max(1),
             p2_cap: p2_cap.max(1),
@@ -1413,26 +966,31 @@ impl PriorityEgressTx {
         if q.closed {
             return false;
         }
-        if let Some(key) = p0_coalescing_key(&frame)
-            && let Some(index) = q
-                .p0_control
-                .iter()
-                .position(|old| p0_coalescing_key(old) == Some(key))
-        {
-            q.p0_control.remove(index);
+        if let Some(key) = p0_coalescing_key(&frame) {
+            q.p0_control
+                .retain(|old| p0_coalescing_key(old) != Some(key));
+        }
+        if let Some(media) = q.media.as_mut() {
+            match &frame {
+                IpcFrame::Control(ControlMessage::StreamReconfigured {
+                    stream_id,
+                    reconfigure_epoch,
+                    ..
+                }) if *stream_id == media.session().stream_id => {
+                    media.reset_video(*reconfigure_epoch);
+                }
+                IpcFrame::Control(ControlMessage::StreamAudioReset { stream_id, .. })
+                    if *stream_id == media.session().stream_id =>
+                {
+                    // Agent audio uses an ordered barrier, not a wire epoch.
+                    // Drop old queued audio before the barrier can pass it.
+                    media.reset_audio(media.audio_epoch().saturating_add(1));
+                }
+                _ => {}
+            }
         }
         let release = is_p0_release(&frame);
-        let used = q
-            .p0_control
-            .iter()
-            .filter(|queued| is_p0_release(queued) == release)
-            .count();
-        let capacity = if release {
-            P0_RELEASE_CAPACITY
-        } else {
-            P0_CONTROL_CAPACITY
-        };
-        if used >= capacity {
+        if !q.p0_control.push(frame, release) {
             // End the generation promptly instead of silently losing a control
             // transition or draining stale input after saturation.
             q.p0_control.clear();
@@ -1441,19 +999,18 @@ impl PriorityEgressTx {
             q.p1_captured_motion = None;
             q.p1_cursor_echo = None;
             q.p1_cursor_update = None;
-            q.p2_audio.clear();
-            q.p3_pending_fragments.clear();
-            q.p3_video.clear();
-            q.p0_control
-                .push_back(IpcFrame::Control(ControlMessage::Shutdown {
+            q.media = None;
+            q.p0_control.push(
+                IpcFrame::Control(ControlMessage::Shutdown {
                     reason: Some("priority control queue capacity exceeded".to_owned()),
-                }));
+                }),
+                true,
+            );
             q.closed = true;
             drop(q);
             self.shared.notify.notify_one();
             return false;
         }
-        q.p0_control.push_back(frame);
         drop(q);
         self.shared.notify.notify_one();
         true
@@ -1612,9 +1169,10 @@ impl PriorityEgressTx {
         }
     }
 
-    /// Enqueues a P2 audio frame. Bounded latest ring: drops oldest audio frame
-    /// when full and never blocks P0/P1.
-    pub fn send_p2_audio(&self, frame: IpcFrame) -> bool {
+    pub fn send_p2_audio(&self, audio: AgentAudioFrame) -> bool {
+        let session = SessionScope {
+            stream_id: audio.stream_id,
+        };
         let mut q = self
             .shared
             .queues
@@ -1623,115 +1181,91 @@ impl PriorityEgressTx {
         if q.closed {
             return false;
         }
-        while q.p2_audio.len() >= q.p2_cap {
-            q.p2_audio.pop_front();
-            self.shared.p2_audio_dropped.fetch_add(1, Ordering::Relaxed);
+        let Some(media) = q.media.as_mut().filter(|media| media.session() == session) else {
+            return false;
+        };
+        let scope = TrackScope {
+            session,
+            epoch: media.audio_epoch(),
+        };
+        match media.push_audio(ScopedFrame {
+            scope,
+            frame: audio.frame,
+        }) {
+            Ok(evicted) => {
+                if evicted {
+                    self.shared.p2_audio_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(_) => return false,
         }
-        q.p2_audio.push_back(frame);
         drop(q);
         self.shared.notify.notify_one();
         true
     }
 
-    /// Enqueues a structured P3 video frame for bounded 64 KiB fragmented delivery.
-    /// When full, drops the oldest queued video frame, preserves any sticky
-    /// `reconfigured` epoch until a matching IDR is transmitted, and arms IDR recovery.
+    /// Enqueues video in the live session, dropping dependent deltas on
+    /// congestion and rearming the encoder at the first gap.
     pub fn send_p3_video_frame(&self, video: AgentVideoFrame) -> Result<bool, IpcError> {
-        validate_video_frame(&video)?;
-        let mut dropped = false;
-        {
-            let mut q = self
-                .shared
-                .queues
-                .lock()
-                .expect("priority egress lock poisoned");
-            if q.closed {
-                return Ok(false);
-            }
-            if video.reconfigured {
-                let replace = q
-                    .sticky_reconfigured
-                    .is_none_or(|(sid, ep)| sid != video.stream_id || video.reconfig_epoch >= ep);
-                if replace {
-                    q.sticky_reconfigured = Some((video.stream_id, video.reconfig_epoch));
-                }
-            }
-            while q.p3_video.len() >= q.p3_cap {
-                if let Some(QueuedVideo::Structured(evicted)) = q.p3_video.pop_front()
-                    && evicted.reconfigured
-                    && q.sticky_reconfigured.is_none_or(|(sid, ep)| {
-                        sid != evicted.stream_id || evicted.reconfig_epoch > ep
-                    })
-                {
-                    q.sticky_reconfigured = Some((evicted.stream_id, evicted.reconfig_epoch));
-                }
-                dropped = true;
-                self.shared.p3_video_dropped.fetch_add(1, Ordering::Relaxed);
-            }
-            q.p3_video.push_back(QueuedVideo::Structured(video));
-        }
-        if dropped {
-            self.trigger_idr_rearm();
-        }
-        self.shared.notify.notify_one();
-        Ok(true)
-    }
-
-    /// Enqueues a pre-encoded P3 video frame (or decodes single-fragment frames into
-    /// structured form for sticky reconfigure + fragmentation handling).
-    pub fn send_p3_video(&self, frame: IpcFrame) -> bool {
-        if let IpcFrame::Binary(BinaryFrame {
-            channel: BinaryChannelKind::VideoFrame,
-            ref payload,
-        }) = frame
-            && let Ok(parsed) = decode_video_frame(payload)
-        {
-            return self.send_p3_video_frame(parsed).unwrap_or(false);
-        }
-        let mut dropped = false;
-        {
-            let mut q = self
-                .shared
-                .queues
-                .lock()
-                .expect("priority egress lock poisoned");
-            if q.closed {
-                return false;
-            }
-            while q.p3_video.len() >= q.p3_cap {
-                if let Some(QueuedVideo::Structured(evicted)) = q.p3_video.pop_front()
-                    && evicted.reconfigured
-                    && q.sticky_reconfigured.is_none_or(|(sid, ep)| {
-                        sid != evicted.stream_id || evicted.reconfig_epoch > ep
-                    })
-                {
-                    q.sticky_reconfigured = Some((evicted.stream_id, evicted.reconfig_epoch));
-                }
-                dropped = true;
-                self.shared.p3_video_dropped.fetch_add(1, Ordering::Relaxed);
-            }
-            q.p3_video.push_back(QueuedVideo::Raw(frame));
-        }
-        if dropped {
-            self.trigger_idr_rearm();
-        }
-        self.shared.notify.notify_one();
-        true
-    }
-
-    /// Discards all queued P2/P3 frames and in-flight video fragments (e.g. when a stream stops).
-    pub fn clear_media_queues(&self) {
+        let session = SessionScope {
+            stream_id: video.stream_id,
+        };
         let mut q = self
             .shared
             .queues
             .lock()
             .expect("priority egress lock poisoned");
-        q.p2_audio.clear();
-        q.p3_pending_fragments.clear();
-        q.p3_video.clear();
-        q.sticky_reconfigured = None;
-        q.p1_cursor_update = None;
-        q.p1_stream_pointer = None;
+        if q.closed {
+            return Ok(false);
+        }
+        let Some(media) = q.media.as_mut().filter(|media| media.session() == session) else {
+            return Ok(false);
+        };
+        let result = media.push_video(video.into())?;
+        if result.dropped != 0 {
+            self.shared
+                .p3_video_dropped
+                .fetch_add(result.dropped as u64, Ordering::Relaxed);
+        }
+        if result.request_keyframe {
+            self.trigger_idr_rearm();
+        }
+        drop(q);
+        self.shared.notify.notify_one();
+        Ok(true)
+    }
+
+    pub fn open_media_session(&self, session: SessionScope) {
+        let mut q = self
+            .shared
+            .queues
+            .lock()
+            .expect("priority egress lock poisoned");
+        if !q.closed {
+            q.media = Some(MediaEgress::new(
+                MediaWire::Agent,
+                session,
+                EpochScope::default(),
+                q.p2_cap,
+                q.p3_cap,
+            ));
+        }
+    }
+
+    pub fn close_media_session(&self, session: SessionScope) {
+        let mut q = self
+            .shared
+            .queues
+            .lock()
+            .expect("priority egress lock poisoned");
+        if q.media
+            .as_ref()
+            .is_some_and(|media| media.session() == session)
+        {
+            q.media = None;
+            q.p1_cursor_update = None;
+            q.p1_stream_pointer = None;
+        }
     }
 
     /// Marks the egress queue closed and wakes the writer task to drain P0 and exit.
@@ -1777,7 +1311,7 @@ impl PriorityEgressRx {
             .expect("priority egress lock poisoned");
 
         // P0: Control / Release / Disconnect — strictly first.
-        if let Some(frame) = q.p0_control.pop_front() {
+        if let Some(frame) = q.p0_control.pop() {
             return Some((PriorityLane::P0, frame));
         }
 
@@ -1810,38 +1344,10 @@ impl PriorityEgressRx {
             return Some((PriorityLane::P1, frame));
         }
 
-        // P2: Bounded audio ring.
-        if let Some(frame) = q.p2_audio.pop_front() {
-            return Some((PriorityLane::P2, frame));
+        match q.media.as_mut()?.pop()? {
+            MediaOut::Audio(frame) => Some((PriorityLane::P2, frame)),
+            MediaOut::Video(frame) => Some((PriorityLane::P3, frame)),
         }
-
-        // P3: Next 64 KiB fragment of current video frame, or fragment the next queued video frame.
-        if let Some(frag) = q.p3_pending_fragments.pop_front() {
-            return Some((PriorityLane::P3, frag));
-        }
-        while let Some(video) = q.p3_video.pop_front() {
-            match video {
-                QueuedVideo::Raw(frame) => return Some((PriorityLane::P3, frame)),
-                QueuedVideo::Structured(mut frame) => {
-                    if let Some((sticky_stream, sticky_epoch)) = q.sticky_reconfigured
-                        && sticky_stream == frame.stream_id
-                        && frame.frame.random_access
-                        && frame.reconfig_epoch >= sticky_epoch
-                    {
-                        frame.reconfigured = true;
-                        q.sticky_reconfigured = None;
-                    }
-                    if let Ok(mut frags) = encode_video_frame_fragments(&frame)
-                        && !frags.is_empty()
-                    {
-                        let first = frags.remove(0);
-                        q.p3_pending_fragments.extend(frags);
-                        return Some((PriorityLane::P3, first));
-                    }
-                }
-            }
-        }
-        None
     }
 
     fn is_closed(&self) -> bool {
@@ -1896,7 +1402,7 @@ impl PriorityEgressRx {
                             .queues
                             .lock()
                             .expect("priority egress lock poisoned");
-                        q.p0_control.pop_front()
+                        q.p0_control.pop()
                     } {
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         if remaining.is_zero() {
@@ -2136,47 +1642,6 @@ mod priority_queue_tests {
         *frame.payload.last_mut().unwrap() = 2;
         assert!(matches!(
             decode_input_packet(&frame.payload),
-            Err(IpcError::ProtocolViolation(_))
-        ));
-    }
-
-    #[test]
-    fn video_fragment_reassembler_rejects_mismatched_capture_us_and_bad_frag_count() {
-        let frame = AgentVideoFrame {
-            stream_id: 9,
-            frame: Frame {
-                sequence: 3,
-                capture_us: 1_000,
-                random_access: true,
-                data: vec![0xAB; VIDEO_FRAGMENT_BYTES + 128],
-            },
-            reconfigured: false,
-            reconfig_epoch: 0,
-        };
-        let frags = encode_video_frame_fragments(&frame).unwrap();
-        assert_eq!(frags.len(), 2);
-
-        let IpcFrame::Binary(f0) = &frags[0] else {
-            panic!("expected binary");
-        };
-        let IpcFrame::Binary(mut f1) = frags[1].clone() else {
-            panic!("expected binary");
-        };
-        // Tamper capture_us in fragment 1 (bytes 16..24).
-        f1.payload[16..24].copy_from_slice(&2_000u64.to_le_bytes());
-
-        let mut reassembler = VideoFragmentReassembler::new();
-        assert!(reassembler.push(&f0.payload).unwrap().is_none());
-        assert!(matches!(
-            reassembler.push(&f1.payload),
-            Err(IpcError::ProtocolViolation(_))
-        ));
-
-        // Tamper frag_count (bytes 27..29) to 3 when total_len needs 2.
-        let mut bad_count = f0.payload.clone();
-        bad_count[27..29].copy_from_slice(&3u16.to_le_bytes());
-        assert!(matches!(
-            decode_video_fragment(&bad_count),
             Err(IpcError::ProtocolViolation(_))
         ));
     }

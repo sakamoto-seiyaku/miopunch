@@ -870,16 +870,14 @@ impl NativeNetwork {
         self.bind_endpoint_with_resources(
             builder,
             &resources,
-            false,
             MemberProtocols::Raw,
             None,
             #[cfg(feature = "rtc-probe")]
             None,
-            None,
             true,
         )
         .await
-        .map(|(endpoint, _, _, _, _, _)| endpoint)
+        .map(|(endpoint, _, _, _)| endpoint)
     }
 
     /// Bind an explicitly assembled native builder with the owned RTC carrier.
@@ -894,39 +892,32 @@ impl NativeNetwork {
         self.bind_endpoint_with_resources(
             builder,
             &resources,
-            false,
             MemberProtocols::Raw,
             None,
             Some(rtc),
-            None,
             true,
         )
         .await
-        .map(|(endpoint, _, _, _, _, _)| endpoint)
+        .map(|(endpoint, _, _, _)| endpoint)
     }
 
     async fn bind_endpoint_with_resources(
         &self,
         builder: Builder,
         resources: &crate::resources::ResourceConfig,
-        configured_startup: bool,
         protocols: MemberProtocols,
         member_relay: Option<&crate::member_relay_provider::MemberRelayProvider>,
         #[cfg(feature = "rtc-probe")] rtc: Option<crate::rtc_transport::RtcTransport>,
-        contact_override: Option<Arc<crate::mqtt_transport::MqttTransport>>,
         enforce_replacement_qualification: bool,
     ) -> Result<
         (
             RestrictedEndpoint,
             Option<crate::tcp_transport::TcpTransport>,
-            Vec<Arc<crate::mqtt_transport::MqttTransport>>,
-            Vec<crate::contact_listener::ContactListenerControl>,
             Option<crate::native_path_adapter::NativePathAdapter>,
             Option<iroh::endpoint::MemberFusionEndpoint>,
         ),
         NodeError,
     > {
-        resources.validate_contact_facilities()?;
         let builder = prefer_product_cipher(builder);
         #[cfg(feature = "rtc-probe")]
         if let Some(rtc) = &rtc {
@@ -975,109 +966,6 @@ impl NativeNetwork {
         if let Some(transport) = &relay_transport {
             builder = builder.add_custom_transport(Arc::new(transport.clone()));
         }
-        let mut mqtt = Vec::new();
-        let mut contact_listeners = Vec::new();
-        let mut irc = Vec::new();
-        if configured_startup {
-            let selected = if let Some(transport) = contact_override {
-                let (resource, usage) =
-                    iroh::endpoint::transports::CustomTransport::resource(transport.as_ref())
-                        .ok_or_else(|| {
-                            std::io::Error::other("contact resource descriptor absent")
-                        })?;
-                let mapping_allowed = if let Some(facility) = transport.facility() {
-                    resources
-                        .allowed_mqtt_facilities()
-                        .iter()
-                        .any(|saved| saved.validate().is_ok_and(|saved| &saved == facility))
-                } else {
-                    // Raw legacy contacts retain their explicit URL policy only
-                    // for unmapped resources; they cannot borrow a facility's
-                    // logical-ID/WSS consent from its shared native URL.
-                    !resources.has_mqtt_mapping_for(&resource)
-                };
-                if !matches!(usage, iroh::endpoint::RelayResourceUse::Signaling)
-                    || !resources
-                        .allows(resource.as_str(), crate::resources::ResourceUse::Signaling)
-                    || !mapping_allowed
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "explicit contact resource denied",
-                    )
-                    .into());
-                }
-                vec![transport]
-            } else if let Some(facility) = resources.allowed_mqtt_facilities().first() {
-                vec![Arc::new(
-                    crate::mqtt_transport::MqttTransport::from_facility(
-                        facility,
-                        &[],
-                        Arc::new(crate::mqtt_transport::Traffic::default()),
-                        None,
-                    )?,
-                )]
-            } else {
-                let mut raw = Vec::new();
-                for resource in resources.raw_mqtt_resources().into_iter().take(4) {
-                    raw.push(Arc::new(
-                        crate::mqtt_transport::MqttTransport::from_resource(
-                            resource,
-                            Arc::new(crate::mqtt_transport::Traffic::default()),
-                        )?,
-                    ));
-                }
-                raw
-            };
-            for transport in selected {
-                let listener = crate::contact_listener::ContactListener::new(transport.clone());
-                contact_listeners.push(listener.control());
-                builder = builder.add_custom_transport(Arc::new(listener));
-                mqtt.push(transport);
-            }
-            let disabled: Vec<_> = resources
-                .disabled
-                .iter()
-                .filter(|(_, usage)| *usage == crate::resources::ResourceUse::Signaling)
-                .map(|(url, _)| url.clone())
-                .collect();
-            for facility in resources.allowed_irc_facilities() {
-                let transport = Arc::new(
-                    crate::irc_transport::IrcTransport::from_maintained_facility(
-                        facility,
-                        &disabled,
-                        crate::irc_datagram::Profile::default(),
-                        None,
-                    )?,
-                );
-                builder = builder.add_custom_transport(transport.clone());
-                irc.push(transport);
-            }
-            for resource in resources.raw_irc_resources() {
-                let transport =
-                    Arc::new(crate::irc_transport::IrcTransport::from_resource(resource)?);
-                builder = builder.add_custom_transport(transport.clone());
-                irc.push(transport);
-            }
-        }
-        let builder = if configured_startup
-            && !irc.is_empty()
-            && mqtt.is_empty()
-            && !rtc_installed
-            && resources.udp_direct_disabled
-            && resources.tcp_direct_disabled
-            && (resources.member_data_relay_disabled
-                || resources
-                    .disabled_uses
-                    .contains(&crate::resources::ResourceUse::DataRelay))
-            && resources
-                .relay_map(crate::resources::ResourceUse::DataRelay)?
-                .is_empty()
-        {
-            builder.active_connection_id_limit(2)
-        } else {
-            builder
-        };
         let builder = match resources.lan_discovery {
             crate::resources::LanDiscovery::Disabled => builder,
             mode => builder.address_lookup(
@@ -1161,21 +1049,7 @@ impl NativeNetwork {
         } else {
             (builder.bind().await?, None)
         };
-        // Poll all approved services within the adapter's shared startup bound.
-        // A failed subscription cannot prevent another resource or direct path.
-        for result in
-            futures_util::future::join_all(mqtt.iter().map(|mqtt| mqtt.wait_ready())).await
-        {
-            if let Err(error) = result {
-                eprintln!("MQTT_RESOURCE_UNAVAILABLE error={error}");
-            }
-        }
-        for result in futures_util::future::join_all(irc.iter().map(|irc| irc.wait_ready())).await {
-            if let Err(error) = result {
-                eprintln!("IRC_RESOURCE_UNAVAILABLE error={error}");
-            }
-        }
-        Ok((endpoint, tcp, mqtt, contact_listeners, native, fusion))
+        Ok((endpoint, tcp, native, fusion))
     }
 
     pub fn resource_configuration(&self) -> Result<crate::resources::ResourceConfig, NodeError> {
@@ -1228,7 +1102,6 @@ impl NativeNetwork {
         &self,
         config: &crate::resources::ResourceConfig,
     ) -> Result<(), NodeError> {
-        config.validate_contact_facilities()?;
         crate::native_files::write_private_atomic(
             &self.directory.join(RESOURCE_CONFIGURATION),
             &serde_json::to_vec(config).map_err(std::io::Error::other)?,
@@ -1284,7 +1157,6 @@ impl NativeNetwork {
             config,
             #[cfg(feature = "rtc-probe")]
             None,
-            None,
             MemberProtocols::Shared,
             false,
         )
@@ -1302,7 +1174,6 @@ impl NativeNetwork {
             builder,
             #[cfg(feature = "rtc-probe")]
             None,
-            None,
             MemberProtocols::Raw,
         )
         .await
@@ -1316,47 +1187,14 @@ impl NativeNetwork {
         builder: Builder,
         rtc: crate::rtc_transport::RtcTransport,
     ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
-        self.bind_configured_endpoint_with_options(builder, Some(rtc), None, MemberProtocols::Raw)
+        self.bind_configured_endpoint_with_options(builder, Some(rtc), MemberProtocols::Raw)
             .await
-    }
-
-    /// Explicit local contact IO settings (for example a controlled CA), still
-    /// checked against the node resource policy and owned by its listener.
-    pub async fn bind_configured_endpoint_with_contact(
-        &self,
-        builder: Builder,
-        contact: Arc<crate::mqtt_transport::MqttTransport>,
-    ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
-        self.bind_configured_endpoint_with_options(
-            builder,
-            #[cfg(feature = "rtc-probe")]
-            None,
-            Some(contact),
-            MemberProtocols::Raw,
-        )
-        .await
-    }
-    #[cfg(feature = "rtc-probe")]
-    pub async fn bind_configured_endpoint_with_rtc_and_contact(
-        &self,
-        builder: Builder,
-        rtc: crate::rtc_transport::RtcTransport,
-        contact: Arc<crate::mqtt_transport::MqttTransport>,
-    ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
-        self.bind_configured_endpoint_with_options(
-            builder,
-            Some(rtc),
-            Some(contact),
-            MemberProtocols::Raw,
-        )
-        .await
     }
 
     pub(crate) async fn bind_configured_endpoint_with_options(
         &self,
         builder: Builder,
         #[cfg(feature = "rtc-probe")] rtc: Option<crate::rtc_transport::RtcTransport>,
-        contact_override: Option<Arc<crate::mqtt_transport::MqttTransport>>,
         protocols: MemberProtocols,
     ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
         let config = self.resource_configuration()?;
@@ -1365,7 +1203,6 @@ impl NativeNetwork {
             config,
             #[cfg(feature = "rtc-probe")]
             rtc,
-            contact_override,
             protocols,
             true,
         )
@@ -1386,7 +1223,6 @@ impl NativeNetwork {
                 config,
                 #[cfg(feature = "rtc-probe")]
                 None,
-                None,
                 MemberProtocols::Raw,
                 true,
             )
@@ -1399,7 +1235,6 @@ impl NativeNetwork {
         builder: Builder,
         config: crate::resources::ResourceConfig,
         #[cfg(feature = "rtc-probe")] rtc: Option<crate::rtc_transport::RtcTransport>,
-        contact_override: Option<Arc<crate::mqtt_transport::MqttTransport>>,
         protocols: MemberProtocols,
         enforce_replacement_qualification: bool,
     ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
@@ -1410,7 +1245,7 @@ impl NativeNetwork {
         let member_relay = (protocols == MemberProtocols::Shared).then(|| {
             crate::member_relay_provider::MemberRelayProvider::new(self.gate.clone(), &config)
         });
-        let (endpoint, tcp, mqtt, contact_listeners, native, fusion) = self
+        let (endpoint, tcp, native, fusion) = self
             .bind_endpoint_with_resources(
                 builder
                     .alpns(network_protocols(rtc_installed))
@@ -1421,12 +1256,10 @@ impl NativeNetwork {
                         config.relay_map(crate::resources::ResourceUse::Observation)?,
                     ),
                 &config,
-                true,
                 protocols,
                 member_relay.as_ref(),
                 #[cfg(feature = "rtc-probe")]
                 rtc.clone(),
-                contact_override,
                 enforce_replacement_qualification,
             )
             .await?;
@@ -1438,9 +1271,7 @@ impl NativeNetwork {
         let timeout = std::time::Duration::from_millis(config.maintenance.contact_timeout_ms);
         let resources = crate::resources::ResourceEndpoint::new(endpoint, config)
             .with_native(native)
-            .with_tcp(tcp)
-            .with_mqtt(mqtt)
-            .with_contact_listeners(contact_listeners);
+            .with_tcp(tcp);
         #[cfg(feature = "rtc-probe")]
         let resources = resources.with_rtc(rtc);
         let mut resources = resources;
@@ -1450,14 +1281,6 @@ impl NativeNetwork {
         resources.member_contacts = Some(member_contacts);
         resources.member_fusion = fusion.map(|endpoint| (endpoint, self.gate.clone()));
         resources.member_relay = member_relay;
-        if !resources.recovery_origins().is_empty() {
-            resources
-                .endpoint()
-                .address_lookup()
-                .map_err(std::io::Error::other)?
-                .add(resources.contacts.clone());
-        }
-        self.start_recovery_discovery(&mut resources).await;
         Ok(resources)
     }
 

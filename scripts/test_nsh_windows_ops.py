@@ -254,6 +254,7 @@ class NshWindowsOpsTests(unittest.TestCase):
             ))
             for name, function in names.items():
                 patches.enter_context(mock.patch.object(e2e, function, side_effect=fixture(name)))
+            patches.enter_context(mock.patch.object(e2e, "_prepare_service_ui_operators"))
             standalone = patches.enter_context(mock.patch.object(e2e, "_execute_e2e"))
             patches.enter_context(mock.patch.object(e2e, "run_powershell_json", side_effect=machine_identity))
             printed = patches.enter_context(redirect_stdout(io.StringIO()))
@@ -620,7 +621,7 @@ class NshWindowsOpsTests(unittest.TestCase):
                 events.append((name, "launch"))
                 self.assertIn("RunEx($null, 4, 1, $null)", script)
                 self.assertEqual(binding.target.service_pid, 200)
-                return {"checked": True}
+                return {"existing": True}
             if "companionPid = $companions.ProcessId" in script:
                 self.assertIn("$_.SessionId -eq 1", script)
                 return {"companionPid": 301 if name == "main" else 302}
@@ -628,10 +629,19 @@ class NshWindowsOpsTests(unittest.TestCase):
 
         with mock.patch.object(e2e, "_service_admin", side_effect=admin), \
              mock.patch.object(e2e, "_service_status", return_value={"stage": "running", "network_id": "id"}), \
-             mock.patch.object(e2e, "_service_console", return_value={"ready": True}):
+             mock.patch.object(e2e, "_service_console", return_value={"ready": True}) as console:
             active, _ = e2e._service_layout(bindings)
         self.assertEqual(events, [("main", "console"), ("laptop", "console"), ("main", "launch"), ("laptop", "launch")])
         self.assertEqual([b.target.companion_pid for b in active], [301, 302])
+        for call in console.call_args_list:
+            script = call.args[1]
+            self.assertIn("if ($true -and $proc.MainWindowHandle -eq 0)", script)
+            self.assertIn("Start-Process -FilePath $exe -WorkingDirectory $installDir", script)
+            self.assertNotIn("--tray", script)
+            self.assertIn("Get-Process -Id $MioCubeCompanionPid -ErrorAction Stop", script)
+            self.assertIn("$proc.SessionId -ne 1 -or $proc.Path -ne $exe", script)
+            self.assertIn("if ($proc.MainWindowHandle -ne 0) { break }", script)
+            self.assertIn("if ($proc.MainWindowHandle -eq 0) { throw", script)
         with mock.patch.object(ops, "_exec_ps_oneshot_session1", return_value={}) as session:
             ops.exec_ps_on_host(active[0].target, "Get-MioCubeMainWindow", session1=True, sta=True, timeout=1,
                                 use_bridge=False)
@@ -639,6 +649,53 @@ class NshWindowsOpsTests(unittest.TestCase):
         helpers = ops.build_ui_helpers_ps()
         self.assertIn("Get-Process -Id $MioCubeCompanionPid -ErrorAction Stop", helpers)
         self.assertIn("Get-Process -Id $MioCubeServicePid -ErrorAction Stop", helpers)
+
+    def test_service_ui_operator_alignment_restores_on_success_and_failure(self):
+        bindings = ops.resolve_bindings(pair=None, hosts="main,laptop")
+        for fail in (False, True):
+            events = []
+            statuses = [{"operator": "S-old"}, {"operator": None}]
+            consoles = [{"sid": "S-main"}, {"sid": "S-laptop"}]
+            with self.subTest(fail=fail), \
+                 mock.patch.object(e2e, "_console_preflight") as preflight, \
+                 mock.patch.object(e2e, "_service_status", side_effect=statuses), \
+                 mock.patch.object(e2e, "_service_console", side_effect=consoles) as console, \
+                 mock.patch.object(e2e, "_set_service_operator",
+                                   side_effect=lambda b, sid: events.append((b.target.name, sid))):
+                def run():
+                    with e2e._fixture_cleanup() as cleanup:
+                        e2e._prepare_service_ui_operators(bindings, cleanup)
+                        self.assertEqual(events, [("main", "S-main"), ("laptop", "S-laptop")])
+                        if fail:
+                            raise RuntimeError("scenario failed")
+
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "scenario failed"):
+                        run()
+                else:
+                    run()
+                preflight.assert_called_once_with(bindings)
+                self.assertTrue(all(e2e._CLI_PHYSICAL_TOKEN_PS in call.args[1] for call in console.call_args_list))
+                self.assertEqual(events, [("main", "S-main"), ("laptop", "S-laptop"),
+                                          ("laptop", None), ("main", "S-old")])
+
+    def test_ui_scenario_dispatch_configures_operators_but_cli_does_not(self):
+        bindings = ops.resolve_bindings(pair=None, hosts="main,laptop")
+        names = ["desktop-agent", "collab-conn3", "files-conn4", "cli-localapi"]
+        args = e2e.build_parser().parse_args(["--service-mode"])
+        args.service_scenarios = names
+        events = []
+        def prepare(_bindings, cleanup):
+            events.append("prepare")
+            cleanup(events.append, "restore")
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as patches:
+            patches.enter_context(mock.patch.object(e2e, "_prepare_service_ui_operators", side_effect=prepare))
+            for name, fn in zip(names, ("_desktop_agent", "_service_clipboard_and_drag", "_service_files", "_service_cli")):
+                patches.enter_context(mock.patch.object(e2e, fn, side_effect=lambda *a, name=name: events.append(name)))
+            patches.enter_context(redirect_stdout(io.StringIO()))
+            self.assertEqual(e2e._execute_service_e2e(args, bindings, Path(tmp)), 0)
+        self.assertEqual(events, ["prepare", "desktop-agent", "restore", "prepare", "collab-conn3", "restore",
+                                  "prepare", "files-conn4", "restore", "cli-localapi"])
 
     def test_live_service_rejects_locked_second_console_before_first_launch(self):
         bindings = ops.resolve_bindings(pair=None, hosts="main,laptop")
@@ -706,7 +763,7 @@ class NshWindowsOpsTests(unittest.TestCase):
         for button in (allow, revoke):
             dumps = [{"texts": ["允许 Sender Extra 发送文件", button]}]
             if button == allow:
-                dumps.extend([{"texts": [revoke]}, {"texts": ["分享文件"]}, {"texts": [revoke]}, {"texts": [allow]}])
+                dumps.extend([{"texts": [revoke]}, {"texts": ["文件传输"]}, {"texts": [revoke]}, {"texts": [allow]}])
 
             with self.subTest(button=button), \
                  mock.patch.object(e2e, "ui_dump", side_effect=dumps), \
@@ -719,11 +776,11 @@ class NshWindowsOpsTests(unittest.TestCase):
                     else:
                         click.assert_called_once_with(receiver.target, text=allow)
                         register.assert_called_once_with(
-                            e2e._click_fixture_setting, receiver, "分享文件", revoke, allow, restore=True,
+                            e2e._click_fixture_setting, receiver, "文件传输", revoke, allow, restore=True,
                         )
                 self.assertEqual(click.call_args_list, [] if button == revoke else [
                     mock.call(receiver.target, text=allow),
-                    mock.call(receiver.target, text="分享文件"),
+                    mock.call(receiver.target, text="文件传输"),
                     mock.call(receiver.target, text=revoke),
                 ])
 
@@ -743,12 +800,67 @@ class NshWindowsOpsTests(unittest.TestCase):
                 state = off
 
         with mock.patch.object(e2e, "ui_click", side_effect=click), \
-             mock.patch.object(e2e, "ui_dump", side_effect=lambda _target, **_: {"texts": ["分享文件", state]}):
+             mock.patch.object(e2e, "ui_dump", side_effect=lambda _target, **_: {"texts": ["文件传输", state]}):
             with self.assertRaisesRegex(RuntimeError, "UI reply lost"):
                 with e2e._fixture_cleanup() as cleanup:
-                    e2e._enable_fixture_setting(binding, "分享文件", off, on, cleanup)
+                    e2e._enable_fixture_setting(binding, "文件传输", off, on, cleanup)
         self.assertEqual(state, off)
-        self.assertEqual(actions, ["分享文件", off, "分享文件", on])
+        self.assertEqual(actions, ["文件传输", off, "文件传输", on])
+
+    def test_cross_screen_fixture_tabs_open_the_parent_before_the_subtab(self):
+        binding = ops.HostBinding(ops.resolve_target("main"))
+        for tab in ("剪贴板", "键鼠共享"):
+            with self.subTest(tab=tab):
+                route = "设备"
+                actions = []
+
+                def click(_target, *, text):
+                    nonlocal route
+                    actions.append(text)
+                    if text == "跨屏":
+                        route = "跨屏"
+                    elif text == tab:
+                        self.assertEqual(route, "跨屏")
+
+                def dump(_target, **_):
+                    return {"texts": ["设备", "跨屏"] + ([tab] if route == "跨屏" else [])}
+
+                with mock.patch.object(e2e, "ui_click", side_effect=click), \
+                     mock.patch.object(e2e, "ui_dump", side_effect=dump):
+                    e2e._open_fixture_tab(binding, tab)
+                self.assertEqual(actions, ["跨屏", tab])
+
+    def test_cross_screen_setting_enable_and_restore_reopen_parent(self):
+        binding = ops.HostBinding(ops.resolve_target("main"))
+        for tab, off, on in (("剪贴板", "开启剪贴板接力", "关闭剪贴板接力"),
+                             ("键鼠共享", "开启键鼠共享", "关闭键鼠共享")):
+            with self.subTest(tab=tab):
+                state = off
+                route = "设备"
+                actions = []
+
+                def click(_target, *, text):
+                    nonlocal state, route
+                    actions.append(text)
+                    if text == "跨屏":
+                        route = "跨屏"
+                    elif text == tab:
+                        self.assertEqual(route, "跨屏")
+                    elif text == off:
+                        state = on
+                    elif text == on:
+                        state = off
+
+                def dump(_target, **_):
+                    return {"texts": ["设备", "跨屏"] + ([tab, state] if route == "跨屏" else [])}
+
+                with mock.patch.object(e2e, "ui_click", side_effect=click), \
+                     mock.patch.object(e2e, "ui_dump", side_effect=dump):
+                    with e2e._fixture_cleanup() as cleanup:
+                        e2e._enable_fixture_setting(binding, tab, off, on, cleanup)
+                        route = "设备"
+                self.assertEqual(state, off)
+                self.assertEqual(actions, ["跨屏", tab, off, "跨屏", tab, on])
 
     def test_virtual_clipboard_requires_ole_and_async_capability(self):
         script = e2e._CLIP_PASTE_PS
@@ -796,13 +908,17 @@ class NshWindowsOpsTests(unittest.TestCase):
             _allow_fixture_files_sender=calls.allow, ui_click=calls.click, exec_ps_on_host=calls.execute,
             _set_fixture_clipboard_text=calls.write, _clipboard_denial_window=calls.window,
             _read_clipboard_text=mock.Mock(side_effect=[f"miocube-e2e-text-{marker}", f"miocube-e2e-reallowed-{marker}"]),
-            _click_fixture_setting=calls.setting, ui_dump=mock.Mock(return_value={"texts": ["禁止 Reader"]}),
+            _click_fixture_setting=calls.setting, ui_dump=mock.Mock(return_value={"texts": ["剪贴板", "禁止 Reader"]}),
         ), mock.patch.object(e2e.uuid, "uuid4", return_value=SimpleNamespace(hex=marker)), \
                 mock.patch.object(e2e.time, "sleep"):
             receipt = e2e._run_clipboard_scenario(
                 initiator, peer, {"main": "Source", "laptop": "Reader"}, Path("."), 1, False, cleanup,
             )
         calls.allow.assert_called_once_with(initiator, "Reader", cleanup)
+        self.assertEqual(calls.click.call_args_list, [
+            mock.call(initiator.target, text="跨屏"), mock.call(initiator.target, text="剪贴板"),
+            mock.call(peer.target, text="跨屏"), mock.call(peer.target, text="剪贴板"),
+        ])
         prep, paste = calls.execute.call_args_list[-2:]
         self.assertIn(name, ps_data(prep.args[1]))
         self.assertIn(marker, ps_data(prep.args[1]))
@@ -942,7 +1058,7 @@ class NshWindowsOpsTests(unittest.TestCase):
         batch = {"sid": "S-1-5-21-99-1012", "sessionId": 0, "administratorsEnabled": False,
                  "batch": True, "interactive": False}
         admin = {"access_tier": "admin", "stage": "running", "network_id": "same",
-                 "node_id": "local", "operator": None}
+                 "node_id": "local", "operator": "S-original"}
         positive = {"token": physical, "status": {**admin, "access_tier": "operator"},
                     "peers": [{"node_id": "peer"}]}
         def denied(token):
@@ -973,7 +1089,7 @@ class NshWindowsOpsTests(unittest.TestCase):
         self.assertIn("0x0012019b", dacl_probe.args[1])
         self.assertIn("-band 0x4", dacl_probe.args[1])
         self.assertEqual([c.args[1] for c in calls.configure.call_args_list],
-                         [physical["sid"], batch["sid"], physical["sid"], None])
+                         [physical["sid"], batch["sid"], physical["sid"], "S-original"])
         self.assertEqual(calls.batch.call_args.args[3], batch["sid"])
         self.assertEqual(calls.remove.call_args.args[1], calls.batch.call_args.args[2])
         calls.rdp.assert_not_called()

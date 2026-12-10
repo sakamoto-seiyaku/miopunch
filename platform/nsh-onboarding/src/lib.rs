@@ -1,8 +1,12 @@
 mod clipboard;
+mod cross_v3;
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 mod desktop_input;
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 mod desktop_stream;
+mod device_detail_v3;
+mod device_services_v3;
+mod devices_v3;
 mod diagnostics;
 pub use diagnostics::sanitize_diagnostic_text;
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
@@ -11,10 +15,18 @@ mod file_picker;
 pub mod launch;
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 mod links;
+mod network_v3;
 mod node;
+mod onboarding_v3;
+mod recovery_v3;
+mod settings_v3;
 pub use node::{RuntimeMode, WorkerOptions, configure_worker_options};
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 mod shares;
+mod ui_icons;
+mod ui_kit;
+#[cfg(any(windows, test))]
+mod ui_preferences;
 #[cfg(test)]
 mod ui_refresh_tests;
 #[cfg(all(windows, feature = "host-runtime"))]
@@ -22,18 +34,23 @@ pub mod windows_share;
 #[cfg(any(test, all(windows, feature = "host-runtime")))]
 pub(crate) use miocube_share_ipc as windows_share_ipc;
 
-use miocube_types::device::DeviceAction;
+use devices_v3::{DeviceDetailTab, DevicesHomeState, InboundFileOffer};
+use network_v3::NetworkTab;
 use node::{Action, Snapshot, Stage, Worker, worker};
-use nsh_base::{button, input, theme};
+use nsh_base::{button, theme};
 use nsh_core::{
-    element::{self, AnyElement, ImageSrc, dynamic, each, next_url_scheme_open, pick_paths, when},
-    file_dialog::{FileFilter, OpenDialog},
+    Color,
+    element::{self, AnyElement, ImageSrc, dynamic, next_url_scheme_open, when},
     prelude::*,
 };
+use onboarding_v3::QrCallbacks;
 use qrcodegen::{QrCode, QrCodeEcc};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, rc::Rc, time::Duration};
+use ui_icons::{UiIcon, icon_view};
+use ui_kit::{ButtonVariant, UiPalette, action_button, inline_note, modal_backdrop_card};
 
 pub const APP_ID: &str = "org.miocube.onboarding";
+const DEFAULT_CLOSE_TO_TRAY: bool = true;
 
 fn control(label: impl IntoReactive<SharedString>, action: impl Fn() + 'static) -> AnyElement {
     button()
@@ -78,560 +95,663 @@ fn decode_qr(width: usize, height: usize, gray: &[u8]) -> Option<String> {
         .find_map(|result| String::from_utf8(result.payload).ok())
 }
 
+const QR: QrCallbacks = QrCallbacks {
+    image: Some(code_image),
+    decode: Some(decode_qr),
+};
+
 #[derive(Clone, Copy)]
-struct Ui {
+pub(crate) struct Ui {
     worker: &'static Worker,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     owner: Owner,
     state: Signal<Snapshot>,
-    draft: Signal<String>,
-    initial_alias: Signal<String>,
-    alias_edit: Signal<Option<String>>,
     message: Signal<String>,
-    tab: Signal<Tab>,
-    confirmation: Signal<Option<(String, DeviceAction)>>,
+    route: Signal<Route>,
+    cross_tab: Signal<cross_v3::CrossTab>,
+    network_tab: Signal<NetworkTab>,
+    detail_tab: Signal<DeviceDetailTab>,
+    devices_home: DevicesHomeState,
+    delivered_join_link: Signal<Option<String>>,
+    pending_deep_link: Signal<Option<String>>,
+    pairing_draft: Signal<String>,
+    confirm_entry: Signal<bool>,
+    overlay: Signal<Option<Overlay>>,
+    close_to_tray: Signal<bool>,
+    netcheck_expanded: Signal<bool>,
+    #[cfg(windows)]
+    preferences: Signal<Option<ui_preferences::UiPreferencesStore>>,
+    #[cfg(windows)]
+    external_share: Signal<Option<PendingExternalShare>>,
+    #[cfg(windows)]
+    quitting: Signal<bool>,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     desktop_input: desktop_input::Panel,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     desktop_stream: desktop_stream::Panel,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     links: links::Panel,
-    #[cfg(target_os = "android")]
-    recovery_exported: Signal<bool>,
 }
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-enum Tab {
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingExternalShare {
+    previous_selection: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum Route {
     #[default]
     Devices,
-    Add,
+    Device(String),
+    Cross,
+    Network,
+    Settings,
+    Diagnostics,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
-    Share,
+    Files(Option<String>),
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
-    DesktopInput,
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
-    DesktopStream,
-    Clipboard,
+    Stream,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     Links,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Overlay {
+    AddOrShare,
+    Invite,
+    AlreadyJoined,
+}
+
+fn confirms_entry(stage: &Stage) -> bool {
+    matches!(
+        stage,
+        Stage::New
+            | Stage::Recovery
+            | Stage::Pairing
+            | Stage::Contacting
+            | Stage::AwaitingApproval
+            | Stage::Saving
+            | Stage::Rejected
+            | Stage::Removed
+            | Stage::GuestEnded
+    )
+}
+
 impl Ui {
+    fn new(worker: &'static Worker, snapshot: Snapshot) -> Self {
+        Self {
+            worker,
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            owner: Owner::current(),
+            confirm_entry: signal(confirms_entry(&snapshot.stage)),
+            state: signal(snapshot),
+            message: signal(String::new()),
+            route: signal(Route::Devices),
+            cross_tab: signal(cross_v3::CrossTab::default()),
+            network_tab: signal(NetworkTab::default()),
+            detail_tab: signal(DeviceDetailTab::default()),
+            devices_home: DevicesHomeState {
+                width: signal(element::window().width.0),
+                search: signal(String::new()),
+                scroll_offset: signal(Default::default()),
+            },
+            delivered_join_link: signal(None),
+            pending_deep_link: signal(None),
+            pairing_draft: signal(String::new()),
+            overlay: signal(None),
+            close_to_tray: signal(DEFAULT_CLOSE_TO_TRAY),
+            netcheck_expanded: signal(false),
+            #[cfg(windows)]
+            preferences: signal(None),
+            #[cfg(windows)]
+            external_share: signal(None),
+            #[cfg(windows)]
+            quitting: signal(false),
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            desktop_input: desktop_input::Panel::new(),
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            desktop_stream: desktop_stream::Panel::new(),
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            links: links::Panel::new(),
+        }
+    }
+
     fn send(&self, action: Action) {
         self.message.set(String::new());
-        let _ = self.worker.sender.send(action);
+        if self.worker.sender.send(action).is_err() {
+            self.message.set("后台节点未响应。".into());
+        }
     }
 
-    fn current_alias_input(self) -> String {
-        self.alias_edit.get().unwrap_or_else(|| {
-            self.state.with(|state| {
-                if state.has_device_alias {
-                    state.display_name.clone().unwrap_or_default()
-                } else {
-                    String::new()
-                }
+    fn apply_snapshot(self, next: Snapshot) {
+        if self.state.with_untracked(|current| current == &next) {
+            return;
+        }
+        let stage_changed = self
+            .state
+            .with_untracked(|current| current.stage != next.stage);
+        #[cfg(windows)]
+        let external_activation = self.state.with_untracked(|current| {
+            (current.external_share != next.external_share).then(|| PendingExternalShare {
+                previous_selection: current.files.selection_id(),
             })
-        })
-    }
-
-    fn edit_alias(self) -> AnyElement {
-        view()
-            .gap_2()
-            .child(
-                input()
-                    .value(move || self.current_alias_input())
-                    .placeholder("设备别名")
-                    .on_change(move |value: &str| self.alias_edit.set(Some(value.to_owned()))),
-            )
-            .child(control("保存别名", move || {
-                self.send(Action::SaveAlias(self.current_alias_input()))
-            }))
-            .child(when(
-                move || self.state.with(|state| state.has_device_alias),
-                move || {
-                    control("使用机器名", move || {
-                        self.alias_edit.set(None);
-                        self.send(Action::UseSystemName);
-                    })
-                },
-            ))
-            .into_element()
-    }
-
-    fn load_link(&self, link: String) {
-        let link = normalize_link(link.trim());
-        if !valid_link(&link) {
-            self.message.set("请提供完整邀请或配对二维码。".into());
-            return;
-        }
-        self.draft.set(link);
-        if self.state.get().stage == Stage::Ready {
-            self.tab.set(Tab::Add);
-        }
-    }
-
-    fn recovery(self) -> AnyElement {
-        let passphrase = signal(String::new());
-        view()
-            .gap_3()
-            .child(text("保存恢复卡").text_size(px(23.0)))
-            .child(text("如果以后丢失管理员设备，可以用恢复卡找回网络管理权。"))
-            .child(text("请设置口令以加密恢复卡，找回管理权时需要此口令。"))
-            .child(
-                input()
-                    .masked(true)
-                    .value(move || passphrase.get())
-                    .placeholder("恢复卡加密口令")
-                    .on_change(move |value: &str| passphrase.set(value.to_owned())),
-            )
-            .child(control("导出恢复卡", move || {
-                let value = passphrase.get();
-                if value.is_empty() {
-                    self.message.set(node::RECOVERY_PASSPHRASE_REQUIRED.into());
-                    return;
-                }
-                passphrase.set(String::new());
-                self.export_recovery(value);
-            }))
-            .child(control("我已妥善保存", move || {
-                #[cfg(target_os = "android")]
-                if !self.recovery_exported.get() {
-                    self.message.set("请先用系统保存窗口导出恢复卡。".into());
-                    return;
-                }
-                self.send(Action::RecoverySaved)
-            }))
-            .into_element()
-    }
-
-    #[cfg(not(target_os = "android"))]
-    fn export_recovery(self, passphrase: String) {
-        spawn(async move {
-            let dialog = nsh_core::file_dialog::SaveDialog::new()
-                .file_name("MioCube-恢复卡.txt")
-                .title("保存恢复卡");
-            match element::pick_save_path(dialog).await {
-                Ok(Some(path)) => self.send(Action::ExportRecovery {
-                    path,
-                    passphrase,
-                    receipt: None,
-                }),
-                Ok(None) => (),
-                Err(_) => self.message.set("无法打开保存窗口。".into()),
-            }
         });
-    }
-
-    #[cfg(target_os = "android")]
-    fn export_recovery(self, passphrase: String) {
-        let Some(directory) = element::data_dir().or_else(platform_data) else {
-            self.message.set("无法打开应用文件目录。".into());
-            return;
-        };
-        spawn(async move {
-            recovery_staging::remove_legacy_card(&directory);
-            let filename = recovery_staging::next_staging_path(&directory);
-            let (done, saved) = tokio::sync::oneshot::channel();
-            self.send(Action::ExportRecovery {
-                path: filename.clone(),
-                passphrase,
-                receipt: Some(done),
-            });
-            if !matches!(saved.await, Ok(Ok(()))) {
-                let _ = std::fs::remove_file(&filename);
-                self.message.set("无法导出恢复卡。".into());
-                return;
+        #[cfg(windows)]
+        let next_selection = next.files.selection_id();
+        element::batch(|| {
+            if stage_changed && confirms_entry(&next.stage) {
+                self.confirm_entry.set(true);
             }
-            if let Some(previous) = android::SAVE_PATH
-                .lock()
-                .expect("recovery export path")
-                .replace(filename.clone())
+            if stage_changed && matches!(next.stage, Stage::Removed | Stage::GuestEnded) {
+                self.navigate(Route::Devices);
+                self.delivered_join_link.set(None);
+            }
+            self.state.set(next);
+            self.route_deep_link();
+            #[cfg(windows)]
             {
-                let _ = std::fs::remove_file(previous);
-            }
-            if !element::open_url("miocube-onboarding-save://open").await {
-                let mut guard = android::SAVE_PATH.lock().expect("recovery export path");
-                if guard.as_ref() == Some(&filename) {
-                    guard.take();
+                if let Some(activation) = external_activation {
+                    self.external_share.set(Some(activation));
                 }
-                drop(guard);
-                let _ = std::fs::remove_file(&filename);
-                self.message.set("无法打开系统保存窗口。".into());
+                if self.state.with_untracked(|state| {
+                    matches!(state.stage, Stage::Removed | Stage::GuestEnded)
+                }) {
+                    self.external_share.set(None);
+                } else if next_selection.is_some()
+                    && self.external_share.with_untracked(|pending| {
+                        pending.is_some_and(|pending| pending.previous_selection != next_selection)
+                    })
+                {
+                    // The handoff can arrive a poll before the file snapshot; never
+                    // put an old draft in front of the user as the Explorer result.
+                    self.external_share.set(None);
+                    self.open_files(None);
+                    element::desktop::main_window().focus();
+                }
             }
         });
     }
 
-    fn edit_code(self, live_admin: bool) -> AnyElement {
-        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
-        let mut buttons = view()
-            .gap_2()
-            .child(
-                input()
-                    .value(move || self.draft.get())
-                    .placeholder("粘贴完整邀请链接或配对信息")
-                    .on_change(move |value: &str| self.draft.set(value.to_owned())),
+    fn close_overlay(self) {
+        self.overlay.set(None);
+        self.pairing_draft.set(String::new());
+    }
+
+    fn navigate(self, route: Route) {
+        element::batch(|| {
+            self.close_overlay();
+            if self.route.with_untracked(|current| current != &route) {
+                self.route.set(route);
+            }
+        });
+    }
+
+    fn open_detail(self, id: String, tab: DeviceDetailTab) {
+        element::batch(|| {
+            self.detail_tab.set(tab);
+            self.navigate(Route::Device(id));
+        });
+    }
+
+    fn open_network(self, tab: NetworkTab) {
+        element::batch(|| {
+            self.network_tab.set(tab);
+            self.navigate(Route::Network);
+        });
+    }
+
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    fn open_files(self, peer: Option<String>) {
+        self.navigate(Route::Files(peer));
+    }
+
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    fn view_desktop(self, peer: String) {
+        self.desktop_stream.select_peer(peer);
+        self.navigate(Route::Stream);
+    }
+
+    fn dispatch(self) -> Rc<dyn Fn(Action)> {
+        Rc::new(move |action| self.send(action))
+    }
+
+    fn device_actions(self) -> devices_v3::DeviceActions {
+        devices_v3::DeviceActions {
+            dispatch: self.dispatch(),
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            view_desktop: Some(Rc::new(move |id| self.view_desktop(id))),
+            #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+            view_desktop: None,
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            send_files: Some(Rc::new(move |id| self.open_files(Some(id)))),
+            #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+            send_files: None,
+        }
+    }
+
+    fn load_link(self, link: &str) {
+        let link = normalize_link(link);
+        if !valid_link(&link) {
+            self.message.set("请提供完整邀请链接、访客链接或配对码。".into());
+            return;
+        }
+        self.pending_deep_link.set(Some(link));
+        self.route_deep_link();
+    }
+
+    fn route_deep_link(self) {
+        let Some(link) = self.pending_deep_link.get_untracked() else {
+            return;
+        };
+        let (stage, ready, administrator) = self.state.with_untracked(|state| {
+            (
+                state.stage.clone(),
+                !onboarding_v3::needs_onboarding(state),
+                state.administrator,
             )
-            .child(control("从剪贴板粘贴", move || {
-                spawn(async move {
-                    self.load_link(element::clipboard_string().await);
-                });
-            }))
-            .child(control("从二维码图片读取", move || {
-                spawn(async move {
-                    let dialog = OpenDialog::files()
-                        .filter(FileFilter::new("二维码图片", ["png", "jpg", "jpeg"]));
-                    if let Ok(Some(paths)) = pick_paths(dialog).await
-                        && let Some(path) = paths.first()
-                    {
-                        match ::image::open(path).ok().and_then(|picture| {
-                            let gray = picture.into_luma8();
-                            decode_qr(gray.width() as usize, gray.height() as usize, gray.as_raw())
-                        }) {
-                            Some(value) => self.load_link(value),
-                            None => self.message.set("图片里没有读到二维码。".into()),
-                        }
-                    }
-                });
-            }));
-        #[cfg(target_os = "android")]
-        {
-            buttons = buttons.child(control("用相机扫描", move || {
-                android::REQUESTED.store(true, std::sync::atomic::Ordering::Release);
-                spawn(async move {
-                    if !element::open_url("miocube-onboarding-scan://open").await {
-                        android::REQUESTED.store(false, std::sync::atomic::Ordering::Release);
-                        self.message.set("无法打开相机。".into());
-                    }
-                });
-            }));
-        }
-        buttons
-            .child(control(
-                if live_admin {
-                    "向这个设备发送邀请"
-                } else {
-                    "申请加入"
-                },
-                move || {
-                    let code = normalize_link(self.draft.get().trim());
-                    if live_admin {
-                        self.send(Action::Deliver(code));
-                    } else {
-                        self.send(Action::Join(code, self.initial_alias.get()));
-                    }
-                },
-            ))
-            .into_element()
-    }
-
-    fn show_code(self, code: &str, label: &str) -> AnyElement {
-        let code = code.replacen("miopunch://invite/", "miocube-onboarding://invite/", 1);
-        let mut section = view().gap_2().child(text(label.to_owned()));
-        if let Some(image_src) = code_image(&code) {
-            section = section.child(image(image_src).w(px(268.0)).h(px(268.0)));
-        }
-        section
-            .child(control("复制完整链接", move || {
-                element::set_clipboard(code.clone());
-                self.message.set("已复制。请只发给准备加入的设备。".into());
-            }))
-            .into_element()
-    }
-
-    fn ready(self) -> AnyElement {
-        let tabs = view()
-            .flex_row()
-            .gap_2()
-            .child(control("设备", move || self.tab.set(Tab::Devices)))
-            .child(when(
-                move || self.state.with(|state| state.administrator),
-                move || control("添加设备", move || self.tab.set(Tab::Add)),
-            ));
-        #[cfg(any(windows, test, not(feature = "host-runtime")))]
-        let tabs = tabs.child(control("分享文件", move || self.tab.set(Tab::Share)));
-        #[cfg(any(windows, test, not(feature = "host-runtime")))]
-        let tabs = tabs.child(control("键鼠共享", move || {
-            self.tab.set(Tab::DesktopInput);
-            self.state
-                .with(|state| self.desktop_input.open(self, state));
-        }));
-        #[cfg(any(windows, test, not(feature = "host-runtime")))]
-        let tabs = tabs.child(control("桌面串流", move || {
-            self.tab.set(Tab::DesktopStream)
-        }));
-        let tabs = tabs
-            .flex_wrap()
-            .child(control("剪贴板", move || self.tab.set(Tab::Clipboard)));
-        #[cfg(any(windows, test, not(feature = "host-runtime")))]
-        let tabs = tabs.child(control("链路信息", move || self.tab.set(Tab::Links)));
-        let active_tab = computed(move || {
-            let tab = self.tab.get();
-            if tab == Tab::Add && !self.state.with(|state| state.administrator) {
-                Tab::Devices
+        });
+        let join_link = link.starts_with("miopunch://invite/") || is_guest_link(&link);
+        if stage == Stage::New && join_link {
+            self.delivered_join_link.set(Some(link));
+        } else if ready && !self.confirm_entry.get_untracked() {
+            if is_guest_link(&link) {
+                self.message.set("本机已在私有网中。请在支持访客访问的客户端中打开访客链接。".into());
+            } else if join_link {
+                self.pairing_draft.set(String::new());
+                self.overlay.set(Some(Overlay::AlreadyJoined));
+            } else if administrator {
+                self.show_invitation(link);
             } else {
-                tab
+                self.message
+                    .set("只有管理员可以向配对设备发送邀请。".into());
             }
+        } else if stage == Stage::New {
+            self.message
+                .set("请把配对码发给已有私有网的管理员。".into());
+        } else {
+            // Startup, reconnect and admission can temporarily have no input surface.
+            return;
+        }
+        self.pending_deep_link.set(None);
+    }
+
+    fn show_invitation(self, pairing: String) {
+        element::batch(|| {
+            self.pairing_draft.set(pairing);
+            self.overlay.set(Some(Overlay::Invite));
+            self.send(Action::Invite);
         });
-        view()
-            .gap_3()
-            .child(tabs)
-            .child(diagnostics::strip(self))
-            .child(dynamic(move || self.ready_page(active_tab.get())))
-            .into_element()
-    }
-
-    fn ready_page(self, tab: Tab) -> AnyElement {
-        match tab {
-            Tab::Devices => self.devices(),
-            Tab::Add => {
-                let code = computed(move || self.state.with(|state| state.code.clone()));
-                view()
-                    .gap_3()
-                    .child(control("显示邀请二维码", move || {
-                        self.send(Action::Invite)
-                    }))
-                    .child(dynamic(move || {
-                        code.with(|code| {
-                            (!code.is_empty())
-                                .then(|| self.show_code(code, "让新设备扫此码，或复制完整邀请。"))
-                        })
-                    }))
-                    .child(text("也可以扫描新设备出示的配对码。"))
-                    .child(self.edit_code(true))
-                    .into_element()
-            }
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
-            Tab::Share => shares::panel(self),
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
-            Tab::DesktopInput => self.desktop_input.render(self),
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
-            Tab::DesktopStream => self.desktop_stream.render(self),
-            Tab::Clipboard => clipboard::panel(self),
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
-            Tab::Links => self.links.render(self),
-        }
-    }
-
-    fn devices(self) -> AnyElement {
-        let requests = computed(move || self.state.with(|state| state.requests.clone()));
-        let devices = computed(move || self.state.with(|state| state.devices.clone()));
-        view()
-            .gap_3()
-            .child(each(
-                requests,
-                |pending| (pending.applicant.clone(), pending.id.clone()),
-                move |pending, _| self.pending_request(pending),
-            ))
-            .child(each(
-                devices,
-                |device| device.id.clone(),
-                move |device, _| self.device_row(device),
-            ))
-            .child(dynamic(move || {
-                let (device, action) = self.confirmation.get()?;
-                let named_device = device.clone();
-                let description = move || {
-                    devices.with(|devices| {
-                        let display_name = devices
-                            .iter()
-                            .find(|entry| entry.id == named_device)
-                            .and_then(|entry| entry.display_name.as_deref());
-                        format!(
-                            "确认{} {}？",
-                            action_label(action),
-                            name_and_short_id(&named_device, display_name)
-                        )
-                    })
-                };
-                Some(
-                    view().gap_2().child(text(description)).child(
-                        view()
-                            .flex_row()
-                            .gap_2()
-                            .child(control("确认", move || {
-                                self.confirmation.set(None);
-                                self.send(Action::Manage(device.clone(), action));
-                            }))
-                            .child(control("取消", move || self.confirmation.set(None))),
-                    ),
-                )
-            }))
-            .into_element()
-    }
-
-    fn pending_request(self, pending: ReadSignal<node::PendingRequest>) -> AnyElement {
-        // `each` keys this row by applicant and request ID, which stay fixed for these actions.
-        let decision = move |allow| {
-            pending.with_untracked(|request| {
-                self.send(Action::Decide(
-                    request.applicant.clone(),
-                    request.id.clone(),
-                    allow,
-                ));
-            });
-        };
-        view()
-            .p_3()
-            .gap_2()
-            .rounded(px(8.0))
-            .bg(move || theme().muted)
-            .child(text(move || {
-                pending.with(|pending| {
-                    let label =
-                        name_and_short_id(&pending.applicant, pending.display_name.as_deref());
-                    format!("设备 {label} 请求加入")
-                })
-            }))
-            .child(text(move || {
-                pending.with(|pending| format!("节点 ID：{}", pending.applicant))
-            }))
-            .child(
-                view()
-                    .flex_row()
-                    .gap_2()
-                    .child(control("允许加入", move || decision(true)))
-                    .child(control("拒绝", move || decision(false))),
-            )
-            .into_element()
-    }
-
-    fn device_row(self, device: ReadSignal<node::Device>) -> AnyElement {
-        let manage = move |action| {
-            let id = device.with_untracked(|device| device.id.clone());
-            control(action_label(action), move || {
-                self.confirmation.set(Some((id.clone(), action)));
-            })
-        };
-        let remote = move || device.with(|device| !device.own);
-        let administrator = move || device.with(|device| device.administrator);
-        view()
-            .p_3()
-            .gap_2()
-            .rounded(px(8.0))
-            .bg(move || theme().muted)
-            .child(text(move || {
-                device.with(|device| {
-                    let role = if device.administrator {
-                        "管理员"
-                    } else {
-                        "成员"
-                    };
-                    let name = if device.own {
-                        "本机"
-                    } else {
-                        "已加入设备"
-                    };
-                    let label = name_and_short_id(&device.id, device.display_name.as_deref());
-                    format!("{name} {label} · {role}")
-                })
-            }))
-            .child(text(move || {
-                device.with(|device| format!("节点 ID：{}", device.id))
-            }))
-            .child(when(move || !remote(), move || self.edit_alias()))
-            .child(when(
-                move || {
-                    remote()
-                        && self
-                            .state
-                            .with(|state| state.administrator && state.holds_genesis)
-                },
-                move || {
-                    when(administrator, move || {
-                        manage(DeviceAction::DemoteAdministrator)
-                    })
-                    .otherwise(move || manage(DeviceAction::AppointAdministrator))
-                },
-            ))
-            .child(when(
-                move || {
-                    remote()
-                        && self.state.with(|state| {
-                            state.administrator && (state.holds_genesis || !administrator())
-                        })
-                },
-                move || manage(DeviceAction::RemoveMember),
-            ))
-            .into_element()
-    }
-
-    fn screen(self, stage: Stage) -> AnyElement {
-        match stage {
-            Stage::Starting => text("正在打开节点…").into_element(),
-            Stage::Unavailable => text("无法打开节点。").into_element(),
-            Stage::Down => text("节点已停止。请运行 miocube up 重新上线。").into_element(),
-            Stage::New => view()
-                .gap_3()
-                .child(
-                    input()
-                        .value(move || self.initial_alias.get())
-                        .placeholder("设备别名（可选）")
-                        .on_change(move |value: &str| self.initial_alias.set(value.to_owned())),
-                )
-                .child(control("创建我的网络", move || {
-                    self.send(Action::Create(self.initial_alias.get()))
-                }))
-                .child(text("加入已有网络").text_size(px(23.0)))
-                .child(self.edit_code(false))
-                .child(control("显示配对二维码", move || {
-                    self.send(Action::Pair(self.initial_alias.get()))
-                }))
-                .into_element(),
-            Stage::Recovery => self.recovery(),
-            Stage::Pairing => {
-                let code = computed(move || self.state.with(|state| state.code.clone()));
-                view()
-                    .gap_3()
-                    .child(dynamic(move || {
-                        code.with(|code| self.show_code(code, "请管理员设备扫这个二维码。"))
-                    }))
-                    .child(control("取消配对", move || {
-                        self.send(Action::CancelPair)
-                    }))
-                    .into_element()
-            }
-            Stage::Contacting | Stage::AwaitingApproval | Stage::Saving => view()
-                .gap_3()
-                .child(text(match stage {
-                    Stage::Contacting => "正在联系邀请设备…",
-                    Stage::AwaitingApproval => "已提交申请，等待管理员批准…",
-                    Stage::Saving => "已批准，正在保存入网资料。",
-                    _ => unreachable!(),
-                }))
-                .child(self.edit_alias())
-                .into_element(),
-            Stage::Rejected => view()
-                .gap_3()
-                .child(text("这次加入申请已被拒绝。"))
-                .child(control("重新申请", move || self.send(Action::Retry)))
-                .into_element(),
-            Stage::Ready => self.ready(),
-            Stage::Removed => text("本机已被移出网络。").into_element(),
-            Stage::GuestEnded => text("来宾访问已结束。").into_element(),
-        }
     }
 
     fn screen_region(self) -> AnyElement {
-        let stage = computed(move || self.state.with(|state| state.stage.clone()));
-        dynamic(move || self.screen(stage.get()))
+        let gallery = computed(move || {
+            self.confirm_entry.get() || self.state.with(onboarding_v3::needs_onboarding)
+        });
+        when(gallery, move || {
+            onboarding_v3::onboarding_view(
+                self,
+                move || {
+                    if !self.state.with_untracked(onboarding_v3::needs_onboarding) {
+                        element::batch(|| {
+                            self.delivered_join_link.set(None);
+                            self.confirm_entry.set(false);
+                            self.route_deep_link();
+                        });
+                    }
+                },
+                QR,
+                UiPalette::light(),
+            )
+        })
+        .otherwise(move || self.workbench())
+        .into_element()
+    }
+
+    fn workbench(self) -> AnyElement {
+        let p = UiPalette::light();
+        let routes = [
+            ("设备", UiIcon::Devices, Route::Devices),
+            ("跨屏", UiIcon::CrossScreen, Route::Cross),
+            ("网络", UiIcon::Network, Route::Network),
+            ("设置", UiIcon::Settings, Route::Settings),
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            ("文件传输", UiIcon::Folder, Route::Files(None)),
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            ("桌面串流", UiIcon::Monitor, Route::Stream),
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            ("链路信息", UiIcon::Link, Route::Links),
+        ];
+        let rail = routes.into_iter().enumerate().fold(
+            view().flex_col().gap(px(4.0)).p(px(5.0)),
+            |rail, (index, (label, icon, route))| {
+                let target = route.clone();
+                let selected = move || {
+                    self.route.with(|active| match (active, &target) {
+                        (Route::Device(_), Route::Devices)
+                        | (Route::Diagnostics, Route::Settings) => true,
+                        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                        (Route::Files(_), Route::Files(_)) => true,
+                        _ => active == &target,
+                    })
+                };
+                rail.child((index == 4).then(|| view().h(px(1.0)).my_1().bg(p.border)))
+                    .child(
+                        button()
+                            .accessibility_label(Some(SharedString::from(label)))
+                            .selected(selected.clone())
+                            .on_press(move || self.navigate(route.clone()))
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .w_full()
+                            .h(px(48.0))
+                            .gap(px(3.0))
+                            .rounded(px(9.0))
+                            .bg({
+                                let selected = selected.clone();
+                                move || {
+                                    if selected() {
+                                        p.bg_card
+                                    } else {
+                                        Color::TRANSPARENT
+                                    }
+                                }
+                            })
+                            .text_color(move || if selected() { p.accent } else { p.text_2 })
+                            .hover(move |style| style.bg(p.bg_hover).text_color(p.text_1))
+                            .focus_visible(move |style| {
+                                style.outline(px(2.0)).outline_color(p.accent)
+                            })
+                            .child(icon_view(icon, 19.0, p.text_2).stroke_current())
+                            .child(text(label).text_size(px(11.0))),
+                    )
+            },
+        );
+        let body = view()
+            .flex_row()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(
+                scroll()
+                    .flex_shrink_0()
+                    .w(px(ui_kit::RAIL_WIDTH))
+                    .bg(p.bg_rail)
+                    .border_r_1()
+                    .border_r_color(p.border)
+                    .child(rail),
+            )
+            .child(
+                view()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .bg(p.bg_canvas)
+                    .child(diagnostics::strip(self))
+                    .child(dynamic(move || self.route_page(self.route.get(), p))),
+            );
+        view()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(body)
+            .child(dynamic(move || {
+                self.overlay
+                    .get()
+                    .map(|overlay| self.overlay_view(overlay, p))
+            }))
+            .into_element()
+    }
+
+    fn route_page(self, route: Route, p: UiPalette) -> AnyElement {
+        match route {
+            Route::Devices => {
+                let inbound: Memo<Option<InboundFileOffer>> = computed(move || {
+                    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                    return self.state.with(|state| state.files.inbound_offer());
+                    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+                    None
+                });
+                devices_v3::devices_view(
+                    self.state,
+                    self.devices_home,
+                    inbound,
+                    devices_v3::DevicesCallbacks {
+                        actions: self.device_actions(),
+                        open_detail: Rc::new(move |id, tab| self.open_detail(id, tab)),
+                        show_inbound_offer: Rc::new(move |_offer| {
+                            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                            self.open_files(Some(_offer.peer_id.clone()));
+                        }),
+                        add_or_share: Some(Rc::new(move || {
+                            self.overlay.set(Some(Overlay::AddOrShare))
+                        })),
+                    },
+                    p,
+                )
+            }
+            Route::Device(id) => device_detail_v3::device_detail_view(
+                self.state,
+                id,
+                device_detail_v3::DeviceDetailMode::Member,
+                self.detail_tab,
+                device_detail_v3::DeviceDetailCallbacks {
+                    actions: self.device_actions(),
+                    back: Rc::new(move || self.navigate(Route::Devices)),
+                    files: Rc::new(move |_id, mode| {
+                        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                        if matches!(mode, device_detail_v3::DeviceDetailMode::Member) {
+                            return shares::peer_files_view(self, _id);
+                        }
+                        let _ = mode;
+                        ui_kit::empty_state("文件不可用", "此会话未提供文件工作台。", p)
+                            .into_element()
+                    }),
+                    diagnostics: Rc::new(move |_| diagnostics::diagnostics_panel(self)),
+                    links: Rc::new(move |_id| {
+                        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                        return links::peer_links_view(self, _id.to_owned());
+                        #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+                        ui_kit::empty_state("链路信息不可用", "此宿主未提供链路探测。", p)
+                            .into_element()
+                    }),
+                },
+                p,
+            ),
+            Route::Cross => self.scrolling_page(cross_v3::render(self, self.cross_tab)),
+            Route::Network => self.scrolling_page(network_v3::network_view(
+                self.state,
+                self.network_tab,
+                move |action| self.send(action),
+                QR,
+                p,
+            )),
+            Route::Settings => self.scrolling_page(self.settings()),
+            Route::Diagnostics => self.scrolling_page(diagnostics::diagnostics_panel(self)),
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            Route::Files(peer) => {
+                let panel = match peer {
+                    Some(peer) => shares::peer_files_view(self, peer),
+                    None => shares::panel(self),
+                };
+                self.scrolling_page(panel)
+            }
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            Route::Stream => self.scrolling_page(self.desktop_stream.render(self)),
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            Route::Links => self.scrolling_page(self.links.render(self)),
+        }
+    }
+
+    fn scrolling_page(self, body: AnyElement) -> AnyElement {
+        scroll()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(
+                view()
+                    .px(move || {
+                        px(if self.devices_home.width.get() < 780.0 {
+                            14.0
+                        } else {
+                            28.0
+                        })
+                    })
+                    .py(px(18.0))
+                    .child(body),
+            )
+            .into_element()
+    }
+
+    fn overlay_view(self, overlay: Overlay, p: UiPalette) -> AnyElement {
+        let close = move || self.close_overlay();
+        match overlay {
+            Overlay::AddOrShare => modal_backdrop_card("添加设备或分享", close, p)
+                .child(when(
+                    move || self.state.with(|state| state.administrator),
+                    move || view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(action_button("邀请新设备", ButtonVariant::Primary, true, move || {
+                            self.show_invitation(String::new());
+                        }, p))
+                        .child(action_button("入网码与访客", ButtonVariant::Secondary, true, move || {
+                            self.open_network(NetworkTab::Invites);
+                        }, p)),
+                ))
+                .child(action_button("成员与审批", ButtonVariant::Secondary, true, move || {
+                    self.open_network(NetworkTab::Members);
+                }, p).self_start())
+                .child({
+                    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                    let files = Some(action_button("发送文件", ButtonVariant::Secondary, true, move || {
+                        self.open_files(None);
+                    }, p).self_start());
+                    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+                    let files = None::<nsh_base::ButtonElement>;
+                    files
+                })
+                .into_element(),
+            Overlay::Invite => when(
+                move || self.state.with(|state| state.administrator),
+                move || network_v3::invitation_dialog(
+                    self.state, self.dispatch(), QR, self.pairing_draft, close, p,
+                ),
+            ).into_element(),
+            Overlay::AlreadyJoined => modal_backdrop_card("本机已在私有网中", close, p)
+                .child(inline_note(
+                    "本机已加入一个私有网，不能直接使用其他网络的邀请。请先在网络设置中确认是否需要退出当前私有网。",
+                    ui_kit::Tone::Neutral,
+                    p,
+                ))
+                .child(action_button("安全与恢复", ButtonVariant::Secondary, true, move || {
+                    self.open_network(NetworkTab::Recovery);
+                }, p).self_start())
+                .into_element(),
+        }
+    }
+
+    fn settings(self) -> AnyElement {
+        settings_v3::settings_page(
+            self,
+            settings_v3::SettingsCallbacks {
+                #[cfg(windows)]
+                set_close_to_tray: Some(Rc::new(move |enabled| self.set_close_to_tray(enabled))),
+                #[cfg(not(windows))]
+                set_close_to_tray: None,
+                #[cfg(windows)]
+                close_interface: Some(Rc::new(move || self.close_interface())),
+                #[cfg(not(windows))]
+                close_interface: None,
+                #[cfg(windows)]
+                quit: Some(Rc::new(move || self.quit())),
+                #[cfg(not(windows))]
+                quit: None,
+                open_logs: Rc::new(move || diagnostics::open_log(self)),
+                open_diagnostics: Rc::new(move || self.navigate(Route::Diagnostics)),
+                open_safety: Rc::new(move || self.open_network(NetworkTab::Recovery)),
+            },
+            self.close_to_tray,
+            self.netcheck_expanded,
+        )
+    }
+
+    #[cfg(windows)]
+    fn set_close_to_tray(self, enabled: bool) {
+        let Some(store) = self.preferences.get_untracked() else {
+            self.message.set("应用设置目录不可用。".into());
+            return;
+        };
+        let prefs = ui_preferences::UiPreferences { close_to_tray: enabled };
+        match store.save(&prefs) {
+            Ok(()) => self.close_to_tray.set(enabled),
+            Err(error) => self.message.set(format!(
+                "无法保存窗口设置：{}",
+                sanitize_diagnostic_text(&error.to_string())
+            )),
+        }
+    }
+
+    #[cfg(windows)]
+    fn close_interface(self) {
+        if self.close_to_tray.get_untracked() {
+            element::desktop::main_window().hide();
+        } else {
+            self.quit();
+        }
+    }
+
+    #[cfg(windows)]
+    fn quit(self) {
+        if self.quitting.get_untracked() {
+            return;
+        }
+        let (done, closed) = tokio::sync::oneshot::channel();
+        self.quitting.set(true);
+        self.send(Action::Quit(done));
+        self.owner.run(|| {
+            spawn(async move {
+                match closed.await {
+                    Ok(Ok(())) => element::desktop::quit(),
+                    result => {
+                        self.quitting.set(false);
+                        self.message.set(match result {
+                            Ok(Err(error)) => error,
+                            _ => "界面未能正常退出。".into(),
+                        });
+                    }
+                }
+            });
+        });
     }
 }
 
 fn normalize_link(link: &str) -> String {
-    link.replacen("miocube-onboarding://invite/", "miopunch://invite/", 1)
+    let link = link.trim();
+    for kind in ["invite/", "pair/", "guest/"] {
+        if let Some(payload) = link
+            .strip_prefix("miocube-onboarding://")
+            .and_then(|path| path.strip_prefix(kind))
+        {
+            return format!("miopunch://{kind}{payload}");
+        }
+    }
+    link.to_owned()
 }
 
 fn valid_link(link: &str) -> bool {
-    link.starts_with("miopunch://invite/") || link.starts_with("miopunch://pair/")
+    ["miopunch://invite/", "miopunch://pair/", "miopunch://guest/"]
+        .iter()
+        .any(|prefix| {
+            link.strip_prefix(*prefix)
+                .is_some_and(|payload| !payload.is_empty())
+        })
 }
 
-fn action_label(action: DeviceAction) -> &'static str {
-    match action {
-        DeviceAction::AppointAdministrator => "设为管理员",
-        DeviceAction::DemoteAdministrator => "撤销管理员",
-        DeviceAction::RemoveMember => "移除设备",
-        DeviceAction::Leave => "退出网络",
-    }
+fn is_guest_link(link: &str) -> bool {
+    ["miopunch://guest/", "miocube-onboarding://guest/"]
+        .iter()
+        .any(|prefix| link.trim().strip_prefix(*prefix).is_some_and(|payload| !payload.is_empty()))
 }
 
 fn short_id(value: &str) -> &str {
@@ -682,37 +802,34 @@ pub fn App() -> impl IntoElement {
     let Some(base) = element::data_dir().or_else(platform_data) else {
         return view().child(text("应用数据目录不可用。"));
     };
-    let ui = Ui {
-        #[cfg(feature = "host-runtime")]
-        worker: worker(base),
-        #[cfg(not(feature = "host-runtime"))]
-        worker: worker(),
-        #[cfg(any(windows, test, not(feature = "host-runtime")))]
-        owner: Owner::current(),
-        state: signal(Snapshot::default()),
-        draft: signal(String::new()),
-        initial_alias: signal(String::new()),
-        alias_edit: signal(None),
-        message: signal(String::new()),
-        tab: signal(Tab::Devices),
-        confirmation: signal(None),
-        #[cfg(any(windows, test, not(feature = "host-runtime")))]
-        desktop_input: desktop_input::Panel::new(),
-        #[cfg(any(windows, test, not(feature = "host-runtime")))]
-        desktop_stream: desktop_stream::Panel::new(),
-        #[cfg(any(windows, test, not(feature = "host-runtime")))]
-        links: links::Panel::new(),
-        #[cfg(target_os = "android")]
-        recovery_exported: signal(false),
-    };
+    #[cfg(feature = "host-runtime")]
+    let worker = worker(base);
+    #[cfg(not(feature = "host-runtime"))]
+    let worker = worker();
+    let ui = Ui::new(worker, Snapshot::default());
+    ui_kit::apply_v3_theme(false);
+    effect(move || ui.devices_home.width.set(element::window().width.0));
     #[cfg(all(windows, feature = "host-runtime"))]
     if let Err(error) = windows_share::start_receiver(ui.worker.sender.clone()) {
         ui.message.set(error);
     }
     #[cfg(windows)]
-    keep_window_background(ui);
-    #[cfg(windows)]
-    let tray_background_controls = signal(false);
+    {
+        if let Some(path) = element::data_dir()
+            .map(|dir| dir.join("ui-preferences.json"))
+            .or_else(ui_preferences::default_user_prefs_path)
+        {
+            let store = ui_preferences::UiPreferencesStore::new(path);
+            ui.close_to_tray.set(store.load().close_to_tray);
+            ui.preferences.set(Some(store));
+        }
+        keep_window_background(ui);
+        let background_controls = computed(move || {
+            ui.state
+                .with(|state| state.runtime_mode.background_service_controls())
+        });
+        effect(move || apply_tray_menu(ui, background_controls.get()));
+    }
     element::set_interval(Duration::from_millis(300), move || {
         let next = ui
             .worker
@@ -720,109 +837,54 @@ pub fn App() -> impl IntoElement {
             .lock()
             .expect("onboarding view state")
             .clone();
-        if next != ui.state.get() {
-            #[cfg(windows)]
-            {
-                if next.external_share != ui.state.with(|state| state.external_share) {
-                    ui.tab.set(Tab::Share);
-                    element::desktop::main_window().focus();
-                }
-                let background_controls = next.runtime_mode.background_service_controls();
-                if background_controls != tray_background_controls.get() {
-                    tray_background_controls.set(background_controls);
-                    apply_tray_menu(ui, background_controls);
-                }
-            }
-            ui.state.set(next);
-        }
+        ui.apply_snapshot(next);
         #[cfg(target_os = "android")]
-        {
-            if let Some(scanned) = android::take() {
-                ui.load_link(scanned);
-            }
-            if let Some(saved) = android::SAVE_RESULT
-                .lock()
-                .expect("recovery export result")
-                .take()
-            {
-                if saved {
-                    ui.recovery_exported.set(true);
-                    ui.message.set("恢复卡已写入你选的位置。".into());
-                } else {
-                    ui.message.set("恢复卡尚未保存。".into());
-                }
-            }
+        if let Some(scanned) = android::take() {
+            ui.load_link(&scanned);
         }
     });
     spawn(async move {
         loop {
             let url = next_url_scheme_open().await;
-            if url.starts_with("miocube-onboarding://invite/") {
-                ui.load_link(url);
+            if url.starts_with("miocube-onboarding://") || is_guest_link(&url) {
+                ui.load_link(&url);
             }
         }
     });
-    let content = move || {
-        scroll().flex_1().child(
-            view()
-                .p_5()
-                .gap_4()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .child(text("MioCube").text_size(px(32.0)))
-                        .child(
-                            view()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.0))
-                                .bg(move || theme().muted)
-                                .child(text(move || {
-                                    ui.state.with(|state| state.runtime_mode.badge_label())
-                                })),
-                        ),
-                )
-                .child(ui.screen_region())
-                .child(
-                    text(move || {
-                        let message = ui.message.get();
-                        if message.is_empty() {
-                            ui.state.get().message
-                        } else {
-                            message
-                        }
-                    })
-                    .text_color(move || theme().muted_foreground),
-                ),
-        )
-    };
-    #[cfg(windows)]
-    let content = {
-        // Keep the OLE drop destination mounted while the share page refreshes.
-        let sharing = computed(move || {
-            ui.tab.get() == Tab::Share && ui.state.with(|s| s.stage == Stage::Ready)
-        });
-        dynamic(move || {
-            let page = content();
-            if sharing.get() {
-                page.on_file_drop(move |event: &element::FileDropEvent| {
-                    shares::accept_drop(ui, event)
-                })
-            } else {
-                page
-            }
-        })
-    };
-    #[cfg(not(windows))]
-    let content = content();
+
+    let p = UiPalette::light();
+    let feedback = computed(move || {
+        let local = ui.message.get();
+        if local.is_empty() {
+            ui.state.with(|state| state.message.clone())
+        } else {
+            local
+        }
+    });
     view()
         .flex_1()
+        .min_h(px(0.0))
         .p_safe_area()
-        .bg(move || theme().background)
-        .text_color(move || theme().foreground)
-        .child(content)
+        .bg(p.bg_canvas)
+        .text_color(p.text_1)
+        .text_size(px(13.5))
+        .child(ui.screen_region())
+        .child(when(
+            move || !feedback.with(String::is_empty),
+            move || {
+                view()
+                    .flex_shrink_0()
+                    .px(px(18.0))
+                    .py(px(7.0))
+                    .border_t_1()
+                    .border_t_color(p.border)
+                    .bg(p.bg_card)
+                    .child(
+                        text(move || sanitize_diagnostic_text(&feedback.get()))
+                            .text_color(p.text_2),
+                    )
+            },
+        ))
 }
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
@@ -868,16 +930,12 @@ fn keep_window_background(ui: Ui) {
     let mut attributes = WindowAttributes::default();
     attributes.close_on_press = Some(false);
     window.set(attributes);
-    window.on_close_press(|_| main_window().hide());
-    let background_controls = ui
-        .state
-        .with_untracked(|state| state.runtime_mode.background_service_controls());
-    apply_tray_menu(ui, background_controls);
+    window.on_close_press(move |_| ui.close_interface());
 }
 
 #[cfg(windows)]
 fn apply_tray_menu(ui: Ui, background_controls: bool) {
-    use element::desktop::{MenuItem, main_window, quit, set_tray, tray};
+    use element::desktop::{MenuItem, main_window, set_tray, tray};
 
     let items: Vec<MenuItem> = tray_menu_descriptors(background_controls)
         .into_iter()
@@ -887,19 +945,7 @@ fn apply_tray_menu(ui: Ui, background_controls: bool) {
                 .on_select(move || ui.send(crate::node::Action::ControlBackgroundService(true))),
             TrayMenuAction::StopService => MenuItem::new(label)
                 .on_select(move || ui.send(crate::node::Action::ControlBackgroundService(false))),
-            TrayMenuAction::Quit => MenuItem::new(label).on_select(move || {
-                let (done, closed) = tokio::sync::oneshot::channel();
-                ui.send(crate::node::Action::Quit(done));
-                ui.owner.run(|| {
-                    spawn(async move {
-                        match closed.await {
-                            Ok(Ok(())) => quit(),
-                            Ok(Err(error)) => ui.message.set(error),
-                            Err(_) => ui.message.set("界面未能正常退出。".into()),
-                        }
-                    });
-                });
-            }),
+            TrayMenuAction::Quit => MenuItem::new(label).on_select(move || ui.quit()),
         })
         .collect();
     let tooltip = if background_controls {
@@ -1008,7 +1054,8 @@ pub(crate) mod recovery_staging {
 
 #[cfg(target_os = "android")]
 mod android {
-    use nsh::jni::{
+    use super::{Action, Signal, element, recovery_staging, recovery_v3::Dispatch, spawn};
+    use nsh_platform_android::jni::{
         JNIEnv,
         objects::{JByteArray, JClass},
         sys::{jboolean, jint, jstring},
@@ -1017,11 +1064,58 @@ mod android {
         Mutex,
         atomic::{AtomicBool, Ordering},
     };
+    use tokio::sync::oneshot;
 
-    pub static REQUESTED: AtomicBool = AtomicBool::new(false);
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
     static VALUE: Mutex<Option<String>> = Mutex::new(None);
-    pub static SAVE_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
-    pub static SAVE_RESULT: Mutex<Option<bool>> = Mutex::new(None);
+    static SAVE_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+    static SAVE_RESULT: Mutex<Option<oneshot::Sender<bool>>> = Mutex::new(None);
+
+    pub(super) fn scan(error: Signal<String>) {
+        REQUESTED.store(true, Ordering::Release);
+        spawn(async move {
+            if !element::open_url("miocube-onboarding-scan://open").await {
+                REQUESTED.store(false, Ordering::Release);
+                let _ = error.try_set("无法打开相机。".into());
+            }
+        });
+    }
+
+    pub(super) async fn save_recovery_card(
+        send: Dispatch,
+        passphrase: miocube_types::host_ipc::LocalApiSecret,
+    ) -> Result<(), String> {
+        let directory = element::data_dir()
+            .or_else(super::platform_data)
+            .ok_or("无法打开应用文件目录。")?;
+        recovery_staging::remove_legacy_card(&directory);
+        let path = recovery_staging::next_staging_path(&directory);
+        let (done, written) = oneshot::channel();
+        send(Action::ExportRecovery {
+            path: path.clone(),
+            passphrase,
+            receipt: Some(done),
+        });
+        if !matches!(written.await, Ok(Ok(()))) {
+            let _ = std::fs::remove_file(path);
+            return Err("无法导出恢复卡。".into());
+        }
+
+        let (done, saved) = oneshot::channel();
+        *SAVE_RESULT.lock().expect("recovery export result") = Some(done);
+        *SAVE_PATH.lock().expect("recovery export path") = Some(path.clone());
+        if !element::open_url("miocube-onboarding-save://open").await {
+            SAVE_RESULT.lock().expect("recovery export result").take();
+            SAVE_PATH.lock().expect("recovery export path").take();
+            let _ = std::fs::remove_file(path);
+            return Err("无法打开系统保存窗口。".into());
+        }
+        if matches!(saved.await, Ok(true)) {
+            Ok(())
+        } else {
+            Err("恢复卡尚未保存。".into())
+        }
+    }
 
     #[unsafe(no_mangle)]
     extern "system" fn Java_org_miocube_onboarding_SaveActivity_requestedFile(
@@ -1035,6 +1129,9 @@ mod android {
             Ok(value) => value.into_raw(),
             Err(_) => {
                 let _ = std::fs::remove_file(&path);
+                if let Some(done) = SAVE_RESULT.lock().expect("recovery export result").take() {
+                    let _ = done.send(false);
+                }
                 std::ptr::null_mut()
             }
         }
@@ -1046,7 +1143,9 @@ mod android {
         _: JClass,
         saved: jboolean,
     ) {
-        *SAVE_RESULT.lock().expect("recovery export result") = Some(saved != 0);
+        if let Some(done) = SAVE_RESULT.lock().expect("recovery export result").take() {
+            let _ = done.send(saved != 0);
+        }
     }
 
     pub fn take() -> Option<String> {
@@ -1087,6 +1186,6 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-nsh::ui_sets!(vec![nsh_base::registry()]);
+nsh_platform_android::ui_sets!(vec![nsh_base::registry()]);
 #[cfg(target_os = "android")]
-nsh::main!(root());
+nsh_platform_android::main!(root());

@@ -3,36 +3,29 @@
 //! In-process network fixtures for the L2 integration suites.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     future::Future,
-    io,
     net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::Arc,
+    time::Duration,
 };
 
 use iroh::{
-    Endpoint,
+    Endpoint, EndpointAddr, SecretKey,
     endpoint::{RestrictedEndpoint, presets},
 };
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 use miopunch_native_probe::{
+    admission_gate::{AdmissionGate, ProtocolScope},
+    admission_proof::{AdmissionScope, AdmissionSecret},
     forwarding::{Protocol, ServeRule},
+    member_transport::{MemberForwarder, MemberSignalingTransport, SignalingLease},
     native_client::{ClientError, NativeClient},
     native_network::NativeNetwork,
     resources::{Resource, ResourceConfig, ResourceTable, ResourceUse},
     service_policy::{Service, ServiceRule},
 };
 use p2panda_core::{Hash, VerifyingKey};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
-    sync::mpsc,
-    task::{JoinHandle, JoinSet},
-};
-
-#[path = "../support/relay_contact_broker.rs"]
-pub mod mqtt_broker;
-
 pub async fn grant_member_service(
     provider: &NativeClient,
     service: Service,
@@ -146,211 +139,123 @@ pub fn local_custom_resource_config(
     config
 }
 
-pub struct LocalIrcServer {
-    addr: SocketAddr,
-    accept_task: JoinHandle<()>,
+/// A real three-member contact carrier, with independent IP connections on
+/// the outer hop. Test endpoints bind the two adapters before attaching them,
+/// so their inner handshake can start with no direct address in the dial.
+pub struct MemberSignalingFixture {
+    hub: RestrictedEndpoint,
+    links: [RestrictedEndpoint; 2],
+    forwarder: MemberForwarder,
+    pub transports: [Arc<MemberSignalingTransport>; 2],
 }
 
-impl LocalIrcServer {
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
-    }
+impl MemberSignalingFixture {
+    const LINK: &'static [u8] = b"miopunch/test-contact-link/1";
 
-    pub fn url(&self) -> String {
-        format!("irc://127.0.0.1:{}/miopunch", self.addr.port())
-    }
-
-    pub async fn spawn() -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind loopback IRC listener");
-        let addr = listener.local_addr().expect("get loopback IRC address");
-        let accept_task = tokio::spawn(async move {
-            let clients = Arc::new(Mutex::new(BTreeMap::new()));
-            let mut sessions = JoinSet::new();
-            let mut next_id = 0;
-            loop {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        let (socket, _) = accepted.expect("accept loopback IRC client");
-                        let id = next_id;
-                        next_id += 1;
-                        let clients = Arc::clone(&clients);
-                        sessions.spawn(async move {
-                            let _ = serve_irc_client(socket, id, &clients).await;
-                            clients.lock().unwrap().remove(&id);
-                        });
-                    }
-                    Some(result) = sessions.join_next() => {
-                        result.expect("loopback IRC client task panicked");
-                    }
-                }
-            }
-        });
-        Self { addr, accept_task }
-    }
-}
-
-impl Drop for LocalIrcServer {
-    fn drop(&mut self) {
-        // The accept task owns the JoinSet, which aborts all remaining sessions.
-        self.accept_task.abort();
-    }
-}
-
-const IRC_QUEUE_CAPACITY: usize = 64;
-
-struct IrcClient {
-    nick: String,
-    has_user: bool,
-    registered: bool,
-    channels: BTreeSet<String>,
-    outgoing: mpsc::Sender<String>,
-}
-
-async fn serve_irc_client(
-    socket: TcpStream,
-    id: usize,
-    clients: &Mutex<BTreeMap<usize, IrcClient>>,
-) -> io::Result<()> {
-    let (reader, mut writer) = socket.into_split();
-    let mut lines = BufReader::new(reader).lines();
-    let (outgoing, mut messages) = mpsc::channel(IRC_QUEUE_CAPACITY);
-    clients.lock().unwrap().insert(
-        id,
-        IrcClient {
-            nick: String::new(),
-            has_user: false,
-            registered: false,
-            channels: BTreeSet::new(),
-            outgoing,
-        },
-    );
-
-    loop {
-        tokio::select! {
-            biased;
-            Some(message) = messages.recv() => writer.write_all(message.as_bytes()).await?,
-            line = lines.next_line() => {
-                let Some(line) = line? else { return Ok(()) };
-                if !handle_irc_line(&mut clients.lock().unwrap(), id, &line) {
-                    return Ok(());
-                }
-            }
-        }
-    }
-}
-
-fn handle_irc_line(clients: &mut BTreeMap<usize, IrcClient>, id: usize, line: &str) -> bool {
-    let (command, args) = split_irc_arg(line);
-    let (param, rest) = split_irc_arg(args);
-    let client = clients.get_mut(&id).expect("IRC session is tracked");
-    // Never hold the shared client map across an await or block healthy
-    // sessions on a slow recipient. Fail a session if its own reply cannot fit.
-    match command.to_ascii_uppercase().as_str() {
-        "CAP" if param.eq_ignore_ascii_case("LS") => {
-            return client
-                .outgoing
-                .try_send(":loopback CAP * LS :\r\n".into())
-                .is_ok();
-        }
-        "NICK" | "USER" if !param.is_empty() => {
-            if command.eq_ignore_ascii_case("NICK") {
-                client.nick = param.to_owned();
-            } else {
-                client.has_user = true;
-            }
-            if !client.registered && client.has_user && !client.nick.is_empty() {
-                client.registered = true;
-                let nick = &client.nick;
-                // The native IRC client requires an ISUPPORT line to qualify the route.
-                if client
-                    .outgoing
-                    .try_send(format!(
-                        ":loopback 001 {nick} :Welcome\r\n\
-                     :loopback 005 {nick} CHANTYPES=#& :are supported by this server\r\n"
-                    ))
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        "PING" if !args.is_empty() => {
-            return client
-                .outgoing
-                .try_send(format!(":loopback PONG loopback {args}\r\n"))
-                .is_ok();
-        }
-        "JOIN" if client.registered => {
-            let nick = &client.nick;
-            for channel in param.split(',').filter(|channel| is_irc_channel(channel)) {
-                client.channels.insert(irc_fold(channel));
-                if client
-                    .outgoing
-                    .try_send(format!(
-                        ":{nick}!u@localhost JOIN {channel}\r\n\
-                     :loopback 366 {nick} {channel} :End of /NAMES list.\r\n"
-                    ))
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-        }
-        "PART" if client.registered => {
-            for channel in param.split(',') {
-                client.channels.remove(&irc_fold(channel));
-            }
-        }
-        "PRIVMSG" if client.registered && !param.is_empty() && !rest.is_empty() => {
-            let payload = rest.strip_prefix(':').unwrap_or(rest);
-            let message = format!(
-                ":{}!u@localhost PRIVMSG {param} :{payload}\r\n",
-                client.nick
+    pub async fn new() -> Self {
+        let keys = std::array::from_fn::<_, 3, _>(|_| SecretKey::generate());
+        let members = keys.each_ref().map(|key| *key.public().as_bytes());
+        let gates = keys.each_ref().map(|key| {
+            let gate = AdmissionGate::new(
+                key.public(),
+                AdmissionScope::new([41; 32], 0),
+                Some(AdmissionSecret::from_saved([42; 32])),
             );
-            let target = irc_fold(param);
-            let channel = is_irc_channel(param);
-            for (&peer_id, peer) in clients.iter() {
-                if peer_id == id || !peer.registered {
-                    continue;
-                }
-                let matches_target = if channel {
-                    peer.channels.contains(&target)
-                } else {
-                    irc_fold(&peer.nick) == target
-                };
-                if matches_target {
-                    let _ = peer.outgoing.try_send(message.clone());
-                }
-            }
+            gate.update_authorization(members, []);
+            gate.register_protocol(Self::LINK, ProtocolScope::Member);
+            gate
+        });
+        let [left, right, hub_key] = keys;
+        let [left_gate, right_gate, hub_gate] = gates;
+        let hub = Self::bind(&hub_gate, hub_key).await;
+        let transports = [left_gate.clone(), right_gate.clone()]
+            .map(|gate| Arc::new(MemberSignalingTransport::new(hub.id(), gate)));
+        let links = [
+            Self::bind(&left_gate, left).await,
+            Self::bind(&right_gate, right).await,
+        ];
+        Self {
+            hub,
+            links,
+            forwarder: MemberForwarder::new(hub_gate),
+            transports,
         }
-        "QUIT" => return false,
-        // PASS and unsupported commands need no reply in the fixture.
-        _ => {}
     }
-    true
+
+    async fn bind(gate: &AdmissionGate, key: SecretKey) -> RestrictedEndpoint {
+        gate.configure(
+            Endpoint::builder(presets::Minimal)
+                .secret_key(key)
+                .alpns(vec![Self::LINK.to_vec()])
+                .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                .unwrap(),
+        )
+        .bind()
+        .await
+        .unwrap()
+    }
+
+    pub async fn attach(&self) -> Vec<SignalingLease> {
+        let address = self.hub.addr();
+        let target = EndpointAddr::new(address.id).with_ip_addr(
+            *address
+                .ip_addrs()
+                .find(|addr| addr.ip().is_loopback())
+                .unwrap(),
+        );
+        let mut leases = Vec::new();
+        for (link, transport) in self.links.iter().zip(&self.transports) {
+            let (client, server) = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(link.connect(target.clone(), Self::LINK), async {
+                    self.hub.accept().await.unwrap().await
+                })
+            })
+            .await
+            .expect("bounded outer member connection");
+            let (client, server) = (client.unwrap(), server.unwrap());
+            let lifetime = Duration::from_secs(60);
+            let (client, server) = tokio::join!(
+                transport.attach(&client, lifetime),
+                self.forwarder.accept_link(&server, lifetime),
+            );
+            leases.extend([client.unwrap(), server.unwrap()]);
+        }
+        assert_eq!(self.forwarder.active_links(), 2);
+        leases
+    }
+
+    pub async fn close(self, mut leases: Vec<SignalingLease>) {
+        for lease in &mut leases {
+            lease.close().await;
+        }
+        assert_eq!(self.forwarder.active_links(), 0);
+        assert!(
+            self.transports
+                .iter()
+                .all(|transport| transport.address().is_err())
+        );
+        let [left, right] = self.links;
+        tokio::join!(left.close(), right.close(), self.hub.close());
+    }
 }
 
-fn split_irc_arg(line: &str) -> (&str, &str) {
-    let line = line.trim_start_matches(' ');
-    let (arg, rest) = line.split_once(' ').unwrap_or((line, ""));
-    (arg, rest.trim_start_matches(' '))
-}
-
-fn is_irc_channel(target: &str) -> bool {
-    target.starts_with(['#', '&'])
-}
-
-fn irc_fold(name: &str) -> String {
-    name.chars()
-        .map(|ch| match ch {
-            '[' => '{',
-            ']' => '}',
-            '\\' => '|',
-            _ => ch.to_ascii_lowercase(),
+pub async fn wait_for_maintenance(
+    node: &miopunch_native_probe::network_maintenance::MaintainedNetwork,
+    ready: impl FnMut(&miopunch_native_probe::network_maintenance::MaintenanceStatus) -> bool,
+) -> miopunch_native_probe::network_maintenance::MaintenanceStatus {
+    let mut updates = node.watch_maintenance();
+    let status = tokio::time::timeout(Duration::from_secs(30), updates.wait_for(ready))
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "maintenance did not converge: {:?}",
+                node.maintenance_status()
+            )
         })
-        .collect()
+        .expect("maintenance owner stopped while waiting");
+    status.clone()
 }
 
 pub fn run_with_large_stack<F, Fut, T>(name: &str, fut_fn: F) -> T
@@ -375,33 +280,4 @@ where
         .expect("spawn large-stack integration test thread")
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn local_irc_client_reply_queue_stops_at_capacity() {
-        let (outgoing, mut messages) = mpsc::channel(IRC_QUEUE_CAPACITY);
-        let mut clients = BTreeMap::from([(
-            0,
-            IrcClient {
-                nick: String::new(),
-                has_user: false,
-                registered: false,
-                channels: BTreeSet::new(),
-                outgoing,
-            },
-        )]);
-        for _ in 0..IRC_QUEUE_CAPACITY {
-            assert!(handle_irc_line(&mut clients, 0, "PING :ready"));
-        }
-        assert!(!handle_irc_line(&mut clients, 0, "PING :overflow"));
-        assert_eq!(
-            messages.try_recv().unwrap(),
-            ":loopback PONG loopback :ready\r\n"
-        );
-        assert!(handle_irc_line(&mut clients, 0, "PING :after-drain"));
-    }
 }

@@ -62,7 +62,7 @@ impl EndpointHooks for HoldOutgoing {
     }
 }
 
-async fn admitted_pair(dir: &Path, url: &RelayUrl) -> (NativeNetwork, EndpointId) {
+pub(super) async fn admitted_pair(dir: &Path, url: &RelayUrl) -> (NativeNetwork, EndpointId) {
     let mut admin = NativeNetwork::create(dir.join("admin")).await.unwrap();
     let mut joining = NativeNetwork::join(dir.join("joining"), admin.manual_invitation().unwrap())
         .await

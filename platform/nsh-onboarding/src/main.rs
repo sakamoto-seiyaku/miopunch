@@ -3,6 +3,7 @@
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use miocube_onboarding::launch::{LaunchConfig, LaunchMode};
+    use nsh_core::{Points, Size, desktop::MainWindowOptions, prelude::Appearance};
 
     install_panic_hook(None);
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -60,7 +61,8 @@ fn main() -> std::process::ExitCode {
     let mut options = nsh_platform_windows::AppOptions {
         app_id: miocube_onboarding::APP_ID.into(),
         title: "MioCube".into(),
-        size: (550, 700),
+        size: (1240, 780),
+        appearance: Appearance::Light,
         schemes: vec!["miocube-onboarding".into()],
         single_instance: true,
         ..Default::default()
@@ -106,12 +108,15 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     }
-    let mut root = miocube_onboarding::root().app_id(options.app_id.clone());
+    // Keep the system caption and window controls; the Light rail starts below them.
+    let mut window_options = MainWindowOptions::default();
+    window_options.attributes.min_size = Some(Some(Size::new(Points(640.0), Points(480.0))));
     if launch.mode == LaunchMode::Tray && !launch.host_only {
-        let mut window_options = nsh_core::desktop::MainWindowOptions::default();
         window_options.default_visible = Some(false);
-        root = root.main_window(window_options);
     }
+    let root = miocube_onboarding::root()
+        .app_id(options.app_id.clone())
+        .main_window(window_options);
     nsh_platform_windows::set_ui_sets(vec![nsh_base::registry()]);
     nsh_platform_windows::run_app(nsh_platform_windows::AppSource::Rust(root), options)
 }

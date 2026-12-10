@@ -5,17 +5,14 @@ mod delayed_relay;
 #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
 #[path = "../support/native_service_backup.rs"]
 mod native_service_backup;
-#[path = "../support/native_service_nat.rs"]
+#[path = "native_service_nat.rs"]
 mod native_service_nat;
-#[path = "../support/native_service_parallel.rs"]
+#[path = "native_service_parallel.rs"]
 mod native_service_parallel;
-#[path = "../support/native_service_recovery.rs"]
+#[path = "native_service_recovery.rs"]
 mod native_service_recovery;
-#[path = "../support/native_service_tcp_nat.rs"]
+#[path = "native_service_tcp_nat.rs"]
 mod native_service_tcp_nat;
-#[path = "../support/relay_contact_broker.rs"]
-#[allow(dead_code)]
-mod relay_contact_broker;
 
 use crate::common::{grant_member_forward, grant_member_service};
 use std::{
@@ -36,7 +33,7 @@ use miopunch_native_probe::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    time::{Instant, sleep, timeout},
+    time::{sleep, timeout, Instant},
 };
 
 const IO: Duration = Duration::from_secs(5);
@@ -123,10 +120,7 @@ impl Pair {
     }
 }
 
-async fn update_saved_resources(
-    path: &std::path::Path,
-    update: impl FnOnce(&mut ResourceConfig),
-) {
+async fn update_saved_resources(path: &std::path::Path, update: impl FnOnce(&mut ResourceConfig)) {
     let node = NativeNetwork::open(path).await.unwrap();
     let mut resources = node.resource_configuration().unwrap();
     update(&mut resources);
@@ -440,24 +434,20 @@ async fn ordinary_service_close_and_revocation_are_scoped_until_membership_ends(
         flow(provider, Protocol::Udp).is_null() && flow(consumer, Protocol::Udp).is_null()
     })
     .await;
-    assert!(
-        timeout(
-            IO,
-            consumer.forward_exchange(target.clone(), Protocol::Udp, udp_address, b"denied", 1)
-        )
-        .await
-        .expect("the provider promptly rejects a new unauthorized UDP stream")
-        .is_err()
-    );
+    assert!(timeout(
+        IO,
+        consumer.forward_exchange(target.clone(), Protocol::Udp, udp_address, b"denied", 1)
+    )
+    .await
+    .expect("the provider promptly rejects a new unauthorized UDP stream")
+    .is_err());
     let mut denied = [0; 64];
-    assert!(
-        timeout(
-            Duration::from_millis(150),
-            udp_target.recv_from(&mut denied)
-        )
-        .await
-        .is_err()
-    );
+    assert!(timeout(
+        Duration::from_millis(150),
+        udp_target.recv_from(&mut denied)
+    )
+    .await
+    .is_err());
     tcp_round_trip(
         &mut client_socket,
         &mut target_socket,
@@ -495,12 +485,10 @@ async fn ordinary_service_close_and_revocation_are_scoped_until_membership_ends(
             .unwrap(),
         0
     );
-    assert!(
-        timeout(IO, consumer.ping(target.clone()))
-            .await
-            .expect("revoked member redial is rejected")
-            .is_err()
-    );
+    assert!(timeout(IO, consumer.ping(target.clone()))
+        .await
+        .expect("revoked member redial is rejected")
+        .is_err());
     eprintln!(
         "MIO145 lifecycle client_connection={} provider_connection={} udp_revoked=true tcp_survived=true member_redial_denied=true",
         client_transport["connection"], server_transport["connection"]
@@ -510,31 +498,82 @@ async fn ordinary_service_close_and_revocation_are_scoped_until_membership_ends(
 }
 
 #[tokio::test]
-async fn only_configured_mqtt_contact_qualifies_the_first_native_member_path() {
-    let broker = relay_contact_broker::Broker::new().await;
-    let (_root, provider, consumer, contact) = restricted_service_pair(&broker).await;
+async fn only_the_configured_direct_contact_qualifies_the_first_native_member_path() {
+    let (_root, provider, consumer, contact) = direct_service_pair().await;
     verify_first_forward_reply(&provider, &consumer, contact).await;
     consumer.close().await.unwrap();
     provider.close().await.unwrap();
-    broker.close().await;
+}
+
+#[tokio::test]
+async fn legacy_forward_enable_reopens_only_the_requested_protocol_and_targets() {
+    use miopunch_native_probe::{
+        client_commands::{Command, dispatch},
+        protocol_types::verifying_key_id,
+    };
+
+    let (_root, provider, consumer, _) = direct_service_pair().await;
+    let peer = consumer.status().await.node.node_id;
+    let previous_target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let previous_address = previous_target.local_addr().unwrap();
+    let address = target.local_addr().unwrap();
+    grant_member_forward(&provider, Protocol::Tcp, previous_address, peer)
+        .await
+        .unwrap();
+    for protocol in [Protocol::Tcp, Protocol::Udp] {
+        dispatch(&provider, Command::ForwardDisable { protocol })
+            .await
+            .unwrap();
+    }
+
+    let status = dispatch(
+        &provider,
+        Command::ForwardEnable {
+            protocol: Protocol::Tcp,
+            targets: vec![address],
+            allowed_peers: vec![verifying_key_id(peer)],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(status["services"][0]["master_enabled"], true);
+    assert_eq!(
+        status["services"][0]["targets"],
+        serde_json::json!([address])
+    );
+    assert_eq!(status["services"][1]["master_enabled"], false);
+    let whitelist = provider.serve_whitelist();
+    let rule = whitelist
+        .authorize_target(peer, address, Protocol::Tcp.into())
+        .unwrap();
+    assert_eq!(rule.allowed_peers, std::collections::BTreeSet::from([peer]));
+    assert!(
+        whitelist
+            .authorize_target(peer, previous_address, Protocol::Tcp.into())
+            .is_err()
+    );
+    consumer.close().await.unwrap();
+    provider.close().await.unwrap();
 }
 
 struct NativeStreamCut {
     pair: Pair,
-    broker: relay_contact_broker::Broker,
+    relay: iroh_relay::server::Server,
+    relay_gate: delayed_relay::RelayGate,
     #[cfg_attr(not(feature = "nat-lab-test-hooks"), allow(dead_code))]
     target: TcpListener,
     sender: TcpStream,
     receiver: TcpStream,
     proxy: tokio_util::sync::CancellationToken,
     before: [serde_json::Value; 2],
-    contact: [iroh::EndpointAddr; 2],
+    relay_contact: iroh::EndpointAddr,
 }
 
 impl NativeStreamCut {
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
     fn block_direct_tcp(&self) -> [PortBlackhole; 2] {
-        use miopunch_native_probe::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport};
+        use miopunch_native_probe::tcp_transport::{TcpTransport, DATA_TRANSPORT_ID};
 
         [&self.pair.consumer, &self.pair.provider].map(|node| {
             let port = node
@@ -553,8 +592,7 @@ impl NativeStreamCut {
     }
 
     async fn new() -> Self {
-        use miopunch_native_probe::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport};
-        let broker = relay_contact_broker::Broker::new().await;
+        use miopunch_native_probe::tcp_transport::{TcpTransport, DATA_TRANSPORT_ID};
         let relay = relay().await;
         let Pair {
             root,
@@ -564,60 +602,38 @@ impl NativeStreamCut {
         } = Pair::admit(relay.http_url().unwrap()).await;
         provider.close().await.unwrap();
         consumer.close().await.unwrap();
-        relay.shutdown().await.unwrap();
-        let mqtt = Resource {
-            url: format!("mqtt://{}/", broker.address),
-            uses: [ResourceUse::Signaling].into(),
-            limitation: "owned restricted contact for path recovery".into(),
-        };
+        let relay_gate = delayed_relay::RelayGate::new(relay.http_addr().unwrap()).await;
+        relay_gate.hold_new();
+        let url = format!("http://{}/", relay_gate.address).parse().unwrap();
         let configure = |resources: &mut ResourceConfig| {
-            resources.defaults.resources = vec![mqtt.clone()];
+            resources.defaults.resources = vec![relay_resource(&url)];
             resources.tcp_direct_disabled = false;
             resources.tcp_listen = Some((Ipv4Addr::LOCALHOST, 0).into());
+            // Let the forward own the first dial and supply the proxy hint.
+            // A standby dial only knows the held relay and cannot learn the hint
+            // from a forward that joins it.
+            resources.maintenance.standby_member_limit = Some(0);
+            resources.maintenance.contact_timeout_ms = 4_000;
+            resources.path_selection.preference =
+                miopunch_native_probe::path_selection::PathPreference::PreferDirect;
         };
         let provider_path = root.path().join("provider");
         update_saved_resources(&provider_path, configure).await;
-        // Keep the proxy as the only initial path without hiding the TCP
-        // listener from the fixture or the restricted-contact repair.
+        // Keep the proxy as the only initial direct route. The configured
+        // relay stays held until the failover case releases it.
         let provider = NativeClient::test_open_without_member_direct_announcements(
             provider_path,
             Ipv4Addr::LOCALHOST,
         )
         .await
         .unwrap();
-        let [provider_route]: [String; 1] = broker.datagram_routes().try_into().unwrap();
         let consumer_path = root.path().join("consumer");
         update_saved_resources(&consumer_path, configure).await;
         let consumer = NativeClient::open(consumer_path, Ipv4Addr::LOCALHOST)
             .await
             .unwrap();
-        let [consumer_route]: [String; 1] = broker
-            .datagram_routes()
-            .into_iter()
-            .filter(|route| route != &provider_route)
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
-        let mut provider_contact = provider.invitation().await.unwrap().address().clone();
-        use miopunch_native_probe::mqtt_datagram::{TRANSPORT_ID, address_for};
-        provider_contact.addrs.retain(|route| {
-            matches!(route,
-            iroh::TransportAddr::Custom(address) if address.id() == TRANSPORT_ID)
-        });
-        let Some(iroh::TransportAddr::Custom(address)) = provider_contact.addrs.first() else {
-            panic!("provider advertises the configured signaling carrier");
-        };
-        assert_eq!(provider_contact.addrs.len(), 1);
-        assert_eq!(hex::encode(&address.data()[16..]), provider_route);
-        // The admitted ordinary member cannot issue invitations. Read its
-        // actual broker subscription and use the shared configured origin tag.
-        let service = address.data()[..16].try_into().unwrap();
-        let route = hex::decode(consumer_route).unwrap().try_into().unwrap();
-        let consumer_contact = iroh::EndpointAddr::new(consumer.address().id).with_addrs([
-            iroh::TransportAddr::Custom(address_for(Some(service), route)),
-        ]);
-        let contact = [provider_contact, consumer_contact];
-        let (mut sender, mut receiver, before, target, proxy) = {
+        let relay_contact = iroh::EndpointAddr::new(provider.address().id).with_relay_url(url);
+        let (sender, receiver, before, target, proxy) = {
             let server_data = provider.address();
             let actual = server_data
                 .addrs
@@ -655,22 +671,43 @@ impl NativeStreamCut {
                 .await
                 .unwrap();
             let address: SocketAddr = serde_json::from_value(listener["listen"].clone()).unwrap();
-            let sender = TcpStream::connect(address).await.unwrap();
-            let (receiver, _) = timeout(IO, target.accept()).await.unwrap().unwrap();
+            let mut sender = TcpStream::connect(address).await.unwrap();
+            let (mut receiver, _) = timeout(IO, target.accept())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "TCP proxy must deliver business while the relay is held; consumer={}, provider={}",
+                        consumer.forwarding_status(),
+                        provider.forwarding_status()
+                    )
+                })
+                .unwrap();
+            sequence_reply(&mut sender, &mut receiver, 1).await;
             let before =
                 [&consumer, &provider].map(|node| flow(node, Protocol::Tcp)["transport"].clone());
             assert_eq!(
                 before[0]["initial_data_path"],
                 serde_json::to_value(route).unwrap()
             );
-            assert!(
-                before
-                    .iter()
-                    .all(|side| side["paths"].as_array().unwrap().len() == 1)
-            );
+            for side in &before {
+                let selected = selected_path(side).expect("the original TCP path is selected");
+                assert_eq!(selected["remote"], side["initial_data_path"]);
+                // iroh can list a relay candidate before the gate lets it
+                // register. The original TCP path must still be the only
+                // path that has carried business or received an ACK.
+                for path in side["paths"].as_array().unwrap() {
+                    if path["id"] != selected["id"] {
+                        assert!(
+                            path["remote"].get("Relay").is_some()
+                                && path["last_ack_age_ms"].is_null()
+                                && path["tx_stream_frames"] == 0,
+                            "unexpected path before releasing the relay: {path}"
+                        );
+                    }
+                }
+            }
             (sender, receiver, before, target, proxy)
         };
-        sequence_reply(&mut sender, &mut receiver, 1).await;
         let target_address = provider.address();
         Self {
             pair: Pair {
@@ -679,46 +716,23 @@ impl NativeStreamCut {
                 consumer,
                 target: target_address,
             },
-            broker,
+            relay,
+            relay_gate,
             target,
             sender,
             receiver,
             proxy,
             before,
-            contact,
+            relay_contact,
         }
     }
 
-    #[cfg(not(all(target_os = "linux", feature = "nat-lab-test-hooks")))]
-    async fn hold_only_original_path(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let original = serde_json::from_value(self.before[0]["initial_data_path"].clone()).unwrap();
-        self.pair
-            .consumer
-            .test_hold_member_transport_paths(
-                self.pair.provider.address().id,
-                vec![original],
-                released.clone(),
-            )
-            .await
-            .unwrap();
-        released
-    }
-
-    async fn learn_contact(&self, side: usize) {
-        let peers = [&self.pair.consumer, &self.pair.provider];
-        let reply = peers[side].ping(self.contact[side].clone()).await.unwrap();
+    async fn learn_contact(&self, contact: iroh::EndpointAddr) {
+        let reply = self.pair.consumer.ping(contact).await.unwrap();
         assert_eq!(
             reply["transport"]["connection"],
-            self.before[side]["connection"]
+            self.before[0]["connection"]
         );
-    }
-
-    fn independent_dials(&self, side: usize) -> usize {
-        let Some(iroh::TransportAddr::Custom(route)) = self.contact[side].addrs.first() else {
-            unreachable!("fixture uses a restricted MQTT address");
-        };
-        self.broker.initial_dials_to(route)
     }
 
     fn status(&self) -> [serde_json::Value; 2] {
@@ -728,7 +742,8 @@ impl NativeStreamCut {
 
     async fn close(self) {
         self.pair.close().await;
-        self.broker.close().await;
+        self.relay_gate.close().await;
+        self.relay.shutdown().await.unwrap();
     }
 }
 
@@ -756,89 +771,19 @@ fn selected_path(transport: &serde_json::Value) -> Option<&serde_json::Value> {
 #[tokio::test]
 async fn unsplit_forwarding_requeues_frames_when_an_old_path_stalls_after_switch() {
     let mut cut = NativeStreamCut::new().await;
-    cut.learn_contact(0).await;
+    cut.learn_contact(
+        iroh::EndpointAddr::new(cut.pair.target.id).with_addrs(
+            cut.pair
+                .target
+                .addrs
+                .iter()
+                .filter(|route| route.is_custom())
+                .cloned(),
+        ),
+    )
+    .await;
     cut.proxy.cancel();
     sequence_reply(&mut cut.sender, &mut cut.receiver, 2).await;
-    let repaired = timeout(IO, async {
-        loop {
-            let status = cut.status();
-            if status.iter().zip(&cut.before).all(|(now, before)| {
-                replacement_on_selected_binding(now, before).is_some()
-            }) {
-                break status;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("both ends select and confirm a replacement binding");
-    for (now, before) in repaired.iter().zip(&cut.before) {
-        assert_eq!(now["connection"], before["connection"]);
-        assert_eq!(now["stream"], before["stream"]);
-    }
-    assert_ne!(
-        selected_path(&repaired[0]).unwrap()["remote"],
-        cut.before[0]["paths"][0]["remote"]
-    );
-    sequence_reply(&mut cut.sender, &mut cut.receiver, 3).await;
-    cut.close().await;
-}
-
-#[tokio::test]
-async fn restricted_contact_repairs_the_live_native_forwarding_stream() {
-    #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
-    if native_cut_namespace("restricted_contact_repairs_the_live_native_forwarding_stream") {
-        return;
-    }
-    let mut cut = NativeStreamCut::new().await;
-    let mqtt_before = cut.broker.datagram_publishes();
-    let dials_before = cut.independent_dials(0);
-    let reverse_dials_before = cut.independent_dials(1);
-    #[cfg(not(all(target_os = "linux", feature = "nat-lab-test-hooks")))]
-    let release_direct = cut.hold_only_original_path().await;
-    cut.learn_contact(0).await;
-    #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
-    let direct = cut.block_direct_tcp();
-    let started = Instant::now();
-    #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
-    {
-        let iroh::TransportAddr::Custom(route) = cut.contact[0].addrs.first().unwrap() else {
-            unreachable!("fixture uses an MQTT contact");
-        };
-        tokio::join!(
-            sequence_reply(&mut cut.sender, &mut cut.receiver, 2),
-            async {
-                // The provider listener is also the proxy's backend leg.
-                let [_, proxy_backend] = &direct;
-                wait_until(|| proxy_backend.dropped() > 0).await;
-                cut.proxy.cancel();
-                wait_until(|| cut.broker.initial_dials_to(route) > dials_before).await;
-                assert!(
-                    direct.iter().any(|filter| filter.dropped() > 0),
-                    "the original and direct TCP paths must actually be blocked"
-                );
-                drop(direct);
-            },
-        );
-    }
-    #[cfg(not(all(target_os = "linux", feature = "nat-lab-test-hooks")))]
-    {
-        cut.proxy.cancel();
-        let iroh::TransportAddr::Custom(route) = cut.contact[0].addrs.first().unwrap() else {
-            unreachable!("fixture uses an MQTT contact");
-        };
-        tokio::join!(
-            sequence_reply(&mut cut.sender, &mut cut.receiver, 2),
-            async {
-                wait_until(|| cut.broker.initial_dials_to(route) > dials_before).await;
-                release_direct.store(true, std::sync::atomic::Ordering::Release);
-            },
-        );
-    }
-    let first_reply = started.elapsed();
-    assert!(cut.broker.datagram_publishes() > mqtt_before);
-    assert_eq!(cut.independent_dials(0), dials_before + 1);
-    assert_eq!(cut.independent_dials(1), reverse_dials_before);
     let repaired = timeout(IO, async {
         loop {
             let status = cut.status();
@@ -853,11 +798,68 @@ async fn restricted_contact_repairs_the_live_native_forwarding_stream() {
         }
     })
     .await
-    .expect("both ends validate a replacement on their selected TCP binding");
+    .expect("both ends select and confirm a replacement binding");
+    for (now, before) in repaired.iter().zip(&cut.before) {
+        assert_eq!(now["connection"], before["connection"]);
+        assert_eq!(now["stream"], before["stream"]);
+    }
+    assert_ne!(
+        selected_path(&repaired[0]).unwrap()["remote"],
+        cut.before[0]["initial_data_path"]
+    );
+    sequence_reply(&mut cut.sender, &mut cut.receiver, 3).await;
+    cut.close().await;
+}
+
+#[tokio::test]
+async fn direct_outage_keeps_the_live_native_forwarding_stream_on_relay() {
+    #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+    if native_cut_namespace("direct_outage_keeps_the_live_native_forwarding_stream_on_relay") {
+        return;
+    }
+    let mut cut = NativeStreamCut::new().await;
+    cut.relay_gate.release();
+    cut.learn_contact(cut.relay_contact.clone()).await;
+    timeout(IO, async {
+        while cut.status().iter().any(|side| {
+            !side["paths"].as_array().unwrap().iter().any(|path| {
+                path["remote"].get("Relay").is_some() && path["last_ack_age_ms"].is_u64()
+            })
+        }) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both originals have a validated relay backup");
+    let relay_bytes = cut.relay.metrics().server.bytes_recv.get();
+    #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+    let direct = cut.block_direct_tcp();
+    let started = Instant::now();
+    cut.proxy.cancel();
+    sequence_reply(&mut cut.sender, &mut cut.receiver, 2).await;
+    let first_reply = started.elapsed();
+    assert!(cut.relay.metrics().server.bytes_recv.get() > relay_bytes);
+    #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+    assert!(direct.iter().any(|filter| filter.dropped() > 0));
+    let repaired = timeout(IO, async {
+        loop {
+            let status = cut.status();
+            if status.iter().all(|side| {
+                selected_path(side).is_some_and(|path| {
+                    path["remote"].get("Relay").is_some() && path["last_ack_age_ms"].is_u64()
+                })
+            }) {
+                break status;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both ends select and confirm the relay on their originals");
     let repaired_at = started.elapsed();
     assert_ne!(
         selected_path(&repaired[0]).unwrap()["remote"],
-        cut.before[0]["paths"][0]["remote"],
+        cut.before[0]["initial_data_path"],
         "the consumer must leave the failed TCP proxy"
     );
     for sequence in 3..=8 {
@@ -869,8 +871,8 @@ async fn restricted_contact_repairs_the_live_native_forwarding_stream() {
         assert_eq!(now["stream"], before["stream"]);
         let path = selected_path(now).unwrap();
         let selected = selected_path(repaired).unwrap();
-        assert!(same_tcp_binding(path, selected));
-        let proof = replacement_on_selected_binding(repaired, before).unwrap();
+        assert!(same_path_binding(path, selected));
+        let proof = selected;
         assert!(u128::from(proof["last_ack_age_ms"].as_u64().unwrap()) < repaired_at.as_millis());
         let previous = repaired["paths"].as_array().unwrap();
         let sent_on_repaired_binding = now["paths"].as_array().unwrap().iter().any(|candidate| {
@@ -878,7 +880,7 @@ async fn restricted_contact_repairs_the_live_native_forwarding_stream() {
                 .iter()
                 .find(|path| path["id"] == candidate["id"])
                 .map_or(0, |path| path["tx_stream_frames"].as_u64().unwrap());
-            same_tcp_binding(candidate, selected)
+            same_path_binding(candidate, selected)
                 && candidate["tx_stream_frames"].as_u64().unwrap() > previous_frames
         });
         assert!(
@@ -893,7 +895,7 @@ async fn restricted_contact_repairs_the_live_native_forwarding_stream() {
     cut.close().await;
 }
 
-fn same_tcp_binding(left: &serde_json::Value, right: &serde_json::Value) -> bool {
+fn same_path_binding(left: &serde_json::Value, right: &serde_json::Value) -> bool {
     left["local"] == right["local"] && left["remote"] == right["remote"]
 }
 
@@ -902,11 +904,12 @@ fn replacement_on_selected_binding<'a>(
     before: &serde_json::Value,
 ) -> Option<&'a serde_json::Value> {
     let selected = selected_path(current)?;
+    let initial = selected_path(before)?;
     // Two QUIC path IDs can share the server's TCP binding. The selector may
     // keep the existing ID while the replacement confirms that exact binding.
     current["paths"].as_array()?.iter().find(|candidate| {
-        candidate["id"] != before["paths"][0]["id"]
-            && same_tcp_binding(candidate, selected)
+        candidate["id"] != initial["id"]
+            && same_path_binding(candidate, selected)
             && candidate["last_ack_age_ms"].is_u64()
     })
 }
@@ -958,16 +961,13 @@ impl PortBlackhole {
 
     fn apply(&self, action: &str) {
         for port in ["--sport", "--dport"] {
-            assert!(
-                std::process::Command::new("iptables")
-                    .args([
-                        "-w", action, "OUTPUT", "-o", "lo", "-p", self.1, port, &self.0, "-j",
-                        "DROP",
-                    ])
-                    .status()
-                    .unwrap()
-                    .success()
-            );
+            assert!(std::process::Command::new("iptables")
+                .args([
+                    "-w", action, "OUTPUT", "-o", "lo", "-p", self.1, port, &self.0, "-j", "DROP",
+                ])
+                .status()
+                .unwrap()
+                .success());
         }
     }
 
@@ -1000,37 +1000,83 @@ impl Drop for PortBlackhole {
     }
 }
 
+#[cfg(feature = "nat-lab-test-hooks")]
 #[tokio::test]
-async fn membership_revocation_closes_the_original_even_when_path_repair_has_started() {
+async fn membership_revocation_aborts_repair_at_its_commit_checkpoint() {
+    use iroh::endpoint::PathCommitPoint;
+
+    let mut cut = NativeStreamCut::new().await;
+    let original = cut
+        .pair
+        .consumer
+        .test_member_connection(cut.pair.target.id)
+        .await
+        .unwrap();
+    let mut held = original.test_pause_path_commit(PathCommitPoint::BeforeConfirmation);
+    cut.learn_contact(
+        iroh::EndpointAddr::new(cut.pair.target.id).with_addrs(
+            cut.pair
+                .target
+                .addrs
+                .iter()
+                .filter(|route| route.is_custom())
+                .cloned(),
+        ),
+    )
+    .await;
+    assert!(matches!(
+        held.entered.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    cut.proxy.cancel();
+    cut.sender.write_all(&2u64.to_be_bytes()).await.unwrap();
+    let _exchange = timeout(IO, held.entered)
+        .await
+        .expect("repair must reach the actual commit checkpoint")
+        .expect("repair must not finish before reaching the checkpoint");
+
+    let proposal = cut
+        .pair
+        .provider
+        .propose_device_operation(
+            DeviceAction::RemoveMember,
+            cut.pair.consumer.status().await.node.node_id,
+        )
+        .await
+        .unwrap();
+    let operation: DeviceOperation = serde_json::from_value(proposal["operation"].clone()).unwrap();
+    assert_eq!(
+        cut.pair.provider.execute_device_operation(operation.id).await.unwrap()["effective_locally"],
+        true
+    );
+    let _ = held.resume.send(());
+    assert!(
+        timeout(IO, held.retained).await.expect("repair must terminate").is_err(),
+        "revoked repair must not retain its tentative path"
+    );
+    let mut bytes = [0; 8];
+    assert_eq!(timeout(IO, cut.receiver.read(&mut bytes)).await.unwrap().unwrap(), 0);
+    wait_until(|| cut.status()[1].is_null()).await;
+    cut.close().await;
+}
+
+#[tokio::test]
+async fn membership_revocation_closes_the_original_during_native_failover() {
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
-    if native_cut_namespace(
-        "membership_revocation_closes_the_original_even_when_path_repair_has_started",
-    ) {
+    if native_cut_namespace("membership_revocation_closes_the_original_during_native_failover") {
         return;
     }
     let mut cut = NativeStreamCut::new().await;
-    #[cfg(not(all(target_os = "linux", feature = "nat-lab-test-hooks")))]
-    let release_direct = cut.hold_only_original_path().await;
-    cut.learn_contact(0).await;
-    cut.broker.mute_datagrams();
-    let initial = cut.broker.datagram_publishes();
+    cut.relay_gate.release();
+    cut.learn_contact(cut.relay_contact.clone()).await;
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
     let direct = cut.block_direct_tcp();
-    #[cfg(not(all(target_os = "linux", feature = "nat-lab-test-hooks")))]
+    let before_loss = cut.relay.metrics().server.bytes_recv.get();
     cut.proxy.cancel();
     cut.sender.write_all(&2u64.to_be_bytes()).await.unwrap();
+    wait_until(|| cut.relay.metrics().server.bytes_recv.get() > before_loss).await;
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
-    {
-        let [_, proxy_backend] = &direct;
-        wait_until(|| proxy_backend.dropped() > 0).await;
-        cut.proxy.cancel();
-    }
-    wait_until(|| cut.broker.datagram_publishes() > initial).await;
-    #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
-    assert!(
-        direct.iter().any(|filter| filter.dropped() > 0),
-        "revocation must happen during a genuine blocked-path repair"
-    );
+    assert!(direct.iter().any(|filter| filter.dropped() > 0));
     let proposal = cut
         .pair
         .provider
@@ -1049,9 +1095,6 @@ async fn membership_revocation_closes_the_original_even_when_path_repair_has_sta
             .unwrap()["effective_locally"],
         true
     );
-    #[cfg(not(all(target_os = "linux", feature = "nat-lab-test-hooks")))]
-    release_direct.store(true, std::sync::atomic::Ordering::Release);
-    cut.broker.unmute_datagrams();
     let mut bytes = [0; 8];
     assert_eq!(
         timeout(IO, cut.receiver.read(&mut bytes))
@@ -1062,20 +1105,20 @@ async fn membership_revocation_closes_the_original_even_when_path_repair_has_sta
     );
     wait_until(|| cut.status()[1].is_null()).await;
     // The outer guard must outlast NativeClient::ping's 5-second exchange_ping budget.
-    assert!(
-        timeout(IO + Duration::from_secs(2), cut.pair.consumer.ping(cut.pair.target.clone()))
-            .await
-            .unwrap()
-            .is_err()
-    );
+    assert!(timeout(
+        IO + Duration::from_secs(2),
+        cut.pair.consumer.ping(cut.pair.target.clone())
+    )
+    .await
+    .unwrap()
+    .is_err());
     assert!(cut.status()[1].is_null());
     cut.close().await;
 }
 
 #[tokio::test]
-async fn mqtt_member_rejection_ends_the_restricted_first_dial() {
-    let broker = relay_contact_broker::Broker::new().await;
-    let (_root, provider, consumer, contact) = restricted_service_pair(&broker).await;
+async fn known_member_rejection_ends_the_first_direct_dial() {
+    let (_root, provider, consumer, contact) = direct_service_pair().await;
     let proposal = provider
         .propose_device_operation(
             DeviceAction::RemoveMember,
@@ -1095,50 +1138,39 @@ async fn mqtt_member_rejection_ends_the_restricted_first_dial() {
     verify_no_forward_release(&provider, &consumer, contact).await;
     consumer.close().await.unwrap();
     provider.close().await.unwrap();
-    broker.close().await;
 }
 
-async fn restricted_service_pair(
-    broker: &relay_contact_broker::Broker,
-) -> (
+async fn direct_service_pair() -> (
     tempfile::TempDir,
     NativeClient,
     NativeClient,
     iroh::EndpointAddr,
 ) {
-    let mut resources = ResourceConfig::with_defaults(ResourceTable {
-        revision: 1,
-        resources: vec![Resource {
-            url: format!("mqtt://{}/", broker.address),
-            uses: [ResourceUse::Signaling].into(),
-            limitation: "owned restricted contact; payload requires a qualified UDP path".into(),
-        }],
-    });
-    resources.tcp_direct_disabled = true;
-    resources.member_data_relay_disabled = true;
+    let (relay, _, config) = crate::common::spawn_local_relay_config(false).await;
     let Pair {
         root,
         provider,
         consumer,
         ..
-    } = Pair::admit_with_resources(resources).await;
+    } = Pair::admit_with_resources(config).await;
     consumer.close().await.unwrap();
     provider.close().await.unwrap();
-    let provider = NativeClient::open(root.path().join("provider"), Ipv4Addr::LOCALHOST)
-        .await
-        .unwrap();
-    let consumer = NativeClient::open(root.path().join("consumer"), Ipv4Addr::LOCALHOST)
-        .await
-        .unwrap();
-    let mut contact = provider.invitation().await.unwrap().address().clone();
-    contact.addrs.retain(|addr| {
-        matches!(addr, iroh::TransportAddr::Custom(address)
-        if address.id() == miopunch_native_probe::mqtt_transport::TRANSPORT_ID)
-    });
+    relay.shutdown().await.unwrap();
+
+    let configure = |resources: &mut ResourceConfig| {
+        *resources = crate::common::local_custom_resource_config(vec![], true);
+        resources.tcp_direct_disabled = true;
+        resources.member_data_relay_disabled = true;
+    };
+    let provider = reopen_with_resources(&root.path().join("provider"), configure).await;
+    let consumer = reopen_with_resources(&root.path().join("consumer"), configure).await;
+    let address = provider.address();
+    let direct = *address.ip_addrs().find(|addr| addr.is_ipv4()).unwrap();
+    let contact = iroh::EndpointAddr::new(address.id).with_ip_addr(direct);
     assert_eq!(
         contact.addrs.len(),
         1,
-        "only the approved restricted contact is supplied"
+        "only the approved direct contact is supplied"
     );
     assert!(consumer.address().relay_urls().next().is_none());
     assert!(provider.address().relay_urls().next().is_none());
@@ -1160,60 +1192,6 @@ async fn verify_first_forward_reply(
     )
     .await
     .unwrap();
-    let (_reply, ()) =
-        timeout(Duration::from_secs(20), async {
-            tokio::join!(
-                async {
-                    consumer
-                        .forward_exchange(
-                            contact.clone(),
-                            Protocol::Tcp,
-                            target_address,
-                            b"contact-only request",
-                            b"qualified data reply".len(),
-                        )
-                        .await
-                        .expect("restricted call must deliver the qualified native reply")
-                },
-                async {
-                    let (mut socket, _) = target.accept().await.unwrap();
-                    let mut request = [0; 20];
-                    socket.read_exact(&mut request).await.unwrap();
-                    assert_eq!(&request, b"contact-only request");
-                    for (side, endpoint, peer) in [
-                        ("consumer", consumer, provider),
-                        ("provider", provider, consumer),
-                    ] {
-                        let status = flow(endpoint, Protocol::Tcp);
-                        let transport = &status["transport"];
-                        assert_eq!(
-                            transport["peer"],
-                            peer.address().id.to_string(),
-                            "{side}: {status}"
-                        );
-                        assert!(transport["stream"].is_string(), "{side}: {status}");
-                        assert!(
-                            transport["initial_data_path"]["Ip"].is_string(),
-                            "{side}: {status}"
-                        );
-                        // The initial qualified path may already have handed off to a
-                        // different verified UDP path by the time the stream arrives.
-                        assert!(
-                            transport["paths"].as_array().unwrap().iter().any(
-                                |path| path["selected"] == true
-                                    && path["remote"]["Ip"].is_string()
-                                    && path["last_ack_age_ms"].is_number()
-                            ),
-                            "{side}: {status}"
-                        );
-                        eprintln!("MIO148 {side} {transport}");
-                    }
-                    socket.write_all(b"qualified data reply").await.unwrap();
-                },
-            )
-        })
-        .await
-        .unwrap();
     let (reply, ()) = timeout(Duration::from_secs(20), async {
         tokio::join!(
             async {
@@ -1226,7 +1204,7 @@ async fn verify_first_forward_reply(
                         b"qualified data reply".len(),
                     )
                     .await
-                    .expect("restricted call must deliver the qualified native reply")
+                    .expect("the native dial must deliver the qualified native reply")
             },
             async {
                 let (mut socket, _) = target.accept().await.unwrap();
@@ -1268,7 +1246,7 @@ async fn verify_first_forward_reply(
         )
     })
     .await
-    .expect("restricted contact qualifies and releases the first native member data path");
+    .expect("direct contact qualifies and releases the first native member data path");
     assert_eq!(reply, b"qualified data reply");
 }
 
@@ -1299,18 +1277,16 @@ async fn verify_no_forward_release(
         ),
     )
     .await
-    .expect("the restricted first dial settles within its original budget")
+    .expect("the first dial settles within its original budget")
     .unwrap_err();
     assert_eq!(
         error.downcast_ref::<std::io::Error>().unwrap().kind(),
         std::io::ErrorKind::PermissionDenied,
         "{error}"
     );
-    assert!(
-        timeout(Duration::from_millis(150), target.accept())
-            .await
-            .is_err()
-    );
+    assert!(timeout(Duration::from_millis(150), target.accept())
+        .await
+        .is_err());
     eprintln!("MIO148 data stayed closed {:?}: {error}", started.elapsed());
 }
 

@@ -2,11 +2,11 @@
 //! a browser RTC association and does not qualify the WSS carrier.
 use futures_util::future::poll_fn;
 use iroh::{
-    Endpoint, TransportAddr,
     endpoint::{
-        AdmissionOutcome, ControlConfirmation, ControlConnection, ControlMessageFormat,
-        EndpointAdmission, RestrictedEndpoint, presets,
+        presets, AdmissionOutcome, ControlConfirmation, ControlConnection, ControlMessageFormat,
+        EndpointAdmission, RestrictedEndpoint,
     },
+    Endpoint, TransportAddr,
 };
 use iroh_base::CustomAddr;
 use miopunch_native_probe::rtc_transport::{
@@ -16,8 +16,8 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -264,14 +264,12 @@ async fn protected_hooks_confirm_on_exact_rtc_before_original_m_is_released() {
             b"normal data over exact RTC"
         );
         for connection in [&local, &remote] {
-            assert!(
-                connection
-                    .paths()
-                    .iter()
-                    .any(|p| p.remote_addr().is_custom()
-                        && p.is_selected()
-                        && p.stats().frame_tx.stream > 0)
-            );
+            assert!(connection
+                .paths()
+                .iter()
+                .any(|p| p.remote_addr().is_custom()
+                    && p.is_selected()
+                    && p.stats().frame_tx.stream > 0));
             connection.close(0u32.into(), b"owned fixture ended");
         }
         left.owner.lock().unwrap().take();
@@ -331,15 +329,15 @@ impl EndpointAdmission for RejectSignalingSeal {
                 TransportAddr::Custom(address) => Some(address.clone()),
                 _ => None,
             })
-            .expect("this authenticated M actually started on MQTT");
+            .expect("this authenticated M actually started on member signaling");
         assert_eq!(
             signaling.id(),
-            miopunch_native_probe::mqtt_transport::TRANSPORT_ID
+            miopunch_native_probe::member_transport::TRANSPORT_ID
         );
         let error = original
             .retain_control_data_transport_path(signaling)
             .await
-            .expect_err("legacy signaling carrier cannot become an exact data grant");
+            .expect_err("member signaling carrier cannot become an exact data grant");
         assert!(error.to_string().contains("connection-owned qualification"));
         self.0.store(true, Ordering::Release);
         self.1.wait().await;
@@ -353,23 +351,13 @@ impl EndpointAdmission for RejectSignalingSeal {
     }
 }
 #[tokio::test]
-async fn actual_mqtt_control_route_cannot_be_sealed_as_an_ordinary_data_path() {
-    use miopunch_native_probe::mqtt_transport::{MqttTransport, Traffic};
-    let broker = crate::common::mqtt_broker::Broker::new().await;
+async fn actual_member_signaling_route_cannot_be_sealed_as_an_ordinary_data_path() {
+    let forwarding = crate::common::MemberSignalingFixture::new().await;
     let observed = [
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
     ];
-    let carriers = [
-        Arc::new(MqttTransport::new(
-            broker.address,
-            Arc::new(Traffic::default()),
-        )),
-        Arc::new(MqttTransport::new(
-            broker.address,
-            Arc::new(Traffic::default()),
-        )),
-    ];
+    let carriers = &forwarding.transports;
     let checked = Arc::new(tokio::sync::Barrier::new(2));
     let mut endpoints = Vec::new();
     for index in 0..2 {
@@ -388,11 +376,9 @@ async fn actual_mqtt_control_route_cannot_be_sealed_as_an_ordinary_data_path() {
                 .await
                 .unwrap(),
         );
-        carriers[index].wait_ready().await.unwrap();
     }
-    let target = iroh::EndpointAddr::new(endpoints[1].id()).with_addrs([TransportAddr::Custom(
-        MqttTransport::address(&carriers[1].route().unwrap()).unwrap(),
-    )]);
+    let leases = forwarding.attach().await;
+    let target = crate::member_signaling_fixture::contact(&carriers[1], endpoints[1].id());
     let (local, remote) = tokio::time::timeout(Duration::from_secs(8), async {
         tokio::join!(endpoints[0].connect(target, ALPN), async {
             endpoints[1].accept().await.unwrap().await
@@ -409,9 +395,9 @@ async fn actual_mqtt_control_route_cannot_be_sealed_as_an_ordinary_data_path() {
         "both restricted hooks rejected the actual signaling route"
     );
     assert!(
-        carriers.iter().all(|carrier| carrier.diagnostics().1),
+        carriers.iter().all(|carrier| carrier.address().is_ok()),
         "facility remains ready while ordinary signaling use is refused"
     );
     tokio::join!(endpoints[0].close(), endpoints[1].close());
-    broker.close().await;
+    forwarding.close(leases).await;
 }

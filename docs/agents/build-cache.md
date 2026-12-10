@@ -134,27 +134,10 @@ Specialized frozen-SDK consumers retain their verified dependency and lock
 records. Validate source, lock, tool and artifact preconditions before Cargo;
 abort on failure rather than resolving another graph or continuing.
 
-`build_android_pair.py` defaults to the same cache and holds its lease through
-compilation and artifact receipts. Its Windows-NDK fallback linker lives at a
-stable, toolchain-identified path under `target/.miopunch-toolchains/android`.
-New receipt directories do not change `CC`, linker or `-B` paths. Actual tool or
-NDK revision changes get another toolchain identity.
-
 The native library emits only `rlib` in ordinary builds. Cargo then stores each
 dependency graph in a distinct hashed library file. Do not restore the mixed
 `rlib`/`cdylib` default: it emitted an unversioned dependency library that one
 feature/test graph could overwrite while another graph remained marked Fresh.
-The Android builders generate JNI separately with `cargo rustc --lib
---crate-type cdylib`, using the same feature set, target, toolchain and cache
-lease as the CLI build. The receipt records that command and its separate exit.
-The older `build_android_node.py` delegates to the pair builder while preserving
-its original non-RTC CLI feature set. JNI `.so` remains a mutable build output;
-pin or deploy it under the lease before another JNI graph replaces it.
-
-```sh
-rtk proxy python3 scripts/build_android_pair.py \
-  --ndk /path/to/ndk --output /path/to/new-receipt --bin miopunch-client
-```
 
 For a batch of runtime cases, build each required SDK graph once and reuse its
 verified, pinned artifacts. Rebuild only for a selected source, toolchain,

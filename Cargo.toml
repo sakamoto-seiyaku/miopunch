@@ -99,7 +99,6 @@ p2panda-discovery.workspace = true
 rand_chacha.workspace = true
 rsasl.workspace = true
 sha2.workspace = true
-rumqttc = { version = "=0.25.1", default-features = false, features = ["use-rustls-no-provider"] }
 rand = "0.10.1"
 rustix.workspace = true
 hex = "0.4.3"
@@ -114,9 +113,6 @@ tracing.workspace = true
 # Preserve the existing native store features outside the browser target.
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 p2panda-sync = { workspace = true, features = ["native-sqlite"] }
-
-[target.'cfg(target_os = "android")'.dependencies]
-jni = "=0.21.1"
 
 [dev-dependencies]
 # Integration fixtures need fault hooks without enabling them for production builds.

@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    NetworkId, NodeId, VerifyingKeyId,
+    DigestId, NetworkId, NodeId, VerifyingKeyId,
     desktop_input::{DesktopInputEndReason, DesktopInputIssue, Edge, Point, Rect},
     desktop_stream::{
         AudioHostState, AudioResetReason, Codec, CtrlAltDelOutcome, DisplayDescriptor,
@@ -152,6 +152,57 @@ pub enum UserControlRequest {
     ExportRedactedServiceLog {
         #[serde(default)]
         max_bytes: Option<usize>,
+    },
+
+    PauseNetwork,
+    ResumeNetwork,
+    RunNetcheck,
+    SetLocalServiceEnabled {
+        service: AclService,
+        enabled: bool,
+    },
+    SetLocalServicePeerRule {
+        service: AclService,
+        peer: NodeId,
+        allowed: bool,
+    },
+    QueryRemoteProviderPolicies,
+    AddServeRule {
+        target: String,
+        label: Option<String>,
+        allowed_peers: Vec<NodeId>,
+    },
+    SetServeRuleEnabled {
+        id: String,
+        enabled: bool,
+    },
+    RemoveServeRule {
+        id: String,
+    },
+    StartForward {
+        peer: NodeId,
+        bind_addr: String,
+        target: String,
+        protocol: ForwardProtocol,
+    },
+    StopForward {
+        id: String,
+    },
+    VerifyRecoveryCard {
+        // Only card content crosses IPC. A user path is resolved by the companion.
+        payload: LocalApiSecret,
+        passphrase: Option<RecoveryPassphrase>,
+    },
+    PrepareEncryptedBackup {
+        passphrase: RecoveryPassphrase,
+    },
+    CreatePrecode {
+        note: Option<String>,
+        ttl_secs: u64,
+        max_uses: u32,
+    },
+    RevokePrecode {
+        id: DigestId,
     },
 
     // Onboarding, identity, pairing, and device management
@@ -387,11 +438,186 @@ pub enum UserControlResponse {
     RemoteProviderPolicies {
         policies: Vec<RemoteProviderPolicyDto>,
     },
+    Netcheck(NetcheckReport),
+    RemoteAcl {
+        snapshot: RemoteAclSnapshot,
+    },
+    ForwardStarted {
+        entry: ForwardRuleSummary,
+    },
+    RecoveryVerified(VerifyRecoveryOutcome),
+    EncryptedBackup {
+        /// The encrypted envelope's exact UTF-8 bytes, with wiping ownership.
+        envelope: LocalApiSecret,
+    },
+    PrecodeCreated {
+        id: DigestId,
+        invitation_text: LocalApiSecret,
+    },
     /// Machine-readable error for new operations; legacy RPCs keep `Error`.
     CodedError {
         code: String,
         message: String,
     },
+}
+
+/// Service identities in the host ACL matrix. TCP and UDP are independent.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AclService {
+    Files,
+    Clipboard,
+    TcpForward,
+    UdpForward,
+    Web,
+    Terminal,
+    DesktopInput,
+    DesktopStream,
+}
+
+impl AclService {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Clipboard => "clipboard",
+            Self::TcpForward => "tcp_forward",
+            Self::UdpForward => "udp_forward",
+            Self::Web => "web",
+            Self::Terminal => "terminal",
+            Self::DesktopInput => "desktop_input",
+            Self::DesktopStream => "desktop_stream",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AclServiceSummary {
+    pub service: AclService,
+    pub supported: bool,
+    pub enabled: bool,
+    /// Explicit entries only. Missing peers are denied by default.
+    pub peer_rules: BTreeMap<NodeId, bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalAclSnapshot {
+    pub provider: NodeId,
+    pub services: Vec<AclServiceSummary>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemoteAclServiceSummary {
+    pub provider: NodeId,
+    pub service: AclService,
+    pub supported: Option<bool>,
+    pub enabled: Option<bool>,
+    /// This node's entry as observed in the local ledger, not proof of reachability.
+    pub allowed: bool,
+    /// A locally observed saved revision. No remote apply receipt is available.
+    pub saved_revision: Option<DigestId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemoteAclSnapshot {
+    pub subject: NodeId,
+    pub services: Vec<RemoteAclServiceSummary>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServeRuleProtocol {
+    Tcp,
+    Udp,
+    WebTcp,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServeRuleSummary {
+    pub id: String,
+    pub name: String,
+    pub protocol: ServeRuleProtocol,
+    pub target: std::net::SocketAddr,
+    pub enabled: bool,
+    pub allowed_peers: Vec<NodeId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardProtocol {
+    Tcp,
+    Udp,
+}
+
+impl ForwardProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+/// A bound background listener. Binding does not establish upstream reachability.
+pub type ForwardRuleSummary = LocalApiForwardEntryDto;
+
+/// Redacted host projection of the native netcheck report. Endpoint address
+/// prefixes are masked and port zero means the observed port was withheld.
+pub type NetcheckReport = LocalApiNetcheckDto;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VerifyRecoveryOutcome {
+    pub ok: bool,
+    pub network_id: Option<NetworkId>,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrecodeState {
+    Active,
+    Revoked,
+    Expired,
+    Exhausted,
+    Stopped,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PrecodeSummary {
+    /// Non-bearer identifier; use its prefix as the masked list label.
+    pub id: DigestId,
+    pub redeemer: NodeId,
+    pub note: Option<String>,
+    pub expires_at_unix_ms: u64,
+    pub max_uses: Option<u64>,
+    pub saved_uses: Option<u64>,
+    pub count_trusted: bool,
+    pub state: PrecodeState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GuestSummary {
+    pub id: DigestId,
+    pub node: Option<NodeId>,
+    pub alias: Option<String>,
+    pub provider: NodeId,
+    pub service: AclService,
+    pub expires_at_unix_ms: u64,
+    pub active: bool,
+    /// The ledger records termination, whether revoked by the host or ended by the guest.
+    pub ended: bool,
+}
+
+/// Feature inventory for the running host. A missing section was unavailable;
+/// an empty list in a present section is an observed empty inventory.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostFeaturesSnapshot {
+    pub local_acl: Option<LocalAclSnapshot>,
+    pub remote_acl: Option<RemoteAclSnapshot>,
+    pub serve_rules: Vec<ServeRuleSummary>,
+    pub forward_rules: Option<Vec<ForwardRuleSummary>>,
+    pub precodes: Option<Vec<PrecodeSummary>>,
+    pub guests: Option<Vec<GuestSummary>>,
 }
 
 /// Runtime metadata describing the Session 0 Host Service and attached Session N Agent.
@@ -404,6 +630,9 @@ pub struct ServiceRuntimeSnapshot {
     pub agent_connected: bool,
     pub agent_session_id: Option<u32>,
     pub host_mute_enabled: bool,
+    /// Additive extension to ServiceUiSnapshot, without changing its struct literals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<HostFeaturesSnapshot>,
 }
 
 /// Sanitized diagnostics snapshot served by Session 0 Host Service.
@@ -454,6 +683,7 @@ pub enum ServiceNodeStage {
     Left,
     RecoveryRequired,
     Ready,
+    Paused,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

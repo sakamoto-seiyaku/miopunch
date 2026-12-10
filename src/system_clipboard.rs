@@ -1,12 +1,13 @@
 //! The native relay's system boundary for delayed clipboard representations.
 use crate::{
     clipboard::{
-        self, ClipboardCapability, ClipboardError, EntryRef, FileSelectionManifest, Format,
+        self, ClipboardCapability, EntryRef, FileSelectionManifest, Format,
         HostRevision,
     },
     clipboard_files::{self, ScannedSelection, SelectionRoots},
     service_policy::{Service, ServiceAccess},
 };
+pub use crate::clipboard::ClipboardError;
 use bytes::Bytes;
 use p2panda_core::VerifyingKey;
 #[cfg(not(target_os = "windows"))]
@@ -552,6 +553,8 @@ pub(crate) enum RenderRequest {
 mod windows;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{RelayHost, capability, current_capability};
+#[cfg(target_os = "windows")]
+pub use windows::copy_local_only_secret_text;
 
 #[cfg(all(not(target_os = "windows"), not(test)))]
 pub(crate) struct RelayHost;

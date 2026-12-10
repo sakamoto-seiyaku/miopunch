@@ -3,7 +3,7 @@ use crate::common::{grant_member_forward, grant_member_service, spawn_local_rela
 use miocube_types::host_ipc::{UserControlRequest, UserControlResponse};
 use miopunch_native_probe::{
     clipboard::{ClipboardError, Format},
-    desktop_stream_experiment::{
+    desktop_stream::{
         Codec, CtrlAltDelOutcome, DesktopStreamHost, Frame, HostSession, HostStreamItem,
         SasDispatcher, Viewer,
     },

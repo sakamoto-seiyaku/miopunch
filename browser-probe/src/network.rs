@@ -682,11 +682,6 @@ impl SavedNode {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct IrcConfiguration {
-    facility: crate::irc_datagram::IrcFacility,
-    profile: crate::irc_datagram::Profile,
-}
 fn rtc_enabled_by_default() -> bool {
     true
 }
@@ -714,20 +709,10 @@ struct Configuration {
     resource_permissions: ResourcePermissions,
     #[serde(default = "legacy_resource_replacement")]
     relay_replacement: bool,
-    #[serde(default = "legacy_resource_replacement")]
-    mqtt_replacement: bool,
-    #[serde(default = "legacy_resource_replacement")]
-    irc_replacement: bool,
-    #[serde(default)]
-    mqtt: Vec<crate::mqtt_datagram::MqttFacility>,
-    #[serde(default)]
-    contact_routes: Vec<ContactRoute>,
     #[serde(default)]
     maintenance: BrowserMaintenancePolicy,
     #[serde(default)]
     business_channel: crate::forwarding::ChannelPolicy,
-    #[serde(default)]
-    irc: Vec<IrcConfiguration>,
     #[cfg(feature = "rtc-probe")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rtc_ice: Option<crate::rtc_ice_profile::RtcIceProfile>,
@@ -738,36 +723,6 @@ use crate::config_contract::{ResourcePermissions, ResourceUse};
 type RelayPermissions = Arc<RwLock<BTreeSet<String>>>;
 
 use crate::maintenance_policy::MaintenancePolicy as BrowserMaintenancePolicy;
-
-#[derive(Clone, Serialize, Deserialize)]
-struct ContactRoute {
-    contact: String,
-    facility: String,
-    address: String,
-}
-#[derive(Clone)]
-struct RuntimeContactRoute {
-    contact: iroh_base::EndpointId,
-    address: iroh_base::CustomAddr,
-}
-
-fn target_address(
-    target: iroh_base::EndpointId,
-    relays: &[RelayUrl],
-    routes: &[RuntimeContactRoute],
-) -> EndpointAddr {
-    let mut address = EndpointAddr::new(target);
-    address
-        .addrs
-        .extend(relays.iter().cloned().map(iroh_base::TransportAddr::Relay));
-    address.addrs.extend(
-        routes
-            .iter()
-            .filter(|route| route.contact == target)
-            .map(|route| iroh_base::TransportAddr::Custom(route.address.clone())),
-    );
-    address
-}
 
 impl Configuration {
     fn allowed_relays(&self) -> Result<Vec<RelayUrl>, JsValue> {
@@ -782,106 +737,6 @@ impl Configuration {
     fn allows_member_data_relay(&self) -> bool {
         !self.member_data_relay_disabled && self.resource_permissions.enabled(ResourceUse::DataRelay)
     }
-
-    fn allows_signaling_mapping(&self, native: &str, wss: &str, logical_id: &str) -> bool {
-        self.resource_permissions.allows(wss, ResourceUse::Signaling, true, &self.disabled)
-            && !self.resource_permissions.denied(native, ResourceUse::Signaling)
-            && !self.resource_permissions.denied(logical_id, ResourceUse::Signaling)
-    }
-
-    fn allows_mqtt(&self, facility: &crate::mqtt_datagram::MqttFacility) -> bool {
-        facility.check_allowed(&self.disabled).is_ok()
-            && self.allows_signaling_mapping(&facility.native_url, &facility.wss_url, &facility.logical_id)
-    }
-
-    fn allows_irc(&self, facility: &crate::irc_datagram::IrcFacility) -> bool {
-        facility.check_allowed(&self.disabled).is_ok()
-            && self.allows_signaling_mapping(&facility.native_url, &facility.wss_url, &facility.logical_id)
-    }
-
-    fn validate_signaling(&self) -> Result<(), JsValue> {
-        if self.mqtt.len() + self.irc.len() > 16 || self.contact_routes.len() > 64 {
-            return Err(error("too many MQTT resources or contact routes"));
-        }
-        let mut logical_ids = std::collections::BTreeSet::new();
-        for facility in &self.mqtt {
-            facility.validate().map_err(error)?;
-            if !logical_ids.insert(&facility.logical_id) {
-                return Err(error("duplicate MQTT logical facility"));
-            }
-        }
-        for entry in &self.irc {
-            entry.facility.validate().map_err(error)?;
-            entry.profile.validate().map_err(error)?;
-            if !logical_ids.insert(&entry.facility.logical_id) {
-                return Err(error("duplicate signaling logical facility"));
-            }
-        }
-        self.runtime_contact_routes(None)?;
-        Ok(())
-    }
-
-    fn runtime_contact_routes(
-        &self,
-        target: Option<iroh_base::EndpointId>,
-    ) -> Result<Vec<RuntimeContactRoute>, JsValue> {
-        let mut contact_routes = Vec::new();
-        let target = target.map(|target| target.to_string());
-        for route in self.contact_routes.iter().filter(|route| {
-            target
-                .as_ref()
-                .is_none_or(|target| &route.contact == target)
-        }) {
-            let contact = route
-                .contact
-                .parse::<iroh_base::EndpointId>()
-                .map_err(error)?;
-            let bytes = hex::decode(&route.address).map_err(error)?;
-            let addr = if let Some(facility) = self
-                .mqtt
-                .iter()
-                .find(|item| item.logical_id == route.facility)
-            {
-                let addr =
-                    iroh_base::CustomAddr::from_parts(crate::mqtt_datagram::TRANSPORT_ID, &bytes);
-                crate::mqtt_datagram::route_from_addr(
-                    &addr,
-                    Some(facility.service_tag().map_err(error)?),
-                )
-                .map_err(error)?;
-                addr
-            } else if let Some(entry) = self
-                .irc
-                .iter()
-                .find(|item| item.facility.logical_id == route.facility)
-            {
-                let addr =
-                    iroh_base::CustomAddr::from_parts(crate::irc_datagram::TRANSPORT_ID, &bytes);
-                crate::irc_datagram::route_from_addr(
-                    &addr,
-                    entry.facility.service_tag().map_err(error)?,
-                )
-                .map_err(error)?;
-                addr
-            } else {
-                return Err(error("contact route has no trusted facility"));
-            };
-            if !self.mqtt.iter().any(|facility| {
-                facility.logical_id == route.facility
-                    && self.allows_mqtt(facility)
-            }) && !self.irc.iter().any(|entry| {
-                entry.facility.logical_id == route.facility
-                    && self.allows_irc(&entry.facility)
-            }) {
-                continue;
-            }
-            contact_routes.push(RuntimeContactRoute {
-                contact,
-                address: addr,
-            });
-        }
-        Ok(contact_routes)
-    }
 }
 
 impl SavedNode {
@@ -895,10 +750,12 @@ impl SavedNode {
 
     fn service_address_for(&self, target: iroh_base::EndpointId) -> Result<EndpointAddr, JsValue> {
         let resources = self.resources.as_ref().ok_or_else(rejected)?;
-        Ok(target_address(
+        Ok(EndpointAddr::from_parts(
             target,
-            &resources.allowed_relays()?,
-            &resources.runtime_contact_routes(Some(target))?,
+            resources
+                .allowed_relays()?
+                .into_iter()
+                .map(iroh::TransportAddr::Relay),
         ))
     }
 }
@@ -919,11 +776,6 @@ impl Default for Configuration {
             disabled: Vec::new(),
             resource_permissions: Default::default(),
             relay_replacement: false,
-            mqtt_replacement: false,
-            irc_replacement: false,
-            mqtt: Vec::new(),
-            irc: Vec::new(),
-            contact_routes: Vec::new(),
             maintenance: BrowserMaintenancePolicy::default(),
             business_channel: crate::forwarding::ChannelPolicy::default(),
             #[cfg(feature = "rtc-probe")]
@@ -942,9 +794,6 @@ struct ConfigurationInput {
     relays: Option<Vec<String>>,
     disabled: Option<Vec<String>>,
     resource_permissions: Option<ResourcePermissions>,
-    mqtt: Option<Vec<crate::mqtt_datagram::MqttFacility>>,
-    irc: Option<Vec<IrcConfiguration>>,
-    contact_routes: Option<Vec<ContactRoute>>,
     maintenance: Option<BrowserMaintenancePolicy>,
     business_channel: Option<crate::forwarding::ChannelPolicy>,
     #[cfg(feature = "rtc-probe")]
@@ -1034,13 +883,6 @@ pub struct BrowserNetwork {
     #[cfg(feature = "rtc-probe")]
     rtc_transport: crate::rtc_transport::RtcTransport,
     relay_map: iroh::RelayMap,
-    mqtt: Vec<(
-        crate::mqtt_datagram::MqttFacility,
-        crate::mqtt::BrowserMqttTransport,
-    )>,
-    irc: Vec<(IrcConfiguration, crate::irc::BrowserIrcTransport)>,
-    carrier_started: n0_future::time::Instant,
-    startup_request_started: Option<n0_future::time::Instant>,
     caller_budget: std::time::Duration,
     last_request: Option<serde_json::Value>,
     last_replica: Option<serde_json::Value>,
@@ -1069,92 +911,39 @@ impl BrowserNetwork {
     /// Configuration is a startup snapshot. Allowed relays are replaceable;
     /// no default facility is silently installed when none can be used.
     pub async fn start(configuration: String) -> Result<BrowserNetwork, JsValue> {
-        Self::start_bounded(configuration, None).await
-    }
-
-    /// Owned-fixture diagnostic only. This explicit budget never changes the
-    /// normal BrowserNetwork default caller budget. No business handle escapes.
-    pub async fn irc_restricted_probe(
-        configuration: String,
-        invitation: String,
-        budget_ms: u32,
-    ) -> Result<String, JsValue> {
-        if !(1..=45000).contains(&budget_ms) {
-            return Err(error("invalid IRC diagnostic budget"));
-        }
-        let mut network = Self::start_bounded(
-            configuration,
-            Some(std::time::Duration::from_millis(budget_ms.into())),
-        )
-        .await?;
-        if network.irc.is_empty() || !network.mqtt.is_empty() || !network.relay_map.is_empty() {
-            network.close().await;
-            return Err(error(
-                "IRC diagnostic requires IRC-only explicit facilities",
-            ));
-        }
-        // Only this explicitly startup-inclusive fixture attempt shares the
-        // outer caller clock. Ordinary public calls begin their own attempt.
-        network.startup_request_started = Some(network.carrier_started);
-        let result = network.request_admission(invitation).await;
-        let diagnostics: serde_json::Value =
-            serde_json::from_str(&network.path_diagnostics()).map_err(error)?;
-        let status: serde_json::Value = serde_json::from_str(&network.status()).map_err(error)?;
-        for (_, transport) in &network.irc {
-            transport.close();
-        }
-        // Fixture retirement is separate from the caller's attempt. Closing a
-        // QUIC endpoint may drain for several PTOs; the owned browser context
-        // is destroyed by the runner if this bounded graceful drain expires.
-        let cleanup_started = n0_future::time::Instant::now();
-        let graceful_close =
-            n0_future::time::timeout(std::time::Duration::from_secs(2), network.close())
-                .await
-                .is_ok();
-        Ok(serde_json::json!({"result":result.as_ref().ok(),"failure":result.err().map(|e|format!("{e:?}")),"status":status,"diagnostics":diagnostics,"graceful_close":graceful_close,"cleanup_elapsed_ms":cleanup_started.elapsed().as_millis(),"cleanup":serde_json::from_str::<serde_json::Value>(&network.path_diagnostics()).map_err(error)?}).to_string())
+        Self::start_onboarding(configuration, Startup::Existing).await
     }
 }
 
 impl BrowserNetwork {
-    async fn start_bounded(
-        configuration: String,
-        caller_override: Option<std::time::Duration>,
-    ) -> Result<BrowserNetwork, JsValue> {
-        Self::start_onboarding(configuration, caller_override, Startup::Existing).await
-    }
     async fn start_onboarding(
         configuration: String,
-        caller_override: Option<std::time::Duration>,
         startup: Startup,
     ) -> Result<BrowserNetwork, JsValue> {
         let input: ConfigurationInput = serde_json::from_str(&configuration).map_err(error)?;
         if let Some(policy) = &input.maintenance {
             policy.validate().map_err(error)?;
         }
-        let startup_budget = caller_override.unwrap_or_else(|| {
-            input
-                .maintenance
-                .as_ref()
-                .map_or(crate::connection_budget::DEFAULT, |policy| {
-                    std::time::Duration::from_millis(policy.contact_timeout_ms)
-                })
-        });
-        let carrier_started = n0_future::time::Instant::now();
+        let startup_budget = input
+            .maintenance
+            .as_ref()
+            .map_or(crate::connection_budget::DEFAULT, |policy| {
+                Duration::from_millis(policy.contact_timeout_ms)
+            });
+        let startup_started = n0_future::time::Instant::now();
         n0_future::time::timeout(
             startup_budget,
-            Self::start_inner(configuration, caller_override, carrier_started, startup),
+            Self::start_inner(configuration, startup_started, startup),
         )
         .await
         .map_err(|_| error("temporarily unreachable: browser startup caller deadline"))?
     }
     async fn start_inner(
         configuration: String,
-        caller_override: Option<std::time::Duration>,
-        carrier_started: n0_future::time::Instant,
+        startup_started: n0_future::time::Instant,
         startup: Startup,
     ) -> Result<BrowserNetwork, JsValue> {
-        let mut prepared =
-            startup::PreparedNode::load(configuration, caller_override, startup).await?;
+        let mut prepared = startup::PreparedNode::load(configuration, startup).await?;
         let configuration = prepared.configuration();
         let relays = configuration.allowed_relays()?;
         let pairing_receiver = prepared.pairing_receiver();
@@ -1163,9 +952,7 @@ impl BrowserNetwork {
         let channel_budget =
             crate::business_channel::ChannelContext::new(configuration.business_channel.clone())
                 .map_err(error)?;
-        let caller_budget = caller_override.unwrap_or_else(|| {
-            std::time::Duration::from_millis(configuration.maintenance.contact_timeout_ms)
-        });
+        let caller_budget = Duration::from_millis(configuration.maintenance.contact_timeout_ms);
         #[cfg(feature = "rtc-probe")]
         let ice_profile = crate::config_contract::effective_ice_profile(
             configuration.rtc_ice.clone().unwrap_or_default(),
@@ -1177,40 +964,7 @@ impl BrowserNetwork {
         #[cfg(feature = "rtc-probe")]
         let rtc_permitted = rtc_permitted && ice_profile.is_some();
         let rtc_capability = crate::rtc_capability::RtcCapability::probe(rtc_permitted)?;
-        configuration.validate_signaling()?;
-        let pending_migration = prepared.migration_resources(&configuration);
-        let signaling_config = pending_migration.as_ref().unwrap_or(&configuration);
-        let mut mqtt = Vec::new();
-        for facility in &signaling_config.mqtt {
-            if signaling_config.allows_mqtt(facility) {
-                mqtt.push((
-                    facility.clone(),
-                    crate::mqtt::BrowserMqttTransport::new(facility, &configuration.disabled)?,
-                ));
-            }
-        }
-        let mut irc = Vec::new();
-        for entry in &signaling_config.irc {
-            if signaling_config.allows_irc(&entry.facility) {
-                let mut profile = entry.profile.clone();
-                if caller_override.is_some() {
-                    profile.attempt_ms = profile.attempt_ms.min(
-                        caller_budget
-                            .saturating_sub(carrier_started.elapsed())
-                            .as_millis() as u64,
-                    );
-                }
-                irc.push((
-                    entry.clone(),
-                    crate::irc::BrowserIrcTransport::new(
-                        &entry.facility,
-                        &profile,
-                        &configuration.disabled,
-                        caller_override.is_some(),
-                    )?,
-                ));
-            }
-        }
+        prepared.refresh_migration_resources(&configuration);
         let member_data_transport = configuration
             .member_data
             .as_ref()
@@ -1244,16 +998,14 @@ impl BrowserNetwork {
         let standby_policy = configuration.maintenance.clone();
         let standby_member_limit = standby_policy.standby_member_limit;
         let (saved, committed, lease) = prepared.commit(configuration).await?;
-        let has_carriers = !(relays.is_empty() && mqtt.is_empty() && irc.is_empty());
+        let has_relays = !relays.is_empty();
         // Reopened applicants can read saved progress while paths reconnect.
         let resume_offline = reopening_application.is_some_and(|attempt| {
-            has_carriers || attempt.progress != ApplicationProgress::Created
+            has_relays || attempt.progress != ApplicationProgress::Created
         }) || saved.rotation.is_some()
             || saved.migration.is_some();
-        if !has_carriers && !resume_offline {
-            return Err(error(
-                "temporarily unreachable: no allowed browser relay or MQTT carrier",
-            ));
+        if !has_relays && !resume_offline {
+            return Err(error("temporarily unreachable: no allowed browser relay"));
         }
         let relay_map = RelayMode::custom(relays.clone()).relay_map();
         let gate = BrowserGate::with_runtime(
@@ -1266,22 +1018,7 @@ impl BrowserNetwork {
             pairing_receiver,
         );
         let allowed_relays = gate.relay_permissions();
-        let mut signaling: Vec<iroh::RelayUrl> = mqtt
-            .iter()
-            .map(|(facility, _)| facility.wss_url.parse().unwrap())
-            .collect();
-        signaling.extend(
-            irc.iter()
-                .map(|(entry, _)| entry.facility.wss_url.parse().unwrap()),
-        );
-        let irc_services: Vec<_> = irc
-            .iter()
-            .map(|(entry, _)| entry.facility.service_tag().unwrap())
-            .collect();
-        let custom_services: Vec<_> = mqtt
-            .iter()
-            .map(|(facility, _)| facility.service_tag().unwrap())
-            .collect();
+        #[cfg(feature = "rtc-probe")]
         let rtc_effective = rtc_capability.effective;
         let data_policy = member_data_transport.clone();
         let relay_policy = member_relay.clone();
@@ -1289,18 +1026,9 @@ impl BrowserNetwork {
             crate::endpoint_crypto::prefer_chacha20(Endpoint::builder(presets::Minimal))
                 .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
                 .transport_config(
-                    (if irc.is_empty()
-                        || !mqtt.is_empty()
-                        || !relays.is_empty()
-                        || rtc_effective
-                        || member_data_transport.is_some()
-                    {
-                        iroh::endpoint::QuicTransportConfig::builder()
-                    } else {
-                        iroh::endpoint::QuicTransportConfig::builder().active_connection_id_limit(2)
-                    })
-                    .stream_receive_window(2_500_000u32.into())
-                    .build(),
+                    iroh::endpoint::QuicTransportConfig::builder()
+                        .stream_receive_window(2_500_000u32.into())
+                        .build(),
                 )
                 .congestion_control(congestion_control)
                 .secret_key(SecretKey::from_bytes(&saved.key))
@@ -1311,7 +1039,6 @@ impl BrowserNetwork {
                         RelayResourceUse::DataRelay => origin(url.as_str()).is_ok_and(|origin| {
                             allowed_relays.read().unwrap().contains(&origin)
                         }),
-                        RelayResourceUse::Signaling => signaling.contains(url),
                         _ => false,
                     })
                     .with_custom_addresses(move |addr| {
@@ -1327,11 +1054,7 @@ impl BrowserNetwork {
                         {
                             return rtc_effective;
                         }
-                        custom_services.iter().any(|service| {
-                            crate::mqtt_datagram::route_from_addr(addr, Some(*service)).is_ok()
-                        }) || irc_services.iter().any(|service| {
-                            crate::irc_datagram::route_from_addr(addr, *service).is_ok()
-                        })
+                        false
                     }),
                 )
                 .alpns({
@@ -1365,12 +1088,6 @@ impl BrowserNetwork {
         if let Some(transport) = &member_data_transport {
             builder = builder.add_custom_transport(Arc::new(transport.clone()));
         }
-        for (_, transport) in &mqtt {
-            builder = builder.add_custom_transport(Arc::new(transport.clone()));
-        }
-        for (_, transport) in &irc {
-            builder = builder.add_custom_transport(Arc::new(transport.clone()));
-        }
         #[cfg(feature = "rtc-probe")]
         let rtc_transport = if rtc_capability.effective {
             crate::rtc_transport::RtcTransport::with_ice_profile(ice_profile.unwrap())
@@ -1399,55 +1116,15 @@ impl BrowserNetwork {
             .map_err(error)?;
         if !resume_offline
             && n0_future::time::timeout(
-                caller_budget.saturating_sub(carrier_started.elapsed()),
-                async {
-                    use futures_util::{FutureExt, future::select_all};
-                    let mut candidates = Vec::new();
-                    for (_, transport) in &mqtt {
-                        candidates.push(
-                            async move {
-                                transport.wait_ready().await?;
-                                transport.route()?;
-                                Ok::<_, JsValue>(())
-                            }
-                            .boxed_local(),
-                        );
-                    }
-                    for (_, transport) in &irc {
-                        candidates.push(
-                            async move {
-                                transport.wait_ready().await?;
-                                transport.route()?;
-                                Ok::<_, JsValue>(())
-                            }
-                            .boxed_local(),
-                        );
-                    }
-                    if !relays.is_empty() {
-                        candidates.push(
-                            async {
-                                endpoint.online().await;
-                                Ok::<_, JsValue>(())
-                            }
-                            .boxed_local(),
-                        );
-                    }
-                    while !candidates.is_empty() {
-                        let (result, _, remaining) = select_all(candidates).await;
-                        if result.is_ok() {
-                            return Ok(());
-                        }
-                        candidates = remaining;
-                    }
-                    Err(error("no browser carrier became ready"))
-                },
+                caller_budget.saturating_sub(startup_started.elapsed()),
+                endpoint.online(),
             )
             .await
-            .map_or(true, |result| result.is_err())
+            .is_err()
         {
             endpoint.close().await;
             return Err(error(
-                "temporarily unreachable: allowed browser carriers unavailable",
+                "temporarily unreachable: allowed browser relays unavailable",
             ));
         }
         let incoming = incoming::IncomingDispatcher::start(endpoint.clone());
@@ -1520,10 +1197,6 @@ impl BrowserNetwork {
             #[cfg(feature = "rtc-probe")]
             rtc_transport,
             relay_map,
-            mqtt,
-            irc,
-            carrier_started,
-            startup_request_started: None,
             caller_budget,
             last_request: None,
             last_replica: None,
@@ -1656,10 +1329,7 @@ impl BrowserNetwork {
         if self.saved.manual_rejected {
             return Ok("Rejected".into());
         }
-        let started = self
-            .startup_request_started
-            .take()
-            .unwrap_or_else(n0_future::time::Instant::now);
+        let started = n0_future::time::Instant::now();
         self.attempt_started = Some(started);
         self.gate.start_request(started + self.caller_budget);
         self.last_request = Some(serde_json::json!({"stage":"connecting","business_handle":false}));
@@ -1712,18 +1382,6 @@ impl BrowserNetwork {
         diagnostics["incoming"] = self.incoming.diagnostics();
         diagnostics["relayHome"] = relay_home;
         diagnostics["request"] = serde_json::json!(self.last_request);
-        diagnostics["carriers"] = serde_json::json!(
-            self.mqtt
-                .iter()
-                .map(|(_, transport)| serde_json::from_str::<serde_json::Value>(
-                    &transport.diagnostics()
-                )
-                .unwrap())
-                .chain(self.irc.iter().map(|(_, transport)| {
-                    serde_json::from_str::<serde_json::Value>(&transport.diagnostics()).unwrap()
-                }))
-                .collect::<Vec<_>>()
-        );
         diagnostics.to_string()
     }
 
@@ -1733,16 +1391,6 @@ impl BrowserNetwork {
         BrowserCancellation {
             runtime_stop: self.incoming.cancellation(),
             endpoint: self.endpoint.clone(),
-            irc: self
-                .irc
-                .iter()
-                .map(|(_, transport)| transport.clone())
-                .collect(),
-            carriers: self
-                .mqtt
-                .iter()
-                .map(|(_, transport)| transport.clone())
-                .collect(),
         }
     }
 
@@ -1936,17 +1584,10 @@ impl BrowserNetwork {
         let caps = self
             .gate
             .capabilities(crate::connection_coordinator::AttemptRole::Initiator);
-        let mut contact_ids = Vec::new();
-        if !self.mqtt.is_empty() {
-            contact_ids.push(crate::mqtt_datagram::TRANSPORT_ID);
-        }
-        if !self.irc.is_empty() {
-            contact_ids.push(crate::irc_datagram::TRANSPORT_ID);
-        }
         crate::connection_coordinator::ConnectionCoordinator::new_restricted(
             self.endpoint.clone(),
             caps.permitted,
-            contact_ids,
+            Vec::new(),
         )
     }
 
@@ -2128,19 +1769,11 @@ impl BrowserNetwork {
 pub struct BrowserCancellation {
     runtime_stop: tokio_util::sync::CancellationToken,
     endpoint: RestrictedEndpoint,
-    carriers: Vec<crate::mqtt::BrowserMqttTransport>,
-    irc: Vec<crate::irc::BrowserIrcTransport>,
 }
 #[wasm_bindgen]
 impl BrowserCancellation {
     pub fn cancel(&self) {
         self.runtime_stop.cancel();
-        for carrier in &self.irc {
-            carrier.close();
-        }
-        for carrier in &self.carriers {
-            carrier.close();
-        }
         let endpoint = self.endpoint.clone();
         wasm_bindgen_futures::spawn_local(async move {
             endpoint.close().await;

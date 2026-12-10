@@ -55,11 +55,18 @@ fn effective_uid() -> u32 {
     unsafe { geteuid() }
 }
 
-fn access_tier(uid: u32, owner: u32, operator: Option<u32>) -> Option<LocalApiAccessTier> {
+fn access_tier(
+    uid: u32,
+    owner: u32,
+    operator: Option<u32>,
+    traversable: bool,
+) -> Option<LocalApiAccessTier> {
     if uid == 0 || uid == owner {
         Some(LocalApiAccessTier::Admin)
-    } else if operator == Some(uid) {
+    } else if traversable && operator == Some(uid) {
         Some(LocalApiAccessTier::Operator)
+    } else if traversable && cfg!(target_os = "linux") {
+        Some(LocalApiAccessTier::ReadOnly)
     } else {
         None
     }
@@ -203,12 +210,13 @@ fn socket_parent_is_separate(data_dir: &Path, parent: &Path) -> Result<bool, Str
 }
 
 fn socket_mode(owner: u32, traversable: bool, operator: Option<u32>) -> Result<u32, String> {
-    if operator.is_some_and(|uid| uid != 0 && uid != owner) {
-        if !traversable {
-            return Err("a different-UID operator requires a traversable, dedicated socket directory outside the private data directory".to_owned());
-        }
-        // The operator's group need not match the daemon's. SO_PEERCRED
-        // rejects unrecognized UIDs before any protocol data is read.
+    let cross_uid_operator = operator.is_some_and(|uid| uid != 0 && uid != owner);
+    if cross_uid_operator && !traversable {
+        return Err("a different-UID operator requires a traversable, dedicated socket directory outside the private data directory".to_owned());
+    }
+    if traversable && (cfg!(target_os = "linux") || cross_uid_operator) {
+        // On Linux the kernel credentials select the tier even when the
+        // connecting user has no relationship to the daemon's group.
         Ok(0o666)
     } else {
         Ok(0o600)
@@ -365,15 +373,15 @@ struct OperatorSocket {
 
 impl OperatorSocket {
     fn mode(&self, operator: Option<u32>) -> Result<u32, String> {
-        socket_mode(
-            self.owner,
-            self.separate && self.guard.directory.publicly_traversable(),
-            operator,
-        )
+        socket_mode(self.owner, self.publicly_traversable(), operator)
     }
 }
 
 impl OperatorTransportPolicy for OperatorSocket {
+    fn publicly_traversable(&self) -> bool {
+        self.separate && self.guard.directory.publicly_traversable()
+    }
+
     fn validate_operator(&self, operator: Option<u32>) -> Result<(), String> {
         self.mode(operator).map(|_| ())
     }
@@ -394,7 +402,8 @@ async fn authenticate_uid(
     owner: u32,
 ) -> Option<(LocalApiAccessTier, CancellationToken)> {
     let (operator, epoch) = server.unix_operator().await;
-    Some((access_tier(uid, owner, operator)?, epoch))
+    let traversable = server.unix_socket_publicly_traversable();
+    Some((access_tier(uid, owner, operator, traversable)?, epoch))
 }
 
 struct BoundSocket {
@@ -686,18 +695,23 @@ mod tests {
     #[test]
     fn peer_tiers_prioritize_root_and_owner() {
         assert_eq!(
-            access_tier(0, 1000, Some(2000)),
+            access_tier(0, 1000, Some(2000), false),
             Some(LocalApiAccessTier::Admin)
         );
         assert_eq!(
-            access_tier(1000, 1000, Some(1000)),
+            access_tier(1000, 1000, Some(1000), false),
             Some(LocalApiAccessTier::Admin)
         );
         assert_eq!(
-            access_tier(2000, 1000, Some(2000)),
+            access_tier(2000, 1000, Some(2000), true),
             Some(LocalApiAccessTier::Operator)
         );
-        assert_eq!(access_tier(3000, 1000, Some(2000)), None);
+        assert_eq!(access_tier(2000, 1000, Some(2000), false), None);
+        assert_eq!(access_tier(3000, 1000, Some(2000), false), None);
+        assert_eq!(
+            access_tier(3000, 1000, Some(2000), true),
+            cfg!(target_os = "linux").then_some(LocalApiAccessTier::ReadOnly),
+        );
     }
 
     #[test]
@@ -733,7 +747,10 @@ mod tests {
         let operator = if owner == 1000 { 1001 } else { 1000 };
         assert!(socket_mode(owner, false, Some(operator)).is_err());
         assert_eq!(socket_mode(owner, true, Some(operator)).unwrap(), 0o666);
-        assert_eq!(socket_mode(owner, true, Some(owner)).unwrap(), 0o600);
+        let public_mode = if cfg!(target_os = "linux") { 0o666 } else { 0o600 };
+        assert_eq!(socket_mode(owner, true, Some(owner)).unwrap(), public_mode);
+        assert_eq!(socket_mode(owner, true, None).unwrap(), public_mode);
+        assert_eq!(socket_mode(owner, false, None).unwrap(), 0o600);
         fs::set_permissions(&run, fs::Permissions::from_mode(0o775)).unwrap();
         assert!(PinnedDirectory::open(&run, owner, PUBLIC_IF_CREATED).is_err());
         let link = temp.path().join("runtime-link");
@@ -853,7 +870,13 @@ mod tests {
         let (tier, _) = authenticate_uid(&server, uid, owner).await.unwrap();
         let (operator, epoch) = authenticate_uid(&server, old, owner).await.unwrap();
         assert_eq!(operator, LocalApiAccessTier::Operator);
-        assert!(authenticate_uid(&server, new, owner).await.is_none());
+        let ordinary = cfg!(target_os = "linux").then_some(LocalApiAccessTier::ReadOnly);
+        assert_eq!(
+            authenticate_uid(&server, new, owner)
+                .await
+                .map(|(tier, _)| tier),
+            ordinary
+        );
         let context = LocalApiConnectionContext {
             tier,
             caller_id: format!("uid:{uid}:pid:{}", std::process::id()),
@@ -898,16 +921,25 @@ mod tests {
                 LocalApiResponse::Ok
             ));
             assert!(epoch.is_cancelled());
-            assert!(authenticate_uid(&server, old, owner).await.is_none());
+            assert_eq!(
+                authenticate_uid(&server, old, owner)
+                    .await
+                    .map(|(tier, _)| tier),
+                ordinary
+            );
             assert_eq!(
                 authenticate_uid(&server, new, owner)
                     .await
                     .map(|(tier, _)| tier),
-                requested.map(|_| LocalApiAccessTier::Operator),
+                requested.map(|_| LocalApiAccessTier::Operator).or(ordinary),
             );
             assert_eq!(
                 fs::metadata(&path).unwrap().mode() & 0o777,
-                if requested.is_some() { 0o666 } else { 0o600 },
+                if requested.is_some() || cfg!(target_os = "linux") {
+                    0o666
+                } else {
+                    0o600
+                },
             );
             assert_eq!(
                 LocalApiServer::load_operator(&data).unwrap(),
@@ -956,6 +988,117 @@ mod tests {
             LocalApiServer::load_operator(&data).unwrap(),
             Some(Some(new.to_string()))
         );
+        assert_eq!(fs::metadata(private_path).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ordinary_uid_on_public_socket_can_diagnose_but_cannot_manage() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let owner = effective_uid();
+        let operator = if owner == 1000 { 1001 } else { 1000 };
+        let ordinary = if owner == 2000 { 2001 } else { 2000 };
+        let data = temp.path().join("data");
+        PinnedDirectory::open(&data, owner, DirectoryPolicy::Private).unwrap();
+        let node_dir = data.join("node");
+        let native = NativeClient::create_with_resources(
+            &node_dir,
+            Ipv4Addr::LOCALHOST,
+            crate::resources::ResourceConfig::with_defaults(crate::resources::ResourceTable {
+                revision: 1,
+                resources: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        let path = temp.path().join("run/api.sock");
+        let BoundSocket { listener, guard } = bind_test_socket(&path).await.unwrap();
+        let socket = OperatorSocket {
+            guard,
+            owner,
+            separate: true,
+        };
+        socket.update_permissions(Some(operator)).unwrap();
+        let server = LocalApiServer::new_with_client(
+            Arc::new(native),
+            data.clone(),
+            LocalApiHostMode::UnixDaemon,
+            Some(operator.to_string()),
+            LeaseRegistry::new(),
+        )
+        .with_unix_transport(node_dir, socket);
+        assert_eq!(fs::metadata(data).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o666);
+
+        // Supply a synthetic peer UID to test the credential-to-tier mapping
+        // without requiring root or a second local OS account.
+        let (tier, _) = authenticate_uid(&server, ordinary, owner).await.unwrap();
+        let mut caller = UnixStream::connect(&path).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let context = LocalApiConnectionContext {
+            tier,
+            caller_id: format!("uid:{ordinary}:pid:1"),
+            transport_label: "unix-uds".to_owned(),
+        };
+        let session = tokio::spawn({
+            let server = server.clone();
+            async move {
+                server
+                    .serve_authenticated_stream(
+                        stream,
+                        |_| Ok(context.clone()),
+                        CancellationToken::new(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        assert!(matches!(
+            connect_and_call(&mut caller, LocalApiRequest::Status).await.unwrap(),
+            LocalApiResponse::Status { snapshot }
+                if snapshot.access_tier == LocalApiAccessTier::ReadOnly && snapshot.operator.is_none()
+        ));
+        assert!(matches!(
+            connect_and_call(&mut caller, LocalApiRequest::Peers).await.unwrap(),
+            LocalApiResponse::Peers { peers } if peers.is_empty()
+        ));
+        assert!(matches!(
+            connect_and_call(&mut caller, LocalApiRequest::Ping { seq: 9 })
+                .await
+                .unwrap(),
+            LocalApiResponse::Pong { seq: 9 }
+        ));
+        assert!(matches!(
+            connect_and_call(&mut caller, LocalApiRequest::Netcheck).await.unwrap(),
+            LocalApiResponse::Netcheck { report } if report.diagnostics_redacted
+                && report.ipv4.iter().chain(&report.ipv6).all(|endpoint| endpoint.address.port() == 0)
+        ));
+        for request in [
+            LocalApiRequest::Down,
+            LocalApiRequest::AclGet,
+            LocalApiRequest::ServeAdd {
+                target: "127.0.0.1:8080".to_owned(),
+                label: None,
+                allowed_peers: Vec::new(),
+            },
+        ] {
+            assert!(matches!(
+                connect_and_call(&mut caller, request).await.unwrap(),
+                LocalApiResponse::Error {
+                    code: LocalApiErrorCode::PermissionDenied,
+                    ..
+                }
+            ));
+        }
+        drop(caller);
+        session.await.unwrap();
+        server.shutdown().await;
     }
 
     #[tokio::test]

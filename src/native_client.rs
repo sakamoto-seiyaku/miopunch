@@ -156,7 +156,7 @@ pub(crate) struct NativeClientRuntime {
     pub(crate) web: Arc<crate::native_web::NativeWeb>,
     pub(crate) terminal: Arc<crate::native_terminal::NativeTerminal>,
     pub(crate) desktop_input: Arc<crate::native_desktop_input::NativeDesktopInput>,
-    pub(crate) desktop_stream: Arc<crate::desktop_stream_experiment::Provider>,
+    pub(crate) desktop_stream: Arc<crate::desktop_stream::Provider>,
     _desktop_input_owner: crate::native_desktop_input::DesktopInputOwner,
     _terminal_owner: crate::native_terminal::TerminalOwner,
     _web_owner: crate::native_web::WebOwner,
@@ -202,7 +202,6 @@ impl NativeClient {
         config: crate::resources::ResourceConfig,
         alias: Option<&DeviceAlias>,
     ) -> Result<Self, ClientError> {
-        config.validate_contact_facilities()?;
         let node = NativeNetwork::create_named(path, alias).await?;
         node.save_resource_configuration(&config)?;
         Self::start(node, bind).await
@@ -443,7 +442,6 @@ impl NativeClientRuntime {
             ProtocolScope::AdmissionRequest,
         );
         let resources_config = node.resource_configuration()?;
-        resources_config.validate_contact_facilities()?;
         ResourceEndpoint::validate_contact_timeout(Duration::from_millis(
             resources_config.maintenance.contact_timeout_ms,
         ))?;
@@ -473,7 +471,7 @@ impl NativeClientRuntime {
         let desktop_input = crate::native_desktop_input::NativeDesktopInput::open(
             node.directory.join("desktop-input.json"),
         )?;
-        let desktop_stream = Arc::new(crate::desktop_stream_experiment::Provider::default());
+        let desktop_stream = Arc::new(crate::desktop_stream::Provider::default());
         let clipboard = crate::native_clipboard::NativeClipboard::new(
             node.admission_gate().clone(),
             node.node_key.verifying_key(),
@@ -2107,7 +2105,6 @@ impl NativeClientRuntime {
         if let Some(listener) = self.listener.lock().await.take() {
             listener.await?;
         }
-        self.resources.stop_contact().await;
         self.removal_commits.close();
         self.removal_commits.wait().await;
         Ok(())

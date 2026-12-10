@@ -11,11 +11,11 @@ mod member_path_lab;
 #[path = "../support/tcp_binding_observer.rs"]
 mod tcp_binding_observer;
 
-use crate::common::{local_custom_resource_config, mqtt_broker::Broker};
+use crate::common::{local_custom_resource_config, spawn_local_relay_config};
 use iroh::endpoint::{Connection, RestrictedEndpoint};
 #[cfg(target_os = "linux")]
 use maintenance_fixture::ObserveReplica;
-use maintenance_fixture::{join, native_connections, observe_queries, wait_neighbors};
+use maintenance_fixture::{join, native_connections, wait_neighbors};
 use miopunch_native_probe::{
     native_network::NativeNetwork,
     network_recovery::RECOVERY_REPLICA_ALPN,
@@ -50,7 +50,10 @@ async fn tcp_binding_observer_preserves_rejections_after_an_abandoned_connection
             .await
             .expect("observer must process the request");
         if rejected {
-            assert_eq!(response.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+            assert_eq!(
+                response.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
         } else {
             response.expect("the third complete request must receive a response");
             assert_eq!(&header[..8], &[1, 1, 0, 12, 0x21, 0x12, 0xa4, 0x42]);
@@ -93,21 +96,19 @@ async fn original_application_members_retry_a_failed_tcp_observation_after_netwo
 #[tokio::test]
 #[ignore = "requires a disposable network namespace to remove the TCP observation source"]
 async fn losing_the_tcp_source_releases_a_round_waiting_for_peer_ready() {
-    assert!(
-        std::process::Command::new("ip")
-            .args([
-                "-6",
-                "addr",
-                "add",
-                "2001:db8:205::7/128",
-                "dev",
-                "lo",
-                "nodad"
-            ])
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(std::process::Command::new("ip")
+        .args([
+            "-6",
+            "addr",
+            "add",
+            "2001:db8:205::7/128",
+            "dev",
+            "lo",
+            "nodad"
+        ])
+        .status()
+        .unwrap()
+        .success());
     observed_tcp_on_application_members_family(TcpRound::LoseSourceBeforeReady, true).await;
 }
 
@@ -133,7 +134,7 @@ async fn application_standby_tcp_retry_is_independent_of_sync() {
 
 #[tokio::test]
 async fn same_identity_candidate_cannot_replace_a_responsive_member_session() {
-    use iroh::{Endpoint, endpoint::presets};
+    use iroh::{endpoint::presets, Endpoint};
 
     let directory = tempfile::tempdir().unwrap();
     let mut left = NativeNetwork::create(directory.path().join("left"))
@@ -284,11 +285,9 @@ async fn live_member_repairs_over_its_original_control_and_keeps_the_stream() {
         while stream.recv_message(format).await.is_ok() {}
     }).await.expect("the responder must release the original repair after the advertised 120ms while the requester keeps its stream");
     assert!(started.elapsed() < Duration::from_millis(600));
-    assert!(
-        originals
-            .iter()
-            .all(|original| original.close_reason().is_none())
-    );
+    assert!(originals
+        .iter()
+        .all(|original| original.close_reason().is_none()));
     let cancelled = tokio_util::sync::CancellationToken::new();
     cancelled.cancel();
     let failure = originals[0]
@@ -382,17 +381,17 @@ async fn observed_tcp_on_application_members(scenario: TcpRound) {
 #[cfg(target_os = "linux")]
 async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bool) {
     use iroh::{
-        EndpointAddr, TransportAddr,
         endpoint::{BeforeConnectOutcome, EndpointHooks, MemberConnection, MemberStream},
+        EndpointAddr, TransportAddr,
     };
     use miopunch_native_probe::{
         connection_coordinator::ACTIVE_IMPROVEMENT_ALPN,
-        native_network::{FUSED_MEMBER_ALPN, member_fusion_attempt_id},
+        native_network::{member_fusion_attempt_id, FUSED_MEMBER_ALPN},
         path_selection::PathPreference,
         tcp_transport::TcpTransport,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-    use tokio::time::{Instant, timeout};
+    use tokio::time::{timeout, Instant};
 
     #[derive(Clone, Debug, Default)]
     struct Dials(Arc<AtomicUsize>);
@@ -553,11 +552,9 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
         member_fusion_attempt_id(&originals[0]).unwrap(),
         member_fusion_attempt_id(&originals[1]).unwrap()
     );
-    assert!(
-        originals
-            .iter()
-            .all(|m| m.initial_data_path() == &relay_path)
-    );
+    assert!(originals
+        .iter()
+        .all(|m| m.initial_data_path() == &relay_path));
     if let TcpRound::StandbyRetry(_) = scenario {
         timeout(Duration::from_secs(6), async {
             for _ in 0..2 { assert!(observed.contains(&sources.recv().await.unwrap())); }
@@ -609,13 +606,11 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
             .unwrap();
         let dialer = &originals[client_side];
         assert!(dialer.test_tcp_reservation_held(ipv6));
-        assert!(
-            std::process::Command::new("ip")
-                .args(["-6", "addr", "del", "2001:db8:205::7/128", "dev", "lo"])
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(std::process::Command::new("ip")
+            .args(["-6", "addr", "del", "2001:db8:205::7/128", "dev", "lo"])
+            .status()
+            .unwrap()
+            .success());
         timeout(Duration::from_secs(2), async {
             while dialer.test_tcp_reservation_held(ipv6) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -638,13 +633,14 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
         .expect("the original member connection must perform both initial TCP observations");
         assert_ne!(first[0], first[1]);
         assert!(first.into_iter().all(|source| observed.contains(&source)));
-        assert!(
-            originals.iter().enumerate().all(|(side, member)| !member
+        assert!(originals
+            .iter()
+            .enumerate()
+            .all(|(side, member)| !member
                 .paths()
                 .iter()
                 .any(|path| path.remote_addr()
-                    == &TransportAddr::Custom(peer_routes[1 - side].clone())))
-        );
+                    == &TransportAddr::Custom(peer_routes[1 - side].clone()))));
         echo(&mut a, &mut b, 10).await;
         if cooldown_retry {
             let first_round = Instant::now();
@@ -719,19 +715,17 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
     .await
     .expect("configured enhanced TCP must observe and prime the original QUIC connection");
     for m in &originals {
-        assert!(
-            m.paths()
-                .iter()
-                .any(|p| p.is_selected() && p.remote_addr() == &relay_path)
-        );
-        assert!(
-            m.paths()
-                .get(path_id)
-                .unwrap()
-                .stats()
-                .acknowledgment
-                .is_none()
-        );
+        assert!(m
+            .paths()
+            .iter()
+            .any(|p| p.is_selected() && p.remote_addr() == &relay_path));
+        assert!(m
+            .paths()
+            .get(path_id)
+            .unwrap()
+            .stats()
+            .acknowledgment
+            .is_none());
     }
     echo(&mut a, &mut b, 2).await;
     if matches!(scenario, TcpRound::Cancel) {
@@ -755,11 +749,10 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
         .await
         .expect("last business release drops both uncommitted TCP candidates");
         for m in &originals {
-            assert!(
-                m.paths()
-                    .iter()
-                    .any(|p| p.is_selected() && p.remote_addr() == &relay_path)
-            );
+            assert!(m
+                .paths()
+                .iter()
+                .any(|p| p.is_selected() && p.remote_addr() == &relay_path));
         }
         echo(&mut maintenance, &mut peer, 3).await;
         eprintln!("MIO155 TCP cancelled originals={ids:?} relayMaintenanceReply=3");
@@ -894,8 +887,8 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
 #[tokio::test]
 async fn member_business_reaches_relay_missing_from_the_saved_contact() {
     use iroh::{
-        EndpointAddr, TransportAddr,
         protocol::{AcceptError, ProtocolHandler},
+        EndpointAddr, TransportAddr,
     };
     use miopunch_native_probe::connection_coordinator::MEMBER_ALPN;
 
@@ -969,12 +962,10 @@ async fn member_business_reaches_relay_missing_from_the_saved_contact() {
         .await
         .expect("a stale relay must leave time to reach the configured relay serving the peer");
     assert_eq!(connection.remote_id(), peer);
-    assert!(
-        connection
-            .paths()
-            .iter()
-            .any(|path| path.remote_addr() == &TransportAddr::Relay(healthy.clone()))
-    );
+    assert!(connection
+        .paths()
+        .iter()
+        .any(|path| path.remote_addr() == &TransportAddr::Relay(healthy.clone())));
     tokio::time::timeout(Duration::from_secs(3), async {
         let (mut send, mut recv) = connection.open_bi().await.unwrap();
         send.write_all(&42u64.to_be_bytes()).await.unwrap();
@@ -990,7 +981,7 @@ async fn member_business_reaches_relay_missing_from_the_saved_contact() {
 #[tokio::test]
 async fn failed_shared_repair_leaves_the_original_stream_to_transport_timeout() {
     use iroh::EndpointAddr;
-    use tokio::time::{Instant, timeout};
+    use tokio::time::{timeout, Instant};
     use tokio_util::sync::CancellationToken;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1084,21 +1075,43 @@ async fn connect(
     native_connections::member_pair(client, server, alpn).await
 }
 
-fn configure(node: &NativeNetwork, broker: SocketAddr) {
-    let mut config = node.resource_configuration().unwrap();
+fn configure(node: &NativeNetwork, relay: Option<&str>) {
+    let resources = relay
+        .into_iter()
+        .map(|url| Resource {
+            url: url.into(),
+            uses: BTreeSet::from([ResourceUse::DataRelay]),
+            limitation: "owned maintenance relay".into(),
+        })
+        .collect();
+    let mut config = local_custom_resource_config(resources, relay.is_none());
     config.maintenance.exploration_interval_ms = 1_000;
-    config.maintenance.discovery_interval_ms = 1_000;
-    config.replacement = Some(vec![Resource {
-        url: format!("mqtt://{broker}/"),
-        uses: BTreeSet::from([ResourceUse::Signaling, ResourceUse::Lookup]),
-        limitation: "owned maintenance fixture, never business relay".into(),
-    }]);
+    config.maintenance.contact_timeout_ms = 500;
     node.save_resource_configuration(&config).unwrap();
+}
+
+#[derive(Clone, Debug)]
+struct ObserveRecoveryDials(Arc<std::sync::Mutex<Vec<std::time::Instant>>>);
+
+impl iroh::endpoint::EndpointHooks for ObserveRecoveryDials {
+    async fn before_connect(
+        &self,
+        _remote: &iroh::EndpointAddr,
+        alpn: &[u8],
+    ) -> iroh::endpoint::BeforeConnectOutcome {
+        if alpn == RECOVERY_REPLICA_ALPN {
+            self.0.lock().unwrap().push(std::time::Instant::now());
+        }
+        iroh::endpoint::BeforeConnectOutcome::Accept
+    }
 }
 
 #[tokio::test]
 async fn startup_automatically_recovers_and_saves_history_without_business() {
-    let broker = Broker::new().await;
+    let (relay, url, mut config) = spawn_local_relay_config(true).await;
+    config.tcp_direct_disabled = true;
+    config.maintenance.exploration_interval_ms = 1_000;
+    config.maintenance.contact_timeout_ms = 500;
     let dir = tempfile::tempdir().unwrap();
     let mut admin = NativeNetwork::create(dir.path().join("admin"))
         .await
@@ -1108,8 +1121,9 @@ async fn startup_automatically_recovers_and_saves_history_without_business() {
     let c = join(&mut admin, &dir.path().join("c")).await;
     admin.close().await;
     let a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
-    configure(&a, broker.address);
-    configure(&c, broker.address);
+    for node in [&a, &c] {
+        node.save_resource_configuration(&config).unwrap();
+    }
     let c_id = c.status().node_id;
     assert!(!a.status().members.iter().any(|(id, _)| *id == c_id));
     let resources = Arc::new(
@@ -1120,6 +1134,16 @@ async fn startup_automatically_recovers_and_saves_history_without_business() {
     resources
         .endpoint()
         .set_alpns(vec![RECOVERY_REPLICA_ALPN.to_vec()]);
+    resources.endpoint().online().await;
+    let udp = resources
+        .endpoint()
+        .bound_sockets()
+        .into_iter()
+        .find(|addr| addr.is_ipv4() && addr.ip().is_loopback())
+        .expect("recovery provider has a loopback UDP socket");
+    let hint = iroh::EndpointAddr::new(resources.endpoint().id())
+        .with_relay_url(url.parse().unwrap())
+        .with_ip_addr(udp);
     let serving_resources = resources.clone();
     let serving = tokio::spawn(async move {
         while let Some(incoming) = serving_resources.endpoint().accept().await {
@@ -1137,6 +1161,7 @@ async fn startup_automatically_recovers_and_saves_history_without_business() {
         c.close().await;
     });
     let a = a.maintain_network(Ipv4Addr::LOCALHOST).await.unwrap();
+    a.offer_contact(hint).await.unwrap();
     let recovered = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             if a.node_status().members.iter().any(|(id, _)| *id == c_id) {
@@ -1153,7 +1178,7 @@ async fn startup_automatically_recovers_and_saves_history_without_business() {
     let reopened = NativeNetwork::open(dir.path().join("a")).await.unwrap();
     let saved = reopened.status().members.iter().any(|(id, _)| *id == c_id);
     reopened.close().await;
-    broker.close().await;
+    relay.shutdown().await.unwrap();
     assert!(
         recovered && saved,
         "startup maintenance must recover and durably save the unknown member without a business request"
@@ -1162,7 +1187,6 @@ async fn startup_automatically_recovers_and_saves_history_without_business() {
 
 #[tokio::test]
 async fn continuous_failure_backs_off_then_an_online_member_recovers_without_dial_storm() {
-    let broker = Broker::new().await;
     let dir = tempfile::tempdir().unwrap();
     let mut admin = NativeNetwork::create(dir.path().join("admin"))
         .await
@@ -1172,11 +1196,28 @@ async fn continuous_failure_backs_off_then_an_online_member_recovers_without_dia
     let c = join(&mut admin, &dir.path().join("c")).await;
     admin.close().await;
     let a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
-    configure(&a, broker.address);
-    configure(&c, broker.address);
-    let (observed, observer) = observe_queries(broker.address, &a).await;
-    let a = a.maintain_network(Ipv4Addr::LOCALHOST).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(11)).await;
+    configure(&a, None);
+    configure(&c, None);
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hooks = ObserveRecoveryDials(observed.clone());
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let a = a
+        .maintain_network_with_endpoint(
+            Ipv4Addr::LOCALHOST,
+            |builder| builder.hooks(hooks),
+            |router| router,
+        )
+        .await
+        .unwrap();
+    a.offer_contact(
+        iroh::EndpointAddr::new(
+            iroh::EndpointId::from_bytes(c.status().node_id.as_bytes()).unwrap(),
+        )
+        .with_ip_addr(silent.local_addr().unwrap()),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(8)).await;
     let times = observed.lock().unwrap().clone();
     let backed_off = times.len() >= 3
         && times[2].duration_since(times[1])
@@ -1190,6 +1231,14 @@ async fn continuous_failure_backs_off_then_an_online_member_recovers_without_dia
     resources
         .endpoint()
         .set_alpns(vec![RECOVERY_REPLICA_ALPN.to_vec()]);
+    let hint = iroh::EndpointAddr::new(resources.endpoint().id()).with_ip_addr(
+        resources
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .find(|addr| addr.is_ipv4() && addr.ip().is_loopback())
+            .unwrap(),
+    );
     let serving_resources = resources.clone();
     let serving = tokio::spawn(async move {
         while let Some(incoming) = serving_resources.endpoint().accept().await {
@@ -1206,6 +1255,7 @@ async fn continuous_failure_backs_off_then_an_online_member_recovers_without_dia
         }
         c.close().await;
     });
+    a.offer_contact(hint).await.unwrap();
     let recovered = tokio::time::timeout(Duration::from_secs(14), async {
         loop {
             if a.node_status().members.iter().any(|(id, _)| *id == c_id) {
@@ -1219,10 +1269,8 @@ async fn continuous_failure_backs_off_then_an_online_member_recovers_without_dia
     a.close().await;
     resources.endpoint().close().await;
     serving.await.unwrap();
-    observer.abort();
-    broker.close().await;
     eprintln!(
-        "OBSERVED discovery_queries={} first_gaps_ms={:?}",
+        "OBSERVED recovery_dials={} first_gaps_ms={:?}",
         times.len(),
         times
             .windows(2)
@@ -1231,13 +1279,13 @@ async fn continuous_failure_backs_off_then_an_online_member_recovers_without_dia
     );
     assert!(
         backed_off,
-        "repeated real failed discovery must slow down instead of querying at a fixed interval"
+        "repeated real failed recovery dials must slow down instead of dialing at a fixed interval"
     );
     assert!(
         recovered,
         "a later online member must recover without user business traffic"
     );
-    assert!(times.len() <= 4, "no background query storm");
+    assert!(times.len() <= 4, "no background dial storm");
 }
 
 #[tokio::test]
@@ -1470,7 +1518,6 @@ async fn real_business_has_priority_and_shared_identity_guard_prevents_duplicate
     use miopunch_native_probe::{
         admission_gate::ProtocolScope, network_maintenance::MaintenanceState,
     };
-    let broker = Broker::new().await;
     let dir = tempfile::tempdir().unwrap();
     let mut admin = NativeNetwork::create(dir.path().join("admin"))
         .await
@@ -1481,7 +1528,7 @@ async fn real_business_has_priority_and_shared_identity_guard_prevents_duplicate
     admin.close().await;
     let a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
     for node in [&a, &c] {
-        configure(node, broker.address);
+        configure(node, None);
         node.admission_gate()
             .register_protocol(BUSINESS, ProtocolScope::Member);
     }
@@ -1490,7 +1537,6 @@ async fn real_business_has_priority_and_shared_identity_guard_prevents_duplicate
         .await
         .unwrap();
     let c_priority = c.business_activity();
-    let (queries, observer) = observe_queries(broker.address, &a).await;
     let a = a.maintain_network(Ipv4Addr::LOCALHOST).await.unwrap();
     a.offer_contact(c.addr()).await.unwrap();
     wait_neighbors(&a, 1).await;
@@ -1512,8 +1558,11 @@ async fn real_business_has_priority_and_shared_identity_guard_prevents_duplicate
     })
     .await
     .unwrap();
-    let before = queries.lock().unwrap().len();
-    let before_rounds = a.maintenance_status().discovery_rounds;
+    let before = a.maintenance_status().contact_attempts;
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let new_hint = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
+        .with_ip_addr(silent.local_addr().unwrap());
+    a.offer_contact(new_hint).await.unwrap();
     let (mut send, mut recv) = connection.open_bi().await.unwrap();
     let bytes = vec![0x59; 32 * 1024];
     send.write_all(&bytes).await.unwrap();
@@ -1521,11 +1570,10 @@ async fn real_business_has_priority_and_shared_identity_guard_prevents_duplicate
     assert_eq!(recv.read_to_end(64 * 1024).await.unwrap(), bytes);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(
-        queries.lock().unwrap().len(),
+        a.maintenance_status().contact_attempts,
         before,
-        "a real business lease suppresses background lookup packets"
+        "a real business lease defers new background contacts"
     );
-    assert_eq!(a.maintenance_status().discovery_rounds, before_rounds);
     assert_eq!(
         a.maintenance_status().neighbors[0].stable_id,
         original_neighbor
@@ -1534,7 +1582,7 @@ async fn real_business_has_priority_and_shared_identity_guard_prevents_duplicate
     drop(lease);
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
-            if a.maintenance_status().discovery_rounds > before_rounds {
+            if a.maintenance_status().contact_attempts > before {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1543,12 +1591,10 @@ async fn real_business_has_priority_and_shared_identity_guard_prevents_duplicate
     .await
     .expect("maintenance resumes after business");
     drop(c_priority);
-    observer.abort();
     a.close().await;
     c.close().await;
-    broker.close().await;
     eprintln!(
-        "OBSERVED business_echo_bytes=32768 background_queries_during_business=0 duplicate_in_flight_rejected=true"
+        "OBSERVED business_echo_bytes=32768 background_dials_during_business=0 duplicate_in_flight_rejected=true"
     );
 }
 
@@ -1683,29 +1729,33 @@ async fn node_quality_budget_changes_actual_quic_probe_frequency() {
 }
 
 #[tokio::test]
-async fn active_budget_never_enables_disabled_lookup_or_forbidden_data_carriers() {
+async fn active_budget_never_enables_disabled_signaling_or_forbidden_data_carriers() {
     use miopunch_native_probe::network_maintenance::{MaintenancePolicy, MaintenanceState};
-    let broker = Broker::new().await;
+    let (relay, url, _) = spawn_local_relay_config(false).await;
     let dir = tempfile::tempdir().unwrap();
     let node = NativeNetwork::create(dir.path().join("node"))
         .await
         .unwrap();
     node.save_resource_configuration(&local_custom_resource_config(vec![], true))
         .unwrap();
-    configure(&node, broker.address);
+    configure(&node, Some(&url));
     let mut config = node.resource_configuration().unwrap();
     config.maintenance = MaintenancePolicy::active();
     config.udp_direct_disabled = true;
     config.tcp_direct_disabled = true;
     config
         .disabled_uses
-        .extend([ResourceUse::Lookup, ResourceUse::DataRelay]);
+        .extend([ResourceUse::Signaling, ResourceUse::DataRelay]);
     node.save_resource_configuration(&config).unwrap();
-    let (queries, observer) = observe_queries(broker.address, &node).await;
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let id = iroh::SecretKey::generate().public();
     let target = iroh::EndpointAddr::new(id).with_addrs([
         iroh::TransportAddr::Ip(socket.local_addr().unwrap()),
+        iroh::TransportAddr::Relay(url.parse().unwrap()),
+        iroh::TransportAddr::Custom(iroh_base::CustomAddr::from_parts(
+            miopunch_native_probe::member_transport::TRANSPORT_ID,
+            &[0; 48],
+        )),
         iroh::TransportAddr::Custom(iroh_base::CustomAddr::from_parts(
             miopunch_native_probe::member_transport::DATA_TRANSPORT_ID,
             &[0; 32],
@@ -1724,23 +1774,20 @@ async fn active_budget_never_enables_disabled_lookup_or_forbidden_data_carriers(
             .is_err()
     );
     let status = node.maintenance_status();
-    assert_eq!(status.discovery_rounds, 0);
     assert_eq!(status.contact_attempts, 0);
-    assert_eq!(queries.lock().unwrap().len(), 0);
     assert_eq!(status.state, MaintenanceState::TemporarilyUnreachable);
     assert!(status.cause.as_ref().unwrap().contains("no permitted"));
     assert!(status.node.members.len() == 1 && status.neighbors.is_empty());
     node.close().await;
-    observer.abort();
-    broker.close().await;
+    relay.shutdown().await.unwrap();
     eprintln!(
-        "OBSERVED active_budget=true disabled_lookup_queries=0 forbidden_data_dials=0 UDP_packets=0 waiting_retains_membership=true"
+        "OBSERVED active_budget=true disabled_signaling_dials=0 forbidden_data_dials=0 UDP_packets=0 waiting_retains_membership=true"
     );
 }
 
 #[tokio::test]
-async fn stale_saved_contact_expands_to_discovery_and_recovers_an_unknown_member() {
-    let broker = Broker::new().await;
+async fn stale_saved_contact_yields_to_a_new_hint_and_recovers_an_unknown_member() {
+    use miopunch_native_probe::network_maintenance::MaintenanceState;
     let dir = tempfile::tempdir().unwrap();
     let mut b = NativeNetwork::create(dir.path().join("b")).await.unwrap();
     let a = join(&mut b, &dir.path().join("a")).await;
@@ -1763,11 +1810,29 @@ async fn stale_saved_contact_expands_to_discovery_and_recovers_an_unknown_member
     b.close().await;
     let a = NativeNetwork::open(dir.path().join("a")).await.unwrap();
     assert!(!a.status().members.iter().any(|(id, _)| *id == c_id));
-    configure(&a, broker.address);
-    configure(&c, broker.address);
+    configure(&a, None);
+    let mut config = a.resource_configuration().unwrap();
+    config.udp_direct_disabled = false;
+    a.save_resource_configuration(&config).unwrap();
+    configure(&c, None);
     let c = c.maintain_network(Ipv4Addr::LOCALHOST).await.unwrap();
-    let c_priority = c.business_activity(); // It serves but initiates no competing discovery.
+    let c_priority = c.business_activity();
     let a = a.maintain_network(Ipv4Addr::LOCALHOST).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = a.maintenance_status();
+            if status.contact_attempts > 0
+                && status.state == MaintenanceState::TemporarilyUnreachable
+            {
+                assert!(status.cause.is_some());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the saved direct contact fails cleanly before the new hint");
+    a.offer_contact(c.addr()).await.unwrap();
     tokio::time::timeout(Duration::from_secs(16), async {
         loop {
             if a.node_status().members.iter().any(|(id, _)| *id == c_id) {
@@ -1777,17 +1842,16 @@ async fn stale_saved_contact_expands_to_discovery_and_recovers_an_unknown_member
         }
     })
     .await
-    .expect("the unavailable saved route expands to qualified discovery");
+    .expect("the unavailable saved route yields to a newly offered direct hint");
     let status = a.maintenance_status();
-    assert!(status.contact_attempts >= 2 && status.discovery_rounds >= 1);
+    assert!(status.contact_attempts >= 2);
     assert_eq!(status.last_sync.as_ref().unwrap().source, c.endpoint().id());
     assert!(status.last_sync.as_ref().unwrap().complete());
     drop(c_priority);
     a.close().await;
     c.close().await;
-    broker.close().await;
     eprintln!(
-        "OBSERVED saved_contact_unavailable=true discovery_expanded=true unknown_source_verified_and_saved=true"
+        "OBSERVED saved_contact_unavailable=true new_hint_accepted=true unknown_source_verified_and_saved=true"
     );
 }
 

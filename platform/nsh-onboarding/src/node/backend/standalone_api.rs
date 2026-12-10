@@ -311,66 +311,6 @@ impl Controller {
         Ok(Response::Ok)
     }
 
-    async fn standalone_up(&mut self) -> ApiResult {
-        if self.client.is_some() {
-            return Ok(Response::Ok);
-        }
-        if self.pairing.is_some() {
-            return Err(error(Code::Conflict, "finish or cancel pairing first"));
-        }
-        if self.lease.is_none() || !self.path.exists() {
-            return Err(error(Code::Unconfigured, "initialize or join a node first"));
-        }
-        let previous = self.state.lock().unwrap().stage.clone();
-        self.change(|state| state.stage = Stage::Starting);
-        if Box::pin(self.open_saved_standalone()).await.is_err() {
-            self.change(|state| state.stage = previous);
-            return Err(error(Code::Internal, "could not reopen the saved node"));
-        }
-        self.change(|state| {
-            state.last_error = None;
-            state.message.clear();
-        });
-        Ok(Response::Ok)
-    }
-
-    async fn standalone_down(&mut self) -> ApiResult {
-        if self.pairing.is_some() {
-            self.cancel_standalone_pair()
-                .await
-                .map_err(failed("could not stop pairing"))?;
-            return Ok(Response::Ok);
-        }
-        let previous = self.state.lock().unwrap().stage.clone();
-        if previous == Stage::Down {
-            return Ok(Response::Ok);
-        }
-        if self.client.is_none() {
-            return Err(error(Code::NotRunning, "the node is not running"));
-        }
-        self.change(|state| state.stage = Stage::Starting);
-        let client = self
-            .take_standalone_client()
-            .expect("checked on the controller loop");
-        self.stop_session_work().await;
-        let retired = Box::pin(client.retire_runtime()).await;
-        self.invitation = None;
-        let seq = self.links.next_seq().await;
-        let mut state = self.state.lock().unwrap();
-        self.links.refresh(&mut state.links, seq, None);
-        *state = Snapshot {
-            stage: Stage::Down,
-            links: std::mem::take(&mut state.links),
-            ..Snapshot::default()
-        };
-        #[cfg(windows)]
-        if let Some(stream) = &self.desktop_stream {
-            stream.seed_view(&mut state.desktop_stream);
-        }
-        retired.map_err(failed("could not completely stop the node"))?;
-        Ok(Response::Ok)
-    }
-
     async fn standalone_join(
         &mut self,
         credential: &str,
@@ -604,6 +544,59 @@ mod tests {
         ));
         drop(first);
         drop(second);
+
+        node.close().await.unwrap();
+        drop(node);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ui_pause_netcheck_and_resume_do_not_require_the_cli_listener() {
+        let (base, mut node) = fixture("ui-cycle");
+        node.open().await.unwrap();
+        node.create_standalone(None).await.unwrap();
+        let identity = node.client().unwrap().address().id;
+
+        node.perform(Action::PauseNetwork).await.unwrap();
+        assert_eq!(node.state.lock().unwrap().stage, Stage::Down);
+        assert!(node.state.lock().unwrap().network_paused);
+        assert!(node.client().is_err());
+
+        node.perform(Action::RunNetcheck).await.unwrap();
+        assert!(matches!(
+            node.state.lock().unwrap().netcheck,
+            crate::node::NetcheckState::Running
+        ));
+        let result = node.features.wait().await;
+        node.finish_feature(result);
+        assert!(matches!(
+            &node.state.lock().unwrap().netcheck,
+            crate::node::NetcheckState::Ready(report)
+                if report.relays.is_empty() && !report.udp_available && report.diagnostics_redacted
+        ));
+
+        node.perform(Action::ResumeNetwork).await.unwrap();
+        node.refresh().await;
+        assert!(!node.state.lock().unwrap().network_paused);
+        assert_eq!(node.client().unwrap().address().id, identity);
+        let client = node.client().unwrap();
+        client.mark_recovery_exported().await.unwrap();
+        client.acknowledge_recovery_saved().await.unwrap();
+        node.perform(Action::CreatePrecode {
+            note: None,
+            ttl_secs: 300,
+            max_uses: 1,
+        })
+        .await
+        .unwrap();
+        let receipt = node.state.lock().unwrap().one_shot_secret.clone().unwrap();
+        assert_eq!(receipt.kind, crate::node::OneShotSecretKind::Precode);
+        node.perform(Action::ClearOneShotSecret).await.unwrap();
+        assert!(node.state.lock().unwrap().one_shot_secret.is_none());
+        assert!(
+            receipt.take().is_none(),
+            "clear also invalidates older snapshot clones"
+        );
 
         node.close().await.unwrap();
         drop(node);

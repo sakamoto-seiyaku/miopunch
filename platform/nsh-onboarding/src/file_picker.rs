@@ -9,7 +9,7 @@ pub(super) fn button(
     selected: impl Fn(Vec<PathBuf>) + Clone + 'static,
     failed: impl Fn(String) + Clone + 'static,
 ) -> AnyElement {
-    crate::control(label, move || {
+    crate::shares::file_control(label, move || {
         // A snapshot update can replace the button while its dialog is open.
         app_owner.run(|| {
             let dialog = dialog.clone();

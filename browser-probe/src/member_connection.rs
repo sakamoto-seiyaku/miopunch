@@ -304,17 +304,20 @@ impl BrowserMemberConnection {
             .await
             .map_err(error)
     }
+}
 
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+#[cfg_attr(all(feature = "rtc-probe", feature = "miopunch-test-hooks"), wasm_bindgen)]
+impl BrowserMemberConnection {
     /// Bounded real-control refusal fixture. It changes no candidate permission
     /// and exposes no exporter. Terminal mode requires an already closed M and
     /// observes its retained stream's actual write failure while C remains live.
-    #[cfg(feature = "rtc-probe")]
     pub async fn rtc_active_refusal_fixture(
         &self,
         mode: String,
         caller_ms: u32,
     ) -> Result<String, JsValue> {
-        use crate::connection_coordinator::{AttemptContext, AttemptRole, MemberPathAdapter};
+        use crate::connection_coordinator::AttemptContext;
         let wrong = match mode.as_str() {
             "wrong-binding" if !self.is_closed() => true,
             "terminal-live-control" if self.is_closed() => false,
@@ -336,25 +339,10 @@ impl BrowserMemberConnection {
         let caps = self
             .gate
             .capabilities(AttemptRole::initial(&self.connection));
-        let contact_ids = target
-            .addrs
-            .iter()
-            .filter_map(|address| match address {
-                iroh::TransportAddr::Custom(address)
-                    if matches!(
-                        address.id(),
-                        crate::mqtt_datagram::TRANSPORT_ID | crate::irc_datagram::TRANSPORT_ID
-                    ) =>
-                {
-                    Some(address.id())
-                }
-                _ => None,
-            })
-            .collect();
         let control = crate::connection_coordinator::ConnectionCoordinator::new_restricted(
             self.endpoint.clone(),
             caps.permitted,
-            contact_ids,
+            Vec::new(),
         )
         .with_member_data(crate::member_data::DATA_TRANSPORT_ID)
         .connect_control_alpn(
@@ -401,7 +389,10 @@ impl BrowserMemberConnection {
                 "actualOldStreamWriteFailed":failed,"offerSent":false}).to_string())
         }
     }
+}
 
+#[wasm_bindgen]
+impl BrowserMemberConnection {
     /// Facts about this actual ordinary member M, not its earlier admission.
     pub fn session_diagnostics(&self) -> String {
         let state = self.gate.session_status(&self.connection);
@@ -422,7 +413,6 @@ impl BrowserMemberConnection {
                     if address.id()==crate::member_data::DATA_TRANSPORT_ID),
                 "streamSent":path.stats().frame_tx.stream,"streamReceived":path.stats().frame_rx.stream,
                 "datagramSent":path.stats().frame_tx.datagram,"datagramReceived":path.stats().frame_rx.datagram,
-                "isSignal":matches!(path.remote_addr(),iroh::TransportAddr::Custom(address) if matches!(address.id(),crate::mqtt_datagram::TRANSPORT_ID|crate::irc_datagram::TRANSPORT_ID)),
                 "rttMicros":path.stats().rtt.as_micros(),
                 "sentBytes":path.stats().udp_tx.bytes,"receivedBytes":path.stats().udp_rx.bytes})).collect::<Vec<_>>()}).to_string()
     }

@@ -40,24 +40,25 @@ use tracing::{debug, info, warn};
 
 use super::{
     agent_bridge::AgentBridgeHub,
-    agent_protocol::{
-        AgentAudioFrame, AgentCursorUpdate, AgentVideoFrame, VideoFragmentReassembler,
-        decode_audio_frame, decode_cursor_update, encode_audio_frame, encode_cursor_update,
-        encode_video_frame_fragments,
-    },
+    agent_protocol::{AgentCursorUpdate, decode_cursor_update, encode_cursor_update},
     collab_bridge::{CollabAttachment, CollabConn, CollabHub, CollabSubsystemHandler},
     collab_clipboard::{ServiceClipboardHost, companion_capability},
     collab_files::{ERR_NO_INTERACTIVE_COMPANION, FileDataReader, ServiceFileDataHub},
     collab_proto::{CAP_CLIPBOARD_V1, CollabControl},
     config::ServiceConfig,
     ipc::{
-        BinaryChannelKind, ControlMessage, FrameKind, FrameReader, HANDSHAKE_TIMEOUT, IPC_VERSION,
+        AuthenticatedCompanion, BinaryChannelKind, CliPrivilegeTier, ControlMessage, FrameKind,
+        FrameReader, HANDSHAKE_TIMEOUT, IPC_VERSION,
         IpcError, IpcFrame, MAX_FRAME_BYTES, MAX_HELLO_FRAME_BYTES, PipeRole, UserCompanionWelcome,
         ValidatedPipeClient, WRITE_TIMEOUT, check_pipe_client_session,
         complete_user_server_handshake_with_registration, write_control_with_timeout,
         write_frame_with_timeout, write_json_frame_with_timeout,
     },
     leases::{ConnectionLeaseGuard, LeaseKind, LeaseRegistry},
+    media_mux::{
+        AudioIn, EpochScope, MediaEgress, MediaOut, MediaReceiver, MediaWire,
+        ScopedFrame, SessionScope, TrackScope, VideoPacket, VideoQueue,
+    },
     user_protocol::{
         DesktopInputStatusDto, FileReceiveFolderDto, FileShareStatusDto, FileTaskStatusDto,
         MAX_PENDING_USER_RPCS, MemberLinksDto, MemberPingDto, MemberRoleDto,
@@ -68,6 +69,7 @@ use super::{
         UserControlEnvelope, UserControlEvent, UserControlRequest, UserControlResponse,
         UserControlServerMessage, UserViewerClientMessage, UserViewerOpenInfo,
         UserViewerServerMessage, format_admission_request_id, map_admission_stage,
+        required_control_tier,
     },
 };
 #[cfg(windows)]
@@ -77,7 +79,7 @@ use crate::local_api::{
 };
 use crate::{
     client_host::HostLease,
-    desktop_stream_experiment::{
+    desktop_stream::{
         AudioStreamReceiver, Frame, HeldControls, Viewer, ViewerAudioEvent, ViewerEvent,
         ViewerInput, ViewerMediaEvent, ViewerVideo, cursor_sync::CursorUpdate,
     },
@@ -86,13 +88,13 @@ use crate::{
     },
     file_transfer::{FileError, FileFuture, FileSource, FileState},
     invitation_pairing::PairingInfo,
-    local_api::{self, LocalApiLiveClient},
+    local_api::{self, LocalApiLiveClient, host_features},
     manual_admission::AdmissionStage,
     native_client::{ClientError, ClientInvitation, DeviceAlias, NativeClient, NativeClientRuntime},
     native_clipboard::{CLIPBOARD_CAPABILITY_PROBE, ClipboardCapabilityProbe},
     native_pairing::NativePairing,
     path_selection::MemberPathKind,
-    service_policy::{RuleStatus, Service, ServiceAccess},
+    service_policy::{GuestInvitation, RuleStatus, Service, ServiceAccess},
     system_clipboard::ClipboardHost,
 };
 #[cfg(windows)]
@@ -101,14 +103,16 @@ use miocube_types::host_ipc::{
     LocalApiStage as ApiStage,
 };
 
-use miocube_types::host_ipc::{GuestInfoDto, RemoteProviderPolicyDto};
-use p2panda_core::Hash;
+use miocube_types::host_ipc::{
+    AclService, GuestInfoDto, LocalApiAccessTier, LocalApiErrorCode, RemoteProviderPolicyDto,
+};
 
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_EXPORT_UPGRADE_REQUIRED: &str =
     "upgrade_required: 请更新 MioCube 用户界面和后台服务以导出加密恢复卡。";
 const VIEWER_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const VIEWER_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const VIEWER_CLOSE_ROUND_TRIP_TIMEOUT: Duration = Duration::from_secs(1);
 const SERVICE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTROL_URGENT_CAPACITY: usize = 16;
 const MAX_VIEWER_CONNECTIONS: usize = 8;
@@ -116,6 +120,21 @@ const MAX_CONTROL_HANDSHAKES: usize = 2;
 const ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_LOG_EXPORT_BYTES: usize = 256 * 1024;
 const MAX_LOG_EXPORT_BYTES: usize = 1024 * 1024;
+
+fn load_companion_operator(config: &ServiceConfig) -> Option<String> {
+    match local_api::LocalApiServer::load_operator(&config.data_dir) {
+        Ok(Some(current)) => current,
+        Ok(None) => {
+            // Before LocalAPI has written a policy, the service settings
+            // file owns the operator SID. Do not retain a stale boot value.
+            let bytes = std::fs::read(config.settings_path()).ok()?;
+            serde_json::from_slice::<ServiceConfig>(&bytes)
+                .ok()?
+                .operator_sid
+        }
+        Err(_) => None,
+    }
+}
 
 async fn read_redacted_service_log(
     path: Option<&Path>,
@@ -429,7 +448,6 @@ struct ServiceNodeState {
     throughput_tasks: tokio::task::JoinSet<()>,
     last_error: Option<String>,
     opening_existing: bool,
-    #[cfg(windows)]
     suspended: bool,
     node_work: Option<ServiceNodeWork>,
 }
@@ -804,7 +822,6 @@ impl ServiceNodeHost {
                 throughput_tasks: tokio::task::JoinSet::new(),
                 last_error: None,
                 opening_existing: false,
-                #[cfg(windows)]
                 suspended: false,
                 node_work: None,
             }),
@@ -1476,11 +1493,11 @@ impl ServiceNodeHost {
 
     async fn build_ui_snapshot(
         &self,
-        runtime: ServiceRuntimeSnapshot,
+        mut runtime: ServiceRuntimeSnapshot,
         conn_cancel: &CancellationToken,
     ) -> ServiceUiSnapshot {
         self.advance_pairing_if_received(conn_cancel).await;
-        let (client, pairing_code, last_error, opening_existing) = {
+        let (client, pairing_code, last_error, opening_existing, suspended) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let client = self.active_client();
             let starting = guard.opening_existing || (client.is_none() && guard.onboarding_busy);
@@ -1489,6 +1506,7 @@ impl ServiceNodeHost {
                 guard.pairing_code.clone(),
                 guard.last_error.clone(),
                 starting,
+                guard.suspended,
             )
         };
         let Some(client) = client else {
@@ -1496,6 +1514,8 @@ impl ServiceNodeHost {
                 ServiceNodeStage::Starting
             } else if pairing_code.is_some() {
                 ServiceNodeStage::Pairing
+            } else if suspended {
+                ServiceNodeStage::Paused
             } else {
                 ServiceNodeStage::New
             };
@@ -1532,13 +1552,23 @@ impl ServiceNodeHost {
             == crate::manual_admission::AdmissionStage::Complete
             && holds_genesis
             && !status.recovery_saved;
-        let stage = map_admission_stage(
-            status.admission,
-            status.manual_rejected,
-            status.membership_ended,
-            recovery_required,
-            status.admission_attempt.is_some(),
-        );
+        let stage = if !status.membership_ended
+            && !status.manual_rejected
+            && client
+                .guest_status()
+                .await
+                .is_ok_and(|guest| guest.is_some_and(|guest| guest["stage"] == "GuestActive"))
+        {
+            ServiceNodeStage::Ready
+        } else {
+            map_admission_stage(
+                status.admission,
+                status.manual_rejected,
+                status.membership_ended,
+                recovery_required,
+                status.admission_attempt.is_some(),
+            )
+        };
 
         let devices = status
             .node
@@ -1660,6 +1690,17 @@ impl ServiceNodeHost {
             _ => None,
         };
 
+        if stage == ServiceNodeStage::Ready {
+            runtime.features = Some(
+                host_features::read_host_features(
+                    &client,
+                    &self.node_dir(),
+                    self.collab_hub.clipboard_ready(),
+                    cfg!(windows),
+                )
+                .await,
+            );
+        }
         ServiceUiSnapshot {
             runtime,
             stage,
@@ -1907,118 +1948,22 @@ impl ServiceNodeHost {
             .await
     }
 
-    fn guest_alias_path(&self, invitation: Hash) -> PathBuf {
-        self.node_dir()
-            .join(format!("guest-alias-{invitation}.txt"))
-    }
-
-    async fn create_guest_invitation(
-        &self,
-        alias: Option<String>,
-        services: Vec<String>,
-        ttl_secs: u64,
-    ) -> Result<UserControlResponse, ClientError> {
-        let [scope] = services.as_slice() else {
-            return Err("a guest invitation must name exactly one supported service".into());
-        };
-        let service = parse_service_scope(scope)?;
-        if !service.guest_supported() {
-            return Err("this service does not support guest invitations".into());
-        }
-        let alias = alias.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        if let Some(alias) = alias {
-            DeviceAlias::new(alias)?;
-        }
-        let expires_at = crate::service_policy::now()
-            .checked_add(ttl_secs)
-            .filter(|_| ttl_secs != 0)
-            .ok_or("guest TTL must be positive and within range")?;
-        let expires_at_unix_ms = expires_at
-            .checked_mul(1000)
-            .ok_or("guest TTL is out of range")?;
-        let client = self.require_client()?;
-        let invitation = client
-            .issue_service_guest(client.address(), service, expires_at)
-            .await?;
-        let id = invitation.id();
-        if let Some(alias) = alias
-            && let Err(error) = crate::native_files::write_private_new_atomic(
-                &self.guest_alias_path(id),
-                alias.as_bytes(),
-            )
-        {
-            if let Err(revoke_error) = client.revoke_guest(id).await {
-                warn!(%revoke_error, %id, "failed to retire guest grant after alias write error");
-            }
-            return Err(error.into());
-        }
-        Ok(UserControlResponse::GuestInvitationCreated {
-            invitation_text: invitation.text()?.into(),
-            guest_id: id.to_string(),
-            expires_at_unix_ms,
-        })
-    }
-
     async fn list_guests(&self) -> Result<UserControlResponse, ClientError> {
         let client = self.require_client()?;
-        let access = service_access(&client).await?;
-        let now = crate::service_policy::now();
-        let mut guests = Vec::new();
-        for grant in access.ledger.guests() {
-            let participating = grant.issuer == access.local || grant.provider == access.local;
-            if !participating {
-                continue;
-            }
-            let alias = match std::fs::read_to_string(self.guest_alias_path(grant.invitation)) {
-                Ok(alias) => Some(alias),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
-            };
-            let active = !grant.ended
-                && grant.expires > now
-                && grant.guest.is_some_and(|node| {
-                    access.ledger.guest_access(
-                        grant.provider,
-                        grant.service,
-                        node,
-                        &access.auth,
-                        now,
-                    )
-                });
-            guests.push(GuestInfoDto {
-                // Pending grants have no bound node yet; use their revocable grant ID.
-                node: grant
-                    .guest
-                    .map_or_else(|| grant.invitation.to_string(), |node| node.to_string()),
-                alias,
-                services: vec![service_scope(grant.service)?],
-                expires_at_unix_ms: grant.expires.saturating_mul(1000),
-                active,
-            });
-        }
+        let guests = host_features::list_host_guests(&client, &self.node_dir())
+            .await?
+            .into_iter()
+            .map(|guest| GuestInfoDto {
+                node: guest
+                    .node
+                    .map_or_else(|| guest.id.to_string(), |node| node.to_string()),
+                alias: guest.alias,
+                services: vec![guest.service.as_str().to_owned()],
+                expires_at_unix_ms: guest.expires_at_unix_ms,
+                active: guest.active,
+            })
+            .collect();
         Ok(UserControlResponse::Guests { guests })
-    }
-
-    async fn revoke_guest(&self, node: &str) -> Result<(), ClientError> {
-        let client = self.require_client()?;
-        let access = service_access(&client).await?;
-        let mut found = false;
-        for grant in access.ledger.guests() {
-            if (grant.issuer == access.local || grant.provider == access.local)
-                && (grant.invitation.to_string() == node
-                    || grant.guest.is_some_and(|guest| guest.to_string() == node))
-            {
-                found = true;
-                if !grant.ended {
-                    // This publishes the updated ledger to the live service gates.
-                    client.revoke_guest(grant.invitation).await?;
-                }
-            }
-        }
-        if !found {
-            return Err("guest not found".into());
-        }
-        Ok(())
     }
 
     async fn remote_provider_policies(&self) -> Result<UserControlResponse, ClientError> {
@@ -2037,35 +1982,82 @@ impl ServiceNodeHost {
         Ok(UserControlResponse::RemoteProviderPolicies { policies })
     }
 
-    async fn set_remote_provider_policy(
+    async fn set_desktop_input_enabled(&self, enabled: bool) -> Result<(), ClientError> {
+        let client = self.require_client()?;
+        client.set_desktop_input_enabled(enabled).await?;
+        client.notify_service_sync();
+        Ok(())
+    }
+
+    async fn set_desktop_stream_enabled(&self, enabled: bool) -> Result<(), ClientError> {
+        let mut restored_stream = self.desktop_hosts.lock().await;
+        let client = self.require_client()?;
+        let host = enabled.then(|| self.agent_hub.desktop_stream_host() as _);
+        client
+            .set_desktop_stream_host_enabled(enabled, host)
+            .await?;
+        *restored_stream = Arc::downgrade(&client.runtime());
+        client.notify_service_sync();
+        Ok(())
+    }
+
+    async fn set_desktop_input_access(&self, peer: &str, allowed: bool) -> Result<(), ClientError> {
+        self.require_client()?
+            .set_desktop_input_permission(peer.parse()?, allowed)
+            .await
+    }
+
+    async fn set_desktop_stream_access(
         &self,
-        provider: &str,
-        scope: &str,
+        peer: &str,
         allowed: bool,
     ) -> Result<(), ClientError> {
-        let provider: VerifyingKey = provider.parse()?;
-        let service = parse_service_scope(scope)?;
         let client = self.require_client()?;
-        let access = service_access(&client).await?;
-        if provider == access.local || !access.member(provider) {
-            return Err("provider must be a remote member".into());
-        }
-        // The wire has no subject field: this edits this node's entry in the
-        // remote provider's rule, preserving all other subjects and guest policy.
-        let RuleStatus {
-            mut rule, revision, ..
-        } = access.ledger.rule(provider, service);
-        if allowed {
-            rule.denied.remove(&access.local);
-            rule.allowed.insert(access.local);
-        } else {
-            rule.allowed.remove(&access.local);
-            rule.denied.insert(access.local);
-        }
         client
-            .set_service_rule(provider, service, revision, rule)
+            .set_desktop_stream_member_allowed(peer.parse()?, allowed)
             .await?;
+        client.notify_service_sync();
         Ok(())
+    }
+
+    async fn call_live_feature(&self, request: UserControlRequest) -> UserControlResponse {
+        let Some(client) = self.active_client() else {
+            return local_api::error(LocalApiErrorCode::NotRunning, "the node is not running")
+                .into();
+        };
+        host_features::call(client, &self.node_dir(), request)
+            .await
+            .unwrap_or_else(Into::into)
+    }
+
+    async fn network_lifecycle(&self, resume: bool) -> UserControlResponse {
+        #[cfg(windows)]
+        {
+            if !resume && matches!(self.node(), LocalApiHostNode::Inactive(ApiStage::Pairing)) {
+                return local_api::error(ApiCode::Conflict, "finish or cancel pairing first")
+                    .into();
+            }
+            let host = self.self_ref.upgrade().expect("live service node host");
+            let request = if resume {
+                ApiRequest::Up
+            } else {
+                ApiRequest::Down
+            };
+            match host.local_api_lifecycle(&request).await {
+                Ok(ApiResponse::Ok) => UserControlResponse::Ok,
+                Ok(_) => unreachable!("up and down only return Ok or a coded error"),
+                Err(error) => error.into(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = resume;
+            local_api::error(
+                LocalApiErrorCode::Unsupported,
+                "service lifecycle is Windows-only",
+            )
+            .into()
+        }
     }
 }
 
@@ -2598,10 +2590,6 @@ async fn service_access(client: &NativeClient) -> Result<Arc<ServiceAccess>, Cli
     runtime.services.lock().await.access_shared(&node)
 }
 
-fn parse_service_scope(scope: &str) -> Result<Service, serde_json::Error> {
-    serde_json::from_value(serde_json::Value::String(scope.to_owned()))
-}
-
 fn service_scope(service: Service) -> Result<String, serde_json::Error> {
     serde_json::from_value(serde_json::to_value(service)?)
 }
@@ -2763,12 +2751,56 @@ impl UserControlBackend for ServiceNodeHost {
                     invitation_text,
                     alias,
                 } => {
+                    let invitation_text = zeroize::Zeroizing::new(invitation_text);
+                    let credential = invitation_text.trim();
+                    if credential.starts_with("miopunch://guest/") {
+                        let Ok(invitation) = GuestInvitation::decode(credential.as_bytes()) else {
+                            return local_api::error(
+                                LocalApiErrorCode::InvalidArgument,
+                                "invalid guest invitation",
+                            )
+                            .into();
+                        };
+                        if alias
+                            .as_deref()
+                            .is_some_and(|alias| !alias.trim().is_empty())
+                        {
+                            return local_api::error(
+                                LocalApiErrorCode::InvalidArgument,
+                                "the native guest join does not accept a device alias",
+                            )
+                            .into();
+                        }
+                        // Guest admission is redeemed by generation work, not by
+                        // issuing a member admission request with the guest ticket.
+                        return match self
+                            .initialize_client(&conn_cancel, None, true, move |dir| async move {
+                                NativeClient::join_guest(&dir, &invitation, Ipv4Addr::UNSPECIFIED)
+                                    .await
+                            })
+                            .await
+                        {
+                            Ok(_) => UserControlResponse::Ok,
+                            Err(InitializationFailure::Conflict(message)) => {
+                                local_api::error(LocalApiErrorCode::Conflict, message).into()
+                            }
+                            Err(InitializationFailure::Cancelled) => local_api::error(
+                                LocalApiErrorCode::Cancelled,
+                                "onboarding cancelled",
+                            )
+                            .into(),
+                            Err(InitializationFailure::Open(error)) => {
+                                local_api::failed("could not initialize the guest node")(error)
+                                    .into()
+                            }
+                        };
+                    }
                     let alias = match parse_optional_alias(alias) {
                         Ok(a) => a,
                         Err(message) => return UserControlResponse::Error { message },
                     };
                     let invitation =
-                        match ClientInvitation::decode(invitation_text.trim().as_bytes()) {
+                        match ClientInvitation::decode(credential.as_bytes()) {
                             Ok(inv) => inv,
                             Err(_) => {
                                 return UserControlResponse::Error {
@@ -3305,20 +3337,7 @@ impl UserControlBackend for ServiceNodeHost {
                         .await,
                 ),
                 UserControlRequest::SetDesktopInputEnabled { enabled } => {
-                    let Some(client) = self.active_client() else {
-                        return UserControlResponse::Error {
-                            message: "节点尚未打开".to_owned(),
-                        };
-                    };
-                    match client.set_desktop_input_enabled(enabled).await {
-                        Ok(()) => {
-                            client.notify_service_sync();
-                            UserControlResponse::Ok
-                        }
-                        Err(err) => UserControlResponse::Error {
-                            message: err.to_string(),
-                        },
-                    }
+                    rpc_result(self.set_desktop_input_enabled(enabled).await)
                 }
                 UserControlRequest::ForceReleaseDesktopInput => {
                     self.force_release_desktop_input();
@@ -3346,25 +3365,7 @@ impl UserControlBackend for ServiceNodeHost {
                     }
                 }
                 UserControlRequest::SetDesktopInputPermission { peer, allowed } => {
-                    let Some(client) = self.active_client() else {
-                        return UserControlResponse::Error {
-                            message: "节点尚未打开".to_owned(),
-                        };
-                    };
-                    let peer: VerifyingKey = match peer.parse() {
-                        Ok(vk) => vk,
-                        Err(err) => {
-                            return UserControlResponse::Error {
-                                message: err.to_string(),
-                            };
-                        }
-                    };
-                    match client.set_desktop_input_permission(peer, allowed).await {
-                        Ok(()) => UserControlResponse::Ok,
-                        Err(err) => UserControlResponse::Error {
-                            message: err.to_string(),
-                        },
-                    }
+                    rpc_result(self.set_desktop_input_access(&peer, allowed).await)
                 }
                 UserControlRequest::RefreshDesktopInputDisplay { peer } => {
                     let Some(client) = self.active_client() else {
@@ -3428,50 +3429,10 @@ impl UserControlBackend for ServiceNodeHost {
                     }
                 }
                 UserControlRequest::SetDesktopStreamHostEnabled { enabled } => {
-                    let mut restored_stream = self.desktop_hosts.lock().await;
-                    let Some(client) = self.active_client() else {
-                        return UserControlResponse::Error {
-                            message: "节点尚未打开".to_owned(),
-                        };
-                    };
-                    let host = enabled.then(|| self.agent_hub.desktop_stream_host() as _);
-                    match client.set_desktop_stream_host_enabled(enabled, host).await {
-                        Ok(()) => {
-                            *restored_stream = Arc::downgrade(&client.runtime());
-                            client.notify_service_sync();
-                            UserControlResponse::Ok
-                        }
-                        Err(err) => UserControlResponse::Error {
-                            message: err.to_string(),
-                        },
-                    }
+                    rpc_result(self.set_desktop_stream_enabled(enabled).await)
                 }
                 UserControlRequest::SetDesktopStreamAccess { peer, allowed } => {
-                    let Some(client) = self.active_client() else {
-                        return UserControlResponse::Error {
-                            message: "节点尚未打开".to_owned(),
-                        };
-                    };
-                    let peer: VerifyingKey = match peer.parse() {
-                        Ok(vk) => vk,
-                        Err(err) => {
-                            return UserControlResponse::Error {
-                                message: err.to_string(),
-                            };
-                        }
-                    };
-                    match client
-                        .set_desktop_stream_member_allowed(peer, allowed)
-                        .await
-                    {
-                        Ok(()) => {
-                            client.notify_service_sync();
-                            UserControlResponse::Ok
-                        }
-                        Err(err) => UserControlResponse::Error {
-                            message: err.to_string(),
-                        },
-                    }
+                    rpc_result(self.set_desktop_stream_access(&peer, allowed).await)
                 }
                 UserControlRequest::SetDesktopStreamHostMuteEnabled { enabled } => {
                     match self.agent_hub.save_host_mute_pref(&self.data_dir, enabled) {
@@ -3481,29 +3442,123 @@ impl UserControlBackend for ServiceNodeHost {
                         },
                     }
                 }
-                UserControlRequest::CreateGuestInvitation {
-                    alias,
-                    services,
-                    ttl_secs,
-                } => rpc_response(
-                    self.create_guest_invitation(alias, services, ttl_secs)
-                        .await,
-                ),
                 UserControlRequest::ListGuests => rpc_response(self.list_guests().await),
-                UserControlRequest::RevokeGuest { node } => {
-                    rpc_result(self.revoke_guest(&node).await)
-                }
                 UserControlRequest::GetRemoteProviderPolicies => {
                     rpc_response(self.remote_provider_policies().await)
                 }
-                UserControlRequest::SetRemoteProviderPolicy {
-                    provider,
-                    scope,
+                UserControlRequest::PauseNetwork => self.network_lifecycle(false).await,
+                UserControlRequest::ResumeNetwork => self.network_lifecycle(true).await,
+                UserControlRequest::RunNetcheck => {
+                    let (client, generation) = {
+                        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            self.active_client(),
+                            state.node_work.as_ref().map(|work| work.cancel.clone()),
+                        )
+                    };
+                    // No live endpoint means local-only diagnostics, without relay probes.
+                    let report = tokio::select! {
+                        biased;
+                        _ = async {
+                            match generation {
+                                Some(cancel) => cancel.cancelled().await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => return local_api::error(LocalApiErrorCode::Cancelled, "the node stopped during netcheck").into(),
+                        report = host_features::run_host_netcheck(client.as_deref()) => report,
+                    };
+                    UserControlResponse::Netcheck(report)
+                }
+                UserControlRequest::VerifyRecoveryCard {
+                    payload,
+                    passphrase,
+                } => UserControlResponse::RecoveryVerified(
+                    host_features::verify_host_recovery_card(payload, passphrase).await,
+                ),
+                UserControlRequest::PrepareEncryptedBackup { passphrase } => {
+                    let Some(client) = self.active_client() else {
+                        return local_api::error(
+                            LocalApiErrorCode::NotRunning,
+                            "the node is not running",
+                        )
+                        .into();
+                    };
+                    host_features::prepare_host_backup(&client, passphrase)
+                        .await
+                        .map(|envelope| UserControlResponse::EncryptedBackup { envelope })
+                        .unwrap_or_else(Into::into)
+                }
+                UserControlRequest::SetLocalServiceEnabled {
+                    service: AclService::Files,
+                    enabled,
+                } => file_rpc_result(self.set_files_enabled(enabled).await),
+                UserControlRequest::SetLocalServiceEnabled {
+                    service: AclService::Clipboard,
+                    enabled,
+                } => rpc_result(self.set_clipboard_enabled(enabled).await),
+                UserControlRequest::SetLocalServiceEnabled {
+                    service: AclService::DesktopInput,
+                    enabled,
+                } => rpc_result(self.set_desktop_input_enabled(enabled).await),
+                UserControlRequest::SetLocalServiceEnabled {
+                    service: AclService::DesktopStream,
+                    enabled,
+                } => rpc_result(self.set_desktop_stream_enabled(enabled).await),
+                UserControlRequest::SetLocalServicePeerRule {
+                    service: AclService::Files,
+                    peer,
                     allowed,
                 } => rpc_result(
-                    self.set_remote_provider_policy(&provider, &scope, allowed)
+                    self.set_local_service_access(Service::Files, &peer.to_string(), allowed)
                         .await,
                 ),
+                UserControlRequest::SetLocalServicePeerRule {
+                    service: AclService::Clipboard,
+                    peer,
+                    allowed,
+                } => rpc_result(
+                    self.set_local_service_access(Service::Clipboard, &peer.to_string(), allowed)
+                        .await,
+                ),
+                UserControlRequest::SetLocalServicePeerRule {
+                    service: AclService::DesktopInput,
+                    peer,
+                    allowed,
+                } => rpc_result(
+                    self.set_desktop_input_access(&peer.to_string(), allowed)
+                        .await,
+                ),
+                UserControlRequest::SetLocalServicePeerRule {
+                    service: AclService::DesktopStream,
+                    peer,
+                    allowed,
+                } => rpc_result(
+                    self.set_desktop_stream_access(&peer.to_string(), allowed)
+                        .await,
+                ),
+                request @ (UserControlRequest::CreateGuestInvitation { .. }
+                | UserControlRequest::RevokeGuest { .. }
+                | UserControlRequest::SetRemoteProviderPolicy { .. }) => {
+                    // Preserve the error shape used by existing companions.
+                    match self.call_live_feature(request).await {
+                        UserControlResponse::CodedError { message, .. } => {
+                            UserControlResponse::Error { message }
+                        }
+                        response => response,
+                    }
+                }
+                request @ (UserControlRequest::SetLocalServiceEnabled { .. }
+                | UserControlRequest::SetLocalServicePeerRule { .. }
+                | UserControlRequest::QueryRemoteProviderPolicies
+                | UserControlRequest::AddServeRule { .. }
+                | UserControlRequest::SetServeRuleEnabled { .. }
+                | UserControlRequest::RemoveServeRule { .. }
+                | UserControlRequest::StartForward { .. }
+                | UserControlRequest::StopForward { .. }
+                | UserControlRequest::CreatePrecode { .. }
+                | UserControlRequest::RevokePrecode { .. }) => {
+                    self.call_live_feature(request).await
+                }
             }
         })
     }
@@ -3745,6 +3800,7 @@ impl UserBridgeHub {
             agent_connected: agent.is_some(),
             agent_session_id: agent.map(|(_, sid)| sid),
             host_mute_enabled: self.agent_hub.host_mute_enabled(),
+            features: None,
         }
     }
 
@@ -3833,7 +3889,7 @@ impl UserBridgeHub {
             })
     }
 
-    /// Serves an in-memory companion connection using a deterministic test SID.
+    /// Serves an in-memory companion connection as Admin using a deterministic test SID.
     pub async fn serve_connection<F>(
         self: &Arc<Self>,
         stream: tokio::io::DuplexStream,
@@ -3878,7 +3934,12 @@ impl UserBridgeHub {
             session_cancel,
             verify_active_session,
             handshake_permit,
-            |_, _| Ok("S-1-5-21-1-2-3-1000".into()),
+            |_, _| {
+                Ok(AuthenticatedCompanion::for_duplex(
+                    "S-1-5-21-1-2-3-1000",
+                    CliPrivilegeTier::Admin,
+                ))
+            },
         )
         .await
     }
@@ -3891,13 +3952,16 @@ impl UserBridgeHub {
         session_cancel: CancellationToken,
         mut verify_active_session: F,
         handshake_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-        authenticate_sid: impl Fn(&S, ValidatedPipeClient) -> Result<String, IpcError> + Send,
+        authenticate: impl Fn(&S, ValidatedPipeClient) -> Result<AuthenticatedCompanion, IpcError>
+            + Send
+            + Sync,
     ) -> Result<(), IpcError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         F: FnMut() -> Option<u32> + Send,
     {
         let mut reader = FrameReader::new();
+        let mut control_identity = None;
         let mut control_permit = None;
         let mut registration = None;
         let mut file_binding = None;
@@ -3920,8 +3984,14 @@ impl UserBridgeHub {
             WRITE_TIMEOUT,
             &mut verify_active_session,
             |stream, role| match role {
-                PipeRole::UserCompanion | PipeRole::UserFileData => {
-                    authenticate_sid(stream, client).map(Some)
+                PipeRole::UserCompanion => {
+                    let identity = authenticate(stream, client)?;
+                    let sid = identity.sid.clone();
+                    control_identity = Some(identity);
+                    Ok(Some(sid))
+                }
+                PipeRole::UserFileData => {
+                    authenticate(stream, client).map(|identity| Some(identity.sid))
                 }
                 _ => Ok(None),
             },
@@ -4026,6 +4096,7 @@ impl UserBridgeHub {
                         stream,
                         reader,
                         client,
+                        control_identity.expect("companion handshake authenticated the SID"),
                         companion_gen,
                         lease_guard,
                         control_permit,
@@ -4128,6 +4199,7 @@ impl UserBridgeHub {
         stream: S,
         mut reader: FrameReader,
         client: ValidatedPipeClient,
+        identity: AuthenticatedCompanion,
         companion_gen: u64,
         lease_guard: ConnectionLeaseGuard,
         control_permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -4235,6 +4307,45 @@ impl UserBridgeHub {
                 live_session,
             ) {
                 break Err(err);
+            }
+
+            // An operator change (including an explicit clear) takes effect on
+            // the next request, even on an already-open companion connection.
+            let operator = load_companion_operator(&self.config);
+            let required = required_control_tier(&envelope.request);
+            let permitted = match (identity.request_privilege)(operator.as_deref()) {
+                Ok(tier) => {
+                    use LocalApiAccessTier::{Admin, Operator, ReadOnly};
+                    matches!(
+                        (LocalApiAccessTier::from(tier), required),
+                        (Admin, _) | (_, ReadOnly) | (Operator, Operator)
+                    )
+                }
+                Err(err) => {
+                    debug!(%err, "could not authenticate Conn #1 request token");
+                    false
+                }
+            };
+            if !permitted {
+                let denied = UserControlServerMessage::Response {
+                    request_id: envelope.request_id,
+                    result: local_api::error(
+                        LocalApiErrorCode::PermissionDenied,
+                        "this operation is not permitted for the authenticated caller",
+                    )
+                    .into(),
+                };
+                tokio::select! {
+                    biased;
+                    _ = conn_cancel.cancelled() => break Ok(()),
+                    _ = session_cancel.cancelled() => break Ok(()),
+                    sent = urgent_tx.send(denied) => {
+                        if sent.is_err() {
+                            break Ok(());
+                        }
+                    }
+                }
+                continue;
             }
 
             // Priority non-blocking bypass for emergency desktop-input release
@@ -4516,7 +4627,10 @@ impl UserBridgeHub {
             }
         };
 
-        let initial_media_epoch = session.info.media_epoch;
+        let epochs = EpochScope::from(&session.info);
+        let scope = SessionScope {
+            stream_id: session.info.session_id,
+        };
         let initial_route = session.info.initial_route;
         let opened = UserViewerServerMessage::Opened {
             info: Box::new(session.info),
@@ -4541,16 +4655,13 @@ impl UserBridgeHub {
         // Bounded prioritized egress queue (Reliable Control -> Coalesced Route/Cursor
         // -> Lossy Audio -> Lossy 64 KiB Video with epoch hygiene & keyframe recovery).
         let keyframe_needed = Arc::new(Notify::new());
-        let egress = ViewerProxyEgress::new(initial_media_epoch, Arc::clone(&keyframe_needed));
+        let egress = ViewerProxyEgress::new(scope, epochs, Arc::clone(&keyframe_needed));
         let writer_egress = egress.clone();
         let conn_cancel = companion_cancel.child_token();
         let writer_abort = CancellationToken::new();
         let writer_cancel = writer_abort.clone();
-        let writer_session_cancel = session_cancel.clone();
         let mut writer_task: Option<tokio::task::JoinHandle<()>> = Some(tokio::spawn(async move {
-            writer_egress
-                .run_writer(write_half, writer_cancel, writer_session_cancel)
-                .await
+            writer_egress.run_writer(write_half, writer_cancel).await
         }));
 
         let video_egress = egress.clone();
@@ -4582,8 +4693,7 @@ impl UserBridgeHub {
                             backend,
                             width,
                             height,
-                        } => video_egress.push_epoch_reset(
-                            media_epoch,
+                        } => video_egress.push_control(
                             UserViewerServerMessage::EpochReset {
                                 media_epoch,
                                 reason,
@@ -4597,7 +4707,7 @@ impl UserBridgeHub {
                             media_epoch,
                             expected,
                             got,
-                        } => video_egress.push_reliable_control(
+                        } => video_egress.push_control(
                             UserViewerServerMessage::SequenceGap {
                                 media_epoch,
                                 expected,
@@ -4608,7 +4718,7 @@ impl UserBridgeHub {
                             displays,
                             active_display_id,
                             mode_notice,
-                        } => video_egress.push_reliable_control(
+                        } => video_egress.push_control(
                             UserViewerServerMessage::DisplaysUpdated {
                                 displays,
                                 active_display_id,
@@ -4616,16 +4726,13 @@ impl UserBridgeHub {
                             },
                         ),
                         ViewerMediaEvent::CtrlAltDelResult { outcome, detail } => {
-                            video_egress.push_reliable_control(
+                            video_egress.push_control(
                                 UserViewerServerMessage::CtrlAltDelResult { outcome, detail },
                             )
                         }
                     };
                     if !delivered {
-                        break Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "reliable viewer control queue overflowed",
-                        ));
+                        break Ok(());
                     }
                 }
             }));
@@ -4650,7 +4757,7 @@ impl UserBridgeHub {
                         audio_epoch,
                         reason,
                     } => {
-                        if !audio_egress.push_reliable_control(
+                        if !audio_egress.push_control(
                             UserViewerServerMessage::AudioEpochReset {
                                 audio_epoch,
                                 reason,
@@ -4660,7 +4767,7 @@ impl UserBridgeHub {
                         }
                     }
                     ViewerAudioEvent::StateChanged { state, host_muted } => {
-                        if !audio_egress.push_reliable_control(
+                        if !audio_egress.push_control(
                             UserViewerServerMessage::AudioStateChanged { state, host_muted },
                         ) {
                             break;
@@ -4849,6 +4956,7 @@ impl UserBridgeHub {
             (input, shadow_held, err_reason)
         }));
 
+        let mut graceful_close = false;
         let close_reason = loop {
             tokio::select! {
                 biased;
@@ -4913,7 +5021,10 @@ impl UserBridgeHub {
                                 break Some("console session no longer active".to_owned());
                             }
                             match msg {
-                                UserViewerClientMessage::Close => break None,
+                                UserViewerClientMessage::Close => {
+                                    graceful_close = true;
+                                    break None;
+                                }
                                 UserViewerClientMessage::UpdateSettings { settings } => {
                                     if up_tx.try_send(UpstreamViewerCmd::UpdateSettings(settings)).is_err() {
                                         break Some("upstream viewer control queue full".to_owned());
@@ -4966,7 +5077,11 @@ impl UserBridgeHub {
             }
         };
 
-        // Cancel upstream task first so we immediately reclaim `(input, shadow_held)`
+        // Acknowledge the close independently of upstream input cleanup.
+        egress.close(close_reason);
+        let close_deadline = tokio::time::Instant::now() + VIEWER_CLOSE_DRAIN_TIMEOUT;
+
+        // Cancel upstream task so we immediately reclaim `(input, shadow_held)`
         // even if a previous QUIC send was stalled, then flush shadow HeldControls +
         // ReleaseInput with a bounded timeout!
         conn_cancel.cancel();
@@ -4984,11 +5099,6 @@ impl UserBridgeHub {
             }
         }
 
-        let _ = egress.push_reliable_control(UserViewerServerMessage::Closed {
-            reason: close_reason,
-        });
-        egress.close();
-
         if let Some(task) = audio_task.take() {
             task.abort();
             let _ = task.await;
@@ -5004,7 +5114,7 @@ impl UserBridgeHub {
         // Permit a bounded terminal-control drain so `Closed { reason }` is
         // written to the pipe before aborting the writer task.
         if let Some(mut task) = writer_task.take() {
-            if tokio::time::timeout(VIEWER_CLOSE_DRAIN_TIMEOUT, &mut task)
+            if tokio::time::timeout_at(close_deadline, &mut task)
                 .await
                 .is_err()
             {
@@ -5012,6 +5122,11 @@ impl UserBridgeHub {
                 task.abort();
                 let _ = task.await;
             }
+        }
+        if graceful_close {
+            // A completed pipe write can still have unread bytes. Let the
+            // companion close its endpoint after consuming the receipt.
+            let _ = tokio::time::timeout_at(close_deadline, read_half.read(&mut [0u8; 1])).await;
         }
 
         // Release `StreamInputSuspension { peer }` lease deterministically.
@@ -5032,28 +5147,28 @@ impl UserBridgeHub {
 
 struct ViewerProxyEgressState {
     closed: bool,
-    current_media_epoch: u64,
-    awaiting_keyframe: bool,
-    reliable_control: VecDeque<UserViewerServerMessage>,
+    close_receipt: Option<UserViewerServerMessage>,
+    video_reset: Option<UserViewerServerMessage>,
+    audio_reset: Option<UserViewerServerMessage>,
+    audio_state: Option<UserViewerServerMessage>,
+    video_control: VecDeque<UserViewerServerMessage>,
     pending_route: Option<Option<(MemberPathKind, Option<u64>)>>,
     cursor: Option<CursorUpdate>,
-    audio: VecDeque<(u64, AudioFrame)>,
-    video: VecDeque<(u64, Frame)>,
-    active_video_frags: VecDeque<IpcFrame>,
+    media: MediaEgress,
 }
 
 impl ViewerProxyEgressState {
-    fn new(initial_media_epoch: u64) -> Self {
-        Self {
-            closed: false,
-            current_media_epoch: initial_media_epoch,
-            awaiting_keyframe: false,
-            reliable_control: VecDeque::new(),
-            pending_route: None,
-            cursor: None,
-            audio: VecDeque::new(),
-            video: VecDeque::new(),
-            active_video_frags: VecDeque::new(),
+    fn finish(&mut self, reason: Option<String>) {
+        if !self.closed {
+            self.closed = true;
+            self.close_receipt = Some(UserViewerServerMessage::Closed { reason });
+            self.video_reset = None;
+            self.audio_reset = None;
+            self.audio_state = None;
+            self.video_control.clear();
+            self.pending_route = None;
+            self.cursor = None;
+            self.media.discard_pending();
         }
     }
 }
@@ -5071,10 +5186,38 @@ enum NextViewerOut {
     Closed,
 }
 
+fn push_viewer_notice<T>(queue: &mut VecDeque<T>, capacity: usize, notice: T) {
+    if queue.len() == capacity {
+        // An older notice of the same kind is least useful when catching up.
+        let kind = std::mem::discriminant(&notice);
+        queue.retain(|pending| std::mem::discriminant(pending) != kind);
+        if queue.len() == capacity {
+            queue.pop_front();
+        }
+    }
+    queue.push_back(notice);
+}
+
 impl ViewerProxyEgress {
-    fn new(initial_media_epoch: u64, keyframe_needed: Arc<Notify>) -> Self {
+    fn new(session: SessionScope, epochs: EpochScope, keyframe_needed: Arc<Notify>) -> Self {
         Self {
-            state: Arc::new(Mutex::new(ViewerProxyEgressState::new(initial_media_epoch))),
+            state: Arc::new(Mutex::new(ViewerProxyEgressState {
+                closed: false,
+                close_receipt: None,
+                video_reset: None,
+                audio_reset: None,
+                audio_state: None,
+                video_control: VecDeque::new(),
+                pending_route: None,
+                cursor: None,
+                media: MediaEgress::new(
+                    MediaWire::ViewerProxy,
+                    session,
+                    epochs,
+                    USER_VIEWER_AUDIO_CAPACITY,
+                    USER_VIEWER_VIDEO_CAPACITY,
+                ),
+            })),
             notify: Arc::new(Notify::new()),
             keyframe_needed,
         }
@@ -5084,52 +5227,37 @@ impl ViewerProxyEgress {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .current_media_epoch
+            .media
+            .media_epoch()
     }
 
-    /// Enqueues a reliable control message (`EpochReset`, `DisplaysUpdated`,
-    /// `CtrlAltDelResult`, `SequenceGap`, `AudioEpochReset`, `AudioStateChanged`,
-    /// `Closed`). Never silently drops reliable messages: returns `false` and
-    /// marks the queue closed if bounded capacity is exceeded so the caller
-    /// explicitly fails the viewer connection.
-    fn push_reliable_control(&self, msg: UserViewerServerMessage) -> bool {
+    /// Each track's latest epoch barrier and its media purge are published
+    /// atomically. Ordinary control backlog cannot consume either barrier slot.
+    fn push_control(&self, msg: UserViewerServerMessage) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.closed {
             return false;
         }
-        if s.reliable_control.len() >= USER_VIEWER_CONTROL_CAPACITY {
-            s.closed = true;
-            drop(s);
-            self.notify.notify_waiters();
-            return false;
+        match &msg {
+            UserViewerServerMessage::EpochReset { media_epoch, .. } => {
+                if s.media.reset_video(*media_epoch) {
+                    s.video_control.retain(|pending| {
+                        !matches!(pending, UserViewerServerMessage::SequenceGap { media_epoch: epoch, .. }
+                            if epoch < media_epoch)
+                    });
+                    s.video_reset = Some(msg);
+                }
+            }
+            UserViewerServerMessage::AudioEpochReset { audio_epoch, .. } => {
+                if s.media.reset_audio(*audio_epoch) {
+                    s.audio_reset = Some(msg);
+                }
+            }
+            UserViewerServerMessage::AudioStateChanged { .. } => s.audio_state = Some(msg),
+            UserViewerServerMessage::SequenceGap { media_epoch, .. }
+                if *media_epoch < s.media.media_epoch() => {}
+            _ => push_viewer_notice(&mut s.video_control, USER_VIEWER_CONTROL_CAPACITY, msg),
         }
-        if matches!(msg, UserViewerServerMessage::AudioEpochReset { .. }) {
-            s.audio.clear();
-        }
-        s.reliable_control.push_back(msg);
-        drop(s);
-        self.notify.notify_one();
-        true
-    }
-
-    /// Purges all queued stale video frames & in-flight fragments from older
-    /// epochs BEFORE enqueuing the reliable `EpochReset` control message.
-    fn push_epoch_reset(&self, media_epoch: u64, msg: UserViewerServerMessage) -> bool {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.closed {
-            return false;
-        }
-        s.current_media_epoch = media_epoch;
-        s.awaiting_keyframe = false;
-        s.video.clear();
-        s.active_video_frags.clear();
-        if s.reliable_control.len() >= USER_VIEWER_CONTROL_CAPACITY {
-            s.closed = true;
-            drop(s);
-            self.notify.notify_waiters();
-            return false;
-        }
-        s.reliable_control.push_back(msg);
         drop(s);
         self.notify.notify_one();
         true
@@ -5165,61 +5293,63 @@ impl ViewerProxyEgress {
         if s.closed {
             return;
         }
-        if s.audio.len() >= USER_VIEWER_AUDIO_CAPACITY {
-            s.audio.pop_front();
-        }
-        s.audio.push_back((audio_epoch, frame));
-        drop(s);
-        self.notify.notify_one();
-    }
-
-    fn push_video(&self, media_epoch: u64, frame: Frame) {
-        let mut need_kf = false;
-        {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if s.closed || media_epoch < s.current_media_epoch {
-                return;
-            }
-            if frame.random_access {
-                s.video.clear();
-                s.active_video_frags.clear();
-                s.awaiting_keyframe = false;
-                s.video.push_back((media_epoch, frame));
-            } else if s.awaiting_keyframe {
-                // Skip dependent interframes until the recovery keyframe arrives.
-                return;
-            } else if s.video.len() >= USER_VIEWER_VIDEO_CAPACITY {
-                // Local pipe pressure dropped an interframe: purge remaining
-                // dependent frames, enter awaiting-keyframe mode, and request
-                // a fresh random-access frame from the remote host.
-                s.video.clear();
-                s.awaiting_keyframe = true;
-                need_kf = true;
-            } else {
-                s.video.push_back((media_epoch, frame));
-            }
-        }
-        if need_kf {
-            self.keyframe_needed.notify_one();
-        } else {
+        let scope = TrackScope {
+            session: s.media.session(),
+            epoch: audio_epoch,
+        };
+        if s.media.push_audio(ScopedFrame { scope, frame }).is_ok() {
+            drop(s);
             self.notify.notify_one();
         }
     }
 
-    fn close(&self) {
+    fn push_video(&self, media_epoch: u64, frame: Frame) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.closed = true;
+        if s.closed {
+            return;
+        }
+        let scope = TrackScope {
+            session: s.media.session(),
+            epoch: media_epoch,
+        };
+        let Ok(result) = s.media.push_video(VideoPacket {
+            media: ScopedFrame { scope, frame },
+            reconfigured: false,
+        }) else {
+            return;
+        };
         drop(s);
-        self.notify.notify_waiters();
+        if result.request_keyframe {
+            self.keyframe_needed.notify_one();
+        }
+        self.notify.notify_one();
+    }
+
+    fn close(&self, reason: Option<String>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(reason);
+        self.notify.notify_one();
     }
 
     fn pop_next(&self) -> Option<NextViewerOut> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(msg) = s.reliable_control.pop_front() {
-            return Some(NextViewerOut::Control(msg));
-        }
         if s.closed {
-            return Some(NextViewerOut::Closed);
+            return Some(
+                s.close_receipt
+                    .take()
+                    .map_or(NextViewerOut::Closed, NextViewerOut::Control),
+            );
+        }
+        if let Some(msg) = s
+            .video_reset
+            .take()
+            .or_else(|| s.audio_reset.take())
+            .or_else(|| s.audio_state.take())
+            .or_else(|| s.video_control.pop_front())
+        {
+            return Some(NextViewerOut::Control(msg));
         }
         if let Some(route) = s.pending_route.take() {
             let (kind, rtt_ms) = match route {
@@ -5238,39 +5368,13 @@ impl ViewerProxyEgress {
         {
             return Some(NextViewerOut::Frame(frame));
         }
-        if let Some((audio_epoch, frame)) = s.audio.pop_front()
-            && let Ok(ipc_frame) = encode_audio_frame(&AgentAudioFrame {
-                stream_id: audio_epoch,
-                frame,
-            })
-        {
-            return Some(NextViewerOut::Frame(ipc_frame));
-        }
-        if let Some(frag) = s.active_video_frags.pop_front() {
-            return Some(NextViewerOut::Frame(frag));
-        }
-        if let Some((media_epoch, frame)) = s.video.pop_front()
-            && let Ok(frags) = encode_video_frame_fragments(&AgentVideoFrame {
-                stream_id: media_epoch,
-                frame,
-                reconfigured: false,
-                reconfig_epoch: 0,
-            })
-        {
-            s.active_video_frags.extend(frags);
-            if let Some(frag) = s.active_video_frags.pop_front() {
-                return Some(NextViewerOut::Frame(frag));
-            }
-        }
-        None
+        s.media.pop().map(|item| match item {
+            MediaOut::Audio(frame) | MediaOut::Video(frame) => NextViewerOut::Frame(frame),
+        })
     }
 
-    async fn run_writer<W>(
-        self,
-        mut write_half: W,
-        cancel: CancellationToken,
-        session_cancel: CancellationToken,
-    ) where
+    async fn run_writer<W>(self, mut write_half: W, cancel: CancellationToken)
+    where
         W: AsyncWrite + Unpin,
     {
         loop {
@@ -5300,7 +5404,6 @@ impl ViewerProxyEgress {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                _ = session_cancel.cancelled() => break,
                 _ = notified => {}
             }
         }
@@ -5757,15 +5860,16 @@ pub struct UserViewerClient {
     route_rx: watch::Receiver<Option<(MemberPathKind, Option<u64>)>>,
 }
 
-const MAX_PROXY_RELIABLE_INBOX: usize = 256;
+const MAX_PROXY_VIDEO_NOTICES: usize = 256;
+const MAX_PROXY_AUDIO_FRAMES: usize = 32;
 
 struct ProxyMediaInboxState {
     closed: bool,
-    current_epoch: u64,
-    awaiting_keyframe: bool,
-    reliable: VecDeque<io::Result<ViewerMediaEvent>>,
+    terminal: Option<io::Error>,
+    reset: Option<ViewerMediaEvent>,
+    notices: VecDeque<ViewerMediaEvent>,
     cursor: Option<CursorUpdate>,
-    video: VecDeque<(u64, Frame)>,
+    video: VideoQueue,
 }
 
 struct ProxyMediaInbox {
@@ -5774,65 +5878,39 @@ struct ProxyMediaInbox {
 }
 
 impl ProxyMediaInbox {
-    fn new(initial_epoch: u64) -> Arc<Self> {
+    fn new(session: SessionScope, initial_epoch: u64) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(ProxyMediaInboxState {
                 closed: false,
-                current_epoch: initial_epoch,
-                awaiting_keyframe: false,
-                reliable: VecDeque::new(),
+                terminal: None,
+                reset: None,
+                notices: VecDeque::new(),
                 cursor: None,
-                video: VecDeque::new(),
+                video: VideoQueue::new(session, initial_epoch, 64),
             }),
             notify: Notify::new(),
         })
     }
 
-    fn push_reliable(&self, event: ViewerMediaEvent) -> bool {
+    fn push_control(&self, event: ViewerMediaEvent) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.closed {
-            return false;
+            return;
         }
-        if s.reliable.len() >= MAX_PROXY_RELIABLE_INBOX {
-            s.reliable.clear();
-            s.reliable.push_back(Err(io::Error::new(
-                io::ErrorKind::Other,
-                "viewer reliable control inbox overflow",
-            )));
-            s.closed = true;
-            drop(s);
-            self.notify.notify_waiters();
-            return false;
+        if let ViewerMediaEvent::EpochReset { media_epoch, .. } = &event {
+            if !s.video.reset(*media_epoch) {
+                return;
+            }
+            s.notices.retain(|pending| {
+                !matches!(pending, ViewerMediaEvent::SequenceGap { media_epoch: epoch, .. }
+                    if epoch < media_epoch)
+            });
+            s.reset = Some(event);
+        } else {
+            push_viewer_notice(&mut s.notices, MAX_PROXY_VIDEO_NOTICES, event);
         }
-        s.reliable.push_back(Ok(event));
         drop(s);
         self.notify.notify_one();
-        true
-    }
-
-    fn push_epoch_reset(&self, media_epoch: u64, event: ViewerMediaEvent) -> bool {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.closed {
-            return false;
-        }
-        s.current_epoch = media_epoch;
-        s.awaiting_keyframe = false;
-        s.video.clear();
-        if s.reliable.len() >= MAX_PROXY_RELIABLE_INBOX {
-            s.reliable.clear();
-            s.reliable.push_back(Err(io::Error::new(
-                io::ErrorKind::Other,
-                "viewer reliable control inbox overflow",
-            )));
-            s.closed = true;
-            drop(s);
-            self.notify.notify_waiters();
-            return false;
-        }
-        s.reliable.push_back(Ok(event));
-        drop(s);
-        self.notify.notify_one();
-        true
     }
 
     fn push_cursor(&self, update: CursorUpdate) {
@@ -5848,61 +5926,44 @@ impl ProxyMediaInbox {
         self.notify.notify_one();
     }
 
-    /// Returns `true` when local inbox pressure evicted an interframe and
-    /// entered `awaiting_keyframe` mode, signaling the reader to request an
-    /// upstream keyframe.
-    fn push_video(&self, media_epoch: u64, frame: Frame) -> bool {
+    fn push_video(&self, packet: VideoPacket) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.closed || media_epoch < s.current_epoch {
+        if s.closed {
             return false;
         }
-        if frame.random_access {
-            s.video.clear();
-            s.awaiting_keyframe = false;
-            s.video.push_back((media_epoch, frame));
-            drop(s);
-            self.notify.notify_one();
-            return false;
-        }
-        if s.awaiting_keyframe {
-            return false;
-        }
-        if s.video.len() >= 64 {
-            s.video.clear();
-            s.awaiting_keyframe = true;
-            return true;
-        }
-        s.video.push_back((media_epoch, frame));
+        let outcome = s.video.push(packet);
         drop(s);
         self.notify.notify_one();
-        false
+        outcome.request_keyframe
     }
 
     fn push_terminal_err(&self, err: io::Error) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.reliable.push_back(Err(err));
-        s.closed = true;
+        if !s.closed {
+            s.terminal = Some(err);
+            s.closed = true;
+            s.video.clear();
+            s.cursor = None;
+            s.reset = None;
+            s.notices.clear();
+        }
         drop(s);
-        self.notify.notify_waiters();
+        self.notify.notify_one();
     }
 
     fn close(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.closed = true;
+        s.video.clear();
+        s.cursor = None;
         drop(s);
-        self.notify.notify_waiters();
+        self.notify.notify_one();
     }
 
     fn pop_next(&self) -> Option<io::Result<ViewerMediaEvent>> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(item) = s.reliable.pop_front() {
-            return Some(item);
-        }
-        if let Some(cursor) = s.cursor.take() {
-            return Some(Ok(ViewerMediaEvent::Cursor(cursor)));
-        }
-        if let Some((media_epoch, frame)) = s.video.pop_front() {
-            return Some(Ok(ViewerMediaEvent::Frame { media_epoch, frame }));
+        if let Some(err) = s.terminal.take() {
+            return Some(Err(err));
         }
         if s.closed {
             return Some(Err(io::Error::new(
@@ -5910,7 +5971,19 @@ impl ProxyMediaInbox {
                 "viewer media proxy closed",
             )));
         }
-        None
+        if let Some(event) = s.reset.take().or_else(|| s.notices.pop_front()) {
+            return Some(Ok(event));
+        }
+        if let Some(cursor) = s.cursor.take() {
+            return Some(Ok(ViewerMediaEvent::Cursor(cursor)));
+        }
+        s.video.pop().map(|video| {
+            let ScopedFrame { scope, frame } = video.media;
+            Ok(ViewerMediaEvent::Frame {
+                media_epoch: scope.epoch,
+                frame,
+            })
+        })
     }
 }
 
@@ -5941,87 +6014,94 @@ impl ProxyViewerVideo {
 
 struct ProxyAudioInboxState {
     closed: bool,
-    reliable: VecDeque<io::Result<ViewerAudioEvent>>,
-    frames: VecDeque<(u64, AudioFrame)>,
+    epoch: u64,
+    reset: Option<ViewerAudioEvent>,
+    host_state: Option<ViewerAudioEvent>,
+    frames: VecDeque<ScopedFrame<AudioFrame>>,
 }
 
+/// Audio has its own lifecycle slots; a stalled audio consumer cannot stall
+/// the reader, and a delayed reset always precedes new-epoch frames.
 struct ProxyAudioInbox {
     state: Mutex<ProxyAudioInboxState>,
-    notify: Notify,
+    ready: Notify,
 }
 
 impl ProxyAudioInbox {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new(epoch: u64) -> Self {
+        Self {
             state: Mutex::new(ProxyAudioInboxState {
                 closed: false,
-                reliable: VecDeque::new(),
+                epoch,
+                reset: None,
+                host_state: None,
                 frames: VecDeque::new(),
             }),
-            notify: Notify::new(),
-        })
+            ready: Notify::new(),
+        }
     }
 
-    fn push_reliable(&self, event: ViewerAudioEvent) -> bool {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.closed {
-            return false;
-        }
-        if s.reliable.len() >= MAX_PROXY_RELIABLE_INBOX {
-            s.reliable.clear();
-            s.reliable.push_back(Err(io::Error::new(
-                io::ErrorKind::Other,
-                "viewer reliable audio control inbox overflow",
-            )));
-            s.closed = true;
-            drop(s);
-            self.notify.notify_waiters();
-            return false;
-        }
-        if matches!(event, ViewerAudioEvent::EpochReset { .. }) {
-            s.frames.clear();
-        }
-        s.reliable.push_back(Ok(event));
-        drop(s);
-        self.notify.notify_one();
-        true
-    }
-
-    fn push_frame(&self, audio_epoch: u64, frame: AudioFrame) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.closed {
+    fn reset(&self, epoch: u64, event: ViewerAudioEvent) {
+        let mut state = self.state.lock().unwrap();
+        if state.closed || epoch <= state.epoch {
             return;
         }
-        if s.frames.len() >= 32 {
-            s.frames.pop_front();
+        state.epoch = epoch;
+        state.frames.clear();
+        state.reset = Some(event);
+        drop(state);
+        self.ready.notify_one();
+    }
+
+    fn update_host_state(&self, event: ViewerAudioEvent) {
+        let mut state = self.state.lock().unwrap();
+        if !state.closed {
+            state.host_state = Some(event);
+            drop(state);
+            self.ready.notify_one();
         }
-        s.frames.push_back((audio_epoch, frame));
-        drop(s);
-        self.notify.notify_one();
+    }
+
+    fn push(&self, packet: ScopedFrame<AudioFrame>) {
+        let mut state = self.state.lock().unwrap();
+        if state.closed || packet.scope.epoch != state.epoch {
+            return;
+        }
+        if state.frames.len() == MAX_PROXY_AUDIO_FRAMES {
+            state.frames.pop_front();
+        }
+        state.frames.push_back(packet);
+        drop(state);
+        self.ready.notify_one();
     }
 
     fn close(&self) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        s.closed = true;
-        drop(s);
-        self.notify.notify_waiters();
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        state.frames.clear();
+        state.host_state = None;
+        state.reset = None;
+        drop(state);
+        self.ready.notify_one();
     }
 
-    fn pop_next(&self) -> Option<io::Result<ViewerAudioEvent>> {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(item) = s.reliable.pop_front() {
-            return Some(item);
+    async fn next(&self) -> Option<AudioIn<ViewerAudioEvent>> {
+        loop {
+            let ready = self.ready.notified();
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.closed {
+                    return None;
+                }
+                if let Some(event) = state.reset.take().or_else(|| state.host_state.take()) {
+                    return Some(AudioIn::Control(event));
+                }
+                if let Some(frame) = state.frames.pop_front() {
+                    return Some(AudioIn::Frame(frame));
+                }
+            }
+            ready.await;
         }
-        if let Some((audio_epoch, frame)) = s.frames.pop_front() {
-            return Some(Ok(ViewerAudioEvent::Frame { audio_epoch, frame }));
-        }
-        if s.closed {
-            return Some(Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "viewer audio proxy closed",
-            )));
-        }
-        None
     }
 }
 
@@ -6048,51 +6128,48 @@ impl ProxyAudioReceiver {
     }
 
     pub async fn next_event(&mut self) -> io::Result<ViewerAudioEvent> {
-        loop {
-            let notified = self.inbox.notify.notified();
-            if let Some(item) = self.inbox.pop_next() {
-                if let Ok(event) = &item {
-                    match event {
-                        ViewerAudioEvent::EpochReset { audio_epoch, .. } => {
-                            self.active_epoch.store(*audio_epoch, Ordering::Release);
-                        }
-                        ViewerAudioEvent::StateChanged { state, host_muted } => {
-                            *self.host_state.lock().unwrap_or_else(|e| e.into_inner()) = *state;
-                            self.host_muted.store(*host_muted, Ordering::Release);
-                        }
-                        ViewerAudioEvent::Frame { .. } => {}
+        match self.inbox.next().await {
+            Some(AudioIn::Control(event)) => {
+                match &event {
+                    ViewerAudioEvent::EpochReset { audio_epoch, .. } => {
+                        self.active_epoch.store(*audio_epoch, Ordering::Release);
                     }
+                    ViewerAudioEvent::StateChanged { state, host_muted } => {
+                        *self.host_state.lock().unwrap_or_else(|e| e.into_inner()) = *state;
+                        self.host_muted.store(*host_muted, Ordering::Release);
+                    }
+                    ViewerAudioEvent::Frame { .. } => {}
                 }
-                return item;
+                Ok(event)
             }
-            notified.await;
+            Some(AudioIn::Frame(packet)) => Ok(ViewerAudioEvent::Frame {
+                audio_epoch: packet.scope.epoch,
+                frame: packet.frame,
+            }),
+            None => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "viewer audio proxy closed",
+            )),
         }
     }
-}
-
-struct ViewerClientOut {
-    msg: UserViewerClientMessage,
-    flushed: Option<oneshot::Sender<()>>,
 }
 
 /// Control & input sender on the User Companion side of Conn #2 (API-compatible
 /// with `ViewerInput` for `windows_player::play_attempt`).
 pub struct ProxyViewerInput {
-    tx: mpsc::Sender<ViewerClientOut>,
+    tx: mpsc::Sender<UserViewerClientMessage>,
+    close_receipt: Option<oneshot::Receiver<Option<String>>>,
     cancel: CancellationToken,
 }
 
 impl ProxyViewerInput {
     async fn send_msg(&mut self, msg: UserViewerClientMessage) -> io::Result<()> {
-        self.tx
-            .send(ViewerClientOut { msg, flushed: None })
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "viewer proxy input channel closed",
-                )
-            })
+        self.tx.send(msg).await.map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "viewer proxy input channel closed",
+            )
+        })
     }
 
     pub async fn send(&mut self, event: ViewerEvent) -> io::Result<()> {
@@ -6122,42 +6199,30 @@ impl ProxyViewerInput {
         .await
     }
 
-    /// Gracefully flushes all held-key releases, `ReleaseInput`, and `Close`
-    /// with a single joint bounded drain timeout BEFORE cancelling the transport
-    /// writer. An unconditional drop guard guarantees transport cancellation even
-    /// if an outer caller timeout drops this future early.
+    /// Flushes held-key releases and waits for the server's receipt of `Close`
+    /// before cancelling the transport. Cancellation also runs on timeout.
     pub(crate) async fn release_and_finish(&mut self, held: &HeldControls) -> io::Result<()> {
-        struct CancelOnDrop(CancellationToken);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.cancel();
-            }
-        }
-        let _cancel_on_drop = CancelOnDrop(self.cancel.clone());
-        let _ = tokio::time::timeout(VIEWER_CLOSE_DRAIN_TIMEOUT, async {
+        let Some(receipt) = self.close_receipt.take() else {
+            return Ok(());
+        };
+        let _cancel_on_drop = self.cancel.clone().drop_guard();
+        tokio::time::timeout(VIEWER_CLOSE_ROUND_TRIP_TIMEOUT, async {
             for event in held.releases() {
-                if self.send(event).await.is_err() {
-                    return;
-                }
+                self.send(event).await?;
             }
-            if self.send(ViewerEvent::ReleaseInput).await.is_err() {
-                return;
-            }
-            let (flushed_tx, flushed_rx) = oneshot::channel();
-            if self
-                .tx
-                .send(ViewerClientOut {
-                    msg: UserViewerClientMessage::Close,
-                    flushed: Some(flushed_tx),
-                })
-                .await
-                .is_ok()
-            {
-                let _ = flushed_rx.await;
+            self.send(ViewerEvent::ReleaseInput).await?;
+            self.send_msg(UserViewerClientMessage::Close).await?;
+            match receipt.await {
+                Ok(None) => Ok(()),
+                Ok(Some(reason)) => Err(io::Error::new(io::ErrorKind::ConnectionReset, reason)),
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "viewer pipe closed without a close receipt",
+                )),
             }
         })
-        .await;
-        Ok(())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "viewer close receipt timed out"))?
     }
 
     /// Abruptly cancels and drops the underlying pipe transport without sending
@@ -6321,10 +6386,17 @@ impl UserViewerClient {
         };
 
         let (mut read_half, mut write_half) = tokio::io::split(stream);
-        let (in_tx, mut in_rx) = mpsc::channel::<ViewerClientOut>(128);
+        let (in_tx, mut in_rx) = mpsc::channel::<UserViewerClientMessage>(128);
+        let (close_tx, close_rx) = oneshot::channel();
         let (keyframe_tx, mut keyframe_rx) = watch::channel(None::<u64>);
-        let video_inbox = ProxyMediaInbox::new(info.media_epoch);
-        let audio_inbox = ProxyAudioInbox::new();
+        // Opened binds this dedicated pipe to a logical stream. Binary
+        // media frames only need to identify the track's current epoch.
+        let scope = SessionScope {
+            stream_id: info.session_id,
+        };
+        let epochs = EpochScope::from(&info);
+        let video_inbox = ProxyMediaInbox::new(scope, epochs.media_epoch);
+        let audio_inbox = Arc::new(ProxyAudioInbox::new(epochs.audio_epoch));
         let (route_tx, route_rx) = watch::channel(info.initial_route);
         let cancel = CancellationToken::new();
 
@@ -6334,6 +6406,10 @@ impl UserViewerClient {
                 let out = tokio::select! {
                     biased;
                     _ = writer_cancel.cancelled() => break,
+                    item = in_rx.recv() => match item {
+                        Some(out) => out,
+                        None => break,
+                    },
                     changed = keyframe_rx.changed() => {
                         if changed.is_err() { break; }
                         let epoch = *keyframe_rx.borrow_and_update();
@@ -6348,21 +6424,16 @@ impl UserViewerClient {
                         }
                         continue;
                     }
-                    item = in_rx.recv() => match item {
-                        Some(out) => out,
-                        None => break,
-                    },
                 };
-                let is_close = matches!(out.msg, UserViewerClientMessage::Close);
-                let write_res =
-                    write_json_frame_with_timeout(&mut write_half, &out.msg, WRITE_TIMEOUT).await;
-                if write_res.is_ok()
-                    && let Some(flushed) = out.flushed
+                if write_json_frame_with_timeout(&mut write_half, &out, WRITE_TIMEOUT)
+                    .await
+                    .is_err()
                 {
-                    let _ = flushed.send(());
-                }
-                if write_res.is_err() || is_close {
                     break;
+                }
+                if matches!(out, UserViewerClientMessage::Close) {
+                    // This half is done; the reader still owns the wire receipt.
+                    return;
                 }
             }
             writer_cancel.cancel();
@@ -6372,9 +6443,8 @@ impl UserViewerClient {
         let reader_video = Arc::clone(&video_inbox);
         let reader_audio = Arc::clone(&audio_inbox);
         let reader_kf_tx = keyframe_tx;
-        let mut reader_media_epoch = info.media_epoch;
         tokio::spawn(async move {
-            let mut reassembler = VideoFragmentReassembler::default();
+            let mut media = MediaReceiver::new(MediaWire::ViewerProxy, scope, epochs);
             loop {
                 let raw = tokio::select! {
                     biased;
@@ -6396,7 +6466,7 @@ impl UserViewerClient {
                         else {
                             continue;
                         };
-                        let ok = match msg {
+                        match msg {
                             UserViewerServerMessage::EpochReset {
                                 media_epoch,
                                 reason,
@@ -6405,25 +6475,22 @@ impl UserViewerClient {
                                 width,
                                 height,
                             } => {
-                                reader_media_epoch = media_epoch;
-                                reassembler = VideoFragmentReassembler::default();
-                                reader_video.push_epoch_reset(
-                                    media_epoch,
-                                    ViewerMediaEvent::EpochReset {
+                                if media.reset_video(media_epoch) {
+                                    reader_video.push_control(ViewerMediaEvent::EpochReset {
                                         media_epoch,
                                         reason,
                                         codec,
                                         backend,
                                         width,
                                         height,
-                                    },
-                                )
+                                    });
+                                }
                             }
                             UserViewerServerMessage::SequenceGap {
                                 media_epoch,
                                 expected,
                                 got,
-                            } => reader_video.push_reliable(ViewerMediaEvent::SequenceGap {
+                            } => reader_video.push_control(ViewerMediaEvent::SequenceGap {
                                 media_epoch,
                                 expected,
                                 got,
@@ -6432,13 +6499,13 @@ impl UserViewerClient {
                                 displays,
                                 active_display_id,
                                 mode_notice,
-                            } => reader_video.push_reliable(ViewerMediaEvent::DisplaysUpdated {
+                            } => reader_video.push_control(ViewerMediaEvent::DisplaysUpdated {
                                 displays,
                                 active_display_id,
                                 mode_notice,
                             }),
                             UserViewerServerMessage::CtrlAltDelResult { outcome, detail } => {
-                                reader_video.push_reliable(ViewerMediaEvent::CtrlAltDelResult {
+                                reader_video.push_control(ViewerMediaEvent::CtrlAltDelResult {
                                     outcome,
                                     detail,
                                 })
@@ -6446,21 +6513,28 @@ impl UserViewerClient {
                             UserViewerServerMessage::AudioEpochReset {
                                 audio_epoch,
                                 reason,
-                            } => reader_audio.push_reliable(ViewerAudioEvent::EpochReset {
-                                audio_epoch,
-                                reason,
-                            }),
+                            } => {
+                                if media.reset_audio(audio_epoch) {
+                                    reader_audio.reset(
+                                        audio_epoch,
+                                        ViewerAudioEvent::EpochReset {
+                                            audio_epoch,
+                                            reason,
+                                        },
+                                    );
+                                }
+                            }
                             UserViewerServerMessage::AudioStateChanged { state, host_muted } => {
-                                reader_audio.push_reliable(ViewerAudioEvent::StateChanged {
+                                reader_audio.update_host_state(ViewerAudioEvent::StateChanged {
                                     state,
                                     host_muted,
-                                })
+                                });
                             }
                             UserViewerServerMessage::RouteUpdated { kind, rtt_ms } => {
                                 let _ = route_tx.send(kind.map(|k| (k, rtt_ms)));
-                                true
                             }
                             UserViewerServerMessage::Closed { reason } => {
+                                let _ = close_tx.send(reason.clone());
                                 reader_video.push_terminal_err(io::Error::new(
                                     io::ErrorKind::ConnectionReset,
                                     reason.unwrap_or_else(|| "stream closed".to_owned()),
@@ -6468,10 +6542,7 @@ impl UserViewerClient {
                                 break;
                             }
                             UserViewerServerMessage::Opened { .. }
-                            | UserViewerServerMessage::OpenFailed { .. } => true,
-                        };
-                        if !ok {
-                            break;
+                            | UserViewerServerMessage::OpenFailed { .. } => {}
                         }
                     }
                     (FrameKind::BinaryPayload, payload) => {
@@ -6483,18 +6554,16 @@ impl UserViewerClient {
                         };
                         match channel {
                             BinaryChannelKind::VideoFrame => {
-                                if let Ok(Some(assembled)) = reassembler.push(body)
-                                    && assembled.stream_id >= reader_media_epoch
-                                {
-                                    if reader_video.push_video(assembled.stream_id, assembled.frame)
-                                    {
-                                        reader_kf_tx.send_replace(Some(assembled.stream_id));
+                                if let Ok(Some(packet)) = media.video(body) {
+                                    let epoch = packet.media.scope.epoch;
+                                    if reader_video.push_video(packet) {
+                                        reader_kf_tx.send_replace(Some(epoch));
                                     }
                                 }
                             }
                             BinaryChannelKind::AudioFrame => {
-                                if let Ok(decoded) = decode_audio_frame(body) {
-                                    reader_audio.push_frame(decoded.stream_id, decoded.frame);
+                                if let Ok(Some(packet)) = media.audio(body) {
+                                    reader_audio.push(packet);
                                 }
                             }
                             BinaryChannelKind::CursorUpdate => {
@@ -6522,7 +6591,11 @@ impl UserViewerClient {
             host_state: Arc::new(Mutex::new(info.audio_state)),
             host_muted: Arc::new(AtomicBool::new(info.host_muted)),
         };
-        let input = ProxyViewerInput { tx: in_tx, cancel };
+        let input = ProxyViewerInput {
+            tx: in_tx,
+            close_receipt: Some(close_rx),
+            cancel,
+        };
 
         Ok(Self {
             info,
@@ -6614,7 +6687,7 @@ pub(crate) fn current_windows_session_id() -> Option<u32> {
 mod viewer_lifetime_and_audio_tests {
     use super::*;
     use crate::{
-        desktop_stream_experiment::{Codec, CtrlAltDelOutcome, DisplayTopology},
+        desktop_stream::{Codec, CtrlAltDelOutcome, DisplayTopology},
         windows_service::agent_bridge::ServiceSasDispatcher,
     };
 
@@ -6688,12 +6761,12 @@ mod viewer_lifetime_and_audio_tests {
                 initial_route: None,
             },
             video: ProxyViewerVideo {
-                inbox: ProxyMediaInbox::new(1),
+                inbox: ProxyMediaInbox::new(SessionScope { stream_id: 1 }, 1),
                 current_epoch: Arc::new(AtomicU64::new(1)),
             },
-            input: ProxyViewerInput { tx, cancel },
+            input: ProxyViewerInput { tx, close_receipt: None, cancel },
             audio: ProxyAudioReceiver {
-                inbox: ProxyAudioInbox::new(),
+                inbox: Arc::new(ProxyAudioInbox::new(1)),
                 active_epoch: Arc::new(AtomicU64::new(1)),
                 host_state: Arc::new(Mutex::new(AudioHostState::Unavailable)),
                 host_muted: Arc::new(AtomicBool::new(false)),
@@ -6715,39 +6788,129 @@ mod viewer_lifetime_and_audio_tests {
         assert!(cancel.is_cancelled());
     }
 
-    #[test]
-    fn audio_epoch_reset_discards_old_frames_in_both_queues() {
+    #[tokio::test]
+    async fn audio_epoch_reset_discards_old_frames_in_both_queues() {
+        let session = SessionScope { stream_id: 7 };
+        let epochs = EpochScope {
+            media_epoch: 1,
+            audio_epoch: 1,
+        };
         let frame = AudioFrame::opus(1, 100, vec![1]);
-        let egress = ViewerProxyEgress::new(1, Arc::new(Notify::new()));
+        let egress = ViewerProxyEgress::new(session, epochs, Arc::new(Notify::new()));
         egress.push_audio(1, frame.clone());
         assert!(
-            egress.push_reliable_control(UserViewerServerMessage::AudioEpochReset {
+            egress.push_control(UserViewerServerMessage::AudioEpochReset {
                 audio_epoch: 2,
                 reason: None,
             })
         );
-        egress.push_audio(2, frame.clone());
-        let state = egress.state.lock().unwrap();
-        assert_eq!(state.audio.len(), 1);
-        assert_eq!(state.audio[0].0, 2);
-        drop(state);
+        egress.push_audio(1, frame.clone()); // Late old audio must not re-enter.
+        egress.push_audio(2, frame);
+        assert!(matches!(
+            egress.pop_next(),
+            Some(NextViewerOut::Control(
+                UserViewerServerMessage::AudioEpochReset { audio_epoch: 2, .. }
+            ))
+        ));
 
-        let inbox = ProxyAudioInbox::new();
-        inbox.push_frame(1, frame.clone());
-        assert!(inbox.push_reliable(ViewerAudioEvent::EpochReset {
-            audio_epoch: 2,
-            reason: None
-        }));
-        inbox.push_frame(2, frame);
+        let mut reader = MediaReceiver::new(MediaWire::ViewerProxy, session, epochs);
+        let inbox = ProxyAudioInbox::new(1);
+        assert!(reader.reset_audio(2));
+        inbox.reset(
+            2,
+            ViewerAudioEvent::EpochReset {
+                audio_epoch: 2,
+                reason: None,
+            },
+        );
+        let Some(NextViewerOut::Frame(IpcFrame::Binary(frame))) = egress.pop_next() else {
+            panic!("expected new-epoch audio after the barrier");
+        };
+        inbox.push(reader.audio(&frame.payload).unwrap().unwrap());
+        assert!(egress.pop_next().is_none());
+
         assert!(matches!(
-            inbox.pop_next(),
-            Some(Ok(ViewerAudioEvent::EpochReset { audio_epoch: 2, .. }))
+            inbox.next().await,
+            Some(AudioIn::Control(ViewerAudioEvent::EpochReset {
+                audio_epoch: 2,
+                ..
+            }))
+        ));
+        let Some(AudioIn::Frame(frame)) = inbox.next().await else {
+            panic!("expected new-epoch audio from the inbox");
+        };
+        assert_eq!(frame.scope.epoch, 2);
+    }
+
+    #[test]
+    fn viewer_egress_reserves_both_track_barriers_and_the_close_receipt() {
+        let egress = ViewerProxyEgress::new(
+            SessionScope { stream_id: 1 },
+            EpochScope {
+                media_epoch: 1,
+                audio_epoch: 1,
+            },
+            Arc::new(Notify::new()),
+        );
+        for _ in 0..USER_VIEWER_CONTROL_CAPACITY {
+            assert!(
+                egress.push_control(UserViewerServerMessage::CtrlAltDelResult {
+                    outcome: CtrlAltDelOutcome::Sent,
+                    detail: None,
+                })
+            );
+        }
+        for media_epoch in [2, 3, 2] {
+            assert!(egress.push_control(UserViewerServerMessage::EpochReset {
+                media_epoch,
+                reason: None,
+                codec: Codec::H264,
+                backend: crate::desktop_stream_wire::EncoderBackend::Nvenc,
+                width: 1920,
+                height: 1080,
+            }));
+        }
+        assert!(
+            egress.push_control(UserViewerServerMessage::AudioEpochReset {
+                audio_epoch: 2,
+                reason: None,
+            })
+        );
+        assert!(
+            egress.push_control(UserViewerServerMessage::AudioStateChanged {
+                state: AudioHostState::Unavailable,
+                host_muted: false,
+            })
+        );
+        assert!(matches!(
+            egress.pop_next(),
+            Some(NextViewerOut::Control(
+                UserViewerServerMessage::EpochReset { media_epoch: 3, .. }
+            ))
         ));
         assert!(matches!(
-            inbox.pop_next(),
-            Some(Ok(ViewerAudioEvent::Frame { audio_epoch: 2, .. }))
+            egress.pop_next(),
+            Some(NextViewerOut::Control(
+                UserViewerServerMessage::AudioEpochReset { audio_epoch: 2, .. }
+            ))
         ));
-        assert!(inbox.pop_next().is_none());
+        assert!(matches!(
+            egress.pop_next(),
+            Some(NextViewerOut::Control(
+                UserViewerServerMessage::AudioStateChanged {
+                    state: AudioHostState::Unavailable,
+                    ..
+                }
+            ))
+        ));
+        egress.close(None);
+        assert!(matches!(
+            egress.pop_next(),
+            Some(NextViewerOut::Control(UserViewerServerMessage::Closed {
+                reason: None
+            }))
+        ));
+        assert!(matches!(egress.pop_next(), Some(NextViewerOut::Closed)));
     }
 
     #[tokio::test]

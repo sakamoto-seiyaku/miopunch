@@ -79,7 +79,7 @@ async fn nodes() -> (
     let mut b = NativeNetwork::create(directory.path().join("b"))
         .await
         .unwrap();
-    // No MQTT, native relay, address observer or member data-relay facility.
+    // No public relay, address observer or member data-relay facility.
     let mut config = local_custom_resource_config(vec![], true);
     b.save_resource_configuration(&config).unwrap();
     let mut a = join(&mut b, &directory.path().join("a")).await;

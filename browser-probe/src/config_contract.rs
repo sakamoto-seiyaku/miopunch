@@ -44,7 +44,7 @@ impl ResourcePermissions {
     }
 
     /// The implicit grant is supplied only by the owning typed configuration
-    /// (relay list, trusted signaling mapping, or explicit ICE profile).
+    /// (relay list or explicit ICE profile).
     pub(crate) fn allows(
         &self,
         url: &str,
@@ -116,7 +116,6 @@ pub(crate) fn effective_relays(
     // Both invitation creation and portable backup export use this contract.
     miocube_core::client_invitation::BootstrapContact {
         relays: relays.iter().map(ToString::to_string).collect(),
-        ..Default::default()
     }
     .validate()
     .map_err(|_| "invalid or too many effective relay resources for a bootstrap contact")?;
@@ -168,10 +167,6 @@ fn resource_origin(value: &str) -> Option<(String, String, Option<u16>)> {
         return None;
     }
     let port = url.port_or_known_default().or(match scheme {
-        "mqtt" => Some(1883),
-        "mqtts" => Some(8883),
-        "irc" => Some(6667),
-        "ircs" => Some(6697),
         "stun" | "stun+tcp" => Some(3478),
         _ => None,
     });
@@ -227,7 +222,7 @@ mod tests {
         let policy: ResourcePermissions = serde_json::from_value(serde_json::json!({
             "replacement": [
                 {"url": relay, "uses": ["DataRelay"]},
-                {"url": "wss://contact.example/mqtt", "uses": ["Signaling"]}
+                {"url": "wss://contact.example/control", "uses": ["Signaling"]}
             ]
         }))
         .unwrap();
@@ -254,7 +249,7 @@ mod tests {
         let policy = ResourcePermissions {
             disabled: [
                 ("https://relay.example.:443/old".into(), Observation),
-                ("mqtts://contact.example:8883/".into(), Signaling),
+                ("wss://contact.example:443/".into(), Signaling),
                 ("stun:192.0.2.1:3478".into(), Observation),
             ]
             .into(),
@@ -264,7 +259,7 @@ mod tests {
         assert!(!policy.allows("https://RELAY.example/new", Observation, true, &[]));
         assert!(policy.allows("https://relay.example/", DataRelay, true, &[]));
         assert!(!policy.allows("https://relay.example/", Lookup, true, &[]));
-        assert!(!policy.allows("mqtts://contact.example/", Signaling, true, &[]));
+        assert!(!policy.allows("wss://contact.example/", Signaling, true, &[]));
         assert!(!policy.allows("stun://192.0.2.1/", Observation, true, &[]));
         assert!(!policy.allows("https://user@relay.example/", DataRelay, true, &[]));
         assert!(!policy.allows(

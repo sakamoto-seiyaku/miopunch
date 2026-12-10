@@ -7,17 +7,14 @@ mod tcp_binding_observer;
 
 #[tokio::test]
 async fn udp_first_reply_keeps_the_started_tcp_round() {
-    let broker = relay_contact_broker::Broker::new().await;
+    let relay = relay().await;
+    let relay_url = relay.http_url().unwrap();
     let start_tcp = Arc::new(tokio::sync::Notify::new());
     let (observer, task, mut observations) =
         tcp_binding_observer::tcp_binding_observer_with_sources(Some(start_tcp.clone()), 0).await;
     let mut resources = ResourceConfig::with_defaults(ResourceTable {
         revision: 1,
-        resources: vec![Resource {
-            url: format!("mqtt://{}/", broker.address),
-            uses: [ResourceUse::Signaling].into(),
-            limitation: "owned first-contact control".into(),
-        }],
+        resources: vec![relay_resource(&relay_url)],
     });
     resources.tcp_direct_disabled = true;
     let Pair {
@@ -55,14 +52,11 @@ async fn udp_first_reply_keeps_the_started_tcp_round() {
         target,
         consumer.status().await.node.node_id,
     )
-        .await
-        .unwrap();
-    let mut contact = provider.invitation().await.unwrap().address().clone();
-    contact.addrs.retain(|address| {
-        matches!(address, iroh::TransportAddr::Custom(route)
-        if route.id() == miopunch_native_probe::mqtt_datagram::TRANSPORT_ID)
-    });
-    assert_eq!(contact.addrs.len(), 1);
+    .await
+    .unwrap();
+    let address = provider.address();
+    let direct = *address.ip_addrs().find(|addr| addr.is_ipv4()).unwrap();
+    let contact = iroh::EndpointAddr::new(address.id).with_ip_addr(direct);
     let listener = consumer
         .start_forwarding(
             contact,
@@ -203,11 +197,17 @@ async fn udp_first_reply_keeps_the_started_tcp_round() {
     consumer.close().await.unwrap();
     let saved: Vec<_> = read_member_routes(&root.path().join("consumer"), provider.address().id)
         .into_iter()
-        .filter(|route| route["verified"] == true && (
-            route["address"] == unused_tcp["remote"] || route["address"] == original["initial_data_path"]
-        ))
+        .filter(|route| {
+            route["verified"] == true
+                && (route["address"] == unused_tcp["remote"]
+                    || route["address"] == original["initial_data_path"])
+        })
         .collect();
-    assert_eq!(saved.len(), 2, "both the original UDP path and unused TCP backup were saved");
+    assert_eq!(
+        saved.len(),
+        2,
+        "both the original UDP path and unused TCP backup were saved"
+    );
     let tcp: iroh::TransportAddr = serde_json::from_value(unused_tcp["remote"].clone()).unwrap();
     if std::env::var_os("MIO162_LIFECYCLE_ONLY").is_some() {
         provider.close().await.unwrap();
@@ -215,7 +215,11 @@ async fn udp_first_reply_keeps_the_started_tcp_round() {
         return;
     }
     // Isolate the two verified inputs for the cached-route replay on multihomed hosts.
-    write_member_routes(&root.path().join("consumer"), provider.address().id, saved.clone());
+    write_member_routes(
+        &root.path().join("consumer"),
+        provider.address().id,
+        saved.clone(),
+    );
     let reopened = reopen_with_resources(&root.path().join("consumer"), |resources| {
         resources.udp_direct_disabled = true;
     })
@@ -268,14 +272,13 @@ async fn udp_first_reply_keeps_the_started_tcp_round() {
         // Restore the real, previously validated pair after the last run learned new paths.
         write_member_routes(&root.path().join("consumer"), peer, saved.clone());
         let consumer = reopen_with_resources(&root.path().join("consumer"), &configure).await;
-        let mut contact = iroh::EndpointAddr::new(peer);
-        if !with_relay {
-            contact = provider.invitation().await.unwrap().address().clone();
-            contact.addrs.retain(|route| {
-                matches!(route, iroh::TransportAddr::Custom(address)
-                if address.id() == miopunch_native_probe::mqtt_datagram::TRANSPORT_ID)
-            });
-        }
+        let contact = if with_relay {
+            iroh::EndpointAddr::new(peer)
+        } else {
+            let address = provider.address();
+            iroh::EndpointAddr::new(peer)
+                .with_addrs(address.addrs.into_iter().filter(|route| route.is_ip()))
+        };
         let mut packet = [0; 1500];
         let mut reply_finished = false;
         let mut tcp_finished = false;
@@ -485,15 +488,14 @@ pub(super) async fn lab_first_reply(
             target,
             super::native_service_nat::lab_member_id(root, "consumer"),
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         let mut contact = client.invitation().await.unwrap().address().clone();
         contact.addrs.retain(|address| {
             if relay_start {
                 address.is_relay()
             } else {
-                matches!(address, iroh::TransportAddr::Custom(route)
-                if route.id() == miopunch_native_probe::mqtt_datagram::TRANSPORT_ID)
+                address.is_ip()
             }
         });
         assert_eq!(contact.addrs.len(), 1);
@@ -526,7 +528,8 @@ pub(super) async fn lab_first_reply(
                 println!("MIO161 BOTH {status}");
                 #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
                 if std::env::var_os("MIO163_BACKUP").is_some()
-                    && root.join("backup-committed").exists() {
+                    && root.join("backup-committed").exists()
+                {
                     super::native_service_backup::capture(root, client, role).await;
                 }
                 fs::write(root.join("provider-both"), []).unwrap();

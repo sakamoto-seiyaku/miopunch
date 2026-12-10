@@ -72,20 +72,17 @@ impl Configuration {
             });
         }
         target.import_contact(destination)?;
-        target.validate_signaling()?;
         target.allowed_relays()?;
         Ok(target)
     }
 }
 
 impl SavedNode {
-    /// Bind browser signaling carriers during normal startup with current
-    /// resource preferences and the original trusted destination invitation.
-    pub(super) fn reopen_migration_resources(
-        &mut self,
-        active: &Configuration,
-    ) -> Option<Configuration> {
-        let migration = self.migration.as_mut()?;
+    /// Refresh the inactive network's contact resources during startup.
+    pub(super) fn refresh_migration_resources(&mut self, active: &Configuration) {
+        let Some(migration) = self.migration.as_mut() else {
+            return;
+        };
         if migration.switched() {
             if let Some(old) = &mut migration.inactive.resources {
                 old.disabled = active.disabled.clone();
@@ -96,21 +93,17 @@ impl SavedNode {
                     old.relay_replacement = true;
                 }
             }
-            return None;
+            return;
         }
         if migration.preparation_ended() {
-            return None;
+            return;
         }
-        let invitation = migration.inactive.complete_invitation.as_ref()?;
-        let target = match active.migration_target(self.complete_invitation.as_ref(), invitation) {
-            Ok(target) => target,
-            Err(_) => {
-                migration.inactive.resources = None;
-                return None;
-            }
+        let Some(invitation) = migration.inactive.complete_invitation.as_ref() else {
+            return;
         };
-        migration.inactive.resources = Some(target.clone());
-        Some(target)
+        migration.inactive.resources = active
+            .migration_target(self.complete_invitation.as_ref(), invitation)
+            .ok();
     }
 
     pub(super) fn migration_relay_node(&self) -> Option<&Self> {

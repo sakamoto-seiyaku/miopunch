@@ -1,24 +1,14 @@
 pub use iroh::{AddressScope, address_scope};
 
 pub mod admission_gate;
-#[cfg(target_os = "android")]
-extern crate self as miopunch_native_probe;
 pub use miocube_core::admission_proof;
 pub mod admission_rotation;
 use miocube_core::admission_rotation_wire;
-#[cfg(target_os = "android")]
-#[path = "desktop_cli.rs"]
-mod android_desktop_cli;
-#[cfg(target_os = "android")]
-mod android_shell;
-#[cfg(target_os = "android")]
-mod android_client_host;
 use miocube_core::connection_budget;
 use miocube_core::maintenance_policy;
 pub mod connection_coordinator;
 pub mod connection_recovery;
 use miocube_core::connection_recovery_core;
-pub mod contact_listener;
 pub use miocube_core::control_protocol;
 pub mod control_session;
 pub use miocube_core::credential_custody;
@@ -27,8 +17,7 @@ pub mod daily_management;
 pub use miocube_core::data_stream;
 pub mod desktop_input;
 mod desktop_stream_wire;
-#[doc(hidden)]
-pub mod desktop_stream_experiment;
+pub mod desktop_stream;
 use miocube_core::business_channel;
 pub use miocube_core::device_operation;
 pub use miocube_core::device_protocol;
@@ -39,8 +28,6 @@ pub use miocube_core::terminal;
 mod terminal_tmux;
 mod native_terminal;
 pub mod genesis_recovery;
-pub use miocube_core::irc_datagram;
-pub mod irc_transport;
 pub use miocube_core::management_auth;
 pub mod protocol_types;
 pub mod management_recovery;
@@ -66,8 +53,6 @@ mod member_contacts;
 #[cfg(not(target_arch = "wasm32"))]
 mod member_standby;
 mod message_bootstrap;
-pub mod mqtt_discovery;
-pub mod mqtt_transport;
 pub mod nat_connection;
 mod nat_direct;
 pub mod nat_mapping;
@@ -94,8 +79,6 @@ pub mod client_host;
 pub mod local_api;
 #[cfg(unix)]
 pub mod unix_local_api;
-#[cfg(target_os = "linux")]
-pub mod headless_host;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod spool_file;
 #[cfg(not(target_arch = "wasm32"))]
@@ -149,7 +132,6 @@ use miocube_core::management_action;
 
 use miocube_core::precode_policy;
 
-pub use miocube_core::mqtt_datagram;
 mod native_files;
 
 mod client_contact;
@@ -165,17 +147,26 @@ pub mod native_pairing;
 pub use miocube_core::recovery_card;
 pub use miocube_core::rtc_association;
 pub use miocube_core::rtc_ice_profile;
-#[cfg(feature = "rtc-probe")]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
 pub use miocube_core::rtc_invalidation_fixture;
 #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
 pub mod rtc_member;
-#[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "rtc-probe",
+    any(test, feature = "miopunch-test-hooks"),
+    not(target_arch = "wasm32")
+))]
 pub mod rtc_packet_witness_fixture;
 #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
 pub mod rtc_probe;
 pub use miocube_core::rtc_transport;
 pub use miocube_core::rtc_wire;
 mod system_clipboard;
+
+#[cfg(target_os = "windows")]
+pub mod windows_clipboard {
+    pub use crate::system_clipboard::{ClipboardError, copy_local_only_secret_text};
+}
 
 use miocube_core::member_service;
 use miocube_core::channel_stream;
@@ -186,5 +177,3 @@ mod admission_history_wire_tests;
 mod service_protocol_tests;
 #[cfg(test)]
 mod rtc_ice_profile_tests;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod irc_datagram_native_tests;

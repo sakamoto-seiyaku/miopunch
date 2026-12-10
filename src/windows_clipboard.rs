@@ -205,10 +205,43 @@ enum Command {
 }
 
 #[derive(Clone, Copy)]
+struct ExclusionFormats {
+    monitor: u32,
+    miocube_secret: u32,
+}
+
+impl ExclusionFormats {
+    fn register() -> Self {
+        Self {
+            monitor: unsafe {
+                RegisterClipboardFormatW(
+                    ::windows::core::w!("ExcludeClipboardContentFromMonitorProcessing").as_ptr(),
+                )
+            },
+            miocube_secret: unsafe {
+                RegisterClipboardFormatW(::windows::core::w!("MioCubeLocalOnlySecret").as_ptr())
+            },
+        }
+    }
+
+    fn require_shareable(self, has_format: impl Fn(u32) -> bool) -> Result<(), ClipboardError> {
+        if [self.monitor, self.miocube_secret]
+            .into_iter()
+            .any(|id| id == 0 || has_format(id))
+        {
+            Err(ClipboardError::Gone)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct FormatIds {
     html: u32,
     rtf: u32,
     png: u32,
+    exclusion: ExclusionFormats,
 }
 
 impl FormatIds {
@@ -219,6 +252,7 @@ impl FormatIds {
                 RegisterClipboardFormatW(::windows::core::w!("Rich Text Format").as_ptr())
             },
             png: unsafe { RegisterClipboardFormatW(::windows::core::w!("PNG").as_ptr()) },
+            exclusion: ExclusionFormats::register(),
         }
     }
 
@@ -233,19 +267,26 @@ impl FormatIds {
     }
 
     fn observed(self) -> Vec<Format> {
-        if available(CF_HDROP) {
+        self.observed_with(available)
+    }
+
+    fn observed_with(self, has_format: impl Fn(u32) -> bool) -> Vec<Format> {
+        if self.exclusion.require_shareable(&has_format).is_err() {
+            return Vec::new();
+        }
+        if has_format(CF_HDROP) {
             // Explorer file selections are announced as virtual files only; do not
             // also publish raw local paths if a file manager populated CF_UNICODETEXT.
             return vec![Format::FileSelection];
         }
         let mut formats = Vec::new();
-        if available(self.html) {
+        if has_format(self.html) {
             formats.push(Format::HtmlFragment);
         }
-        if available(self.png) || available(DIB_V5) || available(DIB) {
+        if has_format(self.png) || has_format(DIB_V5) || has_format(DIB) {
             formats.push(Format::ImagePng);
         }
-        if available(UNICODE_TEXT) {
+        if has_format(UNICODE_TEXT) {
             formats.push(Format::PlainUtf8);
         }
         formats
@@ -398,6 +439,7 @@ impl Window {
         request: SourceRead,
     ) -> Result<Vec<u8>, ClipboardError> {
         let _guard = ClipboardGuard::open(window)?;
+        self.formats.exclusion.require_shareable(available)?;
         let expected = self.check_revision(request.revision)?;
         if expected.owned || !expected.formats.contains(&request.format) {
             return Err(ClipboardError::Gone);
@@ -423,6 +465,7 @@ impl Window {
             self.observed.lock().unwrap().sequence = after;
             self.reader_rendered.set(Some(after));
         }
+        self.formats.exclusion.require_shareable(available)?;
         result
     }
 
@@ -432,6 +475,7 @@ impl Window {
         revision: HostRevision,
     ) -> Result<Vec<PathBuf>, ClipboardError> {
         let _guard = ClipboardGuard::open(window)?;
+        self.formats.exclusion.require_shareable(available)?;
         let expected = self.check_revision(revision)?;
         if expected.owned || !expected.formats.contains(&Format::FileSelection) {
             return Err(ClipboardError::Gone);
@@ -443,6 +487,7 @@ impl Window {
             self.observed.lock().unwrap().sequence = after;
             self.reader_rendered.set(Some(after));
         }
+        self.formats.exclusion.require_shareable(available)?;
         result
     }
 
@@ -915,6 +960,10 @@ pub(crate) struct RelayHost {
 }
 
 impl RelayHost {
+    pub(crate) fn copy_local_only_secret_text(text: &str) -> Result<(), ClipboardError> {
+        copy_local_only_secret_text(text)
+    }
+
     pub fn start(
         requests: mpsc::Sender<RenderRequest>,
         wake: Arc<tokio::sync::Notify>,
@@ -1088,6 +1137,86 @@ fn available(format: u32) -> bool {
     format != 0 && unsafe { IsClipboardFormatAvailable(format) } != 0
 }
 
+/// Copies pasteable text without publishing it to MioCube or Windows clipboard history/sync.
+#[cfg(windows)]
+pub fn copy_local_only_secret_text(text: &str) -> Result<(), ClipboardError> {
+    interactive()?;
+    let exclusion = ExclusionFormats::register();
+    let markers = [
+        (exclusion.monitor, 1u32),
+        (exclusion.miocube_secret, 1),
+        (
+            unsafe {
+                RegisterClipboardFormatW(
+                    ::windows::core::w!("CanIncludeInClipboardHistory").as_ptr(),
+                )
+            },
+            0,
+        ),
+        (
+            unsafe {
+                RegisterClipboardFormatW(
+                    ::windows::core::w!("CanUploadClipboardDataToCloud").as_ptr(),
+                )
+            },
+            0,
+        ),
+        (
+            unsafe {
+                RegisterClipboardFormatW(::windows::core::w!("CanUploadToCloudClipboard").as_ptr())
+            },
+            0,
+        ),
+    ];
+    if markers.iter().any(|(format, _)| *format == 0) {
+        return Err(ClipboardError::Write);
+    }
+
+    struct OwnerWindow(Handle);
+    impl Drop for OwnerWindow {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    // EmptyClipboard needs an actual window to become the clipboard owner.
+    // Use an invisible system-class window; all formats are rendered eagerly.
+    let owner = unsafe {
+        CreateWindowExW(
+            0,
+            ::windows::core::w!("Static").as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    };
+    if owner.is_null() {
+        return Err(ClipboardError::Unavailable);
+    }
+    let owner = OwnerWindow(owner);
+    let _guard = ClipboardGuard::open(owner.0)?;
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err(ClipboardError::Write);
+    }
+    for (format, value) in markers {
+        // Never install the text if any of its exclusion formats failed.
+        write_global(format, &value.to_le_bytes())?;
+    }
+    let mut utf16 =
+        zeroize::Zeroizing::new(Vec::with_capacity((text.encode_utf16().count() + 1) * 2));
+    for unit in text.encode_utf16().chain(Some(0)) {
+        utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    write_global(UNICODE_TEXT, &utf16)
+}
+
 fn desktop_name(handle: Handle) -> Option<Vec<u16>> {
     let mut name = [0u16; 256];
     let mut needed = 0;
@@ -1195,6 +1324,15 @@ fn write_global(format: u32, bytes: &[u8]) -> Result<(), ClipboardError> {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast::<u8>(), bytes.len());
         GlobalUnlock(memory);
         if SetClipboardData(format, memory).is_null() {
+            // Ownership did not transfer to Windows. Wipe our initialized copy.
+            let pointer = GlobalLock(memory);
+            if !pointer.is_null() {
+                zeroize::Zeroize::zeroize(std::slice::from_raw_parts_mut(
+                    pointer.cast::<u8>(),
+                    bytes.len(),
+                ));
+                GlobalUnlock(memory);
+            }
             GlobalFree(memory);
             return Err(ClipboardError::Write);
         }
@@ -1278,5 +1416,49 @@ fn read_hdrop() -> Result<Vec<PathBuf>, ClipboardError> {
             paths.push(path);
         }
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod exclusion_tests {
+    use super::*;
+
+    #[test]
+    fn either_marker_suppresses_every_format_in_observation_and_reads() {
+        let formats = FormatIds {
+            html: 0xc000,
+            rtf: 0xc001,
+            png: 0xc002,
+            exclusion: ExclusionFormats {
+                monitor: 0xc003,
+                miocube_secret: 0xc004,
+            },
+        };
+        let ordinary = [UNICODE_TEXT, formats.html, formats.png];
+        assert_eq!(
+            formats.observed_with(|id| ordinary.contains(&id)),
+            [Format::HtmlFragment, Format::ImagePng, Format::PlainUtf8]
+        );
+        for marker in [formats.exclusion.monitor, formats.exclusion.miocube_secret] {
+            let present = |id| id == marker || id == CF_HDROP || ordinary.contains(&id);
+            assert!(formats.observed_with(present).is_empty());
+            assert!(matches!(
+                formats.exclusion.require_shareable(present),
+                Err(ClipboardError::Gone)
+            ));
+        }
+        assert!(formats.exclusion.require_shareable(|_| false).is_ok());
+    }
+
+    #[test]
+    fn unavailable_marker_registration_fails_closed() {
+        assert!(matches!(
+            ExclusionFormats {
+                monitor: 0,
+                miocube_secret: 0xc004
+            }
+            .require_shareable(|_| false),
+            Err(ClipboardError::Gone)
+        ));
     }
 }

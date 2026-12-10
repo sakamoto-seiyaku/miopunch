@@ -140,81 +140,6 @@ impl Configuration {
                 }
             }
         }
-        if !self.mqtt_replacement {
-            for facility in &contact.mqtt {
-                if let Some(old) = self
-                    .mqtt
-                    .iter()
-                    .find(|old| old.logical_id == facility.logical_id)
-                {
-                    if old != facility {
-                        return Err(error("invitation changes a saved MQTT mapping"));
-                    }
-                } else {
-                    self.mqtt.push(facility.clone());
-                }
-            }
-        }
-        if !self.irc_replacement {
-            for facility in &contact.irc {
-                if let Some(old) = self
-                    .irc
-                    .iter()
-                    .find(|old| old.facility.logical_id == facility.logical_id)
-                {
-                    if old.facility != *facility {
-                        return Err(error("invitation changes a saved IRC mapping"));
-                    }
-                } else {
-                    self.irc.push(IrcConfiguration {
-                        facility: facility.clone(),
-                        profile: Default::default(),
-                    });
-                }
-            }
-        }
-        // Native-only signaling URLs remain honest metadata in the invitation;
-        // they never become an invented browser WebSocket mapping.
-        for address in &invitation.address().addrs {
-            let iroh_base::TransportAddr::Custom(address) = address else {
-                continue;
-            };
-            let facility = self
-                .mqtt
-                .iter()
-                .find(|f| {
-                    self.allows_mqtt(f)
-                        && f.service_tag().is_ok_and(|tag| {
-                            crate::mqtt_datagram::route_from_addr(address, Some(tag)).is_ok()
-                        })
-                })
-                .map(|f| f.logical_id.clone())
-                .or_else(|| {
-                    self.irc
-                        .iter()
-                        .find(|entry| {
-                            self.allows_irc(&entry.facility)
-                                && entry.facility.service_tag().is_ok_and(|tag| {
-                                    crate::irc_datagram::route_from_addr(address, tag).is_ok()
-                                })
-                        })
-                        .map(|entry| entry.facility.logical_id.clone())
-                });
-            if let Some(facility) = facility {
-                let route = ContactRoute {
-                    contact: invitation.contact().to_string(),
-                    facility,
-                    address: hex::encode(address.data()),
-                };
-                if !self.contact_routes.iter().any(|old| {
-                    old.contact == route.contact
-                        && old.facility == route.facility
-                        && old.address == route.address
-                }) {
-                    self.contact_routes.push(route);
-                }
-            }
-        }
         Ok(())
     }
 }
@@ -231,7 +156,7 @@ impl BrowserNetwork {
     /// A new independently identified creator. The complete credential and
     /// signed original Create are committed together, before the endpoint opens.
     pub async fn create(configuration: String) -> Result<BrowserNetwork, JsValue> {
-        Self::start_onboarding(configuration, None, Startup::Create).await
+        Self::start_onboarding(configuration, Startup::Create).await
     }
 
     /// Full text/link/QR material is validated and its permitted contact
@@ -241,7 +166,7 @@ impl BrowserNetwork {
         invitation: String,
     ) -> Result<BrowserNetwork, JsValue> {
         let full = ClientInvitation::decode(invitation.as_bytes()).map_err(error)?;
-        Self::start_onboarding(configuration, None, Startup::Join(full)).await
+        Self::start_onboarding(configuration, Startup::Join(full)).await
     }
     pub async fn join_guest(
         configuration: String,
@@ -249,13 +174,13 @@ impl BrowserNetwork {
     ) -> Result<BrowserNetwork, JsValue> {
         let invitation =
             crate::service_policy::GuestInvitation::decode(invitation.as_bytes()).map_err(error)?;
-        Self::start_onboarding(configuration, None, Startup::Guest(invitation)).await
+        Self::start_onboarding(configuration, Startup::Guest(invitation)).await
     }
 
     /// Pre-network receiver. Possessing a node ID or route is insufficient:
     /// delivery must prove the private scanned capability on this exact TLS C.
     pub async fn pair(configuration: String) -> Result<BrowserNetwork, JsValue> {
-        Self::start_onboarding(configuration, None, Startup::Pairing).await
+        Self::start_onboarding(configuration, Startup::Pairing).await
     }
 
     /// Encrypted export does not confirm the user saved the recovery card.
@@ -570,57 +495,14 @@ impl BrowserNetwork {
             .as_ref()
             .and_then(|resources| resources.allowed_relays().ok())
             .unwrap_or_default();
-        let mqtt: Vec<_> = self
-            .mqtt
-            .iter()
-            .map(|(facility, _)| facility)
-            .filter(|facility| {
-                resources
-                    .as_ref()
-                    .is_some_and(|resources| resources.mqtt.contains(facility) && resources.allows_mqtt(facility))
-            })
-            .collect();
-        let irc: Vec<_> = self
-            .irc
-            .iter()
-            .map(|(entry, _)| &entry.facility)
-            .filter(|facility| {
-                resources.as_ref().is_some_and(|resources| {
-                    resources.allows_irc(facility) && resources
-                        .irc
-                        .iter()
-                        .any(|entry| &entry.facility == *facility)
-                })
-            })
-            .collect();
         address.addrs.retain(|address| match address {
             iroh_base::TransportAddr::Relay(relay) => relays.contains(relay),
             _ => true,
         });
-        address.addrs.extend(
-            self.endpoint
-                .custom_addrs()
-                .into_iter()
-                .filter(|address| {
-                    mqtt.iter().any(|facility| {
-                        facility.service_tag().is_ok_and(|tag| {
-                            crate::mqtt_datagram::route_from_addr(address, Some(tag)).is_ok()
-                        })
-                    }) || irc.iter().any(|facility| {
-                        facility.service_tag().is_ok_and(|tag| {
-                            crate::irc_datagram::route_from_addr(address, tag).is_ok()
-                        })
-                    })
-                })
-                .map(iroh_base::TransportAddr::Custom),
-        );
         (
             address,
             BootstrapContact {
                 relays: relays.iter().map(ToString::to_string).collect(),
-                mqtt: mqtt.into_iter().cloned().collect(),
-                irc: irc.into_iter().cloned().collect(),
-                native_signaling: Vec::new(),
             },
         )
     }

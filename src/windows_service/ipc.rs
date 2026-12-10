@@ -195,6 +195,21 @@ impl From<CliPrivilegeTier> for LocalApiAccessTier {
     }
 }
 
+pub(crate) struct AuthenticatedCompanion {
+    pub(crate) sid: String,
+    pub(crate) request_privilege:
+        Box<dyn Fn(Option<&str>) -> Result<CliPrivilegeTier, IpcError> + Send>,
+}
+
+impl AuthenticatedCompanion {
+    pub(crate) fn for_duplex(sid: impl Into<String>, tier: CliPrivilegeTier) -> Self {
+        Self {
+            sid: sid.into(),
+            request_privilege: Box::new(move |_| Ok(tier)),
+        }
+    }
+}
+
 /// Classifies kernel-derived token facts. `is_console_logon` requires the token
 /// to belong to the local interactive console logon, not just its session ID.
 pub fn classify_cli_privilege(
@@ -1727,7 +1742,9 @@ mod win_pipe {
     use std::{
         ffi::c_void,
         io,
-        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+        os::windows::io::{
+            AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle,
+        },
         time::{Duration, Instant},
     };
 
@@ -1767,8 +1784,8 @@ mod win_pipe {
     };
 
     use super::{
-        CliPrivilegeTier, IpcError, PipeRole, ValidatedPipeClient, check_pipe_client_session,
-        classify_cli_privilege,
+        AuthenticatedCompanion, CliPrivilegeTier, IpcError, PipeRole, ValidatedPipeClient,
+        check_pipe_client_session, classify_cli_privilege,
     };
     use crate::windows_service::supervisor::normalize_console_session;
 
@@ -1883,7 +1900,7 @@ mod win_pipe {
         check_pipe_client_session(role, client.pid, client.session_id, active_console_session)
     }
 
-    fn client_token(pipe: &NamedPipeServer) -> io::Result<OwnedHandle> {
+    fn client_token(pipe: BorrowedHandle<'_>) -> io::Result<OwnedHandle> {
         let mut token = HANDLE::default();
         // SAFETY: pipe owns a connected server handle. Only open a query handle to
         // the thread's client token while impersonating; never await or do service
@@ -1900,11 +1917,34 @@ mod win_pipe {
         }
     }
 
-    /// Reads the token of the client that wrote Hello; it never trusts Hello's identity.
+    /// Reads the token of the client that wrote Hello, and binds subsequent
+    /// request authentication to that console SID.
     pub(crate) fn authenticate_companion_sid(
         pipe: &NamedPipeServer,
         client: ValidatedPipeClient,
-    ) -> Result<String, IpcError> {
+    ) -> Result<AuthenticatedCompanion, IpcError> {
+        let sid = active_companion_token(pipe.as_handle(), client)?.1;
+        // Keep a query handle to the same server endpoint after the transport is split.
+        let pipe = pipe.as_handle().try_clone_to_owned()?;
+        let expected_sid = sid.clone();
+        Ok(AuthenticatedCompanion {
+            sid,
+            request_privilege: Box::new(move |operator_sid| {
+                let (handle, sid) = active_companion_token(pipe.as_handle(), client)?;
+                if sid != expected_sid {
+                    return Err(IpcError::UnauthorizedClient(
+                        "companion request token SID changed".into(),
+                    ));
+                }
+                classify_pipe_token(&handle, &sid, client.session_id, operator_sid)
+            }),
+        })
+    }
+
+    fn active_companion_token(
+        pipe: BorrowedHandle<'_>,
+        client: ValidatedPipeClient,
+    ) -> Result<(OwnedHandle, String), IpcError> {
         let handle = client_token(pipe)?;
         let token = HANDLE(handle.as_raw_handle());
         // SAFETY: TokenSessionId writes a u32.
@@ -1928,7 +1968,7 @@ mod win_pipe {
                 "not the active console user SID".into(),
             ));
         }
-        Ok(sid)
+        Ok((handle, sid))
     }
 
     fn token_has_group(token: HANDLE, group: WELL_KNOWN_SID_TYPE) -> io::Result<bool> {
@@ -2037,34 +2077,38 @@ mod win_pipe {
                 "client PID must be non-zero".to_owned(),
             ));
         }
-        let handle = client_token(pipe).map_err(|err| {
+        let handle = client_token(pipe.as_handle()).map_err(|err| {
             IpcError::UnauthorizedClient(format!("could not authenticate CLI pipe token: {err}"))
         })?;
         let token = HANDLE(handle.as_raw_handle());
         let sid = token_user_sid(token)?;
+        classify_pipe_token(&handle, &sid, client.session_id, operator_sid)
+    }
+
+    fn classify_pipe_token(
+        handle: &OwnedHandle,
+        sid: &str,
+        session_id: u32,
+        operator_sid: Option<&str>,
+    ) -> Result<CliPrivilegeTier, IpcError> {
+        let token = HANDLE(handle.as_raw_handle());
         let administrator = token_has_group(token, WinBuiltinAdministratorsSid)?;
         // SAFETY: this API takes no parameters and returns the live console session.
         let active = normalize_console_session(unsafe { WTSGetActiveConsoleSessionId() });
-        let candidate = classify_cli_privilege(
-            &sid,
-            administrator,
-            true,
-            client.session_id,
-            active,
-            operator_sid,
-        );
+        let candidate =
+            classify_cli_privilege(sid, administrator, true, session_id, active, operator_sid);
         if candidate != CliPrivilegeTier::AuthorizedOperator {
             return Ok(candidate);
         }
-        let is_console_logon = is_physical_console_logon(token, client.session_id)?;
+        let is_console_logon = is_physical_console_logon(token, session_id)?;
         // Re-read after the WTS lookup to avoid granting Operator if the console changed.
         // SAFETY: the session query takes no parameters.
         let live_console = normalize_console_session(unsafe { WTSGetActiveConsoleSessionId() });
         Ok(classify_cli_privilege(
-            &sid,
+            sid,
             administrator,
             is_console_logon,
-            client.session_id,
+            session_id,
             live_console,
             operator_sid,
         ))

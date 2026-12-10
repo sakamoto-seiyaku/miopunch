@@ -277,7 +277,7 @@ impl CoordinatorHook {
             .run_ref(async {
                 let mut failure = io::ErrorKind::NotConnected.into();
                 for target in recovery::contact_targets(&contact) {
-                    let end = recovery::contact_deadline(&target, deadline);
+                    let end = recovery::contact_deadline(deadline);
                     let context = AttemptContext::new(end, attempt.cancellation.child_token());
                     let _cancel = CancelRepair(context.cancellation.clone());
                     match self
@@ -711,7 +711,11 @@ impl MemberPathAdapter<iroh::endpoint::ControlHandle> for NativeControlAdapter {
             "controlClosed":connection_diagnostic::close_reason(control.close_reason().as_ref())})
         );
     }
-    #[cfg(all(feature = "rtc-probe", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        feature = "rtc-probe",
+        any(test, feature = "miopunch-test-hooks"),
+        not(target_arch = "wasm32")
+    ))]
     async fn after_actual_ready_input_fixture(
         &self,
         original: usize,

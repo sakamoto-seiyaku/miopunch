@@ -123,13 +123,10 @@ pub(super) async fn run(root: &Path, client: &NativeClient, role: &str, visitor:
             target,
             super::native_service_nat::lab_member_id(root, "consumer"),
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         let mut contact = client.invitation().await.unwrap().address().clone();
-        contact.addrs.retain(|address| {
-            matches!(address, iroh::TransportAddr::Custom(route)
-            if route.id() == miopunch_native_probe::mqtt_datagram::TRANSPORT_ID)
-        });
+        contact.addrs.retain(|address| address.is_ip());
         fs::write(root.join("contact"), serde_json::to_vec(&contact).unwrap()).unwrap();
         fs::write(
             root.join("target"),

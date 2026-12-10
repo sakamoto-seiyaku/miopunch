@@ -712,7 +712,7 @@ fn render_response(
                         .join(", "),
                 ]
             }),
-            "No services exposed.",
+            "No Serve targets configured.",
         ),
         LocalApiResponse::Forwards { entries } => table(
             out,

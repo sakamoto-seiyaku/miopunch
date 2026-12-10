@@ -606,7 +606,7 @@ pub(crate) struct MemberServices {
     pub(crate) web: Arc<crate::native_web::NativeWeb>,
     pub(crate) clipboard: Arc<crate::native_clipboard::NativeClipboard>,
     pub(crate) desktop_input: Arc<crate::native_desktop_input::NativeDesktopInput>,
-    pub(crate) desktop_stream: Arc<crate::desktop_stream_experiment::Provider>,
+    pub(crate) desktop_stream: Arc<crate::desktop_stream::Provider>,
     pub(crate) node: Arc<tokio::sync::Mutex<crate::native_network::NativeNetwork>>,
     pub(crate) policies: Arc<tokio::sync::Mutex<crate::native_services::NativeServices>>,
 }

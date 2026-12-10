@@ -17,7 +17,7 @@ mod windows {
     use iroh::EndpointAddr;
     use miopunch_native_probe::{
         client_host::HostLease,
-        desktop_stream_experiment::{Codec, WindowsMedia, recover_display_modes},
+        desktop_stream::{Codec, WindowsMedia, recover_display_modes},
         native_client::{ClientError, NativeClient},
     };
     use p2panda_core::VerifyingKey;

@@ -14,7 +14,6 @@ pub(super) struct PreparedNode {
 impl PreparedNode {
     pub(super) async fn load(
         configuration: String,
-        caller_override: Option<Duration>,
         startup: Startup,
     ) -> Result<Self, JsValue> {
         let input: ConfigurationInput = serde_json::from_str(&configuration).map_err(error)?;
@@ -101,17 +100,6 @@ impl PreparedNode {
         if let Some(disabled) = input.disabled {
             configuration.disabled = disabled;
         }
-        if let Some(mqtt) = input.mqtt {
-            configuration.mqtt = mqtt;
-            configuration.mqtt_replacement = true;
-        }
-        if let Some(irc) = input.irc {
-            configuration.irc = irc;
-            configuration.irc_replacement = true;
-        }
-        if let Some(routes) = input.contact_routes {
-            configuration.contact_routes = routes;
-        }
         if let Some(maintenance) = input.maintenance {
             configuration.maintenance = maintenance;
         }
@@ -119,12 +107,11 @@ impl PreparedNode {
             configuration.resource_permissions = permissions.clone();
         }
         let pairing_receiver = matches!(startup, Startup::Pairing);
-        let reopening_application =
-            if matches!(&startup, Startup::Existing) && caller_override.is_none() {
-                saved.admission_attempt()
-            } else {
-                None
-            };
+        let reopening_application = if matches!(&startup, Startup::Existing) {
+            saved.admission_attempt()
+        } else {
+            None
+        };
         match startup {
             Startup::Recovery(card, contact) => saved.prepare_device_recovery(card, contact)?,
             Startup::Restore(backup) => {
@@ -190,11 +177,8 @@ impl PreparedNode {
     pub(super) fn reopening_application(&self) -> Option<AdmissionAttempt> {
         self.reopening_application
     }
-    pub(super) fn migration_resources(
-        &mut self,
-        configuration: &Configuration,
-    ) -> Option<Configuration> {
-        self.saved.reopen_migration_resources(configuration)
+    pub(super) fn refresh_migration_resources(&mut self, configuration: &Configuration) {
+        self.saved.refresh_migration_resources(configuration);
     }
 
     pub(super) async fn commit(

@@ -1,6 +1,4 @@
 //! Native SDK admission through the constrained endpoint/control interfaces.
-#[path = "../support/relay_contact_broker.rs"]
-mod owned_broker;
 use iroh::{
     EndpointAddr,
     endpoint::{ControlConnection, RestrictedEndpoint},
@@ -125,12 +123,12 @@ async fn native_restricted_request_records_waiting_approval_without_business_acc
 #[derive(Clone, Copy)]
 enum MemberPath {
     Direct,
-    MqttUdp,
-    MqttRelay,
+    SignalingUdp,
+    SignalingRelay,
 }
 async fn approved_native_admission_story(path: MemberPath) {
-    let mqtt = !matches!(path, MemberPath::Direct);
-    let relay_only = matches!(path, MemberPath::MqttRelay);
+    let via_member = !matches!(path, MemberPath::Direct);
+    let relay_only = matches!(path, MemberPath::SignalingRelay);
     let dir = tempfile::tempdir().unwrap();
     let admin_path = dir.path().join("admin");
     let joining_path = dir.path().join("joining");
@@ -182,87 +180,60 @@ async fn approved_native_admission_story(path: MemberPath) {
     assert_eq!(admin.status().node_id, admin_id);
     assert_eq!(joining.status().node_id, joining_id);
     assert_eq!(joining.admission_stage(), AdmissionStage::Complete);
-    let relay = if relay_only {
-        let mut config = iroh_relay::server::ServerConfig::default();
-        config.relay = Some(iroh_relay::server::RelayConfig::new((
-            Ipv4Addr::LOCALHOST,
-            0,
-        )));
-        Some(iroh_relay::server::Server::spawn(config).await.unwrap())
+    let (relay, mut config) = if relay_only {
+        let (relay, _, config) = crate::common::spawn_local_relay_config(false).await;
+        (Some(relay), config)
     } else {
-        None
+        (
+            None,
+            crate::common::local_custom_resource_config(vec![], true),
+        )
     };
-    let relay_url = relay.as_ref().map(|server| server.http_url().unwrap());
-    let broker = if mqtt {
-        Some(owned_broker::Broker::new().await)
-    } else {
-        None
-    };
-    let mut carriers = Vec::new();
-    let (ae, je) = if let Some(broker) = &broker {
-        for node in [&admin, &joining] {
-            let mut config = node.resource_configuration().unwrap();
-            config.replacement = Some(vec![miopunch_native_probe::resources::Resource {
-                url: format!("mqtt://{}/", broker.address),
-                uses: [miopunch_native_probe::resources::ResourceUse::Signaling].into(),
-                limitation: "owned Native restricted MQTT fixture".into(),
-            }]);
-            if let Some(url) = &relay_url {
-                config.replacement.as_mut().unwrap().push(
-                    miopunch_native_probe::resources::Resource {
-                        url: url.to_string(),
-                        uses: [miopunch_native_probe::resources::ResourceUse::DataRelay].into(),
-                        limitation: "owned Native restricted actual Iroh relay fixture".into(),
-                    },
-                );
-                config.udp_direct_disabled = true;
-                config.tcp_direct_disabled = true;
-            }
-            node.save_resource_configuration(&config).unwrap();
-        }
-        let bind = || {
-            let carrier = Arc::new(miopunch_native_probe::mqtt_transport::MqttTransport::new(
-                broker.address,
-                Arc::default(),
-            ));
-            let builder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-                .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
-                .alpns(vec![
-                    miopunch_native_probe::connection_coordinator::MEMBER_ALPN.to_vec(),
-                ])
-                .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+    config.tcp_direct_disabled = true;
+    config.member_data_relay_disabled = true;
+    config
+        .disabled_uses
+        .remove(&miopunch_native_probe::resources::ResourceUse::Signaling);
+    for node in [&admin, &joining] {
+        node.save_resource_configuration(&config).unwrap();
+    }
+    let (ae, je, signaling) = if via_member {
+        let signaling = crate::common::MemberSignalingFixture::new().await;
+        let bind = |side: usize| {
+            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
                 .unwrap()
-                .add_custom_transport(carrier.clone());
-            let builder = if let Some(url) = &relay_url {
-                builder.relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::from_iter([
-                    url.clone()
-                ])))
-            } else {
-                builder
-            };
-            (builder, carrier)
+                .add_custom_transport(signaling.transports[side].clone())
         };
-        let (a, ac) = bind();
-        let (j, jc) = bind();
-        let (a, j) = tokio::join!(admin.bind_endpoint_with(a), joining.bind_endpoint_with(j));
+        let (a, j) = tokio::join!(
+            admin.bind_configured_endpoint_with(bind(1)),
+            joining.bind_configured_endpoint_with(bind(0)),
+        );
         let (a, j) = (a.unwrap(), j.unwrap());
-        let (ar, jr) = tokio::join!(ac.wait_ready(), jc.wait_ready());
-        ar.unwrap();
-        jr.unwrap();
-        carriers.extend([ac, jc]);
-        (a, j)
+        if relay_only {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(a.endpoint().online(), j.endpoint().online());
+            })
+            .await
+            .expect("both peers must register at the owned relay");
+        }
+        let leases = signaling.attach().await;
+        (
+            a.endpoint().clone(),
+            j.endpoint().clone(),
+            Some((signaling, leases)),
+        )
     } else {
         (
             admin.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap(),
             joining.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap(),
+            None,
         )
     };
-    let target = if mqtt {
+    let target = if let Some((signaling, _)) = &signaling {
         EndpointAddr::new(ae.id()).with_addrs([iroh::TransportAddr::Custom(
-            miopunch_native_probe::mqtt_transport::MqttTransport::address(
-                &carriers[0].route().unwrap(),
-            )
-            .unwrap(),
+            signaling.transports[1].address().unwrap(),
         )])
     } else {
         EndpointAddr::new(ae.id())
@@ -270,7 +241,7 @@ async fn approved_native_admission_story(path: MemberPath) {
     };
     let deadline = n0_future::time::Instant::now() + Duration::from_secs(5);
     let mut options = iroh::endpoint::ConnectOptions::new().with_caller_deadline(deadline);
-    if mqtt {
+    if via_member {
         options = options.with_bootstrap_route(target.addrs.iter().next().unwrap().clone());
     }
     let (a, b) = tokio::time::timeout(Duration::from_secs(6), async {
@@ -320,21 +291,8 @@ async fn approved_native_admission_story(path: MemberPath) {
     tokio::join!(je.close(), ae.close());
     drop((je, ae));
     tokio::join!(joining.close(), admin.close());
-    for carrier in carriers {
-        tokio::time::timeout(Duration::from_secs(2), carrier.wait_driver_closed())
-            .await
-            .unwrap()
-            .unwrap();
-    }
-    if let Some(broker) = broker {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while broker.active() != 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await
-            }
-        })
-        .await
-        .unwrap();
-        broker.close().await;
+    if let Some((signaling, leases)) = signaling {
+        signaling.close(leases).await;
     }
     if let Some(relay) = relay {
         relay.shutdown().await.unwrap();
@@ -349,13 +307,13 @@ async fn approved_native_admission_reopens_identity_and_releases_member_stream()
     approved_native_admission_story(MemberPath::Direct).await;
 }
 #[tokio::test]
-async fn restricted_native_mqtt_bootstrap_builds_udp_on_original_reopened_member() {
-    approved_native_admission_story(MemberPath::MqttUdp).await;
+async fn restricted_native_member_signaling_builds_udp_on_original_reopened_member() {
+    approved_native_admission_story(MemberPath::SignalingUdp).await;
 }
 
 #[tokio::test]
-async fn restricted_native_mqtt_bootstrap_qualifies_actual_relay_on_original_reopened_member() {
-    approved_native_admission_story(MemberPath::MqttRelay).await;
+async fn restricted_native_member_signaling_qualifies_actual_relay_on_original_reopened_member() {
+    approved_native_admission_story(MemberPath::SignalingRelay).await;
 }
 
 #[tokio::test]
@@ -688,128 +646,107 @@ async fn restricted_native_history_sync_saves_and_applies_records_before_acknowl
 
 #[tokio::test]
 async fn restricted_native_startup_recovers_from_a_previously_unknown_online_member() {
-    use miopunch_native_probe::{
-        network_recovery::RecoveryStatus,
-        resources::{Resource, ResourceUse},
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let creator_path = dir.path().join("startup-creator");
-    let a_path = dir.path().join("startup-a");
-    let c_path = dir.path().join("startup-c");
-    let mut creator = NativeNetwork::create(&creator_path).await.unwrap();
-    local_resources(&creator);
-    let a = precode_member(&mut creator, &a_path).await;
-    a.close().await;
-    let c = precode_member(&mut creator, &c_path).await;
-    let c_id = c.status().node_id;
-    creator.close().await;
-    let mut a = NativeNetwork::open(&a_path).await.unwrap();
-    assert!(!a.status().members.iter().any(|(id, _)| *id == c_id));
-    let broker = owned_broker::Broker::new().await;
-    for node in [&a, &c] {
-        let mut config = node.resource_configuration().unwrap();
-        config.replacement = Some(vec![Resource {
-            url: format!("mqtt://{}/", broker.address),
-            uses: [ResourceUse::Signaling, ResourceUse::Lookup].into(),
-            limitation: "owned Native restricted startup recovery fixture".into(),
-        }]);
-        node.save_resource_configuration(&config).unwrap();
-    }
-    let ce = c
-        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
-        .await
-        .unwrap();
-    let serving = async {
-        tokio::time::timeout(Duration::from_secs(12), async {
-            let control = Arc::new(
-                ce.endpoint()
-                    .accept()
-                    .await
-                    .ok_or("provider closed")?
-                    .accept_control()
-                    .map_err(|_| "accept control")?
-                    .await
-                    .map_err(|_| "authenticate control")?,
-            );
-            c.serve_network_recovery(&ce, &control)
-                .await
-                .map_err(|_| "serve actual recovery")
-        })
-        .await
-        .map_err(|_| "provider timeout")
-        .and_then(|result| result)
-    };
-    let (recovered, served) = tokio::join!(a.resume_network(Ipv4Addr::LOCALHOST), serving);
-    let recovered = recovered.unwrap();
-    let ready = matches!(&recovered.status,RecoveryStatus::Ready(outcome) if outcome.complete() && outcome.source==ce.endpoint().id());
-    recovered.resources.close().await;
-    ce.close().await;
-    tokio::join!(a.close(), c.close());
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while broker.active() != 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await
-        }
-    })
-    .await
-    .unwrap();
-    broker.close().await;
-    assert!(
-        ready,
-        "startup requires verified and saved history from the unknown online member"
-    );
-    assert!(served.is_ok(), "{served:?}");
-    let a = NativeNetwork::open(&a_path).await.unwrap();
-    assert!(a.status().members.iter().any(|(id, _)| *id == c_id));
-    a.close().await;
+    native_startup_recovery(false).await;
 }
 
 #[tokio::test]
 async fn restricted_native_maintenance_routes_bootstrap_history_as_control() {
+    native_startup_recovery(true).await;
+}
+
+async fn native_startup_recovery(maintained_provider: bool) {
+    use crate::common::{spawn_local_relay_config, wait_for_maintenance};
     use miopunch_native_probe::{
-        network_recovery::RecoveryStatus,
-        resources::{Resource, ResourceUse},
+        admission_gate::ProtocolScope, network_recovery::RECOVERY_REPLICA_ALPN,
     };
+
     let dir = tempfile::tempdir().unwrap();
-    let a_path = dir.path().join("maintained-a");
-    let mut creator = NativeNetwork::create(dir.path().join("maintained-creator"))
+    let a_path = dir.path().join("startup-a");
+    let mut creator = NativeNetwork::create(dir.path().join("startup-creator"))
         .await
         .unwrap();
     local_resources(&creator);
-    let a = precode_member(&mut creator, &a_path).await;
-    a.close().await;
-    let c = precode_member(&mut creator, &dir.path().join("maintained-c")).await;
+    precode_member(&mut creator, &a_path).await.close().await;
+    let c = precode_member(&mut creator, &dir.path().join("startup-c")).await;
     let c_id = c.status().node_id;
     creator.close().await;
-    let mut a = NativeNetwork::open(&a_path).await.unwrap();
+    let a = NativeNetwork::open(&a_path).await.unwrap();
     assert!(!a.status().members.iter().any(|(id, _)| *id == c_id));
-    let broker = owned_broker::Broker::new().await;
+
+    let (relay, url, config) = spawn_local_relay_config(true).await;
     for node in [&a, &c] {
-        let mut config = node.resource_configuration().unwrap();
-        config.replacement = Some(vec![Resource {
-            url: format!("mqtt://{}/", broker.address),
-            uses: [ResourceUse::Signaling, ResourceUse::Lookup].into(),
-            limitation: "owned Native maintenance control routing fixture".into(),
-        }]);
         node.save_resource_configuration(&config).unwrap();
     }
-    let maintained = c.maintain_network(Ipv4Addr::LOCALHOST).await.unwrap();
-    let recovered = a.resume_network(Ipv4Addr::LOCALHOST).await.unwrap();
-    let ready = matches!(&recovered.status,RecoveryStatus::Ready(outcome) if outcome.complete() && outcome.source==maintained.endpoint().id());
-    recovered.resources.close().await;
-    maintained.close().await;
+    let a = a
+        .maintain_network_with_endpoint(Ipv4Addr::LOCALHOST, |builder| builder, |router| router)
+        .await
+        .unwrap();
+    let url: iroh::RelayUrl = url.parse().unwrap();
+    let contact = |endpoint: &iroh::endpoint::RestrictedEndpoint| {
+        let udp = endpoint
+            .bound_sockets()
+            .into_iter()
+            .find(|addr| addr.is_ipv4() && addr.ip().is_loopback())
+            .expect("recovery provider has a loopback UDP socket");
+        EndpointAddr::new(endpoint.id())
+            .with_relay_url(url.clone())
+            .with_ip_addr(udp)
+    };
+    let wait = |source| {
+        wait_for_maintenance(&a, move |status| {
+            status
+                .last_sync
+                .as_ref()
+                .is_some_and(|sync| sync.complete() && sync.source == source)
+        })
+    };
+    if maintained_provider {
+        let c = c.maintain_network(Ipv4Addr::LOCALHOST).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), c.endpoint().online())
+            .await
+            .unwrap();
+        let source = c.endpoint().id();
+        a.offer_contact(contact(c.endpoint())).await.unwrap();
+        wait(source).await;
+        c.close().await;
+    } else {
+        let ce = c
+            .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        ce.endpoint()
+            .set_alpns(vec![RECOVERY_REPLICA_ALPN.to_vec()]);
+        tokio::time::timeout(Duration::from_secs(8), ce.endpoint().online())
+            .await
+            .unwrap();
+        let source = ce.endpoint().id();
+        a.offer_contact(contact(ce.endpoint())).await.unwrap();
+        let serve = async {
+            let incoming = ce
+                .endpoint()
+                .accept()
+                .await
+                .unwrap()
+                .accept_control()
+                .unwrap();
+            let control = Arc::new(incoming.await.unwrap());
+            assert!(
+                c.admission_gate()
+                    .allows(&control, ProtocolScope::Bootstrap)
+            );
+            assert!(!c.admission_gate().allows(&control, ProtocolScope::Member));
+            c.serve_network_recovery(&ce, &control).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(wait(source), serve)
+        })
+        .await
+        .unwrap();
+        ce.close().await;
+        c.close().await;
+    }
     a.close().await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while broker.active() != 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await
-        }
-    })
-    .await
-    .unwrap();
-    broker.close().await;
-    assert!(
-        ready,
-        "the public maintenance router must serve bootstrap history through the restricted control handler"
-    );
+    relay.shutdown().await.unwrap();
     let a = NativeNetwork::open(&a_path).await.unwrap();
     assert!(a.status().members.iter().any(|(id, _)| *id == c_id));
     a.close().await;

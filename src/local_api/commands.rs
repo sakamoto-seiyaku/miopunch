@@ -1,8 +1,12 @@
-use std::{collections::BTreeSet, net::SocketAddr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+};
 
 use iroh::{EndpointAddr, EndpointId, endpoint::UdpObservation};
 use n0_watcher::Watcher as _;
 use p2panda_core::{Hash, VerifyingKey};
+use sqlx::Row;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -20,15 +24,15 @@ use crate::{
 
 use super::*;
 
-const SERVICES: [(Service, &str); 8] = [
-    (Service::Files, "files"),
-    (Service::Clipboard, "clipboard"),
-    (Service::TcpForward, "tcp_forward"),
-    (Service::UdpForward, "udp_forward"),
-    (Service::Web, "web"),
-    (Service::Terminal, "terminal"),
-    (Service::DesktopInput, "desktop_input"),
-    (Service::DesktopStream, "desktop_stream"),
+const ACL_SERVICES: [(AclService, Service); 8] = [
+    (AclService::Files, Service::Files),
+    (AclService::Clipboard, Service::Clipboard),
+    (AclService::TcpForward, Service::TcpForward),
+    (AclService::UdpForward, Service::UdpForward),
+    (AclService::Web, Service::Web),
+    (AclService::Terminal, Service::Terminal),
+    (AclService::DesktopInput, Service::DesktopInput),
+    (AclService::DesktopStream, Service::DesktopStream),
 ];
 
 /// Netcheck reports evidence from the running endpoint rather than treating a
@@ -88,7 +92,7 @@ impl LocalApiServer {
         request_id: u64,
         events: Option<&mpsc::Sender<LocalApiEvent>>,
     ) -> ApiResult {
-        authorize(tier, request)?;
+        authorize(self.host_mode, tier, request)?;
         if let Some(hooks) = &self.host_hooks {
             match request {
                 Request::Init { .. }
@@ -149,7 +153,7 @@ impl LocalApiServer {
             Request::Status => return Ok(self.status(tier).await),
             Request::Netcheck => {
                 return Ok(Response::Netcheck {
-                    report: self.netcheck().await,
+                    report: self.netcheck(unix_diagnostics_only(self.host_mode, tier)).await,
                 });
             }
             Request::ExportRedactedLog { max_bytes } => {
@@ -231,7 +235,13 @@ impl LocalApiServer {
                         _ = active.cancel.cancelled() => return Err(error(Code::Cancelled, "the node stopped")),
                         ping = client.ping_member(endpoint(peer)?) => ping,
                     };
-                    let reply = MemberPingDto::from(&ping);
+                    let mut reply = MemberPingDto::from(&ping);
+                    if unix_diagnostics_only(self.host_mode, tier) {
+                        reply.session_id = None;
+                        if let Some(failure) = &mut reply.failure {
+                            failure.reason = "peer ping did not complete".to_owned();
+                        }
+                    }
                     if let Some(events) = events {
                         let _ = events.try_send(LocalApiEvent::PingReply {
                             request_id,
@@ -433,70 +443,34 @@ impl LocalApiServer {
                 for selector in allowed_peers {
                     allowed.insert(key(resolve_peer(&candidates, selector)?)?);
                 }
-                let mut whitelist = client.serve_whitelist();
-                let id = serve_id(protocol, target);
-                let mut rule = ServeRule::new(
-                    id,
-                    label.clone().unwrap_or_else(|| target.to_string()),
-                    target,
-                    protocol,
-                );
-                rule.enabled = true;
-                rule.allowed_peers = allowed;
-                whitelist.add(rule).map_err(|err| match err {
-                    crate::forwarding::ServeRuleError::DuplicateRule => {
-                        error(Code::Conflict, "serve target already exists")
-                    }
-                    _ => invalid("invalid serve target or whitelist is full"),
-                })?;
-                client
-                    .set_serve_whitelist(whitelist)
-                    .await
-                    .map_err(failed("could not add the serve target"))?;
+                add_serve_rule(client, protocol, target, label.as_deref(), allowed).await?;
                 Ok(Response::Ok)
             }
             Request::ServeRemove { target } => {
                 let _update = Exclusive::begin(&self.serve_update)?;
-                let (protocol, target) = parse_serve_target(target)?;
-                let rules = client.serve_whitelist();
-                let id = rules
-                    .rules()
-                    .iter()
-                    .find(|rule| rule.target == target && rule.protocol == protocol)
-                    .map(|rule| rule.id.clone());
-                let Some(id) = id else {
-                    return Err(error(Code::NotFound, "serve target is not registered"));
-                };
-                let mut next = rules;
-                next.remove(&id)
-                    .ok_or_else(|| error(Code::NotFound, "serve target is not registered"))?;
-                client
-                    .set_serve_whitelist(next)
-                    .await
-                    .map_err(failed("could not remove the serve target"))?;
+                let target = parse_serve_target(target)?;
+                edit_serve_rules(client, "could not remove the serve target", |rules| {
+                    let id = rules
+                        .rules()
+                        .iter()
+                        .find(|rule| (rule.protocol, rule.target) == target)
+                        .map(|rule| rule.id.clone())
+                        .ok_or_else(|| error(Code::NotFound, "serve target is not registered"))?;
+                    remove_serve_rule_from(rules, &id)
+                })
+                .await?;
                 Ok(Response::Ok)
             }
-            Request::ForwardList => {
-                let status = client.forwarding_status();
-                let entries = status["listeners"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|listener| listener["running"] == true)
-                    .map(|entry| forward_entry(entry, None))
-                    .collect::<ApiResult<Vec<_>>>()?;
-                Ok(Response::Forwards { entries })
-            }
+            Request::ForwardList => Ok(Response::Forwards {
+                entries: list_forwards(client)?,
+            }),
             Request::ForwardAddBg { .. } => {
                 let (response, mut rollback) = self.prepare_background_forward(request).await?;
                 rollback.disarm();
                 Ok(response)
             }
             Request::ForwardRemove { id } => {
-                client
-                    .stop_forwarding(id)
-                    .await
-                    .map_err(|_| error(Code::NotFound, "forward is not active"))?;
+                stop_host_forward(client, id).await?;
                 Ok(Response::Ok)
             }
             Request::FilesList => Ok(Response::Files {
@@ -585,89 +559,18 @@ impl LocalApiServer {
         };
         let active = self.active().await?;
         let peer = resolve(&active.client, peer).await?;
-        let (bind, target, protocol) = forward_args(bind_addr, target, protocol)?;
-        let result = start_forward(&active.client, peer, bind, target, protocol).await?;
-        let rollback = streams::NativeStream::forward(active.client, native_id(&result)?);
-        Ok((
-            Response::ForwardAdded {
-                entry: forward_entry(&result, Some(peer))?,
-            },
-            rollback,
-        ))
+        let (entry, rollback) =
+            prepare_host_forward(active.client, peer, bind_addr, target, protocol).await?;
+        Ok((Response::ForwardAdded { entry }, rollback))
     }
 
-    async fn netcheck(&self) -> LocalApiNetcheckDto {
-        let (config, observation) = match self.active().await {
-            Ok(active) => {
-                let runtime = active.client.runtime();
-                let config = runtime.node.lock().await.resource_configuration().ok();
-                let observation = runtime.resources.endpoint().udp_observation().get();
-                (config, Some(observation))
-            }
-            Err(_) => (None, None),
-        };
-        let report = netcheck::run_netcheck(NetcheckConfig {
-            relay_urls: config
-                .and_then(|config| {
-                    config
-                        .relay_map(crate::resources::ResourceUse::DataRelay)
-                        .ok()
-                })
-                .map(|relays| {
-                    relays
-                        .urls::<Vec<_>>()
-                        .into_iter()
-                        .map(|url| url.to_string())
-                        .collect()
-                })
-                .unwrap_or_default(),
-            probe: Arc::new(HostProbe(observation)),
-            ..Default::default()
-        })
-        .await;
-        fn endpoint_dto(value: ObservedEndpoint) -> LocalApiObservedEndpointDto {
-            LocalApiObservedEndpointDto {
-                address: value.address,
-                mapping_varies_by_dest_ip: value.mapping_varies_by_dest_ip,
-            }
-        }
-        LocalApiNetcheckDto {
-            captured_at_unix_ms: report.captured_at_unix_ms,
-            udp_available: report.udp_available,
-            local_ipv4: report.local_ipv4,
-            local_ipv6: report.local_ipv6,
-            ipv4: report.ipv4.map(endpoint_dto),
-            ipv6: report.ipv6.map(endpoint_dto),
-            mapping_varies_by_dest_ip: report.mapping_varies_by_dest_ip,
-            hairpinning: report.hairpinning,
-            upnp: report.port_mapping.upnp,
-            nat_pmp: report.port_mapping.nat_pmp,
-            pcp: report.port_mapping.pcp,
-            preferred_relay: report.preferred_relay,
-            relays: report
-                .relays
-                .into_iter()
-                .map(|relay| LocalApiRelayLatencyDto {
-                    name: relay.name,
-                    url: relay.url,
-                    rtt_ms: relay.rtt_ms,
-                    reachable: relay.reachable,
-                    preferred: relay.preferred,
-                })
-                .collect(),
-            captive_portal_suspected: report.captive_portal_suspected,
-            summary_zh: report.summary_zh,
-            summary_code: match report.summary_code {
-                NetcheckSummaryCode::DirectReady => LocalApiNetcheckSummary::DirectReady,
-                NetcheckSummaryCode::SymmetricNatRelayFallback => {
-                    LocalApiNetcheckSummary::SymmetricNatRelayFallback
-                }
-                NetcheckSummaryCode::RelayOnly => LocalApiNetcheckSummary::RelayOnly,
-                NetcheckSummaryCode::UdpRestricted => LocalApiNetcheckSummary::UdpRestricted,
-                NetcheckSummaryCode::Offline => LocalApiNetcheckSummary::Offline,
-            },
-            diagnostics_redacted: report.diagnostics_redacted,
-        }
+    async fn netcheck(&self, redact_addresses: bool) -> LocalApiNetcheckDto {
+        let active = self.active().await.ok();
+        build_host_netcheck(
+            active.as_ref().map(|active| active.client.as_ref()),
+            redact_addresses,
+        )
+        .await
     }
 
     async fn diagnostic_log(&self, max_bytes: Option<usize>) -> Response {
@@ -688,6 +591,107 @@ impl LocalApiServer {
         Response::RedactedLog {
             text: lines.into_iter().rev().map(String::as_str).collect(),
         }
+    }
+}
+
+/// Capture host endpoint evidence and return the masked companion report.
+pub async fn run_host_netcheck(client: Option<&NativeClient>) -> NetcheckReport {
+    build_host_netcheck(client, true).await
+}
+
+async fn build_host_netcheck(
+    client: Option<&NativeClient>,
+    redact_addresses: bool,
+) -> NetcheckReport {
+    let (config, observation) = match client {
+        Some(client) => {
+            let runtime = client.runtime();
+            let config = runtime.node.lock().await.resource_configuration().ok();
+            let observation = runtime.resources.endpoint().udp_observation().get();
+            (config, Some(observation))
+        }
+        None => (None, None),
+    };
+    let report = netcheck::run_netcheck(NetcheckConfig {
+        relay_urls: config
+            .and_then(|config| {
+                config
+                    .relay_map(crate::resources::ResourceUse::DataRelay)
+                    .ok()
+            })
+            .map(|relays| {
+                relays
+                    .urls::<Vec<_>>()
+                    .into_iter()
+                    .map(|url| url.to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        probe: Arc::new(HostProbe(observation)),
+        ..Default::default()
+    })
+    .await;
+    fn endpoint_dto(
+        mut value: ObservedEndpoint,
+        redact_addresses: bool,
+    ) -> LocalApiObservedEndpointDto {
+        if redact_addresses {
+            value.address = match value.address.ip() {
+                std::net::IpAddr::V4(ip) => {
+                    let [a, b, _, _] = ip.octets();
+                    SocketAddr::from(([a, b, 0, 0], 0))
+                }
+                std::net::IpAddr::V6(ip) => {
+                    let [a, b, c, _, _, _, _, _] = ip.segments();
+                    SocketAddr::from(([a, b, c, 0, 0, 0, 0, 0], 0))
+                }
+            };
+        }
+        LocalApiObservedEndpointDto {
+            address: value.address,
+            mapping_varies_by_dest_ip: value.mapping_varies_by_dest_ip,
+        }
+    }
+    LocalApiNetcheckDto {
+        captured_at_unix_ms: report.captured_at_unix_ms,
+        udp_available: report.udp_available,
+        local_ipv4: report.local_ipv4,
+        local_ipv6: report.local_ipv6,
+        ipv4: report
+            .ipv4
+            .map(|value| endpoint_dto(value, redact_addresses)),
+        ipv6: report
+            .ipv6
+            .map(|value| endpoint_dto(value, redact_addresses)),
+        mapping_varies_by_dest_ip: report.mapping_varies_by_dest_ip,
+        hairpinning: report.hairpinning,
+        upnp: report.port_mapping.upnp,
+        nat_pmp: report.port_mapping.nat_pmp,
+        pcp: report.port_mapping.pcp,
+        preferred_relay: report.preferred_relay,
+        relays: report
+            .relays
+            .into_iter()
+            .map(|relay| LocalApiRelayLatencyDto {
+                name: relay.name,
+                url: relay.url,
+                rtt_ms: relay.rtt_ms,
+                reachable: relay.reachable,
+                preferred: relay.preferred,
+            })
+            .collect(),
+        captive_portal_suspected: report.captive_portal_suspected,
+        summary_zh: report.summary_zh,
+        summary_code: match report.summary_code {
+            NetcheckSummaryCode::DirectReady => LocalApiNetcheckSummary::DirectReady,
+            NetcheckSummaryCode::SymmetricNatRelayFallback => {
+                LocalApiNetcheckSummary::SymmetricNatRelayFallback
+            }
+            NetcheckSummaryCode::RelayOnly => LocalApiNetcheckSummary::RelayOnly,
+            NetcheckSummaryCode::UdpRestricted => LocalApiNetcheckSummary::UdpRestricted,
+            NetcheckSummaryCode::Offline => LocalApiNetcheckSummary::Offline,
+        },
+        diagnostics_redacted: report.diagnostics_redacted,
     }
 }
 
@@ -815,30 +819,38 @@ pub(super) fn resolve_peer(peers: &[LocalApiPeerDto], selector: &str) -> ApiResu
 }
 
 fn service_name(service: Service) -> &'static str {
-    SERVICES
-        .iter()
-        .find(|(kind, _)| *kind == service)
-        .expect("all native service names")
-        .1
+    acl_service(service).as_str()
 }
 
 fn parse_service(name: &str) -> ApiResult<Service> {
-    SERVICES
-        .iter()
-        .find_map(|&(service, wire)| (name == wire).then_some(service))
+    ACL_SERVICES
+        .into_iter()
+        .find_map(|(wire, service)| (name == wire.as_str()).then_some(service))
         .ok_or_else(|| invalid("unknown service"))
 }
 
 pub(super) async fn active_services(client: &NativeClient) -> Vec<String> {
-    local_service_switches(client)
+    local_service_states(client)
         .await
         .into_iter()
-        .filter(|(_, enabled)| *enabled)
-        .map(|(service, _)| service.to_owned())
+        .filter(|state| state.active)
+        .map(|state| service_name(state.service).to_owned())
         .collect()
 }
 
-async fn local_service_switches(client: &NativeClient) -> Vec<(String, bool)> {
+struct LocalServiceState {
+    service: Service,
+    active: bool,
+    switch_on: bool,
+}
+
+fn service_switch_on(row: &serde_json::Value) -> bool {
+    row["master_enabled"]
+        .as_bool()
+        .unwrap_or(row["enabled"] == true)
+}
+
+async fn local_service_states(client: &NativeClient) -> Vec<LocalServiceState> {
     let Ok(status) = client.service_status().await else {
         return Vec::new();
     };
@@ -848,43 +860,41 @@ async fn local_service_switches(client: &NativeClient) -> Vec<(String, bool)> {
         .flatten()
         .filter_map(|row| {
             let service = parse_service(row["service"].as_str()?).ok()?;
-            Some((service_name(service).to_owned(), row["enabled"].as_bool()?))
+            Some(LocalServiceState {
+                service,
+                active: row["enabled"].as_bool()?,
+                switch_on: service_switch_on(row),
+            })
         })
         .collect();
-    switches.push((
-        "desktop_stream".to_owned(),
-        client.desktop_stream_status().enabled,
-    ));
+    let enabled = client.desktop_stream_status().enabled;
+    switches.push(LocalServiceState {
+        service: Service::DesktopStream,
+        active: enabled,
+        switch_on: enabled,
+    });
     switches
 }
 
 async fn acl_get(client: &NativeClient) -> ApiResult {
-    let switches = local_service_switches(client).await;
+    let switches = local_service_states(client).await;
     let runtime = client.runtime();
     let node = runtime.node.lock().await;
     let services = runtime.services.lock().await;
     let access = services
         .access_shared(&node)
         .map_err(failed("could not read the service ACL"))?;
-    let services = SERVICES
+    let services = ACL_SERVICES
         .into_iter()
-        .map(|(service, name)| {
+        .map(|(wire, service)| {
+            let name = wire.as_str();
             let rule = access.ledger.rule(access.local, service).rule;
-            let peer_rules = rule
-                .allowed
-                .into_iter()
-                .map(|peer| (NodeId::from_bytes(*peer.as_bytes()), true))
-                .chain(
-                    rule.denied
-                        .into_iter()
-                        .map(|peer| (NodeId::from_bytes(*peer.as_bytes()), false)),
-                )
-                .collect();
+            let peer_rules = local_peer_rules(rule);
             LocalApiServiceAclDto {
                 service: name.to_owned(),
                 enabled: switches
                     .iter()
-                    .any(|(service, enabled)| service == name && *enabled),
+                    .any(|state| state.service == service && state.switch_on),
                 peer_rules,
             }
         })
@@ -928,10 +938,23 @@ async fn set_service(
     enabled: bool,
     data_dir: &Path,
 ) -> ApiResult {
-    let switches = local_service_switches(client).await;
+    let protocol = match service {
+        Service::TcpForward => Some(Protocol::Tcp),
+        Service::UdpForward => Some(Protocol::Udp),
+        _ => None,
+    };
+    if let Some(protocol) = protocol {
+        client
+            .set_forwarding_master(protocol, enabled)
+            .await
+            .map_err(failed("could not change the forwarding service"))?;
+        return Ok(Response::Ok);
+    }
+
+    let switches = local_service_states(client).await;
     if switches
         .iter()
-        .any(|(name, current)| name == service_name(service) && enabled == *current)
+        .any(|state| state.service == service && enabled == state.switch_on)
     {
         return Ok(Response::Ok);
     }
@@ -983,31 +1006,6 @@ async fn set_service(
             .set_desktop_stream_host_enabled(false, None)
             .await
             .map_err(failed("could not disable desktop sharing"))?,
-        (Service::TcpForward | Service::UdpForward, _) => {
-            let protocol = if service == Service::TcpForward {
-                ServeProtocol::Tcp
-            } else {
-                ServeProtocol::Udp
-            };
-            let mut list = client.serve_whitelist();
-            let ids: Vec<_> = list
-                .rules()
-                .iter()
-                .filter(|rule| rule.protocol == protocol)
-                .map(|rule| rule.id.clone())
-                .collect();
-            if enabled && ids.is_empty() {
-                return Err(invalid("add a serve target before enabling forwarding"));
-            }
-            for id in ids {
-                list.set_enabled(&id, enabled)
-                    .map_err(|_| invalid("invalid serve target"))?;
-            }
-            client
-                .set_serve_whitelist(list)
-                .await
-                .map_err(failed("could not change the forwarding service"))?;
-        }
         _ => {
             return Err(error(
                 Code::Unsupported,
@@ -1016,6 +1014,669 @@ async fn set_service(
         }
     }
     Ok(Response::Ok)
+}
+
+fn acl_service(service: Service) -> AclService {
+    ACL_SERVICES
+        .iter()
+        .find(|(_, native)| *native == service)
+        .unwrap()
+        .0
+}
+
+fn native_service(service: AclService) -> Service {
+    ACL_SERVICES
+        .iter()
+        .find(|(wire, _)| *wire == service)
+        .unwrap()
+        .1
+}
+
+pub(super) async fn set_host_service_enabled(
+    client: &NativeClient,
+    service: AclService,
+    enabled: bool,
+    data_dir: &Path,
+) -> ApiResult<()> {
+    set_service(client, native_service(service), enabled, data_dir).await?;
+    Ok(())
+}
+
+pub(super) async fn set_host_service_peer_rule(
+    client: &NativeClient,
+    service: AclService,
+    peer: NodeId,
+    allowed: bool,
+) -> ApiResult<()> {
+    set_peer_rule(client, key(peer)?, native_service(service), allowed).await?;
+    Ok(())
+}
+
+async fn host_access(client: &NativeClient) -> ApiResult<Arc<service_policy::ServiceAccess>> {
+    let runtime = client.runtime();
+    runtime
+        .require_ready()
+        .map_err(failed("the node is not ready"))?;
+    let node = runtime.node.lock().await;
+    runtime
+        .services
+        .lock()
+        .await
+        .access_shared(&node)
+        .map_err(failed("could not read service policy"))
+}
+
+fn local_peer_rules(rule: service_policy::ServiceRule) -> BTreeMap<NodeId, bool> {
+    rule.allowed
+        .into_iter()
+        .map(|peer| (NodeId::from_bytes(*peer.as_bytes()), true))
+        .chain(
+            rule.denied
+                .into_iter()
+                .map(|peer| (NodeId::from_bytes(*peer.as_bytes()), false)),
+        )
+        .collect()
+}
+
+async fn local_acl(
+    client: &NativeClient,
+    access: &service_policy::ServiceAccess,
+    clipboard_attached: bool,
+    stream_supported: bool,
+) -> ApiResult<LocalAclSnapshot> {
+    let status = client
+        .service_status()
+        .await
+        .map_err(failed("could not read service status"))?;
+    let rows = status["services"]
+        .as_array()
+        .ok_or_else(|| error(Code::Internal, "invalid service status"))?;
+    let services = ACL_SERVICES
+        .into_iter()
+        .map(|(service, native)| {
+            let row = rows
+                .iter()
+                .find(|row| row["service"] == service_name(native));
+            let (supported, enabled) = match service {
+                AclService::Files => (
+                    row.is_some_and(|row| row["capable"] == true),
+                    client.runtime().files.configured_enabled(),
+                ),
+                AclService::DesktopStream => {
+                    (stream_supported, client.desktop_stream_status().enabled)
+                }
+                _ => (
+                    row.is_some_and(|row| row["capable"] == true)
+                        && (service != AclService::Clipboard || clipboard_attached),
+                    row.is_some_and(service_switch_on),
+                ),
+            };
+            AclServiceSummary {
+                service,
+                supported,
+                enabled,
+                peer_rules: local_peer_rules(access.ledger.rule(access.local, native).rule),
+            }
+        })
+        .collect();
+    Ok(LocalAclSnapshot {
+        provider: NodeId::from_bytes(*access.local.as_bytes()),
+        services,
+    })
+}
+
+fn remote_acl(access: &service_policy::ServiceAccess) -> RemoteAclSnapshot {
+    let policies = access.ledger.policies();
+    let declarations = access.ledger.declarations();
+    let pairs: BTreeSet<_> = policies
+        .iter()
+        .map(|p| (p.provider, p.service))
+        .chain(declarations.iter().map(|d| (d.provider, d.service)))
+        .filter(|(provider, _)| *provider != access.local && access.member(*provider))
+        .collect();
+    let services = pairs
+        .into_iter()
+        .map(|(provider, service)| {
+            let declaration = declarations
+                .iter()
+                .find(|d| d.provider == provider && d.service == service);
+            let policy = access.ledger.rule(provider, service);
+            RemoteAclServiceSummary {
+                provider: NodeId::from_bytes(*provider.as_bytes()),
+                service: acl_service(service),
+                supported: declaration.map(|d| d.capable),
+                enabled: declaration.map(|d| d.enabled),
+                allowed: policy.rule.allows_member(access.local),
+                saved_revision: policy
+                    .revision
+                    .map(|id| DigestId::from_bytes(*id.as_bytes())),
+            }
+        })
+        .collect();
+    RemoteAclSnapshot {
+        subject: NodeId::from_bytes(*access.local.as_bytes()),
+        services,
+    }
+}
+
+pub(super) async fn query_remote_acl(client: &NativeClient) -> ApiResult<RemoteAclSnapshot> {
+    Ok(remote_acl(&*host_access(client).await?))
+}
+
+pub(super) async fn set_host_remote_policy(
+    client: &NativeClient,
+    provider: &str,
+    scope: &str,
+    allowed: bool,
+) -> ApiResult<()> {
+    let provider = key(provider
+        .parse()
+        .map_err(|_| invalid("invalid provider ID"))?)?;
+    let service = parse_service(scope)?;
+    let access = host_access(client).await?;
+    if provider == access.local || !access.member(provider) {
+        return Err(invalid("provider must be a remote member"));
+    }
+    let current = access.ledger.rule(provider, service);
+    let mut rule = current.rule;
+    if allowed {
+        rule.denied.remove(&access.local);
+        rule.allowed.insert(access.local);
+    } else {
+        rule.allowed.remove(&access.local);
+        rule.denied.insert(access.local);
+    }
+    client
+        .set_service_rule(provider, service, current.revision, rule)
+        .await
+        .map_err(failed("could not save the remote provider policy"))?;
+    Ok(())
+}
+
+static SERVE_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn edit_serve_rules(
+    client: &NativeClient,
+    failure: &'static str,
+    edit: impl FnOnce(&mut ServeWhitelist) -> ApiResult<()> + Send,
+) -> ApiResult<()> {
+    let _edit = SERVE_EDIT.lock().await;
+    let mut rules = client.serve_whitelist();
+    edit(&mut rules)?;
+    client
+        .set_serve_whitelist(rules)
+        .await
+        .map_err(failed(failure))?;
+    Ok(())
+}
+
+async fn add_serve_rule(
+    client: &NativeClient,
+    protocol: ServeProtocol,
+    target: SocketAddr,
+    label: Option<&str>,
+    allowed: BTreeSet<VerifyingKey>,
+) -> ApiResult<()> {
+    let mut rule = ServeRule::new(
+        serve_id(protocol, target),
+        label
+            .map(str::to_owned)
+            .unwrap_or_else(|| target.to_string()),
+        target,
+        protocol,
+    );
+    rule.enabled = true;
+    rule.allowed_peers = allowed;
+    edit_serve_rules(client, "could not add the serve target", move |rules| {
+        rules.add(rule).map_err(|err| match err {
+            crate::forwarding::ServeRuleError::DuplicateRule => {
+                error(Code::Conflict, "serve target already exists")
+            }
+            _ => invalid("invalid serve target or whitelist is full"),
+        })
+    })
+    .await
+}
+
+pub(super) async fn add_host_serve_rule(
+    client: &NativeClient,
+    target: &str,
+    label: Option<&str>,
+    allowed_peers: &[NodeId],
+) -> ApiResult<()> {
+    let (protocol, address) = parse_serve_target(target)?;
+    let candidates = peers(client).await;
+    let allowed = allowed_peers
+        .iter()
+        .map(|id| {
+            if candidates.iter().any(|peer| peer.node_id == *id) {
+                key(*id)
+            } else {
+                Err(error(Code::PeerNotFound, "peer is not a remote member"))
+            }
+        })
+        .collect::<ApiResult<BTreeSet<_>>>()?;
+    add_serve_rule(client, protocol, address, label, allowed).await
+}
+
+pub(super) async fn set_host_serve_rule_enabled(
+    client: &NativeClient,
+    id: &str,
+    enabled: bool,
+) -> ApiResult<()> {
+    edit_serve_rules(client, "could not change the serve target", |rules| {
+        rules
+            .set_enabled(id, enabled)
+            .map_err(|_| error(Code::NotFound, "serve target is not registered"))
+    })
+    .await
+}
+
+fn remove_serve_rule_from(rules: &mut ServeWhitelist, id: &str) -> ApiResult<()> {
+    rules
+        .remove(id)
+        .ok_or_else(|| error(Code::NotFound, "serve target is not registered"))?;
+    Ok(())
+}
+
+pub(super) async fn remove_host_serve_rule(client: &NativeClient, id: &str) -> ApiResult<()> {
+    edit_serve_rules(client, "could not remove the serve target", |rules| {
+        remove_serve_rule_from(rules, id)
+    })
+    .await
+}
+
+fn list_serve_rules(client: &NativeClient) -> Vec<ServeRuleSummary> {
+    client
+        .serve_whitelist()
+        .rules()
+        .iter()
+        .map(|rule| ServeRuleSummary {
+            id: rule.id.clone(),
+            name: rule.name.clone(),
+            target: rule.target,
+            protocol: match rule.protocol {
+                ServeProtocol::Tcp => ServeRuleProtocol::Tcp,
+                ServeProtocol::Udp => ServeRuleProtocol::Udp,
+                ServeProtocol::WebTcp => ServeRuleProtocol::WebTcp,
+            },
+            enabled: rule.enabled,
+            allowed_peers: rule
+                .allowed_peers
+                .iter()
+                .map(|peer| NodeId::from_bytes(*peer.as_bytes()))
+                .collect(),
+        })
+        .collect()
+}
+
+fn list_forwards(client: &NativeClient) -> ApiResult<Vec<ForwardRuleSummary>> {
+    let status = client.forwarding_status();
+    status["listeners"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|listener| listener["running"] == true)
+        .map(|entry| forward_entry(entry, None))
+        .collect()
+}
+
+async fn prepare_host_forward(
+    client: Arc<NativeClient>,
+    peer: NodeId,
+    bind: &str,
+    target: &str,
+    protocol: &str,
+) -> ApiResult<(ForwardRuleSummary, streams::NativeStream)> {
+    let (bind, target, protocol) = forward_args(bind, target, protocol)?;
+    let result = start_forward(&client, peer, bind, target, protocol).await?;
+    let rollback = streams::NativeStream::forward(client, native_id(&result)?);
+    Ok((forward_entry(&result, Some(peer))?, rollback))
+}
+
+pub(super) async fn start_host_forward(
+    client: Arc<NativeClient>,
+    peer: NodeId,
+    bind: &str,
+    target: &str,
+    protocol: ForwardProtocol,
+) -> ApiResult<ForwardRuleSummary> {
+    let (entry, mut rollback) =
+        prepare_host_forward(client, peer, bind, target, protocol.as_str()).await?;
+    rollback.disarm();
+    Ok(entry)
+}
+
+pub(super) async fn stop_host_forward(client: &NativeClient, id: &str) -> ApiResult<()> {
+    client
+        .stop_forwarding(id)
+        .await
+        .map_err(|_| error(Code::NotFound, "forward is not active"))?;
+    Ok(())
+}
+
+pub async fn read_host_features(
+    client: &NativeClient,
+    node_dir: &Path,
+    clipboard_attached: bool,
+    stream_supported: bool,
+) -> HostFeaturesSnapshot {
+    let access = host_access(client).await.ok();
+    let (local_acl, remote_acl, guests) = if let Some(access) = &access {
+        (
+            local_acl(client, access, clipboard_attached, stream_supported)
+                .await
+                .ok(),
+            Some(remote_acl(access)),
+            guest_inventory(access, node_dir).await.ok(),
+        )
+    } else {
+        (None, None, None)
+    };
+    HostFeaturesSnapshot {
+        local_acl,
+        remote_acl,
+        serve_rules: list_serve_rules(client),
+        forward_rules: list_forwards(client).ok(),
+        precodes: list_precodes(client).await.ok(),
+        guests,
+    }
+}
+
+fn precode_id(token: &[u8]) -> DigestId {
+    // The durable local ledger stores a random bearer token. Only this
+    // one-way identifier leaves the ledger, even for CLI-issued precodes.
+    DigestId::from_bytes(*Hash::digest(token).as_bytes())
+}
+
+fn precode_note_path(node_dir: &Path, id: DigestId) -> PathBuf {
+    node_dir.join(format!("precode-note-{id}.txt"))
+}
+
+async fn read_note(path: PathBuf) -> ApiResult<Option<String>> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(error(Code::Internal, "could not read the inventory note")),
+    }
+}
+
+async fn write_note(path: PathBuf, note: String) -> ApiResult<()> {
+    tokio::task::spawn_blocking(move || {
+        crate::native_files::write_private_new_atomic(&path, note.as_bytes())
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or_else(|| error(Code::Internal, "could not save the inventory note"))
+}
+
+pub(super) async fn create_host_precode(
+    client: &NativeClient,
+    note: Option<String>,
+    ttl_secs: u64,
+    max_uses: u32,
+) -> ApiResult<UserControlResponse> {
+    if max_uses == 0 {
+        return Err(invalid("precode uses must be nonzero"));
+    }
+    let note = note
+        .as_deref()
+        .map(str::trim)
+        .filter(|note| !note.is_empty());
+    if note.is_some_and(|note| note.len() > 256 || note.chars().any(char::is_control)) {
+        return Err(invalid(
+            "precode note must be at most 256 bytes without control characters",
+        ));
+    }
+    let invitation = client
+        .issue_precode(expiry(ttl_secs)?, Some(u64::from(max_uses)))
+        .await
+        .map_err(failed("could not issue the precode"))?;
+    let token = invitation.precode_bytes().ok().flatten().ok_or_else(|| {
+        error(
+            Code::Internal,
+            "issued invitation does not contain a precode",
+        )
+    })?;
+    let id = precode_id(&token[96..]);
+    if let Some(note) = note {
+        let directory = client.runtime().node.lock().await.directory.clone();
+        if let Err(failure) = write_note(precode_note_path(&directory, id), note.to_owned()).await {
+            client.revoke_precode(&invitation).await.map_err(failed(
+                "could not revoke the precode after a note save failure",
+            ))?;
+            return Err(failure);
+        }
+    }
+    Ok(UserControlResponse::PrecodeCreated {
+        id,
+        invitation_text: secret_invitation(&invitation)?,
+    })
+}
+
+pub(super) async fn revoke_host_precode(client: &NativeClient, id: DigestId) -> ApiResult<()> {
+    let runtime = client.runtime();
+    runtime
+        .require_ready()
+        .map_err(failed("the node is not ready"))?;
+    let node = runtime.node.lock().await;
+    let tokens = sqlx::query_scalar::<_, Vec<u8>>("SELECT token FROM precodes")
+        .fetch_all(&node.store.pool)
+        .await
+        .map_err(|_| error(Code::Internal, "could not read precodes"))?;
+    let tokens = Zeroizing::new(tokens);
+    let token = tokens
+        .iter()
+        .find(|token| precode_id(token) == id)
+        .ok_or_else(|| error(Code::NotFound, "precode does not exist"))?;
+    let invitation = node
+        .manual_invitation()
+        .map_err(|_| error(Code::PermissionDenied, "this node cannot revoke precodes"))?;
+    let code = precode_from_token(invitation, token)?;
+    node.revoke_precode(&code)
+        .await
+        .map_err(|_| error(Code::Internal, "could not revoke the precode"))
+}
+
+fn precode_from_token(
+    invitation: crate::manual_admission::ManualInvitation,
+    token: &[u8],
+) -> ApiResult<crate::precode::Precode> {
+    if token.len() != 32 {
+        return Err(error(Code::Internal, "invalid saved precode token"));
+    }
+    let mut encoded = Zeroizing::new([0; 128]);
+    encoded[..96].copy_from_slice(&invitation.encode());
+    encoded[96..].copy_from_slice(token);
+    crate::precode::Precode::decode(&encoded)
+        .map_err(|_| error(Code::Internal, "invalid saved precode"))
+}
+
+async fn list_precodes(client: &NativeClient) -> ApiResult<Vec<PrecodeSummary>> {
+    let runtime = client.runtime();
+    runtime
+        .require_ready()
+        .map_err(failed("the node is not ready"))?;
+    let (directory, mut summaries) = {
+        let node = runtime.node.lock().await;
+        let failure = |_| error(Code::Internal, "could not read precodes");
+        let rows = sqlx::query("SELECT token, origin, expires, max_uses, used, revoked FROM precodes ORDER BY rowid DESC")
+            .fetch_all(&node.store.pool).await.map_err(failure)?;
+        let invitation = node.manual_invitation().ok();
+        let redeemer = node.node_key.verifying_key();
+        let now = service_policy::now();
+        let mut summaries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let token = Zeroizing::new(row.try_get::<Vec<u8>, _>("token").map_err(failure)?);
+            let origin: Vec<u8> = row.try_get("origin").map_err(failure)?;
+            let issuer_authorized = <[u8; 32]>::try_from(origin).is_ok_and(|origin| {
+                node.store
+                    .administrator_authorization_valid(Hash::from_bytes(origin), redeemer)
+            });
+            let expires = u64::try_from(row.try_get::<i64, _>("expires").map_err(failure)?)
+                .map_err(|_| error(Code::Internal, "invalid saved precode expiry"))?;
+            let max_uses = row
+                .try_get::<Option<i64>, _>("max_uses")
+                .map_err(failure)?
+                .and_then(|limit| u64::try_from(limit).ok());
+            let saved_uses = u64::try_from(row.try_get::<i64, _>("used").map_err(failure)?).ok();
+            let revoked: bool = row.try_get("revoked").map_err(failure)?;
+            let count_trusted = if let Some(invitation) = invitation {
+                let code = precode_from_token(invitation, &token)?;
+                node.precode_usage_status(&code)
+                    .await
+                    .map_err(|_| error(Code::Internal, "could not read the precode usage ledger"))?
+                    .count_trusted
+            } else {
+                false
+            };
+            let state = if revoked {
+                PrecodeState::Revoked
+            } else if expires <= now {
+                PrecodeState::Expired
+            } else if !count_trusted || !issuer_authorized {
+                PrecodeState::Stopped
+            } else if max_uses
+                .zip(saved_uses)
+                .is_some_and(|(max, used)| used >= max)
+            {
+                PrecodeState::Exhausted
+            } else {
+                PrecodeState::Active
+            };
+            summaries.push(PrecodeSummary {
+                id: precode_id(&token),
+                redeemer: NodeId::from_bytes(*redeemer.as_bytes()),
+                note: None,
+                expires_at_unix_ms: expires.saturating_mul(1000),
+                max_uses,
+                saved_uses,
+                count_trusted,
+                state,
+            });
+        }
+        (node.directory.clone(), summaries)
+    };
+    for summary in &mut summaries {
+        summary.note = read_note(precode_note_path(&directory, summary.id)).await?;
+    }
+    Ok(summaries)
+}
+
+fn guest_alias_path(node_dir: &Path, invitation: Hash) -> PathBuf {
+    node_dir.join(format!("guest-alias-{invitation}.txt"))
+}
+
+pub(super) async fn create_host_guest(
+    client: &NativeClient,
+    node_dir: &Path,
+    alias: Option<String>,
+    services: Vec<String>,
+    ttl_secs: u64,
+) -> ApiResult<UserControlResponse> {
+    let [scope] = services.as_slice() else {
+        return Err(invalid(
+            "a guest invitation must name exactly one supported service",
+        ));
+    };
+    let service = parse_service(scope)?;
+    if !service.guest_supported() {
+        return Err(invalid("this service does not support guest invitations"));
+    }
+    let alias = alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty());
+    if let Some(alias) = alias {
+        DeviceAlias::new(alias).map_err(|_| invalid("invalid guest alias"))?;
+    }
+    let expires = expiry(ttl_secs)?;
+    let expires_at_unix_ms = expires
+        .checked_mul(1000)
+        .ok_or_else(|| invalid("guest TTL is out of range"))?;
+    let invitation = client
+        .issue_service_guest(client.address(), service, expires)
+        .await
+        .map_err(failed("could not issue the guest invitation"))?;
+    let id = invitation.id();
+    if let Some(alias) = alias
+        && let Err(failure) = write_note(guest_alias_path(node_dir, id), alias.to_owned()).await
+    {
+        client.revoke_guest(id).await.map_err(failed(
+            "could not revoke the guest after an alias save failure",
+        ))?;
+        return Err(failure);
+    }
+    Ok(UserControlResponse::GuestInvitationCreated {
+        invitation_text: invitation
+            .text()
+            .map_err(|_| error(Code::Internal, "could not encode the guest invitation"))?
+            .into(),
+        guest_id: id.to_string(),
+        expires_at_unix_ms,
+    })
+}
+
+async fn guest_inventory(
+    access: &service_policy::ServiceAccess,
+    node_dir: &Path,
+) -> ApiResult<Vec<GuestSummary>> {
+    let now = service_policy::now();
+    let mut guests = Vec::new();
+    for grant in access.ledger.guests() {
+        if grant.issuer != access.local && grant.provider != access.local {
+            continue;
+        }
+        let active = !grant.ended
+            && grant.expires > now
+            && grant.guest.is_some_and(|node| {
+                access
+                    .ledger
+                    .guest_access(grant.provider, grant.service, node, &access.auth, now)
+            });
+        guests.push(GuestSummary {
+            id: DigestId::from_bytes(*grant.invitation.as_bytes()),
+            node: grant.guest.map(|node| NodeId::from_bytes(*node.as_bytes())),
+            alias: read_note(guest_alias_path(node_dir, grant.invitation)).await?,
+            provider: NodeId::from_bytes(*grant.provider.as_bytes()),
+            service: acl_service(grant.service),
+            expires_at_unix_ms: grant.expires.saturating_mul(1000),
+            active,
+            ended: grant.ended,
+        });
+    }
+    Ok(guests)
+}
+
+pub(crate) async fn list_host_guests(
+    client: &NativeClient,
+    node_dir: &Path,
+) -> ApiResult<Vec<GuestSummary>> {
+    guest_inventory(&*host_access(client).await?, node_dir).await
+}
+
+pub(super) async fn revoke_host_guest(client: &NativeClient, id: &str) -> ApiResult<()> {
+    let access = host_access(client).await?;
+    let mut found = false;
+    for grant in access.ledger.guests() {
+        if (grant.issuer == access.local || grant.provider == access.local)
+            && (grant.invitation.to_string() == id
+                || grant.guest.is_some_and(|node| node.to_string() == id))
+        {
+            found = true;
+            if !grant.ended {
+                client
+                    .revoke_guest(grant.invitation)
+                    .await
+                    .map_err(failed("could not revoke the guest"))?;
+            }
+        }
+    }
+    if !found {
+        return Err(error(Code::NotFound, "guest does not exist"));
+    }
+    Ok(())
 }
 
 fn parse_serve_target(value: &str) -> ApiResult<(ServeProtocol, SocketAddr)> {

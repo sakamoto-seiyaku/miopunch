@@ -11,16 +11,15 @@ pub use crate::maintenance_policy::MaintenancePolicy;
 use crate::{
     admission_gate::{AdmissionGate, ProtocolScope},
     connection_coordinator::ConnectionDelivery,
-    contact_listener::{ContactListenerControl, ContactListenerPhase, ContactListenerStatus},
     control_protocol::{AuthenticatedControl, ControlOwner, OwnedControl},
     native_network::{MemberProtocols, NativeNetwork, NodeError, NodeStatus},
     network_recovery::{RECOVERY_REPLICA_ALPN, commit_ip},
-    offline_replica::{REPLICA_ALPN, ReplicaOutcome, ReplicaProvider},
+    offline_replica::{REPLICA_ALPN, ReplicaError, ReplicaOutcome, ReplicaProvider},
     resources::{ContactAttempt, ContactClass, ResourceContactError, ResourceEndpoint},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, TransportAddr,
+    Endpoint, EndpointAddr, EndpointId,
     endpoint::{Connection, MemberConnection},
     protocol::{
         ControlProtocolHandler, ProtocolHandler, RestrictedRouter as Router,
@@ -32,10 +31,7 @@ use p2panda_discovery::{
     DiscoveryResult, DiscoveryStrategy,
     random_walk::{RandomWalker, RandomWalkerConfig},
 };
-use p2panda_net::{
-    addrs::NodeInfo,
-    discovery::{DiscoveryBackoff, DiscoveryBackoffConfig},
-};
+use p2panda_net::addrs::NodeInfo;
 use p2panda_store::{SqliteStore, SqliteStoreBuilder, Transaction, address_book::AddressBookStore};
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
@@ -49,7 +45,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Notify, Semaphore, mpsc, oneshot, watch},
+    sync::{Notify, Semaphore, mpsc, watch},
     task::JoinHandle,
     time::Instant,
 };
@@ -79,12 +75,9 @@ pub struct MaintenanceStatus {
     pub neighbors: Vec<NeighborStatus>,
     pub last_sync: Option<ReplicaOutcome>,
     pub contact_attempts: u64,
-    pub discovery_rounds: u64,
     pub max_in_flight: usize,
     pub retry_after: Duration,
     pub cause: Option<String>,
-    /// Local facility generation only; readiness grants no membership/data path.
-    pub contact_listener: Option<ContactListenerStatus>,
 }
 struct Activity {
     count: AtomicUsize,
@@ -113,16 +106,13 @@ impl Drop for BusinessActivity {
 enum Command {
     Contact(EndpointAddr),
     NetworkChanged,
-    DisableContactSignaling(oneshot::Sender<Result<(), NodeError>>),
 }
 pub struct MaintainedNetwork {
     resources: Arc<ResourceEndpoint>,
     #[cfg(feature = "rtc-probe")]
     rtc_repair: Option<crate::connection_coordinator::CoordinatorHook>,
-    contact_observer: Option<Arc<crate::mqtt_transport::MqttTransport>>,
     updates: watch::Receiver<MaintenanceStatus>,
     commands: mpsc::Sender<Command>,
-    disable_commands: mpsc::Sender<Command>,
     activity: Arc<Activity>,
     cancel: CancellationToken,
     task: Option<JoinHandle<()>>,
@@ -184,22 +174,10 @@ impl MaintainedNetwork {
     }
     pub fn maintenance_status(&self) -> MaintenanceStatus {
         let mut status = self.updates.borrow().clone();
-        status.contact_listener = self
-            .resources
-            .contact_listener()
-            .map(|listener| listener.status());
         if self.activity.is_active() {
             status.state = MaintenanceState::BusinessPriority;
         }
         status
-    }
-    /// Actual traffic from the explicitly supplied contact carrier. A normal
-    /// startup without that observer reports None, rather than invented counts.
-    /// The saved resource policy still decides whether the carrier may bind.
-    pub fn contact_listener_traffic(&self) -> Option<serde_json::Value> {
-        self.contact_observer
-            .as_ref()
-            .map(|transport| transport.traffic().snapshot())
     }
     pub fn watch_maintenance(&self) -> watch::Receiver<MaintenanceStatus> {
         self.updates.clone()
@@ -219,30 +197,6 @@ impl MaintainedNetwork {
             .send(Command::NetworkChanged)
             .await
             .map_err(|_| NodeError::InvalidData)
-    }
-    /// Disable this Node's selected MQTT signaling listener until a fresh startup.
-    /// Saves only that facility's Signaling disable and waits for actual address
-    /// withdrawal, observer retirement and carrier driver closure. Other resource
-    /// uses, member permissions and existing data sessions are retained.
-    /// A stopped owner, persistence failure or retirement failure returns an error.
-    pub async fn disable_contact_signaling(&self) -> Result<(), NodeError> {
-        let (completion, completed) = oneshot::channel();
-        // A terminal listener needs no urgent interruption. Repeated disable
-        // uses ordinary FIFO ordering, acknowledging preceding network events.
-        let commands = if self
-            .resources
-            .contact_listener()
-            .is_some_and(|listener| listener.status().phase == ContactListenerPhase::Stopped)
-        {
-            &self.commands
-        } else {
-            &self.disable_commands
-        };
-        commands
-            .send(Command::DisableContactSignaling(completion))
-            .await
-            .map_err(|_| NodeError::InvalidData)?;
-        completed.await.map_err(|_| NodeError::InvalidData)?
     }
     pub fn business_activity(&self) -> BusinessActivity {
         self.activity.count.fetch_add(1, Ordering::AcqRel);
@@ -283,7 +237,6 @@ impl Drop for MaintainedNetwork {
 #[derive(Clone)]
 struct Candidate {
     address: EndpointAddr,
-    udp_hint: Option<SocketAddr>,
     verified: bool,
 }
 struct Neighbor {
@@ -401,12 +354,11 @@ impl ControlProtocolHandler for HistoryHandler {
         };
         let result = async {
             if connection.alpn() != RECOVERY_REPLICA_ALPN
-                || !self.resources.recovery_udp_allowed()
                 || !self.gate.allows_member_path_upgrade(&connection)
             {
                 return Err(());
             }
-            commit_ip(self.resources.endpoint(), &connection)
+            commit_ip(&self.resources, &connection, &[])
                 .await
                 .map_err(|_| ())?;
             let provider = self.provider.borrow().clone();
@@ -462,12 +414,6 @@ struct Coordinator {
     candidates: BTreeMap<EndpointId, Candidate>,
     neighbors: BTreeMap<EndpointId, Neighbor>,
     sampler: PeerSampler,
-    backoff: DiscoveryBackoff,
-    contact_listener: Option<ContactListenerControl>,
-    listener_backoff: DiscoveryBackoff,
-    listener_retry_at: Option<Instant>,
-    listener_last_attempt: Option<Instant>,
-    discover_at: Instant,
     explore_at: Instant,
     #[cfg(feature = "rtc-probe")]
     rtc_maintenance: Option<rtc::RtcMaintenance>,
@@ -478,46 +424,6 @@ struct Coordinator {
     activity: Arc<Activity>,
 }
 impl Coordinator {
-    fn listener_changed(&mut self) {
-        let Some(listener) = &self.contact_listener else {
-            return;
-        };
-        let status = listener.status();
-        match status.phase {
-            ContactListenerPhase::Ready => {
-                self.listener_backoff.reset();
-                self.listener_retry_at = None;
-            }
-            ContactListenerPhase::Unavailable => {
-                if self.listener_retry_at.is_none() {
-                    self.listener_retry_at =
-                        Some(Instant::now() + self.floor().max(self.listener_backoff.duration()));
-                }
-            }
-            _ => self.listener_retry_at = None,
-        }
-        self.status.contact_listener = Some(status);
-    }
-    fn restart_listener(&mut self) {
-        let Some(listener) = &self.contact_listener else {
-            return;
-        };
-        if listener.status().phase == ContactListenerPhase::Stopped {
-            self.listener_retry_at = None;
-            return;
-        }
-        self.listener_last_attempt = Some(Instant::now());
-        if let Err(error) = listener.restart() {
-            self.status.cause = Some(error.to_string());
-            self.listener_backoff.increment();
-            self.listener_retry_at =
-                Some(Instant::now() + self.floor().max(self.listener_backoff.duration()));
-        } else {
-            self.listener_backoff.increment();
-            self.listener_retry_at = None;
-        }
-        self.status.contact_listener = Some(listener.status());
-    }
     fn floor(&self) -> Duration {
         Duration::from_millis(self.policy.exploration_interval_ms)
     }
@@ -533,8 +439,11 @@ impl Coordinator {
             .any(|(key, _)| key.as_bytes() == id.as_bytes())
     }
     fn permitted(&self, candidate: &Candidate) -> bool {
-        candidate.address.addrs.iter().any(|path| self.resources.allows_data_path(path)
-            || (!candidate.verified && matches!(path, TransportAddr::Custom(addr) if addr.id() == crate::mqtt_transport::TRANSPORT_ID && self.resources.recovery_origins().iter().any(|origin| crate::mqtt_transport::service_tag(origin).is_ok_and(|tag| addr.data().len() == 32 && addr.data()[..16] == tag)))))
+        candidate
+            .address
+            .addrs
+            .iter()
+            .any(|path| self.resources.allows_data_path(path))
     }
     async fn insert(&mut self, candidate: Candidate) -> Result<bool, NodeError> {
         let id = candidate.address.id;
@@ -544,9 +453,11 @@ impl Coordinator {
         {
             return Ok(false);
         }
-        if self.candidates.get(&id).is_some_and(|old| {
-            old.address == candidate.address && old.udp_hint == candidate.udp_hint
-        }) {
+        if self
+            .candidates
+            .get(&id)
+            .is_some_and(|old| old.address == candidate.address)
+        {
             return Ok(false);
         }
         self.resources
@@ -562,50 +473,13 @@ impl Coordinator {
             .map(|at| at + self.floor())
             .unwrap_or_else(Instant::now);
         self.explore_at = earliest.max(Instant::now());
-        self.discover_at = self.explore_at;
-        self.backoff.reset();
-    }
-    async fn disable_contact_signaling(&mut self) -> Result<(), NodeError> {
-        let listener = self.contact_listener.as_ref().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "no owned MQTT signaling listener",
-            )
-        })?;
-        let config = self
-            .resources
-            .disabled_contact_configuration(self.node.resource_configuration()?)?;
-        let saved = self.node.save_resource_configuration(&config);
-        // Even a save error can occur after atomic replacement. Fail closed:
-        // retire the running resource, but never acknowledge persistence success.
-        self.listener_retry_at = None;
-        let retired = listener.shutdown().await;
-        let responders_retired = self
-            .resources
-            .retire_recovery_origin(&listener.resource_url())
-            .await;
-        self.status.contact_listener = Some(listener.status());
-        saved?;
-        retired?;
-        responders_retired?;
-        Ok(())
     }
     async fn command(&mut self, command: Command) -> Result<(), NodeError> {
         match command {
-            Command::DisableContactSignaling(completion) => {
-                let result = self.disable_contact_signaling().await;
-                if let Err(error) = &result {
-                    self.status.cause = Some(error.to_string());
-                }
-                // Publish before acknowledging, including real terminal status.
-                self.publish().await;
-                let _ = completion.send(result);
-            }
             Command::Contact(address) => {
                 if self
                     .insert(Candidate {
                         address,
-                        udp_hint: None,
                         verified: false,
                     })
                     .await?
@@ -621,15 +495,6 @@ impl Coordinator {
                     self.resources.reset_contact(id, ContactClass::Standby);
                 }
                 self.wake();
-                if let Some(listener) = &self.contact_listener {
-                    if listener.status().phase == ContactListenerPhase::Unavailable {
-                        let earliest = self
-                            .listener_last_attempt
-                            .map(|at| at + self.floor())
-                            .unwrap_or_else(Instant::now);
-                        self.listener_retry_at = Some(earliest.max(Instant::now()));
-                    }
-                }
             }
         }
         Ok(())
@@ -646,10 +511,6 @@ impl Coordinator {
             })
             .collect();
         self.status.retry_after = self.explore_at.saturating_duration_since(Instant::now());
-        self.status.contact_listener = self
-            .contact_listener
-            .as_ref()
-            .map(|listener| listener.status());
         if self.activity.is_active() {
             self.status.state = MaintenanceState::BusinessPriority;
         } else if !self.neighbors.is_empty() {
@@ -678,9 +539,9 @@ impl Coordinator {
     }
     async fn synchronize(
         &mut self,
-        candidate: Candidate,
         delivery: ConnectionDelivery,
         attempt: ContactAttempt,
+        udp_hints: &[SocketAddr],
     ) -> Result<(), NodeError> {
         let (mut business, control) = match delivery {
             ConnectionDelivery::Business(connection) => {
@@ -694,14 +555,10 @@ impl Coordinator {
         let connection = owned.0.as_ref().unwrap();
         let result = async {
             if connection.alpn() == RECOVERY_REPLICA_ALPN {
-                if let Some(udp) = candidate.udp_hint {
-                    connection
-                        .path_handle(self.resources.endpoint())
-                        .open_data_path(udp)
-                        .await
-                        .map_err(std::io::Error::other)?;
+                if !self.node.gate.allows(connection, ProtocolScope::Bootstrap) {
+                    return Err(std::io::Error::other(ReplicaError::Rejected));
                 }
-                commit_ip(self.resources.endpoint(), connection)
+                commit_ip(&self.resources, connection, udp_hints)
                     .await
                     .map_err(std::io::Error::other)?;
             }
@@ -737,7 +594,6 @@ impl Coordinator {
                 );
                 let candidate = Candidate {
                     address,
-                    udp_hint: None,
                     verified: true,
                 };
                 self.resources
@@ -887,16 +743,21 @@ impl Coordinator {
         for candidate in chosen.into_values() {
             self.status.contact_attempts += 1;
             let resources = self.resources.clone();
-            let alpn = if self.member(candidate.address.id) && candidate.udp_hint.is_none() {
+            let alpn = if self.member(candidate.address.id) {
                 REPLICA_ALPN
             } else {
                 RECOVERY_REPLICA_ALPN
             };
             dials.push(async move {
+                let udp_hints = if alpn == RECOVERY_REPLICA_ALPN {
+                    candidate.address.ip_addrs().copied().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
                 let result = resources
-                    .connect_for_recovery(candidate.address.clone(), alpn, ContactClass::Background)
+                    .connect_for_recovery(candidate.address, alpn, ContactClass::Background)
                     .await;
-                (candidate, result)
+                (result, udp_hints)
             });
         }
         self.status.max_in_flight = self.status.max_in_flight.max(dials.len() + self.standby.len());
@@ -904,7 +765,7 @@ impl Coordinator {
             self.last_attempt_at = Some(Instant::now());
         }
         let activity = self.activity.clone();
-        while let Some((candidate, result)) = tokio::select! {
+        while let Some((result, udp_hints)) = tokio::select! {
             biased;
             _ = activity.started() => None,
             delivered = dials.next() => delivered,
@@ -917,7 +778,7 @@ impl Coordinator {
             }
             match result {
                 Ok((connection, attempt)) => {
-                    self.synchronize(candidate, connection, attempt).await?
+                    self.synchronize(connection, attempt, &udp_hints).await?
                 }
                 Err(error) => {
                     // Display reports retry pacing; retain the concrete dial failure too.
@@ -938,76 +799,14 @@ impl Coordinator {
                 return Ok(());
             }
         }
-        // Expand only after the known-contact batch, without waiting for every
-        // stale address or running an independent per-peer recovery engine.
-        let mut new_recovery_contacts = false;
-        if !activity.is_active()
-            && self.discover_at <= Instant::now()
-            && !self.resources.recovery_origins().is_empty()
-            && self.resources.recovery_udp_allowed()
-        {
-            let hints = tokio::select! {
-                biased;
-                _ = activity.started() => return Ok(()),
-                hints = async {
-                    self.last_attempt_at = Some(Instant::now());
-                    self.status.discovery_rounds += 1;
-                    self.node.discover_recovery_candidates(&self.resources).await
-                } => hints,
-            };
-            let mut changed = false;
-            for hint in hints {
-                let candidate = if self
-                    .candidates
-                    .get(&hint.id)
-                    .is_some_and(|candidate| candidate.verified)
-                {
-                    // A fresh physical address supplements successful contact history.
-                    let address = EndpointAddr::new(hint.id).with_ip_addr(hint.udp_addr.into());
-                    Candidate {
-                        address,
-                        udp_hint: None,
-                        verified: false,
-                    }
-                } else {
-                    let address = EndpointAddr::new(hint.id).with_addrs([TransportAddr::Custom(
-                        iroh_base::CustomAddr::from_parts(
-                            crate::mqtt_transport::TRANSPORT_ID,
-                            &hint.route,
-                        ),
-                    )]);
-                    Candidate {
-                        address,
-                        udp_hint: Some(hint.udp_addr.into()),
-                        verified: false,
-                    }
-                };
-                changed |= self.insert(candidate).await?;
-            }
-            if changed {
-                self.backoff.reset();
-                new_recovery_contacts = true;
-            } else {
-                self.backoff.increment();
-            }
-            let wait = Duration::from_millis(self.policy.discovery_interval_ms)
-                .max(self.backoff.duration());
-            self.discover_at = Instant::now() + wait;
-        }
         self.explore_at = Instant::now() + self.floor();
-        if new_recovery_contacts {
-            // Let the existing selector use newly discovered recovery hints
-            // before an ordinary standby dial occupies their contact allowance.
-            self.standby.defer_until(self.explore_at);
-        } else {
-            self.schedule_standby();
-        }
+        self.schedule_standby();
         if self.neighbors.is_empty()
             && self.status.state != MaintenanceState::WaitingForDependencies
         {
             self.status.state = MaintenanceState::TemporarilyUnreachable;
-            if self.candidates.is_empty() && self.resources.recovery_origins().is_empty() {
-                self.status.cause = Some("no permitted member contact or discovery entry; waiting for a new hint or startup resource configuration".into());
+            if self.candidates.is_empty() {
+                self.status.cause = Some("no permitted member contact; waiting for a new hint or startup resource configuration".into());
             }
         }
         Ok(())
@@ -1015,15 +814,9 @@ impl Coordinator {
     async fn run(
         mut self,
         mut commands: mpsc::Receiver<Command>,
-        mut disable_commands: mpsc::Receiver<Command>,
         cancel: CancellationToken,
         router: Router,
     ) {
-        let mut listener_updates = self
-            .contact_listener
-            .as_ref()
-            .map(|listener| listener.watch());
-        self.listener_changed();
         loop {
             let activity = self.activity.clone();
             let step_at = (!activity.is_active()).then_some(self.explore_at)
@@ -1031,41 +824,19 @@ impl Coordinator {
             #[cfg(feature = "rtc-probe")]
             let step_at = step_at.into_iter()
                 .chain(self.rtc_maintenance.as_ref().map(|rtc| rtc.next_due)).min();
-            let listener_retry = self.listener_retry_at.unwrap_or(self.explore_at);
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
                 _ = self.standby.completed(), if self.standby.len() > 0 => {},
-                command = disable_commands.recv() => {
-                    let Some(command) = command else { break; };
-                    if let Err(error) = self.command(command).await { self.status.cause = Some(error.to_string()); }
-                }
                 command = commands.recv() => {
                     let Some(command) = command else { break; };
                     if let Err(error) = self.command(command).await { self.status.cause = Some(error.to_string()); }
-                }
-                result = async { listener_updates.as_mut().unwrap().changed().await }, if listener_updates.is_some() => {
-                    if result.is_err() { listener_updates = None; }
-                    self.listener_changed();
-                }
-                _ = tokio::time::sleep_until(listener_retry), if self.listener_retry_at.is_some() => {
-                    // This branch remains active during healthy relay/business
-                    // use. It shares this Node's single selector and budget.
-                    self.restart_listener();
                 }
                 _ = activity.changed.notified() => {}
                 _ = async { tokio::time::sleep_until(step_at.unwrap()).await }, if step_at.is_some() => {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => break,
-                        // Only explicit resource retirement interrupts a contact
-                        // or sync batch. Ordinary hints/events keep their ordering.
-                        command = disable_commands.recv() => {
-                            let Some(command) = command else { break; };
-                            if let Err(error) = self.command(command).await {
-                                self.status.cause = Some(error.to_string());
-                            }
-                        }
                         result = self.step() => {
                             if let Err(error) = result {
                                 self.status.cause = Some(error.to_string());
@@ -1078,12 +849,6 @@ impl Coordinator {
                 }
             }
             self.publish().await;
-        }
-        if let Some(listener) = &self.contact_listener {
-            if let Err(error) = listener.shutdown().await {
-                self.status.cause = Some(error.to_string());
-            }
-            self.status.contact_listener = Some(listener.status());
         }
         self.status.state = MaintenanceState::Stopped;
         self.standby.stop().await;
@@ -1105,7 +870,6 @@ impl NativeNetwork {
             configure,
             |router| router,
             #[cfg(feature = "rtc-probe")]
-            None,
             None,
             MemberProtocols::Shared,
         )
@@ -1141,7 +905,6 @@ impl NativeNetwork {
             routes,
             #[cfg(feature = "rtc-probe")]
             None,
-            None,
             MemberProtocols::SharedWithRawRoutes,
         )
         .await
@@ -1157,44 +920,7 @@ impl NativeNetwork {
         configure: impl FnOnce(iroh::endpoint::Builder) -> iroh::endpoint::Builder,
         routes: impl FnOnce(RouterBuilder) -> RouterBuilder,
     ) -> Result<MaintainedNetwork, NodeError> {
-        self.maintain_network_inner(bind_ip, configure, routes, Some(rtc), None, MemberProtocols::Raw)
-            .await
-    }
-
-    /// Use one explicit contact carrier on the same configured endpoint and
-    /// NodeMaintenance lifecycle. The existing resource assembly validates its
-    /// complete facility mapping and permission before binding any contact IO.
-    pub async fn maintain_network_with_contact(
-        self,
-        bind_ip: Ipv4Addr,
-        contact: Arc<crate::mqtt_transport::MqttTransport>,
-        configure: impl FnOnce(iroh::endpoint::Builder) -> iroh::endpoint::Builder,
-        routes: impl FnOnce(RouterBuilder) -> RouterBuilder,
-    ) -> Result<MaintainedNetwork, NodeError> {
-        self.maintain_network_inner(
-            bind_ip,
-            configure,
-            routes,
-            #[cfg(feature = "rtc-probe")]
-            None,
-            Some(contact),
-            MemberProtocols::SharedWithRawRoutes,
-        )
-        .await
-    }
-
-    /// Compose the existing RTC and explicit contact assembly with application
-    /// hooks and routes while retaining the single NodeMaintenance owner.
-    #[cfg(feature = "rtc-probe")]
-    pub async fn maintain_network_with_rtc_and_contact(
-        self,
-        bind_ip: Ipv4Addr,
-        rtc: crate::rtc_transport::RtcTransport,
-        contact: Arc<crate::mqtt_transport::MqttTransport>,
-        configure: impl FnOnce(iroh::endpoint::Builder) -> iroh::endpoint::Builder,
-        routes: impl FnOnce(RouterBuilder) -> RouterBuilder,
-    ) -> Result<MaintainedNetwork, NodeError> {
-        self.maintain_network_inner(bind_ip, configure, routes, Some(rtc), Some(contact), MemberProtocols::Raw)
+        self.maintain_network_inner(bind_ip, configure, routes, Some(rtc), MemberProtocols::Raw)
             .await
     }
 
@@ -1204,7 +930,6 @@ impl NativeNetwork {
         configure: impl FnOnce(iroh::endpoint::Builder) -> iroh::endpoint::Builder,
         routes: impl FnOnce(RouterBuilder) -> RouterBuilder,
         #[cfg(feature = "rtc-probe")] rtc: Option<crate::rtc_transport::RtcTransport>,
-        contact: Option<Arc<crate::mqtt_transport::MqttTransport>>,
         protocols: MemberProtocols,
     ) -> Result<MaintainedNetwork, NodeError> {
         let config = self.resource_configuration()?;
@@ -1226,25 +951,21 @@ impl NativeNetwork {
                 .map_err(|_| NodeError::InvalidData)?
                 .connection_path_selector(path_policy.selector_with_native_rtc(rtc_installed)?),
         );
-        let contact_observer = contact.clone();
         let resources = self
             .bind_configured_endpoint_with_options(
                 builder,
                 #[cfg(feature = "rtc-probe")]
                 rtc,
-                contact,
                 protocols,
             )
             .await?;
         let resources =
             resources.with_contact_timeout(Duration::from_millis(policy.contact_timeout_ms))?;
-        if resources.recovery_origins().is_empty() {
-            resources
-                .endpoint()
-                .address_lookup()
-                .map_err(std::io::Error::other)?
-                .add(resources.contacts.clone());
-        }
+        resources
+            .endpoint()
+            .address_lookup()
+            .map_err(std::io::Error::other)?
+            .add(resources.contacts.clone());
         let resources = Arc::new(resources);
         #[cfg(feature = "rtc-probe")]
         resources.install_rtc_withdrawal_handler(self.gate.clone());
@@ -1290,41 +1011,16 @@ impl NativeNetwork {
             neighbors: Vec::new(),
             last_sync: None,
             contact_attempts: 0,
-            discovery_rounds: 0,
             max_in_flight: 0,
             retry_after: Duration::ZERO,
             cause: None,
-            contact_listener: resources
-                .contact_listener()
-                .map(|listener| listener.status()),
         };
         let (published, updates) = watch::channel(status.clone());
         let (commands, incoming) = mpsc::channel(16);
-        // A bounded urgent command queue shares the same owner/selector; it
-        // does not add another actor, retry loop or timer.
-        let (disable_commands, disable_incoming) = mpsc::channel(1);
         let activity = Arc::new(Activity {
             count: AtomicUsize::new(0),
             changed: Notify::new(),
         });
-        let backoff = DiscoveryBackoff::new(
-            DiscoveryBackoffConfig::bounded(
-                Duration::ZERO,
-                Duration::from_millis(policy.discovery_interval_ms),
-                Duration::from_millis(policy.discovery_interval_ms + 100),
-                Duration::from_secs(120),
-            )?,
-            ChaCha20Rng::from_rng(&mut rand::rng()),
-        );
-        let listener_backoff = DiscoveryBackoff::new(
-            DiscoveryBackoffConfig::bounded(
-                Duration::ZERO,
-                Duration::from_millis(policy.discovery_interval_ms),
-                Duration::from_millis(policy.discovery_interval_ms + 100),
-                Duration::from_secs(120),
-            )?,
-            ChaCha20Rng::from_rng(&mut rand::rng()),
-        );
         let sampler = PeerSampler::new(self.status().node_id).await?;
         let saved = self.saved_maintenance_contacts()?;
         let cancel = CancellationToken::new();
@@ -1340,12 +1036,6 @@ impl NativeNetwork {
             candidates: BTreeMap::new(),
             neighbors: BTreeMap::new(),
             sampler,
-            backoff,
-            contact_listener: resources.contact_listener().cloned(),
-            listener_backoff,
-            listener_retry_at: None,
-            listener_last_attempt: None,
-            discover_at: Instant::now(),
             explore_at: Instant::now(),
             #[cfg(feature = "rtc-probe")]
             rtc_maintenance,
@@ -1360,22 +1050,18 @@ impl NativeNetwork {
                 coordinator
                     .insert(Candidate {
                         address,
-                        udp_hint: None,
                         verified: true,
                     })
                     .await?;
             }
         }
-        let task =
-            tokio::spawn(coordinator.run(incoming, disable_incoming, cancel.clone(), router));
+        let task = tokio::spawn(coordinator.run(incoming, cancel.clone(), router));
         Ok(MaintainedNetwork {
             resources,
             #[cfg(feature = "rtc-probe")]
             rtc_repair,
-            contact_observer,
             updates,
             commands,
-            disable_commands,
             activity,
             cancel,
             task: Some(task),

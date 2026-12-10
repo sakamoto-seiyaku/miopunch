@@ -36,10 +36,6 @@ use super::{
 #[path = "udp_blackhole.rs"]
 mod udp_blackhole;
 
-#[path = "relay_contact_broker.rs"]
-#[allow(dead_code)]
-mod broker;
-
 struct Pair {
     _directory: tempfile::TempDir,
     nodes: [NativeNetwork; 2],
@@ -1600,32 +1596,36 @@ async fn ipv6_enhanced_uses_the_original_member_binding_and_stream() {
 #[ignore = "requires an isolated network namespace for a receive-side IPv6 fault"]
 async fn restricted_contact_qualifies_its_original_with_enhanced_ipv6() {
     use iroh::endpoint::MemberDialOptions;
-    use miopunch_native_probe::mqtt_transport::MqttTransport;
     time::timeout(Duration::from_secs(20), async {
         let directory = tempfile::tempdir().unwrap();
         let mut left = NativeNetwork::create(directory.path().join("left")).await.unwrap();
         let right = join(&mut left, &directory.path().join("right")).await;
         let nodes=[left,right];
-        let broker=broker::Broker::new().await;
+        let signaling = MemberSignalingFixture::new().await;
         let mut observers=JoinSet::new();
         let received=Arc::new(AtomicUsize::new(0));
-        let mut resources=observe_ipv6_stun(&mut observers,received.clone()).await;
-        resources.push(Resource { url:format!("mqtt://{}/",broker.address), uses:[ResourceUse::Signaling].into(), limitation:"restricted control only".into() });
-        let mut endpoints=Vec::new();
-        let mut carriers=Vec::new();
-        for node in &nodes {
-            let mut config=node.resource_configuration().unwrap();
-            config.replacement=Some(resources.clone());
-            config.tcp_direct_disabled=true;
-            config.udp_direct_disabled=false;
-            config.member_data_relay_disabled=true;
-            config.maintenance.contact_timeout_ms=12_000;
+        let resources = observe_ipv6_stun(&mut observers, received.clone()).await;
+        let mut endpoints = Vec::new();
+        for (node, carrier) in nodes.iter().zip(&signaling.transports) {
+            let mut config = node.resource_configuration().unwrap();
+            config.replacement = Some(resources.clone());
+            config.tcp_direct_disabled = true;
+            config.udp_direct_disabled = false;
+            config.member_data_relay_disabled = true;
+            config.maintenance.contact_timeout_ms = 12_000;
             node.save_resource_configuration(&config).unwrap();
-            let carrier=Arc::new(MqttTransport::new(broker.address,Arc::default()));
-            let endpoint=node.bind_member_fusion_endpoint_with(Endpoint::builder(presets::Minimal).clear_ip_transports().bind_addr((Ipv6Addr::LOCALHOST,0)).unwrap().add_custom_transport(carrier.clone()),Duration::from_secs(12)).await.unwrap();
-            carrier.wait_ready().await.unwrap();
-            endpoints.push(endpoint);carriers.push(carrier);
+            let builder = Endpoint::builder(presets::Minimal)
+                .clear_ip_transports()
+                .bind_addr((Ipv6Addr::LOCALHOST, 0))
+                .unwrap()
+                .add_custom_transport(carrier.clone());
+            endpoints.push(
+                node.bind_member_fusion_endpoint_with(builder, Duration::from_secs(12))
+                    .await
+                    .unwrap()
+            );
         }
+        let leases = signaling.attach().await;
         let addresses=std::array::from_fn(|side| *endpoints[side].addr().ip_addrs().find(|addr| addr.is_ipv6()).unwrap());
         let fault=udp_blackhole::UdpBlackhole::on_input(addresses);
         let release=tokio::spawn(async move {
@@ -1634,7 +1634,7 @@ async fn restricted_contact_qualifies_its_original_with_enhanced_ipv6() {
         });
         let identity=Arc::new(AtomicUsize::new(0));
         let recorded=identity.clone();
-        let contact=MqttTransport::address(&carriers[1].route().unwrap()).unwrap();
+        let contact=signaling.transports[1].address().unwrap();
         let options=MemberDialOptions::default().with_restricted_contacts(vec![contact]).with_route_diagnostics(|_,_| ((1,1), |_|{})).with_identity_diagnostics(move |_,_,id| { recorded.store(id,Relaxed); });
         let deadline=Instant::now()+Duration::from_secs(12);
         let cancel = CancellationToken::new();
@@ -1658,6 +1658,6 @@ async fn restricted_contact_qualifies_its_original_with_enhanced_ipv6() {
         for endpoint in endpoints { endpoint.close().await; }
         for node in nodes { node.close().await; }
         observers.shutdown().await;
-        broker.close().await;
+        signaling.close(leases).await;
     }).await.expect("bounded restricted first data through enhanced IPv6");
 }

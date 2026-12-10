@@ -4,6 +4,9 @@
 
 mod common;
 
+#[path = "transport_it/member_signaling_fixture.rs"]
+mod member_signaling_fixture;
+
 #[path = "rtc_it/part_a.rs"]
 mod part_a;
 #[path = "rtc_it/part_b.rs"]

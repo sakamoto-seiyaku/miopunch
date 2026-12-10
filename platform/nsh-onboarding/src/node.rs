@@ -1,7 +1,13 @@
 use crate::diagnostics::DiagnosticError;
-use miocube_types::device::DeviceAction;
+pub use miocube_types::host_ipc::{
+    AclService, AclServiceSummary, ForwardProtocol, ForwardRuleSummary, GuestSummary,
+    HostFeaturesSnapshot, LocalAclSnapshot, NetcheckReport, PrecodeState, PrecodeSummary,
+    RemoteAclServiceSummary, RemoteAclSnapshot, ServeRuleProtocol, ServeRuleSummary,
+    VerifyRecoveryOutcome,
+};
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 use miocube_types::links::LinkThroughputMode;
+use miocube_types::{DigestId, NodeId, device::DeviceAction, host_ipc::LocalApiSecret};
 #[cfg(not(feature = "host-runtime"))]
 use miocube_types::{NetworkId as NetworkAnchor, NodeId as EndpointId};
 #[cfg(all(feature = "host-runtime", any(windows, test)))]
@@ -141,10 +147,71 @@ fn configured_worker_options() -> WorkerOptions {
     WORKER_OPTIONS.get().cloned().unwrap_or_default()
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum NetcheckState {
+    #[default]
+    Idle,
+    Running,
+    Ready(NetcheckReport),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum BackupExportState {
+    #[default]
+    Idle,
+    Saving,
+    Saved,
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OneShotSecretKind {
+    Precode,
+    Guest,
+}
+
+#[derive(Clone)]
+pub struct OneShotSecret {
+    pub kind: OneShotSecretKind,
+    pub id: DigestId,
+    value: Arc<Mutex<Option<LocalApiSecret>>>,
+}
+
+impl OneShotSecret {
+    #[cfg(feature = "host-runtime")]
+    fn new(kind: OneShotSecretKind, id: DigestId, value: LocalApiSecret) -> Self {
+        Self {
+            kind,
+            id,
+            value: Arc::new(Mutex::new(Some(value))),
+        }
+    }
+
+    /// Take the invitation once across all cloned snapshots. The returned
+    /// value wipes on drop; keep it only for the lifetime of the receipt UI.
+    pub fn take(&self) -> Option<LocalApiSecret> {
+        self.value.lock().expect("one-shot invitation").take()
+    }
+}
+
+impl PartialEq for OneShotSecret {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.value, &other.value)
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub stage: Stage,
     pub runtime_mode: RuntimeMode,
+    pub network_paused: bool,
+    pub netcheck: NetcheckState,
+    pub host_features: Option<HostFeaturesSnapshot>,
+    pub recovery_verification_running: bool,
+    pub recovery_verification: Option<VerifyRecoveryOutcome>,
+    pub backup_export: BackupExportState,
+    pub one_shot_secret: Option<OneShotSecret>,
     pub devices: Vec<Device>,
     pub requests: Vec<PendingRequest>,
     pub display_name: Option<String>,
@@ -189,12 +256,83 @@ pub enum Stage {
 
 pub(crate) const RECOVERY_PASSPHRASE_REQUIRED: &str = "请输入口令以加密恢复卡。";
 
+#[cfg_attr(not(feature = "host-runtime"), allow(dead_code))]
+pub enum RecoveryCardSource {
+    File(PathBuf),
+    Pasted(LocalApiSecret),
+}
+
 #[cfg_attr(not(feature = "host-runtime"), allow(dead_code))] // The offline worker only acknowledges shutdown.
 pub enum Action {
+    PauseNetwork,
+    ResumeNetwork,
+    RunNetcheck,
+    SetLocalServiceEnabled {
+        service: AclService,
+        enabled: bool,
+    },
+    SetLocalServicePeerRule {
+        service: AclService,
+        peer: NodeId,
+        allowed: bool,
+    },
+    QueryRemoteProviderPolicies,
+    SetRemoteProviderPolicy {
+        provider: NodeId,
+        service: AclService,
+        allowed: bool,
+    },
+    AddServeRule {
+        target: String,
+        label: Option<String>,
+        allowed_peers: Vec<NodeId>,
+    },
+    SetServeRuleEnabled {
+        id: String,
+        enabled: bool,
+    },
+    RemoveServeRule {
+        id: String,
+    },
+    StartForward {
+        peer: NodeId,
+        bind_addr: String,
+        target: String,
+        protocol: ForwardProtocol,
+    },
+    StopForward {
+        id: String,
+    },
+    VerifyRecoveryCard {
+        source: RecoveryCardSource,
+        /// None explicitly selects paper-card verification.
+        passphrase: Option<LocalApiSecret>,
+    },
+    ExportEncryptedBackup {
+        path: PathBuf,
+        passphrase: LocalApiSecret,
+    },
+    CreatePrecode {
+        note: Option<String>,
+        ttl_secs: u64,
+        max_uses: u32,
+    },
+    RevokePrecode {
+        id: DigestId,
+    },
+    CreateGuest {
+        alias: Option<String>,
+        service: AclService,
+        ttl_secs: u64,
+    },
+    RevokeGuest {
+        id: DigestId,
+    },
+    ClearOneShotSecret,
     Create(String),
     ExportRecovery {
         path: PathBuf,
-        passphrase: String,
+        passphrase: LocalApiSecret,
         receipt: Option<oneshot::Sender<Result<(), String>>>,
     },
     #[cfg(all(feature = "host-runtime", any(windows, test)))]
@@ -203,7 +341,11 @@ pub enum Action {
         receipt: oneshot::Sender<Result<(), String>>,
     },
     RecoverySaved,
-    Join(String, String),
+    Join {
+        invitation: LocalApiSecret,
+        alias: String,
+        precode: bool,
+    },
     Pair(String),
     CancelPair,
     Invite,

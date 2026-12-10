@@ -9,7 +9,7 @@ use iroh::{
     EndpointAddr, EndpointId, TransportAddr,
     endpoint::{Connection, ObservationValidity, WeakConnectionHandle},
 };
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -26,7 +26,6 @@ struct ImprovementClues {
     local: EndpointAddr,
     direct_capabilities: u8,
     revision: u64,
-    udp_hint: Option<SocketAddr>,
 }
 
 impl Improvement {
@@ -180,7 +179,6 @@ impl RtcMaintenance {
             local: local.clone(),
             direct_capabilities,
             revision: qualification.revision(),
-            udp_hint: hint.and_then(|candidate| candidate.udp_hint),
         })
     }
 

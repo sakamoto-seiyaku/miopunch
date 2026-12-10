@@ -1,14 +1,14 @@
 //! Formal SDK seam: durable member material, protected release, real streams.
 use iroh::{
-    Endpoint,
     endpoint::{
         AdmissionOutcome, Connection, ControlConfirmation, ControlConnection, ControlMessageFormat,
         EndpointAdmission, EndpointHooks, RestrictedEndpoint,
     },
+    Endpoint,
 };
 use miopunch_native_probe::{
-    admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
-    connection_coordinator::{AttemptContext, ConnectError, MEMBER_ALPN, SessionPurpose},
+    admission_gate::{ProtocolScope, ADMISSION_REQUEST_ALPN},
+    connection_coordinator::{AttemptContext, ConnectError, SessionPurpose, MEMBER_ALPN},
     manual_admission::ManualExchange,
     native_network::NativeNetwork,
 };
@@ -484,8 +484,8 @@ impl WireFixture for ControlEnvelopeFixture {
 }
 
 #[tokio::test]
-async fn strict_protocol_refuses_bad_versions_capabilities_roles_and_lengths_without_harming_healthy_m()
- {
+async fn strict_protocol_refuses_bad_versions_capabilities_roles_and_lengths_without_harming_healthy_m(
+) {
     let (_dir, a, b) = admitted_pair().await;
     let ae = a
         .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
@@ -691,7 +691,11 @@ async fn cancel_and_deadline_close_only_the_pending_original_m_and_preserve_heal
             .unwrap();
         let caller = pending_client.coordinator();
         let address = iroh::EndpointAddr::new(pending.id()).with_ip_addr(
-            *pending.addr().ip_addrs().next().expect("pending IPv4 socket"),
+            *pending
+                .addr()
+                .ip_addrs()
+                .next()
+                .expect("pending IPv4 socket"),
         );
         let token = tokio_util::sync::CancellationToken::new();
         let deadline = n0_future::time::Instant::now() + Duration::from_secs(2);
@@ -723,13 +727,11 @@ async fn cancel_and_deadline_close_only_the_pending_original_m_and_preserve_heal
             },
             "{result:?}"
         );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), server)
-                .await
-                .unwrap()
-                .unwrap()
-                .is_err()
-        );
+        assert!(tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
         assert!(!weak.is_open());
         assert!(ae.endpoint().id() != pending.id());
         streams(&healthy, &healthy_peer).await;
@@ -777,7 +779,7 @@ async fn no_permitted_data_or_signaling_only_hints_never_return_an_ordinary_sdk_
     let signaling =
         iroh::EndpointAddr::new(be.endpoint().id()).with_addrs([iroh::TransportAddr::Custom(
             iroh_base::CustomAddr::from_parts(
-                miopunch_native_probe::mqtt_transport::TRANSPORT_ID,
+                miopunch_native_probe::member_transport::TRANSPORT_ID,
                 b"signaling-only",
             ),
         )]);
@@ -955,7 +957,7 @@ async fn paused_native_endpoint(
 #[tokio::test]
 async fn a_retired_native_probe_cannot_release_an_ordinary_handle_through_live_private_control() {
     use miocube_core::connection_coordinator::{ConnectionCoordinator, UDP};
-    use miopunch_native_probe::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport, Traffic};
+    use miopunch_native_probe::tcp_transport::{TcpTransport, Traffic, DATA_TRANSPORT_ID};
 
     let (dir, a, b) = admitted_pair().await;
     let at = Arc::new(Traffic::default());
@@ -1016,51 +1018,47 @@ async fn a_retired_native_probe_cannot_release_an_ordinary_handle_through_live_p
                 // before either admission outcome can enter final confirmation.
                 let (left, left_ip) = a_control.await.unwrap();
                 let (right, right_ip) = b_control.await.unwrap();
+                let destination = iroh::TransportAddr::Custom(b_tcp.clone());
                 left.open_control_path(b_tcp.clone()).await.unwrap();
-                let (left_tcp, right_tcp) = tokio::time::timeout(Duration::from_secs(3), async {
-                    let mut left_probe = None;
-                    let mut right_probe = None;
-                    loop {
-                        if left_probe.is_none() {
-                            left_probe = left
-                                .paths()
-                                .iter()
-                                .find(|path| {
-                                    path.remote_addr()
-                                        == &iroh::TransportAddr::Custom(b_tcp.clone())
-                                })
-                                .and_then(|path| {
-                                    path.start_probe().ok().map(|probe| (path.id(), probe))
+                let tcp_path = tokio::time::timeout(Duration::from_secs(3), async {
+                    let mut paths = left.paths_stream();
+                    let id = paths
+                        .wait_any(|path| path.remote_addr() == &destination)
+                        .await
+                        .expect("dialer's TCP path must open")
+                        .id();
+                    // The receiver sees the connected peer socket, not the
+                    // dialer's listener. Use the same QUIC path ID on both ends.
+                    let probe_current_binding = async |control: &iroh::endpoint::ControlHandle| {
+                        let mut probe = None;
+                        loop {
+                            if probe.is_none() {
+                                probe = control.paths().get(id).and_then(|path| {
+                                    assert!(matches!(
+                                        path.remote_addr(),
+                                        iroh::TransportAddr::Custom(addr)
+                                            if addr.id() == DATA_TRANSPORT_ID
+                                    ));
+                                    path.start_probe().ok()
                                 });
+                            }
+                            match probe.as_ref().map(|probe| probe.is_acknowledged()) {
+                                Some(Ok(true)) => return,
+                                // The first packets can establish the concrete
+                                // local binding and invalidate a provisional probe.
+                                Some(Err(_)) => probe = None,
+                                _ => {}
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
                         }
-                        if right_probe.is_none() {
-                            right_probe = right
-                                .paths()
-                                .iter()
-                                .find(|path| {
-                                    path.remote_addr()
-                                        == &iroh::TransportAddr::Custom(a_tcp.clone())
-                                })
-                                .and_then(|path| {
-                                    path.start_probe().ok().map(|probe| (path.id(), probe))
-                                });
-                        }
-                        if left_probe
-                            .as_ref()
-                            .is_some_and(|(_, probe)| probe.is_acknowledged() == Ok(true))
-                            && right_probe
-                                .as_ref()
-                                .is_some_and(|(_, probe)| probe.is_acknowledged() == Ok(true))
-                        {
-                            break (left_probe.unwrap().0, right_probe.unwrap().0);
-                        }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
+                    };
+                    tokio::join!(probe_current_binding(&left), probe_current_binding(&right));
+                    id
                 })
                 .await
                 .expect("alternate private control has fresh ACKs on both sides");
-                assert!(left.qualify_data_path(left_tcp, vec![]).await.is_err());
-                assert!(right.qualify_data_path(right_tcp, vec![]).await.is_err());
+                assert!(left.qualify_data_path(tcp_path, vec![]).await.is_err());
+                assert!(right.qualify_data_path(tcp_path, vec![]).await.is_err());
 
                 for (control, id) in [(&left, left_ip), (&right, right_ip)] {
                     if let Some(path) = control.paths().get(id) {
@@ -1130,9 +1128,7 @@ async fn a_retired_native_probe_cannot_release_an_ordinary_handle_through_live_p
         loop {
             let late = socket_release(&sockets);
             let tcp_late = tcp_listener_closed(&tcp_sockets);
-            if late.iter().all(|released| *released)
-                && tcp_late.iter().all(|released| *released)
-            {
+            if late.iter().all(|released| *released) && tcp_late.iter().all(|released| *released) {
                 break (late, tcp_late);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1574,8 +1570,8 @@ async fn exchange_healthy_stream(
 
 #[cfg(feature = "rtc-probe")]
 #[tokio::test]
-async fn cancel_or_timeout_after_real_rtc_answer_retires_candidate_and_late_answer_cannot_revive_it()
- {
+async fn cancel_or_timeout_after_real_rtc_answer_retires_candidate_and_late_answer_cannot_revive_it(
+) {
     use miopunch_native_probe::{rtc_association as protocol, rtc_wire};
     use webrtc::{
         data_channel::RTCDataChannelInit,
@@ -1775,199 +1771,92 @@ async fn cancel_or_timeout_after_real_rtc_answer_retires_candidate_and_late_answ
     tokio::join!(a.close(), b.close());
 }
 
-#[path = "../support/contact_broker.rs"]
-#[allow(dead_code)]
-mod contact_override_broker;
+#[path = "../support/delayed_relay.rs"]
+mod delayed_relay;
 
 #[tokio::test]
-async fn contact_override_cannot_borrow_another_facility_permission_at_same_native_url() {
+async fn relay_hints_cannot_borrow_permission_from_another_origin_or_use() {
     use miopunch_native_probe::{
-        mqtt_datagram::MqttFacility,
-        mqtt_transport::{MqttTransport, Traffic},
+        client_invitation::BootstrapContact,
         resources::{Resource, ResourceUse},
     };
-    use std::{collections::BTreeSet, sync::atomic::Ordering};
+
+    let (a, a_url, _) = crate::common::spawn_local_relay_config(false).await;
+    let (b, b_url, mut config) = crate::common::spawn_local_relay_config(false).await;
+    config.disabled_uses.remove(&ResourceUse::Observation);
+    config.replacement.as_mut().unwrap().push(Resource {
+        url: a_url.clone(),
+        uses: [ResourceUse::Observation].into(),
+        limitation: "approved for observation only".into(),
+    });
+    let unknown = format!("{}/unknown", b_url.trim_end_matches('/'));
+    let hints = BootstrapContact {
+        relays: vec![a_url.clone(), b_url.clone(), unknown.clone()],
+    };
+    hints.validate().unwrap();
+    assert!(
+        serde_json::from_value::<BootstrapContact>(serde_json::json!({
+            "relays": [b_url],
+            "unexpected": []
+        }))
+        .is_err()
+    );
+    assert!(config.allows(&a_url, ResourceUse::Observation));
+    assert!(!config.allows(&a_url, ResourceUse::DataRelay));
+    assert!(config.allows(&b_url, ResourceUse::DataRelay));
+    assert!(!config.allows(&b_url, ResourceUse::Observation));
+    // An unlisted origin cannot borrow consent from another origin.
+    let unlisted = "http://unlisted.invalid/";
+    assert!(!config.allows(unlisted, ResourceUse::DataRelay));
+    assert!(config.allows(&unknown, ResourceUse::DataRelay));
+    let allowed = config.relay_map(ResourceUse::DataRelay).unwrap().urls::<Vec<_>>();
+    assert_eq!(allowed.len(), 1);
+    assert_eq!(allowed[0].as_str().trim_end_matches('/'), b_url.trim_end_matches('/'));
 
     let dir = tempfile::tempdir().unwrap();
-    let node = NativeNetwork::create(dir.path().join("node"))
-        .await
-        .unwrap();
-    let broker = contact_override_broker::Broker::new().await;
-    let native_url = format!("mqtt://{}/", broker.address);
-    let a = MqttFacility::new(
-        "facility-a".into(),
-        native_url.clone(),
-        "wss://a.invalid/mqtt".into(),
-    )
-    .unwrap();
-    let b = MqttFacility::new(
-        "facility-b".into(),
-        native_url.clone(),
-        "wss://b.invalid/mqtt".into(),
-    )
-    .unwrap();
-    let unknown = MqttFacility::new(
-        "facility-c".into(),
-        native_url.clone(),
-        "wss://c.invalid/mqtt".into(),
-    )
-    .unwrap();
-    let remapped_b = MqttFacility::new(
-        b.logical_id.clone(),
-        native_url.clone(),
-        "wss://changed-b.invalid/mqtt".into(),
-    )
-    .unwrap();
-    let mut config = node.resource_configuration().unwrap();
-    config.replacement = Some(vec![Resource {
-        url: native_url,
-        uses: BTreeSet::from([ResourceUse::Signaling]),
-        limitation: "owned loopback permission regression".into(),
-    }]);
-    config.mqtt_facilities = vec![a.clone(), b.clone()];
-    let reserve = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let udp_address = reserve.local_addr().unwrap();
-    drop(reserve);
-    let builder = || {
-        Endpoint::builder(iroh::endpoint::presets::Minimal)
-            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
-            .bind_addr(udp_address)
-            .unwrap()
-    };
-    let mut denied_cases = Vec::new();
-    for (name, disabled, facility) in [
-        ("wss-disabled", a.wss_url.clone(), Some(&a)),
-        ("logical-id-disabled", a.logical_id.clone(), Some(&a)),
-        ("unsaved-descriptor", a.wss_url.clone(), Some(&unknown)),
-        (
-            "same-id-changed-wss-descriptor",
-            a.wss_url.clone(),
-            Some(&remapped_b),
-        ),
-        (
-            "raw-cannot-borrow-mapped-permission",
-            a.wss_url.clone(),
-            None,
-        ),
-    ] {
-        config.disabled = BTreeSet::from([(disabled, ResourceUse::Signaling)]);
-        node.save_resource_configuration(&config).unwrap();
-        let traffic = Arc::new(Traffic::default());
-        // Empty constructor policy deliberately defers consent to the actual
-        // saved-policy SDK bind entrance rather than testing constructor refusal.
-        let contact = Arc::new(match facility {
-            Some(facility) => {
-                MqttTransport::from_facility(facility, &[], traffic.clone(), None).unwrap()
-            }
-            None => MqttTransport::new(broker.address, traffic.clone()),
-        });
-        let before = broker.connections.load(Ordering::SeqCst);
-        let result = node
-            .bind_configured_endpoint_with_contact(builder(), contact.clone())
-            .await;
-        let denied = result.as_ref().err().is_some_and(|error| {
-            matches!(error, miopunch_native_probe::native_network::NodeError::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied)
-        });
-        let no_driver_started = traffic.snapshot()["driver_active"] == 0;
-        if let Ok(endpoint) = result {
-            // Retire the incorrectly accepted red path before any assertion.
-            let _ = tokio::time::timeout(Duration::from_secs(1), contact.wait_ready()).await;
-            endpoint.close().await;
-            contact.wait_driver_closed().await.unwrap();
-        }
-        let sockets = broker.no_sockets().await;
-        let no_broker_socket = broker.connections.load(Ordering::SeqCst) == before;
-        let udp_released = std::net::UdpSocket::bind(udp_address).is_ok();
-        println!(
-            "{}",
-            serde_json::json!({"event":"contact-override-permission","case":name,"denied":denied,"noDriverStarted":no_driver_started,"noBrokerSocket":no_broker_socket,"brokerImmediateEmpty":sockets.immediate_empty,"brokerLateEmpty":sockets.late_empty,"udpReleased":udp_released})
-        );
-        denied_cases.push((
-            name,
-            denied && no_driver_started && no_broker_socket && udp_released,
-        ));
-    }
-    config.disabled = BTreeSet::from([(a.wss_url.clone(), ResourceUse::Signaling)]);
+    let node = NativeNetwork::create(dir.path().join("node")).await.unwrap();
     node.save_resource_configuration(&config).unwrap();
-    let permitted = Arc::new(
-        MqttTransport::from_facility(&b, &[], Arc::new(Traffic::default()), None).unwrap(),
-    );
-    let endpoint = node
-        .bind_configured_endpoint_with_contact(builder(), permitted.clone())
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), permitted.wait_ready())
-        .await
-        .unwrap()
-        .unwrap();
-    let allowed_b_ready = permitted.route().is_ok();
+    let endpoint = node.bind_configured_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), endpoint.endpoint().online())
+        .await.expect("permitted relay must become ready");
+    assert!(b.metrics().server.http_connections.get() > 0);
+    assert_eq!(a.metrics().server.http_connections.get(), 0);
     endpoint.close().await;
-    permitted.wait_driver_closed().await.unwrap();
-    let b_retired = broker.no_sockets().await;
-    let udp_released_after_b = std::net::UdpSocket::bind(udp_address).is_ok();
+    let before_disabled = b.metrics().server.http_connections.get();
 
-    // Preserve the explicit URL-policy legacy path when there is no facility
-    // mapping to borrow, and still reject that raw resource once disabled.
-    config.mqtt_facilities.clear();
-    config.disabled.clear();
+    // The disabled origin also denies alternate spellings of its path.
+    config
+        .disabled
+        .insert((format!("{b_url}alternate"), ResourceUse::DataRelay));
+    assert!(!config.allows(&b_url, ResourceUse::DataRelay));
+    assert!(!config.allows(&unknown, ResourceUse::DataRelay));
+    assert!(config.relay_map(ResourceUse::DataRelay).unwrap().is_empty());
     node.save_resource_configuration(&config).unwrap();
-    let raw = Arc::new(MqttTransport::new(
-        broker.address,
-        Arc::new(Traffic::default()),
-    ));
     let endpoint = node
-        .bind_configured_endpoint_with_contact(builder(), raw.clone())
+        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), raw.wait_ready())
-        .await
-        .unwrap()
-        .unwrap();
-    let unmapped_raw_ready = raw.route().is_ok();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(endpoint.addr().relay_urls().next().is_none());
+    assert_eq!(a.metrics().server.http_connections.get(), 0);
+    assert_eq!(b.metrics().server.http_connections.get(), before_disabled);
     endpoint.close().await;
-    raw.wait_driver_closed().await.unwrap();
-    let raw_retired = broker.no_sockets().await;
-    config.disabled = BTreeSet::from([(
-        format!("mqtt://{}/", broker.address),
-        ResourceUse::Signaling,
-    )]);
-    node.save_resource_configuration(&config).unwrap();
-    let raw_denied = node
-        .bind_configured_endpoint_with_contact(
-            builder(),
-            Arc::new(MqttTransport::new(
-                broker.address,
-                Arc::new(Traffic::default()),
-            )),
-        )
-        .await
-        .is_err();
     node.close().await;
-    broker.close().await;
-    println!(
-        "{}",
-        serde_json::json!({"event":"contact-override-neighbor-policy","allowedBReady":allowed_b_ready,"allowedBRetiredLate":b_retired.late_empty,"udpReleasedAfterB":udp_released_after_b,"unmappedRawReady":unmapped_raw_ready,"unmappedRawRetiredLate":raw_retired.late_empty,"disabledRawDenied":raw_denied})
-    );
-    assert!(
-        denied_cases.iter().all(|(_, passed)| *passed),
-        "saved policy bypass: {denied_cases:?}"
-    );
-    assert!(allowed_b_ready && b_retired.late_empty && udp_released_after_b);
-    assert!(unmapped_raw_ready && raw_retired.late_empty && raw_denied);
+    let (a, b) = tokio::join!(a.shutdown(), b.shutdown());
+    a.unwrap();
+    b.unwrap();
 }
-
-#[path = "../support/relay_contact_broker.rs"]
-mod relay_contact_broker;
 
 #[test]
 fn first_member_admission_preserves_nat_budget_deferral_across_a_rebind() {
     crate::common::run_with_large_stack("rtc-first-member-admission", || async {
+        use crate::member_signaling_fixture::{admit_forwarder, contact, ForwardingMember};
         use miopunch_native_probe::{
-            control_session::ControlSession,
-            mqtt_transport::{MqttTransport, Traffic},
-            resources::{Resource, ResourceContactError, ResourceUse},
+            control_session::ControlSession, resources::ResourceContactError,
         };
-        let (_directory, a, b) = admitted_pair().await;
+        let (directory, mut a, mut b) = admitted_pair().await;
+        let hub = admit_forwarder(&mut a, &mut b, &directory.path().join("forwarder")).await;
+        let mut forwarding = ForwardingMember::new(hub).await;
         for node in [&a, &b] {
             let mut config = node.resource_configuration().unwrap();
             config.tcp_direct_disabled = true;
@@ -1993,56 +1882,35 @@ fn first_member_admission_preserves_nat_budget_deferral_across_a_rebind() {
                 .await
         },);
         let (client, server) = (client.unwrap(), server.unwrap());
-        let control =
-            ControlSession::with_data_handoff(old_b.endpoint().control_handle(&server), |_| async {
+        let control = ControlSession::with_data_handoff(
+            old_b.endpoint().control_handle(&server),
+            |_| async {
                 panic!("holding observation evidence never releases business");
-            });
+            },
+        );
         let held = b
             .control_udp()
             .observe(&control, &b.admission_gate())
             .await
             .unwrap();
 
-        let broker = relay_contact_broker::Broker::new().await;
-        for node in [&a, &b] {
-            let mut config = node.resource_configuration().unwrap();
-            config.replacement = Some(vec![Resource {
-                url: format!("mqtt://{}/", broker.address),
-                uses: [ResourceUse::Signaling].into(),
-                limitation: "owned control-only broker".into(),
-            }]);
-            config.tcp_direct_disabled = true;
-            config.member_data_relay_disabled = true;
-            node.save_resource_configuration(&config).unwrap();
-        }
         let builder = || {
             Endpoint::builder(iroh::endpoint::presets::Minimal)
                 .clear_ip_transports()
                 .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
         };
-        let contact = || {
-            Arc::new(MqttTransport::new(
-                broker.address,
-                Arc::new(Traffic::default()),
-            ))
-        };
-        let (at, bt) = (contact(), contact());
+        let (at, bt) = (forwarding.carrier(&a), forwarding.carrier(&b));
         let a_endpoint = a
-            .bind_configured_endpoint_with_contact(builder(), at.clone())
+            .bind_configured_endpoint_with(builder().add_custom_transport(at.clone()))
             .await
             .unwrap();
         let b_endpoint = b
-            .bind_configured_endpoint_with_contact(builder(), bt.clone())
+            .bind_configured_endpoint_with(builder().add_custom_transport(bt.clone()))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::try_join!(at.wait_ready(), bt.wait_ready()).unwrap();
-        })
-        .await
-        .unwrap();
-        let target = iroh::EndpointAddr::new(b_endpoint.endpoint().id()).with_addrs([
-            iroh::TransportAddr::Custom(MqttTransport::address(&bt.route().unwrap()).unwrap()),
-        ]);
+        forwarding.attach(&a, &at).await;
+        forwarding.attach(&b, &bt).await;
+        let target = contact(&bt, b_endpoint.endpoint().id());
         for peer_deferred in [true, false] {
             let (result, accepted) =
                 tokio::join!(a_endpoint.connect(target.clone(), MEMBER_ALPN), async {
@@ -2088,28 +1956,27 @@ fn first_member_admission_preserves_nat_budget_deferral_across_a_rebind() {
             b_endpoint.close()
         );
         tokio::join!(a.close(), b.close());
-        broker.close().await;
+        forwarding.close().await;
     });
 }
 
-#[tokio::test]
-async fn late_home_relay_connection_after_mqtt_ready_preserves_the_same_sdk_member() {
-    use miopunch_native_probe::{
-        mqtt_transport::{MqttTransport, Traffic},
-        resources::{Resource, ResourceUse},
-    };
+#[test]
+fn late_home_relay_connection_after_member_signaling_ready_preserves_the_same_sdk_member() {
+    crate::common::run_with_large_stack("rtc-late-home-relay", late_home_relay_story);
+}
+
+async fn late_home_relay_story() {
+    use crate::member_signaling_fixture::{admit_forwarder, bind_outer, contact, ForwardingMember};
+    use miopunch_native_probe::resources::{Resource, ResourceUse};
     use n0_watcher::Watcher;
-    use std::collections::BTreeSet;
     let mut outcomes = Vec::new();
     for cold in [false, true] {
-        let (_directory, a, b) = admitted_pair().await;
-    for node in [&a, &b] {
-        let mut config = node.resource_configuration().unwrap();
-        config.tcp_direct_disabled = true;
-        config.tcp_listen = None;
-        node.save_resource_configuration(&config).unwrap();
-    }
-        let broker = relay_contact_broker::Broker::new().await;
+        let (directory, mut a, mut b) = admitted_pair().await;
+        let hub = admit_forwarder(&mut a, &mut b, &directory.path().join("forwarder")).await;
+        let mut forwarding = ForwardingMember::new(hub).await;
+        let (at, bt) = (forwarding.carrier(&a), forwarding.carrier(&b));
+        let a_outer = bind_outer(&a, &directory.path().join("a")).await;
+        let b_outer = bind_outer(&b, &directory.path().join("b")).await;
         let mut relay_config = iroh_relay::server::ServerConfig::default();
         relay_config.relay = Some(iroh_relay::server::RelayConfig::new((
             Ipv4Addr::LOCALHOST,
@@ -2119,71 +1986,49 @@ async fn late_home_relay_connection_after_mqtt_ready_preserves_the_same_sdk_memb
             .await
             .unwrap();
         let backend = relay.http_url().unwrap();
-        let gate = relay_contact_broker::RelayGate::new(
-            (Ipv4Addr::LOCALHOST, backend.port().unwrap()).into(),
-        )
-        .await;
+        let gate =
+            delayed_relay::RelayGate::new((Ipv4Addr::LOCALHOST, backend.port().unwrap()).into())
+                .await;
         let relay_url: iroh::RelayUrl = format!("http://{}/", gate.address).parse().unwrap();
         for node in [&a, &b] {
             let mut config = node.resource_configuration().unwrap();
-            config.replacement = Some(vec![
-                Resource {
-                    url: format!("mqtt://{}/", broker.address),
-                    uses: BTreeSet::from([ResourceUse::Signaling]),
-                    limitation: "owned routed MQTT SDK fault fixture".into(),
-                },
-                Resource {
-                    url: relay_url.to_string(),
-                    uses: BTreeSet::from([ResourceUse::DataRelay]),
-                    limitation: "owned actual Iroh relay timing fixture".into(),
-                },
-            ]);
+            config.replacement = Some(vec![Resource {
+                url: relay_url.to_string(),
+                uses: [ResourceUse::DataRelay].into(),
+                limitation: "owned actual Iroh relay timing fixture".into(),
+            }]);
             config.udp_direct_disabled = true;
             config.tcp_direct_disabled = true;
             config.member_data_relay_disabled = true;
             config.disabled_uses.insert(ResourceUse::Observation);
             node.save_resource_configuration(&config).unwrap();
         }
-        let bt = Arc::new(MqttTransport::new(
-            broker.address,
-            Arc::new(Traffic::default()),
-        ));
         let capture = Arc::new(Mutex::new(None));
         let be = b
-            .bind_configured_endpoint_with_contact(
+            .bind_configured_endpoint_with(
                 Endpoint::builder(iroh::endpoint::presets::Minimal)
                     .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
-                    .hooks(CaptureRestrictedConnection(capture.clone())),
-                bt.clone(),
+                    .hooks(CaptureRestrictedConnection(capture.clone()))
+                    .add_custom_transport(bt.clone()),
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), bt.wait_ready())
-            .await
-            .unwrap()
-            .unwrap();
+        forwarding.attach_endpoint(b_outer, &bt).await;
         tokio::time::timeout(Duration::from_secs(2), be.endpoint().online())
             .await
             .unwrap();
         if cold {
             gate.hold_new();
         }
-        let at = Arc::new(MqttTransport::new(
-            broker.address,
-            Arc::new(Traffic::default()),
-        ));
         let ae = a
-            .bind_configured_endpoint_with_contact(
+            .bind_configured_endpoint_with(
                 Endpoint::builder(iroh::endpoint::presets::Minimal)
-                    .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled),
-                at.clone(),
+                    .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+                    .add_custom_transport(at.clone()),
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), at.wait_ready())
-            .await
-            .unwrap()
-            .unwrap();
+        forwarding.attach_endpoint(a_outer, &at).await;
         if !cold {
             tokio::time::timeout(Duration::from_secs(2), ae.endpoint().online())
                 .await
@@ -2202,20 +2047,29 @@ async fn late_home_relay_connection_after_mqtt_ready_preserves_the_same_sdk_memb
             ae.endpoint().bound_sockets().is_empty() && be.endpoint().bound_sockets().is_empty();
         let fixture_matched =
             a_initial == 1 && b_initial == 1 && initial_connected == [!cold, true] && no_ip_sockets;
-        let target =
-            iroh::EndpointAddr::new(be.endpoint().id()).with_addrs([iroh::TransportAddr::Custom(
-                MqttTransport::address(&bt.route().unwrap()).unwrap(),
-            )]);
+        let target = contact(&bt, be.endpoint().id());
+        let caller_signaling = iroh::endpoint::IncomingAddr::Custom(at.address().unwrap());
+        let gates = [a.admission_gate(), b.admission_gate()];
+        let session_counts = || {
+            gates
+                .each_ref()
+                .map(|gate| gate.qualification_fixture()["sessions"].as_u64().unwrap())
+        };
+        let authenticated_sessions = session_counts().map(|count| count + 1);
         let started = std::time::Instant::now();
         let deadline = n0_future::time::Instant::now() + Duration::from_secs(2);
         let release = async {
             if cold {
-                let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                    while capture.lock().unwrap().is_none() {
+                // The ordinary handshake hook runs after data qualification,
+                // which itself needs the relay. The gate records the admitted
+                // member session as soon as the protected identity agrees.
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while session_counts() != authenticated_sessions {
                         tokio::time::sleep(Duration::from_millis(2)).await;
                     }
                 })
-                .await;
+                .await
+                .expect("authenticate over member signaling before enabling the relay");
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 gate.release();
             }
@@ -2233,6 +2087,7 @@ async fn late_home_relay_connection_after_mqtt_ready_preserves_the_same_sdk_memb
                     .await
                     .map_err(|_| ConnectError::DeadlineExceeded)?
                     .ok_or(ConnectError::DataPathUnavailable)?;
+                assert_eq!(incoming.remote_addr(), caller_signaling);
                 coordinator_b
                     .accept(
                         incoming,
@@ -2249,6 +2104,8 @@ async fn late_home_relay_connection_after_mqtt_ready_preserves_the_same_sdk_memb
         let mut selected_relay = false;
         let mut gate_checked = false;
         if let (Ok(outgoing), Ok(incoming)) = (&outgoing, &incoming) {
+            let initial = capture.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
+            assert_eq!(incoming.stable_id(), initial.stable_id());
             streams(outgoing, incoming).await;
             matched = outgoing.remote_id().as_bytes() == b.status().node_id.as_bytes()
                 && incoming.remote_id().as_bytes() == a.status().node_id.as_bytes();
@@ -2265,35 +2122,32 @@ async fn late_home_relay_connection_after_mqtt_ready_preserves_the_same_sdk_memb
         }
         println!(
             "{}",
-            serde_json::json!({"event":"cold-relay-sdk-result","scope":"two reopened native SDK members with owned MQTT and actual Iroh relay; no browser/public claim","coldHome":cold,"initialHomeCounts":[a_initial,b_initial],"initialHomeConnected":initial_connected,"noIpObservationSockets":no_ip_sockets,"fixtureMatched":fixture_matched,"endHomeCounts":[ae.endpoint().addr().relay_urls().count(),be.endpoint().addr().relay_urls().count()],"memberHandlesReturned":success,"identityMatched":matched,"gateChecked":gate_checked,"selectedRelay":selected_relay,"callerMs":caller_ms,"callerBudgetMs":2000,"clientError":outgoing.as_ref().err().map(ToString::to_string),"serverError":incoming.as_ref().err().map(ToString::to_string)})
+            serde_json::json!({"event":"cold-relay-sdk-result","scope":"two reopened native SDK members with member signaling and an owned Iroh relay; no browser/public claim","coldHome":cold,"initialHomeCounts":[a_initial,b_initial],"initialHomeConnected":initial_connected,"noIpObservationSockets":no_ip_sockets,"fixtureMatched":fixture_matched,"endHomeCounts":[ae.endpoint().addr().relay_urls().count(),be.endpoint().addr().relay_urls().count()],"memberHandlesReturned":success,"identityMatched":matched,"gateChecked":gate_checked,"selectedRelay":selected_relay,"callerMs":caller_ms,"callerBudgetMs":2000,"clientError":outgoing.as_ref().err().map(ToString::to_string),"serverError":incoming.as_ref().err().map(ToString::to_string)})
         );
         drop((outgoing, incoming));
         capture.lock().unwrap().take();
         let cleanup = std::time::Instant::now();
         tokio::join!(ae.close(), be.close());
-        let (driver_a, driver_b) = tokio::join!(at.wait_driver_closed(), bt.wait_driver_closed());
-        driver_a.unwrap();
-        driver_b.unwrap();
+        forwarding.close().await;
+        let driver_zero = at.address().is_err() && bt.address().is_err();
         tokio::join!(a.close(), b.close());
-        let retirement = relay_contact_broker::retired(&broker, &gate).await;
-        let driver_zero = at.traffic().snapshot()["driver_active"] == 0
-            && bt.traffic().snapshot()["driver_active"] == 0;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while gate.active() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("relay sessions close with the SDK endpoints");
+        assert!(driver_zero);
         println!(
-            "{}",
-            serde_json::json!({"event":"cold-relay-sdk-cleanup","coldHome":cold,"cleanupMs":cleanup.elapsed().as_millis(),"socketsImmediateEmpty":retirement.0,"socketSettleMs":retirement.1,"socketsLateEmpty":retirement.2,"driversZero":driver_zero,"forced":false})
+            "cold-relay-sdk-cleanup cold={cold} cleanup_ms={}",
+            cleanup.elapsed().as_millis()
         );
         gate.close().await;
-        broker.close().await;
         relay.shutdown().await.unwrap();
         outcomes.push((
             cold,
-            success
-                && matched
-                && selected_relay
-                && gate_checked
-                && retirement.2
-                && driver_zero
-                && fixture_matched,
+            success && matched && selected_relay && gate_checked && driver_zero && fixture_matched,
         ));
     }
     assert!(

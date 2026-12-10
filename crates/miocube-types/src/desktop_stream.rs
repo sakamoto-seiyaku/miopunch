@@ -1,4 +1,11 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
 use serde::{Deserialize, Serialize};
+
+use crate::links::MemberPathKind;
 
 pub const MAX_STREAM_WIDTH: u32 = 3840;
 pub const MAX_STREAM_HEIGHT: u32 = 2160;
@@ -416,7 +423,18 @@ pub enum ViewerEvent {
     KeepAlive,
 }
 
-use crate::links::MemberPathKind;
+pub type IssueTime = std::time::Instant;
+
+pub const VIEWER_PREFS_FILE_NAME: &str = "desktop-stream-viewer-prefs.json";
+pub const AUDIO_VOLUME_STEPS: [u8; 4] = [25, 50, 75, 100];
+
+fn default_audio_volume_percent() -> u8 {
+    100
+}
+
+fn default_host_mute_enabled() -> bool {
+    true
+}
 
 /// Clamps any volume percentage to the discrete UI steps `{25, 50, 75, 100}`.
 pub fn clamp_audio_volume_percent(percent: u8) -> u8 {
@@ -428,8 +446,10 @@ pub fn clamp_audio_volume_percent(percent: u8) -> u8 {
     }
 }
 
-/// Viewer control values, independent of preference storage.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Persisted viewer-side desktop stream preferences stored atomically in
+/// `<data_dir>/desktop-stream-viewer-prefs.json`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ViewerPrefs {
     pub codec: Codec,
     pub resolution_cap: EncodeResolutionCap,
@@ -439,22 +459,29 @@ pub struct ViewerPrefs {
     pub hide_floating_button: bool,
     /// Host display resolution policy (`保持主机` / `跟随观看端`), independent
     /// of the encode-resolution cap.
+    #[serde(default)]
     pub host_display_mode: HostDisplayMode,
     /// Last viewer-picked host display (`None` = host primary). The host
     /// falls back to its primary display when this one is gone.
+    #[serde(default)]
     pub display_id: Option<u32>,
     /// Optional immersive system-key passthrough: while the viewer window is
     /// focused, `Win`, `Alt+Tab` and `Alt+Esc` go to the remote host.
+    #[serde(default)]
     pub immersive_keys: bool,
     /// Parsec-style constant FPS (`恒定帧率`): the host repeats the last
     /// desktop frame (GPU-only) so the encoder keeps the target cadence on a
     /// static desktop. Off by default.
+    #[serde(default)]
     pub constant_fps: bool,
     /// Whether viewer requests desktop audio from the host (`true` by default).
+    #[serde(default = "default_audio_enabled")]
     pub audio_enabled: bool,
     /// Viewer local playback volume clamped to `{25, 50, 75, 100}` (`100` by default).
+    #[serde(default = "default_audio_volume_percent")]
     pub audio_volume_percent: u8,
     /// Host-side preference: mute host local playback while a viewer is connected (`true` by default).
+    #[serde(default = "default_host_mute_enabled")]
     pub host_mute_enabled: bool,
 }
 
@@ -475,6 +502,55 @@ impl Default for ViewerPrefs {
             audio_volume_percent: 100,
             host_mute_enabled: true,
         }
+    }
+}
+
+impl ViewerPrefs {
+    pub fn normalized(mut self) -> Self {
+        self.audio_volume_percent = clamp_audio_volume_percent(self.audio_volume_percent);
+        self
+    }
+
+    pub fn stream_settings(self) -> StreamSettings {
+        StreamSettings {
+            codec: self.codec,
+            resolution_cap: self.resolution_cap,
+            target_fps: self.target_fps,
+            max_bitrate: self.max_bitrate,
+            host_display_mode: self.host_display_mode,
+            display_id: self.display_id,
+            client_monitor_size: None,
+            constant_fps: self.constant_fps,
+            audio_enabled: self.audio_enabled,
+        }
+    }
+
+    pub fn with_stream_settings(mut self, settings: StreamSettings) -> Self {
+        self.codec = settings.codec;
+        self.resolution_cap = settings.resolution_cap;
+        self.target_fps = settings.target_fps;
+        self.max_bitrate = settings.max_bitrate;
+        self.host_display_mode = settings.host_display_mode;
+        self.display_id = settings.display_id;
+        self.constant_fps = settings.constant_fps;
+        self.audio_enabled = settings.audio_enabled;
+        self
+    }
+
+    pub fn path_in(data_dir: &Path) -> PathBuf {
+        data_dir.join(VIEWER_PREFS_FILE_NAME)
+    }
+
+    /// Loads preferences from `<data_dir>/desktop-stream-viewer-prefs.json`.
+    /// Missing, unreadable, or corrupt files safely fall back to defaults.
+    pub fn load(data_dir: &Path) -> Self {
+        let path = Self::path_in(data_dir);
+        let Ok(bytes) = fs::read(&path) else {
+            return Self::default();
+        };
+        serde_json::from_slice::<Self>(&bytes)
+            .unwrap_or_default()
+            .normalized()
     }
 }
 
@@ -534,7 +610,7 @@ pub enum ViewerPhase {
 pub struct CtrlAltDelFeedback {
     pub outcome: CtrlAltDelOutcome,
     pub detail: Option<String>,
-    pub at: std::time::Instant,
+    pub at: IssueTime,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -550,7 +626,7 @@ pub struct ViewerStatus {
     pub route: Option<MemberPathKind>,
     pub rtt_ms: Option<u64>,
     pub last_issue: Option<StreamIssue>,
-    pub last_issue_at: Option<std::time::Instant>,
+    pub last_issue_at: Option<IssueTime>,
     /// Host displays advertised by the connected session (empty when not connected).
     pub displays: DisplayTopology,
     /// Media-stream resets caused by `SendBacklog` or `KeyframeRequested`
@@ -619,5 +695,145 @@ impl Default for ViewerStatus {
 impl ViewerStatus {
     pub fn encoder_name(&self) -> Option<&'static str> {
         Some(self.encoder_backend?.implementation_name(self.encoder?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_clamps_at_each_step_boundary() {
+        for (percent, expected) in [
+            (0, 25),
+            (37, 25),
+            (38, 50),
+            (62, 50),
+            (63, 75),
+            (87, 75),
+            (88, 100),
+            (255, 100),
+        ] {
+            assert_eq!(clamp_audio_volume_percent(percent), expected, "{percent}%");
+        }
+        assert_eq!(
+            AUDIO_VOLUME_STEPS.map(clamp_audio_volume_percent),
+            AUDIO_VOLUME_STEPS
+        );
+    }
+
+    #[test]
+    fn viewer_prefs_preserve_defaults_for_older_json() {
+        let defaults = ViewerPrefs::default();
+        assert_eq!(defaults.stream_settings(), StreamSettings::default());
+        assert!(defaults.vsync);
+        assert!(!defaults.hide_floating_button && !defaults.immersive_keys);
+        assert!(defaults.host_mute_enabled);
+        assert_eq!(defaults.audio_volume_percent, 100);
+        assert_eq!(serde_json::from_str::<ViewerPrefs>("{}").unwrap(), defaults);
+
+        let prefs: ViewerPrefs = serde_json::from_str(
+            r#"{"codec":"hevc","audio_enabled":false,"audio_volume_percent":62}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            prefs.normalized(),
+            ViewerPrefs {
+                codec: Codec::Hevc,
+                audio_enabled: false,
+                audio_volume_percent: 50,
+                ..defaults
+            }
+        );
+        assert_eq!(
+            serde_json::from_slice::<ViewerPrefs>(&serde_json::to_vec(&prefs).unwrap()).unwrap(),
+            prefs
+        );
+        assert_eq!(
+            ViewerPrefs::path_in(Path::new("data")),
+            Path::new("data").join("desktop-stream-viewer-prefs.json")
+        );
+    }
+
+    #[test]
+    fn viewer_prefs_patches_and_stream_settings_preserve_local_choices() {
+        use ViewerPrefsPatch as Patch;
+
+        let defaults = ViewerPrefs::default();
+        let mut prefs = defaults;
+        Patch::AudioVolumePercent(63).apply(&mut prefs);
+        assert_eq!(
+            prefs,
+            ViewerPrefs {
+                audio_volume_percent: 75,
+                ..defaults
+            }
+        );
+
+        for patch in [
+            Patch::Codec(Codec::H264),
+            Patch::ResolutionCap(EncodeResolutionCap::P1080),
+            Patch::TargetFps(TargetFps::Fps120),
+            Patch::MaxBitrate(MaxBitrate::Mbps20),
+            Patch::HostDisplayMode(HostDisplayMode::UseClient),
+            Patch::DisplayId(Some(2)),
+            Patch::Vsync(false),
+            Patch::HideFloatingButton(true),
+            Patch::ImmersiveKeys(true),
+            Patch::ConstantFps(true),
+            Patch::AudioEnabled(false),
+            Patch::HostMuteEnabled(false),
+        ] {
+            patch.apply(&mut prefs);
+        }
+        let settings = StreamSettings {
+            codec: Codec::H264,
+            resolution_cap: EncodeResolutionCap::P1080,
+            target_fps: TargetFps::Fps120,
+            max_bitrate: MaxBitrate::Mbps20,
+            host_display_mode: HostDisplayMode::UseClient,
+            display_id: Some(2),
+            client_monitor_size: None,
+            constant_fps: true,
+            audio_enabled: false,
+        };
+        assert_eq!(prefs.stream_settings(), settings);
+        let local = ViewerPrefs {
+            vsync: false,
+            hide_floating_button: true,
+            immersive_keys: true,
+            audio_volume_percent: 75,
+            host_mute_enabled: false,
+            ..defaults
+        };
+        assert_eq!(prefs.with_stream_settings(StreamSettings::default()), local);
+        assert_eq!(
+            local.with_stream_settings(StreamSettings {
+                client_monitor_size: Some((1920, 1080)),
+                ..settings
+            }),
+            prefs
+        );
+    }
+
+    #[test]
+    fn viewer_status_starts_closed_and_names_only_a_known_encoder() {
+        let mut status = ViewerStatus::default();
+        assert_eq!(status.phase, ViewerPhase::Closed);
+        assert_eq!(status.displays, DisplayTopology::default());
+        assert_eq!(status.audio_state, AudioHostState::Unavailable);
+        assert!(status.audio_enabled && !status.host_muted);
+        assert_eq!(status.audio_volume_percent, 100);
+        assert_eq!(status.last_issue_at, None);
+        assert_eq!(status.ctrl_alt_del_feedback, None);
+        assert_eq!(status.encoder_name(), None);
+
+        status.encoder_backend = Some(EncoderBackend::Nvenc);
+        assert_eq!(status.encoder_name(), None);
+        status.encoder_backend = None;
+        status.encoder = Some(Codec::Hevc);
+        assert_eq!(status.encoder_name(), None);
+        status.encoder_backend = Some(EncoderBackend::Nvenc);
+        assert_eq!(status.encoder_name(), Some("hevc_nvenc"));
     }
 }

@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     desktop_input::{Button, Input, PhysicalKey, Point, Rect},
-    desktop_stream_experiment::{
+    desktop_stream::{
         AudioFrame, AudioHostState, AudioResetReason, Codec, CtrlAltDelOutcome, DesktopStreamHost,
         DisplayDescriptor, DisplayTopology, EncodeResolutionCap, Frame, HostControlItem,
         HostDisplayMode, HostStreamItem, MaxBitrate, MouseButton, StreamSettings, TargetFps,
@@ -38,13 +38,10 @@ use super::{
         run_companion_pid_sync, run_stream_suspension_coordinator,
     },
     agent_protocol::{
-        AgentAudioFrame, AgentCursorUpdate, AgentInputFeedback, AgentInputPacket, AgentVideoFrame,
-        MAX_VIDEO_FRAME_BYTES, P2_AUDIO_CAPACITY, P3_VIDEO_CAPACITY, StreamInputWireEvent,
-        VIDEO_FRAGMENT_BYTES, VideoFragmentReassembler, decode_audio_frame, decode_cursor_update,
-        decode_input_feedback, decode_input_packet, decode_release_input, decode_video_fragment,
-        decode_video_frame, encode_audio_frame, encode_cursor_update, encode_input_packet,
-        encode_release_input, encode_video_frame, encode_video_frame_fragments,
-        priority_egress_channel,
+        AgentCursorUpdate, AgentInputFeedback, AgentInputPacket, P2_AUDIO_CAPACITY,
+        P3_VIDEO_CAPACITY, StreamInputWireEvent, decode_cursor_update, decode_input_feedback,
+        decode_input_packet, decode_release_input, encode_cursor_update, encode_input_packet,
+        encode_release_input, priority_egress_channel,
     },
     agent_worker::{
         AgentBackend, AgentBridgeConfig, AgentDesktopEvents, AgentDesktopSnapshot,
@@ -58,6 +55,11 @@ use super::{
         write_frame_with_timeout,
     },
     leases::{LeaseKind, LeaseRegistry, MAX_LEASES_PER_CONNECTION},
+    media_mux::{
+        AgentAudioFrame, AgentVideoFrame, EpochScope, MAX_VIDEO_FRAME_BYTES, MediaReceiver,
+        MediaWire, SessionScope, VIDEO_FRAGMENT_BYTES, decode_audio_frame, decode_video_fragment,
+        decode_video_frame, encode_audio_frame, encode_video_frame, encode_video_frame_fragments,
+    },
 };
 
 #[test]
@@ -478,7 +480,7 @@ fn protocol_binary_codecs_roundtrip() {
     assert_eq!(bin.channel, BinaryChannelKind::VideoFrame);
     assert_eq!(decode_video_frame(&bin.payload).expect("decode video"), video);
 
-    // Multi-fragment (>64 KiB) video roundtrip through VideoFragmentReassembler.
+    // Multi-fragment (>64 KiB) video roundtrip through the scoped media receiver.
     let big_video = AgentVideoFrame {
         stream_id: 7,
         frame: Frame {
@@ -492,17 +494,22 @@ fn protocol_binary_codecs_roundtrip() {
     };
     let fragments = encode_video_frame_fragments(&big_video).expect("encode big video");
     assert_eq!(fragments.len(), 4);
-    let mut reassembler = VideoFragmentReassembler::new();
+    let scope = SessionScope {
+        stream_id: big_video.stream_id,
+    };
+    let mut receiver = MediaReceiver::new(MediaWire::Agent, scope, EpochScope::default());
+    // Apply the StreamReconfigured control barrier before its video fragments.
+    assert!(receiver.reset_video(big_video.reconfig_epoch));
     let mut assembled = None;
     for frag in fragments {
         let IpcFrame::Binary(bin) = frag else {
             panic!("expected binary fragment");
         };
-        if let Some(done) = reassembler.push(&bin.payload).expect("push fragment") {
+        if let Some(done) = receiver.video(&bin.payload).expect("push fragment") {
             assembled = Some(done);
         }
     }
-    assert_eq!(assembled, Some(big_video));
+    assert_eq!(assembled, Some(big_video.into()));
 
     let audio = AgentAudioFrame {
         stream_id: 7,
@@ -669,10 +676,11 @@ fn protocol_binary_codecs_roundtrip() {
 #[tokio::test]
 async fn priority_scheduler_p0_overtakes_saturated_p3_video_without_hol_blocking() {
     let (tx, rx) = priority_egress_channel();
+    tx.open_media_session(SessionScope { stream_id: 1 });
     let idr_flag = Arc::new(AtomicBool::new(false));
     tx.bind_idr_rearm_flag(Some(Arc::clone(&idr_flag)));
 
-    // Saturate P3 video beyond P3_VIDEO_CAPACITY: must drop oldest & arm IDR.
+    // Saturate video: drop-tail keeps the IDR and valid prefix, then arms recovery.
     for seq in 0..20u64 {
         assert!(
             tx.send_p3_video_frame(AgentVideoFrame {
@@ -697,7 +705,7 @@ async fn priority_scheduler_p0_overtakes_saturated_p3_video_without_hol_blocking
 
     // Saturate P2 audio beyond P2_AUDIO_CAPACITY: must keep latest ring.
     for seq in 0..15u32 {
-        let frame = encode_audio_frame(&AgentAudioFrame {
+        let frame = AgentAudioFrame {
             stream_id: 1,
             frame: AudioFrame {
                 seq,
@@ -705,8 +713,7 @@ async fn priority_scheduler_p0_overtakes_saturated_p3_video_without_hol_blocking
                 flags: 0,
                 payload: vec![seq as u8; 160],
             },
-        })
-        .unwrap();
+        };
         assert!(tx.send_p2_audio(frame));
     }
 
@@ -743,8 +750,11 @@ async fn priority_scheduler_p0_overtakes_saturated_p3_video_without_hol_blocking
     }
     writer_task.await.unwrap().expect("writer finished cleanly");
 
-    // Expected strict priority order: 2 P0 -> 1 P1 -> 8 P2 (latest 7..15) -> 2 P3 (latest 18..20)
-    assert_eq!(observed.len(), 2 + 1 + P2_AUDIO_CAPACITY + P3_VIDEO_CAPACITY);
+    // Expected order: 2 P0 -> 1 P1 -> 8 P2 (latest audio) -> 2 P3 (valid video prefix).
+    assert_eq!(
+        observed.len(),
+        2 + 1 + P2_AUDIO_CAPACITY + P3_VIDEO_CAPACITY
+    );
     assert!(matches!(
         observed[0],
         IpcFrame::Control(ControlMessage::StreamInputRelease {
@@ -779,7 +789,7 @@ async fn priority_scheduler_p0_overtakes_saturated_p3_video_without_hol_blocking
         };
         assert_eq!(bin.channel, BinaryChannelKind::VideoFrame);
         let decoded = decode_video_frame(&bin.payload).unwrap();
-        assert_eq!(decoded.frame.sequence, (20 - P3_VIDEO_CAPACITY + i) as u64);
+        assert_eq!(decoded.frame.sequence, i as u64);
     }
 }
 
@@ -1601,6 +1611,7 @@ async fn stream_input_suspension_connection_lease_auto_restores_on_viewer_pipe_d
 #[tokio::test]
 async fn priority_scheduler_preempts_fragmented_large_video_with_p0_release() {
     let (tx, rx) = priority_egress_channel();
+    tx.open_media_session(SessionScope { stream_id: 1 });
     // 512 KiB IDR video frame => 8 fragments of 64 KiB each.
     let big_video = AgentVideoFrame {
         stream_id: 1,
@@ -2071,13 +2082,24 @@ async fn generation_fence_drops_stale_p1_key_down_after_p0_release() {
 }
 
 #[tokio::test]
-async fn reconfigure_remains_sticky_when_p3_video_drops_first_frame() {
+async fn reconfigure_remains_sticky_when_a_new_idr_replaces_the_queued_idr() {
     let (tx, rx) = priority_egress_channel();
+    tx.open_media_session(SessionScope { stream_id: 1 });
     let idr_flag = Arc::new(AtomicBool::new(false));
     tx.bind_idr_rearm_flag(Some(Arc::clone(&idr_flag)));
 
-    // Push a Reconfigured first frame (epoch 1), then push 4 more non-reconfigured
-    // frames so the first frame is evicted from the P3 queue before draining!
+    assert!(tx.send_p0_control(ControlMessage::StreamReconfigured {
+        stream_id: 1,
+        reconfigure_epoch: 1,
+        codec: Codec::H264,
+        encoder_implementation: "mock-encoder".to_owned(),
+        width: 1920,
+        height: 1080,
+        topology: None,
+    }));
+
+    // Saturate the queue, then replace the queued reconfigure IDR with a
+    // fresh, unmarked IDR in the same epoch before draining.
     assert!(
         tx.send_p3_video_frame(AgentVideoFrame {
             stream_id: 1,
@@ -2110,8 +2132,8 @@ async fn reconfigure_remains_sticky_when_p3_video_drops_first_frame() {
         );
     }
 
-    // Because the evicted frame had reconfigured=true, IDR must be re-armed AND
-    // the sticky reconfigure marker must remain armed for the subsequent IDR!
+    // Pressure must rearm recovery; the replacement IDR must carry the
+    // pending reconfigure marker instead of dropping a decoder transition.
     assert!(idr_flag.load(Ordering::Acquire));
 
     let (writer_io, mut reader_io) = tokio::io::duplex(64 * 1024);
@@ -2120,19 +2142,33 @@ async fn reconfigure_remains_sticky_when_p3_video_drops_first_frame() {
     let writer_task = tokio::spawn(rx.run_writer(writer_io, WRITE_TIMEOUT, cancel));
 
     let mut frame_reader = FrameReader::new();
-    let mut reassembler = VideoFragmentReassembler::new();
+    let mut receiver = MediaReceiver::new(
+        MediaWire::Agent,
+        SessionScope { stream_id: 1 },
+        EpochScope::default(),
+    );
+    let IpcFrame::Control(ControlMessage::StreamReconfigured {
+        stream_id: 1,
+        reconfigure_epoch,
+        ..
+    }) = frame_reader.read_frame(&mut reader_io).await.unwrap()
+    else {
+        panic!("expected reconfigure control barrier");
+    };
+    assert!(receiver.reset_video(reconfigure_epoch));
     let mut frames = Vec::new();
     while let Ok(IpcFrame::Binary(bin)) = frame_reader.read_frame(&mut reader_io).await {
-        if let Some(v) = reassembler.push(&bin.payload).unwrap() {
+        if let Some(v) = receiver.video(&bin.payload).unwrap() {
             frames.push(v);
         }
     }
     writer_task.await.unwrap().expect("writer done");
-    assert_eq!(frames.len(), P3_VIDEO_CAPACITY);
-    assert!(
-        frames.iter().any(|f| f.frame.random_access && f.reconfig_epoch == 1),
-        "latest IDR frame must carry reconfig_epoch=1 so Service delivers Reconfigured"
-    );
+    assert_eq!(frames.len(), 1);
+    let idr = &frames[0];
+    assert!(idr.reconfigured);
+    assert!(idr.media.frame.random_access);
+    assert_eq!(idr.media.frame.sequence, 5);
+    assert_eq!(idr.media.scope.epoch, 1);
 }
 
 #[tokio::test]
@@ -2260,7 +2296,7 @@ fn host_mute_default_enabled_and_persisted_pref_honored() {
     assert!(hub.load_host_mute_pref_from_data_dir(temp.path()));
 
     // Persisting host_mute_enabled = false via ViewerPrefsStore must be honored.
-    let store = crate::desktop_stream_experiment::ViewerPrefsStore::open(temp.path().to_path_buf());
+    let store = crate::desktop_stream::ViewerPrefsStore::open(temp.path().to_path_buf());
     store
         .set_host_mute_enabled(false)
         .expect("persist host mute false");

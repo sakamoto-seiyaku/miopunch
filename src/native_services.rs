@@ -1,8 +1,10 @@
 //! Durable Native adapter for the shared service ledger and public operations.
 use crate::{
     control_protocol::AuthenticatedControl,
+    forwarding::Protocol,
     native_client::ClientError,
     native_file_transfer::NativeFiles,
+    native_forwarding::ServeConfig,
     native_network::NativeNetwork,
     service_policy::{
         GuestInvitation, GuestStatus, Service, ServiceAccess, ServiceAction, ServiceRule,
@@ -23,11 +25,12 @@ pub(crate) struct NativeServices {
     published_access: Option<PublishedAccess>,
     pub guest: Option<GuestInvitation>,
     clipboard: Option<std::sync::Weak<crate::native_clipboard::NativeClipboard>>,
+    initial_serve: Option<ServeConfig>,
     forwarding: Option<std::sync::Weak<crate::native_forwarding::NativeForwarding>>,
     web: Option<std::sync::Weak<crate::native_web::NativeWeb>>,
     terminal: Option<std::sync::Weak<crate::native_terminal::NativeTerminal>>,
     desktop_input: Option<std::sync::Weak<crate::native_desktop_input::NativeDesktopInput>>,
-    desktop_stream: Option<std::sync::Weak<crate::desktop_stream_experiment::Provider>>,
+    desktop_stream: Option<std::sync::Weak<crate::desktop_stream::Provider>>,
 }
 
 struct PublishedAccess {
@@ -68,9 +71,13 @@ impl NativeServices {
         web: &Arc<crate::native_web::NativeWeb>,
         terminal: &Arc<crate::native_terminal::NativeTerminal>,
         desktop_input: &Arc<crate::native_desktop_input::NativeDesktopInput>,
-        desktop_stream: &Arc<crate::desktop_stream_experiment::Provider>,
+        desktop_stream: &Arc<crate::desktop_stream::Provider>,
         access: ServiceAccess,
     ) {
+        // NativeClient attaches the runtimes before binding the endpoint.
+        if let Some(config) = self.initial_serve.take() {
+            forwarding.restore_serve_config(config);
+        }
         self.clipboard = Some(Arc::downgrade(clipboard));
         self.forwarding = Some(Arc::downgrade(forwarding));
         self.web = Some(Arc::downgrade(web));
@@ -205,6 +212,7 @@ impl NativeServices {
             published_access: None,
             guest,
             clipboard: None,
+            initial_serve: Some(ServeConfig::load(&node.directory)?),
             forwarding: None,
             web: None,
             terminal: None,
@@ -240,14 +248,39 @@ impl NativeServices {
         ))
     }
 
+    pub(crate) async fn declare_forwarding(
+        &mut self,
+        node: &NativeNetwork,
+        files: &Arc<NativeFiles>,
+    ) -> Result<(), ClientError> {
+        let forwarding = self.forwarding.as_ref().and_then(std::sync::Weak::upgrade);
+        let Some(forwarding) = forwarding else {
+            return Ok(());
+        };
+        let access = self.access_shared(node)?;
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            let service = protocol.service();
+            let enabled = forwarding.provider_enabled(protocol);
+            if let Some(change) = access
+                .declaration_change(service, true, enabled)
+                .or_else(|| access.refresh_declaration(service, true, enabled))
+            {
+                self.apply(node, files, change).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn refresh_local_declarations(
         &mut self,
         node: &NativeNetwork,
         files: &Arc<NativeFiles>,
     ) -> Result<(), ClientError> {
-        use crate::forwarding::Protocol;
         use std::sync::Weak;
 
+        // Also repairs the declaration if a shutdown interrupted publication
+        // after the private configuration was committed.
+        self.declare_forwarding(node, files).await?;
         let clipboard = self.clipboard.as_ref().and_then(Weak::upgrade);
         let clipboard_enabled = clipboard
             .as_ref()
@@ -273,7 +306,6 @@ impl NativeServices {
                 clipboard_enabled,
             ),
         };
-        let forwarding = self.forwarding.as_ref().and_then(Weak::upgrade);
         let web_enabled = self
             .web
             .as_ref()
@@ -292,21 +324,7 @@ impl NativeServices {
         let declarations = [
             (Service::Files, true, files.enabled()),
             (Service::Clipboard, clipboard_capable, clipboard_enabled),
-            (
-                Service::TcpForward,
-                true,
-                forwarding
-                    .as_ref()
-                    .is_some_and(|host| host.provider_enabled(Protocol::Tcp)),
-            ),
-            (
-                Service::UdpForward,
-                true,
-                forwarding
-                    .as_ref()
-                    .is_some_and(|host| host.provider_enabled(Protocol::Udp)),
-            ),
-            (Service::Web, true, web_enabled),
+            (Service::Web, web_enabled, web_enabled),
             (Service::Terminal, terminal_capable, terminal_enabled),
             (Service::DesktopInput, input_capable, input_enabled),
         ];
@@ -386,9 +404,40 @@ impl NativeServices {
         &mut self,
         node: &NativeNetwork,
         files: &Arc<NativeFiles>,
-        command: ServiceAction,
+        mut command: ServiceAction,
     ) -> Result<Hash, ClientError> {
         let access = self.access_shared(node)?;
+        if let ServiceAction::Declare {
+            provider,
+            service,
+            capable,
+            enabled,
+            ..
+        } = &mut command
+            && *provider == access.local
+        {
+            let protocol = match service {
+                Service::TcpForward => Some(Protocol::Tcp),
+                Service::UdpForward => Some(Protocol::Udp),
+                _ => None,
+            };
+            let before = (*capable, *enabled);
+            if let (Some(config), Some(protocol)) = (&self.initial_serve, protocol) {
+                // Before attach_runtimes, NativeClient's startup declarations
+                // use an off default. The loaded provider config owns that state.
+                *enabled = config.provider_enabled(protocol);
+            } else if *service == Service::Web && !*enabled {
+                // Disabling Web currently discards its provider config.
+                *capable = false;
+            }
+            if before != (*capable, *enabled)
+                && let Some(previous) = access.ledger.declaration(*provider, *service)
+                && (previous.capable, previous.enabled) == (*capable, *enabled)
+                && access.declaration_is_current(&previous)
+            {
+                return Ok(previous.revision);
+            }
+        }
         let bytes = access
             .ledger
             .author(node.anchor, &access.auth, &node.node_key, command)?;
@@ -1018,12 +1067,20 @@ impl crate::native_client::NativeClient {
                     clipboard_capability.read && clipboard_capability.write,
                     clipboard.enabled,
                 ));
-            for protocol in [crate::forwarding::Protocol::Tcp, crate::forwarding::Protocol::Udp] {
-                status["services"].as_array_mut().ok_or("invalid service status")?.push(access.local_service_status(
-                    protocol.service(), true, client_runtime.forwarding.provider_enabled(protocol)));
+            for protocol in [Protocol::Tcp, Protocol::Udp] {
+                let (master_enabled, enabled) = client_runtime.forwarding.provider_status(protocol);
+                let mut row = access.local_service_status(protocol.service(), true, enabled);
+                row["master_enabled"] = json!(master_enabled);
+                status["services"]
+                    .as_array_mut()
+                    .ok_or("invalid service status")?
+                    .push(row);
             }
-            status["services"].as_array_mut().ok_or("invalid service status")?.push(
-                access.local_service_status(Service::Web, true, client_runtime.web.status()["enabled"] == true));
+            let web_configured = client_runtime.web.provider_enabled();
+            status["services"]
+                .as_array_mut()
+                .ok_or("invalid service status")?
+                .push(access.local_service_status(Service::Web, web_configured, web_configured));
             let terminal = client_runtime.terminal.status();
             status["services"].as_array_mut().ok_or("invalid service status")?.push(
                 access.local_service_status(Service::Terminal, terminal["capable"] == true, terminal["enabled"] == true));

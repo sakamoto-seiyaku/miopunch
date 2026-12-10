@@ -703,6 +703,192 @@ async fn serve_remote_target_lifecycle_and_diagnostics_over_duplex() {
 }
 
 #[tokio::test]
+async fn serve_rules_and_master_switches_survive_down_up_and_host_restart() {
+    let profile = tempfile::tempdir().unwrap();
+    let (native, peer) = native_fixture(profile.path()).await;
+    let node_dir = profile.path().join("node");
+    let admin = context(Admin);
+    let server = Arc::new(LocalApiServer::new_with_client(
+        native.clone(),
+        profile.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    ));
+    for (target, label) in [
+        ("127.0.0.1:8001", "active TCP"),
+        ("127.0.0.1:8002", "disabled TCP"),
+        ("udp://[::1]:8003", "UDP behind master gate"),
+    ] {
+        assert!(matches!(
+            server
+                .handle_request(
+                    &admin,
+                    Request::ServeAdd {
+                        target: target.to_owned(),
+                        label: Some(label.to_owned()),
+                        allowed_peers: vec![peer.to_string()],
+                    }
+                )
+                .await,
+            Response::Ok
+        ));
+    }
+    let mut expected = native.serve_whitelist();
+    let disabled_id = expected.rules()[1].id.clone();
+    commands::set_host_serve_rule_enabled(&native, &disabled_id, false)
+        .await
+        .unwrap();
+    expected.set_enabled(&disabled_id, false).unwrap();
+    for (service, enabled) in [
+        (AclService::TcpForward, false),
+        (AclService::TcpForward, true),
+        (AclService::UdpForward, false),
+    ] {
+        assert!(matches!(
+            server
+                .handle_request(
+                    &admin,
+                    Request::AclSetService {
+                        service: service.as_str().to_owned(),
+                        enabled,
+                    }
+                )
+                .await,
+            Response::Ok
+        ));
+        assert_eq!(native.serve_whitelist(), expected);
+        assert!(matches!(
+            server.handle_request(&admin, Request::AclGet).await,
+            Response::Acl { services } if services.iter().any(|row| {
+                row.service == service.as_str() && row.enabled == enabled
+            })
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::metadata(node_dir.join("serve.json"))
+            .unwrap()
+            .permissions();
+        assert_eq!(permissions.mode() & 0o777, 0o600);
+    }
+    drop(native);
+    let (mut pipe, task) = connect(server.clone(), |_| Ok(context(Admin)));
+    assert!(matches!(
+        connect_and_call(&mut pipe, Request::Down).await.unwrap(),
+        Response::Ok
+    ));
+    status(&mut pipe, Stage::Down).await;
+    assert!(matches!(
+        connect_and_call(&mut pipe, Request::Up).await.unwrap(),
+        Response::Ok
+    ));
+    let resumed = server.active().await.unwrap().client;
+    assert_serve_configuration(&resumed, &node_dir, &expected, peer).await;
+    drop(resumed);
+    drop(pipe);
+    finish(task).await;
+    server.shutdown().await;
+
+    let restarted = NativeClient::open(&node_dir, BIND).await.unwrap();
+    assert_serve_configuration(&restarted, &node_dir, &expected, peer).await;
+    restarted.close().await.unwrap();
+}
+
+async fn assert_serve_configuration(
+    native: &NativeClient,
+    node_dir: &Path,
+    expected: &crate::forwarding::ServeWhitelist,
+    peer: NodeId,
+) {
+    assert_eq!(&native.serve_whitelist(), expected);
+    let features = commands::read_host_features(native, node_dir, false, false).await;
+    let acl = features.local_acl.unwrap();
+    for (service, enabled) in [
+        (AclService::TcpForward, true),
+        (AclService::UdpForward, false),
+    ] {
+        let row = acl
+            .services
+            .iter()
+            .find(|row| row.service == service)
+            .unwrap();
+        assert_eq!(row.enabled, enabled);
+    }
+    let [tcp, disabled, udp] = features.serve_rules.as_slice() else {
+        panic!("expected all three Serve rules");
+    };
+    assert!(tcp.enabled && !disabled.enabled && udp.enabled);
+    assert!(
+        features
+            .serve_rules
+            .iter()
+            .all(|rule| rule.allowed_peers == vec![peer])
+    );
+    let forwarding = native.forwarding_status();
+    assert_eq!(
+        forwarding["services"][0]["targets"],
+        serde_json::json!(["127.0.0.1:8001"])
+    );
+    assert!(forwarding["services"][1]["targets"].is_null());
+    let status = native.service_status().await.unwrap();
+    for (service, enabled) in [
+        (AclService::TcpForward, true),
+        (AclService::UdpForward, false),
+    ] {
+        assert!(
+            status["declarations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| { row["service"] == service.as_str() && row["enabled"] == enabled })
+        );
+    }
+}
+
+#[tokio::test]
+async fn web_switch_is_supported_only_while_configured() {
+    let profile = tempfile::tempdir().unwrap();
+    let (native, _) = native_fixture(profile.path()).await;
+    let node_dir = profile.path().join("node");
+    let assert_switch = async |configured| {
+        let features = commands::read_host_features(&native, &node_dir, false, false).await;
+        let acl = features.local_acl.unwrap();
+        let web = acl
+            .services
+            .iter()
+            .find(|row| row.service == AclService::Web)
+            .unwrap();
+        assert_eq!((web.supported, web.enabled), (configured, configured));
+    };
+    assert_switch(false).await;
+    let result =
+        commands::set_host_service_enabled(&native, AclService::Web, true, profile.path()).await;
+    assert!(matches!(result, Err(Failure(Code::Unsupported, _))));
+    native
+        .enable_web(vec!["http://127.0.0.1:8080".to_owned()], vec![])
+        .await
+        .unwrap();
+    assert_switch(true).await;
+    commands::set_host_service_enabled(&native, AclService::Web, false, profile.path())
+        .await
+        .unwrap();
+    assert_switch(false).await;
+    let status = native.service_status().await.unwrap();
+    assert!(
+        status["declarations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row["service"] == "web" && row["capable"] == false && row["enabled"] == false
+            })
+    );
+    retire(&native).await.unwrap();
+}
+
+#[tokio::test]
 async fn foreground_listener_and_lease_end_when_the_cli_drops() {
     let profile = tempfile::tempdir().unwrap();
     let (native, peer) = native_fixture(profile.path()).await;
@@ -1314,4 +1500,155 @@ async fn confirmed_localapi_leave_ends_a_guest_grant() {
     );
     server.shutdown().await;
     issuer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn host_features_share_serve_and_forward_state_with_local_api() -> ApiResult<()> {
+    let profile = tempfile::tempdir().unwrap();
+    let (native, peer) = native_fixture(profile.path()).await;
+    let node_dir = profile.path().join("node");
+    let server = Arc::new(LocalApiServer::new_with_client(
+        native.clone(),
+        profile.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    ));
+    let (mut pipe, task) = connect(server.clone(), |_| Ok(context(Operator)));
+
+    let acl = host_features::read_host_features(&native, &node_dir, true, false)
+        .await
+        .local_acl
+        .unwrap();
+    assert_eq!(acl.services.len(), 8);
+    assert_eq!(acl.provider.as_bytes(), native.address().id.as_bytes());
+
+    let target = "127.0.0.1:8080".to_owned();
+    assert!(matches!(
+        host_features::call(
+            native.clone(),
+            &node_dir,
+            UserControlRequest::AddServeRule {
+                target: "0.0.0.0:8080".into(),
+                label: None,
+                allowed_peers: vec![],
+            }
+        )
+        .await,
+        Err(Failure(Code::InvalidArgument, _))
+    ));
+    assert!(matches!(
+        host_features::call(
+            native.clone(),
+            &node_dir,
+            UserControlRequest::AddServeRule {
+                target: target.clone(),
+                label: Some("example".into()),
+                allowed_peers: vec![peer],
+            }
+        )
+        .await?,
+        UserControlResponse::Ok
+    ));
+    let state = host_features::read_host_features(&native, &node_dir, true, false).await;
+    let [rule] = state.serve_rules.as_slice() else {
+        panic!("expected exactly one serve rule");
+    };
+    assert!(rule.enabled);
+    assert_eq!(rule.allowed_peers, vec![peer]);
+    assert!(matches!(
+        host_features::call(
+            native.clone(),
+            &node_dir,
+            UserControlRequest::SetServeRuleEnabled {
+                id: rule.id.clone(),
+                enabled: false,
+            }
+        )
+        .await?,
+        UserControlResponse::Ok
+    ));
+    let state = host_features::read_host_features(&native, &node_dir, true, false).await;
+    assert!(!state.serve_rules[0].enabled);
+    // CLI ServeList retains the entry even when the richer host summary is off.
+    assert!(matches!(
+        connect_and_call(&mut pipe, Request::ServeList).await.unwrap(),
+        Response::Serve { entries } if entries[0].target == target && entries[0].allowed_peers == vec![peer]
+    ));
+    host_features::call(
+        native.clone(),
+        &node_dir,
+        UserControlRequest::RemoveServeRule {
+            id: rule.id.clone(),
+        },
+    )
+    .await?;
+    assert!(matches!(
+        connect_and_call(&mut pipe, Request::ServeList).await.unwrap(),
+        Response::Serve { entries } if entries.is_empty()
+    ));
+
+    let UserControlResponse::ForwardStarted { entry } = host_features::call(
+        native.clone(),
+        &node_dir,
+        UserControlRequest::StartForward {
+            peer,
+            bind_addr: "127.0.0.1:0".into(),
+            target,
+            protocol: ForwardProtocol::Tcp,
+        },
+    )
+    .await?
+    else {
+        panic!("expected a bound background listener");
+    };
+    assert!(
+        tokio::net::TcpListener::bind(&entry.bind_addr)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        connect_and_call(&mut pipe, Request::ForwardList).await.unwrap(),
+        Response::Forwards { entries } if entries == vec![entry.clone()]
+    ));
+    host_features::call(
+        native.clone(),
+        &node_dir,
+        UserControlRequest::StopForward {
+            id: entry.id.clone(),
+        },
+    )
+    .await?;
+    assert!(
+        tokio::net::TcpListener::bind(&entry.bind_addr)
+            .await
+            .is_ok()
+    );
+    drop(pipe);
+    finish(task).await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_verify_resolves_a_user_file_and_returns_only_its_network() {
+    use crate::recovery_card::{PlaintextPaperConfirmation, RecoveryCard};
+
+    let profile = tempfile::tempdir().unwrap();
+    let card = RecoveryCard::new(
+        [27; 32],
+        p2panda_core::Hash::digest(b"test recovery Create"),
+    );
+    let text = card.export_paper(PlaintextPaperConfirmation::Confirmed);
+    let path = profile.path().join("paper-card");
+    std::fs::write(&path, text.as_bytes()).unwrap();
+    let payload = host_features::read_recovery_card_input(path.to_str().unwrap().to_owned().into())
+        .await
+        .unwrap();
+    let outcome = host_features::verify_host_recovery_card(payload, None).await;
+    assert!(outcome.ok);
+    assert_eq!(outcome.network_id, Some(network_id(card.anchor())));
+    let json = serde_json::to_string(&outcome).unwrap();
+    assert!(!json.contains(text.as_str()));
+    assert!(!json.contains(path.to_str().unwrap()));
 }

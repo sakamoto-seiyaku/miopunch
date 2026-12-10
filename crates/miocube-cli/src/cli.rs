@@ -167,6 +167,7 @@ pub(crate) struct InviteArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum Serve {
+    /// List configured targets and peer grants. See 'acl show' for protocol switches.
     List,
     Add {
         target: String,

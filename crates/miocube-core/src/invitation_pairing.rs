@@ -277,7 +277,6 @@ mod tests {
 
         let bootstrap = BootstrapContact {
             relays: vec!["https://example.com/".into()],
-            ..Default::default()
         };
         let mut boundary = PairingInfo::new(address, bootstrap);
         let base_len = serde_json::to_vec(&boundary).unwrap().len();

@@ -2,7 +2,11 @@
 
 #[cfg(windows)]
 use super::runtime::supervise_companion_siblings;
-use super::{Action, Device, PendingRequest, RuntimeMode, Snapshot, Stage, WorkerOptions};
+use super::{
+    Action, BackupExportState, Device, NetcheckState, OneShotSecret, OneShotSecretKind,
+    PendingRequest, RecoveryCardSource, RuntimeMode, Snapshot, Stage, VerifyRecoveryOutcome,
+    WorkerOptions,
+};
 #[cfg(windows)]
 use super::{ActiveClient, Worker};
 use crate::diagnostics;
@@ -12,10 +16,11 @@ use crate::{links, shares};
 #[cfg(any(windows, test))]
 use miocube_types::links::LinkThroughputMode;
 use miocube_types::{
-    MemberAccess,
+    DigestId, MemberAccess,
     clipboard::ClipboardStatus,
     host_ipc::{
-        HostControl, RecoveryPassphrase, ServiceClipboardSnapshot, ServiceNodeStage,
+        AclService, HostControl, LocalApiErrorCode as Code, LocalApiResponse as ApiResponse,
+        LocalApiSecret, NetcheckReport, RecoveryPassphrase, ServiceClipboardSnapshot, ServiceNodeStage,
         ServiceUiSnapshot, UserControlRequest, UserControlResponse,
     },
 };
@@ -23,6 +28,7 @@ use miopunch_native_probe::{
     admission_progress::ApplicationProgress,
     client_host::HostLease,
     invitation_pairing::PairingInfo,
+    local_api::host_features,
     manual_admission::{AdmissionRequest, AdmissionStage},
     native_client::{ClientError, ClientInvitation, DeviceAlias, NativeClient},
     native_pairing::NativePairing,
@@ -159,8 +165,11 @@ impl NodeBackend<'_> {
         }
     }
 
-    async fn export_recovery(&self, path: &Path, passphrase: String) -> Result<(), ClientError> {
-        let passphrase = RecoveryPassphrase::from(passphrase);
+    async fn export_recovery(
+        &self,
+        path: &Path,
+        passphrase: LocalApiSecret,
+    ) -> Result<(), ClientError> {
         match self {
             Self::Standalone(client) => {
                 client
@@ -1070,6 +1079,97 @@ impl SnapshotPoll {
     }
 }
 
+async fn read_recovery_file(path: PathBuf) -> Result<LocalApiSecret, ClientError> {
+    // Keep this aligned with the host's verification payload limit.
+    const LIMIT: usize = 16 * 1024;
+    tokio::task::spawn_blocking(move || -> Result<LocalApiSecret, ClientError> {
+        use std::io::{ErrorKind, Read as _};
+
+        let unavailable = "could not read the selected recovery card";
+        let file = std::fs::File::open(path).map_err(|_| unavailable)?;
+        if !file.metadata().map_err(|_| unavailable)?.is_file() {
+            return Err(unavailable.into());
+        }
+        let mut text = String::with_capacity(LIMIT + 1);
+        let read = file.take((LIMIT + 1) as u64).read_to_string(&mut text);
+        let text = LocalApiSecret::from(text);
+        read.map_err(|error| {
+            if error.kind() == ErrorKind::InvalidData {
+                "invalid recovery card text"
+            } else {
+                unavailable
+            }
+        })?;
+        if text.len() > LIMIT {
+            return Err("recovery card input is too large".into());
+        }
+        Ok(text)
+    })
+    .await
+    .map_err(|_| "recovery card reader stopped")?
+}
+
+type FeatureTask<T> = tokio::task::JoinHandle<T>;
+
+pub(super) enum SecretJobResult {
+    Verification(VerifyRecoveryOutcome),
+    Backup(Result<(), ClientError>),
+}
+
+pub(super) enum FeatureCompletion {
+    Netcheck(Result<Result<NetcheckReport, ClientError>, tokio::task::JoinError>),
+    Secret(Result<SecretJobResult, tokio::task::JoinError>),
+}
+
+#[derive(Default)]
+pub(super) struct FeatureJobs {
+    netcheck: Option<FeatureTask<Result<NetcheckReport, ClientError>>>,
+    secret: Option<FeatureTask<SecretJobResult>>,
+}
+
+async fn wait_for_feature<T>(
+    task: &mut Option<FeatureTask<T>>,
+) -> Result<T, tokio::task::JoinError> {
+    match task {
+        Some(task) => task.await,
+        None => pending().await,
+    }
+}
+
+impl FeatureJobs {
+    pub(super) async fn wait(&mut self) -> FeatureCompletion {
+        tokio::select! {
+            result = wait_for_feature(&mut self.netcheck) => FeatureCompletion::Netcheck(result),
+            result = wait_for_feature(&mut self.secret) => FeatureCompletion::Secret(result),
+        }
+    }
+
+    async fn cancel_netcheck(&mut self) {
+        if let Some(task) = self.netcheck.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    async fn cancel_secret(&mut self) {
+        if let Some(task) = self.secret.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for FeatureJobs {
+    fn drop(&mut self) {
+        if let Some(task) = &self.netcheck {
+            task.abort();
+        }
+        if let Some(task) = &self.secret {
+            task.abort();
+        }
+    }
+}
+
 pub(super) struct Controller {
     #[cfg(any(windows, test))]
     base: PathBuf,
@@ -1077,6 +1177,7 @@ pub(super) struct Controller {
     options: WorkerOptions,
     backend: ClientBackend,
     pub(super) poll: SnapshotPoll,
+    pub(super) features: FeatureJobs,
     state: Arc<Mutex<Snapshot>>,
     client: Option<Arc<NativeClient>>,
     #[cfg(windows)]
@@ -1125,6 +1226,7 @@ impl Controller {
             options,
             backend: ClientBackend::Standalone,
             poll: SnapshotPoll::default(),
+            features: FeatureJobs::default(),
             state,
             client: None,
             #[cfg(windows)]
@@ -1283,6 +1385,8 @@ impl Controller {
                 .map(|entry| entry.text.clone())
                 .unwrap_or_default();
             state.last_error = recorded;
+            state.host_features = None;
+            clear_one_shot(state);
             state.service_last_error = None;
         }
     }
@@ -1402,6 +1506,81 @@ impl Controller {
         Ok(())
     }
 
+    async fn standalone_up(&mut self) -> Result<ApiResponse, ApiResponse> {
+        if self.client.is_some() {
+            return Ok(ApiResponse::Ok);
+        }
+        if self.pairing.is_some() {
+            return Err(lifecycle_error(
+                Code::Conflict,
+                "finish or cancel pairing first",
+            ));
+        }
+        if self.lease.is_none() || !self.path.exists() {
+            return Err(lifecycle_error(
+                Code::Unconfigured,
+                "initialize or join a node first",
+            ));
+        }
+        let previous = self.state.lock().unwrap().stage.clone();
+        self.change(|state| state.stage = Stage::Starting);
+        if Box::pin(self.open_saved_standalone()).await.is_err() {
+            self.change(|state| state.stage = previous);
+            return Err(lifecycle_error(
+                Code::Internal,
+                "could not reopen the saved node",
+            ));
+        }
+        self.change(|state| {
+            state.network_paused = false;
+            state.last_error = None;
+            state.message.clear();
+        });
+        Ok(ApiResponse::Ok)
+    }
+
+    async fn standalone_down(&mut self) -> Result<ApiResponse, ApiResponse> {
+        if self.pairing.is_some() {
+            self.cancel_standalone_pair()
+                .await
+                .map_err(|_| lifecycle_error(Code::Internal, "could not stop pairing"))?;
+            return Ok(ApiResponse::Ok);
+        }
+        let previous = self.state.lock().unwrap().stage.clone();
+        if previous == Stage::Down {
+            return Ok(ApiResponse::Ok);
+        }
+        if self.client.is_none() {
+            return Err(lifecycle_error(Code::NotRunning, "the node is not running"));
+        }
+        self.change(|state| state.stage = Stage::Starting);
+        let client = self
+            .take_standalone_client()
+            .expect("checked on the controller loop");
+        self.stop_session_work().await;
+        let retired = Box::pin(client.retire_runtime()).await;
+        self.invitation = None;
+        #[cfg(any(windows, test))]
+        let seq = self.links.next_seq().await;
+        let mut state = self.state.lock().unwrap();
+        #[cfg(any(windows, test))]
+        self.links.refresh(&mut state.links, seq, None);
+        *state = Snapshot {
+            stage: Stage::Down,
+            network_paused: true,
+            #[cfg(any(windows, test))]
+            links: std::mem::take(&mut state.links),
+            ..Snapshot::default()
+        };
+        #[cfg(windows)]
+        if let Some(stream) = &self.desktop_stream {
+            stream.seed_view(&mut state.desktop_stream);
+        }
+        retired
+            .map_err(|_| lifecycle_error(Code::Internal, "could not completely stop the node"))?;
+        Ok(ApiResponse::Ok)
+    }
+
     pub(super) async fn perform(&mut self, action: Action) -> Result<(), ClientError> {
         self.poll.invalidate();
         #[cfg(windows)]
@@ -1417,9 +1596,487 @@ impl Controller {
         result
     }
 
+    pub(super) fn finish_feature(&mut self, completion: FeatureCompletion) {
+        match completion {
+            FeatureCompletion::Netcheck(result) => {
+                self.features.netcheck = None;
+                self.change(|state| {
+                    state.netcheck = match result {
+                        Ok(Ok(report)) => NetcheckState::Ready(report),
+                        Ok(Err(error)) => NetcheckState::Failed(error.to_string()),
+                        Err(_) => NetcheckState::Failed("网络体检任务已停止。".into()),
+                    };
+                });
+            }
+            FeatureCompletion::Secret(result) => {
+                self.features.secret = None;
+                self.change(|state| {
+                    match result {
+                        Ok(SecretJobResult::Verification(outcome)) => {
+                            state.recovery_verification = Some(outcome);
+                        }
+                        Ok(SecretJobResult::Backup(result)) => {
+                            state.backup_export = match result {
+                                Ok(()) => BackupExportState::Saved,
+                                Err(error) => BackupExportState::Failed(error.to_string()),
+                            };
+                        }
+                        Err(_) if state.recovery_verification_running => {
+                            state.recovery_verification = Some(VerifyRecoveryOutcome {
+                                ok: false,
+                                network_id: None,
+                                message: "恢复卡验证任务已停止。".into(),
+                            });
+                        }
+                        Err(_) => {
+                            state.backup_export =
+                                BackupExportState::Failed("备份导出任务已停止。".into());
+                        }
+                    }
+                    state.recovery_verification_running = false;
+                });
+            }
+        }
+    }
+
+    fn start_netcheck(&mut self) -> Result<(), ClientError> {
+        if self.features.netcheck.is_some() {
+            return Ok(());
+        }
+        let control = self.service_control();
+        if self.is_service_attached() && control.is_none() {
+            self.change(|state| {
+                state.netcheck = NetcheckState::Failed("后台服务控制连接尚未就绪。".into());
+            });
+            return Ok(());
+        }
+        let client = self.client.clone();
+        self.change(|state| state.netcheck = NetcheckState::Running);
+        self.features.netcheck = Some(tokio::spawn(async move {
+            if let Some(control) = control {
+                let response = rpc(control.as_ref(), UserControlRequest::RunNetcheck).await?;
+                match response {
+                    UserControlResponse::Netcheck(report) => Ok(report),
+                    _ => Err("后台服务未返回网络体检结果。".into()),
+                }
+            } else {
+                Ok(host_features::run_host_netcheck(client.as_deref()).await)
+            }
+        }));
+        Ok(())
+    }
+
+    fn start_recovery_verification(
+        &mut self,
+        source: RecoveryCardSource,
+        passphrase: Option<RecoveryPassphrase>,
+    ) -> Result<(), ClientError> {
+        if self.features.secret.is_some() {
+            return Err("正在处理另一项备份或恢复操作。".into());
+        }
+        let control = self.service_control();
+        let service_attached = self.is_service_attached();
+        self.change(|state| {
+            state.recovery_verification_running = true;
+            state.recovery_verification = None;
+        });
+        self.features.secret = Some(tokio::spawn(async move {
+            let result = async move {
+                let payload = match source {
+                    RecoveryCardSource::File(path) => read_recovery_file(path).await?,
+                    RecoveryCardSource::Pasted(payload) => payload,
+                };
+                if !service_attached {
+                    return Ok(host_features::verify_host_recovery_card(payload, passphrase).await);
+                }
+                let control = control.ok_or("后台服务控制连接尚未就绪。")?;
+                match rpc(
+                    control.as_ref(),
+                    UserControlRequest::VerifyRecoveryCard {
+                        payload,
+                        passphrase,
+                    },
+                )
+                .await
+                {
+                    Ok(UserControlResponse::RecoveryVerified(outcome)) => Ok(outcome),
+                    _ => Err("后台服务未返回恢复卡验证结果。".into()),
+                }
+            }
+            .await;
+            SecretJobResult::Verification(result.unwrap_or_else(|error: ClientError| {
+                VerifyRecoveryOutcome {
+                    ok: false,
+                    network_id: None,
+                    message: error.to_string(),
+                }
+            }))
+        }));
+        Ok(())
+    }
+
+    fn start_backup_export(
+        &mut self,
+        path: PathBuf,
+        passphrase: RecoveryPassphrase,
+    ) -> Result<(), ClientError> {
+        if self.features.secret.is_some() {
+            return Err("正在处理另一项备份或恢复操作。".into());
+        }
+        let control = self.service_control();
+        let service_attached = self.is_service_attached();
+        let client = self.client.clone();
+        self.change(|state| state.backup_export = BackupExportState::Saving);
+        self.features.secret = Some(tokio::spawn(async move {
+            let result = async move {
+                if !service_attached {
+                    let client = client.ok_or("节点尚未打开")?;
+                    return Ok(host_features::export_host_backup(&client, path, passphrase).await?);
+                }
+                let control = control.ok_or("后台服务控制连接尚未就绪。")?;
+                let request = UserControlRequest::PrepareEncryptedBackup {
+                    passphrase: passphrase.clone(),
+                };
+                let response = rpc(control.as_ref(), request).await?;
+                let UserControlResponse::EncryptedBackup { envelope } = response else {
+                    return Err("后台服务未返回加密备份。".into());
+                };
+                // The selected path never enters the request. Verify and
+                // publish the exact encrypted bytes in this process only.
+                Ok(host_features::save_host_backup(path, envelope, passphrase).await?)
+            }
+            .await;
+            SecretJobResult::Backup(result)
+        }));
+        Ok(())
+    }
+
+    fn clear_one_shot(&self) {
+        self.change(clear_one_shot);
+    }
+
+    async fn perform_live_feature(
+        &mut self,
+        request: UserControlRequest,
+    ) -> Result<(), ClientError> {
+        let response = if self.is_service_attached() {
+            rpc(self.backend.require_control()?.as_ref(), request).await?
+        } else {
+            match request {
+                UserControlRequest::SetLocalServiceEnabled {
+                    service: AclService::Clipboard,
+                    enabled,
+                } => {
+                    return self
+                        .node_backend()?
+                        .clipboard(ClipboardCommand::Enabled(enabled))
+                        .await;
+                }
+                UserControlRequest::SetLocalServicePeerRule {
+                    service: AclService::Clipboard,
+                    peer,
+                    allowed,
+                } => {
+                    return self
+                        .node_backend()?
+                        .clipboard(ClipboardCommand::Access(peer.to_string(), allowed))
+                        .await;
+                }
+                #[cfg(any(windows, test))]
+                UserControlRequest::SetLocalServiceEnabled {
+                    service: AclService::Files,
+                    enabled,
+                } => {
+                    let host = self.backend.command_target(self.client.as_deref())?;
+                    return self
+                        .shares
+                        .perform(&host, shares::Action::Receive(enabled))
+                        .await;
+                }
+                #[cfg(any(windows, test))]
+                UserControlRequest::SetLocalServicePeerRule {
+                    service: AclService::Files,
+                    peer,
+                    allowed,
+                } => {
+                    return self
+                        .node_backend()?
+                        .files_access(peer.to_string(), allowed)
+                        .await;
+                }
+                UserControlRequest::SetLocalServiceEnabled {
+                    service: AclService::DesktopInput,
+                    enabled,
+                } => {
+                    let client = self.client()?;
+                    client.set_desktop_input_enabled(enabled).await?;
+                    return Ok(());
+                }
+                UserControlRequest::SetLocalServicePeerRule {
+                    service: AclService::DesktopInput,
+                    peer,
+                    allowed,
+                } => {
+                    return self
+                        .client()?
+                        .set_desktop_input_permission(peer.to_string().parse()?, allowed)
+                        .await;
+                }
+                #[cfg(windows)]
+                UserControlRequest::SetLocalServiceEnabled {
+                    service: AclService::DesktopStream,
+                    enabled,
+                } => {
+                    return self
+                        .perform_stream(crate::desktop_stream::Action::HostEnabled(enabled))
+                        .await;
+                }
+                UserControlRequest::SetLocalServicePeerRule {
+                    service: AclService::DesktopStream,
+                    peer,
+                    allowed,
+                } => {
+                    let client = self.client()?;
+                    client
+                        .set_desktop_stream_member_allowed(peer.to_string().parse()?, allowed)
+                        .await?;
+                    return Ok(());
+                }
+                request => {
+                    let client = self.client.as_ref().ok_or("节点尚未打开")?.clone();
+                    Box::pin(host_features::call(client, &self.path, request)).await?
+                }
+            }
+        };
+        match response {
+            UserControlResponse::Ok => {}
+            UserControlResponse::RemoteAcl { snapshot } => {
+                self.change(|state| {
+                    state
+                        .host_features
+                        .get_or_insert_with(Default::default)
+                        .remote_acl = Some(snapshot)
+                });
+            }
+            UserControlResponse::ForwardStarted { entry } => {
+                self.change(|state| {
+                    if let Some(forwards) = state
+                        .host_features
+                        .as_mut()
+                        .and_then(|features| features.forward_rules.as_mut())
+                    {
+                        forwards.retain(|forward| forward.id != entry.id);
+                        forwards.push(entry);
+                    }
+                });
+            }
+            UserControlResponse::PrecodeCreated {
+                id,
+                invitation_text,
+            } => {
+                self.change(|state| {
+                    state.one_shot_secret = Some(OneShotSecret::new(
+                        OneShotSecretKind::Precode,
+                        id,
+                        invitation_text,
+                    ));
+                });
+            }
+            UserControlResponse::GuestInvitationCreated {
+                guest_id,
+                invitation_text,
+                ..
+            } => {
+                let id: DigestId = guest_id
+                    .parse()
+                    .map_err(|_| "后台服务返回了无效的访客标识。")?;
+                self.change(|state| {
+                    state.one_shot_secret = Some(OneShotSecret::new(
+                        OneShotSecretKind::Guest,
+                        id,
+                        invitation_text,
+                    ));
+                });
+            }
+            _ => return Err("后台服务返回了意外的控制响应。".into()),
+        }
+        Ok(())
+    }
+
+    async fn perform_network_lifecycle(&mut self, resume: bool) -> Result<(), ClientError> {
+        self.features.cancel_netcheck().await;
+        self.change(|state| {
+            if state.netcheck == NetcheckState::Running {
+                state.netcheck = NetcheckState::Idle;
+            }
+        });
+        if self.is_service_attached() {
+            let request = if resume {
+                UserControlRequest::ResumeNetwork
+            } else {
+                UserControlRequest::PauseNetwork
+            };
+            rpc_ok(self.backend.require_control()?.as_ref(), request).await?;
+            // Apply the host's confirmed lifecycle stage through the ordinary
+            // snapshot, which also retires stale viewer and link projections.
+            return Ok(());
+        }
+        if !resume && self.pairing.is_some() {
+            return Err("请先完成或取消配对。".into());
+        }
+        let result = if resume {
+            self.standalone_up().await
+        } else {
+            self.standalone_down().await
+        };
+        match result {
+            Ok(ApiResponse::Ok) => Ok(()),
+            Err(ApiResponse::Error { message, .. }) => Err(message.into()),
+            _ => unreachable!("up and down only return Ok or a coded error"),
+        }
+    }
+
     async fn perform_action(&mut self, action: Action) -> Result<(), ClientError> {
         self.change(|state| state.message.clear());
         match action {
+            Action::PauseNetwork => self.perform_network_lifecycle(false).await?,
+            Action::ResumeNetwork => self.perform_network_lifecycle(true).await?,
+            Action::RunNetcheck => self.start_netcheck()?,
+            Action::VerifyRecoveryCard { source, passphrase } => {
+                self.start_recovery_verification(source, passphrase)?;
+            }
+            Action::ExportEncryptedBackup { path, passphrase } => {
+                self.start_backup_export(path, passphrase)?;
+            }
+            Action::ClearOneShotSecret => self.clear_one_shot(),
+            Action::SetLocalServiceEnabled { service, enabled } => {
+                self.perform_live_feature(UserControlRequest::SetLocalServiceEnabled {
+                    service,
+                    enabled,
+                })
+                .await?;
+            }
+            Action::SetLocalServicePeerRule {
+                service,
+                peer,
+                allowed,
+            } => {
+                self.perform_live_feature(UserControlRequest::SetLocalServicePeerRule {
+                    service,
+                    peer,
+                    allowed,
+                })
+                .await?;
+            }
+            Action::QueryRemoteProviderPolicies => {
+                self.perform_live_feature(UserControlRequest::QueryRemoteProviderPolicies)
+                    .await?;
+            }
+            Action::SetRemoteProviderPolicy {
+                provider,
+                service,
+                allowed,
+            } => {
+                self.perform_live_feature(UserControlRequest::SetRemoteProviderPolicy {
+                    provider: provider.to_string(),
+                    scope: service.as_str().to_owned(),
+                    allowed,
+                })
+                .await?;
+            }
+            Action::AddServeRule {
+                target,
+                label,
+                allowed_peers,
+            } => {
+                self.perform_live_feature(UserControlRequest::AddServeRule {
+                    target,
+                    label,
+                    allowed_peers,
+                })
+                .await?;
+            }
+            Action::SetServeRuleEnabled { id, enabled } => {
+                self.perform_live_feature(UserControlRequest::SetServeRuleEnabled { id, enabled })
+                    .await?;
+            }
+            Action::RemoveServeRule { id } => {
+                self.perform_live_feature(UserControlRequest::RemoveServeRule { id })
+                    .await?;
+            }
+            Action::StartForward {
+                peer,
+                bind_addr,
+                target,
+                protocol,
+            } => {
+                self.perform_live_feature(UserControlRequest::StartForward {
+                    peer,
+                    bind_addr,
+                    target,
+                    protocol,
+                })
+                .await?;
+            }
+            Action::StopForward { id } => {
+                self.perform_live_feature(UserControlRequest::StopForward { id })
+                    .await?;
+            }
+            Action::CreatePrecode {
+                note,
+                ttl_secs,
+                max_uses,
+            } => {
+                self.clear_one_shot();
+                self.perform_live_feature(UserControlRequest::CreatePrecode {
+                    note,
+                    ttl_secs,
+                    max_uses,
+                })
+                .await?;
+            }
+            Action::RevokePrecode { id } => {
+                self.perform_live_feature(UserControlRequest::RevokePrecode { id })
+                    .await?;
+                self.change(|state| {
+                    if state
+                        .one_shot_secret
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.id == id)
+                    {
+                        clear_one_shot(state);
+                    }
+                });
+            }
+            Action::CreateGuest {
+                alias,
+                service,
+                ttl_secs,
+            } => {
+                self.clear_one_shot();
+                let services = vec![service.as_str().to_owned()];
+                self.perform_live_feature(UserControlRequest::CreateGuestInvitation {
+                    alias,
+                    services,
+                    ttl_secs,
+                })
+                .await?;
+            }
+            Action::RevokeGuest { id } => {
+                self.perform_live_feature(UserControlRequest::RevokeGuest {
+                    node: id.to_string(),
+                })
+                .await?;
+                self.change(|state| {
+                    if state
+                        .one_shot_secret
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.id == id)
+                    {
+                        clear_one_shot(state);
+                    }
+                });
+            }
             #[cfg(any(windows, test))]
             Action::Quit(done) => {
                 let _ = done.send(self.close().await.map_err(|error| error.to_string()));
@@ -1652,18 +2309,33 @@ impl Controller {
                     }
                 }
             }
-            Action::Join(text, name) => {
+            Action::Join {
+                invitation,
+                alias: name,
+                precode,
+            } => {
                 let alias = optional_alias(&name)?;
+                let text = invitation.trim();
+                let decode = || {
+                    let invitation = ClientInvitation::decode(text.as_bytes())
+                        .map_err(|_| "邀请无效，请检查完整链接或二维码")?;
+                    if precode && !invitation.precode_bytes().is_ok_and(|code| code.is_some()) {
+                        return Err("此邀请链接不含免审批入网码。");
+                    }
+                    Ok(invitation)
+                };
                 match &self.backend {
                     ClientBackend::Standalone => {
-                        let invitation = ClientInvitation::decode(text.trim().as_bytes())
-                            .map_err(|_| "邀请无效，请检查完整链接或二维码")?;
+                        let invitation = decode()?;
                         if let Some(pairing) = self.pairing.take() {
                             pairing.close().await?;
                         }
                         self.join_standalone(invitation, alias.as_ref()).await?;
                     }
                     ClientBackend::ServiceAttached { .. } => {
+                        if precode {
+                            decode()?;
+                        }
                         let control = self.backend.require_control()?;
                         self.change(|state| {
                             state.stage = Stage::Starting;
@@ -1672,7 +2344,7 @@ impl Controller {
                         rpc_ok(
                             control.as_ref(),
                             UserControlRequest::JoinTeam {
-                                invitation_text: text.trim().to_owned(),
+                                invitation_text: text.to_owned(),
                                 alias: alias_text(alias, name),
                             },
                         )
@@ -1859,7 +2531,7 @@ impl Controller {
         action: crate::desktop_stream::Action,
     ) -> Result<(), ClientError> {
         use crate::desktop_stream::Action;
-        use miopunch_native_probe::desktop_stream_experiment::ViewerPrefsPatch;
+        use miocube_types::desktop_stream::ViewerPrefsPatch;
 
         let host_mute = match &action {
             Action::UpdatePrefs(ViewerPrefsPatch::HostMuteEnabled(enabled)) => Some(*enabled),
@@ -2122,23 +2794,28 @@ impl Controller {
         }
     }
 
-    #[cfg(any(windows, test))]
     async fn stop_session_work(&mut self) {
+        self.features.cancel_netcheck().await;
+        self.features.cancel_secret().await;
+        self.clear_one_shot();
+        #[cfg(any(windows, test))]
         self.cancel_pending_selection();
         #[cfg(windows)]
         if let Some(stream) = self.desktop_stream.as_mut() {
             stream.close().await;
         }
+        #[cfg(any(windows, test))]
         self.links.stop_probes().await;
         if let Some(sync) = self.sync_job.take() {
             sync.abort();
             let _ = sync.await;
         }
+        #[cfg(any(windows, test))]
         self.shares.clear_selection();
     }
 
-    #[cfg(any(windows, test))]
     fn take_standalone_client(&mut self) -> Option<Arc<NativeClient>> {
+        #[cfg(any(windows, test))]
         if let Some(host) = &self.standalone_host {
             host.unpublish();
         }
@@ -2252,6 +2929,7 @@ impl Controller {
             self.change(|state| {
                 state.code.clear();
                 state.stage = if saved { Stage::Down } else { Stage::New };
+                state.network_paused = saved;
             });
             result?;
         }
@@ -2461,6 +3139,11 @@ impl Controller {
         } else {
             None
         };
+        let host_features = if stage == Stage::Ready {
+            Some(host_features::read_host_features(&client, &self.path, true, cfg!(windows)).await)
+        } else {
+            None
+        };
         let holds_genesis = self.path.join("genesis.credential").is_file();
         #[cfg(any(windows, test))]
         let mut files = if stage == Stage::Ready {
@@ -2479,6 +3162,11 @@ impl Controller {
             (self.links.next_seq().await, None)
         };
         let mut state = self.state.lock().expect("onboarding view state");
+        state.network_paused = false;
+        state.host_features = host_features;
+        if stage != Stage::Ready {
+            clear_one_shot(&mut state);
+        }
         UiSnapshot {
             stage,
             devices,
@@ -2645,6 +3333,11 @@ impl Controller {
             agent_active: snapshot.runtime.agent_connected,
             agent_session_id: snapshot.runtime.agent_session_id,
         };
+        state.network_paused = snapshot.stage == ServiceNodeStage::Paused;
+        state.host_features = snapshot.runtime.features;
+        if stage != Stage::Ready {
+            clear_one_shot(&mut state);
+        }
         apply_service_pairing_code(&mut state, stage.clone(), snapshot.pairing_code);
         state.service_last_error =
             diagnostics::sync_error(state.service_last_error.as_ref(), snapshot.last_error);
@@ -2694,6 +3387,19 @@ impl Controller {
     }
 }
 
+fn lifecycle_error(code: Code, message: &'static str) -> ApiResponse {
+    ApiResponse::Error {
+        code,
+        message: message.to_owned(),
+    }
+}
+
+fn clear_one_shot(state: &mut Snapshot) {
+    if let Some(receipt) = state.one_shot_secret.take() {
+        drop(receipt.take());
+    }
+}
+
 async fn manage_standalone_device(
     client: &NativeClient,
     action: miocube_types::device::DeviceAction,
@@ -2730,7 +3436,7 @@ fn read_desktop_input(
 #[cfg(any(windows, test))]
 fn stream_host_request(action: &crate::desktop_stream::Action) -> Option<UserControlRequest> {
     use crate::desktop_stream::Action;
-    use miopunch_native_probe::desktop_stream_experiment::ViewerPrefsPatch;
+    use miocube_types::desktop_stream::ViewerPrefsPatch;
 
     match action {
         Action::HostEnabled(enabled) => {
@@ -2750,7 +3456,7 @@ fn stream_host_request(action: &crate::desktop_stream::Action) -> Option<UserCon
 
 #[cfg(windows)]
 fn stream_host_status(
-    host: miopunch_native_probe::desktop_stream_experiment::DesktopStreamStatus,
+    host: miopunch_native_probe::desktop_stream::DesktopStreamStatus,
     host_mute_enabled: bool,
 ) -> miocube_types::host_ipc::DesktopStreamHostStatusDto {
     miocube_types::host_ipc::DesktopStreamHostStatusDto {
@@ -2793,6 +3499,7 @@ fn stage_from_service_dto(stage: ServiceNodeStage) -> Stage {
         ServiceNodeStage::Left => Stage::Removed,
         ServiceNodeStage::RecoveryRequired => Stage::Recovery,
         ServiceNodeStage::Ready => Stage::Ready,
+        ServiceNodeStage::Paused => Stage::Down,
     }
 }
 
@@ -3073,7 +3780,7 @@ mod tests {
         let empty = node
             .perform(Action::ExportRecovery {
                 path: path.clone(),
-                passphrase: String::new(),
+                passphrase: LocalApiSecret::default(),
                 receipt: None,
             })
             .await
@@ -3091,7 +3798,7 @@ mod tests {
         let passphrase = "standalone card test passphrase";
         node.perform(Action::ExportRecovery {
             path: path.clone(),
-            passphrase: passphrase.into(),
+            passphrase: passphrase.to_owned().into(),
             receipt: None,
         })
         .await

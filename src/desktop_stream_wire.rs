@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     data_stream::{DataReader, DataWriter},
-    desktop_stream_experiment::cursor_sync::{CursorShape, CursorUpdate},
+    desktop_stream::cursor_sync::{CursorShape, CursorUpdate},
     native_member_services::DESKTOP_STREAM_DATAGRAM,
 };
 
@@ -1072,7 +1072,7 @@ mod tests {
 
     #[tokio::test]
     async fn cursor_update_uses_the_bounded_control_budget() {
-        use crate::desktop_stream_experiment::cursor_sync::CursorShapeKind;
+        use crate::desktop_stream::cursor_sync::CursorShapeKind;
 
         let shape = CursorShape {
             kind: CursorShapeKind::MaskedColor,

@@ -22,6 +22,7 @@ mod collab_tests;
 pub mod config;
 pub mod ipc;
 pub mod leases;
+mod media_mux;
 #[cfg(windows)]
 pub mod scm;
 pub mod supervisor;
@@ -62,9 +63,9 @@ pub(crate) use agent_bridge::run_stream_suspension_coordinator;
 #[cfg(windows)]
 pub(crate) use agent_bridge::ServiceClientCoordinator;
 pub(crate) use agent_protocol::{
-    AgentAudioFrame, AgentCursorUpdate, AgentInputPacket, AgentVideoFrame, P1_INPUT_CAPACITY,
-    P2_AUDIO_CAPACITY, P3_VIDEO_CAPACITY, PriorityEgressMetrics, PriorityEgressRx,
-    PriorityEgressTx, StreamInputWireEvent, priority_egress_channel,
+    AgentCursorUpdate, AgentInputPacket, P1_INPUT_CAPACITY, P2_AUDIO_CAPACITY, P3_VIDEO_CAPACITY,
+    PriorityEgressMetrics, PriorityEgressRx, PriorityEgressTx, StreamInputWireEvent,
+    priority_egress_channel,
 };
 pub(crate) use agent_worker::{
     AgentBackend, AgentBridgeConfig, AgentDesktopEvents, AgentDesktopSnapshot, AgentStreamHandle,
@@ -72,6 +73,7 @@ pub(crate) use agent_worker::{
 };
 #[cfg(windows)]
 pub(crate) use agent_worker::WindowsAgentBackend;
+pub(crate) use media_mux::{AgentAudioFrame, AgentVideoFrame};
 pub use config::{
     DEFAULT_DATA_SUBDIR, DEFAULT_PROGRAM_DATA_FALLBACK, DEFAULT_SERVICE_NAME, ServiceConfig,
     ServiceMode, sanitize_pipe_component, strip_verbatim_prefix, validate_production_install_path,

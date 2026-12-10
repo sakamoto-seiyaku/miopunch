@@ -44,7 +44,7 @@ struct GateState {
     relay_check_sequence: u64,
     #[cfg(feature = "rtc-probe")]
     rtc_qualifications: std::collections::BTreeMap<usize, RtcQualificationSource>,
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     rtc_cleanup_observers: usize,
 }
 
@@ -679,14 +679,6 @@ impl BrowserGate {
         let selected = paths.iter().find(|path| path.is_selected());
         let selected_kind = match selected.as_ref().map(|path| path.remote_addr()) {
             Some(iroh::TransportAddr::Relay(_)) => "relay",
-            Some(iroh::TransportAddr::Custom(address))
-                if matches!(
-                    address.id(),
-                    crate::mqtt_datagram::TRANSPORT_ID | crate::irc_datagram::TRANSPORT_ID
-                ) =>
-            {
-                "signal"
-            }
             Some(iroh::TransportAddr::Ip(_)) => "ip",
             Some(_) => "other",
             None => "none",
@@ -1689,28 +1681,6 @@ impl iroh::endpoint::MemberFusionAdmission for BrowserGate {
         }
         transports
     }
-    fn permits_restricted_contact(&self, address: &iroh_base::CustomAddr) -> bool {
-        let state = self.0.lock().unwrap();
-        let Some(resources) = state
-            .saved
-            .as_ref()
-            .and_then(|saved| saved.resources.as_ref())
-        else {
-            return false;
-        };
-        resources.mqtt.iter().any(|facility| {
-            resources.allows_mqtt(facility)
-                && facility.service_tag().is_ok_and(|tag| {
-                    crate::mqtt_datagram::route_from_addr(address, Some(tag)).is_ok()
-                })
-        }) || resources.irc.iter().any(|entry| {
-            resources.allows_irc(&entry.facility)
-                && entry
-                    .facility
-                    .service_tag()
-                    .is_ok_and(|tag| crate::irc_datagram::route_from_addr(address, tag).is_ok())
-        })
-    }
     fn business_released(&self, connection: &Connection) {
         iroh::endpoint::EndpointAdmission::business_released(self, connection);
     }
@@ -1953,7 +1923,7 @@ impl BrowserGate {
         })
     }
 
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     pub(super) fn rtc_status(&self) -> serde_json::Value {
         let state = self.0.lock().unwrap();
         serde_json::json!({
@@ -2008,7 +1978,7 @@ impl BrowserGate {
         Self::replica_allowed_at(&self.0.lock().unwrap(), connection)
     }
 
-    #[cfg(feature = "rtc-probe")]
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     pub(super) fn observe_rtc_cleanup(&self) -> CleanupObserver {
         self.0.lock().unwrap().rtc_cleanup_observers += 1;
         CleanupObserver(self.clone())
@@ -2042,9 +2012,9 @@ impl BrowserGate {
     }
 }
 
-#[cfg(feature = "rtc-probe")]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
 pub(super) struct CleanupObserver(BrowserGate);
-#[cfg(feature = "rtc-probe")]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
 impl Drop for CleanupObserver {
     fn drop(&mut self) {
         self.0.0.lock().unwrap().rtc_cleanup_observers -= 1;

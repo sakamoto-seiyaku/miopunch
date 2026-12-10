@@ -9,31 +9,40 @@ use p2panda_core::{Hash, VerifyingKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{
-    irc_datagram::IrcFacility, management_auth::NetworkAnchor, mqtt_datagram::MqttFacility,
-};
+use crate::management_auth::NetworkAnchor;
 
 pub const MAX_CONTACT_ADDRESSES: usize = 32;
 
 pub const MAX_INVITATION_BYTES: usize = 32 * 1024;
 const LINK: &str = "miopunch://invite/";
 
-/// Explicit cross-platform mappings are preserved; URL similarity never invents
-/// a native/WSS alias. Raw native-only facilities remain usable on native nodes.
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Explicit relay hints shared by native and browser invitation recipients.
+#[derive(Clone, Default, Serialize)]
 pub struct BootstrapContact {
     pub relays: Vec<String>,
-    pub mqtt: Vec<MqttFacility>,
-    pub irc: Vec<IrcFacility>,
-    pub native_signaling: Vec<String>,
+}
+impl<'de> Deserialize<'de> for BootstrapContact {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireContact {
+            relays: Vec<String>,
+            #[serde(default, rename = "mqtt")]
+            _mqtt: Option<serde::de::IgnoredAny>,
+            #[serde(default, rename = "irc")]
+            _irc: Option<serde::de::IgnoredAny>,
+            #[serde(default, rename = "native_signaling")]
+            _native_signaling: Option<serde::de::IgnoredAny>,
+        }
+        let wire = WireContact::deserialize(deserializer)?;
+        Ok(Self {
+            relays: wire.relays,
+        })
+    }
 }
 impl BootstrapContact {
     pub fn validate(&self) -> io::Result<()> {
-        if self.relays.len() > 16
-            || self.mqtt.len() + self.irc.len() > 16
-            || self.native_signaling.len() > 16
-        {
+        if self.relays.len() > 16 {
             return Err(invalid());
         }
         for value in &self.relays {
@@ -43,31 +52,6 @@ impl BootstrapContact {
                 || url.password().is_some()
                 || url.fragment().is_some()
                 || url.query().is_some()
-            {
-                return Err(invalid());
-            }
-        }
-        let mut names = std::collections::BTreeSet::new();
-        for facility in &self.mqtt {
-            facility.validate()?;
-            if !names.insert(&facility.logical_id) {
-                return Err(invalid());
-            }
-        }
-        for facility in &self.irc {
-            facility.validate()?;
-            if !names.insert(&facility.logical_id) {
-                return Err(invalid());
-            }
-        }
-        for value in &self.native_signaling {
-            let url: RelayUrl = value.parse().map_err(|_| invalid())?;
-            if !matches!(url.scheme(), "mqtt" | "mqtts" | "irc")
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.fragment().is_some()
-                || url.query().is_some()
-                || url.path() != "/"
             {
                 return Err(invalid());
             }
@@ -225,6 +209,69 @@ fn invalid() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_contact_is_strictly_relay_only() {
+        let contact = BootstrapContact {
+            relays: vec![
+                "http://relay.example/".into(),
+                "https://relay.example/path".into(),
+            ],
+        };
+        assert!(contact.validate().is_ok());
+        assert_eq!(
+            serde_json::to_value(contact).unwrap(),
+            serde_json::json!({"relays": ["http://relay.example/", "https://relay.example/path"]})
+        );
+        assert!(
+            serde_json::from_str::<BootstrapContact>(r#"{"relays":[],"unexpected":[]}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn bootstrap_contact_accepts_only_retired_fields_and_never_serializes_them() {
+        let contact: BootstrapContact = serde_json::from_value(serde_json::json!({
+            "relays": ["https://relay.example/"],
+            "mqtt": {"old": [1, true, null]},
+            "irc": ["legacy", {"nested": 2}],
+            "native_signaling": 42
+        }))
+        .unwrap();
+        assert_eq!(contact.relays, ["https://relay.example/"]);
+        assert_eq!(
+            serde_json::to_value(&contact).unwrap(),
+            serde_json::json!({"relays": ["https://relay.example/"]})
+        );
+        assert!(serde_json::from_str::<BootstrapContact>(
+            r#"{"relays":[],"mqqt":[]}"#
+        )
+        .is_err());
+        // The original wire format required the relays field.
+        assert!(serde_json::from_str::<BootstrapContact>(r#"{}"#).is_err());
+    }
+
+    #[test]
+    fn bootstrap_contact_enforces_relay_limit_and_url_constraints() {
+        let mut contact = BootstrapContact {
+            relays: (0..16).map(|i| format!("https://relay{i}.example/")).collect(),
+        };
+        assert!(contact.validate().is_ok());
+        contact.relays.push("https://relay16.example/".into());
+        assert!(contact.validate().is_err());
+        for invalid in [
+            "not a URL",
+            "wss://relay.example/",
+            "https://user@relay.example/",
+            "https://:password@relay.example/",
+            "https://relay.example/?query",
+            "https://relay.example/#fragment",
+        ] {
+            let contact = BootstrapContact {
+                relays: vec![invalid.into()],
+            };
+            assert!(contact.validate().is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn precode_retains_hex_wire_format_and_rejects_malformed_hex() {

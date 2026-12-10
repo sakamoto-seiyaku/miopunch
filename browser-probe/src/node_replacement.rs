@@ -42,8 +42,8 @@ fn browser_configuration(settings: &PortableSettings) -> Result<Configuration, J
             .map_err(error)?
             .unwrap_or_default();
         // The native contact bundle lists the effective portable grants. Do
-        // not let a stale browser replacement override them, or revive a
-        // globally disabled purpose through a browser-only carrier.
+        // not let a stale browser replacement override them or revive a
+        // globally disabled purpose.
         config.relays = settings.contact.relays.clone();
         config.disabled.clear();
         config.resource_permissions = ResourcePermissions {
@@ -52,25 +52,12 @@ fn browser_configuration(settings: &PortableSettings) -> Result<Configuration, J
             disabled_uses: denials.disabled_uses,
         };
         config.member_data_relay_disabled = denials.member_data_relay_disabled;
-        config.mqtt = settings.contact.mqtt.clone();
-        config.irc = settings
-            .contact
-            .irc
-            .iter()
-            .map(|facility| IrcConfiguration {
-                facility: facility.clone(),
-                profile: Default::default(),
-            })
-            .collect();
         config.relay_replacement = true;
-        config.mqtt_replacement = true;
-        config.irc_replacement = true;
         config.path_selection = settings.path_selection.clone();
         if !settings.maintenance.is_null() {
             config.maintenance =
                 serde_json::from_value(settings.maintenance.clone()).map_err(error)?;
         }
-        config.contact_routes.clear();
     }
     config.maintenance.validate().map_err(error)?;
     Ok(config)
@@ -276,7 +263,7 @@ impl BrowserNetwork {
     ) -> Result<BrowserNetwork, JsValue> {
         miocube_core::encrypted_envelope::validate_passphrase(&passphrase).map_err(error)?;
         let backup = NodeBackup::import_encrypted(&backup, &passphrase).map_err(error)?;
-        Self::start_onboarding(configuration, None, Startup::Restore(backup)).await
+        Self::start_onboarding(configuration, Startup::Restore(backup)).await
     }
 
     pub async fn complete_node_replacement(&mut self, contact: String) -> Result<String, JsValue> {

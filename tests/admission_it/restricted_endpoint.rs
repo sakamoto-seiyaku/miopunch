@@ -19,9 +19,6 @@ const ALPN: &[u8] = b"test/restricted-endpoint/1";
 const CONTROL_ALPN: &[u8] = b"test/restricted-control/1";
 type Events = Arc<Mutex<Vec<String>>>;
 
-#[path = "../support/relay_contact_broker.rs"]
-mod owned_broker;
-
 #[derive(Debug)]
 struct ExchangeAdmission {
     label: &'static str,
@@ -899,10 +896,13 @@ impl EndpointAdmission for UpgradeAdmission {
     async fn admit(&self, connection: &ControlConnection) -> io::Result<AdmissionOutcome> {
         use iroh_base::TransportAddr;
         *self.original.lock().unwrap() = Some(connection.stable_id());
-        if !connection.paths().iter().all(|path| matches!(path.remote_addr(),
-            TransportAddr::Custom(address) if address.id() == miopunch_native_probe::mqtt_transport::TRANSPORT_ID))
         {
-            return Err(io::Error::other("bootstrap must use only the owned MQTT route"));
+            let paths = connection.paths();
+            if paths.is_empty() || !paths.iter().all(|path| matches!(path.remote_addr(),
+                TransportAddr::Custom(address) if address.id() == miopunch_native_probe::member_transport::TRANSPORT_ID))
+            {
+                return Err(io::Error::other("bootstrap must use only the owned member signaling route"));
+            }
         }
         connection.send_control(b"authorized-control").await?;
         if connection.recv_control().await? != b"authorized-control" {
@@ -962,25 +962,22 @@ impl EndpointAdmission for UpgradeAdmission {
 }
 
 #[tokio::test]
-async fn restricted_mqtt_control_builds_udp_on_original_connection_before_business() {
-    use miopunch_native_probe::mqtt_transport::{MqttTransport, Traffic};
-    let broker = owned_broker::Broker::new().await;
+async fn restricted_member_signaling_builds_udp_on_original_connection_before_business() {
+    let signaling = crate::common::MemberSignalingFixture::new().await;
     let events = Events::default();
-    let bind = |label| {
+    let bind = |label, side: usize| {
         let events = events.clone();
-        let broker = broker.address;
+        let carrier = signaling.transports[side].clone();
         async move {
             let local = Arc::new(std::sync::OnceLock::new());
             let original = Arc::new(Mutex::new(None));
-            let traffic = Arc::new(Traffic::default());
-            let carrier = Arc::new(MqttTransport::new(broker, traffic.clone()));
             let endpoint = Endpoint::builder(presets::Minimal)
                 .portmapper_config(PortmapperConfig::Disabled)
                 .alpns(vec![ALPN.to_vec()])
                 .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
                 .unwrap()
                 .clear_relay_transports()
-                .add_custom_transport(carrier.clone())
+                .add_custom_transport(carrier)
                 .hooks(LegacyCheck {
                     label,
                     events: events.clone(),
@@ -1005,19 +1002,25 @@ async fn restricted_mqtt_control_builds_udp_on_original_connection_before_busine
                         .unwrap(),
                 )
                 .unwrap();
-            carrier.wait_ready().await.unwrap();
-            (endpoint, carrier, traffic, original)
+            (endpoint, original)
         }
     };
-    let (client, client_carrier, client_traffic, client_original) = bind("client").await;
-    let (server, server_carrier, server_traffic, server_original) = bind("server").await;
-    let route = MqttTransport::address(&server_carrier.route().unwrap()).unwrap();
-    let target =
-        EndpointAddr::new(server.id()).with_addrs([iroh_base::TransportAddr::Custom(route)]);
+    let (client, client_original) = bind("client", 0).await;
+    let (server, server_original) = bind("server", 1).await;
+    let leases = signaling.attach().await;
+    let route = iroh_base::TransportAddr::Custom(signaling.transports[1].address().unwrap());
+    let target = EndpointAddr::new(server.id()).with_addrs([route.clone()]);
     let result = tokio::time::timeout(Duration::from_secs(10), async {
-        let (outgoing, incoming) = tokio::join!(client.connect(target, ALPN), async {
-            server.accept().await.unwrap().await
-        });
+        let options = iroh::endpoint::ConnectOptions::new().with_bootstrap_route(route);
+        let outgoing = async {
+            client
+                .connect_with_opts(target, ALPN, options)
+                .await
+                .unwrap()
+                .await
+        };
+        let (outgoing, incoming) =
+            tokio::join!(outgoing, async { server.accept().await.unwrap().await });
         let (outgoing, incoming) = (outgoing.unwrap(), incoming.unwrap());
         let original = *client_original.lock().unwrap() == Some(outgoing.stable_id())
             && *server_original.lock().unwrap() == Some(incoming.stable_id());
@@ -1054,34 +1057,13 @@ async fn restricted_mqtt_control_builds_udp_on_original_connection_before_busine
             (original, udp_selected, reply, request)
         },
     );
-    // Endpoint::close drains QUIC; the underlying custom endpoint is released
-    // only after all endpoint owners are dropped, as with the ordinary type.
-    drop(client);
-    drop(server);
-    let drivers = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::join!(
-            client_carrier.wait_driver_closed(),
-            server_carrier.wait_driver_closed()
-        )
-    })
-    .await;
-    let inactive = tokio::time::timeout(Duration::from_secs(2), async {
-        while broker.active() != 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-    broker.close().await;
+    signaling.close(leases).await;
     let (original, udp_selected, reply, request) =
-        result.expect("bounded MQTT-to-UDP establishment");
+        result.expect("bounded member-signaling-to-UDP establishment");
     assert!(original);
     assert!(udp_selected);
     assert_eq!(request, b"upgraded-ping");
     assert_eq!(reply, b"upgraded-pong");
-    assert!(client_traffic.sent_packets() > 0 && server_traffic.sent_packets() > 0);
-    let drivers = drivers.expect("owned MQTT drivers stopped after their endpoint owners dropped");
-    assert!(drivers.0.is_ok() && drivers.1.is_ok());
-    assert!(inactive.is_ok(), "owned MQTT sockets retired naturally");
 }
 
 #[derive(Debug)]

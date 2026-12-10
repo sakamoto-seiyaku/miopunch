@@ -1,8 +1,4 @@
-#[path = "irc_bootstrap.rs"]
-mod irc_bootstrap;
-#[path = "mqtt_bootstrap.rs"]
-mod mqtt_bootstrap;
-#[path = "mqtt_datagram.rs"]
-mod mqtt_datagram;
-#[path = "mqtt_upgrade.rs"]
-mod mqtt_upgrade;
+#[path = "member_contact_priority.rs"]
+mod member_contact_priority;
+#[path = "member_forward_qualification.rs"]
+mod member_forward_qualification;

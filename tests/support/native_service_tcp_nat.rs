@@ -23,7 +23,8 @@ async fn default_ipv6_tcp_delivers_restricted_first_reply_and_honors_disable() {
 
 async fn restricted_first_reply_for_family(ipv6: bool) {
     use miopunch_native_probe::tcp_transport::TcpTransport;
-    let broker = relay_contact_broker::Broker::new().await;
+    let relay = relay().await;
+    let relay_url = relay.http_url().unwrap();
     let (observer, observer_task, mut observations) =
         tcp_binding_observer::tcp_binding_observer_on(
             if ipv6 {
@@ -38,11 +39,7 @@ async fn restricted_first_reply_for_family(ipv6: bool) {
     for disabled in [false, true] {
         let mut resources = ResourceConfig::with_defaults(ResourceTable {
             revision: 1,
-            resources: vec![Resource {
-                url: format!("mqtt://{}/", broker.address),
-                uses: [ResourceUse::Signaling].into(),
-                limitation: "owned protected restricted contact".into(),
-            }],
+            resources: vec![relay_resource(&relay_url)],
         });
         resources.tcp_direct_disabled = true;
         let Pair {
@@ -53,6 +50,7 @@ async fn restricted_first_reply_for_family(ipv6: bool) {
         } = Pair::admit_with_resources(resources.clone()).await;
         consumer.close().await.unwrap();
         provider.close().await.unwrap();
+        resources.defaults.resources.clear();
         resources.udp_direct_disabled = true;
         resources.member_data_relay_disabled = true;
         resources.tcp_direct_disabled = disabled;
@@ -94,14 +92,29 @@ async fn restricted_first_reply_for_family(ipv6: bool) {
             target,
             consumer.status().await.node.node_id,
         )
-            .await
-            .unwrap();
-        let mut contact = provider.invitation().await.unwrap().address().clone();
-        contact.addrs.retain(|address| {
-            matches!(address, iroh::TransportAddr::Custom(route)
-            if route.id() == miopunch_native_probe::mqtt_datagram::TRANSPORT_ID)
-        });
-        assert_eq!(contact.addrs.len(), 1);
+        .await
+        .unwrap();
+        let hint = if disabled {
+            if ipv6 {
+                "[::1]:9".parse().unwrap()
+            } else {
+                "127.0.0.1:9".parse().unwrap()
+            }
+        } else {
+            let listener = provider
+                .tcp_listen_addrs()
+                .into_iter()
+                .find(|addr| addr.is_ipv6() == ipv6)
+                .unwrap();
+            let ip = if ipv6 {
+                std::net::Ipv6Addr::LOCALHOST.into()
+            } else {
+                Ipv4Addr::LOCALHOST.into()
+            };
+            SocketAddr::new(ip, listener.port())
+        };
+        let contact = iroh::EndpointAddr::new(provider.address().id)
+            .with_addrs([iroh::TransportAddr::Custom(TcpTransport::address(hint))]);
         let call = consumer.forward_exchange(contact, Protocol::Tcp, target, b"first request", 11);
         if disabled {
             assert!(
@@ -168,8 +181,8 @@ pub(super) async fn simultaneous_first_reply(
         target,
         lab_member_id(root, if is_visitor { "provider" } else { "consumer" }),
     )
-        .await
-        .unwrap();
+    .await
+    .unwrap();
     wait_file(&root.join(format!("contact-{role}"))).await;
     let contact: iroh::EndpointAddr =
         serde_json::from_slice(&std::fs::read(root.join(format!("contact-{role}"))).unwrap())

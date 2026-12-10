@@ -1,11 +1,18 @@
-//! Production first contact through two translated native hosts.
-
-use std::{env, fs, future::pending, path::Path};
-
+//! Restricted first contact across the two-gateway lab. Only the admitted outer
+//! links use the WAN relay; the original inner member must qualify its own path.
 use super::*;
+use crate::member_signaling_fixture::{LEASE, LINK_ALPN, carrier, contact, join};
+use iroh::{
+    EndpointAddr, TransportAddr,
+    endpoint::{MemberConnection, MemberStream},
+};
+use miopunch_native_probe::{admission_gate::ProtocolScope, member_transport::MemberForwarder};
+use std::{env, fs, path::Path};
 
 #[path = "stun_observer.rs"]
 mod stun_observer;
+#[path = "tcp_binding_observer.rs"]
+mod tcp_binding_observer;
 
 const WAN: Ipv4Addr = Ipv4Addr::new(100, 64, 27, 1);
 const PRIVATE: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 27, 1, 2), Ipv4Addr::new(10, 27, 2, 2)];
@@ -21,406 +28,444 @@ pub(super) async fn restricted_contact_first_reply(tcp: bool) {
     let role = env::var("MIO150_WORKER").unwrap();
     let root = env::var("MIO150_ROOT").unwrap();
     let root = Path::new(&root);
-    fs::create_dir_all(root).unwrap();
     let case = env::var("MIO150_CASE").unwrap();
-    let tcp_ipv6 = tcp && env::var_os("MIO203_TCP_IPV6").is_some();
-    let parallel = case.starts_with("parallel-");
-    let relay_start = case.starts_with("parallel-relay-");
+    fs::create_dir_all(root).unwrap();
+    let sdk_fault_lab = case.starts_with("parallel-") || env::var_os("MIO164_RECOVERY").is_some();
     if role == "setup" {
-        let relay = if relay_start || env::var_os("MIO164_RECOVERY").is_some() {
-            let mut config = iroh_relay::server::ServerConfig::default();
-            config.relay = Some(iroh_relay::server::RelayConfig::new((WAN, 0)));
-            Some(iroh_relay::server::Server::spawn(config).await.unwrap())
+        if sdk_fault_lab {
+            setup_sdk_lab(root).await;
         } else {
-            None
-        };
-        let broker = relay_contact_broker::Broker::bind((WAN, 0).into()).await;
-        let mut resources = ResourceConfig::with_defaults(ResourceTable {
-            revision: 1,
-            resources: vec![Resource {
-                url: format!("mqtt://{}/", broker.address),
-                uses: [ResourceUse::Signaling].into(),
-                limitation: "isolated contact without a data relay".into(),
-            }],
-        });
-        if let Some(relay) = &relay {
-            resources
-                .defaults
-                .resources
-                .push(relay_resource(&relay.http_url().unwrap()));
+            setup_forwarder(root, tcp).await;
         }
-        resources.member_data_relay_disabled = true;
-        resources.tcp_direct_disabled = !tcp;
-        let Pair {
-            root: pair_dir,
-            consumer,
-            provider,
-            ..
-        } = Pair::admit_with_resources(resources.clone()).await;
-        let mqtt_prefix = if case == "simultaneous" {
-            let invitation = provider.invitation().await.unwrap();
-            let route = invitation
-                .address()
-                .addrs
-                .iter()
-                .find_map(|address| {
-                    let iroh::TransportAddr::Custom(route) = address else {
-                        return None;
-                    };
-                    (route.id() == miopunch_native_probe::mqtt_datagram::TRANSPORT_ID)
-                        .then_some(route)
-                })
-                .unwrap();
-            Some(route.data()[..16].to_vec())
-        } else {
-            None
-        };
-        for (name, client) in [("consumer", &consumer), ("provider", &provider)] {
-            fs::write(
-                root.join(format!("{name}.id")),
-                client.status().await.node.node_id.to_string(),
-            )
-            .unwrap();
-        }
-        consumer.close().await.unwrap();
-        provider.close().await.unwrap();
-        resources.udp_direct_disabled = tcp && !parallel;
-        if tcp && case == "disabled" {
-            resources.tcp_direct_disabled = true;
-        }
-        if tcp && case == "observer-denied" {
-            resources.disabled_uses.insert(ResourceUse::Observation);
-        }
-        if tcp {
-            resources.defaults.resources.push(Resource {
-                url: if tcp_ipv6 {
-                    "stun+tcp://[fd27:0::1]:3478/".into()
-                } else {
-                    format!("stun+tcp://{WAN}:3478/")
-                },
-                uses: [ResourceUse::Observation].into(),
-                limitation: "owned TCP observer for the actual listener".into(),
-            });
-        }
-        if !tcp || parallel {
-            resources
-                .defaults
-                .resources
-                .extend(OBSERVERS.map(|port| Resource {
-                    url: format!("stun://{WAN}:{port}/"),
-                    uses: [ResourceUse::Observation].into(),
-                    limitation: "independent UDP mapping destination".into(),
-                }));
-        }
-        resources.maintenance.contact_timeout_ms = 8_000;
-        for name in ["provider", "consumer"] {
-            let origin = pair_dir.path().join(name);
-            let node = NativeNetwork::open(&origin).await.unwrap();
-            let mut saved = resources.clone();
-            if tcp_ipv6 {
-                saved.tcp_listen = Some((std::net::Ipv6Addr::UNSPECIFIED, 0).into());
-            }
-            if tcp && case == "target-denied" {
-                let side = usize::from(
-                    (name == "consumer") != (env::var("MIO150_VISITOR").unwrap() == "a"),
-                );
-                let bind_ip: std::net::IpAddr = if tcp_ipv6 { std::net::Ipv6Addr::UNSPECIFIED.into() } else { Ipv4Addr::UNSPECIFIED.into() };
-                saved.tcp_listen = Some((bind_ip, [42027, 43027][side]).into());
-                let peers: [std::net::IpAddr; 2] = if tcp_ipv6 {
-                    ["fd27:1::2".parse().unwrap(), "fd27:2::2".parse().unwrap()]
-                } else {
-                    [Ipv4Addr::new(100, 64, 27, 2).into(), Ipv4Addr::new(100, 64, 27, 6).into()]
-                };
-                saved.disabled_tcp_addresses.insert((peers[1 - side], [42027, 43027][1 - side]).into());
-            }
-            node.save_resource_configuration(&saved).unwrap();
-            node.close().await;
-            fs::rename(origin, root.join(name)).unwrap();
-        }
-        println!("MIO150 LAB_READY");
-        tokio::join!(
-            async {
-                if tcp && !parallel {
-                    pending::<()>().await;
-                }
-                let a = UdpSocket::bind((WAN, OBSERVERS[0])).await.unwrap();
-                loop {
-                    stun_observer::reply_one_stun(&a).await;
-                }
-            },
-            async {
-                if tcp && !parallel {
-                    pending::<()>().await;
-                }
-                let b = UdpSocket::bind((WAN, OBSERVERS[1])).await.unwrap();
-                loop {
-                    stun_observer::reply_one_stun(&b).await;
-                }
-            },
-            async {
-                if let Some(prefix) = &mqtt_prefix {
-                    let mut known = std::collections::BTreeSet::new();
-                    for role in ["b", "a"] {
-                        wait_file(&root.join(format!("id-{role}"))).await;
-                        let route = timeout(Duration::from_secs(10), async {
-                            loop {
-                                if let Some(route) = broker
-                                    .datagram_routes()
-                                    .into_iter()
-                                    .find(|route| !known.contains(route))
-                                {
-                                    break route;
-                                }
-                                sleep(Duration::from_millis(10)).await;
-                            }
-                        })
-                        .await
-                        .unwrap();
-                        known.insert(route.clone());
-                        let mut data = prefix.clone();
-                        data.extend(hex::decode(route).unwrap());
-                        let id = fs::read_to_string(root.join(format!("id-{role}")))
-                            .unwrap()
-                            .parse()
-                            .unwrap();
-                        let contact =
-                            iroh::EndpointAddr::new(id).with_addrs([iroh::TransportAddr::Custom(
-                                iroh_base::CustomAddr::from_parts(
-                                    miopunch_native_probe::mqtt_datagram::TRANSPORT_ID,
-                                    &data,
-                                ),
-                            )]);
-                        fs::write(
-                            root.join(format!("contact-{role}")),
-                            serde_json::to_vec(&contact).unwrap(),
-                        )
-                        .unwrap();
-                    }
-                }
-                wait_file(&root.join("finished")).await;
-                let routes = if case == "simultaneous" {
-                    vec![root.join("contact-a"), root.join("contact-b")]
-                } else {
-                    vec![root.join("contact")]
-                };
-                let mut dials = 0;
-                for path in routes {
-                    if relay_start {
-                        continue;
-                    }
-                    let contact: iroh::EndpointAddr =
-                        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-                    let iroh::TransportAddr::Custom(route) = contact.addrs.first().unwrap() else {
-                        panic!("MQTT route");
-                    };
-                    dials += broker.initial_dials_to(route);
-                }
-                println!("MIO155 MQTT_INITIALS {dials}");
-                if case == "simultaneous" {
-                    assert!((1..=2).contains(&dials), "mutual member dials: {dials}");
-                } else if env::var_os("MIO164_RECOVERY").is_some() {
-                    assert!(dials >= 1, "initial contact and permitted repair use signaling");
-                } else if !tcp || case == "positive" {
-                    assert_eq!(dials, usize::from(!relay_start));
-                }
-                fs::write(root.join("counted"), []).unwrap();
-                pending::<()>().await;
-            },
-        );
         return;
     }
-
     let visitor = env::var("MIO150_VISITOR").unwrap() == role;
     let ip = PRIVATE[usize::from(role == "b")];
     let name = if visitor { "consumer" } else { "provider" };
-    let blocked = if tcp {
-        case != "positive"
-    } else {
-        case.ends_with("blocked")
-    };
-    let client = NativeClient::open(root.join(name), ip).await.unwrap();
-    if env::var_os("MIO164_RECOVERY").is_some() {
-        super::native_service_recovery::run(root, &client, &role, visitor).await;
+    if sdk_fault_lab {
+        let client = NativeClient::open(root.join(name), ip).await.unwrap();
+        if case.starts_with("parallel-") {
+            super::native_service_parallel::lab_first_reply(root, &client, &role, visitor, &case)
+                .await;
+        } else {
+            super::native_service_recovery::run(root, &client, &role, visitor).await;
+        }
         client.close().await.unwrap();
         return;
     }
-    if parallel {
-        super::native_service_parallel::lab_first_reply(root, &client, &role, visitor, &case).await;
-        client.close().await.unwrap();
-        return;
+    let node = NativeNetwork::open(root.join(name)).await.unwrap();
+    node.admission_gate()
+        .register_protocol(LINK_ALPN, ProtocolScope::Member);
+    let hub: EndpointAddr =
+        serde_json::from_slice(&fs::read(root.join("forwarder.addr")).unwrap()).unwrap();
+    let outer = node.bind_configured_endpoint(ip).await.unwrap();
+    let link = timeout(IO, outer.endpoint().connect(hub.clone(), LINK_ALPN))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        link.paths()
+            .iter()
+            .any(|path| path.is_selected() && path.is_relay())
+    );
+
+    let transport = carrier(hub.id, &node);
+    let mut config = crate::common::local_custom_resource_config(observers(root, tcp), true);
+    config.member_data_relay_disabled = true;
+    config.maintenance.contact_timeout_ms = 8_000;
+    config.udp_direct_disabled = tcp;
+    config.tcp_direct_disabled = !tcp || case == "disabled";
+    if case == "observer-denied" {
+        config.disabled_uses.insert(ResourceUse::Observation);
     }
-    let address = client.address();
-    assert!(address.relay_urls().next().is_none());
-    let port = if tcp && case == "disabled" {
-        assert!(!address.addrs.iter().any(|address| matches!(address,
-            iroh::TransportAddr::Custom(route) if route.id() == miopunch_native_probe::tcp_transport::DATA_TRANSPORT_ID)));
-        0
-    } else if tcp {
-        let listener = address
+    if tcp && case == "target-denied" {
+        let peer = if env::var_os("MIO203_TCP_IPV6").is_some() {
+            if role == "a" {
+                "fd27:2::2"
+            } else {
+                "fd27:1::2"
+            }
+            .parse()
+            .unwrap()
+        } else {
+            Ipv4Addr::new(100, 64, 27, if role == "a" { 6 } else { 2 }).into()
+        };
+        config.disabled_tcp_addresses.insert(SocketAddr::new(
+            peer,
+            if role == "a" { 43027 } else { 42027 },
+        ));
+    }
+    if tcp && !config.tcp_direct_disabled {
+        let bind = if env::var_os("MIO203_TCP_IPV6").is_some() {
+            std::net::Ipv6Addr::UNSPECIFIED.into()
+        } else {
+            Ipv4Addr::UNSPECIFIED.into()
+        };
+        let port = if case == "target-denied" {
+            if role == "a" { 42027 } else { 43027 }
+        } else {
+            0
+        };
+        config.tcp_listen = Some(SocketAddr::new(bind, port));
+    }
+    node.save_resource_configuration(&config).unwrap();
+    let gate = node.admission_gate();
+    let inner = node
+        .maintain_network_with_endpoint(
+            ip,
+            |builder| builder.add_custom_transport(transport.clone()),
+            |router| router,
+        )
+        .await
+        .unwrap();
+    let mut lease = transport.attach(&link, LEASE).await.unwrap();
+    let local = contact(&transport, inner.endpoint().id());
+    assert!(inner.addr().relay_urls().next().is_none());
+    let port = if tcp {
+        inner
+            .addr()
             .addrs
             .iter()
-            .find_map(|address| {
-                let iroh::TransportAddr::Custom(route) = address else {
-                    return None;
-                };
-                miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(route)
-                    .ok()
-                    .filter(|address| address.is_ipv6() == tcp_ipv6)
+            .find_map(|route| match route {
+                TransportAddr::Custom(addr) => {
+                    miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(addr)
+                        .ok()
+                        .map(|addr| addr.port())
+                }
+                _ => None,
             })
-            .expect("default Linux TCP listener");
-        assert_eq!(listener.is_ipv6(), tcp_ipv6);
-        assert_ne!(listener.port(), 0);
-        listener.port()
+            .unwrap_or(0)
     } else {
-        address
-            .ip_addrs()
-            .find(|address| address.ip() == ip)
+        inner
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .find(|addr| addr.ip() == ip)
             .unwrap()
             .port()
     };
+    fs::write(
+        root.join(format!("contact-{role}")),
+        serde_json::to_vec(&local).unwrap(),
+    )
+    .unwrap();
     fs::write(root.join(format!("port-{role}")), port.to_string()).unwrap();
-    if case == "simultaneous" {
-        fs::write(root.join(format!("id-{role}")), address.id.to_string()).unwrap();
-    }
     wait_file(&root.join("start")).await;
-    if case == "simultaneous" {
-        super::native_service_tcp_nat::simultaneous_first_reply(root, &client, &role).await;
-        client.close().await.unwrap();
-        return;
-    }
-    if visitor {
-        wait_file(&root.join("contact")).await;
-        let (contact, target): (iroh::EndpointAddr, SocketAddr) =
-            serde_json::from_slice(&fs::read(root.join("target")).unwrap()).unwrap();
-        let started = Instant::now();
-        let call = client.forward_exchange(contact, Protocol::Tcp, target, b"first request", 11);
-        if blocked {
-            let reply = call.await;
-            assert!(reply.is_err(), "{reply:?}");
-            assert!(started.elapsed() < Duration::from_secs(10));
-        } else {
-            let request = root.join("request");
-            tokio::pin!(call);
-            tokio::select! {
-                reply = &mut call => panic!("business ended before the first reply: {reply:?}"),
-                _ = wait_file(&request) => {},
+    let peer = if role == "a" { "b" } else { "a" };
+    let peer_contact = root.join(format!("contact-{peer}"));
+    wait_file(&peer_contact).await;
+    let target: EndpointAddr = serde_json::from_slice(&fs::read(peer_contact).unwrap()).unwrap();
+
+    let simultaneous = case == "simultaneous";
+    let success = if tcp {
+        case == "positive" || simultaneous
+    } else {
+        !case.ends_with("blocked")
+    };
+    let started = Instant::now();
+    if visitor || simultaneous {
+        let result = inner.connect_member(target.clone()).await;
+        if success {
+            let member = result.expect("signaling must qualify a native path on the original");
+            assert!(gate.allows(member.connection(), ProtocolScope::Member));
+            assert_eq!(member.remote_id(), target.id);
+            let send = async {
+                let mut stream = member.open_bi().await.unwrap();
+                let (send, recv) = stream.streams();
+                send.write_all(b"first request").await.unwrap();
+                let mut reply = [0; 11];
+                recv.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"first reply");
+                report_original("CONSUMER", &member, &mut stream, tcp);
+            };
+            if simultaneous {
+                tokio::join!(send, serve_first(&member, tcp));
+            } else {
+                send.await;
             }
-            report_original("CONSUMER", &client, tcp);
-            fs::write(root.join("examined"), []).unwrap();
-            assert_eq!(call.await.unwrap(), b"first reply");
+        } else {
+            assert!(
+                result.is_err(),
+                "signaling must not release blocked business"
+            );
+            assert!(started.elapsed() < Duration::from_secs(10));
         }
         println!(
-            "MIO155 FIRST_REPLY success={} elapsed_ms={}",
-            !blocked,
+            "MIO155 FIRST_REPLY success={success} elapsed_ms={}",
             started.elapsed().as_millis()
         );
-        fs::write(root.join("finished"), []).unwrap();
-        wait_file(&root.join("counted")).await;
-    } else {
-        let sink = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let target = sink.local_addr().unwrap();
-        crate::common::grant_member_forward(
-            &client,
-            Protocol::Tcp,
-            target,
-            lab_member_id(root, "consumer"),
-        )
+        fs::write(root.join(format!("done-{role}")), []).unwrap();
+    } else if success {
+        let member = timeout(Duration::from_secs(12), inner.accept_member())
             .await
+            .unwrap()
+            .unwrap()
             .unwrap();
-        let mut contact = client.invitation().await.unwrap().address().clone();
-        contact.addrs.retain(|address| matches!(address,
-            iroh::TransportAddr::Custom(route) if route.id() == miopunch_native_probe::mqtt_datagram::TRANSPORT_ID));
-        assert_eq!(contact.addrs.len(), 1);
-        fs::write(
-            root.join("target"),
-            serde_json::to_vec(&(&contact, target)).unwrap(),
-        )
-        .unwrap();
-        fs::write(root.join("contact"), serde_json::to_vec(&contact).unwrap()).unwrap();
-        if blocked {
-            let finished = root.join("finished");
-            tokio::select! {
-                _ = wait_file(&finished) => {},
-                result = sink.accept() => panic!("business escaped restricted contact: {result:?}"),
-            }
-        } else {
-            let (mut socket, _) = timeout(Duration::from_secs(12), sink.accept())
-                .await
-                .expect("enhanced first contact must release the original forwarding stream")
-                .unwrap();
-            let mut request = [0; 13];
-            socket.read_exact(&mut request).await.unwrap();
-            assert_eq!(&request, b"first request");
-            report_original("PROVIDER", &client, tcp);
-            fs::write(root.join("request"), []).unwrap();
-            wait_file(&root.join("examined")).await;
-            socket.write_all(b"first reply").await.unwrap();
-            wait_file(&root.join("finished")).await;
+        assert_eq!(member.remote_id(), target.id);
+        assert!(gate.allows(member.connection(), ProtocolScope::Member));
+        serve_first(&member, tcp).await;
+        wait_file(&root.join(format!("done-{peer}"))).await;
+    } else {
+        tokio::select! {
+            _ = wait_file(&root.join(format!("done-{peer}"))) => {},
+            member = inner.accept_member() => panic!("blocked path delivered a business handle: {member:?}"),
         }
     }
-    client.close().await.unwrap();
+
+    if simultaneous {
+        wait_file(&root.join(format!("done-{peer}"))).await;
+    }
+    fs::write(root.join(format!("finished-{role}")), []).unwrap();
+    wait_file(&root.join("counted")).await;
+    lease.close().await;
+    inner.close().await;
+    outer.close().await;
 }
 
-fn report_original(side: &str, client: &NativeClient, tcp: bool) {
-    let status = flow(client, Protocol::Tcp);
-    let transport = &status["transport"];
+async fn serve_first(member: &MemberConnection, tcp: bool) {
+    let mut stream = member.accept_bi().await.unwrap();
+    let (send, recv) = stream.streams();
+    let mut request = [0; 13];
+    recv.read_exact(&mut request).await.unwrap();
+    assert_eq!(&request, b"first request");
+    // Make the first application reply traverse a real service socket.
+    let sink = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = sink.local_addr().unwrap();
+    let backend = async {
+        let (mut socket, _) = sink.accept().await.unwrap();
+        let mut bytes = [0; 13];
+        socket.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"first request");
+        socket.write_all(b"first reply").await.unwrap();
+    };
+    let bridge = async {
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        socket.write_all(&request).await.unwrap();
+        let mut reply = [0; 11];
+        socket.read_exact(&mut reply).await.unwrap();
+        send.write_all(&reply).await.unwrap();
+        send.finish().unwrap();
+    };
+    tokio::join!(backend, bridge);
+    report_original("PROVIDER", member, &mut stream, tcp);
+}
+
+fn report_original(side: &str, member: &MemberConnection, stream: &mut MemberStream, tcp: bool) {
+    let initial = member.initial_data_path();
+    let paths = member.paths();
+    assert!(paths.iter().any(|path| path.is_selected()
+        && path.remote_addr() == initial
+        && path.stats().frame_rx.stream > 0));
+    let stream = stream.streams().0.id().to_string();
+    let mut status = serde_json::json!({
+        "connection": member.stable_id(), "peer": member.remote_id(), "stream": stream,
+        "initial_data_path": initial,
+    });
     if tcp {
-        let path: iroh::TransportAddr =
-            serde_json::from_value(transport["initial_data_path"].clone()).unwrap();
-        let iroh::TransportAddr::Custom(route) = path else {
-            panic!("TCP first data path: {status}");
+        let TransportAddr::Custom(address) = initial else {
+            panic!("expected direct TCP")
         };
-        let peer = miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(&route)
-            .expect("TCP data route");
+        let address =
+            miopunch_native_probe::tcp_transport::TcpTransport::socket_addr(address).unwrap();
         let expected = if env::var_os("MIO203_TCP_IPV6").is_some() {
             ["fd27:1::2", "fd27:2::2"]
         } else {
             ["100.64.27.2", "100.64.27.6"]
         };
-        assert!(expected.contains(&peer.ip().to_string().as_str()));
-        assert!(
-            transport["paths"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|candidate| candidate["selected"] == true
-                    && candidate["remote"] == transport["initial_data_path"]
-                    && candidate["last_ack_age_ms"]
-                        .as_u64()
-                        .is_some_and(|age| age < 1000)
-                    && candidate["rx_stream_frames"]
-                        .as_u64()
-                        .is_some_and(|frames| frames > 0)),
-            "{status}"
-        );
-        println!("MIO155 {side}_ORIGINAL {transport}");
-        return;
+        assert!(expected.contains(&address.ip().to_string().as_str()));
+    } else {
+        assert!(initial.is_ip());
+        let round = member
+            .udp_traversal()
+            .expect("enhanced traversal on the original");
+        let (path, ack) = round
+            .validated
+            .expect("the enhanced winner returned an authenticated ACK");
+        let (matched, matched_at) = round.first_match.unwrap();
+        assert_eq!(round.connection_id, member.stable_id());
+        assert_eq!(initial, &TransportAddr::Ip(matched.remote));
+        assert!(ack.sent_at >= matched_at);
+        assert!(paths.get(path).unwrap().is_selected());
+        assert_eq!(round.outcome, Some(Ok(())));
+        assert!(!round.learned);
+        status["enhanced_udp"] = serde_json::json!({
+            "round": hex::encode(round.round), "connection": round.connection_id,
+            "path": path.to_string(), "peer": matched.remote, "binding": matched.local_addr,
+            "socket": format!("{:?}", matched.local_socket_id), "fresh_ack": true,
+            "selected_round": true, "learned": false,
+        });
     }
-    assert!(transport["initial_data_path"]["Ip"].is_string(), "{status}");
-    assert!(
-        transport["paths"].as_array().unwrap().iter().any(
-            |path| path["selected"] == true && path["remote"] == transport["initial_data_path"]
-        ),
-        "{status}"
+    println!("MIO155 {side}_ORIGINAL {status}");
+}
+
+async fn setup_forwarder(root: &Path, tcp: bool) {
+    let mut hub = NativeNetwork::create(root.join("forwarder")).await.unwrap();
+    hub.save_resource_configuration(&crate::common::local_custom_resource_config(vec![], true))
+        .unwrap();
+    let mut provider = join(&mut hub, &root.join("provider")).await;
+    let consumer = join(&mut hub, &root.join("consumer")).await;
+    let mut relay_config = iroh_relay::server::ServerConfig::default();
+    relay_config.relay = Some(iroh_relay::server::RelayConfig::new((WAN, 0)));
+    let relay = iroh_relay::server::Server::spawn(relay_config)
+        .await
+        .unwrap();
+    let url = relay.http_url().unwrap();
+    let mut outer_config =
+        crate::common::local_custom_resource_config(vec![relay_resource(&url)], false);
+    outer_config.member_data_relay_disabled = true;
+    for record in hub.management_history().await.unwrap() {
+        provider
+            .ingest_management_record(record.header(), record.body())
+            .await
+            .unwrap();
+    }
+    for (name, node) in [
+        ("provider", &provider),
+        ("consumer", &consumer),
+        ("forwarder", &hub),
+    ] {
+        node.admission_gate()
+            .register_protocol(LINK_ALPN, ProtocolScope::Member);
+        node.save_resource_configuration(&outer_config).unwrap();
+        fs::write(
+            root.join(format!("{name}.id")),
+            node.status().node_id.to_string(),
+        )
+        .unwrap();
+    }
+    tokio::join!(provider.close(), consumer.close());
+    let endpoint = hub.bind_configured_endpoint(WAN).await.unwrap();
+    endpoint.endpoint().set_alpns(vec![LINK_ALPN.to_vec()]);
+    endpoint.endpoint().online().await;
+    let address = EndpointAddr::new(endpoint.endpoint().id()).with_relay_url(url);
+    fs::write(
+        root.join("forwarder.addr"),
+        serde_json::to_vec(&address).unwrap(),
+    )
+    .unwrap();
+    let _observers = start_observers(root, tcp, false).await;
+    let forwarder = MemberForwarder::new(hub.admission_gate());
+    println!("MIO150 LAB_READY");
+
+    let attach = async || {
+        let connection = endpoint.endpoint().accept().await.unwrap().await.unwrap();
+        assert!(
+            connection
+                .paths()
+                .iter()
+                .any(|path| path.is_selected() && path.is_relay())
+        );
+        forwarder.accept_link(&connection, LEASE).await.unwrap()
+    };
+    let (mut a, mut b) = tokio::join!(attach(), attach());
+    assert_eq!(forwarder.active_links(), 2);
+    for role in ["a", "b"] {
+        wait_file(&root.join(format!("finished-{role}"))).await;
+    }
+    fs::write(root.join("counted"), []).unwrap();
+    tokio::join!(a.close(), b.close());
+    endpoint.close().await;
+    hub.close().await;
+    relay.shutdown().await.unwrap();
+}
+
+fn observers(root: &Path, tcp: bool) -> Vec<Resource> {
+    let mut resources = OBSERVERS
+        .into_iter()
+        .map(|port| Resource {
+            url: format!("stun://{WAN}:{port}/"),
+            uses: [ResourceUse::Observation].into(),
+            limitation: "independent UDP mapping destination".into(),
+        })
+        .collect::<Vec<_>>();
+    if tcp {
+        resources.push(Resource {
+            url: format!(
+                "stun+tcp://{}/",
+                fs::read_to_string(root.join("tcp-observer")).unwrap()
+            ),
+            uses: [ResourceUse::Observation].into(),
+            limitation: "owned TCP binding observer".into(),
+        });
+    }
+    resources
+}
+
+struct ObserverTasks {
+    _udp: tokio::task::JoinSet<()>,
+    _tcp: Option<tokio_util::task::AbortOnDropHandle<()>>,
+}
+
+async fn start_observers(root: &Path, tcp: bool, parallel: bool) -> ObserverTasks {
+    let mut tasks = tokio::task::JoinSet::new();
+    if !tcp || parallel {
+        for port in OBSERVERS {
+            let socket = UdpSocket::bind((WAN, port)).await.unwrap();
+            tasks.spawn(async move {
+                loop {
+                    stun_observer::reply_one_stun(&socket).await;
+                }
+            });
+        }
+    }
+    let tcp = if tcp {
+        let ip = if env::var_os("MIO203_TCP_IPV6").is_some() && !parallel {
+            "fd27:0::1".parse().unwrap()
+        } else {
+            WAN.into()
+        };
+        let (addr, task, _) = tcp_binding_observer::tcp_binding_observer_on(ip, None, 0).await;
+        fs::write(root.join("tcp-observer"), addr.to_string()).unwrap();
+        Some(tokio_util::task::AbortOnDropHandle::new(task))
+    } else {
+        None
+    };
+    ObserverTasks {
+        _udp: tasks,
+        _tcp: tcp,
+    }
+}
+
+async fn setup_sdk_lab(root: &Path) {
+    let mut config = iroh_relay::server::ServerConfig::default();
+    config.relay = Some(iroh_relay::server::RelayConfig::new((WAN, 0)));
+    let relay = iroh_relay::server::Server::spawn(config).await.unwrap();
+    let relay_url = relay.http_url().unwrap();
+    let pair = Pair::admit(relay_url.clone()).await;
+    let _observers = start_observers(root, true, true).await;
+    let mut resources = crate::common::local_custom_resource_config(
+        [vec![relay_resource(&relay_url)], observers(root, true)].concat(),
+        true,
     );
-    let enhanced = &transport["enhanced_udp"];
-    assert_eq!(enhanced["connection"], transport["connection"], "{status}");
-    assert_eq!(enhanced["fresh_ack"], true, "{status}");
-    assert_eq!(enhanced["selected_round"], true, "{status}");
-    assert_eq!(enhanced["learned"], false, "{status}");
-    assert_eq!(
-        enhanced["peer"], transport["initial_data_path"]["Ip"],
-        "{status}"
-    );
-    assert!(
-        transport["paths"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|path| path["selected"] == true && path["id"] == enhanced["path"]),
-        "{status}"
-    );
-    println!("MIO155 {side}_ORIGINAL {transport}");
+    resources.member_data_relay_disabled = true;
+    resources.maintenance.contact_timeout_ms = 8_000;
+    resources.tcp_listen = Some((Ipv4Addr::UNSPECIFIED, 0).into());
+    for (name, client) in [("provider", &pair.provider), ("consumer", &pair.consumer)] {
+        fs::write(
+            root.join(format!("{name}.id")),
+            client.status().await.node.node_id.to_string(),
+        )
+        .unwrap();
+    }
+    let Pair {
+        root: pair_dir,
+        provider,
+        consumer,
+        ..
+    } = pair;
+    provider.close().await.unwrap();
+    consumer.close().await.unwrap();
+    for name in ["provider", "consumer"] {
+        let origin = pair_dir.path().join(name);
+        let node = NativeNetwork::open(&origin).await.unwrap();
+        node.save_resource_configuration(&resources).unwrap();
+        node.close().await;
+        fs::rename(origin, root.join(name)).unwrap();
+    }
+    println!("MIO150 LAB_READY");
+    wait_file(&root.join("finished")).await;
+    fs::write(root.join("counted"), []).unwrap();
+    std::future::pending::<()>().await;
 }
 
 pub(super) async fn wait_file(path: &Path) {
@@ -433,7 +478,7 @@ pub(super) async fn wait_file(path: &Path) {
     .unwrap_or_else(|_| panic!("missing lab signal {}", path.display()));
 }
 
-pub(super) fn lab_member_id(root: &std::path::Path, name: &str) -> p2panda_core::VerifyingKey {
+pub(super) fn lab_member_id(root: &Path, name: &str) -> p2panda_core::VerifyingKey {
     fs::read_to_string(root.join(format!("{name}.id")))
         .unwrap()
         .parse()

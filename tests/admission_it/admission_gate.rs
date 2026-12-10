@@ -21,7 +21,6 @@ use miopunch_native_probe::admission_proof::{
 };
 use miopunch_native_probe::genesis_recovery::RECOVERY_ALPN;
 use miopunch_native_probe::member_bootstrap::MEMBER_BOOTSTRAP_ALPN;
-use miopunch_native_probe::mqtt_transport::{MqttTransport, Traffic};
 use miopunch_native_probe::nat_mapping::{
     MappingPattern, NodeProbeBudget, choose_regular_pair, choose_single_sequential,
 };
@@ -799,7 +798,7 @@ async fn stalled_proof_times_out_and_fresh_connection_can_still_prove() {
 
 #[tokio::test]
 async fn signaling_carrier_allows_scoped_control_but_refuses_business() {
-    let broker = crate::common::mqtt_broker::Broker::new().await;
+    let signaling = crate::common::MemberSignalingFixture::new().await;
     let client_key = SecretKey::generate();
     let server_key = SecretKey::generate();
     let scope = AdmissionScope::new(NETWORK, 0);
@@ -823,14 +822,6 @@ async fn signaling_carrier_allows_scoped_control_but_refuses_business() {
             [],
         );
     }
-    let server_carrier = Arc::new(MqttTransport::new(
-        broker.address,
-        Arc::new(Traffic::default()),
-    ));
-    let client_carrier = Arc::new(MqttTransport::new(
-        broker.address,
-        Arc::new(Traffic::default()),
-    ));
     let server = server_gate
         .configure(
             Endpoint::builder(presets::Minimal)
@@ -843,7 +834,7 @@ async fn signaling_carrier_allows_scoped_control_but_refuses_business() {
                 .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
                 .unwrap()
                 .clear_relay_transports()
-                .add_custom_transport(server_carrier.clone()),
+                .add_custom_transport(signaling.transports[1].clone()),
         )
         .bind()
         .await
@@ -856,16 +847,15 @@ async fn signaling_carrier_allows_scoped_control_but_refuses_business() {
                 .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
                 .unwrap()
                 .clear_relay_transports()
-                .add_custom_transport(client_carrier.clone()),
+                .add_custom_transport(signaling.transports[0].clone()),
         )
         .bind()
         .await
         .unwrap();
-    server_carrier.wait_ready().await.unwrap();
-    client_carrier.wait_ready().await.unwrap();
-    let target = EndpointAddr::new(server.id()).with_addrs([TransportAddr::Custom(
-        MqttTransport::address(&server_carrier.route().unwrap()).unwrap(),
-    )]);
+    let leases = signaling.attach().await;
+    let signaling_address = signaling.transports[1].address().unwrap();
+    let target = EndpointAddr::new(server.id())
+        .with_addrs([TransportAddr::Custom(signaling_address.clone())]);
     let (out, incoming) = tokio::time::timeout(Duration::from_secs(9), async {
         tokio::join!(client.connect(target.clone(), BUSINESS), async {
             server.accept().await.unwrap().await
@@ -897,7 +887,7 @@ async fn signaling_carrier_allows_scoped_control_but_refuses_business() {
     incoming.close(0u32.into(), b"done");
 
     // The same member can use a real IP data connection, but a later path
-    // attempt cannot redirect that admitted stream over MQTT.
+    // attempt cannot redirect that admitted stream over the member signaling carrier.
     let data_target = EndpointAddr::new(server.id())
         .with_addrs(server.addr().ip_addrs().copied().map(TransportAddr::Ip));
     let (out, incoming) = tokio::time::timeout(Duration::from_secs(9), async {
@@ -909,8 +899,9 @@ async fn signaling_carrier_allows_scoped_control_but_refuses_business() {
     .unwrap();
     let (out, incoming) = (out.unwrap(), incoming.unwrap());
     assert!(server_gate.allows(&incoming, ProtocolScope::Member));
-    let mqtt_addr = MqttTransport::address(&server_carrier.route().unwrap()).unwrap();
-    let forbidden = client.test_open_admitted_custom_path(&out, mqtt_addr).await;
+    let forbidden = client
+        .test_open_admitted_custom_path(&out, signaling_address)
+        .await;
     assert!(forbidden.is_err(), "business gained a signaling path");
     let (mut send, _) = out.open_bi().await.unwrap();
     send.write_all(b"DATA").await.unwrap();
@@ -921,7 +912,7 @@ async fn signaling_carrier_allows_scoped_control_but_refuses_business() {
     incoming.close(0u32.into(), b"done");
     client.close().await;
     server.close().await;
-    broker.close().await;
+    signaling.close(leases).await;
 }
 
 #[tokio::test]

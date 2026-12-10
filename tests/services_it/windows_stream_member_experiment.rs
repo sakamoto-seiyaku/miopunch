@@ -12,7 +12,7 @@ use std::{
 };
 
 use miopunch_native_probe::{
-    desktop_stream_experiment::{
+    desktop_stream::{
         BacklogSignal, Codec, DesktopStreamHost, EncodeResolutionCap, EncoderBackend, Frame,
         HostSession, HostStreamItem, KeyframeReason, MaxBitrate, MediaResetReason, StreamSettings,
         TargetFps, ViewerEvent, ViewerMediaEvent, encode_dimensions_for_cap,

@@ -39,6 +39,7 @@ impl Continuity {
     /// Observe a real write error on the retained old stream, only after its
     /// original QUIC connection is already Terminal. Healthy business is never
     /// bypassed through this fixture.
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     pub(super) async fn terminal_write_failure(
         &mut self,
         connection: &Connection,
@@ -214,9 +215,11 @@ impl OwnedRtc {
             let association = self.association.clone();
             let gate = self.cleanup_gate.clone();
             let stable = self.cleanup_stable;
+            #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
             let observer = gate.observe_rtc_cleanup();
             record_retired_rtc(&gate, stable, "immediate", started, &io, &association);
             spawn_local(async move {
+                #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
                 let _observer = observer;
                 // Independent late observation, never a setup or path budget.
                 n0_future::time::sleep(Duration::from_millis(100)).await;
@@ -820,13 +823,16 @@ pub(super) async fn bootstrap_control_inner(
 
         opening["stats"] = stats(&owner.association.pc).await?;
 
-        let actual = owner.stats.clone();
-        transport.control_fixture_checkpoint(crate::rtc_invalidation_fixture::ControlCheckpointStage::ChannelReady,
-            connection, &owner.lease, budget,
-            json!({"attempt":attempt,"stableId":stable,"localRoute":hex::encode(owner.lease.local_addr().data()),
-                "remoteRoute":hex::encode(owner.lease.remote_addr().map_err(error)?.data()),"freshAck":false,
-                "authorizationRevision":observed,"secretGeneration":saved.generation,"resourceRevision":transport.resource_revision()}),
-            Arc::new(move || actual.report())).await.map_err(error)?;
+        #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+        {
+            let actual = owner.stats.clone();
+            transport.control_fixture_checkpoint(crate::rtc_invalidation_fixture::ControlCheckpointStage::ChannelReady,
+                connection, &owner.lease, budget,
+                json!({"attempt":attempt,"stableId":stable,"localRoute":hex::encode(owner.lease.local_addr().data()),
+                    "remoteRoute":hex::encode(owner.lease.remote_addr().map_err(error)?.data()),"freshAck":false,
+                    "authorizationRevision":observed,"secretGeneration":saved.generation,"resourceRevision":transport.resource_revision()}),
+                Arc::new(move || actual.report())).await.map_err(error)?;
+        }
 
             if connection.side().is_client() {
                 unified.log.phase("path-open", json!({"routeKind":"rtc"})).run(async {
@@ -909,11 +915,13 @@ pub(super) async fn bootstrap_control_inner(
     let remote = owner.lease.remote_addr().map_err(error)?;
     let pending_original = connection.clone();
     let original = connection.weak_handle();
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
     let generation = saved.generation;
+    #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+    let fixture_transport = transport.clone();
     // WebSys/Rc ownership stays on the same browser executor, following the
     // adapter's existing SendWrapper convention. No lifetime M clone.
-    let pending =
-        send_wrapper::SendWrapper::new((owner, gate.clone(), transport.clone(), report.clone()));
+    let pending = send_wrapper::SendWrapper::new((owner, gate.clone(), report.clone()));
     let prepared = PreparedPath::candidate(connection,iroh::TransportAddr::Custom(remote),move || {
             if !io.is_active() { return Err(ControlFailure::DataPathUnavailable.into_io()); }
             if let Some(proof)=checked_final.lock().unwrap().as_ref() && !proof.is_acknowledged()? {
@@ -924,21 +932,23 @@ pub(super) async fn bootstrap_control_inner(
         .with_proof(initial_path,initial_watermark,move || probe.is_acknowledged())
         .with_rollback(move || rollback_io.retire())
         .with_retain(move || Box::pin(send_wrapper::SendWrapper::new(async move {
-            let (owner,gate,transport,mut report)=pending.take();
+            let (owner,gate,mut report)=pending.take();
             let current=pending_original;
             if current.close_reason().is_some() { return Err(ControlFailure::DataPathUnavailable.into_io()); }
 
             let finalize=async {
-
-                let actual=owner.stats.clone();
-                transport.control_fixture_checkpoint(crate::rtc_invalidation_fixture::ControlCheckpointStage::BeforeRelease,
-                    &current,&owner.lease,budget,
-                    json!({"attempt":attempt,"stableId":stable,"localRoute":hex::encode(owner.lease.local_addr().data()),
-                        "remoteRoute":hex::encode(owner.lease.remote_addr()?.data()),"freshAck":true,"bothConfirmed":true,
-                        "pathId":report["pathId"],"probeWatermark":initial_watermark,
-                        "freshProbeStartedMs":report["freshProbeStartedMs"],"freshAckMs":report["freshAckMs"],
-                        "authorizationRevision":observed,"secretGeneration":generation,"resourceRevision":transport.resource_revision()}),
-                    Arc::new(move || actual.report())).await?;
+                #[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+                {
+                    let actual=owner.stats.clone();
+                    fixture_transport.control_fixture_checkpoint(crate::rtc_invalidation_fixture::ControlCheckpointStage::BeforeRelease,
+                        &current,&owner.lease,budget,
+                        json!({"attempt":attempt,"stableId":stable,"localRoute":hex::encode(owner.lease.local_addr().data()),
+                            "remoteRoute":hex::encode(owner.lease.remote_addr()?.data()),"freshAck":true,"bothConfirmed":true,
+                            "pathId":report["pathId"],"probeWatermark":initial_watermark,
+                            "freshProbeStartedMs":report["freshProbeStartedMs"],"freshAckMs":report["freshAckMs"],
+                            "authorizationRevision":observed,"secretGeneration":generation,"resourceRevision":fixture_transport.resource_revision()}),
+                        Arc::new(move || actual.report())).await?;
+                }
 
                 gate.qualified_snapshot(&current).await.map_err(|_|ControlFailure::IdentityOrAdmissionRejected.into_io())?;
                 if revision.load(Ordering::Acquire)!=observed || !owner.lease.io().is_active() {
@@ -984,7 +994,8 @@ pub(super) async fn bootstrap_control_inner(
 
 /// Owned diagnostics operate on this installed carrier and pending hook. They
 /// neither expose an unadmitted M nor change saved membership/materials.
-#[wasm_bindgen]
+#[cfg(all(feature = "rtc-probe", any(test, feature = "miopunch-test-hooks")))]
+#[cfg_attr(all(feature = "rtc-probe", feature = "miopunch-test-hooks"), wasm_bindgen)]
 impl BrowserNetwork {
     pub fn rtc_invalidation_arm(&self, stage: String) -> Result<(), JsValue> {
         use crate::rtc_invalidation_fixture::ControlCheckpointStage;
@@ -1020,7 +1031,7 @@ impl BrowserNetwork {
 
 #[wasm_bindgen]
 impl BrowserMemberConnection {
-    /// Start a bounded real stream on the already qualified WSS-started M.
+    /// Start a bounded stream on the already qualified member connection.
     pub async fn rtc_continuity_start(&self) -> Result<String, JsValue> {
         self.qualified_snapshot().await?;
         if self.rtc_continuity.borrow().is_some() {
@@ -1066,7 +1077,6 @@ impl BrowserMemberConnection {
         json!({"memberStableId":self.connection.stable_id(),"closed":self.is_closed(),"activeAssociations":self.rtc_transport.active_associations(),"activePumpTasks":self.rtc_transport.active_pumps(),"resourceRevision":self.rtc_transport.resource_revision(),
             "bootstrap":self.gate.session_status(&self.connection)["bootstrap"],
             "paths":self.connection.paths().iter().map(|path|json!({"pathId":path.id().to_string(),"address":format!("{:?}",path.remote_addr()),"selected":path.is_selected(),"isRelay":path.is_relay(),"isRtc":matches!(path.remote_addr(),iroh::TransportAddr::Custom(address) if address.id()==crate::rtc_transport::TRANSPORT_ID),
-                "isSignal":matches!(path.remote_addr(),iroh::TransportAddr::Custom(address) if matches!(address.id(),crate::mqtt_datagram::TRANSPORT_ID | crate::irc_datagram::TRANSPORT_ID)),
                 "sentBytes":path.stats().udp_tx.bytes,"receivedBytes":path.stats().udp_rx.bytes,"streamFramesSent":path.stats().frame_tx.stream,"streamFramesReceived":path.stats().frame_rx.stream,
                 "pingFramesSent":path.stats().frame_tx.ping,"ackFramesReceived":path.stats().frame_rx.acks,"ackFramesSent":path.stats().frame_tx.acks})).collect::<Vec<_>>()}).to_string()
     }

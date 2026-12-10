@@ -425,13 +425,7 @@ impl AdmissionGate {
 
     fn member_carrier_allowed(&self, id: u64, data_ids: &BTreeSet<u64>) -> bool {
         data_ids.contains(&id)
-            || (self.message_bootstrap
-                && matches!(
-                    id,
-                    crate::mqtt_transport::TRANSPORT_ID
-                        | crate::member_transport::TRANSPORT_ID
-                        | crate::irc_transport::TRANSPORT_ID
-                ))
+            || (self.message_bootstrap && id == crate::member_transport::TRANSPORT_ID)
     }
 
     /// Supply only the locally verified, currently applied management view.
@@ -734,14 +728,6 @@ impl AdmissionGate {
             "memberCount":state.policy.members.len(),"removedCount":state.policy.removed.len(),
             "sessions":state.sessions.len(),
         })
-    }
-
-    pub(crate) fn discovery_current(&self, scope: &AdmissionScope) -> bool {
-        let state = self.state.lock().expect("admission policy lock");
-        state.policy.scope == *scope
-            && state.policy.secret.is_some()
-            && state.policy.members.contains(&state.policy.local_id)
-            && !state.policy.removed.contains(&state.policy.local_id)
     }
 
     pub(crate) fn allowed_data_carriers(&self) -> Vec<u64> {

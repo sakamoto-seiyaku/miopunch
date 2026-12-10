@@ -11,7 +11,7 @@ use std::{
 };
 
 use miopunch_native_probe::{
-    desktop_stream_experiment::{
+    desktop_stream::{
         AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_SILENCE_HEARTBEAT, AudioFrame, AudioHostState,
         AudioResetReason, AudioSendOutcome, AudioStreamReceiver, AudioStreamSender,
         AudioTelemetryBridge, BacklogSignal, Codec, DEFAULT_AUDIO_BACKLOG_BUDGET,

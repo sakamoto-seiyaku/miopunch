@@ -39,7 +39,7 @@ use tracing::warn;
 
 use crate::{
     desktop_input::{Input, Point, Rect},
-    desktop_stream_experiment::{
+    desktop_stream::{
         AudioFrame, AudioHostState, AudioResetReason, Codec, CursorUpdate, DisplayTopology,
         Frame as VideoFrame, StreamSettings, TransportSample, ViewerEvent,
     },
@@ -47,15 +47,17 @@ use crate::{
 };
 
 use super::{
+    AgentAudioFrame, AgentVideoFrame,
     agent_protocol::{
-        AgentAudioFrame, AgentCursorUpdate, AgentInputFeedback, AgentInputPacket, AgentVideoFrame,
-        InputFailure, PriorityEgressTx, decode_input_packet, decode_release_input,
-        encode_audio_frame, encode_button, encode_input_packet, priority_egress_channel,
+        AgentCursorUpdate, AgentInputFeedback, AgentInputPacket, InputFailure, PriorityEgressTx,
+        decode_input_packet, decode_release_input, encode_button, encode_input_packet,
+        priority_egress_channel,
     },
     ipc::{
         BinaryChannelKind, ControlMessage, FrameReader, HANDSHAKE_TIMEOUT, IPC_VERSION, IpcFrame,
         PipeRole, WRITE_TIMEOUT, write_control_with_timeout,
     },
+    media_mux::SessionScope,
 };
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -103,6 +105,14 @@ pub trait AgentStreamHandle: Send + 'static {
 
     /// Releases all currently held stream inputs (keys/buttons/modifiers).
     fn release_inputs(&mut self) -> io::Result<()>;
+
+    /// Waits for the capture worker to exit while the stream is active.
+    /// Dropping the wait must leave completion available for the next poll.
+    fn wait_for_capture_exit(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(std::future::pending())
+    }
 
     /// Cancels and awaits full teardown (restoring display mode & host audio mute).
     fn shutdown(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -264,13 +274,10 @@ impl AgentDesktopEvents {
     }
 
     pub fn send_audio_frame(&self, stream_id: u64, frame: &AudioFrame) -> bool {
-        match encode_audio_frame(&AgentAudioFrame {
+        self.egress.send_p2_audio(AgentAudioFrame {
             stream_id,
             frame: frame.clone(),
-        }) {
-            Ok(ipc_frame) => self.egress.send_p2_audio(ipc_frame),
-            Err(_) => false,
-        }
+        })
     }
 
     pub fn send_cursor_update(&self, stream_id: u64, update: &CursorUpdate) -> bool {
@@ -341,15 +348,38 @@ struct RunningStream {
 }
 
 impl RunningStream {
-    async fn stop(mut self, egress: &PriorityEgressTx) {
+    async fn stop(self, egress: &PriorityEgressTx) {
+        self.finish(egress, None).await;
+    }
+
+    async fn finish(mut self, egress: &PriorityEgressTx, failure: Option<String>) {
         self.cancel.cancel();
         egress.bind_idr_rearm_flag(None);
-        egress.clear_media_queues();
+        egress.close_media_session(SessionScope {
+            stream_id: self.stream_id,
+        });
+        if let Some(message) = failure {
+            AgentDesktopEvents::new(egress.clone()).send_stream_failed(self.stream_id, message);
+        }
         if let Some(mut handle) = self.handle.take() {
             report_stream_release(egress, self.stream_id, handle.release_inputs());
             handle.shutdown().await;
         }
     }
+}
+
+#[cfg(any(windows, test))]
+async fn wait_for_capture_worker(
+    worker_done: &mut Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
+) -> io::Result<()> {
+    let result = worker_done
+        .as_mut()
+        .expect("active capture worker not joined")
+        .await;
+    // Consume only after completion: other Agent IPC events can win the
+    // select without losing the worker's exit notification.
+    *worker_done = None;
+    result.unwrap_or_else(|_| Err(io::Error::other("desktop capture worker panicked")))
 }
 
 struct StartingStream {
@@ -366,7 +396,9 @@ struct StartingStream {
 async fn cancel_and_join_starting(starting: StartingStream, egress_tx: &PriorityEgressTx) {
     starting.cancel.cancel();
     egress_tx.bind_idr_rearm_flag(None);
-    egress_tx.clear_media_queues();
+    egress_tx.close_media_session(SessionScope {
+        stream_id: starting.stream_id,
+    });
     let mut task = starting.task;
     match timeout(STREAM_START_CANCEL_JOIN_TIMEOUT, &mut task).await {
         Ok(Ok(Ok(mut handle))) => {
@@ -1142,6 +1174,7 @@ where
                 match ready_res {
                     Ok(Ok(handle)) => {
                         if starting.cancel.is_cancelled() {
+                            egress_tx.close_media_session(SessionScope { stream_id: starting.stream_id });
                             let mut h = handle;
                             report_stream_release(&egress_tx, starting.stream_id, h.release_inputs());
                             h.shutdown().await;
@@ -1161,12 +1194,14 @@ where
                     }
                     Ok(Err(err)) => {
                         egress_tx.bind_idr_rearm_flag(None);
+                        egress_tx.close_media_session(SessionScope { stream_id: starting.stream_id });
                         if !starting.cancel.is_cancelled() {
                             events.send_stream_failed(starting.stream_id, err.to_string());
                         }
                     }
                     Err(_) => {
                         egress_tx.bind_idr_rearm_flag(None);
+                        egress_tx.close_media_session(SessionScope { stream_id: starting.stream_id });
                         if !starting.cancel.is_cancelled() {
                             events.send_stream_failed(
                                 starting.stream_id,
@@ -1175,6 +1210,19 @@ where
                         }
                     }
                 }
+            }
+            capture_exit = async {
+                match active_stream.as_mut().and_then(|stream| stream.handle.as_mut()) {
+                    Some(handle) => handle.wait_for_capture_exit().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let active = active_stream.take().expect("capture worker belonged to an active stream");
+                let message = match capture_exit {
+                    Ok(()) => "desktop capture worker exited unexpectedly".to_owned(),
+                    Err(err) => err.to_string(),
+                };
+                active.finish(&egress_tx, Some(message)).await;
             }
             frame_res = reader.read_frame(&mut read_half) => {
                 match frame_res {
@@ -1206,6 +1254,7 @@ where
                                 let keyframe_requested = Arc::new(AtomicBool::new(false));
                                 let audio_flag = Arc::new(AtomicBool::new(true));
                                 let stream_cancel = session_cancel.child_token();
+                                egress_tx.open_media_session(SessionScope { stream_id });
                                 egress_tx.bind_idr_rearm_flag(Some(Arc::clone(
                                     &keyframe_requested,
                                 )));
@@ -1571,7 +1620,7 @@ mod windows_backend {
 
     use crate::{
         desktop_input::{Button, Input, PhysicalKey, Point, Rect},
-        desktop_stream_experiment::{
+        desktop_stream::{
             AudioFrame, AudioHostSink, AudioHostState, AudioResetReason, BacklogSignal,
             CapturePipelineInputs, CaptureTelemetry, DisplayTopology, HostAudioWorker,
             HostControlItem, HostStreamItem, MouseButton, SpawnedCapturePipeline, ViewerEvent,
@@ -1590,6 +1639,7 @@ mod windows_backend {
     use super::{
         AgentBackend, AgentDesktopEvents, AgentDesktopSnapshot, AgentStreamHandle,
         AgentStreamStartRequest, InputFailure, desktop_changed, held_input_eq, input_status,
+        wait_for_capture_worker,
     };
 
     const MAX_QUEUED_STREAM_INPUTS: usize = 512;
@@ -2032,6 +2082,12 @@ mod windows_backend {
             Ok(())
         }
 
+        fn wait_for_capture_exit(
+            &mut self,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+            Box::pin(wait_for_capture_worker(&mut self.worker_done))
+        }
+
         fn shutdown(mut self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
             Box::pin(async move {
                 self.cancel.cancel();
@@ -2331,11 +2387,7 @@ mod windows_backend {
                                             on_epoch_switch();
                                         }
                                     }
-                                    Err(err) => {
-                                        let _ = forward_events
-                                            .send_stream_failed(stream_id, err.to_string());
-                                        break;
-                                    }
+                                    Err(_) => break, // The session monitors worker_done.
                                 }
                             }
                         }
@@ -2534,7 +2586,7 @@ mod windows_backend {
     #[cfg(test)]
     mod stream_input_queue_tests {
         use super::*;
-        use crate::desktop_stream_experiment::MouseButton;
+        use crate::desktop_stream::MouseButton;
 
         #[test]
         fn pointer_coalescing_stops_at_button_transitions() {
@@ -2592,6 +2644,223 @@ mod windows_backend {
 
 #[cfg(windows)]
 pub use windows_backend::WindowsAgentBackend;
+
+#[cfg(test)]
+mod capture_exit_tests {
+    use super::*;
+    use tokio::{io::DuplexStream, sync::oneshot};
+
+    struct CaptureHandle {
+        done: Option<oneshot::Receiver<io::Result<()>>>,
+        released: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl AgentStreamHandle for CaptureHandle {
+        fn apply_viewer_event(&mut self, _: ViewerEvent) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn release_inputs(&mut self) -> io::Result<()> {
+            self.released.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        fn wait_for_capture_exit(
+            &mut self,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+            Box::pin(wait_for_capture_worker(&mut self.done))
+        }
+
+        fn shutdown(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async move { self.stopped.store(true, Ordering::Release) })
+        }
+    }
+
+    struct CaptureBackend(Mutex<Option<CaptureHandle>>);
+
+    impl AgentBackend for CaptureBackend {
+        fn snapshot(&self) -> AgentDesktopSnapshot {
+            AgentDesktopSnapshot {
+                interactive: true,
+                monitors: vec![],
+                cursor: Point::default(),
+            }
+        }
+
+        fn start_stream(
+            &self,
+            req: AgentStreamStartRequest,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AgentStreamHandle>>> + Send + '_>>
+        {
+            Box::pin(async move {
+                let handle = self.0.lock().unwrap().take().expect("single capture");
+                AgentDesktopEvents::new(req.egress).send_stream_ready(
+                    req.stream_id,
+                    req.settings.codec,
+                    "test-encoder".to_owned(),
+                    1280,
+                    720,
+                    DisplayTopology::default(),
+                );
+                Ok(Box::new(handle) as Box<dyn AgentStreamHandle>)
+            })
+        }
+
+        fn set_capture(&self, _: bool) {}
+        fn route(&self, _: u64, _: bool, _: AgentDesktopEvents) -> bool {
+            false
+        }
+        fn receive_route(&self, _: u64, _: AgentDesktopEvents) -> bool {
+            false
+        }
+        fn resume_local(&self, _: u64) {}
+        fn place(&self, point: Point) -> io::Result<Point> {
+            Ok(point)
+        }
+        fn inject(&self, _: Input) -> io::Result<Option<Point>> {
+            Ok(None)
+        }
+        fn release(&self, _: Input) -> io::Result<()> {
+            Ok(())
+        }
+        fn release_all_inputs(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn held_input(&self) -> HeldInput {
+            HeldInput::default()
+        }
+        fn start_desktop_input_forwarding(&self, _: AgentDesktopEvents, _: CancellationToken) {}
+    }
+
+    async fn read_control_matching(
+        service: &mut DuplexStream,
+        reader: &mut FrameReader,
+        matches: impl Fn(&ControlMessage) -> bool,
+    ) -> ControlMessage {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if let IpcFrame::Control(msg) = reader.read_frame(service).await.unwrap()
+                    && matches(&msg)
+                {
+                    return msg;
+                }
+            }
+        })
+        .await
+        .expect("expected Agent control")
+    }
+
+    #[tokio::test]
+    async fn online_capture_exit_notifies_service_and_tears_down_only_the_stream() {
+        for (result, expected) in [
+            (Some(Ok(())), "desktop capture worker exited unexpectedly"),
+            (
+                Some(Err(io::Error::other("secure desktop capture lost"))),
+                "secure desktop capture lost",
+            ),
+            (None, "desktop capture worker panicked"),
+        ] {
+            let (done_tx, done_rx) = oneshot::channel();
+            let released = Arc::new(AtomicBool::new(false));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let backend = Arc::new(CaptureBackend(Mutex::new(Some(CaptureHandle {
+                done: Some(done_rx),
+                released: released.clone(),
+                stopped: stopped.clone(),
+            }))));
+            let (mut service, agent) = tokio::io::duplex(16 * 1024);
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn(run_agent_bridge_session(
+                agent,
+                AgentBridgeConfig {
+                    session_id: 1,
+                    pid: 42,
+                },
+                backend,
+                None,
+                cancel.clone(),
+            ));
+
+            let mut reader = FrameReader::new();
+            read_control_matching(&mut service, &mut reader, |msg| {
+                matches!(msg, ControlMessage::Hello { .. })
+            })
+            .await;
+            write_control_with_timeout(
+                &mut service,
+                &ControlMessage::Welcome {
+                    service_name: "MioCubeHostTest".to_owned(),
+                    service_pid: 1,
+                    active_console_session: Some(1),
+                    protocol_version: IPC_VERSION,
+                },
+                WRITE_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            write_control_with_timeout(
+                &mut service,
+                &ControlMessage::StreamStart {
+                    stream_id: 7,
+                    settings: StreamSettings::default(),
+                    host_mute_enabled: true,
+                },
+                WRITE_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            read_control_matching(&mut service, &mut reader, |msg| {
+                matches!(msg, ControlMessage::StreamReady { stream_id: 7, .. })
+            })
+            .await;
+            write_control_with_timeout(
+                &mut service,
+                &ControlMessage::Ping { seq: 1 },
+                WRITE_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            read_control_matching(&mut service, &mut reader, |msg| {
+                matches!(msg, ControlMessage::Pong { seq: 1 })
+            })
+            .await;
+
+            if let Some(result) = result {
+                done_tx.send(result).unwrap();
+            } else {
+                drop(done_tx);
+            }
+            let failure = read_control_matching(&mut service, &mut reader, |msg| {
+                matches!(msg, ControlMessage::StreamFailed { .. })
+            })
+            .await;
+            assert!(
+                matches!(failure, ControlMessage::StreamFailed { stream_id: 7, message } if message == expected)
+            );
+            write_control_with_timeout(
+                &mut service,
+                &ControlMessage::Ping { seq: 2 },
+                WRITE_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            read_control_matching(&mut service, &mut reader, |msg| {
+                matches!(msg, ControlMessage::Pong { seq: 2 })
+            })
+            .await;
+            assert!(released.load(Ordering::Acquire));
+            assert!(stopped.load(Ordering::Acquire));
+
+            cancel.cancel();
+            timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+}
 
 #[cfg(test)]
 mod desktop_queue_tests {

@@ -449,7 +449,7 @@ async fn dispatch(
             Ok(json!({"effective_on_restart": true}))
         }
         Command::Address => Ok(
-            json!({"address": resources.addr(), "custom": resources.endpoint().custom_addrs(), "mqtt": resources.mqtt_diagnostics()}),
+            json!({"address": resources.addr(), "custom": resources.endpoint().custom_addrs()}),
         ),
         Command::OpenBusiness {
             address,

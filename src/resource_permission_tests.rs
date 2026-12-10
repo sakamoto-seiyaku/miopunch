@@ -63,16 +63,9 @@ fn prepared_permissions_keep_replacement_disables_and_startup_snapshot() {
 
 #[test]
 fn prepared_permissions_keep_contact_default_port_disable_semantics() {
-    for (scheme, port) in [
-        ("mqtt", 1883),
-        ("mqtts", 8883),
-        ("irc", 6667),
-        ("ircs", 6697),
-        ("stun", 3478),
-        ("stun+tcp", 3478),
-    ] {
-        let explicit = format!("{scheme}://broker.example:{port}/topic");
-        let implicit = format!("{scheme}://BROKER.EXAMPLE./other");
+    for scheme in ["stun", "stun+tcp"] {
+        let explicit = format!("{scheme}://observer.example:3478/one");
+        let implicit = format!("{scheme}://OBSERVER.EXAMPLE./other");
         let mut config = fixture_config(&explicit, &[ResourceUse::Signaling, ResourceUse::Lookup]);
         config.disabled.insert((implicit.clone(), ResourceUse::Signaling));
         let permits = config.prepare_resource_permission();

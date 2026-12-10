@@ -97,7 +97,7 @@ async fn add_member(a: &mut NativeNetwork, path: &std::path::Path) -> NativeNetw
 }
 
 #[cfg(feature = "rtc-probe")]
-#[ignore = "requires the owned MQTT broker and structured maintenance timeline"]
+#[ignore = "requires the structured maintenance timeline"]
 #[test]
 fn busy_member_and_round_occupancy_leave_other_maintenance_eligible() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -178,7 +178,6 @@ async fn maintenance_fairness_fixture() {
         }
     }
 
-    let broker = std::env::var("MIOPUNCH_MQTT_BROKER").expect("owned MQTT broker required");
     let (directory, mut caller, peer) = admitted_pair().await;
     let neighbor = add_member(&mut caller, &directory.path().join("neighbor")).await;
     let mut relay_config = iroh_relay::server::ServerConfig::default();
@@ -192,23 +191,14 @@ async fn maintenance_fairness_fixture() {
     let relay_url = relay.http_url().unwrap();
     for node in [&caller, &peer, &neighbor] {
         let mut config = node.resource_configuration().unwrap();
-        let mut resources = vec![Resource {
+        config.replacement = Some(vec![Resource {
             url: relay_url.to_string(),
             uses: [ResourceUse::DataRelay].into(),
             limitation: "owned native relay".into(),
-        }];
-        if std::ptr::eq(node, &caller) {
-            resources.push(Resource {
-                url: format!("mqtt://{broker}/"),
-                uses: [ResourceUse::Signaling, ResourceUse::Lookup].into(),
-                limitation: "owned MQTT broker".into(),
-            });
-        }
-        config.replacement = Some(resources);
+        }]);
         config.maintenance.exploration_interval_ms = 250;
         config.maintenance.path_retry_base_ms = 250;
         config.maintenance.enhanced_udp_cooldown_ms = 8_000;
-        config.maintenance.discovery_interval_ms = 1_000;
         config.maintenance.contact_timeout_ms = 5_000;
         config.lan_discovery = crate::resources::LanDiscovery::Disabled;
         config.port_mapping = crate::resources::PortMapping::Disabled;
@@ -296,12 +286,10 @@ async fn maintenance_fairness_fixture() {
         caller.offer_contact(neighbor.addr()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(12), status.wait_for(|s| {
             s.last_sync.as_ref().is_some_and(|sync| sync.source == neighbor.endpoint().id() && sync.complete())
-                && s.discovery_rounds > before.discovery_rounds
-        })).await.expect("sync and discovery while both relay Ms repeatedly become due").unwrap();
+        })).await.expect("neighbor sync while both relay sessions repeatedly become due").unwrap();
         // Observe two naturally refilled node allowances (F = 250ms, 32F = 8s).
         tokio::time::sleep(Duration::from_secs(23)).await;
         assert!(first.close_reason().is_none() && second.close_reason().is_none());
-        assert!(caller.maintenance_status().discovery_rounds > before.discovery_rounds + 1);
         send.write_all(b"after").await.unwrap();
         inbound.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"after");

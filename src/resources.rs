@@ -93,13 +93,6 @@ pub struct ResourceConfig {
     pub maintenance: crate::network_maintenance::MaintenancePolicy,
     #[serde(default)]
     pub business_channel: crate::forwarding::ChannelPolicy,
-    /// Explicit trusted native/WSS contact mapping; no implicit public facility.
-    #[serde(default)]
-    pub mqtt_facilities: Vec<crate::mqtt_datagram::MqttFacility>,
-    /// Optional trusted native/WSS mappings supplied by complete invitations.
-    /// Empty preserves the existing raw native IRC assembly.
-    #[serde(default)]
-    pub irc_facilities: Vec<crate::irc_datagram::IrcFacility>,
     /// Explicitly trusted configuration publisher, distinct from membership.
     #[serde(default)]
     pub trusted_update_key: Option<VerifyingKey>,
@@ -164,35 +157,6 @@ impl Default for ResourceConfig {
 }
 
 impl ResourceConfig {
-    pub(crate) fn validate_contact_facilities(&self) -> std::io::Result<()> {
-        self.validate_mqtt_facilities()?;
-        if self.irc_facilities.len() > 4 {
-            return Err(std::io::Error::other("too many IRC facilities"));
-        }
-        let mut ids: BTreeSet<_> = self.mqtt_facilities.iter().map(|f| &f.logical_id).collect();
-        for facility in &self.irc_facilities {
-            facility.validate()?;
-            if !ids.insert(&facility.logical_id) {
-                return Err(std::io::Error::other("duplicate signaling facility"));
-            }
-        }
-        Ok(())
-    }
-    pub(crate) fn allowed_irc_facilities(&self) -> Vec<&crate::irc_datagram::IrcFacility> {
-        let disabled: Vec<_> = self
-            .disabled
-            .iter()
-            .filter(|(_, usage)| *usage == ResourceUse::Signaling)
-            .map(|(url, _)| url.clone())
-            .collect();
-        self.irc_facilities
-            .iter()
-            .filter(|facility| {
-                self.allows(&facility.native_url, ResourceUse::Signaling)
-                    && facility.check_allowed(&disabled).is_ok()
-            })
-            .collect()
-    }
     /// Permitted RFC 8489 UDP observers, separate from HTTPS QAD facilities.
     pub fn udp_stun_resources(&self) -> Vec<iroh::RelayUrl> {
         self.stun_resources("stun")
@@ -219,88 +183,6 @@ impl ResourceConfig {
         }
         origins.into_values().collect()
     }
-    pub(crate) fn validate_mqtt_facilities(&self) -> std::io::Result<()> {
-        if self.mqtt_facilities.len() > 4 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "too many explicit MQTT facilities",
-            ));
-        }
-        let mut ids = std::collections::BTreeSet::new();
-        for facility in &self.mqtt_facilities {
-            crate::mqtt_datagram::MqttFacility::new(
-                facility.logical_id.clone(),
-                facility.native_url.clone(),
-                facility.wss_url.clone(),
-            )?;
-            if !ids.insert(&facility.logical_id) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "duplicate MQTT facility",
-                ));
-            }
-        }
-        Ok(())
-    }
-    pub(crate) fn allowed_mqtt_facilities(&self) -> Vec<&crate::mqtt_datagram::MqttFacility> {
-        let disabled: Vec<_> = self
-            .disabled
-            .iter()
-            .filter(|(_, purpose)| *purpose == ResourceUse::Signaling)
-            .map(|(url, _)| url.clone())
-            .collect();
-        self.mqtt_facilities
-            .iter()
-            .filter(|facility| {
-                self.allows(&facility.native_url, ResourceUse::Signaling)
-                    && facility.check_allowed(&disabled).is_ok()
-            })
-            .collect()
-    }
-    /// A configured mapping reserves its physical native origin even when the
-    /// mapping is disabled. A spelling/default-port alias cannot borrow raw
-    /// signaling permission and bypass the mapping's WSS/logical-ID consent.
-    pub(crate) fn has_mqtt_mapping_for(&self, resource: &RelayUrl) -> bool {
-        self.mqtt_facilities
-            .iter()
-            .any(|facility| same_contact_origin(&facility.native_url, resource.as_str()))
-    }
-    pub(crate) fn has_irc_mapping_for(&self, resource: &RelayUrl) -> bool {
-        self.irc_facilities
-            .iter()
-            .any(|facility| same_contact_origin(&facility.native_url, resource.as_str()))
-    }
-    /// Raw carriers cannot borrow a configured mapping's native permission.
-    /// Share this selection with discovery before it makes any broker contact;
-    /// mapped logical tags are not compatible with legacy raw discovery tags.
-    pub(crate) fn raw_mqtt_resources(&self) -> Vec<iroh::RelayUrl> {
-        self.signaling_resources("mqtt")
-            .into_iter()
-            .filter(|url| !self.has_mqtt_mapping_for(url))
-            .collect()
-    }
-    pub(crate) fn raw_irc_resources(&self) -> Vec<iroh::RelayUrl> {
-        self.signaling_resources("irc")
-            .into_iter()
-            .filter(|url| !self.has_irc_mapping_for(url))
-            .collect()
-    }
-    fn signaling_resources(&self, scheme: &str) -> Vec<iroh::RelayUrl> {
-        let mut origins = BTreeMap::new();
-        for resource in self
-            .replacement
-            .as_ref()
-            .unwrap_or(&self.defaults.resources)
-        {
-            let Ok(url) = resource.url.parse::<iroh::RelayUrl>() else {
-                continue;
-            };
-            if url.scheme() == scheme && self.allows(&resource.url, ResourceUse::Signaling) {
-                origins.insert(resource_origin(&resource.url).unwrap(), url);
-            }
-        }
-        origins.into_values().collect()
-    }
     pub fn with_defaults(defaults: ResourceTable) -> Self {
         Self {
             defaults,
@@ -320,8 +202,6 @@ impl ResourceConfig {
             congestion_control: None,
             maintenance: Default::default(),
             business_channel: Default::default(),
-            mqtt_facilities: Vec::new(),
-            irc_facilities: Vec::new(),
             trusted_update_key: None,
         }
     }
@@ -647,12 +527,7 @@ impl ResourceConfig {
     }
 
     pub(crate) fn is_restricted_contact_carrier(id: u64) -> bool {
-        matches!(
-            id,
-            crate::member_transport::TRANSPORT_ID
-                | crate::mqtt_datagram::TRANSPORT_ID
-                | crate::irc_datagram::TRANSPORT_ID
-        )
+        id == crate::member_transport::TRANSPORT_ID
     }
 }
 
@@ -682,10 +557,6 @@ fn same_contact_origin(left: &str, right: &str) -> bool {
         let mut url = std::ops::Deref::deref(&parsed).clone();
         if url.port().is_none() {
             let port = match url.scheme() {
-                "mqtt" => 1883,
-                "mqtts" => 8883,
-                "irc" => 6667,
-                "ircs" => 6697,
                 "stun" | "stun+tcp" => 3478,
                 _ => return Some(normalized),
             };
@@ -693,8 +564,7 @@ fn same_contact_origin(left: &str, right: &str) -> bool {
         }
         Some(url.to_string())
     }
-    // resource_origin also defines legacy raw-MQTT wire tags. Keep those
-    // bytes unchanged; this stricter comparison only prevents raw fallback.
+    // A denial also covers the implicit spelling of an observer's default port.
     origin(left).is_some_and(|left| origin(right).as_ref() == Some(&left))
 }
 
@@ -933,11 +803,8 @@ pub struct ResourceEndpoint {
         crate::admission_gate::AdmissionGate,
     )>,
     pub(crate) member_relay: Option<crate::member_relay_provider::MemberRelayProvider>,
-    responders: std::sync::Mutex<Vec<(String, crate::mqtt_discovery::LiveResponder)>>,
     tcp: Option<crate::tcp_transport::TcpTransport>,
     native: Option<crate::native_path_adapter::NativePathAdapter>,
-    mqtt: Vec<std::sync::Arc<crate::mqtt_transport::MqttTransport>>,
-    contact_listeners: Vec<crate::contact_listener::ContactListenerControl>,
     #[cfg(feature = "rtc-probe")]
     rtc: Option<crate::rtc_transport::RtcTransport>,
 }
@@ -1027,8 +894,7 @@ impl ResourceEndpoint {
         iroh::EndpointAddr,
         crate::client_invitation::BootstrapContact,
     )> {
-        use iroh::endpoint::transports::CustomTransport;
-        let mut bootstrap = crate::client_invitation::BootstrapContact {
+        let bootstrap = crate::client_invitation::BootstrapContact {
             relays: self
                 .config
                 .relay_map(ResourceUse::DataRelay)?
@@ -1036,27 +902,7 @@ impl ResourceEndpoint {
                 .into_iter()
                 .map(|url| url.to_string())
                 .collect(),
-            irc: self
-                .config
-                .allowed_irc_facilities()
-                .into_iter()
-                .cloned()
-                .collect(),
-            ..Default::default()
         };
-        for transport in &self.mqtt {
-            if let Some(facility) = transport.facility() {
-                bootstrap.mqtt.push(facility.clone());
-            } else if let Some((url, _)) = transport.resource() {
-                bootstrap.native_signaling.push(url.to_string());
-            }
-        }
-        bootstrap.native_signaling.extend(
-            self.config
-                .raw_irc_resources()
-                .into_iter()
-                .map(|url| url.to_string()),
-        );
         let mut address = self.endpoint.addr();
         address.addrs.retain(|route| match route {
             iroh::TransportAddr::Ip(_) => !self.config.udp_direct_disabled,
@@ -1070,12 +916,8 @@ impl ResourceEndpoint {
                 .custom_addrs()
                 .into_iter()
                 .filter(|addr| {
-                    matches!(
-                        addr.id(),
-                        crate::mqtt_datagram::TRANSPORT_ID
-                            | crate::irc_datagram::TRANSPORT_ID
-                            | crate::tcp_transport::DATA_TRANSPORT_ID
-                    ) && self.config.allows_custom(addr)
+                    addr.id() == crate::tcp_transport::DATA_TRANSPORT_ID
+                        && self.config.allows_custom(addr)
                 })
                 .map(iroh::TransportAddr::Custom),
         );
@@ -1102,11 +944,8 @@ impl ResourceEndpoint {
             member_session_installer: std::sync::Mutex::new(None),
             member_fusion: None,
             member_relay: None,
-            responders: Default::default(),
             tcp: None,
             native: None,
-            mqtt: Vec::new(),
-            contact_listeners: Vec::new(),
             #[cfg(feature = "rtc-probe")]
             rtc: None,
         }
@@ -1174,7 +1013,14 @@ impl ResourceEndpoint {
             permitted |= RELAY;
             contact_ids.push(crate::member_transport::DATA_TRANSPORT_ID);
         }
-        contact_ids.extend(self.signaling_contact_ids());
+        if self
+            .endpoint
+            .custom_addrs()
+            .iter()
+            .any(|address| self.config.allows_member_contact_carrier(address))
+        {
+            contact_ids.push(crate::member_transport::TRANSPORT_ID);
+        }
         crate::connection_coordinator::ConnectionCoordinator::new_restricted(
             self.endpoint.clone(),
             permitted,
@@ -1187,33 +1033,6 @@ impl ResourceEndpoint {
         }))
     }
 
-    fn signaling_contact_ids(&self) -> Vec<u64> {
-        let mut ids = Vec::new();
-        if !self.config.disabled_uses.contains(&ResourceUse::Signaling) {
-            if self.contact_listeners.iter().any(|listener| {
-                listener.status().phase != crate::contact_listener::ContactListenerPhase::Stopped
-            }) {
-                ids.push(crate::mqtt_datagram::TRANSPORT_ID);
-            }
-            if self
-                .endpoint
-                .custom_addrs()
-                .iter()
-                .any(|address| address.id() == crate::member_transport::TRANSPORT_ID)
-            {
-                ids.push(crate::member_transport::TRANSPORT_ID);
-            }
-            if self
-                .endpoint
-                .custom_addrs()
-                .iter()
-                .any(|address| address.id() == crate::irc_datagram::TRANSPORT_ID)
-            {
-                ids.push(crate::irc_datagram::TRANSPORT_ID);
-            }
-        }
-        ids
-    }
     #[cfg(feature = "rtc-probe")]
     pub(crate) fn with_rtc(mut self, rtc: Option<crate::rtc_transport::RtcTransport>) -> Self {
         self.rtc = rtc;
@@ -1301,90 +1120,6 @@ impl ResourceEndpoint {
         #[cfg(feature = "rtc-probe")]
         let coordinator = coordinator.with_rtc(self.rtc.clone());
         coordinator
-    }
-
-    pub(crate) fn with_mqtt(
-        mut self,
-        mqtt: Vec<std::sync::Arc<crate::mqtt_transport::MqttTransport>>,
-    ) -> Self {
-        self.mqtt = mqtt;
-        self
-    }
-
-    pub(crate) fn with_contact_listeners(
-        mut self,
-        listeners: Vec<crate::contact_listener::ContactListenerControl>,
-    ) -> Self {
-        self.contact_listeners = listeners;
-        self
-    }
-
-    pub(crate) fn contact_listener(
-        &self,
-    ) -> Option<&crate::contact_listener::ContactListenerControl> {
-        self.contact_listeners
-            .iter()
-            .find(|listener| {
-                listener.status().phase == crate::contact_listener::ContactListenerPhase::Ready
-            })
-            .or_else(|| self.contact_listeners.first())
-    }
-
-    /// The actual selected carrier is authoritative; callers cannot disable an
-    /// unknown facility or substitute a native alias for a full saved WSS mapping.
-    pub(crate) fn disabled_contact_configuration(
-        &self,
-        mut config: ResourceConfig,
-    ) -> std::io::Result<ResourceConfig> {
-        use iroh::endpoint::transports::CustomTransport;
-        let listener = self.contact_listener().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "no owned MQTT signaling listener",
-            )
-        })?;
-        let url = listener.resource_url();
-        let transport = self
-            .mqtt
-            .iter()
-            .find(|transport| {
-                transport
-                    .resource()
-                    .is_some_and(|(resource, _)| resource == url)
-            })
-            .ok_or_else(|| std::io::Error::other("owned contact carrier absent"))?;
-        config.validate_mqtt_facilities()?;
-        if let Some(facility) = transport.facility() {
-            if !config
-                .mqtt_facilities
-                .iter()
-                .any(|saved| saved.validate().is_ok_and(|saved| &saved == facility))
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "owned contact facility mapping no longer matches saved configuration",
-                ));
-            }
-            config
-                .disabled
-                .insert((facility.wss_url.clone(), ResourceUse::Signaling));
-        } else if config.has_mqtt_mapping_for(&url) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "unmapped contact cannot disable a saved MQTT facility",
-            ));
-        }
-        config
-            .disabled
-            .insert((url.to_string(), ResourceUse::Signaling));
-        Ok(config)
-    }
-
-    pub fn mqtt_diagnostics(&self) -> Vec<(String, bool, u64, u64)> {
-        self.mqtt
-            .iter()
-            .map(|transport| transport.diagnostics())
-            .collect()
     }
 
     /// Resolve and transact only a configured, permitted TCP observer. Success
@@ -1859,7 +1594,7 @@ impl ResourceEndpoint {
         &self,
         addresses: impl IntoIterator<Item = &'a iroh::TransportAddr>,
     ) -> Vec<iroh_base::CustomAddr> {
-        let contacts: BTreeSet<_> = addresses
+        addresses
             .into_iter()
             .filter_map(|route| match route {
                 iroh::TransportAddr::Custom(address)
@@ -1869,14 +1604,9 @@ impl ResourceEndpoint {
                 }
                 _ => None,
             })
-            .collect();
-        let mut contacts: Vec<_> = contacts.into_iter().collect();
-        contacts.sort_by_key(|address| match address.id() {
-            crate::member_transport::TRANSPORT_ID => 0,
-            crate::mqtt_datagram::TRANSPORT_ID => 1,
-            _ => 2,
-        });
-        contacts
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     async fn contact_candidates(
@@ -2006,7 +1736,7 @@ impl ResourceEndpoint {
 
     /// An invitation may introduce facilities that the active endpoint does
     /// not own. An outbound-only preparation endpoint may use those origins,
-    /// but must never register this identity on an active relay or broker.
+    /// but must never register this identity on an active relay.
     pub(crate) fn additional_migration_facilities(
         &self,
         mut target: ResourceConfig,
@@ -2184,64 +1914,6 @@ impl ResourceEndpoint {
         Err(attempt.failed(cause))
     }
 
-    pub(crate) fn add_recovery_responders(
-        &mut self,
-        responders: impl IntoIterator<Item = (String, crate::mqtt_discovery::LiveResponder)>,
-    ) {
-        self.responders
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(responders);
-    }
-
-    /// Retire standing discovery tasks for every spelling of this physical
-    /// contact origin, while retaining the responder keys' legacy wire tags.
-    /// Lookup permission and tasks belonging to other origins remain unchanged.
-    pub(crate) async fn retire_recovery_origin(
-        &self,
-        resource: &iroh::RelayUrl,
-    ) -> std::io::Result<()> {
-        let origin = resource_origin(resource.as_str())
-            .ok_or_else(|| std::io::Error::other("owned discovery origin invalid"))?;
-        let retiring = {
-            let mut responders = self
-                .responders
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (retiring, remaining): (Vec<_>, Vec<_>) = std::mem::take(&mut *responders)
-                .into_iter()
-                .partition(|(owned, _)| same_contact_origin(owned, &origin));
-            *responders = remaining;
-            retiring
-        }; // Release the synchronous ownership lock before any await.
-        for (_, responder) in &retiring {
-            responder.cancel();
-        }
-        let mut first_error = None;
-        for (_, responder) in retiring {
-            if let Err(error) = responder.retire().await {
-                first_error.get_or_insert(error);
-            }
-        }
-        first_error.map_or(Ok(()), Err)
-    }
-
-    pub(crate) fn recovery_origins(&self) -> Vec<iroh::RelayUrl> {
-        self.config
-            .raw_mqtt_resources()
-            .into_iter()
-            .filter(|url| self.config.allows(url.as_str(), ResourceUse::Lookup))
-            .filter(|url| {
-                !self.contact_listeners.iter().any(|listener| {
-                    listener.status().phase
-                        == crate::contact_listener::ContactListenerPhase::Stopped
-                        && same_contact_origin(url.as_str(), listener.resource_url().as_str())
-                })
-            })
-            .take(4)
-            .collect()
-    }
-
     pub(crate) fn recovery_udp_allowed(&self) -> bool {
         !self.config.udp_direct_disabled
     }
@@ -2334,27 +2006,8 @@ impl ResourceEndpoint {
             })
     }
 
-    pub(crate) async fn stop_contact(&self) {
-        for listener in &self.contact_listeners {
-            let _ = listener.shutdown().await;
-        }
-    }
-
     pub async fn close(self) {
-        self.stop_contact().await;
         self.endpoint.close().await;
-    }
-}
-
-impl Drop for ResourceEndpoint {
-    fn drop(&mut self) {
-        for (_, responder) in self
-            .responders
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            responder.abort();
-        }
     }
 }
 

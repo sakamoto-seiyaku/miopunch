@@ -1,0 +1,818 @@
+//! MioCube's v3 palette and composable NSH controls.
+
+use std::rc::Rc;
+
+use nsh_base::{ButtonElement, ProgressElement, Theme, button, dialog, progress};
+use nsh_core::{
+    Color, LineHeight,
+    element::{self, IntoChild, set_color_scheme, set_tokens},
+    prelude::*,
+};
+
+use crate::ui_icons::{UiIcon, icon_view};
+
+pub const RADIUS_SM: f32 = 6.0;
+pub const RADIUS_MD: f32 = 10.0;
+pub const RADIUS_LG: f32 = 14.0;
+pub const RAIL_WIDTH: f32 = 64.0;
+
+const fn color(hex: u32) -> Color {
+    rgb(hex).to_packed()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiPalette {
+    pub bg_outer: Color,
+    pub bg_rail: Color,
+    pub bg_canvas: Color,
+    pub bg_card: Color,
+    pub bg_subtle: Color,
+    pub bg_hover: Color,
+    pub border: Color,
+    pub border_strong: Color,
+    pub card_hover_border: Color,
+    pub text_1: Color,
+    pub text_2: Color,
+    pub text_3: Color,
+    pub accent: Color,
+    pub accent_hover: Color,
+    pub accent_soft: Color,
+    pub accent_border: Color,
+    pub accent_border_strong: Color,
+    pub accent_ink: Color,
+    pub green: Color,
+    pub green_soft: Color,
+    pub green_border: Color,
+    pub amber: Color,
+    pub amber_soft: Color,
+    pub amber_border: Color,
+    pub amber_ink: Color,
+    pub red: Color,
+    pub red_soft: Color,
+    pub red_border: Color,
+    pub red_hover: Color,
+    pub red_ink: Color,
+    pub dot_offline: Color,
+    pub progress_track: Color,
+
+    pub on_accent: Color,
+    pub on_red: Color,
+    pub banner_blue_bg: Color,
+    pub note_blue_ink: Color,
+    pub green_ink: Color,
+
+    pub terminal_bg: Color,
+    pub terminal_header: Color,
+    pub terminal_border: Color,
+    pub terminal_text: Color,
+    pub terminal_muted: Color,
+    pub terminal_prompt: Color,
+    pub terminal_ok: Color,
+    pub toast_bg: Color,
+    pub toast_text: Color,
+    pub stream_bg: Color,
+    pub stream_text: Color,
+    pub stream_muted: Color,
+}
+
+impl UiPalette {
+    pub const fn light() -> Self {
+        Self {
+            bg_outer: color(0xeceff3),
+            bg_rail: color(0xf3f5f8),
+            bg_canvas: color(0xfafbfc),
+            bg_card: color(0xffffff),
+            bg_subtle: color(0xf4f6f8),
+            bg_hover: color(0xeef2f6),
+            border: color(0xe4e8ee),
+            border_strong: color(0xd1d8e0),
+            card_hover_border: color(0xc5d1e0),
+            text_1: color(0x161d26),
+            text_2: color(0x52606d),
+            text_3: color(0x83919e),
+            accent: color(0x2563eb),
+            accent_hover: color(0x1d4ed8),
+            accent_soft: color(0xeff5ff),
+            accent_border: color(0xcfe0fc),
+            accent_border_strong: color(0xbfdbfe),
+            accent_ink: color(0x1e40af),
+            green: color(0x16a34a),
+            green_soft: color(0xecfdf3),
+            green_border: color(0xbbf7d0),
+            amber: color(0xd97706),
+            amber_soft: color(0xfffbeb),
+            amber_border: color(0xfde68a),
+            amber_ink: color(0x92400e),
+            red: color(0xdc2626),
+            red_soft: color(0xfef2f2),
+            red_border: color(0xfecaca),
+            red_hover: color(0xfee2e2),
+            red_ink: color(0x991b1b),
+            dot_offline: color(0xcbd5e1),
+            progress_track: color(0xe5ebf3),
+            on_accent: color(0xffffff),
+            on_red: color(0xffffff),
+            banner_blue_bg: color(0xeff6ff),
+            note_blue_ink: color(0x1e3a8a),
+            green_ink: color(0x166534),
+            terminal_bg: color(0x141920),
+            terminal_header: color(0x1c2430),
+            terminal_border: color(0x263140),
+            terminal_text: color(0xdbe6f3),
+            terminal_muted: color(0x94a3b8),
+            terminal_prompt: color(0x60a5fa),
+            terminal_ok: color(0x4ade80),
+            toast_bg: color(0x161d26),
+            toast_text: color(0xf8fafc),
+            stream_bg: color(0x0f172a),
+            stream_text: color(0xf8fafc),
+            stream_muted: color(0xcbd5e1),
+        }
+    }
+
+    pub const fn dark() -> Self {
+        Self {
+            bg_outer: color(0x0b1120),
+            bg_rail: color(0x111a2b),
+            bg_canvas: color(0x0f172a),
+            bg_card: color(0x1e293b),
+            bg_subtle: color(0x182335),
+            bg_hover: color(0x293950),
+            border: color(0x334155),
+            border_strong: color(0x64748b),
+            card_hover_border: color(0x94a3b8),
+            text_1: color(0xf8fafc),
+            text_2: color(0xcbd5e1),
+            text_3: color(0xa3b3c9),
+            accent: color(0x60a5fa),
+            accent_hover: color(0x93c5fd),
+            accent_soft: color(0x172b4d),
+            accent_border: color(0x2d4d7f),
+            accent_border_strong: color(0x4168a1),
+            accent_ink: color(0xbfdbfe),
+            green: color(0x4ade80),
+            green_soft: color(0x102e24),
+            green_border: color(0x256249),
+            amber: color(0xfbbf24),
+            amber_soft: color(0x382b16),
+            amber_border: color(0x77551e),
+            amber_ink: color(0xfde68a),
+            red: color(0xfca5a5),
+            red_soft: color(0x3a2029),
+            red_border: color(0x814453),
+            red_hover: color(0x522934),
+            red_ink: color(0xfecaca),
+            dot_offline: color(0x64748b),
+            progress_track: color(0x334155),
+            on_accent: color(0x0b1120),
+            on_red: color(0x0b1120),
+            banner_blue_bg: color(0x182f55),
+            note_blue_ink: color(0xbfdbfe),
+            green_ink: color(0xbbf7d0),
+            ..Self::light()
+        }
+    }
+}
+
+pub const fn palette(dark: bool) -> UiPalette {
+    if dark {
+        UiPalette::dark()
+    } else {
+        UiPalette::light()
+    }
+}
+
+/// Installs the palette's semantic equivalents for base controls. Call within
+/// the active NSH host; the caller resolves a System preference before here.
+pub fn apply_v3_theme(dark: bool) {
+    let p = palette(dark);
+    let mut theme = Theme::default();
+    for (name, value) in [
+        ("background", p.bg_canvas),
+        ("foreground", p.text_1),
+        ("card", p.bg_card),
+        ("card-foreground", p.text_1),
+        ("popover", p.bg_card),
+        ("popover-foreground", p.text_1),
+        ("primary", p.accent),
+        ("primary-foreground", p.on_accent),
+        ("secondary", p.bg_subtle),
+        ("secondary-foreground", p.text_1),
+        ("muted", p.bg_subtle),
+        ("muted-foreground", p.text_2),
+        ("accent", p.accent_soft),
+        ("accent-foreground", p.accent_ink),
+        ("destructive", p.red),
+        ("destructive-foreground", p.on_red),
+        ("border", p.border),
+        ("input", p.border_strong),
+        ("ring", p.accent),
+        ("sidebar", p.bg_rail),
+        ("sidebar-foreground", p.text_2),
+        ("sidebar-primary", p.accent),
+        ("sidebar-primary-foreground", p.on_accent),
+        ("sidebar-accent", p.bg_hover),
+        ("sidebar-accent-foreground", p.text_1),
+        ("sidebar-border", p.border),
+        ("sidebar-ring", p.accent),
+    ] {
+        theme.set_color(name, value.into());
+    }
+    theme.set_number("radius", RADIUS_MD);
+    set_tokens(theme);
+    set_color_scheme(if dark {
+        Appearance::Dark
+    } else {
+        Appearance::Light
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewportTier {
+    Wide,
+    Medium,
+    Compact,
+}
+
+impl ViewportTier {
+    pub fn from_width(width: f32) -> Self {
+        if width >= 1120.0 {
+            Self::Wide
+        } else if width >= 780.0 {
+            Self::Medium
+        } else {
+            Self::Compact
+        }
+    }
+
+    pub const fn grid_cols(self) -> usize {
+        match self {
+            Self::Wide => 3,
+            Self::Medium => 2,
+            Self::Compact => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Neutral,
+    Blue,
+    Green,
+    Amber,
+    Red,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonVariant {
+    Primary,
+    Secondary,
+    Soft,
+    Danger,
+    Ghost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressTone {
+    Running,
+    Paused,
+    Interrupted,
+    Done,
+}
+
+fn ui_text(value: impl AsRef<str>, size: f32, weight: FontWeight, ink: Color) -> Text {
+    text(value.as_ref().to_owned())
+        .text_size(px(size))
+        .line_height(LineHeight::Multiple(1.5))
+        .font_weight(weight)
+        .text_color(ink)
+}
+
+pub fn card(p: UiPalette) -> View {
+    view()
+        .flex_col()
+        .gap(px(13.0))
+        .p(px(16.0))
+        .rounded(px(RADIUS_MD))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.bg_card)
+        .text_color(p.text_1)
+        .text_size(px(13.5))
+        .line_height(LineHeight::Multiple(1.5))
+}
+
+pub fn surface_box(p: UiPalette) -> View {
+    view()
+        .flex_col()
+        .gap(px(6.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .bg(p.bg_subtle)
+        .text_color(p.text_1)
+        .text_size(px(13.5))
+        .line_height(LineHeight::Multiple(1.5))
+}
+
+pub fn section_header(title: impl AsRef<str>, subtitle: Option<&str>, p: UiPalette) -> View {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_baseline()
+        .justify_between()
+        .gap(px(10.0))
+        .child(ui_text(title, 13.0, FontWeight::SEMIBOLD, p.text_1))
+        .child(subtitle.map(|line| ui_text(line, 12.0, FontWeight::NORMAL, p.text_3)))
+}
+
+pub fn badge(label: impl AsRef<str>, tone: Tone, p: UiPalette) -> View {
+    let (bg, border, ink) = match tone {
+        Tone::Neutral => (p.bg_subtle, p.border, p.text_2),
+        Tone::Blue => (p.accent_soft, p.accent_border, p.accent),
+        Tone::Green => (p.green_soft, p.green_border, p.green),
+        Tone::Amber => (p.amber_soft, p.amber_border, p.amber),
+        Tone::Red => (p.red_soft, p.red_border, p.red),
+    };
+    view()
+        .self_start()
+        .px(px(7.0))
+        .py(px(1.0))
+        .rounded_full()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .child(ui_text(label, 11.0, FontWeight::MEDIUM, ink))
+}
+
+pub fn status_dot(tone: Option<Tone>, p: UiPalette) -> View {
+    let fill = match tone {
+        None | Some(Tone::Neutral) => p.dot_offline,
+        Some(Tone::Blue) => p.accent,
+        Some(Tone::Green) => p.green,
+        Some(Tone::Amber) => p.amber,
+        Some(Tone::Red) => p.red,
+    };
+    view().size(px(8.0)).flex_shrink_0().rounded_full().bg(fill)
+}
+
+pub fn inline_note(message: impl AsRef<str>, tone: Tone, p: UiPalette) -> View {
+    let (bg, border, ink) = match tone {
+        Tone::Neutral => (p.bg_canvas, p.border, p.text_2),
+        Tone::Blue => (p.accent_soft, p.accent_border, p.note_blue_ink),
+        Tone::Green => (p.green_soft, p.green_border, p.green_ink),
+        Tone::Amber => (p.amber_soft, p.amber_border, p.amber_ink),
+        Tone::Red => (p.red_soft, p.red_border, p.red_ink),
+    };
+    view()
+        .px(px(14.0))
+        .py(px(11.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .child(
+            ui_text(message, 12.5, FontWeight::NORMAL, ink).line_height(LineHeight::Multiple(1.55)),
+        )
+}
+
+pub fn empty_state(title: impl AsRef<str>, detail: impl AsRef<str>, p: UiPalette) -> View {
+    view()
+        .w_full()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .px(px(20.0))
+        .py(px(28.0))
+        .child(ui_text(title, 14.5, FontWeight::SEMIBOLD, p.text_1).text_center())
+        .child(ui_text(detail, 12.5, FontWeight::NORMAL, p.text_2).text_center())
+}
+
+fn action(
+    label: impl IntoReactive<Option<SharedString>>,
+    variant: ButtonVariant,
+    enabled: bool,
+    on_press: impl Fn() + 'static,
+    p: UiPalette,
+) -> ButtonElement {
+    let none = Color::TRANSPARENT;
+    let ((bg, border, ink), (hover_bg, hover_border, hover_ink)) = match variant {
+        ButtonVariant::Primary => (
+            (p.accent, none, p.on_accent),
+            (p.accent_hover, none, p.on_accent),
+        ),
+        ButtonVariant::Secondary => (
+            (p.bg_card, p.border_strong, p.text_1),
+            (p.bg_subtle, p.border_strong, p.text_1),
+        ),
+        ButtonVariant::Soft => (
+            (p.bg_subtle, p.border, p.text_1),
+            (p.accent_soft, p.accent_border_strong, p.accent),
+        ),
+        ButtonVariant::Danger => (
+            (p.red_soft, p.red_border, p.red),
+            (p.red_hover, p.red_border, p.red),
+        ),
+        ButtonVariant::Ghost => ((none, none, p.text_2), (p.bg_hover, none, p.text_1)),
+    };
+    button()
+        .accessibility_label(label.into_reactive())
+        .disabled(!enabled)
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .h(px(34.0))
+        .rounded(px(8.0))
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+        .bg(bg)
+        .text_color(ink)
+        .when(!border.is_transparent(), |button| {
+            button.border_1().border_color(border)
+        })
+        .when(enabled, |button| {
+            button
+                .hover(|style| {
+                    style
+                        .bg(hover_bg)
+                        .border_color(hover_border)
+                        .text_color(hover_ink)
+                })
+                .active(|style| style.opacity(0.85))
+        })
+        .focus_visible(|style| style.outline(px(2.0)).outline_color(p.accent))
+        .disabled_style(|style| style.opacity(0.45))
+}
+
+/// A real button with one plain text child; its UIA Name is the unmodified label.
+pub fn action_button(
+    label: impl AsRef<str>,
+    variant: ButtonVariant,
+    enabled: bool,
+    on_press: impl Fn() + 'static,
+    p: UiPalette,
+) -> ButtonElement {
+    let label = SharedString::from(label.as_ref().to_owned());
+    action(Some(label.clone()), variant, enabled, on_press, p)
+        .px(px(14.0))
+        .child(text(label))
+}
+
+/// Update both the visible and accessible names without replacing the button.
+pub fn reactive_action_button(
+    label: impl Fn() -> &'static str + Copy + 'static,
+    variant: ButtonVariant,
+    on_press: impl Fn() + 'static,
+    p: UiPalette,
+) -> ButtonElement {
+    action(
+        move || Some(SharedString::from(label())),
+        variant,
+        true,
+        on_press,
+        p,
+    )
+    .px(px(14.0))
+    .child(text(label))
+}
+
+pub(super) fn copy_local_only_secret(secret: &str) -> Result<(), &'static str> {
+    #[cfg(all(windows, feature = "host-runtime"))]
+    return miopunch_native_probe::windows_clipboard::copy_local_only_secret_text(secret)
+        .map_err(|_| "无法安全复制到本机剪贴板，请重试。");
+
+    #[cfg(not(all(windows, feature = "host-runtime")))]
+    {
+        element::set_clipboard(secret.to_owned());
+        Ok(())
+    }
+}
+
+/// The button's native label supplies the UIA Name; the icon is decorative.
+pub fn icon_action_button(
+    icon: UiIcon,
+    accessible_label: impl AsRef<str>,
+    variant: ButtonVariant,
+    enabled: bool,
+    on_press: impl Fn() + 'static,
+    p: UiPalette,
+) -> ButtonElement {
+    let label = SharedString::from(accessible_label.as_ref().to_owned());
+    action(Some(label), variant, enabled, on_press, p)
+        .w(px(34.0))
+        .rounded(px(9.0))
+        .flex_shrink_0()
+        .child(icon_view(icon, 18.0, p.text_2).stroke_current())
+}
+
+fn raised_pill(blur: f32) -> BoxShadow {
+    BoxShadow {
+        offset_y: px(1.0),
+        blur: px(blur),
+        color: Color::rgba(15, 23, 42, 20),
+        ..BoxShadow::default()
+    }
+}
+
+pub fn tab_button(
+    label: impl AsRef<str>,
+    active: bool,
+    count: Option<usize>,
+    on_press: impl Fn() + 'static,
+    p: UiPalette,
+) -> ButtonElement {
+    let label = SharedString::from(label.as_ref().to_owned());
+    button()
+        .accessibility_label(Some(label.clone()))
+        .selected(active)
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(9.0))
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if active { p.accent } else { p.text_2 })
+        .when(active, |button| {
+            button.bg(p.bg_card).shadow([raised_pill(2.0)])
+        })
+        .when(!active, |button| {
+            button.hover(|style| style.text_color(p.text_1))
+        })
+        .focus_visible(|style| style.outline(px(2.0)).outline_color(p.accent))
+        .child(text(label))
+        .child(count.filter(|&count| count > 0).map(|count| {
+            view()
+                .px(px(6.0))
+                .rounded_full()
+                .bg(p.accent_soft)
+                .child(ui_text(
+                    count.to_string(),
+                    11.0,
+                    FontWeight::SEMIBOLD,
+                    p.accent,
+                ))
+        }))
+}
+
+impl ProgressTone {
+    pub fn fill(self, p: UiPalette) -> Color {
+        match self {
+            Self::Running => p.accent,
+            Self::Paused => p.amber,
+            Self::Interrupted => p.red,
+            Self::Done => p.green,
+        }
+    }
+}
+
+pub fn progress_bar(ratio_0_to_1: f32, tone: ProgressTone, p: UiPalette) -> ProgressElement {
+    let fill = tone.fill(p);
+    progress()
+        .value(ratio_0_to_1.clamp(0.0, 1.0) * 100.0)
+        .track_style(|style| {
+            style
+                .h(px(5.0))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(p.progress_track)
+        })
+        .indicator_style(|style| style.h_full().rounded_full().bg(fill))
+        .w_full()
+}
+
+pub fn kv_row(label: impl AsRef<str>, value: impl AsRef<str>, p: UiPalette) -> View {
+    view()
+        .flex_row()
+        .items_baseline()
+        .justify_between()
+        .gap(px(12.0))
+        .px(px(16.0))
+        .py(px(8.0))
+        .child(ui_text(label, 11.5, FontWeight::NORMAL, p.text_3))
+        .child(ui_text(value, 13.0, FontWeight::SEMIBOLD, p.text_1).text_right())
+}
+
+/// A single modal shell. Add content with `child`; keep the shell mounted
+/// while replacing a flow's body through an NSH dynamic region.
+pub struct ModalBackdropCard {
+    compact: bool,
+    modal: Modal,
+    backdrop: View,
+    panel: View,
+    body: View,
+}
+
+impl ModalBackdropCard {
+    pub fn child<M>(mut self, child: impl IntoChild<M>) -> Self {
+        self.body = self.body.child(child);
+        self
+    }
+}
+
+impl IntoElement for ModalBackdropCard {
+    fn into_element(self) -> AnyElement {
+        self.modal
+            .child(
+                view()
+                    .size_full()
+                    .items_center()
+                    .when(self.compact, |view| view.justify_end())
+                    .when(!self.compact, |view| view.justify_center().p(px(16.0)))
+                    .child(self.backdrop)
+                    .child(
+                        self.panel
+                            .child(scroll().min_h(px(0.0)).flex_shrink(1.0).child(self.body)),
+                    ),
+            )
+            .into_element()
+    }
+}
+
+pub fn modal_backdrop_card(
+    title: impl AsRef<str>,
+    on_close: impl Fn() + 'static,
+    p: UiPalette,
+) -> ModalBackdropCard {
+    let title = title.as_ref().to_owned();
+    let on_close = Rc::new(on_close);
+    let cancel = on_close.clone();
+    let backdrop_press = on_close.clone();
+    // Choose the geometry on open. Resizing must not recreate active form fields.
+    let compact = element::untracked(|| ViewportTier::from_width(element::window().width.0))
+        == ViewportTier::Compact;
+    ModalBackdropCard {
+        compact,
+        modal: dialog()
+            .label(title.clone())
+            .animation(ModalAnimation::None)
+            .on_cancel(move || cancel()),
+        backdrop: view()
+            .absolute()
+            .inset_0()
+            .bg(Color::rgba(15, 23, 42, 92))
+            .focusable(false)
+            .accessible(false)
+            .on_press(move || backdrop_press()),
+        panel: view()
+            .when(compact, |panel| {
+                panel.w_full().max_h(relative(0.84)).rounded_t(px(18.0))
+            })
+            .when(!compact, |panel| {
+                panel.w(px(480.0)).max_h(relative(0.88)).rounded(px(12.0))
+            })
+            .max_w(relative(1.0))
+            .flex_col()
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
+            .overflow_hidden()
+            .shadow([BoxShadow {
+                offset_y: px(24.0),
+                blur: px(60.0),
+                color: Color::rgba(15, 23, 42, 56),
+                ..BoxShadow::default()
+            }])
+            .child(
+                view()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(20.0))
+                    .py(px(15.0))
+                    .border_b_1()
+                    .border_b_color(p.border)
+                    .child(ui_text(title, 14.5, FontWeight::SEMIBOLD, p.text_1))
+                    .child(icon_action_button(
+                        UiIcon::Close,
+                        "关闭",
+                        ButtonVariant::Ghost,
+                        true,
+                        move || on_close(),
+                        p,
+                    )),
+            ),
+        body: view().flex_col().gap(px(10.0)).px(px(20.0)).py(px(18.0)),
+    }
+}
+
+pub fn short_node_id(id: &str) -> String {
+    let mut chars = id.chars();
+    let len = chars.clone().count();
+    if len <= 14 {
+        return id.to_owned();
+    }
+    let mut short = String::new();
+    short.extend(chars.by_ref().take(6));
+    short.push('…');
+    short.extend(chars.skip(len - 12));
+    short
+}
+
+pub fn grouped_node_id(id: &str) -> String {
+    if id.chars().count() != 64 {
+        return id.to_owned();
+    }
+    let mut grouped = String::with_capacity(id.len() + 3);
+    for (index, ch) in id.chars().enumerate() {
+        if index != 0 && index % 16 == 0 {
+            grouped.push(' ');
+        }
+        grouped.push(ch);
+    }
+    grouped
+}
+
+pub fn password_strength_score(pw: &str) -> (u8, Tone) {
+    // The prototype uses JavaScript string length and ASCII character classes.
+    let len = pw.encode_utf16().count();
+    let mut score = 0;
+    if len >= 8 {
+        score += 35;
+    }
+    if len >= 12 {
+        score += 25;
+    }
+    if pw.bytes().any(|b| b.is_ascii_uppercase()) && pw.bytes().any(|b| b.is_ascii_lowercase()) {
+        score += 20;
+    }
+    if pw
+        .bytes()
+        .any(|b| b.is_ascii_digit() || !b.is_ascii_alphanumeric())
+    {
+        score += 20;
+    }
+    let tone = if score < 45 {
+        Tone::Red
+    } else if score < 75 {
+        Tone::Amber
+    } else {
+        Tone::Green
+    };
+    (score, tone)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewport_grid_changes_at_the_inclusive_breakpoints() {
+        for (width, tier, cols) in [
+            (779.9, ViewportTier::Compact, 1),
+            (780.0, ViewportTier::Medium, 2),
+            (1119.9, ViewportTier::Medium, 2),
+            (1120.0, ViewportTier::Wide, 3),
+        ] {
+            assert_eq!(ViewportTier::from_width(width), tier);
+            assert_eq!(tier.grid_cols(), cols);
+        }
+    }
+
+    #[test]
+    fn short_ids_keep_small_ids_and_use_whole_characters() {
+        assert_eq!(short_node_id(""), "");
+        assert_eq!(short_node_id("0123456789abcd"), "0123456789abcd");
+        assert_eq!(short_node_id("0123456789abcde"), "012345…9abcde");
+        assert_eq!(
+            short_node_id("一二三四五六七八九十甲乙丙丁戊"),
+            "一二三四五六…十甲乙丙丁戊"
+        );
+    }
+
+    #[test]
+    fn full_ids_are_grouped_without_changing_their_content() {
+        let id = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            grouped_node_id(&id),
+            "0123456789abcdef 0123456789abcdef 0123456789abcdef 0123456789abcdef",
+        );
+        assert_eq!(grouped_node_id("unknown"), "unknown");
+        assert_eq!(grouped_node_id(&id[..63]), &id[..63]);
+    }
+
+    #[test]
+    fn strength_matches_each_bonus_and_tone() {
+        for (pw, score, tone) in [
+            ("", 0, Tone::Red),
+            ("abcdefg", 0, Tone::Red),
+            ("abcdefgh", 35, Tone::Red),
+            ("abcdefghijkl", 60, Tone::Amber),
+            ("Abcdefgh", 55, Tone::Amber),
+            ("abcdefg7", 55, Tone::Amber),
+            ("abcdefg!", 55, Tone::Amber),
+            ("Abcdefg7", 75, Tone::Green),
+            ("Abcdefghijk7", 100, Tone::Green),
+            ("😀😀😀😀", 55, Tone::Amber),
+        ] {
+            assert_eq!(password_strength_score(pw), (score, tone), "{pw}");
+        }
+    }
+}

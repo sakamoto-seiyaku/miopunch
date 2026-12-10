@@ -514,11 +514,7 @@ fn native_configuration(settings: &PortableSettings) -> Result<ResourceConfig, C
             {
                 uses.insert(ResourceUse::Lookup);
             }
-            let mapped = resource.url.parse().is_ok_and(|url| {
-                config.has_mqtt_mapping_for(&url) || config.has_irc_mapping_for(&url)
-            });
-            if !mapped
-                && resource.uses.contains(&ResourceUse::Signaling)
+            if resource.uses.contains(&ResourceUse::Signaling)
                 && config.allows(&resource.url, ResourceUse::Signaling)
             {
                 uses.insert(ResourceUse::Signaling);
@@ -541,16 +537,6 @@ fn native_configuration(settings: &PortableSettings) -> Result<ResourceConfig, C
                 limitation: "restored effective relay permission".into(),
             })
             .collect::<Vec<_>>();
-        resources.extend(settings.contact.mqtt.iter().map(|f| Resource {
-            url: f.native_url.clone(),
-            uses: BTreeSet::from([ResourceUse::Signaling]),
-            limitation: "restored trusted contact".into(),
-        }));
-        resources.extend(settings.contact.irc.iter().map(|f| Resource {
-            url: f.native_url.clone(),
-            uses: BTreeSet::from([ResourceUse::Signaling]),
-            limitation: "restored trusted contact".into(),
-        }));
         resources.extend(native_only);
         config.replacement = Some(resources);
         // Discard stale Native contact policy, not the current Browser denials.
@@ -590,14 +576,11 @@ fn native_configuration(settings: &PortableSettings) -> Result<ResourceConfig, C
                 config.member_data_relay_disabled = disabled;
             }
         }
-        config.mqtt_facilities = settings.contact.mqtt.clone();
-        config.irc_facilities = settings.contact.irc.clone();
         config.path_selection = settings.path_selection.clone();
         if !settings.maintenance.is_null() {
             config.maintenance = serde_json::from_value(settings.maintenance.clone())?;
         }
     }
-    config.validate_contact_facilities()?;
     Ok(config)
 }
 
@@ -1066,18 +1049,11 @@ fn replacement_source_directory(path: &Path) -> Result<PathBuf, ClientError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{mqtt_datagram::MqttFacility, node_backup::SourceRuntime};
+    use crate::node_backup::SourceRuntime;
 
     const RELAY: &str = "https://data.example/";
-    const CONTACT: &str = "mqtts://contact.example/";
 
     fn browser_settings(configuration: Value) -> PortableSettings {
-        let facility = MqttFacility::new(
-            "contact".into(),
-            CONTACT.into(),
-            "wss://contact.example/mqtt".into(),
-        )
-        .unwrap();
         PortableSettings {
             source: SourceRuntime::Browser,
             native: None,
@@ -1085,8 +1061,6 @@ mod tests {
             contact: crate::client_invitation::BootstrapContact {
                 // A portable contact grant cannot override an explicit denial.
                 relays: vec![RELAY.into()],
-                mqtt: vec![facility],
-                ..Default::default()
             },
             path_selection: Default::default(),
             maintenance: Value::Null,
@@ -1106,7 +1080,11 @@ mod tests {
         assert!(config.disabled_uses.contains(&ResourceUse::DataRelay));
         assert!(!config.allows(RELAY, ResourceUse::DataRelay));
         assert!(!config.allows_member_data_relay());
-        assert_eq!(config.allowed_mqtt_facilities().len(), 1);
+        let signaling = iroh_base::CustomAddr::from_parts(
+            crate::member_transport::TRANSPORT_ID,
+            &[0; 32],
+        );
+        assert!(config.allows_member_contact_carrier(&signaling));
     }
 
     #[test]
@@ -1118,8 +1096,7 @@ mod tests {
             "resource_permissions": {
                 "disabled": [
                     ["https://data.example.:443/old", "DataRelay"],
-                    ["stun:stun.cloudflare.com", "Observation"],
-                    ["wss://contact.example/old", "Signaling"]
+                    ["stun:stun.cloudflare.com", "Observation"]
                 ]
             }
         }));
@@ -1129,7 +1106,6 @@ mod tests {
         assert!(!config.allows("stun://stun.cloudflare.com:3478/", ResourceUse::Observation));
         assert!(config.allows("stun://global.stun.twilio.com:3478/", ResourceUse::Observation));
         assert!(!config.allows_member_data_relay());
-        assert!(config.allowed_mqtt_facilities().is_empty());
     }
 
     #[cfg(windows)]

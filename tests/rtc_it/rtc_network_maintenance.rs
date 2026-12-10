@@ -13,11 +13,10 @@ mod path_contention_baseline;
 mod tcp_binding_observer;
 
 #[cfg(target_os = "linux")]
-use crate::common::mqtt_broker::Broker;
 use iroh::endpoint::Connection;
 use maintenance_fixture::join;
 #[cfg(target_os = "linux")]
-use maintenance_fixture::{ObserveReplica, observe_queries, wait_neighbors};
+use maintenance_fixture::{wait_neighbors, ObserveReplica};
 use miopunch_native_probe::{
     native_network::NativeNetwork,
     resources::{Resource, ResourceUse},
@@ -381,7 +380,6 @@ async fn relay_member_improves_during_the_original_business_lease() {
         }
     }
 
-    let broker = Broker::new().await;
     let dir = tempfile::tempdir().unwrap();
     let mut client = NativeNetwork::create(dir.path().join("client"))
         .await
@@ -423,13 +421,7 @@ async fn relay_member_improves_during_the_original_business_lease() {
         config.path_selection.preference =
             miopunch_native_probe::path_selection::PathPreference::PreferDirect;
         if floor == 250 {
-            config.maintenance.discovery_interval_ms = 1_000;
             config.maintenance.max_neighbors = 2;
-            config.replacement.as_mut().unwrap().push(Resource {
-                url: format!("mqtt://{}/", broker.address),
-                uses: BTreeSet::from([ResourceUse::Signaling, ResourceUse::Lookup]),
-                limitation: "owned MQTT broker".into(),
-            });
         }
         node.save_resource_configuration(&config).unwrap();
     }
@@ -463,7 +455,6 @@ async fn relay_member_improves_during_the_original_business_lease() {
         )
         .await
         .unwrap();
-    let (queries, query_task) = observe_queries(broker.address, &client).await;
     let udp = client
         .control_udp()
         .with_maintenance_policy(&client.resource_configuration().unwrap().maintenance)
@@ -497,7 +488,6 @@ async fn relay_member_improves_during_the_original_business_lease() {
         let neighbor_id = client.maintenance_status().neighbors[0].stable_id;
         let setup_lease = client.business_activity();
         let before = client.maintenance_status();
-        let before_queries = queries.lock().unwrap().len();
         let before_syncs = syncs.load(Ordering::SeqCst);
         let before_ordinary = ordinary_dials.load(Ordering::SeqCst);
         let relay_path = TransportAddr::Relay(relay_url);
@@ -513,6 +503,7 @@ async fn relay_member_improves_during_the_original_business_lease() {
         assert!(held.is_current());
         let (original, activity) = client.connect(target.clone(), MEMBER_ALPN).await.unwrap();
         let remote = accepted.recv().await.unwrap();
+        client.offer_contact(target.clone()).await.unwrap();
         drop(setup_lease);
         let ids = (original.stable_id(), remote.stable_id());
         // Both mechanisms stay negotiated. Force the already admitted original
@@ -638,8 +629,6 @@ async fn relay_member_improves_during_the_original_business_lease() {
         assert_eq!(active.state, MaintenanceState::BusinessPriority);
         assert!((2..=3).contains(&(active.contact_attempts - before.contact_attempts)));
         assert_eq!(ordinary_dials.load(Ordering::SeqCst), before_ordinary);
-        assert_eq!(active.discovery_rounds, before.discovery_rounds);
-        assert_eq!(queries.lock().unwrap().len(), before_queries);
         assert_eq!(syncs.load(Ordering::SeqCst), before_syncs);
         assert_eq!(active.neighbors.len(), 1);
         assert_eq!((original.stable_id(), remote.stable_id()), ids);
@@ -665,8 +654,7 @@ async fn relay_member_improves_during_the_original_business_lease() {
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 let status = client.maintenance_status();
-                if status.discovery_rounds > before.discovery_rounds
-                    && queries.lock().unwrap().len() > before_queries
+                if status.contact_attempts > active.contact_attempts
                     && syncs.load(Ordering::SeqCst) > before_syncs
                     && ordinary_dials.load(Ordering::SeqCst) > before_ordinary
                     && status.neighbors.len() == 2
@@ -678,7 +666,7 @@ async fn relay_member_improves_during_the_original_business_lease() {
             }
         })
         .await
-        .expect("lease release resumes due sync, discovery and ordinary contacts");
+        .expect("lease release resumes due sync and accepts a queued contact");
         send.write_all(b"final").await.unwrap();
         receive.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"final");
@@ -694,16 +682,14 @@ async fn relay_member_improves_during_the_original_business_lease() {
     neighbor_resources.close().await;
     relay.shutdown().await.unwrap();
     observations.abort();
-    query_task.abort();
-    broker.close().await;
 }
 
 #[tokio::test]
 async fn only_a_real_network_generation_restarts_failed_member_pacing() {
     use iroh::{
-        EndpointAddr, TransportAddr,
         endpoint::ControlConnection,
         protocol::{AcceptError, ControlProtocolHandler},
+        EndpointAddr, TransportAddr,
     };
     use miopunch_native_probe::connection_coordinator::{ACTIVE_IMPROVEMENT_ALPN, MEMBER_ALPN};
     use tokio::{sync::mpsc, time::Instant};

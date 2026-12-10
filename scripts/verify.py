@@ -33,17 +33,13 @@ NATIVE_MANIFEST = "tools/native/Cargo.toml"
 DEFAULT_RUST_TEST_STACK = "16777216"
 INTEGRATION_TIMEOUT = 600
 NAT_LAB_TIMEOUT = 300
-BOOTSTRAP_LAB_TIMEOUT = 180
-IRC_LAB_TIMEOUT = 120
 DEFAULT_LAB_IMAGE = "miopunch-nat61-lab:bookworm"
-DEFAULT_IRC_LAB_IMAGE = "miopunch45-irc-lab:ergo270"
-L3_NAT_CASES = ("nat3-auto", "fixed-auto", "fixed-blocked", "standby-retry", "random-auto")
+L3_NAT_CASES = ("nat3-auto", "fixed-auto", "fixed-blocked", "standby-retry", "random-auto",
+                "restricted-fixed", "restricted-fixed-blocked")
 HARNESS = ROOT / "browser-probe/harness"
 L3_DRIVERS = {
     "browser": HARNESS / "client-onboarding.mjs",
     "nat": ROOT / "scripts/labs/check_member_fusion_nat.py",
-    "bootstrap": ROOT / "scripts/labs/mqtt_bootstrap_lab.py",
-    "irc": ROOT / "scripts/labs/irc_bootstrap_lab.py",
 }
 
 
@@ -526,105 +522,57 @@ def cached_build_executables(args, output, action, selection, kind, names, build
         return dict(cache[key])
 
 
-def ensure_irc_lab_image(docker):
-    override = os.environ.get("MIOPUNCH_IRC_LAB_IMAGE")
-    if override:
-        return override
-    inspected = subprocess.run(
-        [docker, "image", "inspect", DEFAULT_IRC_LAB_IMAGE],
-        cwd=ROOT,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    if inspected.returncode == 0:
-        return DEFAULT_IRC_LAB_IMAGE
-    dockerfile = ROOT / "scripts/labs/irc_lab.Dockerfile"
-    require(dockerfile.is_file(), f"missing Ergo IRCd lab Dockerfile: {dockerfile}")
-    base_image = os.environ.get("MIOPUNCH_LAB_IMAGE", DEFAULT_LAB_IMAGE)
-    code = command([
-        docker, "build",
-        "--file", str(dockerfile),
-        "--tag", DEFAULT_IRC_LAB_IMAGE,
-        "--build-arg", f"BASE_IMAGE={base_image}",
-        str(ROOT / "scripts/labs"),
-    ], timeout=IRC_LAB_TIMEOUT)
-    require(code == 0,
-            f"failed to build {DEFAULT_IRC_LAB_IMAGE} from {dockerfile.relative_to(ROOT)}; "
-            f"build it locally or set MIOPUNCH_IRC_LAB_IMAGE")
-    return DEFAULT_IRC_LAB_IMAGE
-
-
 def container_smoke(args, name, driver, output, *, build_cache=None):
     docker = shutil.which("docker")
     if not docker:
-        raise RuntimeError("Docker is required to run the NAT, bootstrap, and IRC smoke labs")
-    worker_override = None
-    if name == "nat":
-        worker_var, suite = "MIOPUNCH_NAT_TEST_BIN", "management_it"
-        case_args = [item for case in L3_NAT_CASES for item in ("--case", case)]
-        lab_args = ["/worker", "/evidence/nat", *case_args]
-        mounts = []
-        image = os.environ.get("MIOPUNCH_LAB_IMAGE", DEFAULT_LAB_IMAGE)
-        timeout = NAT_LAB_TIMEOUT
-    elif name == "bootstrap":
-        worker_var, suite = "MIOPUNCH_BOOTSTRAP_TEST_BIN", "signaling_it"
-        relay_override = os.environ.get("MIOPUNCH_IROH_RELAY_BIN")
-        if relay_override:
-            iroh_relay = executable(relay_override, "MIOPUNCH_IROH_RELAY_BIN must point to a QAD-capable iroh-relay")
-        else:
-            # The iroh-relay binary target requires its server feature.
-            iroh_relay = cached_build_executables(
-                args, output / "qad-build", "build",
-                ["-p", "iroh-relay", "--features", "server", "--bin", "iroh-relay"],
-                "bin", ("iroh-relay",), build_cache=build_cache)["iroh-relay"]
-        mounts = ["--mount", f"type=bind,src={iroh_relay},target=/iroh-relay,readonly"]
-        lab_args = ["/worker", "/iroh-relay", "/evidence/bootstrap", "positive"]
-        image = os.environ.get("MIOPUNCH_LAB_IMAGE", DEFAULT_LAB_IMAGE)
-        timeout = BOOTSTRAP_LAB_TIMEOUT
-    elif name == "irc":
-        worker_var, suite = "MIOPUNCH_IRC_TEST_BIN", "management_it"
-        worker_override = os.environ.get(worker_var) or os.environ.get("MIOPUNCH_NAT_TEST_BIN")
-        ergo_config = ROOT / "tests/fixtures/irc/ergo.yaml"
-        require(ergo_config.is_file(), f"missing Ergo IRCd fixture config: {ergo_config}")
-        mounts = ["--mount", f"type=bind,src={ergo_config.parent},target=/repo/tests/fixtures/irc,readonly"]
-        lab_args = ["/worker", "/evidence/irc", "--config", "/repo/tests/fixtures/irc/ergo.yaml"]
-        image = ensure_irc_lab_image(docker)
-        timeout = IRC_LAB_TIMEOUT
-    else:
+        raise RuntimeError("Docker is required to run the NAT smoke lab")
+    if name != "nat":
         raise ValueError(f"unsupported container L3 driver: {name}")
 
-    if worker_override is None:
-        worker_override = os.environ.get(worker_var)
-    if worker_override:
-        worker = executable(worker_override, f"{worker_var} must point to an executable {suite} test worker")
-    else:
-        worker = cached_build_executables(
-            args, output / f"{name}-build", "test",
-            ["--no-run", "--features", "nat-lab-test-hooks", "--test", suite],
-            "test", (suite,), build_cache=build_cache)[suite]
-    mounts.extend([
-        "--mount", f"type=bind,src={ROOT / 'scripts/labs'},target=/repo/scripts/labs,readonly",
-        "--mount", f"type=bind,src={output},target=/evidence",
-        "--mount", f"type=bind,src={worker},target=/worker,readonly",
-    ])
-    # The privileged lab runs as root; return its evidence to the receipt owner for rotation.
-    runner = """owner=$1; shift; trap 'chown -R -- "$owner" /evidence' EXIT; python3 "$@" """
+    image = os.environ.get("MIOPUNCH_LAB_IMAGE", DEFAULT_LAB_IMAGE)
     environment = os.environ.copy()
     set_test_stack_defaults(environment)
-    container_name = f"miopunch-verify-{name}-{os.getpid()}-{time.time_ns()}"
-    try:
-        return command([docker, "run", "--rm", "--name", container_name,
-                        "--pull=never", "--privileged", "--network", "none",
-                        "--env", f"RUST_TEST_STACK={environment['RUST_TEST_STACK']}",
-                        "--env", f"RUST_MIN_STACK={environment['RUST_MIN_STACK']}",
-                        *mounts, "--workdir", "/repo", image, "bash", "-c", runner,
-                        "verify-lab", f"{os.getuid()}:{os.getgid()}",
-                        f"/repo/{driver.relative_to(ROOT).as_posix()}", *lab_args],
-                       timeout=timeout)
-    except subprocess.TimeoutExpired:
-        subprocess.run([docker, "rm", "--force", container_name],
-                       cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        raise
+    groups = (
+        ("management_it", "MIOPUNCH_NAT_TEST_BIN", "nat",
+         tuple(case for case in L3_NAT_CASES if not case.startswith("restricted-"))),
+        ("services_it", "MIOPUNCH_NAT_SERVICES_TEST_BIN", "nat-restricted",
+         tuple(case for case in L3_NAT_CASES if case.startswith("restricted-"))),
+    )
+    failed = 0
+    for suite, worker_var, evidence, cases in groups:
+        worker_override = os.environ.get(worker_var)
+        if worker_override:
+            worker = executable(worker_override, f"{worker_var} must point to an executable {suite} test worker")
+        else:
+            worker = cached_build_executables(
+                args, output / f"{evidence}-build", "test",
+                ["--no-run", "--features", "nat-lab-test-hooks", "--test", suite],
+                "test", (suite,), build_cache=build_cache)[suite]
+        mounts = [
+            "--mount", f"type=bind,src={ROOT / 'scripts/labs'},target=/repo/scripts/labs,readonly",
+            "--mount", f"type=bind,src={output},target=/evidence",
+            "--mount", f"type=bind,src={worker},target=/worker,readonly",
+        ]
+        case_args = [item for case in cases for item in ("--case", case)]
+        runner = """owner=$1; shift; trap 'chown -R -- "$owner" /evidence' EXIT; python3 "$@" """
+        container_name = f"miopunch-verify-{evidence}-{os.getpid()}-{time.time_ns()}"
+        try:
+            code = command([docker, "run", "--rm", "--name", container_name,
+                            "--pull=never", "--privileged", "--network", "none",
+                            "--env", f"RUST_TEST_STACK={environment['RUST_TEST_STACK']}",
+                            "--env", f"RUST_MIN_STACK={environment['RUST_MIN_STACK']}",
+                            *mounts, "--workdir", "/repo", image, "bash", "-c", runner,
+                            "verify-lab", f"{os.getuid()}:{os.getgid()}",
+                            f"/repo/{driver.relative_to(ROOT).as_posix()}",
+                            "/worker", f"/evidence/{evidence}", *case_args],
+                           timeout=NAT_LAB_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            subprocess.run([docker, "rm", "--force", container_name],
+                           cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            raise
+        if code and not failed:
+            failed = code
+    return failed
 
 
 def timed(name, run):
@@ -641,20 +589,19 @@ def timed(name, run):
 def step_evidence_metadata(name, driver_output):
     if name == "nat":
         meta = {"cases": list(L3_NAT_CASES)}
-        results_path = driver_output / "nat/results.json"
-        if results_path.is_file():
-            meta["evidence"] = str(results_path)
+        results = [driver_output / name / "results.json" for name in ("nat", "nat-restricted")]
+        if results[0].is_file():
+            meta["evidence"] = str(results[0])
+        if results[1].is_file():
+            meta["restrictedEvidence"] = str(results[1])
+        if any(path.is_file() for path in results):
             try:
-                meta["completedCells"] = len(json.loads(results_path.read_text()))
+                meta["completedCells"] = sum(
+                    len(json.loads(path.read_text())) for path in results if path.is_file()
+                )
             except ValueError:
                 pass
         return meta
-    if name == "bootstrap":
-        evidence = driver_output / "bootstrap"
-        return {"evidence": str(evidence)} if evidence.exists() else {}
-    if name == "irc":
-        result_path = driver_output / "irc/result.json"
-        return {"evidence": str(result_path)} if result_path.is_file() else {}
     return {}
 
 
@@ -710,10 +657,8 @@ def main():
         if name in ("l3", "all"):
             layer.add_argument("--only", choices=tuple(L3_DRIVERS), help="select one L3 smoke driver")
             layer.epilog = ("Browser: install Playwright Chromium or set PLAYWRIGHT_CHROMIUM_EXECUTABLE. "
-                            "Docker labs build their executables unless overridden by MIOPUNCH_NAT_TEST_BIN, "
-                            "MIOPUNCH_BOOTSTRAP_TEST_BIN, MIOPUNCH_IRC_TEST_BIN, or MIOPUNCH_IROH_RELAY_BIN (bootstrap QAD). "
-                            "MIOPUNCH_LAB_IMAGE overrides the local miopunch-nat61-lab:bookworm image; "
-                            "MIOPUNCH_IRC_LAB_IMAGE overrides the local miopunch45-irc-lab:ergo270 image.")
+                            "The Docker NAT lab builds its workers unless overridden by MIOPUNCH_NAT_TEST_BIN or MIOPUNCH_NAT_SERVICES_TEST_BIN. "
+                            "MIOPUNCH_LAB_IMAGE overrides the local miopunch-nat61-lab:bookworm image.")
     args = parser.parse_args()
     if args.action == "manifest":
         try:

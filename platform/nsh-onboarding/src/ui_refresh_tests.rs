@@ -6,15 +6,13 @@ use std::{
 };
 
 use miocube_types::clipboard::{ClipboardCapability, ClipboardStatus, Format};
+#[cfg(feature = "host-runtime")]
+use miocube_types::links::MemberPathKind;
 
 #[cfg(not(feature = "host-runtime"))]
 use miocube_types::desktop_input as input_values;
-#[cfg(not(feature = "host-runtime"))]
-use miocube_types::desktop_stream as stream_values;
 #[cfg(feature = "host-runtime")]
 use miopunch_native_probe::desktop_input as input_values;
-#[cfg(feature = "host-runtime")]
-use miopunch_native_probe::desktop_stream_experiment as stream_values;
 
 #[cfg(feature = "host-runtime")]
 use miopunch_native_probe::{
@@ -23,7 +21,7 @@ use miopunch_native_probe::{
         FileShareItem, FileShareItemOutcome, FileShareStatus, LinkThroughputFailure,
         LinkThroughputMode, LinkThroughputResult, LinkThroughputSample, LinkThroughputStopReason,
         MemberAcquisition, MemberLink, MemberLinkPath, MemberLinkSession, MemberLinks,
-        MemberPathKind, MemberPathQuality, MemberPing, MemberPingFailure, MemberPingStage,
+        MemberPathQuality, MemberPing, MemberPingFailure, MemberPingStage,
     },
 };
 use nsh_core::{
@@ -32,6 +30,18 @@ use nsh_core::{
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
+
+pub(super) fn with_local_member(mut snapshot: Snapshot) -> Snapshot {
+    if !snapshot.devices.iter().any(|device| device.own) {
+        snapshot.devices.push(node::Device {
+            id: "local-fixture".into(),
+            display_name: Some("Local fixture".into()),
+            own: true,
+            administrator: false,
+        });
+    }
+    snapshot
+}
 
 fn clipboard_capability() -> ClipboardCapability {
     ClipboardCapability {
@@ -73,41 +83,29 @@ fn ReadyDuringRefresh() -> impl IntoElement {
         ..Default::default()
     };
     static WORKER: OnceLock<Worker> = OnceLock::new();
-    let ui = Ui {
-        worker: WORKER.get_or_init(|| Worker {
+    let ui = Ui::new(
+        WORKER.get_or_init(|| Worker {
             sender: tokio::sync::mpsc::unbounded_channel().0,
             state: Arc::new(Mutex::new(Snapshot::default())),
             #[cfg(all(windows, feature = "host-runtime"))]
             active_client: Default::default(),
         }),
-        owner: Owner::current(),
-        state: signal(stage),
-        draft: signal(String::new()),
-        initial_alias: signal(String::new()),
-        alias_edit: signal(None),
-        message: signal(String::new()),
-        tab: signal(Tab::Devices),
-        confirmation: signal(None),
-        desktop_input: desktop_input::Panel::new(),
-        desktop_stream: desktop_stream::Panel::new(),
-        links: links::Panel::new(),
-        #[cfg(target_os = "android")]
-        recovery_exported: signal(false),
-    };
+        stage,
+    );
     element::set_interval(Duration::from_secs(2), move || {
-        ui.state.update(|snapshot| {
-            if snapshot.message == "Initial status" {
-                snapshot.message = "Updated status".into();
-            } else {
-                snapshot.devices[1].display_name = Some("Renamed peer".into());
-                snapshot.devices.push(node::Device {
-                    id: "another-device".into(),
-                    display_name: Some("New peer".into()),
-                    own: false,
-                    administrator: false,
-                });
-            }
-        });
+        let mut next = ui.state.get_untracked();
+        if next.message == "Initial status" {
+            next.message = "Updated status".into();
+        } else if next.devices.len() == 2 {
+            next.devices[1].display_name = Some("Renamed peer".into());
+            next.devices.push(node::Device {
+                id: "another-device".into(),
+                display_name: Some("New peer".into()),
+                own: false,
+                administrator: false,
+            });
+        }
+        ui.apply_snapshot(next);
     });
     view()
         .child(ui.screen_region())
@@ -151,6 +149,76 @@ pub(super) fn find_press_node(items: &[MountItem], label: &str) -> u32 {
         .unwrap_or_else(|| panic!("original press node for {label}"))
 }
 
+fn find_accessible_view(items: &[MountItem], label: &str) -> u32 {
+    items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::ViewProps { id, props, .. }
+                if props.accessibility.label.as_deref() == Some(label) => Some(*id),
+            MountItem::AccessibilityLabel { id, label: Some(name) }
+                if name.as_ref() == label => Some(*id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("view labeled {label}"))
+}
+
+fn find_input_config<'a>(items: &'a [MountItem], label: &str) -> (u32, &'a nsh_core::InputConfig) {
+    let node = find_accessible_view(items, label);
+    items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Input { id, config } if *id == node => Some((*id, config.as_ref())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("input config for {label}"))
+}
+
+#[test]
+fn offline_recovery_verification_masks_the_pasted_card_and_dispatches_it_as_text() {
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+
+    #[component]
+    fn OfflineRecovery() -> impl IntoElement {
+        let worker = WORKER.get_or_init(|| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *ACTIONS.lock().unwrap() = Some(receiver);
+            Worker {
+                sender,
+                state: Arc::new(Mutex::new(Snapshot::default())),
+                #[cfg(all(windows, feature = "host-runtime"))]
+                active_client: Default::default(),
+            }
+        });
+        Ui::new(worker, Snapshot { stage: Stage::New, ..Default::default() }).screen_region()
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(720.0)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<OfflineRecovery>());
+    let welcome = core.commit().expect("welcome gallery");
+    let open = find_press_node(&welcome.items, "验证离线恢复卡");
+    assert!(core.component_event(open, EventKind::Press, &EventPayload::None));
+    let modal = core.commit().expect("recovery verification form");
+    let (card, config) = find_input_config(&modal.items, "恢复卡内容");
+    assert!(config.secure, "pasted cards must not be readable via UI Automation");
+    // Path-like pasted text is still a payload, never a request to read a file.
+    let payload = "C:\\fixture\\not-a-file.txt";
+    assert!(core.component_event(card, EventKind::ChangeText, &EventPayload::Text {
+        text: payload.into(), count: 1,
+    }));
+    let filled = core.commit().expect("recovery verification enabled");
+    let verify = find_press_node(&filled.items, "验证恢复卡");
+    assert!(core.component_event(verify, EventKind::Press, &EventPayload::None));
+    assert!(matches!(
+        ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        Action::VerifyRecoveryCard {
+            source: node::RecoveryCardSource::Pasted(card),
+            passphrase: None,
+        } if card.as_str() == payload
+    ));
+}
+
 #[test]
 fn recovery_export_requires_a_masked_passphrase() {
     static WORKER: OnceLock<Worker> = OnceLock::new();
@@ -168,39 +236,52 @@ fn recovery_export_requires_a_masked_passphrase() {
                 active_client: Default::default(),
             }
         });
-        let ui = Ui {
+        Ui::new(
             worker,
-            owner: Owner::current(),
-            state: signal(Snapshot::default()),
-            draft: signal(String::new()),
-            initial_alias: signal(String::new()),
-            alias_edit: signal(None),
-            message: signal(String::new()),
-            tab: signal(Tab::Devices),
-            confirmation: signal(None),
-            desktop_input: desktop_input::Panel::new(),
-            desktop_stream: desktop_stream::Panel::new(),
-            links: links::Panel::new(),
-            #[cfg(target_os = "android")]
-            recovery_exported: signal(false),
-        };
-        view()
-            .child(ui.recovery())
-            .child(text(move || ui.message.get()))
+            Snapshot {
+                stage: Stage::Recovery,
+                ..Default::default()
+            },
+        )
+        .screen_region()
     }
 
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
+    core.set_environment(Environment {
+        file_requests: true,
+        ..Default::default()
+    });
     core.mount_root(&element::Root::of::<RecoveryScreen>());
     let mounted = core.commit().expect("recovery panel mounted");
+    assert_eq!(
+        mounted
+            .items
+            .iter()
+            .filter(|item| matches!(
+                item, MountItem::Input { config, .. } if config.secure
+            ))
+            .count(),
+        2
+    );
     assert!(mounted.items.iter().any(|item| matches!(
-        item, MountItem::Input { config, .. } if config.secure
+        item, MountItem::Text { text, .. } if text.text == "导出加密恢复卡"
     )));
-    let export = find_press_node(&mounted.items, "导出恢复卡");
-    assert!(core.component_event(export, EventKind::Press, &EventPayload::None));
-    let blocked = core.commit().expect("validation message");
-    assert!(blocked.items.iter().any(|item| matches!(
-        item, MountItem::Text { text, .. } if text.text == node::RECOVERY_PASSPHRASE_REQUIRED
-    )));
+    assert!(find_all_press_nodes(&mounted.items, "导出加密恢复卡").is_empty());
+    core.run_component_tasks();
+    assert!(
+        !core
+            .commit()
+            .is_some_and(|batch| batch.items.iter().any(|item| {
+                matches!(
+                    item,
+                    MountItem::Command {
+                        command: nsh_core::Command::FileRequest { .. },
+                        ..
+                    }
+                )
+            })),
+        "empty passphrases must not open a save dialog"
+    );
     assert!(matches!(
         ACTIONS.lock().unwrap().as_mut().unwrap().try_recv(),
         Err(tokio::sync::mpsc::error::TryRecvError::Empty)
@@ -212,10 +293,22 @@ fn ready_screen_keeps_unchanged_controls_during_refresh() {
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
+    // Include the offline rows below the fold when checking keyed updates.
+    core.set_content_culling(false);
     core.mount_root(&element::Root::of::<ReadyDuringRefresh>());
     let initial = core.commit().expect("ready screen mounted");
-    let controls = ["剪贴板", "保存别名", "移除设备", "允许加入", "复制诊断摘要"]
+    let controls = ["跨屏", "管理服务 ›", "批准加入", "复制诊断摘要"]
         .map(|label| find_press_node(&initial.items, label));
+    let detail_controls = find_all_press_nodes(&initial.items, "详情 ›");
+    assert_eq!(detail_controls.len(), 2, "both devices have details");
+    let peer_name = initial
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Text { id, text, .. } if text.text == "Original peer" => Some(*id),
+            _ => None,
+        })
+        .expect("original offline peer name");
 
     core.run_component_tasks();
     clock.advance_to(clock.now() + Duration::from_secs(2));
@@ -228,37 +321,464 @@ fn ready_screen_keeps_unchanged_controls_during_refresh() {
         !refreshed
             .items
             .iter()
-            .any(|item| { matches!(item, MountItem::Delete { id } if controls.contains(id)) }),
+            .any(|item| matches!(
+                item, MountItem::Delete { id } if controls.contains(id) || detail_controls.contains(id)
+            )),
         "status refresh deleted unchanged controls"
     );
 
     clock.advance_to(clock.now() + Duration::from_secs(2));
     core.run_component_tasks();
     let refreshed = core.commit().expect("device refresh applied");
-    for label in ["Renamed peer", "New peer"] {
-        assert!(refreshed.items.iter().any(|item| {
-            matches!(item, MountItem::Text { text, .. } if text.text.contains(label))
-        }));
-    }
-    for (label, node) in ["剪贴板", "保存别名", "移除设备", "允许加入", "复制诊断摘要"]
-        .into_iter()
-        .zip(controls)
-    {
-        assert!(
-            !refreshed
-                .items
-                .iter()
-                .any(|item| { matches!(item, MountItem::Delete { id } if *id == node) }),
-            "unrelated device refresh deleted the original {label} press node {node}"
-        );
-    }
-    let [navigation, save_alias, ..] = controls;
-    assert!(core.component_event(save_alias, EventKind::Press, &EventPayload::None));
-    assert!(core.component_event(navigation, EventKind::Press, &EventPayload::None));
-    let navigated = core.commit().expect("original control navigated");
-    assert!(navigated.items.iter().any(|item| {
+    assert!(
+        refreshed.items.iter().any(|item| matches!(
+            item, MountItem::Text { id, text, .. }
+                if *id == peer_name && text.text == "Renamed peer"
+        )),
+        "peer name must update on the existing row"
+    );
+    assert!(
+        refreshed.items.iter().any(|item| {
+            matches!(item, MountItem::Text { text, .. } if text.text == "New peer")
+        }),
+        "a new offline peer must appear on the same refresh"
+    );
+    assert!(
+        !refreshed.items.iter().any(|item| matches!(
+            item, MountItem::Delete { id } if controls.contains(id) || detail_controls.contains(id)
+        )),
+        "device refresh deleted unchanged controls"
+    );
+    let [cross, manage_services, _, copy] = controls;
+    assert!(core.component_event(manage_services, EventKind::Press, &EventPayload::None));
+    let local = core.commit().expect("local device detail mounted");
+    assert!(local.items.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text.starts_with("默认拒绝未列入白名单"))
+    }));
+    let rename = find_press_node(&local.items, "修改名称");
+    assert!(core.component_event(rename, EventKind::Press, &EventPayload::None));
+    let editor = core.commit().expect("local device alias editor mounted");
+    assert!(!find_all_press_nodes(&editor.items, "保存").is_empty());
+    assert!(core.component_event(cross, EventKind::Press, &EventPayload::None));
+    let navigated = core.commit().expect("cross-screen tabs mounted");
+    let clipboard = find_press_node(&navigated.items, "剪贴板");
+    assert!(core.component_event(clipboard, EventKind::Press, &EventPayload::None));
+    let clipboard = core.commit().expect("clipboard panel mounted");
+    assert!(clipboard.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "剪贴板状态暂不可用。")
     }));
+    assert!(!clipboard.items.iter().any(|item| {
+        matches!(item, MountItem::Delete { id } | MountItem::Remove { id } if *id == copy)
+    }));
+}
+
+#[test]
+fn devices_detail_round_trip_restores_search_and_scroll() {
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
+    core.mount_root(&element::Root::of::<ReadyDuringRefresh>());
+    let home = core.commit().expect("Devices home");
+    let search = home
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Input { id, config, .. }
+                if config.placeholder == "搜索设备名称或节点 ID" =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("device search box");
+    let devices_scroll = home
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Scroll) => Some(*id),
+            _ => None,
+        })
+        .expect("Devices home scroll");
+    let manage = find_press_node(&home.items, "管理服务 ›");
+    let copy = find_press_node(&home.items, "复制诊断摘要");
+
+    assert!(core.component_event(
+        search,
+        EventKind::ChangeText,
+        &EventPayload::Text {
+            text: "Local".into(),
+            count: 1,
+        }
+    ));
+    assert!(core.component_event(
+        devices_scroll,
+        EventKind::Scroll,
+        &EventPayload::Scroll(point(px(0.0), px(82.0)))
+    ));
+    core.commit();
+    assert!(core.component_event(manage, EventKind::Press, &EventPayload::None));
+    let detail = core.commit().expect("local device detail");
+    let back = find_press_node(&detail.items, "← 返回全部设备");
+    assert!(core.component_event(back, EventKind::Press, &EventPayload::None));
+    let returned = core.commit().expect("Devices home remounted");
+    assert!(returned.items.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "Local device"
+    )));
+    assert!(!returned.items.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "Original peer"
+    )));
+    assert!(returned.items.iter().any(|item| matches!(
+        item, MountItem::Command {
+            command: nsh_core::Command::ScrollTo { x, y, animated: false }, ..
+        } if *x == Points(0.0) && *y == Points(82.0)
+    )));
+    assert!(core.component_event(copy, EventKind::Press, &EventPayload::None));
+}
+
+#[test]
+fn launch_deep_link_prefills_join_and_ready_waits_for_explicit_entry() {
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+
+    #[component]
+    fn JoiningGallery() -> impl IntoElement {
+        let worker = WORKER.get_or_init(|| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *ACTIONS.lock().unwrap() = Some(receiver);
+            Worker {
+                sender,
+                state: Arc::new(Mutex::new(Snapshot::default())),
+                #[cfg(all(windows, feature = "host-runtime"))]
+                active_client: Default::default(),
+            }
+        });
+        let ui = Ui::new(worker, Snapshot::default());
+        ui.load_link("miocube-onboarding://invite/example-join");
+        element::set_interval(Duration::from_secs(1), move || {
+            let stage = ui.state.with_untracked(|state| match state.stage {
+                Stage::Starting => Stage::New,
+                Stage::New => Stage::Contacting,
+                _ => Stage::Ready,
+            });
+            ui.apply_snapshot(with_local_member(Snapshot {
+                stage,
+                ..Default::default()
+            }));
+        });
+        ui.screen_region()
+    }
+
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(960.0), Points(700.0)));
+    core.mount_root(&element::Root::of::<JoiningGallery>());
+    let starting = core.commit().expect("startup gallery");
+    assert!(find_all_press_nodes(&starting.items, "跨屏").is_empty());
+    core.run_component_tasks();
+    clock.advance_to(clock.now() + Duration::from_secs(1));
+    core.run_component_tasks();
+    let welcome = core.commit().expect("join form after startup");
+    let join = find_press_node(&welcome.items, "申请加入");
+    assert!(core.component_event(join, EventKind::Press, &EventPayload::None));
+    assert!(
+        matches!(ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        Action::Join { invitation, alias, precode: false }
+            if invitation.as_str() == "miopunch://invite/example-join" && alias.is_empty())
+    );
+    core.commit();
+    for _ in 0..2 {
+        clock.advance_to(clock.now() + Duration::from_secs(1));
+        core.run_component_tasks();
+    }
+    let ready = core.commit().expect("join completion");
+    assert!(find_all_press_nodes(&ready.items, "跨屏").is_empty());
+    let enter = find_press_node(&ready.items, "进入 MioCube 工作台");
+    assert!(core.component_event(enter, EventKind::Press, &EventPayload::None));
+    let workbench = core.commit().expect("explicitly entered workbench");
+    for label in [
+        "设备",
+        "跨屏",
+        "网络",
+        "设置",
+        "文件传输",
+        "桌面串流",
+        "链路信息",
+        "复制诊断摘要",
+    ] {
+        assert_eq!(
+            find_all_press_nodes(&workbench.items, label).len(),
+            1,
+            "{label}"
+        );
+    }
+}
+
+#[cfg(feature = "host-runtime")]
+#[test]
+fn pasting_an_invitation_link_preserves_precode_mode_and_requires_a_token() {
+    use miopunch_native_probe::native_client::{ClientInvitation, EndpointId};
+
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+    let mut key = [0x66; 32];
+    key[0] = 0x58;
+    let endpoint = EndpointId::from_bytes(&key).unwrap();
+    let mut material = [42; 96];
+    material[..32].copy_from_slice(&key);
+    material[64..].copy_from_slice(&key);
+    let mut token = [7; 128];
+    token[..96].copy_from_slice(&material);
+    let make_link = |precode| {
+        ClientInvitation::new(material, endpoint.into(), precode, Default::default())
+            .unwrap().text().unwrap()
+    };
+
+    #[component]
+    fn PrecodeGallery() -> impl IntoElement {
+        let worker = WORKER.get_or_init(|| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *ACTIONS.lock().unwrap() = Some(receiver);
+            Worker {
+                sender,
+                state: Arc::new(Mutex::new(Snapshot::default())),
+                #[cfg(all(windows, feature = "host-runtime"))]
+                active_client: Default::default(),
+            }
+        });
+        Ui::new(worker, Snapshot { stage: Stage::New, ..Default::default() }).screen_region()
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(720.0)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<PrecodeGallery>());
+    let welcome = core.commit().expect("welcome gallery");
+    let join = find_press_node(&welcome.items, "加入网络");
+    assert!(core.component_event(join, EventKind::Press, &EventPayload::None));
+    let modes = core.commit().expect("join modes");
+    let precode = find_press_node(&modes.items, "入网码");
+    assert!(core.component_event(precode, EventKind::Press, &EventPayload::None));
+    let form = core.commit().expect("precode form");
+    let input = find_accessible_view(&form.items, "免审批入网码");
+    // A mode change can relabel an existing input without remounting its config.
+    assert!(form.items.iter().chain(&modes.items).any(|item| matches!(
+        item, MountItem::Input { id, .. } if *id == input
+    )));
+    let redeem = find_accessible_view(&form.items, "兑换入网码");
+
+    let precode_link = make_link(Some(token));
+    for (count, link) in [(1, make_link(None)), (2, precode_link.clone())] {
+        assert!(core.component_event(input, EventKind::ChangeText, &EventPayload::Text { text: link, count }));
+        assert!(!core.commit().is_some_and(|edited| edited.items.iter().any(|item| matches!(
+            item, MountItem::Delete { id } if *id == input || *id == redeem
+        ))));
+        assert!(core.component_event(redeem, EventKind::Press, &EventPayload::None));
+        if count == 1 {
+            let validation = core.commit().expect("missing-token feedback");
+            assert!(validation.items.iter().any(|item| matches!(
+                item, MountItem::Text { text, .. } if text.text.contains("不含有效的免审批入网码")
+            )));
+            assert!(ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().is_err());
+        }
+    }
+    assert!(matches!(
+        ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        Action::Join { invitation, alias, precode: true }
+            if invitation.as_str() == precode_link.as_str() && alias.is_empty()
+    ));
+}
+
+#[test]
+fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
+    use miocube_types::host_ipc::LocalApiNetcheckSummary;
+
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+
+    #[component]
+    fn PausedGallery() -> impl IntoElement {
+        let worker = WORKER.get_or_init(|| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *ACTIONS.lock().unwrap() = Some(receiver);
+            Worker {
+                sender,
+                state: Arc::new(Mutex::new(Snapshot::default())),
+                #[cfg(all(windows, feature = "host-runtime"))]
+                active_client: Default::default(),
+            }
+        });
+        let ui = Ui::new(worker, Snapshot {
+            stage: Stage::Down,
+            network_paused: true,
+            ..Default::default()
+        });
+        element::set_interval(Duration::from_secs(1), move || {
+            ui.state.update(|state| {
+                state.netcheck = node::NetcheckState::Ready(node::NetcheckReport {
+                    captured_at_unix_ms: 1000,
+                    udp_available: false,
+                    local_ipv4: Some(true),
+                    local_ipv6: None,
+                    ipv4: None,
+                    ipv6: None,
+                    mapping_varies_by_dest_ip: None,
+                    hairpinning: None,
+                    upnp: None,
+                    nat_pmp: None,
+                    pcp: None,
+                    preferred_relay: None,
+                    relays: Vec::new(),
+                    captive_portal_suspected: None,
+                    summary_zh: "未观测到外网连接".into(),
+                    summary_code: LocalApiNetcheckSummary::Offline,
+                    diagnostics_redacted: true,
+                });
+            });
+        });
+        ui.screen_region()
+    }
+
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(720.0)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<PausedGallery>());
+    let paused = core.commit().expect("paused gallery");
+    let resume = find_press_node(&paused.items, "恢复联网");
+    assert!(paused.items.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text.contains("不进行出站探测")
+    )));
+    let run = find_press_node(&paused.items, "运行网络体检");
+    assert!(core.component_event(run, EventKind::Press, &EventPayload::None));
+    assert!(matches!(
+        ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        Action::RunNetcheck
+    ));
+
+    core.run_component_tasks();
+    clock.advance_to(clock.now() + Duration::from_secs(1));
+    core.run_component_tasks();
+    let result = core.commit().expect("netcheck refreshed on paused gallery");
+    assert!(result.items.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text.starts_with("未观测到外网连接")
+    )));
+    find_press_node(&result.items, "复制脱敏详情");
+    assert!(!result.items.iter().any(|item| matches!(item, MountItem::Delete { id } if *id == resume)));
+}
+
+#[cfg(windows)]
+#[test]
+fn explorer_selection_replaces_peer_scope_and_keeps_filename_anchor() {
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+
+    #[component]
+    fn ExternalFiles() -> impl IntoElement {
+        let worker = WORKER.get_or_init(|| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *ACTIONS.lock().unwrap() = Some(receiver);
+            Worker {
+                sender,
+                state: Arc::new(Mutex::new(Snapshot::default())),
+                #[cfg(feature = "host-runtime")]
+                active_client: Default::default(),
+            }
+        });
+        let mut initial = Snapshot {
+            stage: Stage::Ready,
+            devices: ["First peer", "Second peer"]
+                .into_iter()
+                .map(|name| node::Device {
+                    id: name.to_owned(),
+                    display_name: Some(name.to_owned()),
+                    own: false,
+                    administrator: false,
+                })
+                .collect(),
+            files: shares::Snapshot::for_test(
+                false,
+                vec!["First peer".into(), "Second peer".into()],
+                Vec::new(),
+                Vec::new(),
+                BTreeMap::new(),
+            ),
+            ..Default::default()
+        };
+        initial.files.set_test_selection(shares::SelectionRef {
+            id: 40,
+            names: vec!["Earlier draft.txt".into()],
+        });
+        let ui = Ui::new(worker, with_local_member(initial));
+        ui.open_files(Some("First peer".into()));
+        element::set_interval(Duration::from_secs(1), move || {
+            let mut next = ui.state.get_untracked();
+            if next.external_share == 0 {
+                next.external_share = 1;
+            } else {
+                next.files.set_test_selection(shares::SelectionRef {
+                    id: 41,
+                    names: vec!["来自 Explorer.txt".into()],
+                });
+            }
+            ui.apply_snapshot(next);
+        });
+        ui.screen_region()
+    }
+
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(960.0), Points(700.0)));
+    core.set_tree_order_tracking(true);
+    core.mount_root(&element::Root::of::<ExternalFiles>());
+    let scoped = core.commit().expect("peer-scoped files panel");
+    assert!(scoped.items.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "文件 · First peer"
+    )));
+    let old_send = find_press_node(&scoped.items, "发送给 First peer");
+    core.run_component_tasks();
+    clock.advance_to(clock.now() + Duration::from_secs(1));
+    core.run_component_tasks();
+    let waiting = core
+        .commit()
+        .expect("handoff arrived before the new file snapshot");
+    assert!(waiting.items.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "正在准备 Explorer 选中的文件…"
+    )));
+    assert!(waiting.items.iter().any(|item| matches!(
+        item, MountItem::Delete { id } | MountItem::Remove { id } if *id == old_send
+    )));
+    clock.advance_to(clock.now() + Duration::from_secs(1));
+    core.run_component_tasks();
+    let selected = core.commit().expect("Explorer route and selection mounted");
+    let order = selected
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::TreeOrder(order) => Some(order),
+            _ => None,
+        })
+        .expect("mounted tree order");
+    let labels = [
+        "来自 Explorer.txt",
+        "取消选择",
+        "发送给 First peer",
+        "发送给 Second peer",
+    ];
+    let positions = labels.map(|label| {
+        let id = selected
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == label => Some(id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        order.iter().position(|node| node == id).unwrap()
+    });
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    let send = find_press_node(&selected.items, "发送给 Second peer");
+    assert!(core.component_event(send, EventKind::Press, &EventPayload::None));
+    assert!(
+        matches!(ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        Action::Files(shares::Action::Submit { selection: 41, peer }) if peer == "Second peer")
+    );
 }
 
 #[cfg(feature = "host-runtime")]
@@ -331,22 +851,8 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
             active_client: Default::default(),
         }
     });
-    let ui = Ui {
-        worker,
-        owner: Owner::current(),
-        state: signal(initial),
-        draft: signal(String::new()),
-        initial_alias: signal(String::new()),
-        alias_edit: signal(None),
-        message: signal(String::new()),
-        tab: signal(Tab::Links),
-        confirmation: signal(None),
-        desktop_input: desktop_input::Panel::new(),
-        desktop_stream: desktop_stream::Panel::new(),
-        links: links::Panel::new(),
-        #[cfg(target_os = "android")]
-        recovery_exported: signal(false),
-    };
+    let ui = Ui::new(worker, with_local_member(initial));
+    ui.navigate(Route::Links);
     let live_sample = LinkThroughputSample {
         mode: LinkThroughputMode::Channel4,
         streams: 4,
@@ -588,6 +1094,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(720.0)));
+    core.set_content_culling(false);
     core.mount_root(&element::Root::of::<LinksPingDuringRefresh>());
     let initial = core.commit().expect("links screen mounted");
 
@@ -595,7 +1102,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     let relay_btn = find_press_node(&initial.items, "成员数据中继已开启 · 关闭");
     let ping_btn = find_press_node(&initial.items, "Ping");
     let devices_tab = find_press_node(&initial.items, "设备");
-    let clipboard_tab = find_press_node(&initial.items, "剪贴板");
+    let cross_tab = find_press_node(&initial.items, "跨屏");
     let [ch1, ch4, tcp1, tcp4] = ["通道 1流", "通道 4流", "裸TCP 1流", "裸TCP 4流"]
         .map(|label| find_press_node(&initial.items, label));
     let preserved = [
@@ -603,7 +1110,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
         relay_btn,
         ping_btn,
         devices_tab,
-        clipboard_tab,
+        cross_tab,
         ch1,
         ch4,
         tcp1,
@@ -647,6 +1154,17 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
             .any(|item| matches!(item, MountItem::Delete { id } if preserved.contains(id))),
         "round 1 ping refresh deleted unchanged controls"
     );
+    assert!(round1.items.iter().any(|item| match item {
+        MountItem::AccessibilityLabel { id, label } => *id == ping_btn && label.as_deref() == Some("停止 Ping"),
+        MountItem::ViewProps { id, props, .. } => *id == ping_btn && props.accessibility.label.as_deref() == Some("停止 Ping"),
+        _ => false,
+    }));
+    for button in [ch1, ch4, tcp1, tcp4] {
+        assert!(round1.items.iter().any(|item| matches!(
+            item, MountItem::ViewProps { id, props, .. }
+                if *id == button && props.accessibility.state.disabled
+        )));
+    }
     assert!(round1.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text.contains("1 条会话 · 1 条数据路径 · 当前选中中继 · RTT 42.5 ms"))
     }));
@@ -664,6 +1182,12 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     assert!(expanded.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text.contains("路径 p-relay · 中继 · 已选中 · RTT 42.5 ms · 累计丢包 1 包"))
     }));
+    assert!(!expanded.items.iter().any(|item| matches!(
+        item, MountItem::Delete { id } if *id == expand_btn
+    )));
+    assert!(expanded.items.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "收起路径"
+    )));
 
     // Round 2: Direct upgrade + RTT 3.2 ms refresh synchronously without deleting any control.
     clock.advance_to(clock.now() + Duration::from_secs(1));
@@ -689,6 +1213,11 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     assert!(round2.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text.contains("链路：会话 1/1 ·") && text.text.contains("直连 · RTT 3.2 ms · 丢包 0 包"))
     }));
+    assert!(core.component_event(tcp1, EventKind::Press, &EventPayload::None));
+    assert!(matches!(
+        PING_ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        Action::StartThroughput(_, _, LinkThroughputMode::RawTcp1)
+    ));
 
     // Round 3: Failure updates both diagnostic error line AND Links Ping row with all secrets redacted.
     clock.advance_to(clock.now() + Duration::from_secs(1));
@@ -765,7 +1294,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
         );
     }
 
-    // Switch to Devices and Clipboard tabs: diagnostic strip stays mounted without deleting copy_btn.
+    // The diagnostic strip stays mounted through Devices → Cross → Clipboard.
     assert!(core.component_event(devices_tab, EventKind::Press, &EventPayload::None));
     let on_devices = core.commit().expect("switched to devices");
     assert!(
@@ -776,8 +1305,17 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
         "tab switch to Devices must keep cross-tab diagnostic strip mounted"
     );
 
+    assert!(core.component_event(cross_tab, EventKind::Press, &EventPayload::None));
+    let on_cross = core.commit().expect("switched to cross-screen workbench");
+    assert!(!on_cross.items.iter().any(|item| matches!(
+        item, MountItem::Delete { id } | MountItem::Remove { id } if *id == copy_btn
+    )));
+    let clipboard_tab = find_press_node(&on_cross.items, "剪贴板");
     assert!(core.component_event(clipboard_tab, EventKind::Press, &EventPayload::None));
     let on_clipboard = core.commit().expect("switched to clipboard");
+    assert!(on_clipboard.items.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "通用剪贴板"
+    )));
     assert!(
         !on_clipboard
             .items
@@ -1042,22 +1580,8 @@ fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
             active_client: Default::default(),
         }
     });
-    let ui = Ui {
-        worker,
-        owner: Owner::current(),
-        state: signal(initial),
-        draft: signal(String::new()),
-        initial_alias: signal(String::new()),
-        alias_edit: signal(None),
-        message: signal(String::new()),
-        tab: signal(Tab::Share),
-        confirmation: signal(None),
-        desktop_input: desktop_input::Panel::new(),
-        desktop_stream: desktop_stream::Panel::new(),
-        links: links::Panel::new(),
-        #[cfg(target_os = "android")]
-        recovery_exported: signal(false),
-    };
+    let ui = Ui::new(worker, with_local_member(initial));
+    ui.navigate(Route::Files(None));
 
     let step = signal(0u32);
     let peer_for_ticks = peer_id.clone();
@@ -1344,9 +1868,9 @@ fn files_workbench_keeps_controls_across_ticks_and_surfaces_live_diagnostics() {
     let _clock = clock.enter();
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(960.0)));
     core.mount_root(&element::Root::of::<FilesWorkbenchDuringRefresh>());
-    let initial = core.commit().expect("files workbench mounted");
+    let mut initial = core.commit().expect("files workbench mounted");
 
-    // Initial live diagnostics & task progress rows.
+    // Diagnostics are mounted before scrolling through the transfer history.
     assert!(initial.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "文件传输诊断 · 接收：开 · 活动 1 / 总 5 · 速率 1.50 MB/s")
     }));
@@ -1356,6 +1880,12 @@ fn files_workbench_keeps_controls_across_ticks_and_surfaces_live_diagnostics() {
     assert!(initial.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text.contains("文件 开(活动 1/总 5 · 1.50 MB/s)"))
     }));
+
+    // Include offscreen history rows when checking their controls across ticks.
+    core.set_content_culling(false);
+    if let Some(history) = core.commit() {
+        initial.items.extend(history.items);
+    }
     assert!(initial.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "传输中 · 1024 / 4096 字节 · 1.50 MB/s · 中继 48.0 ms")
     }));
@@ -1564,27 +2094,16 @@ fn FilesErrorRecencyDuringRefresh() -> impl IntoElement {
     };
 
     static RECENCY_WORKER: OnceLock<Worker> = OnceLock::new();
-    let ui = Ui {
-        worker: RECENCY_WORKER.get_or_init(|| Worker {
+    let ui = Ui::new(
+        RECENCY_WORKER.get_or_init(|| Worker {
             sender: tokio::sync::mpsc::unbounded_channel().0,
             state: Arc::new(Mutex::new(Snapshot::default())),
             #[cfg(all(windows, feature = "host-runtime"))]
             active_client: Default::default(),
         }),
-        owner: Owner::current(),
-        state: signal(initial),
-        draft: signal(String::new()),
-        initial_alias: signal(String::new()),
-        alias_edit: signal(None),
-        message: signal(String::new()),
-        tab: signal(Tab::Share),
-        confirmation: signal(None),
-        desktop_input: desktop_input::Panel::new(),
-        desktop_stream: desktop_stream::Panel::new(),
-        links: links::Panel::new(),
-        #[cfg(target_os = "android")]
-        recovery_exported: signal(false),
-    };
+        with_local_member(initial),
+    );
+    ui.navigate(Route::Files(None));
 
     let step = signal(0u32);
     element::set_interval(Duration::from_secs(1), move || {
@@ -1819,22 +2338,9 @@ fn ClipboardDuringRefresh() -> impl IntoElement {
             active_client: Default::default(),
         }
     });
-    let ui = Ui {
-        worker,
-        owner: Owner::current(),
-        state: signal(initial),
-        draft: signal(String::new()),
-        initial_alias: signal(String::new()),
-        alias_edit: signal(None),
-        message: signal(String::new()),
-        tab: signal(Tab::Clipboard),
-        confirmation: signal(None),
-        desktop_input: desktop_input::Panel::new(),
-        desktop_stream: desktop_stream::Panel::new(),
-        links: links::Panel::new(),
-        #[cfg(target_os = "android")]
-        recovery_exported: signal(false),
-    };
+    let ui = Ui::new(worker, with_local_member(initial));
+    ui.cross_tab.set(cross_v3::CrossTab::Clipboard);
+    ui.navigate(Route::Cross);
 
     let tick = std::cell::Cell::new(0u8);
     let peer_for_tick = peer_id;
@@ -2146,8 +2652,8 @@ fn DesktopInputDuringRefresh(props: DesktopInputFixture) -> impl IntoElement {
     } else {
         (&WORKER, &INPUT_ACTIONS)
     };
-    let ui = Ui {
-        worker: worker.get_or_init(|| {
+    let ui = Ui::new(
+        worker.get_or_init(|| {
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             *actions.lock().unwrap() = Some(receiver);
             Worker {
@@ -2157,20 +2663,9 @@ fn DesktopInputDuringRefresh(props: DesktopInputFixture) -> impl IntoElement {
                 active_client: Default::default(),
             }
         }),
-        owner: Owner::current(),
-        state: signal(initial),
-        draft: signal(String::new()),
-        initial_alias: signal(String::new()),
-        alias_edit: signal(None),
-        message: signal(String::new()),
-        tab: signal(Tab::DesktopInput),
-        confirmation: signal(None),
-        desktop_input: desktop_input::Panel::new(),
-        desktop_stream: desktop_stream::Panel::new(),
-        links: links::Panel::new(),
-        #[cfg(target_os = "android")]
-        recovery_exported: signal(false),
-    };
+        initial,
+    );
+    ui.navigate(Route::Cross);
 
     let tick = std::cell::Cell::new(0u32);
     element::set_interval(Duration::from_secs(2), move || {
@@ -2274,6 +2769,13 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
     {
         let mut receiver = INPUT_ACTIONS.lock().unwrap();
         let receiver = receiver.as_mut().unwrap();
+        assert!(
+            matches!(
+                receiver.try_recv().unwrap(),
+                Action::DesktopInput(desktop_input::Action::Refresh(_))
+            ),
+            "opening the cross-screen workbench refreshes the initial peer"
+        );
         let Action::DesktopInput(desktop_input::Action::Refresh(selected)) =
             receiver.try_recv().unwrap()
         else {
@@ -2427,6 +2929,10 @@ fn desktop_input_layout_drag_releases_and_saves_the_moved_tile() {
         .unwrap_or_else(|| find_press_node(&editor.items, "保存布局"));
     assert!(core.component_event(save, EventKind::Press, &EventPayload::None));
     let mut actions = LAYOUT_ACTIONS.lock().unwrap();
+    assert!(matches!(
+        actions.as_mut().unwrap().try_recv().unwrap(),
+        Action::DesktopInput(desktop_input::Action::Refresh(_))
+    ));
     let Action::DesktopInput(desktop_input::Action::Save {
         placements,
         version,
@@ -2822,19 +3328,28 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
         Stage::Ready
     );
 
-    const FULL_MEMBER: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const FULL_LOCAL: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const FULL_MEMBER: &str = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025";
     const FULL_PENDING: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
 
     fn build_stage_view(initial: Stage) -> impl IntoElement {
         static WORKER: OnceLock<Worker> = OnceLock::new();
         let snapshot = Snapshot {
             stage: initial,
-            devices: vec![node::Device {
-                id: FULL_MEMBER.into(),
-                display_name: Some("Main PC".into()),
-                own: true,
-                administrator: true,
-            }],
+            devices: vec![
+                node::Device {
+                    id: FULL_LOCAL.into(),
+                    display_name: Some("Main PC".into()),
+                    own: true,
+                    administrator: true,
+                },
+                node::Device {
+                    id: FULL_MEMBER.into(),
+                    display_name: Some("Other PC".into()),
+                    own: false,
+                    administrator: false,
+                },
+            ],
             requests: vec![node::PendingRequest {
                 applicant: FULL_PENDING.into(),
                 id: "req-1".into(),
@@ -2844,27 +3359,15 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
             holds_genesis: true,
             ..Default::default()
         };
-        let ui = Ui {
-            worker: WORKER.get_or_init(|| Worker {
+        let ui = Ui::new(
+            WORKER.get_or_init(|| Worker {
                 sender: tokio::sync::mpsc::unbounded_channel().0,
                 state: Arc::new(Mutex::new(Snapshot::default())),
                 #[cfg(all(windows, feature = "host-runtime"))]
                 active_client: Default::default(),
             }),
-            owner: Owner::current(),
-            state: signal(snapshot),
-            draft: signal(String::new()),
-            initial_alias: signal(String::new()),
-            alias_edit: signal(None),
-            message: signal(String::new()),
-            tab: signal(Tab::Devices),
-            confirmation: signal(None),
-            desktop_input: desktop_input::Panel::new(),
-            desktop_stream: desktop_stream::Panel::new(),
-            links: links::Panel::new(),
-            #[cfg(target_os = "android")]
-            recovery_exported: signal(false),
-        };
+            snapshot,
+        );
         view().child(ui.screen_region())
     }
 
@@ -2897,37 +3400,53 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
     contacting.mount_root(&element::Root::of::<ContactingScreen>());
     let mounted = contacting.commit().expect("contacting mounted");
     let texts = collect_texts(&mounted.items);
-    assert!(texts.iter().any(|t| t == "正在联系邀请设备…"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "正在联系邀请设备"), "{texts:?}");
 
     let mut awaiting = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
     awaiting.mount_root(&element::Root::of::<AwaitingApprovalScreen>());
     let mounted = awaiting.commit().expect("awaiting mounted");
     let texts = collect_texts(&mounted.items);
-    assert!(
-        texts.iter().any(|t| t == "已提交申请，等待管理员批准…"),
-        "{texts:?}"
-    );
+    assert!(texts.iter().any(|t| t == "等待管理员批准"), "{texts:?}");
 
     let mut ready = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
+    ready.set_content_culling(false);
     ready.mount_root(&element::Root::of::<ReadyFullIdsScreen>());
     let mounted = ready.commit().expect("ready mounted");
     let texts = collect_texts(&mounted.items);
     assert!(
-        texts.iter().any(|t| t.contains(FULL_MEMBER)),
-        "member row must show full node ID: {texts:?}"
-    );
-    assert!(
-        texts.iter().any(|t| t.contains(FULL_PENDING)),
+        texts.iter().any(|t| {
+            t.strip_prefix("节点 ID：")
+                .is_some_and(|id| id.replace(' ', "") == FULL_PENDING)
+        }),
         "pending request row must show full node ID: {texts:?}"
     );
-    assert!(texts.iter().any(|t| t == "允许加入"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "批准加入"), "{texts:?}");
     assert!(texts.iter().any(|t| t == "拒绝"), "{texts:?}");
+
+    let network = find_press_node(&mounted.items, "网络");
+    assert!(ready.component_event(network, EventKind::Press, &EventPayload::None));
+    let members = ready.commit().expect("network members and approvals mounted");
+    let disclosures = find_all_press_nodes(&members.items, "展开完整节点 ID");
+    assert_eq!(disclosures.len(), 3, "local, remote, and pending devices");
+    let mut expanded_ids = Vec::new();
+    for disclosure in disclosures {
+        assert!(ready.component_event(disclosure, EventKind::Press, &EventPayload::None));
+        let expanded = ready.commit().expect("full node ID revealed");
+        expanded_ids.extend(collect_texts(&expanded.items));
+    }
+    for id in [FULL_LOCAL, FULL_MEMBER, FULL_PENDING] {
+        assert!(
+            expanded_ids.iter().any(|text| text.replace(' ', "") == id),
+            "full ID {id} not displayed"
+        );
+    }
 }
 
 #[cfg(feature = "host-runtime")]
 #[test]
 fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload() {
-    use miopunch_native_probe::desktop_stream_experiment::{ViewerPrefsPatch, ViewerPrefsStore};
+    use miocube_types::desktop_stream::{ViewerPrefs, ViewerPrefsPatch};
+    use miopunch_native_probe::desktop_stream::ViewerPrefsStore;
 
     let dir =
         std::env::temp_dir().join(format!("miocube-host-mute-ui-test-{}", std::process::id()));
@@ -2937,9 +3456,7 @@ fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload()
 
     static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
     static WORKER: OnceLock<Worker> = OnceLock::new();
-    static INITIAL_PREFS: Mutex<
-        Option<miopunch_native_probe::desktop_stream_experiment::ViewerPrefs>,
-    > = Mutex::new(None);
+    static INITIAL_PREFS: Mutex<Option<ViewerPrefs>> = Mutex::new(None);
 
     #[component]
     fn HostMutePanel() -> impl IntoElement {
@@ -2960,22 +3477,8 @@ fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload()
                 active_client: Default::default(),
             }
         });
-        let ui = Ui {
-            worker,
-            owner: Owner::current(),
-            state: signal(snapshot),
-            draft: signal(String::new()),
-            initial_alias: signal(String::new()),
-            alias_edit: signal(None),
-            message: signal(String::new()),
-            tab: signal(Tab::DesktopStream),
-            confirmation: signal(None),
-            desktop_input: desktop_input::Panel::new(),
-            desktop_stream: desktop_stream::Panel::new(),
-            links: links::Panel::new(),
-            #[cfg(target_os = "android")]
-            recovery_exported: signal(false),
-        };
+        let ui = Ui::new(worker, with_local_member(snapshot));
+        ui.navigate(Route::Stream);
         ui.screen_region()
     }
 
@@ -3027,7 +3530,8 @@ fn desktop_stream_host_auto_mute_toggle_defaults_on_and_persists_across_reload()
 #[cfg(feature = "host-runtime")]
 #[test]
 fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reload() {
-    use miopunch_native_probe::desktop_stream_experiment::{ViewerPrefsPatch, ViewerPrefsStore};
+    use miocube_types::desktop_stream::{ViewerPrefs, ViewerPrefsPatch};
+    use miopunch_native_probe::desktop_stream::ViewerPrefsStore;
 
     let dir = std::env::temp_dir().join(format!(
         "miocube-viewer-audio-ui-test-{}",
@@ -3040,9 +3544,7 @@ fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reloa
 
     static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
     static WORKER: OnceLock<Worker> = OnceLock::new();
-    static INITIAL_PREFS: Mutex<
-        Option<miopunch_native_probe::desktop_stream_experiment::ViewerPrefs>,
-    > = Mutex::new(None);
+    static INITIAL_PREFS: Mutex<Option<ViewerPrefs>> = Mutex::new(None);
 
     #[component]
     fn ViewerAudioPanel() -> impl IntoElement {
@@ -3063,22 +3565,8 @@ fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reloa
                 active_client: Default::default(),
             }
         });
-        let ui = Ui {
-            worker,
-            owner: Owner::current(),
-            state: signal(snapshot),
-            draft: signal(String::new()),
-            initial_alias: signal(String::new()),
-            alias_edit: signal(None),
-            message: signal(String::new()),
-            tab: signal(Tab::DesktopStream),
-            confirmation: signal(None),
-            desktop_input: desktop_input::Panel::new(),
-            desktop_stream: desktop_stream::Panel::new(),
-            links: links::Panel::new(),
-            #[cfg(target_os = "android")]
-            recovery_exported: signal(false),
-        };
+        let ui = Ui::new(worker, with_local_member(snapshot));
+        ui.navigate(Route::Stream);
         ui.screen_region()
     }
 
@@ -3139,7 +3627,7 @@ fn desktop_stream_viewer_sound_and_volume_steps_default_and_persist_across_reloa
 
 #[test]
 fn desktop_stream_audio_degradation_and_host_mute_format_in_panel_and_diagnostics() {
-    use stream_values::{AudioHostState, Codec, ViewerPhase, ViewerStatus};
+    use miocube_types::desktop_stream::{AudioHostState, Codec, ViewerPhase, ViewerStatus};
 
     static TEST_SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
     static WORKER: OnceLock<Worker> = OnceLock::new();
@@ -3153,22 +3641,8 @@ fn desktop_stream_audio_degradation_and_host_mute_format_in_panel_and_diagnostic
             #[cfg(all(windows, feature = "host-runtime"))]
             active_client: Default::default(),
         });
-        let ui = Ui {
-            worker,
-            owner: Owner::current(),
-            state: signal(snapshot),
-            draft: signal(String::new()),
-            initial_alias: signal(String::new()),
-            alias_edit: signal(None),
-            message: signal(String::new()),
-            tab: signal(Tab::DesktopStream),
-            confirmation: signal(None),
-            desktop_input: desktop_input::Panel::new(),
-            desktop_stream: desktop_stream::Panel::new(),
-            links: links::Panel::new(),
-            #[cfg(target_os = "android")]
-            recovery_exported: signal(false),
-        };
+        let ui = Ui::new(worker, with_local_member(snapshot));
+        ui.navigate(Route::Stream);
         ui.screen_region()
     }
 
@@ -3352,22 +3826,8 @@ fn desktop_stream_ctrl_alt_del_button_only_visible_when_viewing_and_dispatches_a
                 active_client: Default::default(),
             }
         });
-        let ui = Ui {
-            worker,
-            owner: Owner::current(),
-            state: signal(snapshot),
-            draft: signal(String::new()),
-            initial_alias: signal(String::new()),
-            alias_edit: signal(None),
-            message: signal(String::new()),
-            tab: signal(Tab::DesktopStream),
-            confirmation: signal(None),
-            desktop_input: desktop_input::Panel::new(),
-            desktop_stream: desktop_stream::Panel::new(),
-            links: links::Panel::new(),
-            #[cfg(target_os = "android")]
-            recovery_exported: signal(false),
-        };
+        let ui = Ui::new(worker, with_local_member(snapshot));
+        ui.navigate(Route::Stream);
         ui.screen_region()
     }
 
@@ -3410,7 +3870,9 @@ fn desktop_stream_ctrl_alt_del_button_only_visible_when_viewing_and_dispatches_a
 
 #[test]
 fn desktop_stream_ctrl_alt_del_policy_blocked_renders_guidance_without_disconnecting() {
-    use stream_values::{CtrlAltDelFeedback, CtrlAltDelOutcome, ViewerPhase, ViewerStatus};
+    use miocube_types::desktop_stream::{
+        CtrlAltDelFeedback, CtrlAltDelOutcome, IssueTime, ViewerPhase, ViewerStatus,
+    };
 
     static TEST_SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
     static WORKER: OnceLock<Worker> = OnceLock::new();
@@ -3424,22 +3886,8 @@ fn desktop_stream_ctrl_alt_del_policy_blocked_renders_guidance_without_disconnec
             #[cfg(all(windows, feature = "host-runtime"))]
             active_client: Default::default(),
         });
-        let ui = Ui {
-            worker,
-            owner: Owner::current(),
-            state: signal(snapshot),
-            draft: signal(String::new()),
-            initial_alias: signal(String::new()),
-            alias_edit: signal(None),
-            message: signal(String::new()),
-            tab: signal(Tab::DesktopStream),
-            confirmation: signal(None),
-            desktop_input: desktop_input::Panel::new(),
-            desktop_stream: desktop_stream::Panel::new(),
-            links: links::Panel::new(),
-            #[cfg(target_os = "android")]
-            recovery_exported: signal(false),
-        };
+        let ui = Ui::new(worker, with_local_member(snapshot));
+        ui.navigate(Route::Stream);
         ui.screen_region()
     }
 
@@ -3454,7 +3902,7 @@ fn desktop_stream_ctrl_alt_del_policy_blocked_renders_guidance_without_disconnec
         ctrl_alt_del_feedback: Some(CtrlAltDelFeedback {
             outcome: CtrlAltDelOutcome::PolicyBlocked,
             detail: None,
-            at: std::time::Instant::now(),
+            at: IssueTime::now(),
         }),
         ..Default::default()
     });
@@ -3501,27 +3949,13 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
             #[cfg(all(windows, feature = "host-runtime"))]
             active_client: Default::default(),
         });
-        let ui = Ui {
-            worker,
-            owner: Owner::current(),
-            state: signal(snapshot),
-            draft: signal(String::new()),
-            initial_alias: signal(String::new()),
-            alias_edit: signal(None),
-            message: signal(String::new()),
-            tab: signal(Tab::Devices),
-            confirmation: signal(None),
-            desktop_input: desktop_input::Panel::new(),
-            desktop_stream: desktop_stream::Panel::new(),
-            links: links::Panel::new(),
-            #[cfg(target_os = "android")]
-            recovery_exported: signal(false),
-        };
+        let ui = Ui::new(worker, with_local_member(snapshot));
         let state = ui.state.get();
         let mode_badge = state.runtime_mode.badge_label().to_owned();
         view()
             .child(view().child(text("MioCube")).child(text(mode_badge)))
             .child(diagnostics::strip(ui))
+            .child(diagnostics::diagnostics_panel(ui))
     }
 
     // 1. Standalone mode renders 独立模式 badge & summary.
@@ -3668,22 +4102,8 @@ fn service_attached_ctrl_alt_del_dispatch_and_service_mode_badge() {
                 active_client: Default::default(),
             }
         });
-        let ui = Ui {
-            worker,
-            owner: Owner::current(),
-            state: signal(snapshot),
-            draft: signal(String::new()),
-            initial_alias: signal(String::new()),
-            alias_edit: signal(None),
-            message: signal(String::new()),
-            tab: signal(Tab::DesktopStream),
-            confirmation: signal(None),
-            desktop_input: desktop_input::Panel::new(),
-            desktop_stream: desktop_stream::Panel::new(),
-            links: links::Panel::new(),
-            #[cfg(target_os = "android")]
-            recovery_exported: signal(false),
-        };
+        let ui = Ui::new(worker, with_local_member(snapshot));
+        ui.navigate(Route::Stream);
         ui.screen_region()
     }
 
@@ -3713,8 +4133,8 @@ fn service_attached_ctrl_alt_del_dispatch_and_service_mode_badge() {
         })
         .collect();
     assert!(
-        texts.iter().any(|t| t.contains("[服务模式]")),
-        "expected [服务模式] in desktop stream tab diagnostics strip, got {texts:?}"
+        texts.iter().any(|t| t == "服务模式"),
+        "expected 服务模式 in desktop stream diagnostics, got {texts:?}"
     );
     let target = find_press_node(&mounted.items, "发送 Ctrl+Alt+Del");
     assert!(core.component_event(target, EventKind::Press, &EventPayload::None));
@@ -3729,6 +4149,8 @@ fn service_attached_ctrl_alt_del_dispatch_and_service_mode_badge() {
 #[cfg(feature = "host-runtime")]
 #[test]
 fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
+    use miocube_types::desktop_stream::{CtrlAltDelOutcome, StreamSettings, ViewerPrefsPatch};
+    use miopunch_native_probe::desktop_stream::SasDispatcher;
     use miopunch_native_probe::windows_service::AgentBridgeHub;
     use miopunch_native_probe::windows_service::config::ServiceConfig;
     use miopunch_native_probe::windows_service::leases::LeaseRegistry;
@@ -3854,7 +4276,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         fn open<'a>(
             &'a self,
             _peer: miopunch_native_probe::windows_service::user_bridge::VerifyingKey,
-            _settings: miopunch_native_probe::desktop_stream_experiment::StreamSettings,
+            _settings: StreamSettings,
         ) -> Pin<
             Box<
                 dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>>
@@ -3879,17 +4301,9 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         .expect("test tokio runtime");
 
     struct NoopSas;
-    impl miopunch_native_probe::desktop_stream_experiment::SasDispatcher for NoopSas {
-        fn send_ctrl_alt_del(
-            &self,
-        ) -> (
-            miopunch_native_probe::desktop_stream_experiment::CtrlAltDelOutcome,
-            Option<String>,
-        ) {
-            (
-                miopunch_native_probe::desktop_stream_experiment::CtrlAltDelOutcome::Sent,
-                None,
-            )
+    impl SasDispatcher for NoopSas {
+        fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
+            (CtrlAltDelOutcome::Sent, None)
         }
     }
 
@@ -3992,7 +4406,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
             .sender
             .send(Action::ExportRecovery {
                 path,
-                passphrase: passphrase.into(),
+                passphrase: passphrase.to_owned().into(),
                 receipt: Some(receipt),
             })
             .expect("send ExportRecovery");
@@ -4044,9 +4458,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     worker_1
         .sender
         .send(Action::DesktopStream(desktop_stream::Action::UpdatePrefs(
-            miopunch_native_probe::desktop_stream_experiment::ViewerPrefsPatch::HostMuteEnabled(
-                true,
-            ),
+            ViewerPrefsPatch::HostMuteEnabled(true),
         )))
         .expect("send HostMuteEnabled");
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -4188,6 +4600,8 @@ fn android_recovery_staging_paths_are_unique_and_cleanup_removes_stale_plaintext
 #[cfg(feature = "host-runtime")]
 #[test]
 fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_errors() {
+    use miocube_types::desktop_stream::{CtrlAltDelOutcome, StreamSettings};
+    use miopunch_native_probe::desktop_stream::SasDispatcher;
     use miopunch_native_probe::windows_service::AgentBridgeHub;
     use miopunch_native_probe::windows_service::config::ServiceConfig;
     use miopunch_native_probe::windows_service::leases::LeaseRegistry;
@@ -4271,7 +4685,7 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
         fn open<'a>(
             &'a self,
             _peer: miopunch_native_probe::windows_service::user_bridge::VerifyingKey,
-            _settings: miopunch_native_probe::desktop_stream_experiment::StreamSettings,
+            _settings: StreamSettings,
         ) -> Pin<
             Box<
                 dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>>
@@ -4290,17 +4704,9 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
     }
 
     struct NoopSas;
-    impl miopunch_native_probe::desktop_stream_experiment::SasDispatcher for NoopSas {
-        fn send_ctrl_alt_del(
-            &self,
-        ) -> (
-            miopunch_native_probe::desktop_stream_experiment::CtrlAltDelOutcome,
-            Option<String>,
-        ) {
-            (
-                miopunch_native_probe::desktop_stream_experiment::CtrlAltDelOutcome::Sent,
-                None,
-            )
+    impl SasDispatcher for NoopSas {
+        fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
+            (CtrlAltDelOutcome::Sent, None)
         }
     }
 

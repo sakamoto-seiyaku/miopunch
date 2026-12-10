@@ -2939,7 +2939,7 @@ fn run_session_n_startup_recovery(data_dir: &Path, session_id: u32) -> ControlMe
     }
 
     let (display_modes_restored, display_error) =
-        match crate::desktop_stream_experiment::recover_display_modes(data_dir) {
+        match crate::desktop_stream::recover_display_modes(data_dir) {
             Ok(count) => {
                 if count > 0 {
                     info!(
@@ -2956,7 +2956,7 @@ fn run_session_n_startup_recovery(data_dir: &Path, session_id: u32) -> ControlMe
         };
 
     let (audio_mute_restored, audio_error) =
-        match crate::desktop_stream_experiment::recover_host_audio_mute(data_dir) {
+        match crate::desktop_stream::recover_host_audio_mute(data_dir) {
             Ok(restored) => {
                 if restored {
                     info!("recovered persisted host audio mute in Session N agent");

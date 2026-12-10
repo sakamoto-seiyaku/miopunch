@@ -1247,7 +1247,7 @@ def _maybe_shots_pair(
 
 
 def _ensure_toggle_on(binding: HostBinding, *, tab: str, enable_button: str) -> bool:
-    ui_click(binding.target, text=tab)
+    _open_fixture_tab(binding, tab)
     dump = ui_dump(binding.target)
     if any(t == enable_button for t in dump.get("texts") or []):
         ui_click(binding.target, text=enable_button)
@@ -1489,6 +1489,8 @@ def _fixture_cleanup(*, on_error_only: bool = False):
 
 
 def _open_fixture_tab(binding, tab):
+    if tab in ("键鼠共享", "剪贴板"):
+        ui_click(binding.target, text="跨屏")
     found, _ = _poll_ui(binding.target, lambda d: tab in d.get("texts", []), timeout=15)
     if not found:
         raise RuntimeError(f"[{binding.target.name}] fixture tab {tab!r} is missing")
@@ -1519,7 +1521,7 @@ def _click_fixture_setting(binding, tab, current, expected, *, restore=False):
 
 
 def _enable_fixture_setting(binding, tab, enable, disable, cleanup) -> tuple[bool, dict]:
-    ui_click(binding.target, text=tab)
+    _open_fixture_tab(binding, tab)
     dump = ui_dump(binding.target)
     texts = dump.get("texts", [])
     if disable in texts:
@@ -1892,11 +1894,11 @@ def _run_clipboard_scenario(initiator, peer, names, run_dir, file_mb, screenshot
     _poll_service(receive_html, "the fresh CF_HTML and plain text relay", seconds=20)
 
     # The peer reads the virtual file body from the initiator under Files access.
-    init_files, _ = _enable_fixture_setting(initiator, "分享文件", "开启文件接收", "关闭文件接收", cleanup)
+    init_files, _ = _enable_fixture_setting(initiator, "文件传输", "开启文件接收", "关闭文件接收", cleanup)
     _allow_fixture_files_sender(initiator, peer_name, cleanup)
-    peer_files, _ = _enable_fixture_setting(peer, "分享文件", "开启文件接收", "关闭文件接收", cleanup)
+    peer_files, _ = _enable_fixture_setting(peer, "文件传输", "开启文件接收", "关闭文件接收", cleanup)
     for binding in (initiator, peer):
-        ui_click(binding.target, text="剪贴板")
+        _open_fixture_tab(binding, "剪贴板")
 
     # 4. Zero-spool virtual file paste (`CF_HDROP` -> `OleGetClipboard` + `IStream::CopyTo`)
     size_bytes = max(1, int(file_mb)) * 1024 * 1024
@@ -2275,14 +2277,14 @@ def _allow_fixture_files_sender(receiver: HostBinding, sender_name: str, cleanup
     (current,) = matching_buttons(dump)
     if current.startswith("允许 "):
         revoke = "禁止 " + current[len("允许 "):]
-        cleanup(_click_fixture_setting, receiver, "分享文件", revoke, current, restore=True)
-        _click_fixture_setting(receiver, "分享文件", current, revoke)
+        cleanup(_click_fixture_setting, receiver, "文件传输", revoke, current, restore=True)
+        _click_fixture_setting(receiver, "文件传输", current, revoke)
 
 
 def _run_files_scenario(initiator, peer, names, run_dir, file_mb, screenshots, receiver_sid, cleanup) -> dict:
     peer_name = names[peer.target.name]
     for binding in (initiator, peer):
-        _, dump = _enable_fixture_setting(binding, "分享文件", "开启文件接收", "关闭文件接收", cleanup)
+        _, dump = _enable_fixture_setting(binding, "文件传输", "开启文件接收", "关闭文件接收", cleanup)
     _allow_fixture_files_sender(peer, names[initiator.target.name], cleanup)
     receive_dir = _detect_peer_receive_dir(peer, dump=dump)
 
@@ -3509,7 +3511,7 @@ def _run_stream_scenario(
         sas_info = _exercise_service_sas(initiator, peer, codecs[-1]) if service_sas else None
 
         # Verify same-peer DesktopInput auto-suspension while viewer is open
-        ui_click(peer.target, text="键鼠共享")
+        _open_fixture_tab(peer, "键鼠共享")
         suspended_seen, _ = _poll_ui(
             peer.target,
             lambda d: any("已因桌面串流暂停" in t for t in d.get("texts") or []),
@@ -3541,7 +3543,7 @@ def _run_stream_scenario(
                 raise RuntimeError(
                     f"host speaker mute state did not restore after viewer close: pre={pre_host_mute}, post={post_mute}"
                 )
-        ui_click(peer.target, text="键鼠共享")
+        _open_fixture_tab(peer, "键鼠共享")
         restored_seen, _ = _poll_ui(
             peer.target,
             lambda d: not any("已因桌面串流暂停" in t for t in d.get("texts") or []),
@@ -3851,13 +3853,14 @@ Confirm-MioServiceProcess
     for binding, info, status in inventory:
         target = replace(binding.target, service_pid=int(info["servicePid"]), companion_pid=None)
         current = HostBinding(target, None, info["installDir"])
-        _service_admin(current, _SERVICE_PROCS_PS + """
+        launch = _service_admin(current, _SERVICE_PROCS_PS + """
 Confirm-MioServiceProcess
 if ($companions.Count -gt 1) { throw 'expected at most one installed Session 1 companion' }
+$existing = $companions.Count -eq 1
 if ($companions.Count -eq 0) {
 """ + build_session1_launch_ps("$exe", "", "$installDir", session_id=1) + """
 }
-@{ checked = $true } | ConvertTo-Json -Compress
+@{ existing = $existing } | ConvertTo-Json -Compress
 """)
 
         def companion_pid(budget):
@@ -3870,16 +3873,24 @@ if ($companions.Count -gt 1) { throw 'multiple installed Session 1 companions' }
 
         pid = _poll_service(companion_pid, "the installed Session 1 companion")
         current = replace(current, target=replace(target, companion_pid=int(pid)))
-        _service_console(current, """
+        activate_hidden = "$true" if launch["existing"] else "$false"
+        _service_console(current, f"""
+$proc = Get-Process -Id $MioCubeCompanionPid -ErrorAction Stop
+$exe = Join-Path $installDir 'MioCube-Onboarding.exe'
+if ($proc.SessionId -ne 1 -or $proc.Path -ne $exe) {{ throw 'validated companion changed' }}
+if ({activate_hidden} -and $proc.MainWindowHandle -eq 0) {{
+    # A non-tray launch hands off activation to the existing single instance.
+    Start-Process -FilePath $exe -WorkingDirectory $installDir
+}}
 $clock = [Diagnostics.Stopwatch]::StartNew()
-do {
-    $proc = Get-Process -Id $MioCubeCompanionPid
-    if ($proc.SessionId -ne 1) { throw 'companion is not in Session 1' }
-    if ($proc.MainWindowHandle -ne 0) { break }
+do {{
+    $proc = Get-Process -Id $MioCubeCompanionPid -ErrorAction Stop
+    if ($proc.SessionId -ne 1 -or $proc.Path -ne $exe) {{ throw 'validated companion changed' }}
+    if ($proc.MainWindowHandle -ne 0) {{ break }}
     Start-Sleep -Milliseconds 100
-} while ($clock.Elapsed.TotalSeconds -lt 12)
-if ($proc.MainWindowHandle -eq 0) { throw 'open the validated MioCube companion on Console Session 1' }
-@{ ready = $true } | ConvertTo-Json -Compress
+}} while ($clock.Elapsed.TotalSeconds -lt 12)
+if ($proc.MainWindowHandle -eq 0) {{ throw 'open the validated MioCube companion on Console Session 1' }}
+@{{ ready = $true }} | ConvertTo-Json -Compress
 """)
         active.append(current)
         names[binding.target.name] = status.get("alias") or info["computer"]
@@ -4068,11 +4079,29 @@ Invoke-MioPhysicalUi {
     $window = Get-MioCubeMainWindow '桌面串流' -NoActivate
     Set-MioForeground $window.Hwnd
     $rect = Get-MioPhysicalWindowRect $window.Hwnd
-    $cx = [int](($rect.Left + $rect.Right) / 2)
-    $cy = [int]($rect.Top + (($rect.Bottom - $rect.Top) * 0.6))
-    if (-not [MioWin32Ui]::SetCursorPos($cx, $cy)) { throw 'could not move cursor into viewer' }
+    $width = $rect.Right - $rect.Left
+    $height = $rect.Bottom - $rect.Top
+    $pt = New-Object MioWin32Ui+POINT
+    $found = $false
+    foreach ($candidate in @(
+        (0.50, 0.60), (0.38, 0.60), (0.62, 0.60),
+        (0.50, 0.72), (0.38, 0.72), (0.62, 0.72),
+        (0.50, 0.45), (0.38, 0.45), (0.62, 0.45),
+        (0.25, 0.60), (0.75, 0.60), (0.25, 0.75), (0.75, 0.75)
+    )) {
+        $pt.X = [int]($rect.Left + $width * $candidate[0])
+        $pt.Y = [int]($rect.Top + $height * $candidate[1])
+        # The viewer's Escape guard requires the exact viewport HWND.
+        if ([MioWin32Ui]::WindowFromPoint($pt) -eq $window.Hwnd) {
+            $found = $true
+            break
+        }
+    }
+    if (-not $found) { throw 'viewer viewport is occluded at all candidate points' }
+    if (-not [MioWin32Ui]::SetCursorPos($pt.X, $pt.Y)) { throw 'could not move cursor into viewer' }
     Start-Sleep -Milliseconds 150
-    if ([MioWin32Ui]::GetForegroundWindow() -ne $window.Hwnd) { throw 'viewer lost focus before Escape' }
+    if (-not ([MioWin32Ui]::GetForegroundWindow() -eq $window.Hwnd)) { throw 'viewer lost focus before Escape' }
+    if (-not ([MioWin32Ui]::WindowFromPoint($pt) -eq $window.Hwnd)) { throw 'viewer viewport became occluded before Escape' }
     [MioWin32Ui]::keybd_event(0x1B, 0x01, 0, [UIntPtr]::Zero)
     try { Start-Sleep -Milliseconds 50 }
     finally { [MioWin32Ui]::keybd_event(0x1B, 0x01, 2, [UIntPtr]::Zero) }
@@ -4196,8 +4225,33 @@ Invoke-MioPhysicalUi {{
     $window = Get-MioCubeMainWindow '桌面串流' -NoActivate
     Set-MioForeground $window.Hwnd
     $r = Get-MioPhysicalWindowRect $window.Hwnd
-    $x = [int](($r.Left + $r.Right) / 2) - 16
-    $y = [int](($r.Top + $r.Bottom) / 2) - 16
+    $width = $r.Right - $r.Left
+    $height = $r.Bottom - $r.Top
+    $pt = New-Object MioWin32Ui+POINT
+    $found = $false
+    # Keep the sample boxes inside the painted area despite letterboxing and the title bar.
+    :sample foreach ($candidate in @(
+        (0.50, 0.50), (0.38, 0.50), (0.62, 0.50),
+        (0.50, 0.62), (0.38, 0.62), (0.62, 0.62),
+        (0.50, 0.40), (0.38, 0.40), (0.62, 0.40)
+    )) {{
+        $cx = [int]($r.Left + $width * $candidate[0])
+        $cy = [int]($r.Top + $height * $candidate[1])
+        $x = $cx - 16
+        $y = $cy - 16
+        $right = $x + 31
+        $bottom = $y + 31
+        foreach ($probe in @(($cx, $cy), ($x, $y), ($right, $y), ($x, $bottom), ($right, $bottom))) {{
+            $pt.X = $probe[0]
+            $pt.Y = $probe[1]
+            if (-not ([MioWin32Ui]::WindowFromPoint($pt) -eq $window.Hwnd)) {{
+                continue sample
+            }}
+        }}
+        $found = $true
+        break
+    }}
+    if (-not $found) {{ throw 'viewer video sample area is occluded by another window' }}
     $colors = @({expected})
     $hit = 0
     $bmp = [Drawing.Bitmap]::new(32, 32)
@@ -4711,7 +4765,7 @@ def _run_service_drag(source, receiver, names, cleanup, evidence=None):
     if not synced:
         raise RuntimeError("right-side zero-offset DesktopInput layout did not sync")
 
-    _enable_fixture_setting(receiver, "分享文件", "开启文件接收", "关闭文件接收", cleanup)
+    _enable_fixture_setting(receiver, "文件传输", "开启文件接收", "关闭文件接收", cleanup)
     _allow_fixture_files_sender(receiver, names[source.target.name], cleanup)
     cleanup(_cleanup_drag_fixture, receiver, tag)
     dest = _prepare_drag_explorer(receiver, tag)
@@ -4851,7 +4905,7 @@ def _service_files(args, bindings, run_dir, evidence):
         if (stopped and (replacement.target.companion_pid == stopped["companionPid"] or
                          replacement.target.service_pid != stopped["servicePid"])):
             raise RuntimeError("replacement companion is not a new process under the original SCM PID")
-        _open_fixture_tab(replacement, "分享文件")
+        _open_fixture_tab(replacement, "文件传输")
         # This label is populated from the live Conn #4 receive-folder
         # operation; without its attachment the service returns an error.
         location = _detect_peer_receive_dir(replacement)
@@ -4921,6 +4975,16 @@ def _set_service_operator(binding: HostBinding, sid: str | None):
         _cli_json(binding, "set", "--operator", sid)
     else:
         _cli_json(binding, "set", "--clear-operator")
+
+
+def _prepare_service_ui_operators(bindings: list[HostBinding], cleanup):
+    _console_preflight(bindings)
+    for binding in bindings:
+        original = _service_status(binding)["operator"]
+        console = _service_console(binding, _CLI_PHYSICAL_TOKEN_PS + "$token | ConvertTo-Json -Compress")
+        if original != console["sid"]:
+            cleanup(_set_service_operator, binding, original)
+            _set_service_operator(binding, console["sid"])
 
 
 _WTS_PROBE_PS = r"""
@@ -5624,7 +5688,10 @@ def _execute_service_e2e(args: argparse.Namespace, bindings: list[HostBinding], 
         try:
             if unsafe_after:
                 raise RuntimeError(f"fixture reconciliation is required after {unsafe_after}; scenario not run")
-            dispatch[name](args, bindings, run_dir, result["checks"])
+            with _fixture_cleanup() as cleanup:
+                if name in ("desktop-agent", "collab-conn3", "files-conn4"):
+                    _prepare_service_ui_operators(bindings, cleanup)
+                dispatch[name](args, bindings, run_dir, result["checks"])
             result["ok"] = True
         except Exception as error:
             result["error"] = str(error)

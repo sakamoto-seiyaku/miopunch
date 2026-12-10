@@ -15,7 +15,7 @@ import time
 from libtest_worker import resolve_test
 
 
-REPO = Path(__file__).resolve().parents[2]
+TOPOLOGY = Path(__file__).with_name("member_fusion_topology.sh")
 TEST = "enhanced_udp_through_translated_members"
 RESTRICTED_TEST = "restricted_contact_delivers_the_first_native_reply_through_enhanced_udp"
 WAN = "100.64.27.1"
@@ -31,12 +31,7 @@ def run(*args):
 
 
 def topology(names):
-    source = (REPO / "scripts/labs/nat4_irregular_lab.sh").read_text()
-    # Keep the same WAN, gateways, private interfaces, routes and baseline firewall.
-    body = source[source.index('for ns in "${names[@]}"; do\n  ip netns add'):
-                  source.index("# Each gateway independently maps")]
-    run("bash", "-ec", 'names=("$@"); wan=$1; nat_a=$2; nat_b=$3; node_a=$4; node_b=$5; case_name=fusion\n' + body,
-        "member-fusion-nat", *names)
+    run("bash", str(TOPOLOGY), *names)
 
 
 def rules(names, case, visitor, primary=PRIMARY):
@@ -54,7 +49,7 @@ def rules(names, case, visitor, primary=PRIMARY):
         iptables("-t", "raw", "-A", "PREROUTING", "-i", "wan0", "-p", "udp",
                  "-m", "ttl", "--ttl-lt", "8", "-j", "DROP")
         if nat3:
-            # Mirror nat3_lab.sh Cone NAT3 (EIM + APDF): keep topology()'s strict
+            # Cone NAT3 (EIM + APDF): keep the topology's strict
             # FORWARD DROP + conntrack ESTABLISHED,RELATED filter with no
             # unconditional WAN->LAN UDP ACCEPT, and preserve the mapped port
             # across STUN observers and the peer.
@@ -90,7 +85,8 @@ def rules(names, case, visitor, primary=PRIMARY):
 
     if case.startswith("restricted-"):
         # The lab permits regular peer QUIC only after seeing the separate
-        # traversal protocol in that direction. STUN and MQTT are unaffected.
+        # traversal protocol in that direction. This leaves both STUN and the
+        # WAN relay carrying the admitted outer links reachable.
         for side in (0, 1):
             if not blocked:
                 marker = ("-m", "recent", "--name", f"m155-{side}")
@@ -164,12 +160,23 @@ def restricted_stream_results(directory, visitor, success):
         events = [json.loads(line) for line in log if line.startswith('{"attemptId":')]
         admission, = [event for event in events if event["phase"] == "member-admission"
                       and event["result"] == "succeeded"]
+        route_dials = [event for event in events if event["phase"] == "route-dial"
+                       and event["result"] == "started"]
         if side == visitor:
+            dial, = route_dials
+            (hint,) = dial["detail"]["input"]["routeHints"]
+            assert hint["kind"] == "custom"
+            # MemberSignaling is the only contact installed on the inner dial.
+            assert hint["transportId"] == str(int.from_bytes(b"miomem", "big"))
             identity, = [event for event in events if event["phase"] == "quic-identity"]
             assert identity["stableId"] == admission["stableId"]
             reply, = [line for line in log if line.startswith("MIO155 FIRST_REPLY ")]
             assert f"success={str(success).lower()}" in reply
             elapsed = int(reply.rsplit("=", 1)[1])
+        else:
+            assert not route_dials
+            initials, = [line for line in log if line.startswith("MIO155 MEMBER_INITIALS ")]
+            assert initials == "MIO155 MEMBER_INITIALS 1"
         label = f"MIO155 {'CONSUMER' if side == visitor else 'PROVIDER'}_ORIGINAL "
         streams = [json.loads(line[len(label):]) for line in log if line.startswith(label)]
         assert len(streams) == int(success)
@@ -185,7 +192,6 @@ def restricted_stream_results(directory, visitor, success):
 
 
 def restricted_result(directory, case, visitor, trial, stats):
-    assert "MIO155 MQTT_INITIALS 1" in (directory / "setup.log").read_text()
     success = not case.endswith("blocked")
     ends, elapsed = restricted_stream_results(directory, visitor, success)
     if success:

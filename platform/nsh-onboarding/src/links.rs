@@ -33,9 +33,8 @@ use miopunch_native_probe::{
         MemberPing, MemberPingStage,
     },
 };
-use nsh_base::{button, theme};
 use nsh_core::{
-    element::{AnyElement, each, when},
+    element::{AnyElement, dynamic, each, when},
     prelude::*,
 };
 #[cfg(feature = "host-runtime")]
@@ -50,6 +49,7 @@ use crate::{
     Ui, control,
     diagnostics::{DiagnosticError, LinkDiagnostic, PeerDiagnostic, sanitize_diagnostic_text},
     node, peer_label,
+    ui_kit::{self, ButtonVariant, Tone},
 };
 
 #[derive(Clone, Default, PartialEq)]
@@ -926,14 +926,13 @@ impl Panel {
             .child(each(
                 peer_keys,
                 |key| (format!("{:?}", key.0), key.1),
-                move |key, _| self.row(ui, key),
+                move |key, _| self.row(ui, key.get_untracked()),
             ))
             .into_element()
     }
 
-    fn row(self, ui: Ui, key: ReadSignal<(NetworkAnchor, EndpointId)>) -> AnyElement {
-        // `each` keys this row by `(network, peer)`, which stay fixed for these controls.
-        let (network, peer) = key.get_untracked();
+    fn row(self, ui: Ui, (network, peer): (NetworkAnchor, EndpointId)) -> AnyElement {
+        let palette = ui_kit::palette(false);
         let peer_id = peer.to_string();
         let has_session = computed(move || {
             ui.state.with(|state| {
@@ -989,41 +988,17 @@ impl Panel {
             .flex_row()
             .flex_wrap()
             .gap_2()
-            .child(when(
-                move || has_session.get(),
-                move || {
-                    control(
-                        move || {
-                            if expanded.get() {
-                                "收起路径"
-                            } else {
-                                "展开路径"
-                            }
-                        },
-                        move || {
-                            let current = self.expanded.get_untracked() == Some((network, peer));
-                            self.expanded
-                                .set(if current { None } else { Some((network, peer)) });
-                        },
-                    )
-                },
-            ))
-            .child(control(
+            .child(ui_kit::reactive_action_button(
                 move || if running.get() { "停止 Ping" } else { "Ping" },
+                ButtonVariant::Secondary,
                 move || {
-                    let active = ui.state.with_untracked(|state| {
-                        state
-                            .links
-                            .pings
-                            .get(&peer)
-                            .is_some_and(|ping| ping.active_run.is_some())
-                    });
-                    if active {
+                    if running.get_untracked() {
                         ui.send(node::Action::StopPing(network, peer));
                     } else {
                         ui.send(node::Action::StartPing(network, peer));
                     }
                 },
+                palette,
             ));
 
         let actions = [
@@ -1035,32 +1010,41 @@ impl Panel {
         .into_iter()
         .fold(actions, |actions, mode| {
             actions.child(
-                button()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .bg(move || theme().secondary)
-                    .active(|style| style.opacity(0.75))
-                    .disabled(move || probing.get())
-                    .disabled_style(|style| style.opacity(0.5))
-                    .on_press(move || ui.send(node::Action::StartThroughput(network, peer, mode)))
-                    .child(text(throughput_label(mode)).text_color(move || theme().foreground)),
+                ui_kit::action_button(
+                    throughput_label(mode), ButtonVariant::Secondary, true,
+                    move || ui.send(node::Action::StartThroughput(network, peer, mode)),
+                    palette,
+                )
+                .disabled(move || probing.get()),
             )
         })
         .child(when(
             move || probing.get(),
+            move || ui_kit::action_button("停止测速", ButtonVariant::Danger, true,
+                move || ui.send(node::Action::StopThroughput(network, peer)), palette),
+        ))
+        .child(when(
+            move || has_session.get(),
             move || {
-                control("停止测速", move || {
-                    ui.send(node::Action::StopThroughput(network, peer))
-                })
+                ui_kit::reactive_action_button(
+                    move || if expanded.get() { "收起路径" } else { "展开路径" },
+                    ButtonVariant::Soft,
+                    move || {
+                        let current = self.expanded.get_untracked() == Some((network, peer));
+                        self.expanded.set(if current { None } else { Some((network, peer)) });
+                    }, palette,
+                )
             },
         ));
 
-        view()
-            .gap_2()
+        ui_kit::card(palette)
             .child(text(move || {
                 ui.state.with(|state| peer_label(&state.devices, &peer_id))
             }))
+            .child(dynamic(move || ui_kit::badge(
+                if has_session.get() { "会话已建立" } else { "当前无连接" },
+                if has_session.get() { Tone::Green } else { Tone::Neutral }, palette,
+            )))
             .child(text(move || {
                 ui.state
                     .with(|state| peer_session_summary(state, network, peer))
@@ -1088,6 +1072,21 @@ impl Panel {
             ))
             .into_element()
     }
+}
+
+/// Render one peer's live link and probe controls, selected by full node ID.
+/// The caller should keep this element mounted while its detail view is open.
+pub fn peer_links_view(ui: Ui, peer_id: String) -> AnyElement {
+    let panel = Panel::new();
+    let keys = computed(move || ui.state.with(|state| {
+        state.links.current.as_ref().map(|links| {
+            links.peers.iter().filter(|row| row.peer.to_string() == peer_id)
+                .map(|row| (links.network, row.peer)).collect::<Vec<_>>()
+        }).unwrap_or_default()
+    }));
+    view().gap_3().child(each(keys, |key| (format!("{:?}", key.0), key.1),
+        move |key, _| panel.row(ui, key.get_untracked())))
+        .into_element()
 }
 
 fn peer_session_summary(

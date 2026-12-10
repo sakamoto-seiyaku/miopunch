@@ -576,12 +576,11 @@ async fn locally_closed_paths_are_absent_from_new_public_snapshots_before_abando
 }
 
 #[tokio::test]
-async fn mqtt_bootstrap_can_release_only_the_original_connection_over_an_allowed_relay() {
+async fn member_signaling_can_release_only_the_original_connection_over_an_allowed_relay() {
     use miopunch_native_probe::{
         admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
         manual_admission::ManualExchange,
     };
-    let broker = crate::common::mqtt_broker::Broker::new().await;
     let mut server_config = iroh_relay::server::ServerConfig::default();
     server_config.relay = Some(iroh_relay::server::RelayConfig::new((
         Ipv4Addr::LOCALHOST,
@@ -620,6 +619,11 @@ async fn mqtt_bootstrap_can_release_only_the_original_connection_over_an_allowed
         .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
         .await
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(a.endpoint().online(), b.endpoint().online());
+    })
+    .await
+    .expect("both admission endpoints must register at the allowed relay");
     for approved in [false, true] {
         let (out, incoming) =
             tokio::join!(b.connect_control(a.addr(), ADMISSION_REQUEST_ALPN), async {
@@ -659,50 +663,89 @@ async fn mqtt_bootstrap_can_release_only_the_original_connection_over_an_allowed
     b.close().await;
     const BUSINESS: &[u8] = miopunch_native_probe::connection_coordinator::MEMBER_ALPN;
     for node in [&admin, &member] {
-        let mut config = node.resource_configuration().unwrap();
-        config.replacement.as_mut().unwrap().push(Resource {
-            url: format!("mqtt://{}/", broker.address),
-            uses: BTreeSet::from([ResourceUse::Signaling]),
-            limitation: "test signaling".into(),
-        });
-        node.save_resource_configuration(&config).unwrap();
         node.admission_gate()
             .register_protocol(BUSINESS, ProtocolScope::Member);
     }
-    let a = admin
-        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
-        .await
-        .unwrap();
-    let b = member
-        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
-        .await
-        .unwrap();
+    use iroh::endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks};
+    use std::sync::{Arc, OnceLock};
+
+    #[derive(Debug, Clone)]
+    struct BeforeDelivery(Arc<OnceLock<usize>>);
+
+    impl EndpointHooks for BeforeDelivery {
+        async fn after_handshake(&self, connection: &Connection) -> AfterHandshakeOutcome {
+            self.0
+                .set(connection.stable_id())
+                .expect("one admitted original");
+            AfterHandshakeOutcome::Accept
+        }
+    }
+
+    let signaling = crate::common::MemberSignalingFixture::new().await;
+    let originals: [Arc<OnceLock<usize>>; 2] = Default::default();
+    let bind = |side: usize| {
+        Endpoint::builder(presets::Minimal)
+            .hooks(BeforeDelivery(originals[side].clone()))
+            .add_custom_transport(signaling.transports[side].clone())
+    };
+    let (a, b) = tokio::join!(
+        admin.bind_configured_endpoint_with(bind(1)),
+        member.bind_configured_endpoint_with(bind(0)),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(a.endpoint().online(), b.endpoint().online());
+    })
+    .await
+    .expect("both member endpoints must register at the allowed relay");
     a.endpoint().set_alpns(vec![BUSINESS.to_vec()]);
-    let mqtt = a
-        .endpoint()
-        .custom_addrs()
-        .into_iter()
-        .find(|address| address.id() == miopunch_native_probe::mqtt_transport::TRANSPORT_ID)
-        .unwrap();
-    let target =
-        iroh::EndpointAddr::new(a.endpoint().id()).with_addrs([iroh::TransportAddr::Custom(mqtt)]);
+    let leases = signaling.attach().await;
+    let signaling_route = iroh::TransportAddr::Custom(signaling.transports[1].address().unwrap());
+    let target = iroh::EndpointAddr::new(a.endpoint().id()).with_addrs([signaling_route.clone()]);
     let result = tokio::time::timeout(Duration::from_secs(15), async {
-        let (out, incoming) = tokio::join!(b.endpoint().connect(target, BUSINESS), async { a.endpoint().accept().await.unwrap().await });
-        let out = out.unwrap(); let incoming = incoming.unwrap();
-        assert!(out.paths().iter().any(|p| p.is_relay()));
-        assert!(out.paths().iter().all(|p| !matches!(p.remote_addr(), iroh::TransportAddr::Custom(address) if address.id() == miopunch_native_probe::mqtt_transport::TRANSPORT_ID)));
-        let id = out.stable_id();
-        let sender = async { let (mut send, mut recv) = out.open_bi().await.unwrap(); send.write_all(b"public path").await.unwrap(); send.finish().unwrap(); assert_eq!(recv.read_to_end(64).await.unwrap(), b"ACK"); };
-        let receiver = async { let (mut send, mut recv) = incoming.accept_bi().await.unwrap(); assert_eq!(recv.read_to_end(64).await.unwrap(), b"public path"); send.write_all(b"ACK").await.unwrap(); send.finish().unwrap(); };
+        let options = iroh::endpoint::ConnectOptions::new().with_bootstrap_route(signaling_route);
+        let outgoing = async {
+            b.endpoint()
+                .connect_with_opts(target, BUSINESS, options)
+                .await
+                .unwrap()
+                .await
+        };
+        let (out, incoming) = tokio::join!(outgoing, async {
+            a.endpoint().accept().await.unwrap().await
+        });
+        let out = out.unwrap();
+        let incoming = incoming.unwrap();
+        assert!(out.paths().iter().any(|path| path.is_selected()));
+        assert!(
+            out.paths()
+                .iter()
+                .all(|path| path.remote_addr() == &iroh::TransportAddr::Relay(relay_url.clone()))
+        );
+        assert_eq!(originals[0].get().copied(), Some(out.stable_id()));
+        assert_eq!(originals[1].get().copied(), Some(incoming.stable_id()));
+        let sender = async {
+            let (mut send, mut recv) = out.open_bi().await.unwrap();
+            send.write_all(b"public path").await.unwrap();
+            send.finish().unwrap();
+            assert_eq!(recv.read_to_end(64).await.unwrap(), b"ACK");
+        };
+        let receiver = async {
+            let (mut send, mut recv) = incoming.accept_bi().await.unwrap();
+            assert_eq!(recv.read_to_end(64).await.unwrap(), b"public path");
+            send.write_all(b"ACK").await.unwrap();
+            send.finish().unwrap();
+        };
         tokio::join!(sender, receiver);
-        assert_eq!(out.stable_id(), id);
-        out.close(0u32.into(), b"done"); incoming.close(0u32.into(), b"done");
-    }).await;
+        out.close(0u32.into(), b"done");
+        incoming.close(0u32.into(), b"done");
+    })
+    .await;
     a.close().await;
     b.close().await;
     admin.close().await;
     member.close().await;
-    broker.close().await;
+    signaling.close(leases).await;
     relay.shutdown().await.unwrap();
-    result.expect("bounded MQTT-to-relay data release");
+    result.expect("bounded member-signaling-to-relay data release");
 }

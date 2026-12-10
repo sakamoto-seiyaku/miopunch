@@ -1,14 +1,15 @@
 #[cfg(any(test, feature = "host-runtime"))]
 use crate::diagnostics;
 use crate::{
-    Ui, control,
-    diagnostics::{
-        DiagnosticError, ServiceDiagnostic, ServiceSlot, sanitize_diagnostic_text,
-    },
+    Ui,
+    diagnostics::{DiagnosticError, ServiceDiagnostic, ServiceSlot, sanitize_diagnostic_text},
     node::Action,
     peer_label,
+    ui_icons::{UiIcon, icon_view},
+    ui_kit::{Tone, UiPalette, badge, card, inline_note, section_header, surface_box},
 };
 use miocube_types::clipboard::{ClipboardStatus, Format};
+use nsh_base::button;
 use nsh_core::prelude::*;
 
 #[derive(Clone, PartialEq)]
@@ -172,6 +173,7 @@ impl Panel {
 }
 
 pub(crate) fn panel(ui: Ui) -> AnyElement {
+    let p = UiPalette::light();
     let available = computed(move || {
         ui.state.with(|state| {
             state
@@ -188,179 +190,292 @@ pub(crate) fn panel(ui: Ui) -> AnyElement {
                 .is_some_and(|panel| panel.status.enabled)
         })
     });
-    let has_error = computed(move || {
+    let show_controls = computed(move || available.get() || enabled.get());
+    let unavailable = computed(move || {
         ui.state.with(|state| {
             state
                 .clipboard
                 .as_ref()
-                .and_then(|panel| panel.last_error.as_ref())
-                .is_some()
-        })
-    });
-    let peer_ids = computed(move || {
-        ui.state.with(|state| {
-            state
-                .clipboard
-                .as_ref()
-                .map(|panel| {
-                    panel
-                        .peers
-                        .iter()
-                        .map(|(peer, _)| peer.clone())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
+                .map_or("剪贴板状态暂不可用。", Panel::unavailable_label)
         })
     });
 
     view()
-        .gap_3()
+        .gap(px(14.0))
+        .child(
+            card(p)
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(icon_view(UiIcon::Clipboard, 22.0, p.accent))
+                                .child(
+                                    view()
+                                        .gap_1()
+                                        .child(
+                                            text("通用剪贴板")
+                                                .text_size(px(14.5))
+                                                .font_weight(FontWeight::SEMIBOLD),
+                                        )
+                                        .child(when(show_controls, move || {
+                                            text(move || {
+                                                if enabled.get() {
+                                                    "剪贴板已开启"
+                                                } else {
+                                                    "剪贴板已关闭"
+                                                }
+                                            })
+                                            .text_color(p.text_2)
+                                        })),
+                                ),
+                        )
+                        .child(when(show_controls, move || relay_switch(ui, enabled, p))),
+                )
+                .child(when(
+                    move || !available.get(),
+                    move || dynamic(move || inline_note(unavailable.get(), Tone::Amber, p)),
+                ))
+                .child(when(show_controls, move || relay_summary(ui, p))),
+        )
+        .child(when(show_controls, move || participants(ui, p)))
+        .into_element()
+}
+
+fn relay_switch(ui: Ui, enabled: Memo<bool>, p: UiPalette) -> nsh_base::ButtonElement {
+    let label = move || {
+        if enabled.get() {
+            "关闭剪贴板接力"
+        } else {
+            "开启剪贴板接力"
+        }
+    };
+    button()
+        .accessibility_label(move || Some(SharedString::from(label())))
+        .selected(enabled)
+        .on_press(move || ui.send(Action::ClipboardEnabled(!enabled.get_untracked())))
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .h(px(34.0))
+        .px(px(11.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(p.border_strong)
+        .bg(p.bg_card)
+        .text_color(p.text_1)
+        .font_weight(FontWeight::MEDIUM)
+        .hover(|style| style.bg(p.bg_hover))
+        .active(|style| style.opacity(0.85))
+        .focus_visible(|style| style.outline(px(2.0)).outline_color(p.accent))
+        .child(
+            view()
+                .relative()
+                .w(px(36.0))
+                .h(px(20.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(move || {
+                    if enabled.get() {
+                        p.accent
+                    } else {
+                        p.dot_offline
+                    }
+                })
+                .accessible(false)
+                .child(
+                    view()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(move || px(if enabled.get() { 18.0 } else { 2.0 }))
+                        .size(px(16.0))
+                        .rounded_full()
+                        .bg(p.on_accent)
+                        .accessible(false),
+                ),
+        )
+        .child(text(label))
+}
+
+fn relay_summary(ui: Ui, p: UiPalette) -> View {
+    let error = computed(move || {
+        ui.state.with(|state| {
+            let error = state.clipboard.as_ref()?.last_error.as_ref()?;
+            Some(format!(
+                "最近错误：{}",
+                sanitize_diagnostic_text(&error.text)
+            ))
+        })
+    });
+    view()
+        .gap_2()
+        .child(
+            surface_box(p)
+                .child(text(move || {
+                    ui.state.with(|state| {
+                        state.clipboard.as_ref().map_or_else(String::new, |panel| {
+                            format!("当前格式：{}", panel.current_formats())
+                        })
+                    })
+                }))
+                .child(text(move || {
+                    ui.state.with(|state| {
+                        let Some(panel) = &state.clipboard else {
+                            return String::new();
+                        };
+                        format!(
+                            "公告 {} · 接收 {} · 安装 {} · 供数 {} · 正文 {} · 呈现 {} · 失败 {}",
+                            panel.status.announced,
+                            panel.status.received,
+                            panel.status.installed,
+                            panel.status.served,
+                            format_bytes(panel.status.body_bytes),
+                            panel.status.rendered,
+                            panel.status.failed,
+                        )
+                    })
+                }))
+                .child(
+                    text(move || {
+                        ui.state.with(|state| {
+                            let Some(panel) = &state.clipboard else {
+                                return String::new();
+                            };
+                            if panel.status.enabled
+                                && (panel.status.paste_active
+                                    || panel.status.paste_rate_bytes_per_sec > 0)
+                            {
+                                format!(
+                                    "粘贴速率：{}（进行中）",
+                                    format_paste_rate(panel.status.paste_rate_bytes_per_sec)
+                                )
+                            } else {
+                                format!("粘贴速率：{}", format_paste_rate(0))
+                            }
+                        })
+                    })
+                    .text_color(p.text_2),
+                ),
+        )
+        .child(dynamic(move || {
+            error
+                .get()
+                .map(|message| inline_note(message, Tone::Red, p))
+        }))
+}
+
+fn participants(ui: Ui, p: UiPalette) -> View {
+    let peer_ids = computed(move || {
+        ui.state.with(|state| {
+            state.clipboard.as_ref().map_or_else(Vec::new, |panel| {
+                panel
+                    .peers
+                    .iter()
+                    .map(|(peer, _)| peer.clone())
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    let authorized = computed(move || {
+        ui.state.with(|state| {
+            state.clipboard.as_ref().map_or(0, |panel| {
+                panel.peers.iter().filter(|(_, allowed)| *allowed).count()
+            })
+        })
+    });
+
+    card(p)
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(section_header("参与设备", None, p))
+                .child(dynamic(move || {
+                    let count = authorized.get();
+                    badge(
+                        format!("已授权 {count} 台对端"),
+                        if count > 0 { Tone::Blue } else { Tone::Neutral },
+                        p,
+                    )
+                })),
+        )
+        .child(
+            surface_box(p)
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(icon_view(UiIcon::Desktop, 16.0, p.text_2))
+                .child(text("本机剪贴板")),
+        )
         .child(when(
-            move || !available.get(),
-            move || {
-                text(move || {
-                    ui.state.with(|state| match &state.clipboard {
-                        None => "剪贴板状态暂不可用。",
-                        Some(panel) => panel.unavailable_label(),
+            move || peer_ids.with(Vec::is_empty),
+            move || text("没有可配置的对端设备。").text_color(p.text_2),
+        ))
+        .child(each(peer_ids, String::clone, move |peer, _| {
+            let allowed = computed(move || {
+                peer.with(|id| {
+                    ui.state.with(|state| {
+                        state
+                            .clipboard
+                            .as_ref()
+                            .is_some_and(|panel| panel.peer_allowed(id))
                     })
                 })
-                .into_element()
-            },
-        ))
-        .child(when(
-            move || available.get() || enabled.get(),
-            move || {
-                view()
-                    .gap_3()
-                    .child(text(move || {
-                        if enabled.get() {
-                            "剪贴板已开启"
-                        } else {
-                            "剪贴板已关闭"
-                        }
-                    }))
-                    .child(control(
-                        move || {
-                            if enabled.get() {
-                                "关闭剪贴板接力"
-                            } else {
-                                "开启剪贴板接力"
-                            }
-                        },
-                        move || {
-                            let current = ui.state.with_untracked(|state| {
-                                state
-                                    .clipboard
-                                    .as_ref()
-                                    .is_some_and(|panel| panel.status.enabled)
-                            });
-                            ui.send(Action::ClipboardEnabled(!current));
-                        },
-                    ))
-                    .child(
-                        view()
-                            .gap_2()
-                            .child(text(move || {
-                                ui.state.with(|state| {
-                                    let Some(panel) = &state.clipboard else {
-                                        return String::new();
-                                    };
-                                    format!("当前格式：{}", panel.current_formats())
-                                })
-                            }))
-                            .child(text(move || {
-                                ui.state.with(|state| {
-                                    let Some(panel) = &state.clipboard else {
-                                        return String::new();
-                                    };
-                                    format!(
-                                        "公告 {} · 接收 {} · 安装 {} · 供数 {} · 正文 {} · 呈现 {} · 失败 {}",
-                                        panel.status.announced,
-                                        panel.status.received,
-                                        panel.status.installed,
-                                        panel.status.served,
-                                        format_bytes(panel.status.body_bytes),
-                                        panel.status.rendered,
-                                        panel.status.failed,
-                                    )
-                                })
-                            }))
-                            .child(text(move || {
-                                ui.state.with(|state| {
-                                    let Some(panel) = &state.clipboard else {
-                                        return String::new();
-                                    };
-                                    if panel.status.enabled
-                                        && (panel.status.paste_active
-                                            || panel.status.paste_rate_bytes_per_sec > 0)
-                                    {
-                                        format!(
-                                            "粘贴速率：{}（进行中）",
-                                            format_paste_rate(
-                                                panel.status.paste_rate_bytes_per_sec
-                                            )
-                                        )
-                                    } else {
-                                        format!("粘贴速率：{}", format_paste_rate(0))
-                                    }
-                                })
-                            })),
-                    )
-                    .child(when(
-                        move || has_error.get(),
-                        move || {
-                            text(move || {
-                                ui.state.with(|state| {
-                                    state
-                                        .clipboard
-                                        .as_ref()
-                                        .and_then(|panel| panel.last_error.as_ref())
-                                        .map(|error| {
-                                            format!(
-                                                "最近错误：{}",
-                                                sanitize_diagnostic_text(&error.text)
-                                            )
-                                        })
-                                        .unwrap_or_default()
-                                })
-                            })
-                            .into_element()
-                        },
-                    ))
-                    .child(each(
-                        peer_ids,
-                        |peer| peer.clone(),
-                        move |peer, _| {
-                            control(
-                                move || {
-                                    let peer_id = peer.get();
-                                    ui.state.with(|state| {
-                                        let allowed = state
-                                            .clipboard
-                                            .as_ref()
-                                            .is_some_and(|panel| panel.peer_allowed(&peer_id));
-                                        format!(
-                                            "{} {}",
-                                            if allowed { "禁止" } else { "允许" },
-                                            peer_label(&state.devices, &peer_id)
-                                        )
-                                    })
-                                },
-                                move || {
-                                    let peer_id = peer.get_untracked();
-                                    let allowed = ui.state.with_untracked(|state| {
-                                        state
-                                            .clipboard
-                                            .as_ref()
-                                            .is_some_and(|panel| panel.peer_allowed(&peer_id))
-                                    });
-                                    ui.send(Action::ClipboardAccess(peer_id, !allowed));
-                                },
-                            )
-                        },
-                    ))
-                    .into_element()
-            },
-        ))
-        .into_element()
+            });
+            let label = computed(move || {
+                let name = peer.with(|id| ui.state.with(|state| peer_label(&state.devices, id)));
+                let verb = if allowed.get() { "禁止" } else { "允许" };
+                SharedString::from(format!("{verb} {name}"))
+            });
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .pb_2()
+                .border_b_1()
+                .border_b_color(p.border)
+                .child(dynamic(move || {
+                    if allowed.get() {
+                        badge("已允许", Tone::Green, p)
+                    } else {
+                        badge("未授权", Tone::Neutral, p)
+                    }
+                }))
+                .child(
+                    button()
+                        .accessibility_label(move || Some(label.get()))
+                        .on_press(move || {
+                            ui.send(Action::ClipboardAccess(
+                                peer.get_untracked(),
+                                !allowed.get_untracked(),
+                            ));
+                        })
+                        .min_h(px(29.0))
+                        .px(px(11.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .bg(p.bg_card)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_1)
+                        .hover(|style| style.bg(p.bg_hover))
+                        .active(|style| style.opacity(0.85))
+                        .focus_visible(|style| style.outline(px(2.0)).outline_color(p.accent))
+                        .child(text(move || label.get())),
+                )
+        }))
 }

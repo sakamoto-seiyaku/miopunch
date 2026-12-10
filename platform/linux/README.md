@@ -1,60 +1,32 @@
-# Linux headless host
+# Linux daemon and CLI
 
-`miopunch-client serve DATA_DIR CONTROL_SOCKET` opens an existing native node
-without a window or stdin dependency. See the [product host lifecycle](../../docs/specs/client/hosts.md). It uses the same `ClientHost` and public
-commands as the installed hosts. A closed control connection leaves the node
-running. `stop`, node replacement, SIGTERM and SIGINT close the SDK before the
-service exits.
-
-Create or join the node with the existing `miopunch-client` JSON-lines entry
-first, including the explicit recovery-card save/acknowledgement for a new
-network. Stop that CLI before starting the service. CLI, headless and installed
-hosts share a canonical directory lease, including symlink aliases. This is
-cooperative local ownership, not protection against copying an identity to
-another directory or device.
-
-The [user service template](miopunch-headless.service) expects the verified
-executable at `~/.local/bin/miopunch-client` and node state at
-`~/.local/share/miopunch/node`. Install the template into
-`~/.config/systemd/user/miopunch-headless.service`, then use:
+The `miocube` binary in `crates/miocube-cli` runs a node without a desktop and
+provides local management commands. Build it from the repository root using the
+shared cache script (which runs `cargo build -p miocube-cli`):
 
 ```sh
-systemctl --user daemon-reload
-systemctl --user enable --now miopunch-headless.service
-systemctl --user status miopunch-headless.service
+python3 scripts/cargo_cache.py run -- build -p miocube-cli
 ```
 
-The unit follows the user manager's lifecycle. For a dedicated always-on
-deployment, configure that manager's startup according to the machine's service
-policy. The application does not change system login or linger settings.
+Start the daemon in one terminal, then use the CLI in another:
 
-The control socket is `%t/miopunch/control.sock`, owned by the same user, mode
-0600, inside a 0700 runtime directory. Each connection accepts one newline-ended
-JSON request, at most 65,536 bytes. Malformed/oversized requests fail; ordinary
-commands have 16 execution slots, while stop has independent execution capacity.
-There are at most 32 accepted control connections and a five-second framing
-timeout. Up to 31 ordinary requests may run or wait for execution. Additional
-ordinary requests receive `host_busy`, leaving capacity for stop or node
-replacement. The local channel is a trusted application-management interface.
-
-For example, query the actual node:
-
-```python
-import json, os, socket
-
-with socket.socket(socket.AF_UNIX) as control:
-    control.connect(f"/run/user/{os.getuid()}/miopunch/control.sock")
-    control.sendall(b'{"id":1,"op":"status"}\n')
-    print(json.loads(control.makefile("rb").readline()))
+```sh
+./target/debug/miocube daemon
 ```
 
-Use `{"id":2,"op":"stop"}` or `systemctl --user stop miopunch-headless`
-for a normal shutdown. A successful stop reply follows actual SDK close. The
-host removes only its own socket inode. It refuses an existing socket path;
-systemd owns runtime-directory cleanup. A manually launched crashed instance's
-stale socket requires checking that its owner has exited before removing it.
-Never delete the sibling `.host-lock` file to bypass an active owner.
+```sh
+./target/debug/miocube status
+# Create a network, or join one with an invitation:
+./target/debug/miocube init
+./target/debug/miocube join "INVITATION"
+```
 
-The [October 29 headless-host qualification](../../docs/evidence/platform-host-2026-10-29/headless-qualification.json)
-covers duplicate-owner rejection, persistence, shutdown and a transient user
-service. A real login trigger requires its own test.
+Run `./target/debug/miocube --help` for the available commands. The daemon runs
+in the foreground; stop it with Ctrl+C. The CLI connects to its local socket.
+
+For systemd deployments, the [system service](../../packaging/systemd/miocube.service)
+expects the binary at `/usr/local/bin/miocube` and uses `/var/lib/miocube` for
+state and `/run/miocube/localapi.sock` for the socket. The
+[user service](../../packaging/systemd/miocube-user.service) instead expects the
+binary at `~/.local/bin/miocube`. See the
+[product host lifecycle](../../docs/specs/client/hosts.md) for host behavior.

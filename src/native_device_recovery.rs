@@ -26,7 +26,6 @@ impl NativeClient {
         bind: Ipv4Addr,
         configuration: ResourceConfig,
     ) -> Result<Self, ClientError> {
-        configuration.validate_contact_facilities()?;
         let (seed, genesis) = card.credential();
         let credential = GenesisCredential::from_saved(seed, genesis);
         let node = NativeNetwork::recover(path, &credential, contact).await?;

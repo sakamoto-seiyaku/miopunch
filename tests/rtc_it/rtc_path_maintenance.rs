@@ -2,11 +2,12 @@
 #[path = "path_maintenance_fixture.rs"]
 mod maintenance_fixture;
 
+use crate::member_signaling_fixture::{ForwardingMember, admit_forwarder, bind_outer};
 use iroh::{
-    EndpointAddr,
+    Endpoint, EndpointAddr, TransportAddr,
     endpoint::{ConnectOptions, Connection, RecvStream, SendStream},
 };
-use maintenance_fixture::{Pair, REPAIR_MESSAGE, connect_control, tcp_target};
+use maintenance_fixture::{BUSINESS, Pair, REPAIR_MESSAGE, connect_control};
 use miocube_core::{
     connection_coordinator::{
         ACTIVE_DEFERRED_CODE, ACTIVE_IMPROVEMENT_ALPN, AttemptRole, Platform, RtcRole,
@@ -16,10 +17,58 @@ use miocube_core::{
     connection_recovery_core::{self as recovery, RepairRequest},
 };
 use miopunch_native_probe::{
-    connection_recovery::CONNECTION_RECOVERY_ALPN, native_network::NativeNetwork,
-    resources::ResourceEndpoint,
+    connection_recovery::CONNECTION_RECOVERY_ALPN, member_transport::TRANSPORT_ID,
+    native_network::NativeNetwork, resources::ResourceEndpoint,
 };
-use std::{sync::Arc, task::Poll, time::Duration};
+use std::{net::Ipv4Addr, sync::Arc, task::Poll, time::Duration};
+
+async fn install_signaling_control(pair: &mut Pair) -> ForwardingMember {
+    let dir = pair._dir.path();
+    let hub = admit_forwarder(&mut pair.admin, &mut pair.joining, &dir.join("forwarder")).await;
+    let mut forwarding = ForwardingMember::new(hub).await;
+    let builder = || {
+        Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+    };
+    let server_carrier = forwarding.carrier(&pair.admin);
+    let client_carrier = forwarding.carrier(&pair.joining);
+    let server = pair
+        .admin
+        .bind_configured_endpoint_with(builder().add_custom_transport(server_carrier.clone()))
+        .await
+        .unwrap();
+    let client = pair
+        .joining
+        .bind_configured_endpoint_with(builder().add_custom_transport(client_carrier.clone()))
+        .await
+        .unwrap();
+    server.endpoint().set_alpns(vec![BUSINESS.to_vec()]);
+    let server_outer = bind_outer(&pair.admin, &dir.join("admin")).await;
+    let client_outer = bind_outer(&pair.joining, &dir.join("joining")).await;
+    forwarding
+        .attach_endpoint(server_outer, &server_carrier)
+        .await;
+    forwarding
+        .attach_endpoint(client_outer, &client_carrier)
+        .await;
+    std::mem::replace(&mut pair.server, server).close().await;
+    std::mem::replace(&mut pair.client, client).close().await;
+    forwarding
+}
+
+fn signaling_target(endpoint: &ResourceEndpoint) -> EndpointAddr {
+    // Preserve TCP on the original business session. Separate restricted
+    // controls must not compete with it for a second TCP circuit.
+    let remote = endpoint
+        .endpoint()
+        .custom_addrs()
+        .into_iter()
+        .find(|addr| addr.id() == TRANSPORT_ID)
+        .expect("admitted signaling route");
+    EndpointAddr::new(endpoint.endpoint().id()).with_addrs([TransportAddr::Custom(remote)])
+}
 
 struct BusinessStream {
     send: SendStream,
@@ -89,7 +138,11 @@ async fn assert_active_control_deferred(
         let options = ConnectOptions::new().with_caller_deadline(deadline);
         let control = requester
             .endpoint()
-            .connect_control_with_opts(tcp_target(responder), ACTIVE_IMPROVEMENT_ALPN, options)
+            .connect_control_with_opts(
+                signaling_target(responder),
+                ACTIVE_IMPROVEMENT_ALPN,
+                options,
+            )
             .await
             .unwrap()
             .await
@@ -134,6 +187,7 @@ async fn assert_active_control_deferred(
 #[tokio::test]
 async fn legacy_requester_defers_reverse_active_control_on_the_original_session() {
     let mut pair = Pair::new(true).await;
+    let forwarding = install_signaling_control(&mut pair).await;
     let (client, server) = pair.business().await;
     let Pair {
         _dir,
@@ -149,7 +203,7 @@ async fn legacy_requester_defers_reverse_active_control_on_the_original_session(
     server_endpoint
         .endpoint()
         .set_alpns(vec![CONNECTION_RECOVERY_ALPN.to_vec()]);
-    let target = tcp_target(&server_endpoint);
+    let target = signaling_target(&server_endpoint);
     let deadline = n0_future::time::Instant::now() + Duration::from_secs(8);
     let ids = (client.stable_id(), server.stable_id());
     async fn settled_paths(
@@ -269,12 +323,14 @@ async fn legacy_requester_defers_reverse_active_control_on_the_original_session(
     drop(stream);
     Arc::into_inner(client_endpoint).unwrap().close().await;
     server_endpoint.close().await;
+    forwarding.close().await;
     tokio::join!(admin.close(), joining.close());
 }
 
 #[tokio::test]
 async fn legacy_responder_defers_active_control_on_either_original_side() {
     let mut pair = Pair::new(true).await;
+    let forwarding = install_signaling_control(&mut pair).await;
     let (client, server) = pair.business().await;
     let Pair {
         _dir,
@@ -324,7 +380,7 @@ async fn legacy_responder_defers_active_control_on_either_original_side() {
         let (out, incoming) = connect_control(
             requester,
             responder,
-            tcp_target(responder),
+            signaling_target(responder),
             CONNECTION_RECOVERY_ALPN,
         )
         .await;
@@ -371,5 +427,6 @@ async fn legacy_responder_defers_active_control_on_either_original_side() {
     server.close(0u32.into(), b"legacy contention fixture ended");
     Arc::into_inner(client_endpoint).unwrap().close().await;
     Arc::into_inner(server_endpoint).unwrap().close().await;
+    forwarding.close().await;
     tokio::join!(admin.close(), joining.close());
 }

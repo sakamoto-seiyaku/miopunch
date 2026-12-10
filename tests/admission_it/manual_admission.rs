@@ -6,7 +6,7 @@ use super::bind_local_endpoint;
 use iroh::endpoint::RestrictedEndpoint;
 use native_connections::{receive_field, send_field};
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +17,6 @@ use miopunch_native_probe::management_auth::ManagementExtension;
 use miopunch_native_probe::manual_admission::{
     AdmissionStage, ManualAdmissionError, ManualExchange,
 };
-use miopunch_native_probe::mqtt_transport::{MqttTransport, Traffic};
 use miopunch_native_probe::native_network::NativeNetwork;
 use p2panda_auth::Access;
 use p2panda_auth::GroupsExtensionArgs;
@@ -584,48 +583,15 @@ async fn forged_claimed_applicant_cannot_enter_the_approval_queue() {
     admin.close().await;
 }
 
-async fn mqtt_endpoint(
-    node: &NativeNetwork,
-    broker: SocketAddr,
-) -> (RestrictedEndpoint, Arc<MqttTransport>) {
-    use miopunch_native_probe::resources::{Resource, ResourceUse};
-    let mut resources = crate::common::local_custom_resource_config(vec![], true);
-    resources
-        .import_trusted_replacement(vec![Resource {
-            url: format!("mqtt://{broker}/"),
-            uses: std::collections::BTreeSet::from([ResourceUse::Signaling]),
-            limitation: "explicitly permitted owned test broker; control only".into(),
-        }])
-        .unwrap();
-    node.save_resource_configuration(&resources).unwrap();
-    let carrier = Arc::new(MqttTransport::new(broker, Arc::new(Traffic::default())));
-    let endpoint = node
-        .bind_endpoint_with(
-            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-                .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
-                .alpns(vec![ADMISSION_REQUEST_ALPN.to_vec()])
-                .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-                .unwrap()
-                .clear_relay_transports()
-                .add_custom_transport(carrier.clone()),
-        )
-        .await
-        .unwrap();
-    carrier.wait_ready().await.unwrap();
-    (endpoint, carrier)
-}
-
-async fn mqtt_connect(
+async fn relay_control_pair(
     client: &RestrictedEndpoint,
     server: &RestrictedEndpoint,
-    carrier: &MqttTransport,
+    relay: &iroh::RelayUrl,
 ) -> (
     Arc<iroh::endpoint::ControlConnection>,
     Arc<iroh::endpoint::ControlConnection>,
 ) {
-    let target = EndpointAddr::new(server.id()).with_addrs([iroh_base::TransportAddr::Custom(
-        MqttTransport::address(&carrier.route().unwrap()).unwrap(),
-    )]);
+    let target = EndpointAddr::new(server.id()).with_relay_url(relay.clone());
     tokio::time::timeout(Duration::from_secs(12), async {
         let (client, server) = tokio::join!(
             client.connect_control(target, ADMISSION_REQUEST_ALPN),
@@ -642,117 +608,84 @@ async fn mqtt_connect(
         (Arc::new(client.unwrap()), Arc::new(server.unwrap()))
     })
     .await
-    .unwrap()
+    .expect("bounded control over the owned relay")
 }
 
-struct MqttObserver {
-    address: SocketAddr,
-    packets: Arc<Mutex<Vec<Vec<u8>>>>,
-    broker: Option<crate::common::mqtt_broker::Broker>,
-    worker: tokio::task::JoinHandle<()>,
-}
+/// Capture both directions of the real relay connection without decoding or
+/// altering the enclosed QUIC traffic. Keep each TCP direction contiguous so a
+/// disclosure cannot be hidden across two reads.
+async fn observe_relay(
+    upstream: std::net::SocketAddr,
+) -> (
+    iroh::RelayUrl,
+    Arc<Mutex<Vec<Vec<u8>>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        task::JoinSet,
+    };
 
-impl MqttObserver {
-    async fn start() -> Self {
-        use bytes::BytesMut;
-        use rumqttc::{Packet, mqttbytes};
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::{TcpListener, TcpStream},
-            task::JoinSet,
-        };
-
-        // The loopback broker routes exact topics only; record real publishes
-        // through a loopback proxy before forwarding bytes verbatim.
-        let broker = crate::common::mqtt_broker::Broker::new().await;
-        let upstream = broker.address;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let packets = Arc::new(Mutex::new(Vec::new()));
-        let captured = packets.clone();
-        let worker = tokio::spawn(async move {
-            let mut sessions = JoinSet::new();
-            loop {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        let (client, _) = accepted.unwrap();
-                        let captured = captured.clone();
-                        sessions.spawn(async move {
-                            let Ok(upstream_stream) = TcpStream::connect(upstream).await else {
-                                return;
-                            };
-                            let (mut client_read, mut client_write) = client.into_split();
-                            let (mut upstream_read, mut upstream_write) =
-                                upstream_stream.into_split();
-                            let upload = async {
-                                let mut chunk = [0u8; 4096];
-                                let mut pending = BytesMut::new();
-                                loop {
-                                    let count = client_read.read(&mut chunk).await?;
-                                    if count == 0 {
-                                        return upstream_write.shutdown().await;
-                                    }
-                                    pending.extend_from_slice(&chunk[..count]);
-                                    loop {
-                                        match Packet::read(&mut pending, 8192) {
-                                            Ok(Packet::Publish(publish))
-                                                if publish.topic.starts_with("miopunch/test/") =>
-                                            {
-                                                captured
-                                                    .lock()
-                                                    .unwrap()
-                                                    .push(publish.payload.to_vec());
-                                            }
-                                            Ok(_) => {}
-                                            Err(mqttbytes::Error::InsufficientBytes(_)) => break,
-                                            Err(error) => {
-                                                panic!("could not decode MQTT packet: {error}");
-                                            }
-                                        }
-                                    }
-                                    upstream_write.write_all(&chunk[..count]).await?;
-                                }
-                            };
-                            let download = async {
-                                tokio::io::copy(&mut upstream_read, &mut client_write).await?;
-                                client_write.shutdown().await
-                            };
-                            let _ = tokio::try_join!(upload, download);
-                        });
-                    }
-                    Some(result) = sessions.join_next() => result.unwrap(),
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let relay = format!("http://{}/", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let transcripts = Arc::new(Mutex::new(Vec::new()));
+    let capture = transcripts.clone();
+    let worker = tokio::spawn(async move {
+        let mut sessions = JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (client, _) = accepted.unwrap();
+                    let capture = capture.clone();
+                    sessions.spawn(async move {
+                        let upstream = TcpStream::connect(upstream).await.unwrap();
+                        let (client_read, client_write) = client.into_split();
+                        let (relay_read, relay_write) = upstream.into_split();
+                        let _ = tokio::try_join!(
+                            record_relay_leg(client_read, relay_write, &capture),
+                            record_relay_leg(relay_read, client_write, &capture),
+                        );
+                    });
                 }
+                Some(result) = sessions.join_next() => result.unwrap(),
             }
-        });
-        Self {
-            address,
-            packets,
-            broker: Some(broker),
-            worker,
         }
-    }
-
-    async fn close(mut self) {
-        self.worker.abort();
-        if let Some(broker) = self.broker.take() {
-            broker.close().await;
-        }
-    }
+    });
+    (relay, transcripts, worker)
 }
 
-impl Drop for MqttObserver {
-    fn drop(&mut self) {
-        self.worker.abort();
-        if let Some(broker) = &self.broker {
-            broker.disconnect();
+async fn record_relay_leg(
+    mut read: tokio::net::tcp::OwnedReadHalf,
+    mut write: tokio::net::tcp::OwnedWriteHalf,
+    capture: &Mutex<Vec<Vec<u8>>>,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let index = {
+        let mut capture = capture.lock().unwrap();
+        let index = capture.len();
+        capture.push(Vec::new());
+        index
+    };
+    let mut buffer = [0; 4096];
+    loop {
+        let count = read.read(&mut buffer).await?;
+        if count == 0 {
+            return write.shutdown().await;
         }
+        let bytes = &buffer[..count];
+        capture.lock().unwrap()[index].extend_from_slice(bytes);
+        write.write_all(bytes).await?;
     }
 }
 
 #[tokio::test]
 async fn another_invitation_holder_observes_ciphertext_but_cannot_take_an_approved_result() {
-    let observer = MqttObserver::start().await;
-    let broker = observer.address;
+    use miopunch_native_probe::resources::{Resource, ResourceUse};
+
+    let (relay, _, _) = crate::common::spawn_local_relay_config(false).await;
+    let (relay_url, capture, observer) = observe_relay(relay.http_addr().unwrap()).await;
     let dir = tempfile::tempdir().unwrap();
     let admin_path = dir.path().join("admin");
     let mut admin = NativeNetwork::create(&admin_path).await.unwrap();
@@ -767,10 +700,42 @@ async fn another_invitation_holder_observes_ciphertext_but_cannot_take_an_approv
         .await
         .unwrap();
     assert_ne!(holder.status().node_id, joining.status().node_id);
-    let (server_endpoint, server_carrier) = mqtt_endpoint(&admin, broker).await;
-    let (client_endpoint, client_carrier) = mqtt_endpoint(&joining, broker).await;
-    let (holder_endpoint, holder_carrier) = mqtt_endpoint(&holder, broker).await;
-    let (client, server) = mqtt_connect(&client_endpoint, &server_endpoint, &server_carrier).await;
+    let resources = crate::common::local_custom_resource_config(
+        vec![Resource {
+            url: relay_url.to_string(),
+            uses: [ResourceUse::DataRelay].into(),
+            limitation: "owned observed admission relay".into(),
+        }],
+        false,
+    );
+    for node in [&admin, &joining, &holder] {
+        node.save_resource_configuration(&resources).unwrap();
+    }
+    let (server_endpoint, client_endpoint, holder_endpoint) = tokio::join!(
+        admin.bind_configured_endpoint(Ipv4Addr::LOCALHOST),
+        joining.bind_configured_endpoint(Ipv4Addr::LOCALHOST),
+        holder.bind_configured_endpoint(Ipv4Addr::LOCALHOST),
+    );
+    let (server_endpoint, client_endpoint, holder_endpoint) = (
+        server_endpoint.unwrap(),
+        client_endpoint.unwrap(),
+        holder_endpoint.unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            server_endpoint.endpoint().online(),
+            client_endpoint.endpoint().online(),
+            holder_endpoint.endpoint().online(),
+        );
+    })
+    .await
+    .expect("all three endpoints must register at the owned relay");
+    let (client, server) = relay_control_pair(
+        client_endpoint.endpoint(),
+        server_endpoint.endpoint(),
+        &relay_url,
+    )
+    .await;
     let (response, received) = tokio::join!(
         joining.request_manual_admission(&client),
         admin.serve_manual_admission(&server)
@@ -782,8 +747,12 @@ async fn another_invitation_holder_observes_ciphertext_but_cannot_take_an_approv
     assert_eq!(received.unwrap(), AdmissionStage::AwaitingApproval);
     let request = admin.manual_requests().await.unwrap().pop().unwrap();
     admin.approve_manual_admission(&request).await.unwrap();
-    let (intruder, contact) =
-        mqtt_connect(&holder_endpoint, &server_endpoint, &server_carrier).await;
+    let (intruder, contact) = relay_control_pair(
+        holder_endpoint.endpoint(),
+        server_endpoint.endpoint(),
+        &relay_url,
+    )
+    .await;
     let attempt = async {
         let exchange = intruder.open_control_exchange().await.unwrap();
         let (send, recv) = (&exchange, &exchange);
@@ -820,57 +789,39 @@ async fn another_invitation_holder_observes_ciphertext_but_cannot_take_an_approv
     let (complete, delivered) = tokio::join!(receiver, admin.serve_manual_admission(&server));
     assert_eq!(complete, AdmissionStage::Complete);
     assert_eq!(delivered.unwrap(), AdmissionStage::Complete);
-    assert!(
-        !client
-            .paths()
-            .iter()
-            .any(|path| matches!(path.remote_addr(), iroh_base::TransportAddr::Ip(_))),
-        "this check must actually use the MQTT signaling carrier"
-    );
+    for connection in [&client, &intruder] {
+        let paths = connection.paths();
+        assert!(!paths.is_empty());
+        assert!(
+            paths
+                .iter()
+                .all(|path| path.remote_addr() == &iroh::TransportAddr::Relay(relay_url.clone()))
+        );
+    }
     client.close(0u32.into(), b"done");
     server.close(0u32.into(), b"done");
     intruder.close(0u32.into(), b"done");
     contact.close(0u32.into(), b"done");
-    client_endpoint.close().await;
-    holder_endpoint.close().await;
-    server_endpoint.close().await;
-    drop((client, server, intruder, contact));
-    drop((client_endpoint, holder_endpoint, server_endpoint));
-    tokio::time::timeout(Duration::from_secs(3), client_carrier.wait_closed())
-        .await
-        .expect("client carrier must be destroyed")
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), holder_carrier.wait_closed())
-        .await
-        .expect("holder carrier must be destroyed")
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), server_carrier.wait_closed())
-        .await
-        .expect("server carrier must be destroyed")
-        .unwrap();
-    assert!(
-        !observer.worker.is_finished(),
-        "MQTT capture stopped before inspection"
+    tokio::join!(
+        client_endpoint.close(),
+        holder_endpoint.close(),
+        server_endpoint.close()
     );
-    let packets = observer.packets.lock().unwrap();
-    assert!(!packets.is_empty());
-    assert!(
-        packets
-            .iter()
-            .all(|packet| !packet.windows(secret.len()).any(|part| part == secret))
-    );
-    assert!(
-        packets
-            .iter()
-            .all(|packet| !packet.windows(96).any(|part| part == invitation.encode()))
-    );
-    eprintln!(
-        "MIO30_MQTT_CIPHERTEXT publishes={} max_bytes={} long_lived_secret_in_invitation=false independent_holder_received_approved_result=false",
-        packets.len(),
-        packets.iter().map(Vec::len).max().unwrap()
-    );
-    drop(packets);
-    observer.close().await;
+    {
+        assert!(
+            !observer.is_finished(),
+            "relay capture stopped before inspection"
+        );
+        let transcripts = capture.lock().unwrap();
+        assert!(transcripts.iter().filter(|bytes| !bytes.is_empty()).count() >= 3);
+        assert!(transcripts.iter().all(|bytes| {
+            !bytes.windows(secret.len()).any(|part| part == secret)
+                && !bytes.windows(96).any(|part| part == invitation.encode())
+        }));
+    }
+    observer.abort();
+    let _ = observer.await;
+    relay.shutdown().await.unwrap();
     joining.close().await;
     holder.close().await;
     admin.close().await;

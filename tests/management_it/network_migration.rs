@@ -1,5 +1,5 @@
 use super::{create_local_node, join_local_node};
-use crate::common::{local_custom_resource_config, spawn_local_relay_config};
+use crate::common::spawn_local_relay_config;
 use iroh::EndpointAddr;
 use miopunch_native_probe::{
     admission_gate::ProtocolScope,
@@ -419,11 +419,9 @@ async fn replicate(source: &NativeNetwork, receiver: &mut NativeNetwork) {
 }
 
 #[tokio::test]
-#[ignore = "requires owned MIOPUNCH_MQTT_BROKER (e.g. mosquitto -c scripts/labs/mosquitto-test.conf)"]
-async fn signaling_only_target_cannot_switch_and_formal_exit_cannot_roll_back() {
-    use miopunch_native_probe::resources::{Resource, ResourceUse};
-    use std::collections::BTreeSet;
-    let broker = std::env::var("MIOPUNCH_MQTT_BROKER").expect("real broker required");
+async fn admission_only_target_cannot_switch_and_formal_exit_cannot_roll_back() {
+    use miopunch_native_probe::admission_gate::ADMISSION_REQUEST_ALPN;
+    use miopunch_native_probe::network_migration::MigrationError;
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("source");
     let source = create_local_node(&p).await;
@@ -451,14 +449,7 @@ async fn signaling_only_target_cannot_switch_and_formal_exit_cannot_roll_back() 
     r.unwrap();
     s.unwrap();
     te.close().await;
-    let mut config = local_custom_resource_config(
-        vec![Resource {
-            url: format!("mqtt://{broker}/"),
-            uses: BTreeSet::from([ResourceUse::Signaling]),
-            limitation: "owned migration signaling-only fault".into(),
-        }],
-        false,
-    );
+    let (relay, url, mut config) = spawn_local_relay_config(false).await;
     config.member_data_relay_disabled = true;
     migration.configure_target_resources(&config).unwrap();
     target.save_resource_configuration(&config).unwrap();
@@ -466,16 +457,14 @@ async fn signaling_only_target_cannot_switch_and_formal_exit_cannot_roll_back() 
         .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
         .await
         .unwrap();
-    let route = EndpointAddr::new(te.endpoint().id()).with_addrs(
-        te.endpoint()
-            .custom_addrs()
-            .into_iter()
-            .filter(|a| a.id() == miopunch_native_probe::mqtt_transport::TRANSPORT_ID)
-            .map(iroh::TransportAddr::Custom),
-    );
-    assert!(!route.addrs.is_empty(), "real signaling address");
-    // Successful TLS invitation/result retry over MQTT proves the signal path
-    // exists. It still cannot substitute for member DATA validation.
+    // The destination is online through the relay but serves only enrollment.
+    // A successful retry must not stand in for a member LogSync validation.
+    te.endpoint()
+        .set_alpns(vec![ADMISSION_REQUEST_ALPN.to_vec()]);
+    tokio::time::timeout(Duration::from_secs(8), te.endpoint().online())
+        .await
+        .unwrap();
+    let route = EndpointAddr::new(te.endpoint().id()).with_relay_url(url.parse().unwrap());
     let (r, s) = tokio::join!(migration.redeem_target(route.clone(), &code), async {
         let c = std::sync::Arc::new(
             te.endpoint()
@@ -494,21 +483,16 @@ async fn signaling_only_target_cannot_switch_and_formal_exit_cannot_roll_back() 
     r.unwrap();
     s.unwrap();
     assert_eq!(target.precode_usage(&code).await.unwrap(), 1);
-    let incoming = async {
-        if let Some(incoming) = te.endpoint().accept().await {
-            let _ = incoming.await;
-        }
-    };
-    let (r, _) = tokio::join!(
-        migration.validate_target(route),
-        tokio::time::timeout(Duration::from_secs(18), incoming)
-    );
-    assert!(r.is_err());
+    assert!(matches!(
+        migration.validate_target(route).await,
+        Err(MigrationError::Path)
+    ));
     let mut session = migration.begin_source_management_session();
     assert!(migration.switch(&mut session).await.is_err());
     assert_eq!(migration.active().status(), old);
     assert_eq!(migration.phase(), MigrationPhase::MaterialsSaved);
     te.close().await;
+    relay.shutdown().await.unwrap();
     config.replacement = Some(vec![]);
     config.udp_direct_disabled = false;
     migration.configure_target_resources(&config).unwrap();

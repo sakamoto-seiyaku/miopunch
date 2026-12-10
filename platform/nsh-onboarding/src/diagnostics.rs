@@ -1,7 +1,6 @@
 #[cfg(any(test, feature = "host-runtime"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nsh_base::theme;
 #[cfg(any(test, all(windows, feature = "host-runtime")))]
 use nsh_core::element::when;
 use nsh_core::{
@@ -9,7 +8,10 @@ use nsh_core::{
     prelude::*,
 };
 
-use crate::{Ui, control, node};
+use crate::{
+    Ui, node,
+    ui_kit::{self, ButtonVariant},
+};
 #[cfg(any(test, all(windows, feature = "host-runtime")))]
 use crate::{links::LogAccess, shell_path};
 
@@ -697,69 +699,131 @@ fn is_opaque_secret_blob(value: &str) -> bool {
 }
 
 pub(crate) fn strip(ui: Ui) -> AnyElement {
+    let p = ui_kit::UiPalette::light();
+    let summary = computed(move || ui.state.with(Summary::from_snapshot));
+    view()
+        .flex_shrink_0()
+        .px(px(18.0))
+        .py(px(8.0))
+        .gap_1()
+        .border_b_1()
+        .border_b_color(p.border)
+        .bg(p.bg_card)
+        .text_size(px(12.0))
+        .text_color(p.text_2)
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(text(move || summary.with(|summary| summary.mode_badge())))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(ui_kit::action_button(
+                            "实时诊断",
+                            ButtonVariant::Ghost,
+                            true,
+                            move || ui.navigate(crate::Route::Diagnostics),
+                            p,
+                        ))
+                        .child(ui_kit::action_button(
+                            "复制诊断摘要",
+                            ButtonVariant::Secondary,
+                            true,
+                            move || {
+                                element::set_clipboard(
+                                    summary.with_untracked(Summary::to_clipboard_text),
+                                );
+                                ui.message.set("已复制诊断摘要（不含敏感信息）。".into());
+                            },
+                            p,
+                        )),
+                ),
+        )
+        .child(text(move || {
+            summary.with(|summary| summary.link_line().to_owned())
+        }))
+        .child(text(move || summary.with(Summary::services_line)))
+        .child(text(move || summary.with(Summary::error_line)))
+        .into_element()
+}
+
+pub(crate) fn log_available(ui: Ui) -> bool {
+    #[cfg(any(test, all(windows, feature = "host-runtime")))]
+    return ui.state.with(|state| state.links.log_access().is_some());
+    #[cfg(not(any(test, all(windows, feature = "host-runtime"))))]
+    {
+        let _ = ui;
+        false
+    }
+}
+
+pub(crate) fn open_log(ui: Ui) {
+    #[cfg(any(test, all(windows, feature = "host-runtime")))]
+    match ui
+        .state
+        .with_untracked(|state| state.links.log_access().cloned())
+    {
+        Some(LogAccess::Local(path)) => {
+            let path = shell_path(&path);
+            ui.owner.run(|| {
+                spawn(async move {
+                    if let Err(error) = element::open_path(path).await {
+                        ui.message.set(format!(
+                            "无法打开本次日志 · {}",
+                            sanitize_diagnostic_text(&error.to_string())
+                        ));
+                    }
+                })
+            });
+        }
+        Some(LogAccess::Redacted(_)) => {
+            #[cfg(feature = "host-runtime")]
+            export_redacted_log(ui);
+        }
+        None => {}
+    }
+    #[cfg(not(any(test, all(windows, feature = "host-runtime"))))]
+    let _ = ui;
+}
+
+/// Live redacted diagnostics and log access. The workbench owns the summary copy button.
+pub(crate) fn diagnostics_panel(ui: Ui) -> AnyElement {
+    let palette = ui_kit::palette(false);
     let summary = computed(move || ui.state.with(Summary::from_snapshot));
 
-    #[allow(unused_mut)]
-    let mut header = view()
+    let header = view()
         .flex_row()
         .flex_wrap()
         .items_center()
         .gap_2()
-        .child(text("实时诊断"))
+        .child(text("诊断与日志"))
         .child(text(move || {
             summary.with(|summary| format!("[{}]", summary.mode_badge()))
-        }))
-        .child(control("复制诊断摘要", move || {
-            let text = summary.with_untracked(Summary::to_clipboard_text);
-            element::set_clipboard(text);
-            ui.message.set("已复制诊断摘要（不含敏感信息）。".into());
         }));
-
     #[cfg(any(test, all(windows, feature = "host-runtime")))]
-    {
-        header = header.child(when(
-            move || ui.state.with(|state| state.links.log_access().is_some()),
-            move || {
-                control(
-                    move || {
-                        ui.state.with(|state| match state.links.log_access() {
-                            Some(LogAccess::Redacted(_)) => "导出脱敏日志",
-                            _ => "打开本次日志",
-                        })
-                    },
-                    move || match ui
-                        .state
-                        .with_untracked(|state| state.links.log_access().cloned())
-                    {
-                        Some(LogAccess::Local(path)) => {
-                            let path = shell_path(&path);
-                            ui.owner.run(|| {
-                                spawn(async move {
-                                    if let Err(error) = element::open_path(path).await {
-                                        ui.message.set(format!(
-                                            "无法打开本次日志 · {}",
-                                            sanitize_diagnostic_text(&error.to_string())
-                                        ));
-                                    }
-                                })
-                            });
-                        }
-                        Some(LogAccess::Redacted(_)) => {
-                            #[cfg(feature = "host-runtime")]
-                            export_redacted_log(ui);
-                        }
-                        None => {}
-                    },
-                )
-            },
-        ));
-    }
+    let header = header.child(when(
+        move || log_available(ui),
+        move || {
+            crate::control(
+                move || {
+                    ui.state.with(|state| match state.links.log_access() {
+                        Some(LogAccess::Redacted(_)) => "导出脱敏日志",
+                        _ => "打开本次日志",
+                    })
+                },
+                move || open_log(ui),
+            )
+        },
+    ));
 
-    view()
-        .p_3()
+    ui_kit::card(palette)
         .gap_1()
-        .rounded(px(8.0))
-        .bg(move || theme().muted)
         .child(header)
         .child(text(move || {
             summary.with(|summary| summary.mode_line().to_owned())

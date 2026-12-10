@@ -46,6 +46,108 @@ mod streams;
 #[cfg(test)]
 mod tests;
 
+/// Native operations shared by the standalone UI and the Session 0 adapter.
+pub mod host_features {
+    pub(crate) use super::commands::list_host_guests;
+    use super::commands::{
+        add_host_serve_rule, create_host_guest, create_host_precode, query_remote_acl,
+        remove_host_serve_rule, revoke_host_guest, revoke_host_precode, set_host_remote_policy,
+        set_host_serve_rule_enabled, set_host_service_enabled, set_host_service_peer_rule,
+        start_host_forward, stop_host_forward,
+    };
+    pub use super::commands::{read_host_features, run_host_netcheck};
+    pub use super::secrets::{
+        export_host_backup, prepare_host_backup, read_recovery_card_input, save_host_backup,
+        verify_host_recovery_card,
+    };
+
+    use super::*;
+    use miocube_types::host_ipc::{
+        UserControlRequest as UserRequest, UserControlResponse as UserResponse,
+    };
+
+    /// Shared native operations once the owning host has selected a live node.
+    /// Host-sensitive services and lifecycle requests are handled by the adapters.
+    pub async fn call(
+        client: Arc<NativeClient>,
+        node_dir: &Path,
+        request: UserRequest,
+    ) -> ApiResult<UserResponse> {
+        match request {
+            UserRequest::SetLocalServiceEnabled { service, enabled } => {
+                set_host_service_enabled(&client, service, enabled, node_dir).await?;
+            }
+            UserRequest::SetLocalServicePeerRule {
+                service,
+                peer,
+                allowed,
+            } => {
+                set_host_service_peer_rule(&client, service, peer, allowed).await?;
+            }
+            UserRequest::QueryRemoteProviderPolicies => {
+                return Ok(UserResponse::RemoteAcl {
+                    snapshot: query_remote_acl(&client).await?,
+                });
+            }
+            UserRequest::SetRemoteProviderPolicy {
+                provider,
+                scope,
+                allowed,
+            } => {
+                set_host_remote_policy(&client, &provider, &scope, allowed).await?;
+            }
+            UserRequest::AddServeRule {
+                target,
+                label,
+                allowed_peers,
+            } => {
+                add_host_serve_rule(&client, &target, label.as_deref(), &allowed_peers).await?;
+            }
+            UserRequest::SetServeRuleEnabled { id, enabled } => {
+                set_host_serve_rule_enabled(&client, &id, enabled).await?;
+            }
+            UserRequest::RemoveServeRule { id } => {
+                remove_host_serve_rule(&client, &id).await?;
+            }
+            UserRequest::StartForward {
+                peer,
+                bind_addr,
+                target,
+                protocol,
+            } => {
+                let entry = start_host_forward(client, peer, &bind_addr, &target, protocol).await?;
+                return Ok(UserResponse::ForwardStarted { entry });
+            }
+            UserRequest::StopForward { id } => {
+                stop_host_forward(&client, &id).await?;
+            }
+            UserRequest::CreatePrecode {
+                note,
+                ttl_secs,
+                max_uses,
+            } => {
+                return create_host_precode(&client, note, ttl_secs, max_uses).await;
+            }
+            UserRequest::RevokePrecode { id } => revoke_host_precode(&client, id).await?,
+            UserRequest::CreateGuestInvitation {
+                alias,
+                services,
+                ttl_secs,
+            } => {
+                return create_host_guest(&client, node_dir, alias, services, ttl_secs).await;
+            }
+            UserRequest::RevokeGuest { node } => revoke_host_guest(&client, &node).await?,
+            _ => {
+                return Err(error(
+                    Code::Unsupported,
+                    "operation requires a host adapter",
+                ));
+            }
+        }
+        Ok(UserResponse::Ok)
+    }
+}
+
 use LocalApiAccessTier::{Admin, Operator, ReadOnly};
 use LocalApiErrorCode as Code;
 use LocalApiRequest as Request;
@@ -127,6 +229,7 @@ pub trait LocalApiHostHooks: Send + Sync {
 
 #[cfg(unix)]
 pub(crate) trait OperatorTransportPolicy: Send + Sync {
+    fn publicly_traversable(&self) -> bool;
     fn validate_operator(&self, operator: Option<u32>) -> Result<(), String>;
     fn update_permissions(&self, operator: Option<u32>) -> Result<(), String>;
 }
@@ -252,7 +355,7 @@ impl Drop for Exclusive {
     }
 }
 
-pub(crate) type ApiResult<T = Response> = Result<T, Failure>;
+pub type ApiResult<T = Response> = Result<T, Failure>;
 
 #[derive(Debug)]
 pub struct LocalApiError(Code, String);
@@ -262,6 +365,27 @@ pub(crate) use LocalApiError as Failure;
 impl LocalApiError {
     pub fn new(code: LocalApiErrorCode, message: impl Into<String>) -> Self {
         Self(code, message.into())
+    }
+}
+
+impl std::fmt::Display for LocalApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.1)
+    }
+}
+
+impl std::error::Error for LocalApiError {}
+
+impl From<LocalApiError> for UserControlResponse {
+    fn from(LocalApiError(code, message): LocalApiError) -> Self {
+        let encoded = serde_json::to_value(code).expect("unit LocalAPI error code");
+        Self::CodedError {
+            code: encoded
+                .as_str()
+                .expect("string LocalAPI error code")
+                .to_owned(),
+            message,
+        }
     }
 }
 
@@ -288,7 +412,22 @@ pub(crate) fn failed(message: &'static str) -> impl FnOnce(ClientError) -> Failu
     }
 }
 
-fn authorize(tier: LocalApiAccessTier, req: &Request) -> ApiResult<()> {
+fn authorize(host: LocalApiHostMode, tier: LocalApiAccessTier, req: &Request) -> ApiResult<()> {
+    if unix_diagnostics_only(host, tier)
+        && !matches!(
+            req,
+            Request::Ping { .. }
+                | Request::Status
+                | Request::Peers
+                | Request::PeerPing { .. }
+                | Request::Netcheck
+        )
+    {
+        return Err(error(
+            Code::PermissionDenied,
+            "this LocalAPI caller only has diagnostic access",
+        ));
+    }
     let required = match req {
         Request::Ping { .. }
         | Request::Status
@@ -357,6 +496,10 @@ fn authorize(tier: LocalApiAccessTier, req: &Request) -> ApiResult<()> {
             "this operation is not permitted for the authenticated caller",
         ))
     }
+}
+
+fn unix_diagnostics_only(host: LocalApiHostMode, tier: LocalApiAccessTier) -> bool {
+    host == LocalApiHostMode::UnixDaemon && tier == ReadOnly
 }
 
 impl LocalApiServer {
@@ -455,6 +598,13 @@ impl LocalApiServer {
         )
     }
 
+    #[cfg(unix)]
+    pub(crate) fn unix_socket_publicly_traversable(&self) -> bool {
+        self.operator_transport
+            .as_ref()
+            .is_some_and(|transport| transport.publicly_traversable())
+    }
+
     /// The listener can use this in its authentication callback to classify a
     /// caller against the current policy. Outer None means no persisted policy;
     /// Some(None) means an administrator explicitly cleared the operator.
@@ -536,7 +686,11 @@ impl LocalApiServer {
             network_id: None,
             host_mode: self.host_mode,
             access_tier: tier,
-            operator: state.operator.clone(),
+            operator: if unix_diagnostics_only(self.host_mode, tier) {
+                None
+            } else {
+                state.operator.clone()
+            },
             alias: None,
             active_services: Vec::new(),
             pending_actions: Vec::new(),
@@ -683,7 +837,7 @@ impl LocalApiServer {
         request: Request,
         operator_epoch: Option<CancellationToken>,
     ) -> ApiResult {
-        authorize(tier, &request)?;
+        authorize(self.host_mode, tier, &request)?;
         let tracked = matches!(request, Request::SetConfig { .. })
             || self.host_hooks.is_none()
                 && matches!(
@@ -1062,7 +1216,7 @@ impl LocalApiServer {
                 continue;
             }
             if let Request::OpenStream { stream: spec } = &request
-                && authorize(tier, &request).is_ok()
+                && authorize(self.host_mode, tier, &request).is_ok()
             {
                 return self
                     .serve_dedicated(
@@ -1079,7 +1233,8 @@ impl LocalApiServer {
                     )
                     .await;
             }
-            if matches!(request, Request::ForwardAddBg { .. }) && authorize(tier, &request).is_ok()
+            if matches!(request, Request::ForwardAddBg { .. })
+                && authorize(self.host_mode, tier, &request).is_ok()
             {
                 let prepared = tokio::select! {
                     biased;

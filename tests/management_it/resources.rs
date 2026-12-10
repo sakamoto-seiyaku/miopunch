@@ -2,6 +2,10 @@
 
 #[path = "../support/member_fusion.rs"]
 mod member_fusion;
+#[path = "../transport_it/member_signaling_fixture.rs"]
+mod member_signaling_fixture;
+#[path = "../support/stun_observer.rs"]
+mod stun_observer;
 use std::{collections::BTreeSet, net::Ipv4Addr, time::Duration};
 
 use iroh::{Endpoint, EndpointAddr, endpoint::presets};
@@ -1232,51 +1236,148 @@ async fn resource_choices_survive_the_public_node_backup_and_restore() {
 }
 
 #[tokio::test]
-async fn a_disabled_signaling_broker_cannot_be_opened_by_a_custom_carrier() {
-    use miopunch_native_probe::mqtt_transport::{MqttTransport, Traffic};
-    use std::sync::{Arc, atomic::Ordering};
-    let facility = FailedFacility::new().await;
-    let broker: std::net::SocketAddr = format!("127.0.0.1:{}", facility.url.port().unwrap())
-        .parse()
-        .unwrap();
-    let uri = format!("mqtt://{broker}/");
-    let mut config = ResourceConfig::with_defaults(ResourceTable {
-        revision: 1,
-        resources: vec![Resource {
-            url: uri.clone(),
-            uses: BTreeSet::from([ResourceUse::Signaling]),
-            limitation: "controlled signaling fixture".into(),
-        }],
-    });
-    config.disabled.insert((uri, ResourceUse::Signaling));
-    let dir = tempfile::tempdir().unwrap();
-    let node = NativeNetwork::create(dir.path().join("node"))
+async fn disabled_signaling_does_not_authorize_a_member_contact_carrier() {
+    use self::member_signaling_fixture::{ForwardingMember, admit_forwarder, bind_outer, contact};
+    use crate::common::local_custom_resource_config;
+    use iroh::endpoint::QuicTransportConfig;
+
+    // Give fused UDP bootstrap a real observation source without introducing
+    // a relay or a direct address that could bypass the signaling dial.
+    let observer = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
-    node.save_resource_configuration(&config).unwrap();
-    let carrier = Arc::new(MqttTransport::new(broker, Arc::new(Traffic::default())));
-    let bound = node
-        .bind_endpoint_with(
-            Endpoint::builder(presets::Minimal)
-                .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+    let observation = Resource {
+        url: format!("stun://{}/", observer.local_addr().unwrap()),
+        uses: BTreeSet::from([ResourceUse::Observation]),
+        limitation: "loopback UDP binding observation only".into(),
+    };
+    let mut observation_tasks = tokio::task::JoinSet::<()>::new();
+    observation_tasks.spawn(async move {
+        loop {
+            stun_observer::reply_one_stun(&observer).await;
+        }
+    });
+
+    for disabled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = relay().await;
+        let url = relay.http_url().unwrap();
+        let (mut admin, _) = member_fusion::admitted_pair(dir.path(), &url).await;
+        relay.shutdown().await.unwrap();
+        let member_dir = dir.path().join("joining");
+        let mut member = NativeNetwork::open(&member_dir).await.unwrap();
+        let mut config = local_custom_resource_config(vec![observation.clone()], true);
+        config.tcp_direct_disabled = true;
+        config.member_data_relay_disabled = true;
+        config.maintenance.contact_timeout_ms = 3_000;
+        admin.save_resource_configuration(&config).unwrap();
+        let hub = admit_forwarder(&mut admin, &mut member, &dir.path().join("forwarder")).await;
+        let mut forwarding = ForwardingMember::new(hub).await;
+        let server_transport = forwarding.carrier(&admin);
+        let client_transport = forwarding.carrier(&member);
+        // Keep both outer links available in both cases; only the inner client
+        // is subject to the signaling policy under test.
+        let server_outer = bind_outer(&admin, &dir.path().join("admin")).await;
+        let client_outer = bind_outer(&member, &member_dir).await;
+        if disabled {
+            config.disabled_uses.insert(ResourceUse::Signaling);
+        }
+        member.save_resource_configuration(&config).unwrap();
+        let bind = |builder: iroh::endpoint::Builder, transport| {
+            // An ordinary QNT exchange suppresses the initiator's enhanced UDP
+            // request. Exercise the STUN-backed bootstrap on the signaling
+            // contact without ordinary QNT competing for the first path.
+            builder
                 .clear_ip_transports()
-                .clear_relay_transports()
-                .add_custom_transport(carrier),
-        )
-        .await;
-    let rejected = bound.is_err();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    if let Ok(endpoint) = bound {
-        endpoint.close().await;
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .transport_config(
+                    QuicTransportConfig::builder()
+                        .test_without_nat_traversal()
+                        .build(),
+                )
+                .add_custom_transport(transport)
+        };
+        let server = admin
+            .maintain_network_with_endpoint(
+                Ipv4Addr::LOCALHOST,
+                |builder| bind(builder, server_transport.clone()),
+                |router| router,
+            )
+            .await
+            .unwrap();
+        let client = member
+            .maintain_network_with_endpoint(
+                Ipv4Addr::LOCALHOST,
+                |builder| bind(builder, client_transport.clone()),
+                |router| router,
+            )
+            .await
+            .unwrap();
+        // The inner dial supplies only the signaling route. Both endpoints
+        // must have a local UDP candidate ready to exchange on that route.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for endpoint in [client.endpoint(), server.endpoint()] {
+                while !endpoint
+                    .addr()
+                    .ip_addrs()
+                    .any(|addr| addr.is_ipv4() && addr.ip().is_loopback())
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await
+        .expect("both inner endpoints have a loopback UDP candidate");
+        forwarding
+            .attach_endpoint(server_outer, &server_transport)
+            .await;
+        forwarding
+            .attach_endpoint(client_outer, &client_transport)
+            .await;
+        let target = contact(&server_transport, server.endpoint().id());
+        if disabled {
+            assert!(
+                client.connect_member(target).await.is_err(),
+                "disabled signaling must leave the custom-only dial without a route"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), server.accept_member())
+                    .await
+                    .is_err(),
+                "disabled signaling must not deliver a member connection"
+            );
+        } else {
+            let (out, incoming) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(client.connect_member(target), async {
+                    server
+                        .accept_member()
+                        .await
+                        .ok_or(std::io::ErrorKind::NotConnected)?
+                        .map_err(std::io::Error::other)
+                })
+            })
+            .await
+            .expect("enabled signaling must deliver a member connection within the test budget")
+            .expect("enabled signaling must qualify a UDP path");
+            assert_eq!(out.remote_id(), server.endpoint().id());
+            assert_eq!(incoming.remote_id(), client.endpoint().id());
+            assert!(out.initial_data_path().is_ip());
+            assert!(incoming.initial_data_path().is_ip());
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mut sent = out.open_bi().await.unwrap();
+                sent.streams().0.write_all(b"member data").await.unwrap();
+                let mut received = incoming.accept_bi().await.unwrap();
+                let mut bytes = [0; 11];
+                received.streams().1.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(&bytes, b"member data");
+            })
+            .await
+            .expect("qualified UDP path must carry member data");
+        }
+        tokio::join!(client.close(), server.close());
+        forwarding.close().await;
     }
-    let actual = facility.connections.load(Ordering::Relaxed);
-    eprintln!(
-        "MIO38_SIGNALING disabled=true endpoint_bind_rejected={rejected} actual_broker_tcp_connections={actual}"
-    );
-    node.close().await;
-    facility.close().await;
-    assert!(rejected);
-    assert_eq!(actual, 0);
 }
 
 #[tokio::test]

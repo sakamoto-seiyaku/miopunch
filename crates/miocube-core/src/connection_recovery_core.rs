@@ -436,7 +436,7 @@ async fn recover_contact<E: RecoveryEndpoint>(
         ));
     }
     check_original(original)?;
-    let deadline = contact_deadline(&contact, caller_deadline);
+    let deadline = contact_deadline(caller_deadline);
     let _cancel = CancelContact(cancel.clone());
     offer.addrs.retain(&permits);
     let first = batches::offers(&offer)?.remove(0);
@@ -547,15 +547,9 @@ async fn recover_contact<E: RecoveryEndpoint>(
     result
 }
 
-/// A fast data carrier gets a bounded attempt inside the caller's clock.
-/// Restricted signaling can use all of that same remaining clock.
-pub fn contact_deadline(contact: &EndpointAddr, deadline: Instant) -> Instant {
-    if contact.addrs.iter().any(|address| matches!(address, TransportAddr::Custom(route)
-        if route.id() == crate::mqtt_datagram::TRANSPORT_ID || route.id() == crate::irc_datagram::TRANSPORT_ID)) {
-        deadline
-    } else {
-        deadline.min(Instant::now() + REPAIR_TIMEOUT)
-    }
+/// Bound the repair contact attempt without extending the caller's deadline.
+pub fn contact_deadline(deadline: Instant) -> Instant {
+    deadline.min(Instant::now() + REPAIR_TIMEOUT)
 }
 
 #[cfg(test)]

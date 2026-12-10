@@ -6,9 +6,89 @@ use p2panda_core::VerifyingKey;
 
 pub use miocube_types::host_ipc::*;
 
+use super::media_mux::EpochScope;
+
+/// Minimum LocalAPI-equivalent privilege for each Conn #1 operation.
+/// Keep this exhaustive so new wire requests cannot bypass authorization.
+pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAccessTier {
+    use LocalApiAccessTier::{Admin, Operator, ReadOnly};
+    use UserControlRequest::*;
+
+    match request {
+        Ping { .. }
+        | GetUiSnapshot
+        | GetDiagnosticsSnapshot
+        | ExportRedactedServiceLog { .. }
+        | RunNetcheck
+        | VerifyRecoveryCard { .. }
+        | PingMember { .. }
+        | ListGuests
+        | GetRemoteProviderPolicies
+        | QueryRemoteProviderPolicies => ReadOnly,
+
+        PauseNetwork
+        | ResumeNetwork
+        | SetLocalServiceEnabled { .. }
+        | SetLocalServicePeerRule { .. }
+        | AddServeRule { .. }
+        | SetServeRuleEnabled { .. }
+        | RemoveServeRule { .. }
+        | StartForward { .. }
+        | StopForward { .. }
+        | CreatePrecode { .. }
+        | RevokePrecode { .. }
+        | CancelPairing
+        | CreateInvitation
+        | DeliverInvitation { .. }
+        | DecideAdmission { .. }
+        | SaveDeviceAlias { .. }
+        | UseSystemDeviceName
+        | SetMemberDataRelayEnabled { .. }
+        | SetFilesEnabled { .. }
+        | SetFilesAccess { .. }
+        | SetFileReceiveFolder { .. }
+        | SubmitFileShare { .. }
+        | CancelFileShare { .. }
+        | SavedFilePath { .. }
+        | CancelFile { .. }
+        | AbandonFile { .. }
+        | ClearFilePartial { .. }
+        | CheckFileResult { .. }
+        | ContinueFile { .. }
+        | DecideFile { .. }
+        | SetClipboardEnabled { .. }
+        | SetClipboardAccess { .. }
+        | SetDesktopInputEnabled { .. }
+        | ForceReleaseDesktopInput
+        | ArrangeDesktopInput { .. }
+        | SetDesktopInputPermission { .. }
+        | RefreshDesktopInputDisplay { .. }
+        | SaveDesktopInputLayout { .. }
+        | SetDesktopStreamHostEnabled { .. }
+        | SetDesktopStreamAccess { .. }
+        | SetDesktopStreamHostMuteEnabled { .. }
+        | CreateGuestInvitation { .. }
+        | RevokeGuest { .. }
+        | SetRemoteProviderPolicy { .. } => Operator,
+
+        PrepareEncryptedBackup { .. }
+        | CreateTeam { .. }
+        | JoinTeam { .. }
+        | StartPairing { .. }
+        | ManageDevice { .. }
+        | LegacyExportRecoveryCard { .. }
+        | ExportRecoveryCard { .. }
+        | MarkRecoveryExported
+        | AcknowledgeRecoverySaved
+        | RetryAdmission
+        | StartLinkThroughput { .. }
+        | StopLinkThroughput { .. } => Admin,
+    }
+}
+
 use crate::{
     desktop_input::{Arrangement, Placement},
-    desktop_stream_experiment::DesktopStreamStatus,
+    desktop_stream::DesktopStreamStatus,
     manual_admission::{AdmissionRequest, AdmissionStage},
     native_client::{FileReceiveFolder, FileShareItem, FileShareItemOutcome, FileShareStatus},
     native_desktop_input::{DesktopDragStatus, DesktopInputStatus},
@@ -21,6 +101,15 @@ use crate::{
     },
     protocol_types::{endpoint_id, node_id, verifying_key, verifying_key_id},
 };
+
+impl From<&UserViewerOpenInfo> for EpochScope {
+    fn from(info: &UserViewerOpenInfo) -> Self {
+        Self {
+            media_epoch: info.media_epoch,
+            audio_epoch: info.audio_epoch,
+        }
+    }
+}
 
 impl From<&FileReceiveFolder> for FileReceiveFolderDto {
     fn from(folder: &FileReceiveFolder) -> Self {
