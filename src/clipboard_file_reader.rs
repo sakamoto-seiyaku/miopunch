@@ -88,7 +88,11 @@ impl ClipboardFileReader {
     }
 
     pub fn at_eof(&self) -> bool {
-        self.position >= self.size
+        if self.size == 0 {
+            self.verified || self.position > 0
+        } else {
+            self.position >= self.size
+        }
     }
 
     pub fn verified(&self) -> bool {
@@ -198,12 +202,14 @@ impl ClipboardFileReader {
             }
         }
 
-        if let Some(spool) = self.spool.as_mut() {
-            let file = spool.file_mut();
-            file.seek(SeekFrom::Start(self.position))?;
-            file.read_exact(&mut output[..want])?;
-        } else {
-            self.copy_from_window(self.position, &mut output[..want]);
+        if want > 0 {
+            if let Some(spool) = self.spool.as_mut() {
+                let file = spool.file_mut();
+                file.seek(SeekFrom::Start(self.position))?;
+                file.read_exact(&mut output[..want])?;
+            } else {
+                self.copy_from_window(self.position, &mut output[..want]);
+            }
         }
         self.position = target;
         self.evict_consumed_window();
@@ -629,7 +635,7 @@ mod relay_tests {
 
     #[test]
     fn eof_does_not_open_or_fetch_a_body() {
-        for (size, position) in [(0, 0), (5, 5), (5, u64::MAX)] {
+        for (size, position) in [(0, 1), (5, 5), (5, u64::MAX)] {
             let mut reader = ClipboardFileReader::new(size);
             reader.seek(SeekFrom::Start(position)).unwrap();
             assert!(reader.at_eof());
@@ -739,5 +745,71 @@ mod relay_tests {
                 Err(ClipboardError::Protocol)
             );
         }
+    }
+
+    #[test]
+    fn zero_byte_file_verifies_eof_before_reporting_eof() {
+        let mut reader = ClipboardFileReader::new(0);
+        assert!(!reader.at_eof());
+        assert!(!reader.verified());
+
+        let fetches = std::cell::Cell::new(0usize);
+        let mut output = [0u8; 8];
+        let read = reader
+            .read(
+                &mut output,
+                || panic!("0-byte read should not open spool"),
+                || {
+                    fetches.set(fetches.get() + 1);
+                    Ok(None)
+                },
+            )
+            .unwrap();
+        assert_eq!(read, 0);
+        assert_eq!(fetches.get(), 1);
+        assert!(reader.verified());
+        assert!(reader.at_eof());
+
+        // Subsequent reads (even after seeking back to 0) must not refetch once verified.
+        assert_eq!(reader.seek(SeekFrom::Start(0)).unwrap(), 0);
+        assert!(reader.at_eof());
+        assert_eq!(
+            reader
+                .read(
+                    &mut output,
+                    || panic!("verified 0-byte read opened spool"),
+                    || panic!("verified 0-byte read refetched"),
+                )
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn zero_byte_file_propagates_denial_and_rejects_unexpected_bytes() {
+        let mut denied = ClipboardFileReader::new(0);
+        let mut output = [0u8; 4];
+        let err = denied
+            .read(
+                &mut output,
+                || panic!("denied 0-byte read opened spool"),
+                || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!denied.verified());
+        assert!(!denied.at_eof());
+
+        let mut oversized = ClipboardFileReader::new(0);
+        let err = oversized
+            .read(
+                &mut output,
+                || panic!("oversized 0-byte read opened spool"),
+                || Ok(Some(vec![1])),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!oversized.verified());
+        assert!(!oversized.at_eof());
     }
 }

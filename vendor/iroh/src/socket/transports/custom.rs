@@ -139,6 +139,10 @@ impl CustomSender for ResourceBoundSender {
             && self.inner.is_data_path_qualified(addr, connection_id)
     }
 
+    fn path_associated(&self, addr: &CustomAddr) {
+        self.inner.path_associated(addr);
+    }
+
     fn path_abandoned(&self, addr: &CustomAddr) {
         self.inner.path_abandoned(addr);
     }
@@ -253,6 +257,13 @@ pub trait CustomSender: std::fmt::Debug + Send + Sync + 'static {
     /// Notify a carrier that local interfaces may have changed. Default custom
     /// transports retain their existing lifecycle and need no explicit refresh.
     fn network_changed(&self) {}
+
+    /// Notify a carrier that an established, authenticated connection path is
+    /// now actively referencing `addr`.
+    /// Connection-oriented carriers can lift pre-association timeouts once this
+    /// authoritative lifecycle signal arrives; `path_abandoned` is guaranteed
+    /// to fire once no active connection retains `addr`.
+    fn path_associated(&self, _addr: &CustomAddr) {}
 
     /// Notify a carrier that no active connection retains a path to `addr`.
     /// Connection-oriented carriers can gracefully close their underlying circuit

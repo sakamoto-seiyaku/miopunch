@@ -340,23 +340,19 @@ pub fn base_bitrate(width: u32, height: u32) -> u32 {
         (3840, 2160, 5000),  // 4K UHD, 8294k pixels
         (7680, 4320, 12000), // 8K UHD, 33177k pixels
     ];
-    let pixels = width * height;
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 {
+        return 0;
+    }
 
     let (preset_pixels, preset_bitrate) = RESOLUTION_PRESETS
         .iter()
-        .map(|(w, h, bitrate)| (w * h, bitrate))
-        .min_by_key(|(preset_pixels, _)| {
-            if *preset_pixels >= pixels {
-                preset_pixels - pixels
-            } else {
-                pixels - preset_pixels
-            }
-        })
-        .unwrap_or(((1920 * 1080) as u32, &2073)); // default 1080p
+        .map(|(w, h, bitrate)| (u64::from(*w) * u64::from(*h), *bitrate))
+        .min_by_key(|(preset_pixels, _)| preset_pixels.abs_diff(pixels))
+        .unwrap_or((1920 * 1080, 2073)); // default 1080p
 
-    let bitrate = (*preset_bitrate as f32 * (pixels as f32 / preset_pixels as f32)).round() as u32;
-
-    bitrate
+    let scaled = f64::from(preset_bitrate) * (pixels as f64 / preset_pixels as f64);
+    scaled.clamp(0.0, f64::from(u32::MAX)).round() as u32
 }
 
 #[cfg(test)]
@@ -371,6 +367,14 @@ mod tests {
         assert_eq!(hardware_bitrate(Codec::H264, 1280, 720, 1.0), 2000);
         assert_eq!(hardware_bitrate(Codec::Hevc, 1280, 720, 1.0), 1500);
         assert_eq!(hardware_bitrate(Codec::Av1, 1280, 720, 1.0), 1500);
+    }
+
+    #[test]
+    fn base_bitrate_handles_zero_and_large_dimensions_without_overflow() {
+        assert_eq!(base_bitrate(0, 1080), 0);
+        assert_eq!(base_bitrate(1920, 0), 0);
+        assert!(base_bitrate(100_000, 100_000) > 0);
+        assert_eq!(base_bitrate(u32::MAX, u32::MAX), u32::MAX);
     }
 
     #[test]

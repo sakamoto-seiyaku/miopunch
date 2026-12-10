@@ -189,8 +189,11 @@ pub struct NativeNetwork {
     pub(crate) management_instance: [u8; 16],
     pub(crate) directory: PathBuf,
     pub(crate) device_naming: DeviceNaming,
+    pub(crate) replacement_ready: bool,
     udp: Arc<NatConnector>,
     control_udp_rounds: Arc<OnceLock<RoundState>>,
+    #[cfg(feature = "miopunch-test-hooks")]
+    suppress_member_direct_announcements: bool,
 }
 
 impl NativeNetwork {
@@ -471,13 +474,20 @@ impl NativeNetwork {
         if path.join("migration.invitation").exists() || path.join("migration.managed").exists() {
             return Err(NodeError::MigrationManaged);
         }
-        let node = Self::open_migration_context(path).await?;
+        let mut node = Self::open_migration_context(path).await?;
         // The lower-level public opener has the same inherited-counter stop
         // as the client host; opening a known backup is itself an activation.
-        crate::native_node_replacement::prepare_for_open(&node)
+        node.replacement_ready = crate::native_node_replacement::prepare_for_open(&node)
             .await
             .map_err(|_| NodeError::InvalidData)?;
         Ok(node)
+    }
+
+    /// Whether this opened copy has satisfied replacement qualification and may
+    /// participate in member business protocols. Restored backup copies remain
+    /// `false` until current-member verification completes.
+    pub fn replacement_ready(&self) -> bool {
+        self.replacement_ready
     }
 
     pub(crate) fn check_replacement_open(path: &Path) -> Result<(), NodeError> {
@@ -620,8 +630,11 @@ impl NativeNetwork {
             management_instance: rand::random(),
             directory: path.to_path_buf(),
             device_naming,
+            replacement_ready: true,
             udp: Arc::new(udp),
             control_udp_rounds: Arc::default(),
+            #[cfg(feature = "miopunch-test-hooks")]
+            suppress_member_direct_announcements: false,
         };
         node.restore_rotation_gate().await?;
         // Completed recovery and the signed canonical creation history remain
@@ -743,6 +756,7 @@ impl NativeNetwork {
             #[cfg(feature = "rtc-probe")]
             None,
             None,
+            true,
         )
         .await
         .map(|(endpoint, _, _, _, _, _)| endpoint)
@@ -757,9 +771,18 @@ impl NativeNetwork {
         rtc: crate::rtc_transport::RtcTransport,
     ) -> Result<RestrictedEndpoint, NodeError> {
         let resources = self.resource_configuration()?;
-        self.bind_endpoint_with_resources(builder, &resources, false, MemberProtocols::Raw, None, Some(rtc), None)
-            .await
-            .map(|(endpoint, _, _, _, _, _)| endpoint)
+        self.bind_endpoint_with_resources(
+            builder,
+            &resources,
+            false,
+            MemberProtocols::Raw,
+            None,
+            Some(rtc),
+            None,
+            true,
+        )
+        .await
+        .map(|(endpoint, _, _, _, _, _)| endpoint)
     }
 
     async fn bind_endpoint_with_resources(
@@ -771,6 +794,7 @@ impl NativeNetwork {
         member_relay: Option<&crate::member_relay_provider::MemberRelayProvider>,
         #[cfg(feature = "rtc-probe")] rtc: Option<crate::rtc_transport::RtcTransport>,
         contact_override: Option<Arc<crate::mqtt_transport::MqttTransport>>,
+        enforce_replacement_qualification: bool,
     ) -> Result<
         (
             RestrictedEndpoint,
@@ -985,6 +1009,13 @@ impl NativeNetwork {
         };
         #[cfg(feature = "rtc-probe")]
         let coordinator = coordinator.with_rtc(rtc.clone());
+        if enforce_replacement_qualification && !self.replacement_ready {
+            self.gate
+                .restrict_lifecycle(Some(std::collections::BTreeSet::from([
+                    crate::admission_gate::ADMISSION_REQUEST_ALPN.to_vec(),
+                    crate::admission_gate::PRECODE_REQUEST_ALPN.to_vec(),
+                ])));
+        }
         let gate = self.gate.with_request_coordinator();
         let builder = restricted_native_builder(
             builder.secret_key(SecretKey::from_bytes(self.node_key.as_bytes())),
@@ -1088,6 +1119,11 @@ impl NativeNetwork {
         .await
     }
 
+    #[cfg(feature = "miopunch-test-hooks")]
+    pub(crate) fn test_suppress_member_direct_announcements(&mut self) {
+        self.suppress_member_direct_announcements = true;
+    }
+
     pub(crate) async fn bind_application_endpoint(
         &self,
         bind_ip: Ipv4Addr,
@@ -1097,19 +1133,33 @@ impl NativeNetwork {
             .ack_eliciting_threshold(iroh::endpoint::VarInt::from_u32(10))
             .max_ack_delay(Some(std::time::Duration::from_millis(2)))
             .reordering_threshold(iroh::endpoint::VarInt::from_u32(4));
-        self.bind_configured_endpoint_with_options(
-            crate::endpoint_crypto::prefer_product_cipher(Endpoint::builder(presets::Minimal))
-                .transport_config(iroh::endpoint::QuicTransportConfig::builder()
-                    .stream_receive_window(2_500_000u32.into())
-                    .ack_frequency_config(Some(ack_frequency))
-                    .build())
+        let config = self.resource_configuration()?;
+        let builder =
+            crate::endpoint_crypto::prefer_product_cipher(Endpoint::builder(presets::Minimal));
+        #[cfg(feature = "miopunch-test-hooks")]
+        let builder = if self.suppress_member_direct_announcements {
+            builder.test_suppress_member_direct_announcements()
+        } else {
+            builder
+        };
+        self.bind_endpoint_using_config(
+            builder
+                .transport_config(
+                    iroh::endpoint::QuicTransportConfig::builder()
+                        .stream_receive_window(2_500_000u32.into())
+                        .ack_frequency_config(Some(ack_frequency))
+                        .build(),
+                )
                 .bind_addr(SocketAddr::from((bind_ip, 0)))
                 .map_err(|_| NodeError::InvalidData)?,
+            config,
             #[cfg(feature = "rtc-probe")]
             None,
             None,
             MemberProtocols::Shared,
-        ).await
+            false,
+        )
+        .await
     }
 
     /// The formal startup with advanced local socket/TLS settings. Saved
@@ -1177,11 +1227,15 @@ impl NativeNetwork {
     ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
         let config = self.resource_configuration()?;
         self.bind_endpoint_using_config(
-            builder, config,
+            builder,
+            config,
             #[cfg(feature = "rtc-probe")]
             rtc,
-            contact_override, protocols,
-        ).await
+            contact_override,
+            protocols,
+            true,
+        )
+        .await
     }
 
     pub(crate) async fn bind_migration_facilities(
@@ -1190,15 +1244,20 @@ impl NativeNetwork {
         config: crate::resources::ResourceConfig,
     ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
         let timeout = std::time::Duration::from_millis(config.maintenance.contact_timeout_ms);
-        Ok(self.bind_endpoint_using_config(
-            Endpoint::builder(presets::Minimal)
-                .bind_addr(SocketAddr::from((bind, 0)))
-                .map_err(|_| NodeError::InvalidData)?,
-            config,
-            #[cfg(feature = "rtc-probe")]
-            None,
-            None, MemberProtocols::Raw,
-        ).await?.with_contact_timeout(timeout)?)
+        Ok(self
+            .bind_endpoint_using_config(
+                Endpoint::builder(presets::Minimal)
+                    .bind_addr(SocketAddr::from((bind, 0)))
+                    .map_err(|_| NodeError::InvalidData)?,
+                config,
+                #[cfg(feature = "rtc-probe")]
+                None,
+                None,
+                MemberProtocols::Raw,
+                true,
+            )
+            .await?
+            .with_contact_timeout(timeout)?)
     }
 
     async fn bind_endpoint_using_config(
@@ -1208,6 +1267,7 @@ impl NativeNetwork {
         #[cfg(feature = "rtc-probe")] rtc: Option<crate::rtc_transport::RtcTransport>,
         contact_override: Option<Arc<crate::mqtt_transport::MqttTransport>>,
         protocols: MemberProtocols,
+        enforce_replacement_qualification: bool,
     ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
         #[cfg(feature = "rtc-probe")]
         let rtc_installed = rtc.is_some();
@@ -1232,6 +1292,7 @@ impl NativeNetwork {
                 #[cfg(feature = "rtc-probe")]
                 rtc.clone(),
                 contact_override,
+                enforce_replacement_qualification,
             )
             .await?;
         let member_contacts = Arc::new(crate::member_contacts::MemberContacts::open(
@@ -1789,5 +1850,79 @@ mod tests {
         ));
         assert!(staging.is_dir());
         assert!(target.is_dir());
+    }
+
+    #[tokio::test]
+    async fn unqualified_replacement_copy_rejects_member_business_protocols() {
+        use std::net::Ipv4Addr;
+
+        use iroh::endpoint::BeforeConnectOutcome;
+
+        use super::NativeNetwork;
+        use crate::admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope};
+        use crate::offline_replica::REPLICA_ALPN;
+
+        const TEST_BUSINESS: &[u8] = b"miopunch/test-business/1";
+
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dir.path().join("origin");
+        let backup = dir.path().join("backup");
+        let restored_path = dir.path().join("restored");
+
+        let admin = NativeNetwork::create(&origin).await.unwrap();
+        assert!(admin.replacement_ready());
+        admin.create_backup(&backup).await.unwrap();
+
+        let restored = NativeNetwork::restore_backup(&backup, &restored_path)
+            .await
+            .unwrap();
+        assert!(
+            !restored.replacement_ready(),
+            "restored backup copy must remain unqualified until current-member verification"
+        );
+        restored
+            .admission_gate()
+            .register_protocol(TEST_BUSINESS, ProtocolScope::Member);
+        restored
+            .admission_gate()
+            .register_protocol(REPLICA_ALPN, ProtocolScope::Member);
+        let restored_ep = restored.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+
+        let peer = iroh::EndpointAddr::new(iroh::SecretKey::generate().public());
+        assert!(matches!(
+            restored
+                .admission_gate()
+                .before_connect(&peer, TEST_BUSINESS),
+            BeforeConnectOutcome::Reject
+        ));
+        assert!(matches!(
+            restored
+                .admission_gate()
+                .before_connect(&peer, REPLICA_ALPN),
+            BeforeConnectOutcome::Reject
+        ));
+        assert!(matches!(
+            restored
+                .admission_gate()
+                .before_connect(&peer, ADMISSION_REQUEST_ALPN),
+            BeforeConnectOutcome::Accept
+        ));
+        restored_ep.close().await;
+        restored.close().await;
+
+        let reopened = NativeNetwork::open(&origin).await.unwrap();
+        assert!(reopened.replacement_ready());
+        reopened
+            .admission_gate()
+            .register_protocol(TEST_BUSINESS, ProtocolScope::Member);
+        let reopened_ep = reopened.bind_endpoint(Ipv4Addr::LOCALHOST).await.unwrap();
+        assert!(matches!(
+            reopened
+                .admission_gate()
+                .before_connect(&peer, TEST_BUSINESS),
+            BeforeConnectOutcome::Accept
+        ));
+        reopened_ep.close().await;
+        reopened.close().await;
     }
 }

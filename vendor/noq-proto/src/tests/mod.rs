@@ -4765,9 +4765,14 @@ fn network_change_single_path_recovery() {
     pair.routes.as_basic_mut().passive_migration(Client);
     pair.handle_network_change(Client, None);
 
-    // The path should NOT be closed and there should be no path events
+    // The client sees no path events; the server reports one validated migration.
     pair.drive();
     assert_matches!(pair.poll(Client), None);
+    assert_matches!(
+        pair.poll(Server),
+        Some(Event::Path(PathEvent::Migrated { id: PathId::ZERO }))
+    );
+    assert_matches!(pair.poll(Server), None);
 
     // CID should have been rotated
     let cid_seq_after = pair.conn(Client).active_remote_cid_seq();

@@ -2305,7 +2305,7 @@ impl PreparedAdmission {
                 "ordinaryHandle":false,"dataReleased":false,"freshAck":null,
                 "stableUnchanged":true,"bindingUnchanged":true,"sourceRevision":revision});
             adapter.committed(connection, report.clone());
-            println!("{report}");
+            tracing::debug!(report = %report, "unified control ready");
             self.cancellation.0 = None;
             Ok(())
             }).await;
@@ -2344,7 +2344,7 @@ impl PreparedAdmission {
             "selectedRoute":paths.iter().find(|path|path.is_selected()).map(|path|path.remote_addr().to_string()),
             "probeWatermark":prepared.watermark,"authorizationRevision":revision});
         adapter.committed(connection, report.clone());
-        println!("{report}");
+        tracing::debug!(report = %report, "unified path ready");
         prepared.committed();
         self.cancellation.0 = None;
         Ok(())

@@ -830,6 +830,90 @@ pub enum ResourceContactError {
     PathBudget(crate::connection_coordinator::ConnectError),
 }
 
+const MAX_PENDING_CONTACT_OBSERVATIONS: usize = 64;
+
+struct ContactObservationQueue<T> {
+    state: std::sync::Mutex<ContactObservationState<T>>,
+}
+
+struct ContactObservationState<T> {
+    order: std::collections::VecDeque<iroh::EndpointId>,
+    latest: std::collections::HashMap<iroh::EndpointId, T>,
+    worker_running: bool,
+}
+
+impl<T> Default for ContactObservationQueue<T> {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new(ContactObservationState {
+                order: std::collections::VecDeque::new(),
+                latest: std::collections::HashMap::new(),
+                worker_running: false,
+            }),
+        }
+    }
+}
+
+impl<T: Send + 'static> ContactObservationQueue<T> {
+    fn enqueue_with<F, Fut>(
+        self: &std::sync::Arc<Self>,
+        peer: iroh::EndpointId,
+        item: T,
+        run: F,
+    ) where
+        F: Fn(T) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let start_worker = {
+            let mut state = self.state.lock().unwrap();
+            if state.latest.contains_key(&peer) {
+                state.latest.insert(peer, item);
+            } else {
+                while state.latest.len() >= MAX_PENDING_CONTACT_OBSERVATIONS {
+                    let Some(oldest) = state.order.pop_front() else {
+                        break;
+                    };
+                    state.latest.remove(&oldest);
+                }
+                state.order.push_back(peer);
+                state.latest.insert(peer, item);
+            }
+            if state.worker_running {
+                false
+            } else {
+                state.worker_running = true;
+                true
+            }
+        };
+        if start_worker {
+            let queue = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    let next = {
+                        let mut state = queue.state.lock().unwrap();
+                        let mut picked = None;
+                        while let Some(peer) = state.order.pop_front() {
+                            if let Some(item) = state.latest.remove(&peer) {
+                                picked = Some(item);
+                                break;
+                            }
+                        }
+                        if picked.is_none() {
+                            state.worker_running = false;
+                        }
+                        picked
+                    };
+                    let Some(item) = next else { break };
+                    run(item).await;
+                }
+            });
+        }
+    }
+}
+
+type MemberSessionInstaller =
+    std::sync::Arc<dyn Fn(&iroh::endpoint::MemberConnection) + Send + Sync>;
+
 /// One configured endpoint and its contact budget. Candidate selection and
 /// path maintenance remain in the original iroh engine, not a parallel loop.
 pub struct ResourceEndpoint {
@@ -839,6 +923,8 @@ pub struct ResourceEndpoint {
     backoff: ContactStates,
     pub(crate) contacts: iroh::address_lookup::memory::MemoryLookup,
     pub(crate) member_contacts: Option<std::sync::Arc<crate::member_contacts::MemberContacts>>,
+    contact_observations: std::sync::Arc<ContactObservationQueue<iroh::endpoint::MemberConnection>>,
+    member_session_installer: std::sync::Mutex<Option<MemberSessionInstaller>>,
     pub(crate) member_fusion: Option<(
         iroh::endpoint::MemberFusionEndpoint,
         crate::admission_gate::AdmissionGate,
@@ -1009,6 +1095,8 @@ impl ResourceEndpoint {
             backoff: Default::default(),
             contacts: iroh::address_lookup::memory::MemoryLookup::new(),
             member_contacts: None,
+            contact_observations: std::sync::Arc::new(ContactObservationQueue::default()),
+            member_session_installer: std::sync::Mutex::new(None),
             member_fusion: None,
             member_relay: None,
             responders: Default::default(),
@@ -1163,6 +1251,10 @@ impl ResourceEndpoint {
     pub(crate) fn with_tcp(mut self, tcp: Option<crate::tcp_transport::TcpTransport>) -> Self {
         self.tcp = tcp;
         self
+    }
+
+    pub(crate) fn tcp_transport(&self) -> Option<&crate::tcp_transport::TcpTransport> {
+        self.tcp.as_ref()
     }
 
     #[cfg(all(test, feature = "nat-lab-test-hooks"))]
@@ -1532,6 +1624,45 @@ impl ResourceEndpoint {
         &self.config.maintenance
     }
 
+    pub(crate) fn install_member_session_handler(
+        &self,
+        handler: impl Fn(&iroh::endpoint::MemberConnection) + Send + Sync + 'static,
+    ) {
+        *self.member_session_installer.lock().unwrap() = Some(std::sync::Arc::new(handler));
+    }
+
+    pub(crate) fn clear_member_session_handler(&self) {
+        *self.member_session_installer.lock().unwrap() = None;
+    }
+
+    fn ensure_member_session_mounted(&self, connection: &iroh::endpoint::MemberConnection) {
+        let installer = self.member_session_installer.lock().unwrap().clone();
+        if let Some(installer) = installer {
+            installer(connection);
+        }
+    }
+
+    pub(crate) fn schedule_member_contact_observation(
+        &self,
+        connection: iroh::endpoint::MemberConnection,
+        label: &'static str,
+    ) {
+        let Some(contacts) = self.member_contacts.clone() else {
+            return;
+        };
+        let peer = connection.remote_id();
+        self.contact_observations
+            .enqueue_with(peer, connection, move |connection| {
+                let contacts = contacts.clone();
+                async move {
+                    if let Err(error) = contacts.observe_member(&connection).await {
+                        tracing::warn!(%error, "{label}");
+                        eprintln!("{label}: {error}");
+                    }
+                }
+            });
+    }
+
     async fn connect_member_with_class(
         &self,
         target: iroh::EndpointAddr,
@@ -1544,9 +1675,9 @@ impl ResourceEndpoint {
             .member_fusion
             .as_ref()
             .ok_or(std::io::ErrorKind::Unsupported)?;
-        // Bound caller waiting across contact-cache IO, reuse, dialing and
-        // observation. Already dispatched blocking writes retain publication
-        // ownership when this future is dropped; iroh retains the session.
+        // Bound caller waiting across contact-cache candidate reads, reuse and
+        // dialing. Post-qualification contact persistence runs asynchronously
+        // off the delivery path so slow cache writes never time out a ready session.
         tokio::select! {
             biased;
             _ = gate.member_contact_ended(target.id) => Err(std::io::ErrorKind::PermissionDenied.into()),
@@ -1577,6 +1708,7 @@ impl ResourceEndpoint {
                 connection.learn_repair_contacts(restricted);
             }
             let _ = tokio::time::timeout_at(deadline, owner.learn_path_candidates(target)).await;
+            self.ensure_member_session_mounted(&connection);
             return Ok(connection);
         }
         use iroh::endpoint::MemberDialSource;
@@ -1712,12 +1844,11 @@ impl ResourceEndpoint {
         if !restricted.is_empty() {
             connection.learn_repair_contacts(restricted);
         }
-        if let Some(contacts) = &self.member_contacts
-            && let Err(error) = contacts.observe_member(&connection).await
-        {
-            tracing::warn!(%error, "could not save member data path");
-            eprintln!("could not save member data path: {error}");
-        }
+        self.ensure_member_session_mounted(&connection);
+        self.schedule_member_contact_observation(
+            connection.clone(),
+            "could not save member data path",
+        );
         Ok(connection)
     }
 
@@ -2227,9 +2358,11 @@ impl Drop for ResourceEndpoint {
 #[cfg(test)]
 mod tests {
     use super::{
-        NonZeroU16, Resource, ResourceConfig, ResourceTable, ResourceUse, SignedResourceTable,
-        SigningKey, resource_origin,
+        ContactObservationQueue, MAX_PENDING_CONTACT_OBSERVATIONS, NonZeroU16, Resource,
+        ResourceConfig, ResourceTable, ResourceUse, SignedResourceTable, SigningKey,
+        resource_origin,
     };
+    use std::time::Duration;
 
     #[test]
     fn qad_port_override_applies_only_to_permitted_observation() {
@@ -2316,5 +2449,85 @@ mod tests {
         .unwrap();
         assert!(config.apply_signed_update(&rollback).is_err());
         assert_eq!(config, before);
+    }
+
+    #[tokio::test]
+    async fn contact_observation_queue_deduplicates_and_bounds_with_serial_backpressure() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        fn peer_id(seed: u16) -> iroh::EndpointId {
+            let mut bytes = [0u8; 32];
+            bytes[..2].copy_from_slice(&seed.to_be_bytes());
+            iroh::SecretKey::from_bytes(&bytes).public()
+        }
+
+        let queue = Arc::new(ContactObservationQueue::<usize>::default());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let processed = Arc::new(Mutex::new(Vec::new()));
+
+        let make_runner = || {
+            let gate = gate.clone();
+            let entered = entered.clone();
+            let in_flight = in_flight.clone();
+            let max_in_flight = max_in_flight.clone();
+            let processed = processed.clone();
+            move |value: usize| {
+                let gate = gate.clone();
+                let entered = entered.clone();
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                let processed = processed.clone();
+                async move {
+                    let active = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_in_flight.fetch_max(active, Ordering::AcqRel);
+                    if value == 0 {
+                        entered.notify_one();
+                        gate.notified().await;
+                    }
+                    processed.lock().unwrap().push(value);
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        };
+
+        // First item blocks inside worker; subsequent enqueues must return immediately.
+        queue.enqueue_with(peer_id(0), 0, make_runner());
+        entered.notified().await;
+
+        // Same peer updated twice collapses to the latest value while worker is busy.
+        let dup_peer = peer_id(1);
+        queue.enqueue_with(dup_peer, 10, make_runner());
+        queue.enqueue_with(dup_peer, 11, make_runner());
+        assert_eq!(queue.state.lock().unwrap().latest.get(&dup_peer), Some(&11));
+
+        // Burst beyond MAX_PENDING_CONTACT_OBSERVATIONS stays strictly bounded.
+        for i in 2..(MAX_PENDING_CONTACT_OBSERVATIONS + 20) {
+            queue.enqueue_with(peer_id(i as u16), i, make_runner());
+        }
+        assert_eq!(
+            queue.state.lock().unwrap().latest.len(),
+            MAX_PENDING_CONTACT_OBSERVATIONS
+        );
+
+        gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while queue.state.lock().unwrap().worker_running {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("serial background worker drains bounded queue and exits");
+
+        assert_eq!(max_in_flight.load(Ordering::Acquire), 1);
+        let done = processed.lock().unwrap();
+        assert_eq!(done.first(), Some(&0));
+        assert!(!done.contains(&10), "stale duplicate must be coalesced");
+        assert!(done.len() <= MAX_PENDING_CONTACT_OBSERVATIONS + 1);
     }
 }

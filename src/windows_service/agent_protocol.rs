@@ -94,6 +94,8 @@ const INPUT_TAG_DESKTOP_INJECT_MOTION: u8 = 10;
 const INPUT_TAG_DESKTOP_INJECT_KEY: u8 = 11;
 const INPUT_TAG_DESKTOP_INJECT_BUTTON: u8 = 12;
 const INPUT_TAG_DESKTOP_INJECT_WHEEL: u8 = 13;
+const INPUT_TAG_DESKTOP_RELEASE_KEY: u8 = 15;
+const INPUT_TAG_DESKTOP_RELEASE_BUTTON: u8 = 16;
 
 const INPUT_TAG_CAPTURED_MOTION: u8 = 20;
 const INPUT_TAG_CAPTURED_EVENT_MOTION: u8 = 21;
@@ -155,6 +157,13 @@ pub enum AgentInputPacket {
     DesktopInject {
         focus_generation: u64,
         motion_seq: u64,
+        input: Input,
+    },
+    /// Service -> Agent: P0 DesktopInput release event (key or button with
+    /// explicit `down` edge preserved so Escape tap `down: true` + `down: false`
+    /// is never rewritten into two `down: false` frames) fenced by `focus_generation`.
+    DesktopRelease {
+        focus_generation: u64,
         input: Input,
     },
     /// Agent -> Service: local pointer motion observed while capture is active (edge crossing).
@@ -249,6 +258,28 @@ pub(crate) fn decode_release_input(kind: AgentReleaseKind) -> Result<Input, IpcE
             button: decode_button(button)?,
             down: false,
         }),
+    }
+}
+
+fn decode_bool(raw: u8, field: &str) -> Result<bool, IpcError> {
+    match raw {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(IpcError::ProtocolViolation(format!(
+            "invalid boolean byte {other} for {field}"
+        ))),
+    }
+}
+
+pub fn encode_desktop_release_packet(focus_generation: u64, input: Input) -> Option<IpcFrame> {
+    match input {
+        Input::Key { .. } | Input::Button { .. } => {
+            Some(encode_input_packet(&AgentInputPacket::DesktopRelease {
+                focus_generation,
+                input,
+            }))
+        }
+        Input::Motion(_) | Input::Wheel { .. } => None,
     }
 }
 
@@ -392,9 +423,21 @@ pub fn decode_video_fragment(payload: &[u8]) -> Result<VideoFragment<'_>, IpcErr
             "invalid video fragment index {frag_index}/{frag_count}"
         )));
     }
+    let expected_frag_count = total_len.div_ceil(VIDEO_FRAGMENT_BYTES);
+    if usize::from(frag_count) != expected_frag_count {
+        return Err(IpcError::ProtocolViolation(format!(
+            "video fragment count {frag_count} does not match expected {expected_frag_count} for total_len={total_len}"
+        )));
+    }
     if chunk.is_empty() || chunk.len() > VIDEO_FRAGMENT_BYTES {
         return Err(IpcError::ProtocolViolation(format!(
             "invalid video fragment chunk size {} bytes",
+            chunk.len()
+        )));
+    }
+    if frag_index + 1 < frag_count && chunk.len() != VIDEO_FRAGMENT_BYTES {
+        return Err(IpcError::ProtocolViolation(format!(
+            "non-final video fragment {frag_index}/{frag_count} must be {VIDEO_FRAGMENT_BYTES} bytes, got {}",
             chunk.len()
         )));
     }
@@ -526,6 +569,7 @@ impl VideoFragmentReassembler {
 
         if state.stream_id != frag.stream_id
             || state.sequence != frag.sequence
+            || state.capture_us != frag.capture_us
             || state.frag_count != frag.frag_count
             || state.total_len != frag.total_len
             || state.random_access != frag.random_access
@@ -849,6 +893,27 @@ pub fn encode_input_packet(packet: &AgentInputPacket) -> IpcFrame {
                 payload.extend_from_slice(&delta.to_le_bytes());
             }
         },
+        AgentInputPacket::DesktopRelease {
+            focus_generation,
+            input,
+        } => match input {
+            Input::Key { key, down } => {
+                payload.push(INPUT_TAG_DESKTOP_RELEASE_KEY);
+                payload.extend_from_slice(&focus_generation.to_le_bytes());
+                payload.extend_from_slice(&key.page.to_le_bytes());
+                payload.extend_from_slice(&key.usage.to_le_bytes());
+                payload.push(u8::from(down));
+            }
+            Input::Button { button, down } => {
+                payload.push(INPUT_TAG_DESKTOP_RELEASE_BUTTON);
+                payload.extend_from_slice(&focus_generation.to_le_bytes());
+                payload.push(encode_button(button));
+                payload.push(u8::from(down));
+            }
+            Input::Motion(_) | Input::Wheel { .. } => {
+                debug_assert!(false, "DesktopRelease only encodes Key or Button inputs");
+            }
+        },
         AgentInputPacket::DesktopCapturedMotion {
             cursor,
             delta,
@@ -916,7 +981,7 @@ pub fn decode_input_packet(payload: &[u8]) -> Result<AgentInputPacket, IpcError>
             input_generation: u64::from_le_bytes(body[8..16].try_into().unwrap()),
             event: StreamInputWireEvent::Button {
                 button: decode_mouse_button(body[16])?,
-                down: body[17] != 0,
+                down: decode_bool(body[17], "stream_button.down")?,
             },
         }),
         INPUT_TAG_STREAM_KEY if body.len() == 19 => Ok(AgentInputPacket::StreamViewer {
@@ -924,7 +989,7 @@ pub fn decode_input_packet(payload: &[u8]) -> Result<AgentInputPacket, IpcError>
             input_generation: u64::from_le_bytes(body[8..16].try_into().unwrap()),
             event: StreamInputWireEvent::Key {
                 usage: u16::from_le_bytes(body[16..18].try_into().unwrap()),
-                down: body[18] != 0,
+                down: decode_bool(body[18], "stream_key.down")?,
             },
         }),
         INPUT_TAG_STREAM_WHEEL if body.len() == 18 => Ok(AgentInputPacket::StreamViewer {
@@ -957,7 +1022,7 @@ pub fn decode_input_packet(payload: &[u8]) -> Result<AgentInputPacket, IpcError>
                     page: u16::from_le_bytes(body[8..10].try_into().unwrap()),
                     usage: u16::from_le_bytes(body[10..12].try_into().unwrap()),
                 },
-                down: body[12] != 0,
+                down: decode_bool(body[12], "desktop_inject_key.down")?,
             },
         }),
         INPUT_TAG_DESKTOP_INJECT_BUTTON if body.len() == 10 => {
@@ -966,7 +1031,7 @@ pub fn decode_input_packet(payload: &[u8]) -> Result<AgentInputPacket, IpcError>
                 motion_seq: 0,
                 input: Input::Button {
                     button: decode_button(body[8])?,
-                    down: body[9] != 0,
+                    down: decode_bool(body[9], "desktop_inject_button.down")?,
                 },
             })
         }
@@ -974,10 +1039,29 @@ pub fn decode_input_packet(payload: &[u8]) -> Result<AgentInputPacket, IpcError>
             focus_generation: u64::from_le_bytes(body[0..8].try_into().unwrap()),
             motion_seq: 0,
             input: Input::Wheel {
-                horizontal: body[8] != 0,
+                horizontal: decode_bool(body[8], "desktop_inject_wheel.horizontal")?,
                 delta: i16::from_le_bytes(body[9..11].try_into().unwrap()),
             },
         }),
+        INPUT_TAG_DESKTOP_RELEASE_KEY if body.len() == 13 => Ok(AgentInputPacket::DesktopRelease {
+            focus_generation: u64::from_le_bytes(body[0..8].try_into().unwrap()),
+            input: Input::Key {
+                key: PhysicalKey {
+                    page: u16::from_le_bytes(body[8..10].try_into().unwrap()),
+                    usage: u16::from_le_bytes(body[10..12].try_into().unwrap()),
+                },
+                down: decode_bool(body[12], "desktop_release_key.down")?,
+            },
+        }),
+        INPUT_TAG_DESKTOP_RELEASE_BUTTON if body.len() == 10 => {
+            Ok(AgentInputPacket::DesktopRelease {
+                focus_generation: u64::from_le_bytes(body[0..8].try_into().unwrap()),
+                input: Input::Button {
+                    button: decode_button(body[8])?,
+                    down: decode_bool(body[9], "desktop_release_button.down")?,
+                },
+            })
+        }
         INPUT_TAG_CAPTURED_MOTION if body.len() == 17 => {
             Ok(AgentInputPacket::DesktopCapturedMotion {
                 cursor: Point::new(
@@ -988,7 +1072,7 @@ pub fn decode_input_packet(payload: &[u8]) -> Result<AgentInputPacket, IpcError>
                     i32::from_le_bytes(body[8..12].try_into().unwrap()),
                     i32::from_le_bytes(body[12..16].try_into().unwrap()),
                 ),
-                left_held: body[16] != 0,
+                left_held: decode_bool(body[16], "captured_motion.left_held")?,
             })
         }
         INPUT_TAG_CAPTURED_EVENT_MOTION if body.len() == 16 => {
@@ -1008,7 +1092,7 @@ pub fn decode_input_packet(payload: &[u8]) -> Result<AgentInputPacket, IpcError>
                         page: u16::from_le_bytes(body[8..10].try_into().unwrap()),
                         usage: u16::from_le_bytes(body[10..12].try_into().unwrap()),
                     },
-                    down: body[12] != 0,
+                    down: decode_bool(body[12], "captured_event_key.down")?,
                 },
             })
         }
@@ -1017,7 +1101,7 @@ pub fn decode_input_packet(payload: &[u8]) -> Result<AgentInputPacket, IpcError>
                 generation: u64::from_le_bytes(body[0..8].try_into().unwrap()),
                 input: Input::Button {
                     button: decode_button(body[8])?,
-                    down: body[9] != 0,
+                    down: decode_bool(body[9], "captured_event_button.down")?,
                 },
             })
         }
@@ -1025,7 +1109,7 @@ pub fn decode_input_packet(payload: &[u8]) -> Result<AgentInputPacket, IpcError>
             Ok(AgentInputPacket::DesktopCapturedEvent {
                 generation: u64::from_le_bytes(body[0..8].try_into().unwrap()),
                 input: Input::Wheel {
-                    horizontal: body[8] != 0,
+                    horizontal: decode_bool(body[8], "captured_event_wheel.horizontal")?,
                     delta: i16::from_le_bytes(body[9..11].try_into().unwrap()),
                 },
             })
@@ -1163,16 +1247,23 @@ pub fn priority_egress_channel_with_capacities(
 }
 
 fn is_p0_release(frame: &IpcFrame) -> bool {
-    matches!(
-        frame,
+    match frame {
         IpcFrame::Control(
             ControlMessage::StreamInputRelease { .. }
-                | ControlMessage::DesktopInputRelease { .. }
-                | ControlMessage::DesktopInputResumeLocal { .. }
-                | ControlMessage::StreamStop { .. }
-                | ControlMessage::Shutdown { .. }
-        )
-    )
+            | ControlMessage::DesktopInputRelease { .. }
+            | ControlMessage::DesktopInputResumeLocal { .. }
+            | ControlMessage::StreamStop { .. }
+            | ControlMessage::Shutdown { .. },
+        ) => true,
+        IpcFrame::Binary(BinaryFrame {
+            channel: BinaryChannelKind::DesktopInputEvent,
+            payload,
+        }) => matches!(
+            payload.first().copied(),
+            Some(INPUT_TAG_DESKTOP_RELEASE_KEY | INPUT_TAG_DESKTOP_RELEASE_BUTTON)
+        ),
+        _ => false,
+    }
 }
 
 fn p0_coalescing_key(frame: &IpcFrame) -> Option<(u8, u64)> {
@@ -1898,5 +1989,113 @@ mod priority_queue_tests {
             ))
         ));
         assert!(rx.pop_next().is_none());
+    }
+
+    #[test]
+    fn desktop_release_packet_preserves_escape_down_and_uses_p0_release_capacity() {
+        let esc_down = Input::Key {
+            key: PhysicalKey {
+                page: 0x07,
+                usage: 0x29,
+            },
+            down: true,
+        };
+        let esc_up = Input::Key {
+            key: PhysicalKey {
+                page: 0x07,
+                usage: 0x29,
+            },
+            down: false,
+        };
+        let frame_down = encode_desktop_release_packet(42, esc_down).expect("key release encodes");
+        let frame_up = encode_desktop_release_packet(42, esc_up).expect("key up encodes");
+        assert!(is_p0_release(&frame_down));
+        assert!(is_p0_release(&frame_up));
+        assert_eq!(
+            input_packet(frame_down.clone()),
+            AgentInputPacket::DesktopRelease {
+                focus_generation: 42,
+                input: esc_down,
+            }
+        );
+        assert_eq!(
+            input_packet(frame_up),
+            AgentInputPacket::DesktopRelease {
+                focus_generation: 42,
+                input: esc_up,
+            }
+        );
+
+        let (tx, _rx) = priority_egress_channel();
+        for seq in 0..P0_CONTROL_CAPACITY {
+            assert!(tx.send_p0_control(ControlMessage::Ping { seq: seq as u64 }));
+        }
+        assert!(
+            tx.send_p0_frame(frame_down),
+            "binary DesktopRelease must use reserved P0 release capacity"
+        );
+    }
+
+    #[test]
+    fn decode_input_packet_rejects_invalid_boolean_bytes() {
+        let IpcFrame::Binary(mut frame) = encode_input_packet(&AgentInputPacket::DesktopInject {
+            focus_generation: 7,
+            motion_seq: 0,
+            input: Input::Key {
+                key: PhysicalKey {
+                    page: 0x07,
+                    usage: 0x04,
+                },
+                down: true,
+            },
+        }) else {
+            panic!("expected binary frame");
+        };
+        *frame.payload.last_mut().unwrap() = 2;
+        assert!(matches!(
+            decode_input_packet(&frame.payload),
+            Err(IpcError::ProtocolViolation(_))
+        ));
+    }
+
+    #[test]
+    fn video_fragment_reassembler_rejects_mismatched_capture_us_and_bad_frag_count() {
+        let frame = AgentVideoFrame {
+            stream_id: 9,
+            frame: Frame {
+                sequence: 3,
+                capture_us: 1_000,
+                random_access: true,
+                data: vec![0xAB; VIDEO_FRAGMENT_BYTES + 128],
+            },
+            reconfigured: false,
+            reconfig_epoch: 0,
+        };
+        let frags = encode_video_frame_fragments(&frame).unwrap();
+        assert_eq!(frags.len(), 2);
+
+        let IpcFrame::Binary(f0) = &frags[0] else {
+            panic!("expected binary");
+        };
+        let IpcFrame::Binary(mut f1) = frags[1].clone() else {
+            panic!("expected binary");
+        };
+        // Tamper capture_us in fragment 1 (bytes 16..24).
+        f1.payload[16..24].copy_from_slice(&2_000u64.to_le_bytes());
+
+        let mut reassembler = VideoFragmentReassembler::new();
+        assert!(reassembler.push(&f0.payload).unwrap().is_none());
+        assert!(matches!(
+            reassembler.push(&f1.payload),
+            Err(IpcError::ProtocolViolation(_))
+        ));
+
+        // Tamper frag_count (bytes 27..29) to 3 when total_len needs 2.
+        let mut bad_count = f0.payload.clone();
+        bad_count[27..29].copy_from_slice(&3u16.to_le_bytes());
+        assert!(matches!(
+            decode_video_fragment(&bad_count),
+            Err(IpcError::ProtocolViolation(_))
+        ));
     }
 }

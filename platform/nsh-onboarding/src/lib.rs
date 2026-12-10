@@ -210,21 +210,29 @@ impl Ui {
             return;
         };
         spawn(async move {
-            let filename = directory.join("MioCube-恢复卡.txt");
-            if !filename.exists() {
-                let (done, saved) = tokio::sync::oneshot::channel();
-                self.send(Action::ExportRecovery(filename.clone(), Some(done)));
-                if !matches!(saved.await, Ok(Ok(()))) {
-                    self.message.set("无法导出恢复卡。".into());
-                    return;
-                }
+            recovery_staging::remove_legacy_card(&directory);
+            let filename = recovery_staging::next_staging_path(&directory);
+            let (done, saved) = tokio::sync::oneshot::channel();
+            self.send(Action::ExportRecovery(filename.clone(), Some(done)));
+            if !matches!(saved.await, Ok(Ok(()))) {
+                let _ = std::fs::remove_file(&filename);
+                self.message.set("无法导出恢复卡。".into());
+                return;
             }
-            *android::SAVE_PATH.lock().expect("recovery export path") = Some(filename);
+            if let Some(previous) = android::SAVE_PATH
+                .lock()
+                .expect("recovery export path")
+                .replace(filename.clone())
+            {
+                let _ = std::fs::remove_file(previous);
+            }
             if !element::open_url("miocube-onboarding-save://open").await {
-                android::SAVE_PATH
-                    .lock()
-                    .expect("recovery export path")
-                    .take();
+                let mut guard = android::SAVE_PATH.lock().expect("recovery export path");
+                if guard.as_ref() == Some(&filename) {
+                    guard.take();
+                }
+                drop(guard);
+                let _ = std::fs::remove_file(&filename);
                 self.message.set("无法打开系统保存窗口。".into());
             }
         });
@@ -634,6 +642,15 @@ fn peer_label(devices: &[node::Device], id: &str) -> String {
 
 #[component]
 pub fn App() -> impl IntoElement {
+    #[cfg(target_os = "android")]
+    {
+        static STARTUP_CLEANUP: std::sync::Once = std::sync::Once::new();
+        STARTUP_CLEANUP.call_once(|| {
+            if let Some(directory) = element::data_dir().or_else(platform_data) {
+                recovery_staging::cleanup_stale_staging_files(&directory);
+            }
+        });
+    }
     #[cfg(feature = "host-runtime")]
     let Some(base) = element::data_dir().or_else(platform_data) else {
         return view().child(text("应用数据目录不可用。"));
@@ -911,6 +928,50 @@ pub fn root() -> element::Root {
     element::Root::of::<App>().app_id(APP_ID)
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod recovery_staging {
+    use std::{
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    const LEGACY_FILENAME: &str = "MioCube-恢复卡.txt";
+    const STAGING_PREFIX: &str = "miocube-recovery-export-";
+    const STAGING_SUFFIX: &str = ".tmp";
+    static NEXT_STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    pub(crate) fn next_staging_path(directory: &Path) -> PathBuf {
+        let seq = NEXT_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        directory.join(format!("{STAGING_PREFIX}{pid}-{nanos}-{seq}{STAGING_SUFFIX}"))
+    }
+
+    pub(crate) fn remove_legacy_card(directory: &Path) {
+        let _ = std::fs::remove_file(directory.join(LEGACY_FILENAME));
+    }
+
+    pub(crate) fn cleanup_stale_staging_files(directory: &Path) {
+        remove_legacy_card(directory);
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with(STAGING_PREFIX) && name.ends_with(STAGING_SUFFIX) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 mod android {
     use nsh::jni::{
@@ -936,9 +997,13 @@ mod android {
         let Some(path) = SAVE_PATH.lock().expect("recovery export path").take() else {
             return std::ptr::null_mut();
         };
-        env.new_string(path.to_string_lossy())
-            .map(|value| value.into_raw())
-            .unwrap_or_default()
+        match env.new_string(path.to_string_lossy()) {
+            Ok(value) => value.into_raw(),
+            Err(_) => {
+                let _ = std::fs::remove_file(&path);
+                std::ptr::null_mut()
+            }
+        }
     }
 
     #[unsafe(no_mangle)]

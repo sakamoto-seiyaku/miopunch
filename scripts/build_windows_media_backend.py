@@ -2,6 +2,7 @@
 """Build and stage MioCube's same-process Windows FFmpeg bridge via host mingw-w64."""
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -11,7 +12,8 @@ import subprocess
 import time
 
 from build_nsh_windows import require_mingw_tools
-from cargo_cache import ROOT, allocate_receipt_directory, cache_lease, disk_state, prune_receipts
+from cargo_cache import ARTIFACTS, ROOT, allocate_receipt_directory, cache_lease, disk_state, prune_receipts
+from pin_artifact import create_artifact_directory
 from prepare_windows_media_ffmpeg import SDK, prepare
 
 DEFAULT_RUNTIME_DIR = ROOT / ".artifacts/tools/windows-media-runtime"
@@ -44,101 +46,101 @@ def build(output: Path | None = None, runtime_dir: Path | None = None) -> dict:
     mingw = "host-mingw-w64"
 
     auto_receipt = output is None
-    receipt_dir = (
-        allocate_receipt_directory("win-media-bridge")
-        if auto_receipt
-        else output.resolve()
-    )
-    receipt_dir.mkdir(parents=True, exist_ok=False)
-    runtime = (
-        (runtime_dir.resolve() if runtime_dir is not None else DEFAULT_RUNTIME_DIR)
-        if auto_receipt
-        else (receipt_dir / "runtime" if runtime_dir is None else runtime_dir.resolve())
-    )
+    with ExitStack() as active:
+        if auto_receipt:
+            receipt_dir = allocate_receipt_directory("win-media-bridge", active=active)
+        else:
+            receipt_dir = output.resolve()
+            create_artifact_directory(receipt_dir, active, store=ARTIFACTS)
+        runtime = (
+            (runtime_dir.resolve() if runtime_dir is not None else DEFAULT_RUNTIME_DIR)
+            if auto_receipt
+            else (receipt_dir / "runtime" if runtime_dir is None else runtime_dir.resolve())
+        )
 
-    source = ROOT / "platform/windows-media/native"
-    target = ROOT / "target"
-    artifact = target / "x86_64-pc-windows-gnu/miocube-media/miocube_ffmpeg_bridge.dll"
-    report = {
-        "exit": None,
-        "toolchain": mingw,
-        "sdk": sdk,
-        "runtimeDir": str(runtime),
-        "receipt": str(receipt_dir / "build.json"),
-    }
-    try:
-        with cache_lease(target) as before:
-            report["diskBefore"] = before
-            artifact.parent.mkdir(parents=True, exist_ok=True)
-            command = [
-                "rtk", "proxy", "x86_64-w64-mingw32-gcc",
-                "-std=c11", "-O2", "-Wall", "-Wextra",
-                "-Werror=implicit-function-declaration",
-                "-Werror=incompatible-pointer-types",
-                "-shared", "-static-libgcc", "-Wl,--no-undefined",
-                "-I", str(SDK / "include"),
-                "-I", str(source),
-                str(source / "ffmpeg_bridge.c"),
-                "-L", str(SDK / "lib"),
-                "-lavcodec", "-lavutil", "-lswscale", "-lswresample",
-                "-ld3d11", "-ldxgi", "-ldxguid", "-lole32", "-luuid",
-                "-o", str(artifact),
-            ]
-            report["command"] = command
-            start = time.monotonic()
-            with (
-                (receipt_dir / "compiler.stdout").open("w") as stdout,
-                (receipt_dir / "compiler.stderr").open("w") as stderr,
-            ):
-                result = subprocess.run(command, cwd=ROOT, stdout=stdout, stderr=stderr)
-            report.update(exit=result.returncode, seconds=round(time.monotonic() - start, 3))
-            if result.returncode:
-                raise RuntimeError(
-                    f"Windows media bridge compilation failed; inspect {receipt_dir / 'compiler.stderr'}"
-                )
+        source = ROOT / "platform/windows-media/native"
+        target = ROOT / "target"
+        artifact = target / "x86_64-pc-windows-gnu/miocube-media/miocube_ffmpeg_bridge.dll"
+        report = {
+            "exit": None,
+            "toolchain": mingw,
+            "sdk": sdk,
+            "runtimeDir": str(runtime),
+            "receipt": str(receipt_dir / "build.json"),
+        }
+        try:
+            with cache_lease(target) as before:
+                report["diskBefore"] = before
+                artifact.parent.mkdir(parents=True, exist_ok=True)
+                command = [
+                    "rtk", "proxy", "x86_64-w64-mingw32-gcc",
+                    "-std=c11", "-O2", "-Wall", "-Wextra",
+                    "-Werror=implicit-function-declaration",
+                    "-Werror=incompatible-pointer-types",
+                    "-shared", "-static-libgcc", "-Wl,--no-undefined",
+                    "-I", str(SDK / "include"),
+                    "-I", str(source),
+                    str(source / "ffmpeg_bridge.c"),
+                    "-L", str(SDK / "lib"),
+                    "-lavcodec", "-lavutil", "-lswscale", "-lswresample",
+                    "-ld3d11", "-ldxgi", "-ldxguid", "-lole32", "-luuid",
+                    "-o", str(artifact),
+                ]
+                report["command"] = command
+                start = time.monotonic()
+                with (
+                    (receipt_dir / "compiler.stdout").open("w") as stdout,
+                    (receipt_dir / "compiler.stderr").open("w") as stderr,
+                ):
+                    result = subprocess.run(command, cwd=ROOT, stdout=stdout, stderr=stderr)
+                report.update(exit=result.returncode, seconds=round(time.monotonic() - start, 3))
+                if result.returncode:
+                    raise RuntimeError(
+                        f"Windows media bridge compilation failed; inspect {receipt_dir / 'compiler.stderr'}"
+                    )
 
-            runtime.mkdir(parents=True, exist_ok=True)
-            bridge_dest = runtime / artifact.name
-            if bridge_dest.exists() or bridge_dest.is_symlink():
-                bridge_dest.chmod(0o644)
-                bridge_dest.unlink()
-            shutil.copy2(artifact, bridge_dest)
-            bridge_dest.chmod(0o444)
+                runtime.mkdir(parents=True, exist_ok=True)
+                bridge_dest = runtime / artifact.name
+                if bridge_dest.exists() or bridge_dest.is_symlink():
+                    bridge_dest.chmod(0o644)
+                    bridge_dest.unlink()
+                shutil.copy2(artifact, bridge_dest)
+                bridge_dest.chmod(0o444)
 
-            runtime_manifest = {
-                artifact.name: {
-                    "path": str(bridge_dest),
-                    "bytes": bridge_dest.stat().st_size,
-                    "sha256": sha256(bridge_dest),
+                runtime_manifest = {
+                    artifact.name: {
+                        "path": str(bridge_dest),
+                        "bytes": bridge_dest.stat().st_size,
+                        "sha256": sha256(bridge_dest),
+                    }
                 }
-            }
-            for dll_name in FFMPEG_DLLS:
-                src_dll = SDK / "bin" / dll_name
-                dst_dll = runtime / dll_name
-                mode = link_or_copy_readonly(src_dll, dst_dll)
-                runtime_manifest[dll_name] = {
-                    "path": str(dst_dll),
-                    "source": str(src_dll),
-                    "mode": mode,
-                    "bytes": dst_dll.stat().st_size,
-                    "sha256": sha256(dst_dll),
-                }
+                for dll_name in FFMPEG_DLLS:
+                    src_dll = SDK / "bin" / dll_name
+                    dst_dll = runtime / dll_name
+                    mode = link_or_copy_readonly(src_dll, dst_dll)
+                    runtime_manifest[dll_name] = {
+                        "path": str(dst_dll),
+                        "source": str(src_dll),
+                        "mode": mode,
+                        "bytes": dst_dll.stat().st_size,
+                        "sha256": sha256(dst_dll),
+                    }
 
-            for license_dst, license_src in (
-                (runtime / "FFmpeg-LICENSE.txt", SDK / "LICENSE.txt"),
-                (runtime / "MioCube-bridge-LICENSE-MIT.txt", ROOT / "platform/windows-media/LICENSE-MIT"),
-            ):
-                if license_dst.exists():
-                    license_dst.chmod(0o644)
-                license_dst.write_bytes(license_src.read_bytes())
-            (runtime / "ffmpeg-receipt.json").write_text(json.dumps(sdk, indent=2) + "\n")
+                for license_dst, license_src in (
+                    (runtime / "FFmpeg-LICENSE.txt", SDK / "LICENSE.txt"),
+                    (runtime / "MioCube-bridge-LICENSE-MIT.txt", ROOT / "platform/windows-media/LICENSE-MIT"),
+                ):
+                    if license_dst.exists():
+                        license_dst.chmod(0o644)
+                    license_dst.write_bytes(license_src.read_bytes())
+                (runtime / "ffmpeg-receipt.json").write_text(json.dumps(sdk, indent=2) + "\n")
 
-            report["runtime"] = runtime_manifest
-            report["diskAfter"] = disk_state(target)
-            if auto_receipt:
-                prune_receipts()
-    finally:
-        (receipt_dir / "build.json").write_text(json.dumps(report, indent=2, default=str) + "\n")
+                report["runtime"] = runtime_manifest
+                report["diskAfter"] = disk_state(target)
+        finally:
+            (receipt_dir / "build.json").write_text(json.dumps(report, indent=2, default=str) + "\n")
+    if auto_receipt:
+        prune_receipts()
     return report
 
 

@@ -76,6 +76,7 @@ struct OutgoingStreamState {
 
 struct ConnSharedState {
     closed: AtomicBool,
+    terminal_reason: Mutex<Option<&'static str>>,
     pending_rpcs: Mutex<HashMap<u64, oneshot::Sender<Result<CollabControl, IpcError>>>>,
     incoming_streams: Mutex<HashMap<u64, IncomingStreamSink>>,
     outgoing_streams: Mutex<HashMap<u64, Arc<OutgoingStreamState>>>,
@@ -87,12 +88,30 @@ impl ConnSharedState {
     fn new() -> Self {
         Self {
             closed: AtomicBool::new(false),
+            terminal_reason: Mutex::new(None),
             pending_rpcs: Mutex::new(HashMap::new()),
             incoming_streams: Mutex::new(HashMap::new()),
             outgoing_streams: Mutex::new(HashMap::new()),
             pending_credits: Mutex::new(HashMap::new()),
             credit_notify: Notify::new(),
         }
+    }
+
+    fn record_terminal_reason(&self, reason: &'static str) {
+        let mut slot = self
+            .terminal_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(reason);
+        }
+    }
+
+    fn terminal_reason(&self) -> Option<&'static str> {
+        *self
+            .terminal_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn is_closed(&self) -> bool {
@@ -175,6 +194,7 @@ pub struct CollabConn {
     session_id: u32,
     capabilities: Vec<String>,
     outbound_tx: mpsc::Sender<IpcFrame>,
+    runtime: Option<tokio::runtime::Handle>,
     cancel: CancellationToken,
     rpc_permits: Arc<Semaphore>,
     next_req_id: AtomicU64,
@@ -212,6 +232,7 @@ impl CollabConn {
             session_id,
             capabilities,
             outbound_tx: outbound_tx.clone(),
+            runtime: tokio::runtime::Handle::try_current().ok(),
             cancel: cancel.clone(),
             rpc_permits: Arc::new(Semaphore::new(COLLAB_MAX_INFLIGHT_RPCS)),
             next_req_id: AtomicU64::new(1),
@@ -229,6 +250,11 @@ impl CollabConn {
                 writer_cancel.clone(),
             )
             .await;
+            writer_shared.record_terminal_reason(if res.is_err() {
+                "writer_error"
+            } else {
+                "writer_closed"
+            });
             writer_cancel.cancel();
             writer_shared.fail_all_pending("writer_exited");
             res
@@ -247,6 +273,11 @@ impl CollabConn {
                 reader_cancel.clone(),
             )
             .await;
+            reader_shared.record_terminal_reason(if res.is_err() {
+                "reader_error"
+            } else {
+                "peer_eof"
+            });
             reader_cancel.cancel();
             reader_shared.fail_all_pending("reader_exited");
             res
@@ -306,29 +337,56 @@ impl CollabConn {
             .map_err(|_| closed_err())
     }
 
-    fn send_control_on_drop(&self, message: CollabControl) {
+    /// Reliable non-blocking enqueue for RPC replies and lifecycle cleanup
+    /// notifications (such as lease releases, drop cancellations, or error
+    /// replies). Attempts an immediate `try_send`; if the 128-frame outbound
+    /// queue is momentarily full, offloads the bounded async send onto the
+    /// connection's Tokio runtime so the message is never silently dropped.
+    /// If no runtime is available or the outbound channel is closed, closes
+    /// the connection so waiting callers fail promptly instead of timing out.
+    pub(crate) fn send_control_reliable(&self, message: CollabControl) -> bool {
         if !self.is_open() {
-            return;
+            return false;
         }
         let frame = IpcFrame::Control(ControlMessage::CollabMessage { message });
         match self.outbound_tx.try_send(frame) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Closed(_)) => self.close("outbound_closed"),
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.close("outbound_closed");
+                false
+            }
             Err(mpsc::error::TrySendError::Full(frame)) => {
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let handle = tokio::runtime::Handle::try_current()
+                    .ok()
+                    .or_else(|| self.runtime.clone());
+                if let Some(handle) = handle {
                     let tx = self.outbound_tx.clone();
                     let cancel = self.cancel.clone();
+                    let shared = Arc::clone(&self.shared);
                     handle.spawn(async move {
                         tokio::select! {
+                            biased;
                             _ = cancel.cancelled() => {}
-                            _ = tx.send(frame) => {}
+                            res = tx.send(frame) => {
+                                if res.is_err() {
+                                    shared.record_terminal_reason("outbound_closed");
+                                    cancel.cancel();
+                                    shared.fail_all_pending("outbound_closed");
+                                }
+                            }
                         }
                     });
+                    true
                 } else {
                     self.close("outbound_unavailable");
+                    false
                 }
             }
         }
+    }
+
+    fn send_control_on_drop(&self, message: CollabControl) {
+        let _ = self.send_control_reliable(message);
     }
 
     /// Sends an RPC request and awaits the matching `req_id` response, enforcing
@@ -1281,20 +1339,16 @@ impl CollabHub {
         });
 
         let mut exit_result = Ok(());
+        let mut reader_done = false;
+        let mut writer_done = false;
+        let external_cancel;
         let detach_reason = tokio::select! {
             biased;
-            _ = conn_cancel.cancelled() => {
-                if shutdown.is_cancelled() {
-                    "service_stopping"
-                } else if session_cancel.is_cancelled() {
-                    "console_session_changed"
-                } else if companion_cancel.is_cancelled() {
-                    "companion_conn1_closed"
-                } else {
-                    "collab_cancelled"
-                }
-            }
             res = &mut reader_task => {
+                reader_done = true;
+                external_cancel = shutdown.is_cancelled()
+                    || session_cancel.is_cancelled()
+                    || companion_cancel.is_cancelled();
                 match res {
                     Ok(Ok(())) => "peer_eof",
                     Ok(Err(err)) => {
@@ -1305,6 +1359,10 @@ impl CollabHub {
                 }
             }
             res = &mut writer_task => {
+                writer_done = true;
+                external_cancel = shutdown.is_cancelled()
+                    || session_cancel.is_cancelled()
+                    || companion_cancel.is_cancelled();
                 match res {
                     Ok(Ok(())) => "writer_closed",
                     Ok(Err(err)) => {
@@ -1314,6 +1372,21 @@ impl CollabHub {
                     Err(_) => "writer_panicked",
                 }
             }
+            _ = conn_cancel.cancelled() => {
+                if shutdown.is_cancelled() {
+                    external_cancel = true;
+                    "service_stopping"
+                } else if session_cancel.is_cancelled() {
+                    external_cancel = true;
+                    "console_session_changed"
+                } else if companion_cancel.is_cancelled() {
+                    external_cancel = true;
+                    "companion_conn1_closed"
+                } else {
+                    external_cancel = false;
+                    conn.shared.terminal_reason().unwrap_or("collab_cancelled")
+                }
+            }
         };
 
         // Immediately detach (generation-fenced) so Clipboard/Drag flip to unavailable now.
@@ -1321,13 +1394,18 @@ impl CollabHub {
         self.detach(bridge_id, detach_reason);
         watcher_task.abort();
 
-        // Drain child tasks within <= 1.2s (well inside the <= 2s teardown guarantee).
+        // Drain child tasks within <= 1.2s (well inside the <= 2s teardown guarantee),
+        // preserving any reader/writer error that triggered conn_cancel before select! observed it.
+        let mut drained_reader: Option<Result<Result<(), IpcError>, tokio::task::JoinError>> = None;
+        let mut drained_writer: Option<Result<Result<(), IpcError>, tokio::task::JoinError>> = None;
         let drain = async {
-            if !reader_task.is_finished() {
-                let _ = (&mut reader_task).await;
+            if !reader_done {
+                drained_reader = Some((&mut reader_task).await);
+                reader_done = true;
             }
-            if !writer_task.is_finished() {
-                let _ = (&mut writer_task).await;
+            if !writer_done {
+                drained_writer = Some((&mut writer_task).await);
+                writer_done = true;
             }
             if !dispatch_task.is_finished() {
                 let _ = (&mut dispatch_task).await;
@@ -1337,9 +1415,20 @@ impl CollabHub {
             .await
             .is_err()
         {
-            reader_task.abort();
-            writer_task.abort();
+            if !reader_done {
+                reader_task.abort();
+            }
+            if !writer_done {
+                writer_task.abort();
+            }
             dispatch_task.abort();
+        }
+        if !external_cancel && exit_result.is_ok() {
+            if let Some(Ok(Err(err))) = drained_reader {
+                exit_result = Err(err);
+            } else if let Some(Ok(Err(err))) = drained_writer {
+                exit_result = Err(err);
+            }
         }
 
         exit_result
@@ -1527,6 +1616,7 @@ mod tests {
             session_id: 1,
             capabilities: Vec::new(),
             outbound_tx,
+            runtime: tokio::runtime::Handle::try_current().ok(),
             cancel: CancellationToken::new(),
             rpc_permits: Arc::new(Semaphore::new(COLLAB_MAX_INFLIGHT_RPCS)),
             next_req_id: AtomicU64::new(1),
@@ -1787,5 +1877,138 @@ mod tests {
         );
         conn.close("test_complete");
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_control_reliable_delivers_when_outbound_queue_is_full() {
+        let (conn, mut outbound) = test_conn(1);
+        // Fill the single-slot outbound queue.
+        conn.try_send_control(CollabControl::DragClearEdge)
+            .expect("first slot fills queue");
+        assert!(conn.try_send_control(CollabControl::DragClearEdge).is_err());
+
+        // Reliable send must offload onto the runtime instead of dropping.
+        assert!(conn.send_control_reliable(CollabControl::DragDropDiscard { drop_id: 77 }));
+
+        let first = tokio::time::timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            first,
+            IpcFrame::Control(ControlMessage::CollabMessage {
+                message: CollabControl::DragClearEdge
+            })
+        ));
+        let second = tokio::time::timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            second,
+            IpcFrame::Control(ControlMessage::CollabMessage {
+                message: CollabControl::DragDropDiscard { drop_id: 77 }
+            })
+        ));
+        assert!(conn.is_open());
+    }
+
+    #[tokio::test]
+    async fn serve_connection_propagates_reader_protocol_error_and_reason() {
+        use tokio::io::AsyncWriteExt;
+
+        struct RecordingHandler {
+            detach_reasons: Mutex<Vec<String>>,
+        }
+        impl CollabSubsystemHandler for RecordingHandler {
+            fn capabilities(&self) -> &'static [&'static str] {
+                &[]
+            }
+            fn on_attach(&self, _attachment: &CollabAttachment) {}
+            fn on_detach(&self, _bridge_id: u64, reason: &str) {
+                self.detach_reasons
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(reason.to_owned());
+            }
+            fn handle_message(
+                self: Arc<Self>,
+                _bridge_id: u64,
+                _conn: &Arc<CollabConn>,
+                _message: &CollabControl,
+            ) -> bool {
+                false
+            }
+        }
+
+        let hub = Arc::new(CollabHub::new());
+        let recorder = Arc::new(RecordingHandler {
+            detach_reasons: Mutex::new(Vec::new()),
+        });
+        hub.register_handler(recorder.clone());
+
+        let (server_io, mut client_io) = tokio::io::duplex(4096);
+        let shutdown = CancellationToken::new();
+        let session_cancel = CancellationToken::new();
+        let companion_cancel = CancellationToken::new();
+        let hub_clone = Arc::clone(&hub);
+        let server = tokio::spawn(async move {
+            hub_clone
+                .serve_connection(
+                    server_io,
+                    FrameReader::new(),
+                    ValidatedPipeClient {
+                        pid: 42,
+                        session_id: 1,
+                    },
+                    1,
+                    shutdown,
+                    session_cancel,
+                    companion_cancel,
+                )
+                .await
+        });
+
+        write_control_with_timeout(
+            &mut client_io,
+            &ControlMessage::CollabAttach {
+                capabilities: Vec::new(),
+            },
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let mut client_reader = FrameReader::new();
+        let attached = tokio::time::timeout(
+            Duration::from_secs(1),
+            client_reader.read_frame(&mut client_io),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            attached,
+            IpcFrame::Control(ControlMessage::CollabAttached { .. })
+        ));
+
+        // Send a 12-byte header with invalid magic to force an immediate reader InvalidMagic error.
+        let bogus = [0xFFu8; 12];
+        client_io.write_all(&bogus).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server exited promptly")
+            .expect("server task did not panic");
+        assert!(
+            res.is_err(),
+            "reader protocol error must propagate instead of collapsing to Ok(())"
+        );
+        let reasons = recorder
+            .detach_reasons
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(reasons, vec!["reader_error".to_owned()]);
     }
 }

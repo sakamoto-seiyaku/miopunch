@@ -1,7 +1,8 @@
 //! Bounded WebSocket ownership for the Web service; no general socket tunnel.
 use super::{
     ClientError, DataStream, EndpointAddr, FlowOwner, MAX_FLOWS, MemberService, NativeClient,
-    NativeWeb, RequestHead, ResponseHead, ServiceTransport, forward_header, web,
+    NativeWeb, RequestHead, ResponseHead, ServiceTransport, connection_nominated_headers,
+    should_forward_header, web,
 };
 use crate::web::WebSocketMessage;
 use futures_util::{SinkExt, StreamExt};
@@ -57,6 +58,29 @@ fn target_message(message: WebSocketMessage) -> Result<tokio_websockets::Message
     })
 }
 
+fn should_forward_socket_header(
+    name: &str,
+    nominated: &std::collections::BTreeSet<String>,
+) -> bool {
+    should_forward_header(name, nominated)
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "sec-websocket-key" | "sec-websocket-version"
+        )
+}
+
+fn socket_forward_headers(headers: Vec<(String, String)>) -> Vec<(String, String)> {
+    let nominated = connection_nominated_headers(
+        headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    );
+    headers
+        .into_iter()
+        .filter(|(name, _)| should_forward_socket_header(name, &nominated))
+        .collect()
+}
+
 impl NativeWeb {
     pub(super) async fn serve_socket(
         &self,
@@ -84,15 +108,8 @@ impl NativeWeb {
             .limits(
                 tokio_websockets::Limits::default().max_payload_len(Some(web::MAX_SOCKET_MESSAGE)),
             );
-        for (name, value) in request.headers {
-            if forward_header(&name)
-                && !matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "sec-websocket-key" | "sec-websocket-version"
-                )
-            {
-                builder = builder.add_header(name.parse()?, value.parse()?)?;
-            }
+        for (name, value) in socket_forward_headers(request.headers) {
+            builder = builder.add_header(name.parse()?, value.parse()?)?;
         }
         self.phase(owner, "connecting_socket_target");
         let (socket, response) =
@@ -252,6 +269,8 @@ impl NativeWeb {
     async fn socket_joined(&self, id: u64) {
         loop {
             let joined = self.joined.notified();
+            tokio::pin!(joined);
+            joined.as_mut().enable();
             if !self.state.lock().unwrap().flows.contains_key(&id) {
                 return;
             }
@@ -404,5 +423,34 @@ impl NativeClient {
             return Err("WebSocket close handshake did not finish".into());
         }
         Ok(json!({"closed":true,"failed":*slot.outcome.lock().unwrap() != Some(true)}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_upgrade_strips_connection_nominated_and_handshake_headers() {
+        let headers = vec![
+            ("Connection".into(), "Upgrade, X-Hop-Secret, X-Proxy-Tag".into()),
+            ("Upgrade".into(), "websocket".into()),
+            ("X-Hop-Secret".into(), "drop-me".into()),
+            ("x-proxy-tag".into(), "drop-me-too".into()),
+            ("Sec-WebSocket-Key".into(), "dGhlIHNhbXBsZSBub25jZQ==".into()),
+            ("Sec-WebSocket-Version".into(), "13".into()),
+            ("Sec-WebSocket-Protocol".into(), "chat".into()),
+            ("Origin".into(), "https://app.example".into()),
+            ("X-App-Token".into(), "keep-me".into()),
+        ];
+        let forwarded = socket_forward_headers(headers);
+        assert_eq!(
+            forwarded,
+            vec![
+                ("Sec-WebSocket-Protocol".into(), "chat".into()),
+                ("Origin".into(), "https://app.example".into()),
+                ("X-App-Token".into(), "keep-me".into()),
+            ]
+        );
     }
 }

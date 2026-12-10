@@ -19,7 +19,7 @@ unused_async = "warn"
 needless_pass_by_ref_mut = "warn"
 
 [features]
-miopunch-test-hooks = ["miocube-core/miopunch-test-hooks"]
+miopunch-test-hooks = ["iroh/miopunch-test-hooks", "miocube-core/miopunch-test-hooks"]
 member-data-test-hooks = ["miocube-core/member-data-test-hooks"]
 nat-lab-test-hooks = ["iroh/miopunch-test-hooks", "miocube-core/nat-lab-test-hooks"]
 replica-test-hooks = ["miocube-core/replica-test-hooks"]

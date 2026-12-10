@@ -1,11 +1,21 @@
-# iroh fork for UDP address observation
+# iroh fork for MioCube (`1.6.0`)
 
-This directory starts from the published `iroh` crate version `1.2.0` in the
-local crates.io registry. `Cargo.toml` is the published, normalized manifest;
-`Cargo.toml.orig` preserves the upstream workspace manifest. The upstream
-license files remain in this directory.
+This directory tracks the published `iroh` crate version `1.6.0` (baseline
+commit `055ab0b6` on `vendor-upstream`; upgraded from the initial `1.2.0` fork
+recorded in the historical MIOPUNCH-19..MIOPUNCH-105 sections below). Both
+`Cargo.toml` (`+2 / -4`) and `Cargo.toml.orig` (`+2 / -3`) carry local
+modifications relative to upstream `1.6.0`: both restrict `[lib] crate-type`
+from `["lib", "cdylib"]` to `["lib"]` (to avoid Windows PE export ordinal
+overflow) and add the `miopunch-test-hooks` feature forwarding to `netwatch`
+and `noq`. `Cargo.toml.orig` does not remain unmodified upstream text. The
+upstream license files remain in this directory.
 
-MIOPUNCH-19 changes only `src/endpoint.rs` and `src/socket.rs`:
+For the current `1.6.0` patch inventory across all 29 modified upstream files
+and MioCube sidecar modules, see `vendor/PATCH_LEDGER.md`,
+`vendor/iroh/PATCH_NOTES_ENDPOINT.md`, and
+`vendor/iroh/src/socket/PATCH_NOTES_SOCKET.md`.
+
+MIOPUNCH-19 originally changed only `src/endpoint.rs` and `src/socket.rs`:
 
 - `Builder::observation_servers` configures QAD servers independently of data
   relay transports. Explicit observation servers run QAD without HTTPS or
@@ -261,7 +271,8 @@ The normalized manifest now builds only `lib`, omitting the unused `cdylib`
 artifact. The debug x86_64-pc-windows-gnu build exceeded the PE export ordinal
 limit (108336 exports) while producing that DLL. miopunch embeds the Rust
 library, not a C ABI. The same packaging-only change is recorded for the
-vendored locked `iroh-relay` 1.2.0 dependency. No Rust API or wire change.
+vendored locked `iroh-relay` dependency (initially `1.2.0`, carried forward on
+`1.6.0`). No Rust API or wire change.
 
 ## MIOPUNCH-92: typed restricted endpoint and independent admission
 
@@ -429,3 +440,22 @@ It adds no C ABI, exports contract or cross-platform compatibility guarantee.
 The existing iroh-relay CLI declaration and main.rs are retained, not restored.
 See docs/notes/2026-10-19-vendor-distribution.md for actual artifact evidence and
 the remaining default/distribution differences from the fixed upstream packages.
+
+## Upstream `1.6.0` rebase status (`055ab0b6..b5aac07a`)
+
+The fork has been rebased onto upstream `iroh 1.6.0` (`vendor-upstream`
+`055ab0b6`), preserving the behaviors documented in the historical sections
+above while aligning with `noq 1.6.0`, `iroh-relay 1.6.0` (`Relay v3`),
+`netwatch 0.20.3`, and `portmapper 0.20.3`:
+
+- **Manifests**: both `Cargo.toml` (`+2 / -4`) and `Cargo.toml.orig`
+  (`+2 / -3`) retain `crate-type = ["lib"]` and `miopunch-test-hooks`.
+- **Modified upstream files**: 29 upstream files are modified (`27` `.rs` files
+  plus `Cargo.toml` and `Cargo.toml.orig`), totaling `+4,594 / -2,023` lines
+  (`+3,660 / -1,789` even excluding `src/socket/transports/relay.rs` and
+  `src/socket/transports/relay/actor.rs`). This currently exceeds the `< 1,100`
+  thin-hook line target in
+  `docs/notes/2026-12-08-refactor-and-upgrade/02-architecture-and-vendor-blueprint.md`
+  and remains open for follow-up thin-hook extraction; see
+  `vendor/PATCH_LEDGER.md` for the complete 29-file inventory and guardian
+  tests.

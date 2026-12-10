@@ -424,12 +424,12 @@ fn native_basename(name: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn native_name_limit(file: &File) -> io::Result<usize> {
+fn native_name_limit(file: &impl std::os::fd::AsFd) -> io::Result<usize> {
     Ok((rustix::fs::fstatvfs(file)?.f_namemax as usize).min(file_transfer::MAX_BASENAME))
 }
 
 #[cfg(windows)]
-fn native_name_limit(file: &File) -> io::Result<usize> {
+fn native_name_limit(file: &impl std::os::windows::io::AsRawHandle) -> io::Result<usize> {
     use std::{os::windows::io::AsRawHandle, ptr::null_mut};
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
     let mut limit = 0;
@@ -594,7 +594,7 @@ impl FileSink for ReceiveSink {
                 }
                 ReceiveAdapter::Directory(sink) => {
                     let location = sink.location()?;
-                    sink.publish(|destination| journal.before_publish(checkpoint, location, destination))
+                    sink.publish(|destination| journal.before_publish(checkpoint, location.clone(), destination))
                 }
             }
         })

@@ -39,6 +39,43 @@ pub const IPC_VERSION: u16 = 1;
 /// Maximum permitted payload length per frame (8 MiB).
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum permitted payload length for the initial pre-authentication `Hello`
+/// handshake frame (64 KiB), preventing unauthenticated peers from forcing
+/// multi-megabyte buffer reservations before role/session checks.
+pub const MAX_HELLO_FRAME_BYTES: usize = 64 * 1024;
+
+/// Facility mask and `FACILITY_WIN32` prefix (`0x8007_0000`) used by Win32
+/// `HRESULT_FROM_WIN32` values produced by `windows::core::Error::code()`.
+const HRESULT_WIN32_FACILITY_MASK: u32 = 0xFFFF_0000;
+const HRESULT_WIN32_FACILITY_PREFIX: u32 = 0x8007_0000;
+
+/// Win32 `ERROR_FILE_NOT_FOUND` (`2`) and `ERROR_PIPE_BUSY` (`231`).
+const WIN32_ERROR_FILE_NOT_FOUND: u32 = 2;
+const WIN32_ERROR_PIPE_BUSY: u32 = 231;
+
+/// Extracts the underlying Win32 error code from an `HRESULT_FROM_WIN32` value
+/// (`0x8007_XXXX`), preserving non-Win32 `HRESULT` values verbatim.
+pub(crate) fn decode_win32_error_from_hresult(hr: i32) -> i32 {
+    let bits = hr as u32;
+    if (bits & HRESULT_WIN32_FACILITY_MASK) == HRESULT_WIN32_FACILITY_PREFIX {
+        (bits & 0x0000_FFFF) as i32
+    } else {
+        hr
+    }
+}
+
+/// Returns `true` when `raw_os_error` represents a transient Windows Named Pipe
+/// connection error (`ERROR_PIPE_BUSY` or `ERROR_FILE_NOT_FOUND`), handling both
+/// decoded Win32 error codes (`231`/`2`) and raw `HRESULT_FROM_WIN32` values
+/// (`0x8007_00E7`/`0x8007_0002`).
+pub(crate) fn is_retryable_named_pipe_connect_code(raw_os_error: Option<i32>) -> bool {
+    let Some(code) = raw_os_error else {
+        return false;
+    };
+    let win32 = decode_win32_error_from_hresult(code) as u32;
+    win32 == WIN32_ERROR_PIPE_BUSY || win32 == WIN32_ERROR_FILE_NOT_FOUND
+}
+
 /// Fixed frame header length: magic (4) + version (2) + kind (1) + reserved (1) + len (4).
 pub const FRAME_HEADER_BYTES: usize = 12;
 
@@ -479,7 +516,10 @@ impl FrameReader {
         }
     }
 
-    fn try_decode_buffered(&mut self) -> Result<Option<(FrameKind, Vec<u8>)>, IpcError> {
+    fn try_decode_buffered_with_limit(
+        &mut self,
+        max_frame_bytes: usize,
+    ) -> Result<Option<(FrameKind, Vec<u8>)>, IpcError> {
         if self.buf.len() < FRAME_HEADER_BYTES {
             return Ok(None);
         }
@@ -494,11 +534,9 @@ impl FrameReader {
         let kind = FrameKind::try_from(self.buf[6])?;
         let len =
             u32::from_le_bytes([self.buf[8], self.buf[9], self.buf[10], self.buf[11]]) as usize;
-        if len > MAX_FRAME_BYTES {
-            return Err(IpcError::FrameTooLarge {
-                size: len,
-                limit: MAX_FRAME_BYTES,
-            });
+        let limit = max_frame_bytes.min(MAX_FRAME_BYTES);
+        if len > limit {
+            return Err(IpcError::FrameTooLarge { size: len, limit });
         }
         let total = FRAME_HEADER_BYTES + len;
         if self.buf.len() < total {
@@ -510,16 +548,18 @@ impl FrameReader {
         Ok(Some((kind, payload)))
     }
 
-    /// Reads and validates a single raw frame without losing buffered bytes if cancelled.
-    pub async fn read_raw_frame<R>(
+    /// Reads and validates a single raw frame using an explicit payload byte limit
+    /// without losing buffered bytes if cancelled.
+    pub async fn read_raw_frame_with_limit<R>(
         &mut self,
         reader: &mut R,
+        max_frame_bytes: usize,
     ) -> Result<(FrameKind, Vec<u8>), IpcError>
     where
         R: AsyncRead + Unpin,
     {
         loop {
-            if let Some(frame) = self.try_decode_buffered()? {
+            if let Some(frame) = self.try_decode_buffered_with_limit(max_frame_bytes)? {
                 return Ok(frame);
             }
             let read = reader.read_buf(&mut self.buf).await?;
@@ -537,13 +577,39 @@ impl FrameReader {
         }
     }
 
+    /// Reads and validates a single raw frame without losing buffered bytes if cancelled.
+    pub async fn read_raw_frame<R>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<(FrameKind, Vec<u8>), IpcError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        self.read_raw_frame_with_limit(reader, MAX_FRAME_BYTES).await
+    }
+
+    /// Reads a typed [`IpcFrame`] enforcing `max_frame_bytes` before reserving
+    /// payload capacity.
+    pub async fn read_frame_with_limit<R>(
+        &mut self,
+        reader: &mut R,
+        max_frame_bytes: usize,
+    ) -> Result<IpcFrame, IpcError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        let (kind, payload) = self
+            .read_raw_frame_with_limit(reader, max_frame_bytes)
+            .await?;
+        decode_frame(kind, payload)
+    }
+
     /// Reads a typed [`IpcFrame`] with cancel-safety across `tokio::select!`.
     pub async fn read_frame<R>(&mut self, reader: &mut R) -> Result<IpcFrame, IpcError>
     where
         R: AsyncRead + Unpin,
     {
-        let (kind, payload) = self.read_raw_frame(reader).await?;
-        decode_frame(kind, payload)
+        self.read_frame_with_limit(reader, MAX_FRAME_BYTES).await
     }
 
     /// Reads the next frame and asserts it is a [`ControlMessage`].
@@ -839,7 +905,10 @@ where
     let first_frame = tokio::select! {
         _ = shutdown.cancelled() => return Ok(None),
         _ = session_cancel.cancelled() => return Ok(None),
-        res = tokio::time::timeout(handshake_timeout, reader.read_frame(stream)) => {
+        res = tokio::time::timeout(
+            handshake_timeout,
+            reader.read_frame_with_limit(stream, MAX_HELLO_FRAME_BYTES),
+        ) => {
             match res {
                 Ok(Ok(frame)) => frame,
                 Ok(Err(err)) => return Err(err),
@@ -1021,7 +1090,10 @@ where
 {
     let first_frame = tokio::select! {
         _ = shutdown.cancelled() => return Ok(false),
-        res = tokio::time::timeout(handshake_timeout, reader.read_frame(stream)) => {
+        res = tokio::time::timeout(
+            handshake_timeout,
+            reader.read_frame_with_limit(stream, MAX_HELLO_FRAME_BYTES),
+        ) => {
             match res {
                 Ok(Ok(frame)) => frame,
                 Ok(Err(err)) => return Err(err),
@@ -1135,7 +1207,10 @@ where
     let first_frame = tokio::select! {
         _ = cfg.shutdown.cancelled() => return Ok(()),
         _ = cfg.session_cancel.cancelled() => return Ok(()),
-        res = tokio::time::timeout(cfg.handshake_timeout, reader.read_frame(&mut stream)) => {
+        res = tokio::time::timeout(
+            cfg.handshake_timeout,
+            reader.read_frame_with_limit(&mut stream, MAX_HELLO_FRAME_BYTES),
+        ) => {
             match res {
                 Ok(Ok(frame)) => frame,
                 Ok(Err(err)) => return Err(err),
@@ -1457,7 +1532,7 @@ mod win_pipe {
     use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
     use windows::{
         Win32::{
-            Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree},
+            Foundation::{HANDLE, HLOCAL, LocalFree},
             Security::{
                 Authorization::{
                     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -1487,6 +1562,10 @@ mod win_pipe {
         value.encode_utf16().chain(Some(0)).collect()
     }
 
+    fn win32_io_error(err: windows::core::Error) -> io::Error {
+        io::Error::from_raw_os_error(super::decode_win32_error_from_hresult(err.code().0))
+    }
+
     /// Creates a hardened overlapped Windows Named Pipe server instance with:
     /// - `PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS`
     /// - `PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED` (plus `FILE_FLAG_FIRST_PIPE_INSTANCE` when `first_instance`)
@@ -1511,7 +1590,7 @@ mod win_pipe {
                 &mut descriptor,
                 None,
             )
-            .map_err(|err| io::Error::from_raw_os_error(err.code().0))?;
+            .map_err(win32_io_error)?;
         }
 
         let attributes = SECURITY_ATTRIBUTES {
@@ -1577,7 +1656,7 @@ mod win_pipe {
         // SAFETY: `raw_handle` is an open connected Named Pipe server handle owned by the caller.
         unsafe {
             GetNamedPipeClientProcessId(HANDLE(raw_handle), &mut client_pid)
-                .map_err(|err| io::Error::from_raw_os_error(err.code().0))?;
+                .map_err(win32_io_error)?;
         }
 
         let mut client_session_id = 0u32;
@@ -1585,7 +1664,7 @@ mod win_pipe {
         // client opened the pipe handle, avoiding any PID-reuse race.
         unsafe {
             GetNamedPipeClientSessionId(HANDLE(raw_handle), &mut client_session_id)
-                .map_err(|err| io::Error::from_raw_os_error(err.code().0))?;
+                .map_err(win32_io_error)?;
         }
 
         check_pipe_client_session(role, client_pid, client_session_id, active_console_session)
@@ -1611,7 +1690,7 @@ mod win_pipe {
                 None,
             )
         }
-        .map_err(|err| io::Error::from_raw_os_error(err.code().0))?;
+        .map_err(win32_io_error)?;
 
         // SAFETY: `handle` is a valid overlapped client pipe handle. `NamedPipeClient::from_raw_handle`
         // takes ownership via Mio's `NamedPipe` before fallible I/O registration, so it owns closing
@@ -1630,9 +1709,8 @@ mod win_pipe {
             match open_named_pipe_client(pipe_name) {
                 Ok(client) => return Ok(client),
                 Err(err) => {
-                    let raw = err.raw_os_error().map(|code| code as u32);
                     let retryable =
-                        raw == Some(ERROR_PIPE_BUSY.0) || raw == Some(ERROR_FILE_NOT_FOUND.0);
+                        super::is_retryable_named_pipe_connect_code(err.raw_os_error());
                     if !retryable || Instant::now() >= deadline {
                         return Err(err);
                     }
@@ -2352,5 +2430,148 @@ mod tests {
         assert_eq!(leases.total_lease_count(), 0);
         assert_eq!(leases.active_user_companion(), None);
         assert!(!leases.is_input_suspended_for(&peer));
+    }
+
+    #[test]
+    fn hresult_win32_pipe_connect_errors_classify_as_retryable() {
+        let hr_pipe_busy = 0x8007_00E7u32 as i32;
+        let hr_file_not_found = 0x8007_0002u32 as i32;
+        let hr_access_denied = 0x8007_0005u32 as i32;
+        let hr_non_win32 = 0x8000_4005u32 as i32; // E_FAIL
+
+        assert_eq!(decode_win32_error_from_hresult(hr_pipe_busy), 231);
+        assert_eq!(decode_win32_error_from_hresult(hr_file_not_found), 2);
+        assert_eq!(decode_win32_error_from_hresult(hr_access_denied), 5);
+        assert_eq!(decode_win32_error_from_hresult(hr_non_win32), hr_non_win32);
+        assert_eq!(decode_win32_error_from_hresult(231), 231);
+        assert_eq!(decode_win32_error_from_hresult(2), 2);
+
+        assert!(is_retryable_named_pipe_connect_code(Some(hr_pipe_busy)));
+        assert!(is_retryable_named_pipe_connect_code(Some(
+            hr_file_not_found
+        )));
+        assert!(is_retryable_named_pipe_connect_code(Some(231)));
+        assert!(is_retryable_named_pipe_connect_code(Some(2)));
+        assert!(!is_retryable_named_pipe_connect_code(Some(
+            hr_access_denied
+        )));
+        assert!(!is_retryable_named_pipe_connect_code(Some(5)));
+        assert!(!is_retryable_named_pipe_connect_code(Some(hr_non_win32)));
+        assert!(!is_retryable_named_pipe_connect_code(None));
+    }
+
+    #[tokio::test]
+    async fn initial_hello_frame_enforces_tight_64kib_limit_before_allocating() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let claimed_len = (MAX_HELLO_FRAME_BYTES + 1) as u32;
+        let mut header = [0u8; FRAME_HEADER_BYTES];
+        header[0..4].copy_from_slice(&FRAME_MAGIC);
+        header[4..6].copy_from_slice(&IPC_VERSION.to_le_bytes());
+        header[6] = FrameKind::ControlJson as u8;
+        header[7] = 0;
+        header[8..12].copy_from_slice(&claimed_len.to_le_bytes());
+
+        // Write ONLY the 12-byte header without sending any body bytes; the server
+        // must reject immediately based on `MAX_HELLO_FRAME_BYTES` without blocking
+        // or reserving a multi-megabyte buffer.
+        client.write_all(&header).await.unwrap();
+        client.flush().await.unwrap();
+
+        let leases = LeaseRegistry::new();
+        let shutdown = CancellationToken::new();
+        let session_cancel = CancellationToken::new();
+        let err = complete_user_server_handshake_with_registration(
+            &mut server,
+            &mut FrameReader::new(),
+            ValidatedPipeClient {
+                pid: 4242,
+                session_id: 1,
+            },
+            "MioCubeHostService",
+            &leases,
+            &shutdown,
+            &session_cancel,
+            HANDSHAKE_TIMEOUT,
+            WRITE_TIMEOUT,
+            || Some(1),
+            |_| Ok(()),
+        )
+        .await
+        .err()
+        .expect("expected FrameTooLarge error");
+        assert!(matches!(
+            err,
+            IpcError::FrameTooLarge {
+                size,
+                limit,
+            } if size == MAX_HELLO_FRAME_BYTES + 1 && limit == MAX_HELLO_FRAME_BYTES
+        ));
+    }
+
+    #[tokio::test]
+    async fn user_viewer_registration_rejection_sends_shutdown_without_welcome() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let leases = LeaseRegistry::new();
+        let companion_guard = ConnectionLeaseGuard::allocate(leases.clone());
+        companion_guard
+            .try_acquire(LeaseKind::UserCompanion {
+                pid: 1234,
+                session_id: 1,
+            })
+            .unwrap();
+
+        let leases_srv = leases.clone();
+        let server_task = tokio::spawn(async move {
+            let shutdown = CancellationToken::new();
+            let session_cancel = CancellationToken::new();
+            complete_user_server_handshake_with_registration(
+                &mut server,
+                &mut FrameReader::new(),
+                ValidatedPipeClient {
+                    pid: 1234,
+                    session_id: 1,
+                },
+                "MioCubeHostService",
+                &leases_srv,
+                &shutdown,
+                &session_cancel,
+                HANDSHAKE_TIMEOUT,
+                WRITE_TIMEOUT,
+                || Some(1),
+                |role| {
+                    assert_eq!(role, PipeRole::UserViewer);
+                    Err(IpcError::UnauthorizedClient(
+                        "too many concurrent viewer proxy sessions".to_owned(),
+                    ))
+                },
+            )
+            .await
+        });
+
+        write_control_with_timeout(
+            &mut client,
+            &ControlMessage::Hello {
+                role: PipeRole::UserViewer,
+                pid: 1234,
+                session_id: 1,
+                protocol_version: IPC_VERSION,
+            },
+            WRITE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+
+        // Client MUST receive Shutdown directly — never a Welcome followed by Shutdown.
+        let reply = FrameReader::new().read_control(&mut client).await.unwrap();
+        assert!(matches!(
+            reply,
+            ControlMessage::Shutdown { reason: Some(ref r) }
+                if r.contains("too many concurrent viewer proxy sessions")
+        ));
+        assert!(matches!(
+            server_task.await.unwrap(),
+            Err(IpcError::UnauthorizedClient(_))
+        ));
+        drop(companion_guard);
     }
 }

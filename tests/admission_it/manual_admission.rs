@@ -646,63 +646,113 @@ async fn mqtt_connect(
 }
 
 struct MqttObserver {
+    address: SocketAddr,
     packets: Arc<Mutex<Vec<Vec<u8>>>>,
+    broker: Option<crate::common::mqtt_broker::Broker>,
     worker: tokio::task::JoinHandle<()>,
 }
 
 impl MqttObserver {
-    async fn start(broker: SocketAddr) -> Self {
-        let options = rumqttc::MqttOptions::new(
-            format!("mio30-holder-observer-{}", rand::random::<u64>()),
-            broker.ip().to_string(),
-            broker.port(),
-        );
-        let (client, mut events) = rumqttc::AsyncClient::new(options, 64);
-        client
-            .subscribe("miopunch/test/#", rumqttc::QoS::AtMostOnce)
-            .await
-            .unwrap();
+    async fn start() -> Self {
+        use bytes::BytesMut;
+        use rumqttc::{Packet, mqttbytes};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+            task::JoinSet,
+        };
+
+        // The loopback broker routes exact topics only; record real publishes
+        // through a loopback proxy before forwarding bytes verbatim.
+        let broker = crate::common::mqtt_broker::Broker::new().await;
+        let upstream = broker.address;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
         let packets = Arc::new(Mutex::new(Vec::new()));
         let captured = packets.clone();
-        let (ready, wait) = tokio::sync::oneshot::channel();
         let worker = tokio::spawn(async move {
-            let mut ready = Some(ready);
+            let mut sessions = JoinSet::new();
             loop {
-                match events.poll().await.unwrap() {
-                    rumqttc::Event::Incoming(rumqttc::Packet::SubAck(_)) => {
-                        if let Some(ready) = ready.take() {
-                            let _ = ready.send(());
-                        }
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (client, _) = accepted.unwrap();
+                        let captured = captured.clone();
+                        sessions.spawn(async move {
+                            let Ok(upstream_stream) = TcpStream::connect(upstream).await else {
+                                return;
+                            };
+                            let (mut client_read, mut client_write) = client.into_split();
+                            let (mut upstream_read, mut upstream_write) =
+                                upstream_stream.into_split();
+                            let upload = async {
+                                let mut chunk = [0u8; 4096];
+                                let mut pending = BytesMut::new();
+                                loop {
+                                    let count = client_read.read(&mut chunk).await?;
+                                    if count == 0 {
+                                        return upstream_write.shutdown().await;
+                                    }
+                                    pending.extend_from_slice(&chunk[..count]);
+                                    loop {
+                                        match Packet::read(&mut pending, 8192) {
+                                            Ok(Packet::Publish(publish))
+                                                if publish.topic.starts_with("miopunch/test/") =>
+                                            {
+                                                captured
+                                                    .lock()
+                                                    .unwrap()
+                                                    .push(publish.payload.to_vec());
+                                            }
+                                            Ok(_) => {}
+                                            Err(mqttbytes::Error::InsufficientBytes(_)) => break,
+                                            Err(error) => {
+                                                panic!("could not decode MQTT packet: {error}");
+                                            }
+                                        }
+                                    }
+                                    upstream_write.write_all(&chunk[..count]).await?;
+                                }
+                            };
+                            let download = async {
+                                tokio::io::copy(&mut upstream_read, &mut client_write).await?;
+                                client_write.shutdown().await
+                            };
+                            let _ = tokio::try_join!(upload, download);
+                        });
                     }
-                    rumqttc::Event::Incoming(rumqttc::Packet::Publish(packet)) => {
-                        captured.lock().unwrap().push(packet.payload.to_vec())
-                    }
-                    _ => {}
+                    Some(result) = sessions.join_next() => result.unwrap(),
                 }
             }
         });
-        tokio::time::timeout(Duration::from_secs(8), wait)
-            .await
-            .unwrap()
-            .unwrap();
-        Self { packets, worker }
+        Self {
+            address,
+            packets,
+            broker: Some(broker),
+            worker,
+        }
+    }
+
+    async fn close(mut self) {
+        self.worker.abort();
+        if let Some(broker) = self.broker.take() {
+            broker.close().await;
+        }
     }
 }
 
 impl Drop for MqttObserver {
     fn drop(&mut self) {
         self.worker.abort();
+        if let Some(broker) = &self.broker {
+            broker.disconnect();
+        }
     }
 }
 
 #[tokio::test]
 async fn another_invitation_holder_observes_ciphertext_but_cannot_take_an_approved_result() {
-    let Ok(broker) = std::env::var("MIOPUNCH_MQTT_BROKER") else {
-        eprintln!("SKIPPED actual invitation-holder MQTT check: MIOPUNCH_MQTT_BROKER absent");
-        return;
-    };
-    let broker = broker.parse().unwrap();
-    let observer = MqttObserver::start(broker).await;
+    let observer = MqttObserver::start().await;
+    let broker = observer.address;
     let dir = tempfile::tempdir().unwrap();
     let admin_path = dir.path().join("admin");
     let mut admin = NativeNetwork::create(&admin_path).await.unwrap();
@@ -798,6 +848,10 @@ async fn another_invitation_holder_observes_ciphertext_but_cannot_take_an_approv
         .await
         .expect("server carrier must be destroyed")
         .unwrap();
+    assert!(
+        !observer.worker.is_finished(),
+        "MQTT capture stopped before inspection"
+    );
     let packets = observer.packets.lock().unwrap();
     assert!(!packets.is_empty());
     assert!(
@@ -816,6 +870,7 @@ async fn another_invitation_holder_observes_ciphertext_but_cannot_take_an_approv
         packets.iter().map(Vec::len).max().unwrap()
     );
     drop(packets);
+    observer.close().await;
     joining.close().await;
     holder.close().await;
     admin.close().await;

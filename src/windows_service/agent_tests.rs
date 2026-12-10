@@ -326,9 +326,9 @@ impl AgentBackend for MockAgentBackend {
 
 /// Helper that connects a `MockAgentBackend` to `hub` over a real
 /// `tokio::io::duplex` pair using the full Agent handshake + reader preservation.
-fn spawn_duplex_agent_pair(
+fn spawn_duplex_agent_pair<B: AgentBackend>(
     hub: Arc<AgentBridgeHub>,
-    backend: Arc<MockAgentBackend>,
+    backend: Arc<B>,
     generation: u64,
     session_id: u32,
     recovery_report: Option<ControlMessage>,
@@ -851,12 +851,14 @@ async fn service_agent_duplex_roundtrip_video_audio_cursor_controls_and_sas() {
             height,
             first_frame,
             topology,
+            on_epoch_switch,
         } => {
             assert_eq!(codec, Codec::Hevc);
             assert_eq!(encoder_implementation, "mock-hevc");
             assert_eq!((width, height), (2560, 1440));
             assert_eq!(first_frame, f2);
             assert_eq!(topology, Some(reconfig_topology.clone()));
+            assert!(on_epoch_switch.is_none());
         }
         HostStreamItem::Frame(_) => panic!("expected Reconfigured, got Frame"),
     }
@@ -2074,4 +2076,204 @@ async fn stream_start_cancel_joins_and_cleans_up_inflight_startup() {
         late_released.load(Ordering::Acquire) >= 1,
         "in-flight startup stream handle must release inputs before exit"
     );
+}
+
+#[tokio::test]
+async fn desktop_release_escape_tap_preserves_down_true_and_allows_subsequent_inject() {
+    let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+        (CtrlAltDelOutcome::Unavailable, None)
+    })));
+    let backend = MockAgentBackend::new();
+    let service_shutdown = CancellationToken::new();
+    let agent_cancel = CancellationToken::new();
+
+    let (service_task, agent_task) = spawn_duplex_agent_pair(
+        Arc::clone(&hub),
+        Arc::clone(&backend),
+        1,
+        1,
+        None,
+        service_shutdown.clone(),
+        agent_cancel.clone(),
+    );
+
+    let host = hub.desktop_input_host();
+    wait_until(Duration::from_secs(2), || host.interactive()).await;
+
+    let esc_down = Input::Key {
+        key: hid_key(0x29),
+        down: true,
+    };
+    let esc_up = Input::Key {
+        key: hid_key(0x29),
+        down: false,
+    };
+    host.release(esc_down);
+    host.release(esc_up);
+
+    wait_until(Duration::from_secs(2), || {
+        backend.released.lock().unwrap().len() >= 2
+    })
+    .await;
+    assert_eq!(
+        *backend.released.lock().unwrap(),
+        vec![esc_down, esc_up],
+        "DesktopRelease must preserve Escape down=true + down=false across IPC"
+    );
+
+    // Subsequent inject after release must still be accepted (focus_generation stays synced).
+    let key_b = Input::Key {
+        key: hid_key(0x05),
+        down: true,
+    };
+    host.inject(key_b).expect("inject after release");
+    wait_until(Duration::from_secs(2), || {
+        backend.injected.lock().unwrap().contains(&key_b)
+    })
+    .await;
+
+    agent_cancel.cancel();
+    service_shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), service_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
+}
+
+#[tokio::test]
+async fn stream_input_wouldblock_isolates_to_stream_without_disconnecting_agent_ipc() {
+    struct WouldBlockStreamHandle {
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl AgentStreamHandle for WouldBlockStreamHandle {
+        fn apply_viewer_event(&mut self, _event: ViewerEvent) -> io::Result<()> {
+            self.attempts.fetch_add(1, Ordering::AcqRel);
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "stream input queue full",
+            ))
+        }
+
+        fn release_inputs(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn shutdown(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async {})
+        }
+    }
+
+    struct WouldBlockBackend {
+        attempts: Arc<AtomicUsize>,
+        placed: Arc<Mutex<Vec<Point>>>,
+    }
+
+    impl AgentBackend for WouldBlockBackend {
+        fn snapshot(&self) -> AgentDesktopSnapshot {
+            AgentDesktopSnapshot {
+                interactive: true,
+                monitors: vec![Rect::new(0, 0, 1920, 1080)],
+                cursor: Point::new(0, 0),
+            }
+        }
+
+        fn start_stream(
+            &self,
+            req: AgentStreamStartRequest,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AgentStreamHandle>>> + Send + '_>>
+        {
+            let attempts = Arc::clone(&self.attempts);
+            Box::pin(async move {
+                let events = AgentDesktopEvents::new(req.egress);
+                events.send_stream_ready(
+                    req.stream_id,
+                    req.settings.codec,
+                    "mock-wb".to_owned(),
+                    1920,
+                    1080,
+                    sample_topology(),
+                );
+                Ok(Box::new(WouldBlockStreamHandle { attempts }) as Box<dyn AgentStreamHandle>)
+            })
+        }
+
+        fn set_capture(&self, _enabled: bool) {}
+        fn route(&self, _generation: u64, _dragging: bool, _events: AgentDesktopEvents) -> bool {
+            false
+        }
+        fn receive_route(&self, _generation: u64, _events: AgentDesktopEvents) -> bool {
+            false
+        }
+        fn resume_local(&self, _generation: u64) {}
+        fn place(&self, point: Point) -> io::Result<Point> {
+            self.placed.lock().unwrap().push(point);
+            Ok(point)
+        }
+        fn inject(&self, _input: Input) -> io::Result<Option<Point>> {
+            Ok(None)
+        }
+        fn release(&self, _input: Input) {}
+        fn release_all_inputs(&self) {}
+        fn held_input(&self) -> HeldInput {
+            HeldInput::default()
+        }
+        fn start_desktop_input_forwarding(
+            &self,
+            _events: AgentDesktopEvents,
+            _cancel: CancellationToken,
+        ) {
+        }
+    }
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let placed = Arc::new(Mutex::new(Vec::new()));
+    let backend = Arc::new(WouldBlockBackend {
+        attempts: Arc::clone(&attempts),
+        placed: Arc::clone(&placed),
+    });
+    let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+        (CtrlAltDelOutcome::Unavailable, None)
+    })));
+    let service_shutdown = CancellationToken::new();
+    let agent_cancel = CancellationToken::new();
+
+    let (service_task, agent_task) = spawn_duplex_agent_pair(
+        Arc::clone(&hub),
+        backend,
+        1,
+        1,
+        None,
+        service_shutdown.clone(),
+        agent_cancel.clone(),
+    );
+
+    let host = hub.desktop_input_host();
+    wait_until(Duration::from_secs(2), || host.interactive()).await;
+
+    let stream = hub
+        .open_test_stream(Codec::H264, StreamSettings::default())
+        .await
+        .expect("open test stream");
+    assert!(stream.send_viewer_event(ViewerEvent::Key {
+        usage: 0x04,
+        down: true,
+    }));
+    wait_until(Duration::from_secs(2), || {
+        attempts.load(Ordering::Acquire) >= 1
+    })
+    .await;
+
+    // Agent IPC session and DesktopInput MUST remain connected and operational!
+    let target = Point::new(320, 240);
+    host.place(target).expect("DesktopInput place after WouldBlock");
+    wait_until(Duration::from_secs(2), || {
+        placed.lock().unwrap().contains(&target)
+    })
+    .await;
+    assert_eq!(hub.active_agent_info(), Some((1, 1)));
+
+    drop(stream);
+    agent_cancel.cancel();
+    service_shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), service_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
 }

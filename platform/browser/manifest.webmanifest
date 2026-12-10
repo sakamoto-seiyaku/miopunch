@@ -1,6 +1,6 @@
 {
-  "name": "miopunch browser host",
-  "short_name": "miopunch",
+  "name": "MioCube browser host",
+  "short_name": "MioCube",
   "start_url": "./",
   "scope": "./",
   "display": "standalone"

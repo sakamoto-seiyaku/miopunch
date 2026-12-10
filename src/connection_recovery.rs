@@ -7,6 +7,7 @@ use crate::{
     native_network::NativeNetwork,
     resources::{ContactClass, ResourceEndpoint},
     session_maintenance::{Completion, Reservation, matches_path},
+    tcp_transport::{DATA_TRANSPORT_ID, TcpTransport},
 };
 use iroh::endpoint::{
     ConnectOptions, ConnectWithOptsError, ConnectingError, ControlConnection, ControlHandle,
@@ -14,6 +15,7 @@ use iroh::endpoint::{
 };
 use iroh::{EndpointAddr, TransportAddr, endpoint::Connection};
 use std::{
+    collections::BTreeSet,
     io,
     sync::{
         Arc,
@@ -199,8 +201,59 @@ fn check_repair_membership(
     Ok(())
 }
 
+fn match_offered_tcp_candidate(
+    tcp: Option<&TcpTransport>,
+    actual: &TransportAddr,
+    offered: &BTreeSet<TransportAddr>,
+) -> Option<TransportAddr> {
+    if offered.contains(actual) {
+        return Some(actual.clone());
+    }
+    let TransportAddr::Custom(custom) = actual else {
+        return None;
+    };
+    if custom.id() != DATA_TRANSPORT_ID {
+        return None;
+    }
+    let peer = TcpTransport::socket_addr(custom).ok()?;
+    let hint = tcp?.inbound_preface_hint(peer)?;
+    let candidate = TransportAddr::Custom(TcpTransport::address(hint));
+    offered.contains(&candidate).then_some(candidate)
+}
+
+struct DirectRecovery<'a> {
+    endpoint: &'a iroh::endpoint::RestrictedEndpoint,
+    tcp: Option<&'a TcpTransport>,
+}
+
+impl core::RecoveryEndpoint for DirectRecovery<'_> {
+    const VALIDATE_RETURN_PATH: bool = false;
+    type Control = Arc<ControlConnection>;
+
+    async fn connect_repair_control(
+        &self,
+        contact: EndpointAddr,
+        options: ConnectOptions,
+    ) -> io::Result<Self::Control> {
+        core::RecoveryEndpoint::connect_repair_control(self.endpoint, contact, options).await
+    }
+
+    fn original_control(&self, original: &Connection) -> ControlHandle {
+        self.endpoint.control_handle(original)
+    }
+
+    fn offered_candidate_for_path(
+        &self,
+        actual: &TransportAddr,
+        offered: &BTreeSet<TransportAddr>,
+    ) -> Option<TransportAddr> {
+        match_offered_tcp_candidate(self.tcp, actual, offered)
+    }
+}
+
 struct FusedRecovery<'a> {
     endpoint: &'a iroh::endpoint::RestrictedEndpoint,
+    tcp: Option<&'a TcpTransport>,
     contact: Option<(TransportAddr, n0_future::time::Instant)>,
     authenticated: AtomicBool,
 }
@@ -268,6 +321,14 @@ impl core::RecoveryEndpoint for FusedRecovery<'_> {
         self.endpoint.control_handle(original)
     }
 
+    fn offered_candidate_for_path(
+        &self,
+        actual: &TransportAddr,
+        offered: &BTreeSet<TransportAddr>,
+    ) -> Option<TransportAddr> {
+        match_offered_tcp_candidate(self.tcp, actual, offered)
+    }
+
     async fn open_repair_candidate(
         &self,
         original: &Connection,
@@ -324,6 +385,7 @@ pub(crate) async fn recover_member_path(
                 let route_deadline = core::contact_deadline(&contact, deadline);
                 let contact_endpoint = FusedRecovery {
                     endpoint: endpoint.endpoint(),
+                    tcp: endpoint.tcp_transport(),
                     authenticated: AtomicBool::new(false),
                     contact: Some((
                         TransportAddr::Custom(route.clone()),
@@ -557,8 +619,13 @@ pub(crate) async fn serve_path_recovery(
             };
             let fused_endpoint = FusedRecovery {
                 endpoint: endpoint.endpoint(),
+                tcp: endpoint.tcp_transport(),
                 authenticated: AtomicBool::new(false),
                 contact: None,
+            };
+            let direct_endpoint = DirectRecovery {
+                endpoint: endpoint.endpoint(),
+                tcp: endpoint.tcp_transport(),
             };
             let validate = |candidate| async {
                 if fused {
@@ -573,7 +640,7 @@ pub(crate) async fn serve_path_recovery(
                     .await
                 } else {
                     core::validate_candidates(
-                        endpoint.endpoint(),
+                        &direct_endpoint,
                         &original,
                         control,
                         candidate,
@@ -654,7 +721,7 @@ pub(crate) async fn serve_path_recovery(
                             .await
                         } else {
                             core::batches::exchange(
-                                endpoint.endpoint(),
+                                &direct_endpoint,
                                 &original,
                                 control,
                                 &frames,
@@ -678,6 +745,12 @@ pub(crate) async fn serve_path_recovery(
                 .run(async {
                     if !fused && original.side().is_client() {
                         let mut path = validate(request.offer.clone()).await?;
+                        if !permits(&path.address) || !permits(&path.offered_address) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "data permission changed during repair",
+                            ));
+                        }
                         path.retain_candidate()?;
                     }
                     // A peer without the batch extension still consumes the
@@ -702,7 +775,7 @@ pub(crate) async fn serve_path_recovery(
                                     maximum: MAX_MESSAGE,
                                 },
                                 &encode_message(&core::RepairConfirmation {
-                                    path: path.address.clone(),
+                                    path: path.offered_address.clone(),
                                     fresh_ack: true,
                                     probe_watermark: path.watermark,
                                 })?,
@@ -718,7 +791,7 @@ pub(crate) async fn serve_path_recovery(
                             ));
                         }
                         check(&original, control)?;
-                        if !permits(&path.address) {
+                        if !permits(&path.address) || !permits(&path.offered_address) {
                             return Err(io::Error::new(
                                 io::ErrorKind::PermissionDenied,
                                 "data permission changed during repair",
@@ -833,6 +906,7 @@ pub(crate) async fn recover_original_exchange(
         lease.seal_outgoing_hello()?;
         let adapter = FusedRecovery {
             endpoint: endpoint.endpoint(),
+            tcp: endpoint.tcp_transport(),
             authenticated: AtomicBool::new(false),
             contact: None,
         };
@@ -865,7 +939,7 @@ pub(crate) async fn recover_original_exchange(
 mod contact_deadline_tests {
     use super::*;
     use crate::connection_recovery_core::RecoveryEndpoint as _;
-    use crate::tcp_transport::{TcpTransport, Traffic};
+    use crate::tcp_transport::Traffic;
     use iroh::endpoint::{AdmissionOutcome, ControlConfirmation, EndpointAdmission};
     use std::{net::Ipv4Addr, time::Duration};
 
@@ -928,6 +1002,7 @@ mod contact_deadline_tests {
         let deadline = reach_by + Duration::from_secs(3);
         let recovery = FusedRecovery {
             endpoint: &client,
+            tcp: None,
             contact: Some((route, reach_by)),
             authenticated: AtomicBool::new(false),
         };

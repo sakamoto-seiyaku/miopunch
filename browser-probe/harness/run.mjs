@@ -83,7 +83,7 @@ async function browserIdentity(page, label) {
   return identity;
 }
 
-checkWasmPackage(join(browserRoot, 'pkg'));
+checkWasmPackage(join(browserRoot, 'pkg'), { probeDemo: true });
 
 let browser;
 const web = staticServer();

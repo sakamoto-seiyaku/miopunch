@@ -57,9 +57,31 @@ Add `frame-ancestors 'none'` to the server's CSP header. The bundled CSP permits
 the SDK's configurable contact resources and forbids frames and external scripts.
 No service worker silently swaps the SDK while a node is active.
 
-`release.json` identifies the original WASM build receipt, source package hash,
-current selected input hashes and every shipped file. Packaging verifies and
-reuses those immutable SDK pins; it invokes neither Cargo nor wasm-bindgen.
+`release.json` identifies the verified WASM build receipt or stamp, source
+package hash, current input hashes and every shipped file. Packaging verifies
+and reuses those SDK outputs; it invokes neither Cargo nor wasm-bindgen, and
+excludes the development-only `BrowserNode` probe (`probe-demo` feature).
+
+To build and package the self-hosted browser archive from source:
+
+```sh
+rtk proxy python3 scripts/build_browser_client.py --release --if-needed
+rtk proxy python3 scripts/package_browser_host.py --release
+```
+
+For frozen-pin delivery builds produced with `scripts/build_browser_client.py --inputs ...`,
+pass the generated build receipt directly:
+
+```sh
+rtk proxy python3 scripts/package_browser_host.py --wasm-receipt .artifacts/runs/<build>/build.json
+```
+
+The generated archive (`package.tar.gz` and pinned `miopunch-browser.tar.gz` under
+`.artifacts/runs/`) contains `index.html`, `entry.js`, `manifest.webmanifest`,
+`release.json`, and `pkg/` (including `./pkg/compiled.js` and `./pkg/compiled.d.ts`).
+The standalone relay probe page (`browser-probe/index.html`) is not part of this
+delivery and requires an explicit `--probe-demo` development build.
+
 The web manifest supplies a standalone entry, but browser installation and a
 particular public deployment address require their own acceptance. Publishing
 this bundle does not authorize overwriting the historical demo or an existing

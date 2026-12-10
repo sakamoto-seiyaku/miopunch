@@ -811,35 +811,41 @@ async fn receive_admission(
             Ok(())
         })
         .await?;
-        {
+        let (generation, secret) = {
             let (mut current, mut write) = gate.write_node().await?;
             current.admissions_open()?;
             current.verify_delivery(authorization, applicant)?;
             if current.generation != saved.generation {
                 return Err(rejected());
             }
-            let index = current.approval_index(applicant, request).ok_or_else(rejected)?;
+            let index = current
+                .approval_index(applicant, request)
+                .ok_or_else(rejected)?;
             let approval = &mut current.approvals[index];
             if !approval.complete && approval.delivery_phase != Some(2) {
                 approval.delivery_phase = Some(2);
                 write.commit(&current).await?;
             }
-            let secret = current.secret.ok_or_else(rejected)?;
-            until(deadline, async {
-                send_fixed(&exchange, &current.generation.to_be_bytes()).await?;
-                send_fixed(&exchange, &secret).await
-            }).await?;
-        }
+            (current.generation, current.secret.ok_or_else(rejected)?)
+        };
+        until(deadline, async {
+            send_fixed(&exchange, &generation.to_be_bytes()).await?;
+            send_fixed(&exchange, &secret).await
+        })
+        .await?;
         if &until(deadline, recv_fixed::<4>(&exchange)).await? != b"SAVE" {
             return Err(rejected());
         }
-        gate.update_saved(|saved| {
-            saved.verify_delivery(authorization, applicant)?;
-            let index = saved
+        gate.update_saved(|current| {
+            current.verify_delivery(authorization, applicant)?;
+            if current.generation != generation || current.secret != Some(secret) {
+                return Err(rejected());
+            }
+            let index = current
                 .approval_index(applicant, request)
                 .ok_or_else(rejected)?;
-            saved.approvals[index].complete = true;
-            saved.approvals[index].delivery_phase = Some(3);
+            current.approvals[index].complete = true;
+            current.approvals[index].delivery_phase = Some(3);
             Ok(())
         })
         .await?;

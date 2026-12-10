@@ -344,6 +344,10 @@ impl BrowserIrcDatagram {
                 .is_ok();
         }
         s.withdraw(None);
+        self.socket.set_onopen(None);
+        self.socket.set_onmessage(None);
+        self.socket.set_onerror(None);
+        self.socket.set_onclose(None);
         let _ = self.socket.close();
     }
 }
@@ -437,12 +441,24 @@ impl BrowserIrcDatagram {
         socket.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
         socket.set_onerror(Some(onerror.as_ref().unchecked_ref()));
         socket.set_onclose(Some(onclose.as_ref().unchecked_ref()));
-        let timer = web_sys::window()
-            .ok_or_else(|| error("browser Window missing"))?
-            .set_interval_with_callback_and_timeout_and_arguments_0(
-                tick.as_ref().unchecked_ref(),
-                10,
-            )?;
+        let timer = match web_sys::window()
+            .ok_or_else(|| error("browser Window missing"))
+            .and_then(|window| {
+                window.set_interval_with_callback_and_timeout_and_arguments_0(
+                    tick.as_ref().unchecked_ref(),
+                    10,
+                )
+            }) {
+            Ok(timer) => timer,
+            Err(err) => {
+                socket.set_onopen(None);
+                socket.set_onmessage(None);
+                socket.set_onerror(None);
+                socket.set_onclose(None);
+                let _ = socket.close();
+                return Err(err);
+            }
+        };
         state.borrow_mut().timer = Some(timer);
         Ok(Self {
             socket,

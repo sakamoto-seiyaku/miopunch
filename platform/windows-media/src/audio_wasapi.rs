@@ -22,6 +22,62 @@ fn remaining_render_wait(
         .filter(|remaining| !remaining.is_zero())
 }
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RenderStallAction {
+    WaitMore,
+    Rebind,
+    Timeout,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug)]
+struct RenderStallTracker {
+    max_stall_waits: u32,
+    max_rebinds: u32,
+    stall_waits: u32,
+    rebind_attempts: u32,
+}
+
+#[cfg(any(windows, test))]
+impl RenderStallTracker {
+    fn new(max_stall_waits: u32, max_rebinds: u32) -> Self {
+        Self {
+            max_stall_waits,
+            max_rebinds,
+            stall_waits: 0,
+            rebind_attempts: 0,
+        }
+    }
+
+    fn can_rebind(&self) -> bool {
+        self.rebind_attempts < self.max_rebinds
+    }
+
+    fn record_rebind(&mut self) {
+        self.rebind_attempts += 1;
+        // A freshly bound endpoint gets a full stall budget.
+        self.stall_waits = 0;
+    }
+
+    fn record_progress(&mut self) {
+        self.stall_waits = 0;
+    }
+
+    fn record_no_progress(&mut self) -> RenderStallAction {
+        self.stall_waits += 1;
+        if self.stall_waits >= self.max_stall_waits {
+            if self.can_rebind() {
+                RenderStallAction::Rebind
+            } else {
+                RenderStallAction::Timeout
+            }
+        } else {
+            RenderStallAction::WaitMore
+        }
+    }
+}
+
 /// Canonical MioCube desktop stream audio sample rate (matches Opus 48 kHz).
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 /// Canonical stereo channel count (interleaved L, R).
@@ -1454,23 +1510,25 @@ mod win32 {
 
             let total_frames = interleaved_f32.len() / channels;
             let mut frames_written = 0usize;
-            let mut rebind_attempts = 0u32;
-            let mut stall_waits = 0u32;
+            let mut stall = super::RenderStallTracker::new(
+                PLAYER_MAX_STALL_WAITS,
+                PLAYER_MAX_REBINDS_PER_WRITE,
+            );
 
             while frames_written < total_frames {
                 if self.default_changed.load(Ordering::Acquire)
                     || self.audio_client.is_none()
                     || self.render_client.is_none()
                 {
-                    if rebind_attempts >= PLAYER_MAX_REBINDS_PER_WRITE {
+                    if !stall.can_rebind() {
                         return Err(AudioWasapiError::DeviceInvalidated {
                             context: "WasapiAudioPlayer::write_pcm exceeded rebind limit"
                                 .to_owned(),
                             hresult: super::AUDCLNT_E_DEVICE_INVALIDATED_HR as u32,
                         });
                     }
-                    rebind_attempts += 1;
                     self.rebind()?;
+                    stall.record_rebind();
                     continue;
                 }
 
@@ -1483,11 +1541,9 @@ mod win32 {
                     Ok(padding) => padding,
                     Err(err) => {
                         let mapped = map_wasapi_error("IAudioClient::GetCurrentPadding", err);
-                        if mapped.is_device_invalidated()
-                            && rebind_attempts < PLAYER_MAX_REBINDS_PER_WRITE
-                        {
-                            rebind_attempts += 1;
+                        if mapped.is_device_invalidated() && stall.can_rebind() {
                             self.rebind()?;
+                            stall.record_rebind();
                             continue;
                         }
                         return Err(mapped);
@@ -1496,22 +1552,51 @@ mod win32 {
 
                 let available_frames = self.buffer_frames.saturating_sub(padding) as usize;
                 if available_frames == 0 {
-                    self.render_event.wait(PLAYER_EVENT_WAIT_TIMEOUT)?;
-                    // A render event does not guarantee buffer space. Count
-                    // waits without progress even when the event was signaled.
-                    stall_waits += 1;
-                    if stall_waits >= PLAYER_MAX_STALL_WAITS {
-                        if rebind_attempts < PLAYER_MAX_REBINDS_PER_WRITE {
-                            rebind_attempts += 1;
+                    let signaled = self.render_event.wait(PLAYER_EVENT_WAIT_TIMEOUT)?;
+                    if signaled {
+                        // Re-check padding after a signaled wake before counting
+                        // it as a stall: normal playback wakes with freed space.
+                        let post_padding = {
+                            let audio_client = self.audio_client.as_ref().expect("checked above");
+                            // SAFETY: Valid initialized `IAudioClient`.
+                            unsafe { audio_client.GetCurrentPadding() }
+                        };
+                        match post_padding {
+                            Ok(post)
+                                if self.buffer_frames.saturating_sub(post) as usize > 0 =>
+                            {
+                                stall.record_progress();
+                                continue;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                let mapped = map_wasapi_error(
+                                    "IAudioClient::GetCurrentPadding(post-wait)",
+                                    err,
+                                );
+                                if mapped.is_device_invalidated() && stall.can_rebind() {
+                                    self.rebind()?;
+                                    stall.record_rebind();
+                                    continue;
+                                }
+                                return Err(mapped);
+                            }
+                        }
+                    }
+                    match stall.record_no_progress() {
+                        super::RenderStallAction::WaitMore => continue,
+                        super::RenderStallAction::Rebind => {
                             self.rebind()?;
+                            stall.record_rebind();
                             continue;
                         }
-                        return Err(AudioWasapiError::Timeout(
-                            "WASAPI render buffer remained full across consecutive waits"
-                                .to_owned(),
-                        ));
+                        super::RenderStallAction::Timeout => {
+                            return Err(AudioWasapiError::Timeout(
+                                "WASAPI render buffer remained full across consecutive waits"
+                                    .to_owned(),
+                            ));
+                        }
                     }
-                    continue;
                 }
 
                 let chunk_frames = (total_frames - frames_written).min(available_frames);
@@ -1548,15 +1633,13 @@ mod win32 {
                         frames_written += chunk_frames;
                         // The loop invariant and available buffer space ensure
                         // this successful write advanced by at least one frame.
-                        stall_waits = 0;
+                        stall.record_progress();
                     }
                     Err(err) => {
                         let mapped = map_wasapi_error("IAudioRenderClient::write", err);
-                        if mapped.is_device_invalidated()
-                            && rebind_attempts < PLAYER_MAX_REBINDS_PER_WRITE
-                        {
-                            rebind_attempts += 1;
+                        if mapped.is_device_invalidated() && stall.can_rebind() {
                             self.rebind()?;
+                            stall.record_rebind();
                             continue;
                         }
                         return Err(mapped);
@@ -1954,5 +2037,35 @@ mod tests {
         assert_eq!(resolve_exclude_pid(Some(4242), 1001), 4242);
         assert_eq!(resolve_exclude_pid(None, 1001), 1001);
         assert_eq!(resolve_exclude_pid(Some(0), 1001), 1001);
+    }
+
+    #[test]
+    fn render_stall_tracker_resets_stall_budget_after_rebind() {
+        let mut tracker = RenderStallTracker::new(3, 2);
+        assert_eq!(tracker.record_no_progress(), RenderStallAction::WaitMore);
+        assert_eq!(tracker.record_no_progress(), RenderStallAction::WaitMore);
+        assert_eq!(tracker.record_no_progress(), RenderStallAction::Rebind);
+        tracker.record_rebind();
+        // After rebind, a freshly pre-filled endpoint must receive a full stall
+        // budget instead of immediately burning the remaining rebind attempts.
+        assert_eq!(tracker.record_no_progress(), RenderStallAction::WaitMore);
+        assert_eq!(tracker.record_no_progress(), RenderStallAction::WaitMore);
+        assert_eq!(tracker.record_no_progress(), RenderStallAction::Rebind);
+        tracker.record_rebind();
+        assert!(!tracker.can_rebind());
+        assert_eq!(tracker.record_no_progress(), RenderStallAction::WaitMore);
+        assert_eq!(tracker.record_no_progress(), RenderStallAction::WaitMore);
+        assert_eq!(tracker.record_no_progress(), RenderStallAction::Timeout);
+    }
+
+    #[test]
+    fn render_stall_tracker_progress_clears_accumulated_stalls() {
+        let mut tracker = RenderStallTracker::new(3, 1);
+        assert_eq!(tracker.record_no_progress(), RenderStallAction::WaitMore);
+        assert_eq!(tracker.record_no_progress(), RenderStallAction::WaitMore);
+        tracker.record_progress();
+        assert_eq!(tracker.record_no_progress(), RenderStallAction::WaitMore);
+        assert_eq!(tracker.record_no_progress(), RenderStallAction::WaitMore);
+        assert_eq!(tracker.record_no_progress(), RenderStallAction::Rebind);
     }
 }

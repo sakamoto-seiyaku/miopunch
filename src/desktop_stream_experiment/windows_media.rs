@@ -288,6 +288,10 @@ impl WindowsVideoPresenter for HwPresenter {
     fn recover(&mut self, width: u32, height: u32) -> io::Result<()> {
         HwPresenter::recover(self, width, height)
     }
+
+    fn set_expected_size(&mut self, width: u32, height: u32) -> io::Result<()> {
+        HwPresenter::set_expected_size(self, width, height)
+    }
 }
 
 impl WindowsZeroCopyDecoder<HwPresenter> for HwZeroCopyDecoder {

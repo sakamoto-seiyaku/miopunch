@@ -479,7 +479,7 @@ mod tests {
     use crate::native_file_transfer::{DragEntry, DragFile};
     use std::{
         path::PathBuf,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     use windows::Win32::{
         Foundation::S_FALSE,
@@ -530,7 +530,10 @@ mod tests {
             &selection,
             extraction.clone(),
             Arc::new(Mutex::new(Some(save))),
-            Arc::new(ApartmentLifetime(0)),
+            Arc::new(ApartmentLifetime {
+                thread_id: 0,
+                stopping: Arc::new(AtomicBool::new(false)),
+            }),
             executor,
         )
         .unwrap();
@@ -791,7 +794,10 @@ mod tests {
             &selection,
             extraction.clone(),
             Arc::new(Mutex::new(Some(save))),
-            Arc::new(ApartmentLifetime(0)),
+            Arc::new(ApartmentLifetime {
+                thread_id: 0,
+                stopping: Arc::new(AtomicBool::new(false)),
+            }),
             runtime.handle().clone(),
         )
         .unwrap();

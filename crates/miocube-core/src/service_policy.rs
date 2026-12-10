@@ -270,7 +270,21 @@ struct Guest {
     token_hash: Hash,
     authority: Hash,
     binding: Option<Hash>,
+    ended_by: Option<Hash>,
     revision: Hash,
+}
+
+impl Guest {
+    fn end_predecessor(&self) -> Hash {
+        self.binding.unwrap_or(self.status.invitation)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum PolicyStream {
+    Declaration(VerifyingKey, Service),
+    Rule(VerifyingKey, Service),
+    Guest(Hash),
 }
 
 #[derive(Clone, Default)]
@@ -603,35 +617,144 @@ impl ServiceLedger {
         self.merge(anchor, auth, std::slice::from_ref(&bytes))?;
         Ok(bytes)
     }
+    fn stream_of(bytes: &[u8]) -> Result<(PolicyStream, bool), PolicyError> {
+        if bytes.len() > 16 * 1024 {
+            return Err(PolicyError::History);
+        }
+        let header = Header::<Extension>::decode(bytes)?;
+        let (stream, is_end_guest) = match &header.extensions.command {
+            ServiceAction::Declare {
+                provider, service, ..
+            } => (PolicyStream::Declaration(*provider, *service), false),
+            ServiceAction::SetRule {
+                provider, service, ..
+            } => (PolicyStream::Rule(*provider, *service), false),
+            ServiceAction::InviteGuest { .. } => (PolicyStream::Guest(header.hash()), false),
+            ServiceAction::BindGuest { invitation, .. } => {
+                (PolicyStream::Guest(*invitation), false)
+            }
+            ServiceAction::EndGuest { invitation } => (PolicyStream::Guest(*invitation), true),
+        };
+        Ok((stream, is_end_guest))
+    }
     pub fn merge(
         &self,
         anchor: NetworkAnchor,
         auth: &ManagementAuth,
         records: &[Vec<u8>],
     ) -> Result<Self, PolicyError> {
-        let mut next = self.clone();
-        for record in records {
-            next.accept(anchor, auth, record)?;
-        }
-        // Replay preserves accepted history. A newly arriving effective head
-        // must also have a still-valid authorization episode now. Intermediate
-        // history can be carried by a current, authorized successor.
-        for id in next
-            .rules
-            .values()
-            .map(|(id, _)| *id)
-            .chain(next.declarations.values().map(|d| d.revision))
-            .chain(next.guests.values().map(|g| g.revision))
-            .filter(|id| !self.ids.contains(id))
-        {
-            let record = next
-                .records
-                .iter()
-                .find(|bytes| Hash::digest(bytes) == id)
-                .ok_or(PolicyError::History)?;
-            next.validate_current_authority(auth, record)?;
+        let (next, error) = self.reconcile(anchor, auth, records);
+        if let Some(error) = error {
+            return Err(error);
         }
         Ok(next)
+    }
+    pub fn reconcile(
+        &self,
+        anchor: NetworkAnchor,
+        auth: &ManagementAuth,
+        records: &[Vec<u8>],
+    ) -> (Self, Option<PolicyError>) {
+        let mut committed = self.clone();
+        let mut first_error = None;
+        let mut stream_indices: BTreeMap<PolicyStream, usize> = BTreeMap::new();
+        let mut streams: Vec<Vec<(&[u8], bool)>> = Vec::new();
+        for record in records {
+            if record.len() <= 16 * 1024 && committed.ids.contains(&Hash::digest(record)) {
+                continue;
+            }
+            match Self::stream_of(record) {
+                Ok((stream, is_end_guest)) => {
+                    let index = *stream_indices.entry(stream).or_insert_with(|| {
+                        let next_index = streams.len();
+                        streams.push(Vec::new());
+                        next_index
+                    });
+                    streams[index].push((record.as_slice(), is_end_guest));
+                }
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        // Replay preserves accepted history. Each independent service stream
+        // converges on its own: an obsolete or invalid newly arriving record is
+        // rejected in isolation without blocking valid updates in other streams
+        // or earlier valid revisions in the same stream. Intermediate history
+        // can still be carried by a current, authorized successor in the stream.
+        for stream_records in streams {
+            let mut rollback: Option<ServiceLedger> = None;
+            let mut pending_error: Option<PolicyError> = None;
+            for (record, is_end_guest) in stream_records {
+                if committed.ids.contains(&Hash::digest(record)) {
+                    continue;
+                }
+                let authority = committed.validate_current_authority(auth, record);
+                if is_end_guest {
+                    if let Err(err) = authority {
+                        first_error.get_or_insert(err);
+                        continue;
+                    }
+                    match committed.accept(anchor, auth, record) {
+                        Ok(()) => {
+                            rollback = None;
+                            pending_error = None;
+                        }
+                        Err(err) => {
+                            first_error.get_or_insert(err);
+                        }
+                    }
+                    continue;
+                }
+                match authority {
+                    Ok(()) => match committed.accept(anchor, auth, record) {
+                        Ok(()) => {
+                            rollback = None;
+                            pending_error = None;
+                        }
+                        Err(PolicyError::StaleRevision) => {
+                            if let Some(mut saved) = rollback.take() {
+                                if saved.accept(anchor, auth, record).is_ok() {
+                                    if let Some(err) = pending_error.take() {
+                                        first_error.get_or_insert(err);
+                                    }
+                                    committed = saved;
+                                } else {
+                                    rollback = Some(saved);
+                                    first_error.get_or_insert(PolicyError::StaleRevision);
+                                }
+                            } else {
+                                first_error.get_or_insert(PolicyError::StaleRevision);
+                            }
+                        }
+                        Err(err) => {
+                            first_error.get_or_insert(err);
+                        }
+                    },
+                    Err(auth_err) => {
+                        let snapshot = rollback.is_none().then(|| committed.clone());
+                        match committed.accept(anchor, auth, record) {
+                            Ok(()) => {
+                                if let Some(snapshot) = snapshot {
+                                    rollback = Some(snapshot);
+                                }
+                                pending_error = Some(auth_err);
+                            }
+                            Err(err) => {
+                                first_error.get_or_insert(err);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(saved) = rollback {
+                committed = saved;
+                if let Some(err) = pending_error {
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        (committed, first_error)
     }
 
     fn validate_current_authority(
@@ -688,9 +811,6 @@ impl ServiceLedger {
         if self.ids.contains(&id) {
             return Ok(());
         }
-        if self.records.len() >= MAX_RECORDS {
-            return Err(PolicyError::History);
-        }
         let e = &header.extensions;
         if e.version != 1
             || e.anchor != anchor
@@ -712,7 +832,7 @@ impl ServiceLedger {
                 self.guests
                     .get(invitation)
                     .ok_or(PolicyError::History)?
-                    .revision,
+                    .end_predecessor(),
             ),
             ServiceAction::InviteGuest { .. } => None,
         };
@@ -728,6 +848,48 @@ impl ServiceLedger {
                 && (header.verifying_key == provider
                     || nodes.contains(&(header.verifying_key, Access::manage())))
         };
+        if let ServiceAction::EndGuest { invitation } = &e.command {
+            let entry = self
+                .guests
+                .get_mut(invitation)
+                .ok_or(PolicyError::History)?;
+            if Some(header.verifying_key) != entry.status.guest && !manager(entry.status.provider) {
+                return Err(PolicyError::Rejected);
+            }
+            // Termination is idempotent per invitation: keep at most one
+            // EndGuest record and converge concurrent valid terminations by
+            // choosing the lexicographically smallest record ID.
+            if let Some(existing_end) = entry.ended_by {
+                if id.as_bytes() < existing_end.as_bytes() {
+                    let slot = self
+                        .records
+                        .iter_mut()
+                        .find(|record| Hash::digest(record) == existing_end)
+                        .ok_or(PolicyError::History)?;
+                    *slot = bytes.to_vec();
+                    self.ids.remove(&existing_end);
+                    self.management.remove(&existing_end);
+                    self.ids.insert(id);
+                    self.management.insert(id, e.management.clone());
+                    entry.ended_by = Some(id);
+                    entry.revision = id;
+                }
+                return Ok(());
+            }
+            if self.records.len() >= MAX_RECORDS {
+                return Err(PolicyError::History);
+            }
+            entry.status.ended = true;
+            entry.ended_by = Some(id);
+            entry.revision = id;
+            self.ids.insert(id);
+            self.management.insert(id, e.management.clone());
+            self.records.push(bytes.to_vec());
+            return Ok(());
+        }
+        if self.records.len() >= MAX_RECORDS {
+            return Err(PolicyError::History);
+        }
         match &e.command {
             ServiceAction::Declare {
                 provider,
@@ -804,6 +966,7 @@ impl ServiceLedger {
                             )
                             .ok_or(PolicyError::Rejected)?,
                         binding: None,
+                        ended_by: None,
                         revision: id,
                     },
                 );
@@ -825,19 +988,7 @@ impl ServiceLedger {
                 entry.binding = Some(id);
                 entry.revision = id;
             }
-            ServiceAction::EndGuest { invitation } => {
-                let entry = self
-                    .guests
-                    .get_mut(invitation)
-                    .ok_or(PolicyError::History)?;
-                if Some(header.verifying_key) != entry.status.guest
-                    && !manager(entry.status.provider)
-                {
-                    return Err(PolicyError::Rejected);
-                }
-                entry.status.ended = true;
-                entry.revision = id;
-            }
+            ServiceAction::EndGuest { .. } => unreachable!(),
         }
         self.ids.insert(id);
         self.management.insert(id, e.management.clone());

@@ -37,7 +37,9 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import datetime, timezone
+import fcntl
 import json
 from pathlib import Path
 import re
@@ -49,6 +51,7 @@ import time
 import uuid
 
 from cargo_cache import ARTIFACTS
+from pin_artifact import create_active_directory, directory_is_active
 from nsh_windows_ops import (
     DEFAULT_PAIRS_FILE,
     HostBinding,
@@ -1080,20 +1083,41 @@ def parse_scenarios(raw: str) -> list[str]:
     return selected
 
 
-def allocate_run_dir(runs_root: Path | None = None, *, keep: int = DEFAULT_KEEP_RUNS) -> Path:
+def allocate_run_dir(
+    runs_root: Path | None = None,
+    *,
+    keep: int = DEFAULT_KEEP_RUNS,
+    active: ExitStack | None = None,
+) -> Path:
     root = (runs_root or (ARTIFACTS / "runs")).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_dir = root / f"win-e2e-{stamp}-{uuid.uuid4().hex[:6]}"
-    run_dir.mkdir(parents=True, exist_ok=False)
-    others = sorted(
-        (p for p in root.iterdir() if p.is_dir() and p.name.startswith("win-e2e-") and p != run_dir),
-        key=lambda p: p.stat().st_mtime_ns,
-        reverse=True,
-    )
-    for stale in others[max(0, max(1, keep) - 1) :]:
-        shutil.rmtree(stale, ignore_errors=True)
-    return run_dir
+    lock_parent = root.parent if root.name == "runs" else root
+    lock_parent.mkdir(parents=True, exist_ok=True)
+    with (lock_parent / ".pin.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        run_dir = root / f"win-e2e-{stamp}-{uuid.uuid4().hex[:6]}"
+        while run_dir.exists():
+            run_dir = root / f"win-e2e-{stamp}-{uuid.uuid4().hex[:6]}"
+        if active is not None:
+            create_active_directory(run_dir, root, active)
+        else:
+            run_dir.mkdir(parents=True, exist_ok=False)
+        others = sorted(
+            (
+                p
+                for p in root.iterdir()
+                if p.is_dir()
+                and p.name.startswith("win-e2e-")
+                and p != run_dir
+                and not directory_is_active(p)
+            ),
+            key=lambda p: p.stat().st_mtime_ns,
+            reverse=True,
+        )
+        for stale in others[max(0, max(1, keep) - 1) :]:
+            shutil.rmtree(stale, ignore_errors=True)
+        return run_dir
 
 
 def _host_computer_names(bindings: list[HostBinding]) -> dict[str, str]:
@@ -3412,8 +3436,28 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"nsh_windows_e2e.py requires exactly 2 hosts, got {len(bindings)}")
     if args.reverse:
         bindings = [bindings[1], bindings[0]]
+    with ExitStack() as active:
+        run_dir = allocate_run_dir(keep=args.keep_runs, active=active)
+        return _execute_e2e(
+            args,
+            scenarios=scenarios,
+            link_modes=link_modes,
+            stream_codecs=stream_codecs,
+            bindings=bindings,
+            run_dir=run_dir,
+        )
+
+
+def _execute_e2e(
+    args: argparse.Namespace,
+    *,
+    scenarios: list[str],
+    link_modes: list[str],
+    stream_codecs: list[str],
+    bindings: list[HostBinding],
+    run_dir: Path,
+) -> int:
     initiator, peer = bindings[0], bindings[1]
-    run_dir = allocate_run_dir(keep=args.keep_runs)
 
     report: dict = {
         "runDir": str(run_dir),

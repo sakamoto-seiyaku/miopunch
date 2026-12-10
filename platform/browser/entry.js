@@ -9,6 +9,8 @@ const fileMessage = document.querySelector('#file-message');
 const enableFiles = document.querySelector('#enable-files');
 let fileRefresh;
 let lastFileSnapshot;
+let lastState = { active: false };
+let lastStatusText;
 
 function serialize(operation) {
   const result = lifecycle.then(operation);
@@ -16,13 +18,30 @@ function serialize(operation) {
   return result;
 }
 
+function cloneState(state) {
+  return state.active
+    ? { active: true, id: state.id, status: structuredClone(state.status) }
+    : { active: false };
+}
+
 function snapshot() {
-  return node ? { active: true, id: node.id(), status: JSON.parse(node.status()) } : { active: false };
+  return cloneState(lastState);
+}
+
+function refreshSnapshot() {
+  lastState = node
+    ? { active: true, id: node.id(), status: JSON.parse(node.status()) }
+    : { active: false };
+  const text = JSON.stringify(lastState, null, 2);
+  if (text !== lastStatusText) {
+    lastStatusText = text;
+    status.textContent = text;
+  }
+  return snapshot();
 }
 
 function display() {
-  const state = snapshot();
-  status.textContent = JSON.stringify(state, null, 2);
+  const state = refreshSnapshot();
   displayFiles();
   return state;
 }
@@ -56,7 +75,7 @@ function displayFiles() {
   const snapshot = node.file_status();
   const {enabled, tasks} = JSON.parse(snapshot);
   const needsFastRefresh = tasks.some(task => ['preparing', 'transferring', 'saving', 'checking_result', 'cancelling'].includes(task.state));
-  fileRefresh = setTimeout(() => serialize(displayFiles), needsFastRefresh ? 400 : 1500);
+  fileRefresh = setTimeout(() => serialize(display), needsFastRefresh ? 400 : 1500);
   if (snapshot === lastFileSnapshot) return;
   lastFileSnapshot = snapshot;
   fileList.replaceChildren();
@@ -119,7 +138,7 @@ function fileAction(action) {
     if (owner !== node || !node) return;
     try { await action(node); }
     catch (error) { fileMessage.textContent = taskErrors[String(error)] || String(error); }
-    displayFiles();
+    display();
   });
 }
 
@@ -154,10 +173,21 @@ function start(mode, configuration = {}, invitation) {
 function close() {
   return serialize(async () => {
     if (node) {
-      await node.close();
-      node.free();
+      clearTimeout(fileRefresh);
+      const closing = node;
       node = undefined;
+      lastState = { active: false };
+      lastStatusText = JSON.stringify(lastState, null, 2);
+      status.textContent = lastStatusText;
+      fileTasks.hidden = true;
+      lastFileSnapshot = undefined;
+      fileList.replaceChildren();
       fileMessage.textContent = '';
+      try {
+        await closing.close();
+      } finally {
+        closing.free();
+      }
     }
     return display();
   });
@@ -173,9 +203,12 @@ Object.defineProperty(globalThis, 'miopunch', { value: Object.freeze({
   close, status: snapshot, get node() { return node; },
 }) });
 
-const failure = error => { status.textContent = String(error); };
+const failure = error => {
+  lastStatusText = undefined;
+  status.textContent = String(error);
+};
 document.querySelector('#open').onclick = () => start('open').catch(failure);
 document.querySelector('#close').onclick = () => close().catch(failure);
-document.querySelector('#refresh-files').onclick = () => serialize(displayFiles);
+document.querySelector('#refresh-files').onclick = () => serialize(display);
 enableFiles.onclick = () => fileAction(network => network.enable_files());
 ready.catch(failure);

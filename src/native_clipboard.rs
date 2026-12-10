@@ -269,6 +269,38 @@ impl ChannelTransport for ClipboardCarrier {
     }
 }
 
+struct PendingInstall {
+    entry: Arc<DelayedEntry>,
+    expected: HostRevision,
+    previous_latest: Option<EntryVersion>,
+}
+
+fn restore_latest(latest: &mut BTreeMap<VerifyingKey, EntryVersion>, pending: &PendingInstall) {
+    if latest.get(&pending.entry.key.source) == Some(&pending.entry.key.version) {
+        match pending.previous_latest {
+            Some(previous) => {
+                latest.insert(pending.entry.key.source, previous);
+            }
+            None => {
+                latest.remove(&pending.entry.key.source);
+            }
+        }
+    }
+}
+
+fn should_rollback_latest(error: ClipboardError) -> bool {
+    matches!(
+        error,
+        ClipboardError::Transport
+            | ClipboardError::Unavailable
+            | ClipboardError::Busy
+            | ClipboardError::Write
+            | ClipboardError::Denied
+            | ClipboardError::Disabled
+            | ClipboardError::Stopped
+    )
+}
+
 struct RelayState {
     status: ClipboardStatus,
     local: LocalCurrent,
@@ -281,7 +313,7 @@ struct RelayState {
     paste_rate: PasteRateTracker,
     permits: BTreeMap<VerifyingKey, Arc<PeerPermit>>,
     latest: BTreeMap<VerifyingKey, EntryVersion>,
-    pending: Option<(Arc<DelayedEntry>, HostRevision)>,
+    pending: Option<PendingInstall>,
     installed: Option<Arc<DelayedEntry>>,
 }
 
@@ -479,10 +511,10 @@ impl NativeClipboard {
         let mut clear_retired = false;
         if pending
             .as_ref()
-            .is_some_and(|(entry, _)| source_revoked(entry.key.source))
-            && let Some((entry, _)) = pending.take()
+            .is_some_and(|pending_install| source_revoked(pending_install.entry.key.source))
+            && let Some(pending_install) = pending.take()
         {
-            entry.retire();
+            pending_install.entry.retire();
             clear_retired = true;
         }
         if installed
@@ -550,8 +582,8 @@ impl NativeClipboard {
         state.paste_leases.clear();
         state.active_lease_channels.clear();
         state.paste_rate.reset();
-        if let Some((pending, _)) = state.pending.take() {
-            pending.retire();
+        if let Some(pending) = state.pending.take() {
+            pending.entry.retire();
         }
         if let Some(installed) = state.installed.take() {
             installed.retire();
@@ -603,8 +635,9 @@ impl NativeClipboard {
         state.paste_leases.clear();
         state.active_lease_channels.clear();
         state.paste_rate.reset();
-        if let Some((pending, _)) = state.pending.take() {
-            pending.retire();
+        if let Some(pending) = state.pending.take() {
+            restore_latest(&mut state.latest, &pending);
+            pending.entry.retire();
         }
         if let Some(installed) = state.installed.take() {
             installed.retire();
@@ -851,10 +884,10 @@ impl NativeClipboard {
         if state
             .pending
             .as_ref()
-            .is_some_and(|(_, expected)| *expected != snapshot.revision)
-            && let Some((entry, _)) = state.pending.take()
+            .is_some_and(|pending| pending.expected != snapshot.revision)
+            && let Some(pending) = state.pending.take()
         {
-            entry.retire();
+            pending.entry.retire();
         }
         if let Some(entry) = state.installed.take() {
             entry.detach();
@@ -2067,10 +2100,16 @@ impl NativeClipboard {
             version,
         };
         let delayed = Arc::new(DelayedEntry::new(key, started + ENTRY_TTL, permit.clone()));
-        if let Some((earlier, _)) = state.pending.replace((delayed.clone(), expected)) {
-            earlier.retire();
+        if let Some(earlier) = state.pending.take() {
+            restore_latest(&mut state.latest, &earlier);
+            earlier.entry.retire();
         }
-        state.latest.insert(permit.peer, version);
+        let previous_latest = state.latest.insert(permit.peer, version);
+        state.pending = Some(PendingInstall {
+            entry: delayed.clone(),
+            expected,
+            previous_latest,
+        });
         state.status.received += 1;
         Ok((delayed, expected, started))
     }
@@ -2195,9 +2234,9 @@ impl NativeClipboard {
         if state
             .pending
             .as_ref()
-            .is_some_and(|(entry, _)| Arc::ptr_eq(entry, &delayed))
+            .is_some_and(|pending| Arc::ptr_eq(&pending.entry, &delayed))
         {
-            state.pending.take();
+            let pending = state.pending.take().unwrap();
             if let Ok(installed_formats) = result {
                 state.local.retire();
                 state.current_files = None;
@@ -2210,13 +2249,17 @@ impl NativeClipboard {
                 }
                 return;
             }
-            // A transport error before installation can be retried after a
-            // reconnect. A newer local copy or a newer announcement wins.
-            if result == Err(ClipboardError::Transport)
+            // Non-terminal/transient errors before installation (network loss,
+            // locked/unavailable desktop, busy OS clipboard, write/policy/stop)
+            // must not permanently deduplicate a still-valid remote version.
+            // A newer local copy or a newer announcement wins.
+            if result
+                .as_ref()
+                .err()
+                .is_some_and(|error| should_rollback_latest(*error))
                 && session.host.observed().revision == expected
-                && state.latest.get(&delayed.key.source) == Some(&delayed.key.version)
             {
-                state.latest.remove(&delayed.key.source);
+                restore_latest(&mut state.latest, &pending);
             }
         }
         delayed.retire();
@@ -2243,6 +2286,23 @@ impl NativeClipboard {
             true
         } else {
             false
+        }
+    }
+
+    fn record_entry_failure(
+        &self,
+        session: &Session,
+        entry: &Arc<DelayedEntry>,
+        error: ClipboardError,
+    ) {
+        let clear_retired = {
+            let mut state = self.state.lock().unwrap();
+            let clear = Self::retire_denied_installed(&mut state, entry, error);
+            state.record_failure(error);
+            clear
+        };
+        if clear_retired {
+            session.host.clear_retired();
         }
     }
 
@@ -2346,15 +2406,7 @@ impl NativeClipboard {
                 )
                 .await;
                 if let Err(error) = result {
-                    let clear_retired = {
-                        let mut state = self.state.lock().unwrap();
-                        let clear = Self::retire_denied_installed(&mut state, &entry, error);
-                        state.record_failure(error);
-                        clear
-                    };
-                    if clear_retired {
-                        session.host.clear_retired();
-                    }
+                    self.record_entry_failure(session, &entry, error);
                 }
                 let _ = reply.send(result);
             }
@@ -2433,7 +2485,7 @@ impl NativeClipboard {
                     "begin_paste",
                     clipboard_error = error.to_string().as_str()
                 );
-                self.state.lock().unwrap().record_failure(error);
+                self.record_entry_failure(session, &entry, error);
                 let _ = reply.send(Err(error));
                 return;
             }
@@ -2522,6 +2574,9 @@ impl NativeClipboard {
                         }
                         Ok(Reply::Unavailable { reason }) => {
                             if reason != ClipboardError::Transport {
+                                if reason == ClipboardError::Denied {
+                                    self.record_entry_failure(session, &entry, reason);
+                                }
                                 break;
                             }
                         }
@@ -2676,8 +2731,8 @@ impl NativeClipboard {
                     size = expected_size,
                     total = received
                 );
+                self.record_entry_failure(session, &access.entry, error);
                 access.fail(error);
-                self.state.lock().unwrap().record_failure(error);
                 return;
             }
         };
@@ -2927,9 +2982,10 @@ impl NativeClipboard {
                     size = expected_size,
                     total = received
                 );
-                // Fence already queued or spooled bytes before dropping the producer.
+                // Retire denied entries before failing access so callers observe
+                // the cleared clipboard immediately upon receiving Denied.
+                self.record_entry_failure(session, &access.entry, error);
                 access.fail(error);
-                self.state.lock().unwrap().record_failure(error);
             }
         }
     }
@@ -4633,6 +4689,188 @@ mod tests {
         pair.target.close().await.unwrap();
         pair.source.close().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn transient_busy_and_unavailable_install_failures_allow_retry_without_dedup_poisoning() {
+        let pair = start_pair().await;
+
+        pair.target_host.fail_next_install(ClipboardError::Busy);
+        pair.source_host
+            .set_local(vec![(Format::PlainUtf8, b"retry-after-busy".to_vec())]);
+        wait_until(Duration::from_secs(5), || async {
+            read_status(&pair.target).await.failed >= 1
+        })
+        .await;
+        assert!(pair.target_host.installed_entry().is_none());
+
+        pair.target
+            .runtime()
+            .clipboard
+            .member_connected(pair.source.address().id)
+            .await;
+        wait_until(Duration::from_secs(5), || async {
+            pair.target_host.installed_entry().is_some()
+        })
+        .await;
+        let (installed_v1, _) = pair.target_host.installed_entry().unwrap();
+        let rendered_v1 = pair
+            .target_host
+            .render_format(installed_v1.clone(), Format::PlainUtf8, false)
+            .await
+            .unwrap();
+        assert_eq!(rendered_v1, b"retry-after-busy");
+
+        // Second transient failure (Unavailable) after a successful install must roll
+        // back latest to V1 (not poison V2) so retrying V2 succeeds.
+        let failed_before = read_status(&pair.target).await.failed;
+        pair.target_host
+            .fail_next_install(ClipboardError::Unavailable);
+        pair.source_host.set_local(vec![(
+            Format::PlainUtf8,
+            b"retry-after-unavailable".to_vec(),
+        )]);
+        wait_until(Duration::from_secs(5), || async {
+            read_status(&pair.target).await.failed > failed_before
+        })
+        .await;
+
+        pair.target
+            .runtime()
+            .clipboard
+            .member_connected(pair.source.address().id)
+            .await;
+        wait_until(Duration::from_secs(5), || async {
+            pair.target_host
+                .installed_entry()
+                .is_some_and(|(entry, _)| !Arc::ptr_eq(&entry, &installed_v1))
+        })
+        .await;
+        let (installed_v2, _) = pair.target_host.installed_entry().unwrap();
+        let rendered_v2 = pair
+            .target_host
+            .render_format(installed_v2, Format::PlainUtf8, false)
+            .await
+            .unwrap();
+        assert_eq!(rendered_v2, b"retry-after-unavailable");
+
+        pair.target.close().await.unwrap();
+        pair.source.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn begin_paste_and_stream_file_denied_retire_installed_file_entry() {
+        let pair = start_pair().await;
+        let source_inbox = tempfile::tempdir().unwrap();
+        pair.source
+            .enable_files(source_inbox.path().to_path_buf())
+            .await
+            .unwrap();
+        let target_inbox = tempfile::tempdir().unwrap();
+        pair.target
+            .enable_files(target_inbox.path().to_path_buf())
+            .await
+            .unwrap();
+        pair.target
+            .sync_services(pair.source.address())
+            .await
+            .unwrap();
+
+        let payload_dir = tempfile::tempdir().unwrap();
+        let file_one = payload_dir.path().join("paste-denied-1.txt");
+        std::fs::write(&file_one, b"paste-denied-1").unwrap();
+        pair.source_host.set_local_files(vec![file_one]);
+
+        wait_until(Duration::from_secs(10), || async {
+            read_status(&pair.target).await.installed >= 1
+        })
+        .await;
+        let (entry_one, _) = pair.target_host.installed_entry().unwrap();
+
+        deny_service_for_target(&pair.source, &pair.target, Service::Clipboard).await;
+        assert!(matches!(
+            pair.target_host.start_paste(entry_one.clone()).await,
+            Err(ClipboardError::Denied)
+        ));
+        assert!(pair.target_host.installed_entry().is_none());
+        assert!(
+            pair.target
+                .runtime()
+                .clipboard
+                .state
+                .lock()
+                .unwrap()
+                .installed
+                .is_none()
+        );
+        assert!(read_status(&pair.target).await.current_formats.is_empty());
+
+        // Re-allow Clipboard on source, install a fresh file entry, start a paste lease,
+        // then deny Clipboard before streaming its body to verify stream_file also retires it.
+        let status = pair.source.service_status().await.unwrap();
+        let policy_entry = status["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["service"] == "clipboard")
+            .unwrap();
+        let mut policy: service_policy::RuleStatus =
+            serde_json::from_value(policy_entry["policy"].clone()).unwrap();
+        let target_key = VerifyingKey::from_bytes(pair.target.address().id.as_bytes()).unwrap();
+        policy.rule.denied.remove(&target_key);
+        pair.source
+            .set_service_rule(
+                policy.provider,
+                Service::Clipboard,
+                policy.revision,
+                policy.rule,
+            )
+            .await
+            .unwrap();
+        wait_until(Duration::from_secs(5), || async {
+            let runtime = pair.source.runtime();
+            let state = runtime.clipboard.state.lock().unwrap();
+            state
+                .access
+                .as_ref()
+                .is_some_and(|access| clipboard::permitted(access, target_key))
+        })
+        .await;
+
+        let file_two = payload_dir.path().join("stream-denied-2.txt");
+        std::fs::write(&file_two, b"stream-denied-2").unwrap();
+        pair.source_host.set_local_files(vec![file_two]);
+        wait_until(Duration::from_secs(10), || async {
+            pair.target_host.installed_entry().is_some()
+        })
+        .await;
+        let (entry_two, _) = pair.target_host.installed_entry().unwrap();
+        let (_lease, _paste_guard) = pair
+            .target_host
+            .start_paste(entry_two.clone())
+            .await
+            .unwrap();
+
+        deny_service_for_target(&pair.source, &pair.target, Service::Clipboard).await;
+        let err = read_file_stream(&pair.target_host, entry_two, 0, 15)
+            .await
+            .unwrap_err();
+        assert_eq!(err, ClipboardError::Denied);
+        assert!(pair.target_host.installed_entry().is_none());
+        assert!(
+            pair.target
+                .runtime()
+                .clipboard
+                .state
+                .lock()
+                .unwrap()
+                .installed
+                .is_none()
+        );
+        assert!(read_status(&pair.target).await.current_formats.is_empty());
+
+        pair.target.close().await.unwrap();
+        pair.source.close().await.unwrap();
+    }
 }
 
 async fn refuse_request(
@@ -4990,7 +5228,7 @@ impl NativeClientRuntime {
 
 #[cfg(test)]
 mod refresh_tests {
-    use super::{HostRevision, can_refresh_after_wait};
+    use super::{ClipboardError, HostRevision, can_refresh_after_wait, should_rollback_latest};
 
     #[test]
     fn queued_refresh_accepts_its_predecessor_but_preserves_competing_changes() {
@@ -5017,5 +5255,36 @@ mod refresh_tests {
             true
         ));
         assert!(!can_refresh_after_wait(scheduled, installed, Some(3), true));
+    }
+
+    #[test]
+    fn rollback_latest_classifies_transient_vs_terminal_errors() {
+        for transient in [
+            ClipboardError::Transport,
+            ClipboardError::Unavailable,
+            ClipboardError::Busy,
+            ClipboardError::Write,
+            ClipboardError::Denied,
+            ClipboardError::Disabled,
+            ClipboardError::Stopped,
+        ] {
+            assert!(
+                should_rollback_latest(transient),
+                "{transient:?} should roll back dedup watermark"
+            );
+        }
+        for terminal in [
+            ClipboardError::Gone,
+            ClipboardError::Unsupported,
+            ClipboardError::Protocol,
+            ClipboardError::TooLarge,
+            ClipboardError::RepresentationTooLarge,
+            ClipboardError::SnapshotChanged,
+        ] {
+            assert!(
+                !should_rollback_latest(terminal),
+                "{terminal:?} should not roll back dedup watermark"
+            );
+        }
     }
 }

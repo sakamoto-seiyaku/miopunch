@@ -57,7 +57,7 @@ use windows_sys::Win32::{
                 MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
                 MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
                 MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
-                VK_LBUTTON, VK_MBUTTON, VK_PAUSE, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+                VK_LBUTTON, VK_MBUTTON, VK_NUMLOCK, VK_PAUSE, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
             },
             MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
             RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
@@ -170,6 +170,49 @@ impl Router {
     fn stop_incoming(&self, reason: End) {
         if let Some(route) = &self.receiving {
             route.cancel.end(reason);
+        }
+    }
+
+    fn resume_local_generation(&mut self, generation: u64) -> bool {
+        let mut cleared_outgoing = false;
+        if self
+            .route
+            .as_ref()
+            .is_some_and(|route| route.generation == generation)
+        {
+            self.route = None;
+            self.drag_routed = false;
+            cleared_outgoing = true;
+        }
+        if self
+            .receiving
+            .as_ref()
+            .is_some_and(|route| route.generation == generation)
+        {
+            self.receiving = None;
+        }
+        cleared_outgoing
+    }
+
+    fn recycle_generation(&mut self) -> Option<Route> {
+        let route = self.route.take();
+        self.local_holds.clear();
+        self.remote_holds.clear();
+        self.drag_routed = false;
+        self.last_local_pointer = None;
+        self.last_absolute = None;
+        route
+    }
+
+    /// Cancels a routed file drag on local Escape while keeping Escape in
+    /// `local_holds` so the hook lets it pass through to local Explorer.
+    fn cancel_drag_on_escape(&mut self, press: Press, down: bool) -> Option<Option<Route>> {
+        if down && press == Press::Key(PhysicalKey { page: 7, usage: 0x29 }) && self.drag_routed {
+            self.drag_routed = false;
+            self.local_holds.insert(press);
+            Some(self.route.take())
+        } else {
+            None
         }
     }
 }
@@ -599,14 +642,15 @@ fn run_hook_generation(
         if let Some(route) = router.route.take() {
             route.cancel.end(End::Closed);
         }
-    } else {
-        let mut router = state.router.lock().unwrap_or_else(|e| e.into_inner());
-        router.local_holds.clear();
-        router.remote_holds.clear();
         router.drag_routed = false;
-        router.last_local_pointer = None;
-        router.last_absolute = None;
-        drop(router);
+    } else {
+        let recycled_route = {
+            let mut router = state.router.lock().unwrap_or_else(|e| e.into_inner());
+            router.recycle_generation()
+        };
+        if let Some(route) = recycled_route {
+            route.cancel.end(End::SessionLocked);
+        }
         state.clear_drag_edge();
     }
     drop(registration);
@@ -728,21 +772,12 @@ impl DesktopHost for WindowsInput {
     }
 
     fn resume_local(&self, generation: u64) {
-        let mut router = self.hook.router.lock().unwrap_or_else(|e| e.into_inner());
-        if router
-            .route
-            .as_ref()
-            .is_some_and(|route| route.generation == generation)
-        {
-            router.route = None;
+        let cleared_outgoing = {
+            let mut router = self.hook.router.lock().unwrap_or_else(|e| e.into_inner());
+            router.resume_local_generation(generation)
+        };
+        if cleared_outgoing {
             self.hook.clear_drag_edge();
-        }
-        if router
-            .receiving
-            .as_ref()
-            .is_some_and(|route| route.generation == generation)
-        {
-            router.receiving = None;
         }
     }
 
@@ -904,6 +939,7 @@ struct HookRegistration {
     power: HPOWERNOTIFY,
     session_notifications: bool,
     desktop_poll_timer: bool,
+    class_registered: bool,
     class: Vec<u16>,
     _dpi: PhysicalPixels,
 }
@@ -923,6 +959,7 @@ impl HookRegistration {
             power: 0,
             session_notifications: false,
             desktop_poll_timer: false,
+            class_registered: false,
             class: "MioCubeDesktopInput".encode_utf16().chain([0]).collect(),
             _dpi: PhysicalPixels::enter()?,
         };
@@ -941,6 +978,7 @@ impl HookRegistration {
         if unsafe { RegisterClassW(&class) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        hooks.class_registered = true;
         hooks.window = unsafe {
             CreateWindowExW(
                 0,
@@ -1015,8 +1053,10 @@ impl Drop for HookRegistration {
                 DestroyWindow(self.window);
             }
         }
-        unsafe {
-            UnregisterClassW(self.class.as_ptr(), GetModuleHandleW(null()));
+        if self.class_registered {
+            unsafe {
+                UnregisterClassW(self.class.as_ptr(), GetModuleHandleW(null()));
+            }
         }
     }
 }
@@ -1031,6 +1071,21 @@ fn raw_mouse(window: HWND, flags: u32) -> io::Result<()> {
     checked(unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } != 0)
 }
 
+fn keyboard_scan_code(vk_code: u32, scan_code: u32, flags: u32) -> u16 {
+    if vk_code == u32::from(VK_PAUSE) {
+        PAUSE
+    } else if vk_code == u32::from(VK_NUMLOCK) {
+        0x45 | EXTENDED
+    } else {
+        scan_code as u16
+            | if flags & LLKHF_EXTENDED != 0 {
+                EXTENDED
+            } else {
+                0
+            }
+    }
+}
+
 fn keyboard_input(state: &HookState, event: &KBDLLHOOKSTRUCT, message: u32) -> bool {
     if event.dwExtraInfo == state.marker {
         return false;
@@ -1040,16 +1095,7 @@ fn keyboard_input(state: &HookState, event: &KBDLLHOOKSTRUCT, message: u32) -> b
         WM_KEYUP | WM_SYSKEYUP => false,
         _ => return false,
     };
-    let scan = if event.vkCode == u32::from(VK_PAUSE) {
-        PAUSE
-    } else {
-        event.scanCode as u16
-            | if event.flags & LLKHF_EXTENDED != 0 {
-                EXTENDED
-            } else {
-                0
-            }
-    };
+    let scan = keyboard_scan_code(event.vkCode, event.scanCode, event.flags);
     let Some(key) = physical_key(scan) else {
         let router = state.router.lock().unwrap_or_else(|e| e.into_inner());
         router.stop_incoming(End::LocalInput);
@@ -1158,11 +1204,19 @@ impl HookState {
         let mut router = self.router.lock().unwrap_or_else(|e| e.into_inner());
         router.stop_incoming(End::LocalInput);
         let key = |usage| Press::Key(PhysicalKey { page: 7, usage });
+        if let Some(route) = router.cancel_drag_on_escape(press, down) {
+            if let Some(route) = route {
+                route.cancel.end(End::Escape);
+            }
+            drop(router);
+            self.clear_drag_edge();
+            // Let Escape reach local Explorer so its modal drag loop cancels too.
+            return false;
+        }
         if down
             && press == key(0x29)
-            && (router.drag_routed
-                || (router.remote_holds.contains(&key(0xe0))
-                    && router.remote_holds.contains(&key(0xe2))))
+            && router.remote_holds.contains(&key(0xe0))
+            && router.remote_holds.contains(&key(0xe2))
             && let Some(route) = router.active()
         {
             route.cancel.end(End::Escape);
@@ -1243,6 +1297,7 @@ fn refresh_displays(state: &HookState) {
     if let Some(route) = router.route.take() {
         route.cancel.end(End::DisplayChanged);
     }
+    router.drag_routed = false;
     router.stop_incoming(End::DisplayChanged);
     router.last_local_pointer = None;
     router.last_absolute = None;
@@ -1502,6 +1557,7 @@ fn raw_window_message(
                             if let Some(route) = router.route.take() {
                                 route.cancel.end(End::SessionLocked);
                             }
+                            router.drag_routed = false;
                         }
                         unsafe { PostQuitMessage(0) };
                     }
@@ -1533,13 +1589,13 @@ fn send_mouse(marker: usize, flags: u32, data: u32, dx: i32, dy: i32) -> io::Res
     })
 }
 
-fn send_key(marker: usize, key: PhysicalKey, down: bool) -> io::Result<()> {
+fn key_send_encoding(key: PhysicalKey, down: bool) -> io::Result<(u16, u16, u32)> {
     let scan = KEYS
         .iter()
         .find_map(|&(scan, page, usage)| (page == key.page && usage == key.usage).then_some(scan))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsupported physical key"))?;
     let release = if down { 0 } else { KEYEVENTF_KEYUP };
-    let (vk, scan, flags) = if scan == PAUSE {
+    Ok(if scan == PAUSE {
         (VK_PAUSE, 0, release)
     } else {
         let extended = if scan & EXTENDED != 0 {
@@ -1548,7 +1604,11 @@ fn send_key(marker: usize, key: PhysicalKey, down: bool) -> io::Result<()> {
             0
         };
         (0, scan & 0xff, KEYEVENTF_SCANCODE | extended | release)
-    };
+    })
+}
+
+fn send_key(marker: usize, key: PhysicalKey, down: bool) -> io::Result<()> {
+    let (vk, scan, flags) = key_send_encoding(key, down)?;
     send_input(INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -1771,7 +1831,7 @@ const KEYS: &[(u16, u16, u16)] = &[
     (0x42, 7, 0x41),
     (0x43, 7, 0x42),
     (0x44, 7, 0x43),
-    (0x45, 7, 0x53),
+    (0x145, 7, 0x53),
     (0x46, 7, 0x47),
     (0x47, 7, 0x5f),
     (0x48, 7, 0x60),
@@ -1834,3 +1894,76 @@ const KEYS: &[(u16, u16, u16)] = &[
     (0x12e, 0x0c, 0xea),
     (0x130, 0x0c, 0xe9),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numlock_scan_code_maps_both_capture_and_extended_send_input() {
+        let extended_scan = keyboard_scan_code(u32::from(VK_NUMLOCK), 0x45, LLKHF_EXTENDED);
+        assert_eq!(extended_scan, 0x145);
+        let key = physical_key(extended_scan).expect("NumLock with LLKHF_EXTENDED must map");
+        assert_eq!(
+            key,
+            PhysicalKey {
+                page: 7,
+                usage: 0x53
+            }
+        );
+
+        let non_extended_scan = keyboard_scan_code(u32::from(VK_NUMLOCK), 0x45, 0);
+        assert_eq!(physical_key(non_extended_scan), Some(key));
+
+        let (vk, scan, flags) = key_send_encoding(key, true).unwrap();
+        assert_eq!(vk, 0);
+        assert_eq!(scan, 0x45);
+        assert_eq!(flags, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY);
+
+        let pause_scan = keyboard_scan_code(u32::from(VK_PAUSE), 0x45, 0);
+        let pause_key = physical_key(pause_scan).expect("Pause must remain distinct from NumLock");
+        assert_eq!(
+            pause_key,
+            PhysicalKey {
+                page: 7,
+                usage: 0x48
+            }
+        );
+        let (pause_vk, pause_wscan, pause_flags) = key_send_encoding(pause_key, true).unwrap();
+        assert_eq!(pause_vk, VK_PAUSE);
+        assert_eq!(pause_wscan, 0);
+        assert_eq!(pause_flags, 0);
+    }
+
+    #[test]
+    fn drag_escape_and_recycle_clear_drag_routed_without_trapping_escape() {
+        let esc = Press::Key(PhysicalKey {
+            page: 7,
+            usage: 0x29,
+        });
+        let left = Press::Button(Button::Left);
+
+        let mut router = Router {
+            enabled: true,
+            drag_routed: true,
+            ..Router::default()
+        };
+        router.local_holds.insert(left);
+
+        assert!(router.cancel_drag_on_escape(esc, true).is_some());
+        assert!(!router.drag_routed);
+        assert!(router.local_holds.contains(&esc));
+        assert!(!router.remote_holds.contains(&esc));
+
+        // Recycling clears holds, drag state, and pointer anchors together.
+        router.drag_routed = true;
+        router.remote_holds.insert(esc);
+        router.last_local_pointer = Some(Point::new(10, 20));
+        let _ = router.recycle_generation();
+        assert!(!router.drag_routed);
+        assert!(router.local_holds.is_empty());
+        assert!(router.remote_holds.is_empty());
+        assert!(router.last_local_pointer.is_none());
+        assert!(router.last_absolute.is_none());
+    }
+}

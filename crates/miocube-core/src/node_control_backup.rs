@@ -137,17 +137,25 @@ pub struct RetainedRotationMaterial {
     pub generation: u64,
     pub bytes: Vec<u8>,
 }
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PendingAdmissionReceipt {
+    pub receipt: Vec<u8>,
+    pub contact: iroh::EndpointAddr,
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct NativeRotationState {
     pub rotations: Vec<RetainedRotation>,
     pub acknowledgements: Vec<RetainedRotationAck>,
     pub materials: Vec<RetainedRotationMaterial>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_receipts: Vec<PendingAdmissionReceipt>,
 }
 impl NativeRotationState {
     pub fn verify_shape(&self) -> io::Result<()> {
         if self.rotations.len() > 4096
             || self.acknowledgements.len() > 4096
             || self.materials.len() > 4096
+            || self.pending_receipts.len() > 4096
         {
             return Err(invalid());
         }
@@ -175,10 +183,94 @@ impl NativeRotationState {
         let mut materials = std::collections::BTreeSet::new();
         for material in &self.materials {
             if material.generation > i64::MAX as u64
+                || !generations.contains(&material.generation)
                 || !materials.insert(material.generation)
                 || material.bytes.is_empty()
                 || material.bytes.len() > 1024 * 1024
             {
+                return Err(invalid());
+            }
+        }
+        let mut receipts = std::collections::BTreeSet::new();
+        for entry in &self.pending_receipts {
+            if entry.receipt.len() != 80 || !receipts.insert(&entry.receipt) {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
+    /// Cryptographically verify every retained rotation proposal, completion,
+    /// acknowledgement, staged material fingerprint, and pending receipt
+    /// genesis binding before any portable import touches local storage.
+    pub fn verify_cryptographic(
+        &self,
+        anchor: crate::management_auth::NetworkAnchor,
+    ) -> io::Result<()> {
+        use crate::admission_proof::{AdmissionScope, AdmissionSecret};
+        use crate::admission_rotation_wire::{
+            SavedRotation, Signed, decode, verify_ack, verify_completion, verify_proposal,
+        };
+
+        self.verify_shape()?;
+        let mut by_id = std::collections::BTreeMap::new();
+        let mut by_generation = std::collections::BTreeMap::new();
+        for rotation in &self.rotations {
+            let signed_proposal: Signed = decode(&rotation.proposal).map_err(|_| invalid())?;
+            let proposal = verify_proposal(anchor, &signed_proposal).map_err(|_| invalid())?;
+            if proposal.generation != rotation.generation {
+                return Err(invalid());
+            }
+            let signed_completion: Signed =
+                decode(&rotation.completion).map_err(|_| invalid())?;
+            let saved = SavedRotation::new(
+                signed_proposal,
+                proposal,
+                Some(signed_completion.clone()),
+            )
+            .map_err(|_| invalid())?;
+            verify_completion(&saved, anchor.root, &signed_completion).map_err(|_| invalid())?;
+            let proposal_id = saved.proposal.id;
+            let generation = saved.proposal.generation;
+            if by_id.insert(proposal_id, generation).is_some() {
+                return Err(invalid());
+            }
+            by_generation.insert(generation, saved);
+        }
+        for ack in &self.acknowledgements {
+            let Some(generation) = by_id.get(&ack.rotation) else {
+                return Err(invalid());
+            };
+            let saved = by_generation.get(generation).ok_or_else(invalid)?;
+            let signed_ack: Signed = decode(&ack.acknowledgement).map_err(|_| invalid())?;
+            let member = verify_ack(&signed_ack, saved).map_err(|_| invalid())?;
+            if member != ack.member {
+                return Err(invalid());
+            }
+        }
+        for material in &self.materials {
+            let bytes: [u8; 32] = material
+                .bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| invalid())?;
+            let Some(saved) = by_generation.get(&material.generation) else {
+                return Err(invalid());
+            };
+            let scope = AdmissionScope::new(saved.proposal.network, saved.proposal.generation);
+            let secret = AdmissionSecret::from_saved(bytes);
+            if secret.fingerprint(&scope) != saved.proposal.fingerprint {
+                return Err(invalid());
+            }
+        }
+        for entry in &self.pending_receipts {
+            let bytes: [u8; 80] = entry
+                .receipt
+                .as_slice()
+                .try_into()
+                .map_err(|_| invalid())?;
+            let receipt = crate::admission_progress::AdmissionReceipt::decode(bytes);
+            if receipt.genesis != anchor.genesis {
                 return Err(invalid());
             }
         }
@@ -190,4 +282,153 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidData,
         "inconsistent portable node control ledger",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        admission_progress::AdmissionReceipt,
+        admission_proof::{AdmissionScope, AdmissionSecret},
+        admission_rotation_wire::{
+            ACK_DOMAIN, Acknowledgement, COMMIT_DOMAIN, Completion, PROPOSAL_DOMAIN, Proposal,
+            SavedRotation, Signed, encode,
+        },
+        management_auth::NetworkAnchor,
+    };
+    use p2panda_core::SigningKey;
+
+    fn sample_rotation_state() -> (NetworkAnchor, NativeRotationState) {
+        let root = SigningKey::generate();
+        let member = SigningKey::generate();
+        let genesis = Hash::digest(b"node-control-backup-genesis");
+        let anchor = NetworkAnchor {
+            root: root.verifying_key(),
+            genesis,
+        };
+        let secret = AdmissionSecret::generate();
+        let scope = AdmissionScope::new(*anchor.root.as_bytes(), 1);
+        let proposal = Proposal {
+            network: *anchor.root.as_bytes(),
+            genesis: *anchor.genesis.as_bytes(),
+            id: [9u8; 16],
+            initiator: *member.verifying_key().as_bytes(),
+            previous_generation: 0,
+            generation: 1,
+            retained: vec![*member.verifying_key().as_bytes()],
+            fingerprint: secret.fingerprint(&scope),
+        };
+        let signed_proposal = Signed::sign(PROPOSAL_DOMAIN, &proposal, &root).unwrap();
+        let saved = SavedRotation::new(signed_proposal.clone(), proposal.clone(), None).unwrap();
+        let ack = Acknowledgement {
+            proposal: saved.proposal_hash,
+            member: *member.verifying_key().as_bytes(),
+        };
+        let signed_ack = Signed::sign(ACK_DOMAIN, &ack, &member).unwrap();
+        let completion = Completion {
+            proposal: saved.proposal_hash,
+            retained: proposal.retained.clone(),
+            acknowledgements: vec![signed_ack.clone()],
+        };
+        let signed_completion = Signed::sign(COMMIT_DOMAIN, &completion, &root).unwrap();
+        let receipt = AdmissionReceipt {
+            genesis: anchor.genesis,
+            request_id: [3u8; 16],
+            authorization: Hash::digest(b"grant"),
+        };
+        let contact = iroh::EndpointAddr::new(
+            iroh_base::EndpointId::from_bytes(member.verifying_key().as_bytes()).unwrap(),
+        );
+        let state = NativeRotationState {
+            rotations: vec![RetainedRotation {
+                generation: 1,
+                proposal: encode(&signed_proposal).unwrap(),
+                completion: encode(&signed_completion).unwrap(),
+            }],
+            acknowledgements: vec![RetainedRotationAck {
+                rotation: proposal.id,
+                member: *member.verifying_key().as_bytes(),
+                acknowledgement: encode(&signed_ack).unwrap(),
+            }],
+            materials: vec![RetainedRotationMaterial {
+                generation: 1,
+                bytes: secret.saved_bytes().to_vec(),
+            }],
+            pending_receipts: vec![PendingAdmissionReceipt {
+                receipt: receipt.encode().to_vec(),
+                contact,
+            }],
+        };
+        (anchor, state)
+    }
+
+    fn tamper_signature(raw: &[u8]) -> Vec<u8> {
+        let mut signed: Signed = crate::admission_rotation_wire::decode(raw).unwrap();
+        signed.signature[0] ^= 0xff;
+        encode(&signed).unwrap()
+    }
+
+    #[test]
+    fn native_rotation_verify_cryptographic_rejects_tampered_proposal_and_completion() {
+        let (anchor, state) = sample_rotation_state();
+        assert!(state.verify_cryptographic(anchor).is_ok());
+
+        let mut bad_proposal = state.clone();
+        bad_proposal.rotations[0].proposal = tamper_signature(&bad_proposal.rotations[0].proposal);
+        assert!(bad_proposal.verify_cryptographic(anchor).is_err());
+
+        let mut bad_completion = state.clone();
+        bad_completion.rotations[0].completion =
+            tamper_signature(&bad_completion.rotations[0].completion);
+        assert!(bad_completion.verify_cryptographic(anchor).is_err());
+
+        let mut bad_ack = state.clone();
+        bad_ack.acknowledgements[0].acknowledgement =
+            tamper_signature(&bad_ack.acknowledgements[0].acknowledgement);
+        assert!(bad_ack.verify_cryptographic(anchor).is_err());
+
+        let mut bad_material = state.clone();
+        bad_material.materials[0].bytes[0] ^= 0xff;
+        assert!(bad_material.verify_cryptographic(anchor).is_err());
+
+        let mut bad_receipt = state.clone();
+        bad_receipt.pending_receipts[0].receipt[0] ^= 0xff;
+        assert!(bad_receipt.verify_cryptographic(anchor).is_err());
+    }
+
+    #[test]
+    fn native_rotation_verify_rejects_orphan_material() {
+        let (anchor, state) = sample_rotation_state();
+        let mut extra_orphan = state.clone();
+        extra_orphan.materials.push(RetainedRotationMaterial {
+            generation: 2,
+            bytes: AdmissionSecret::generate().saved_bytes().to_vec(),
+        });
+        assert!(extra_orphan.verify_shape().is_err());
+        assert!(extra_orphan.verify_cryptographic(anchor).is_err());
+
+        let only_orphan = NativeRotationState {
+            rotations: Vec::new(),
+            acknowledgements: Vec::new(),
+            materials: vec![RetainedRotationMaterial {
+                generation: 1,
+                bytes: AdmissionSecret::generate().saved_bytes().to_vec(),
+            }],
+            pending_receipts: Vec::new(),
+        };
+        assert!(only_orphan.verify_shape().is_err());
+        assert!(only_orphan.verify_cryptographic(anchor).is_err());
+    }
+
+    #[test]
+    fn native_rotation_deserializes_legacy_payload_without_pending_receipts() {
+        let legacy = serde_json::json!({
+            "rotations": [],
+            "acknowledgements": [],
+            "materials": []
+        });
+        let decoded: NativeRotationState = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.pending_receipts.is_empty());
+        assert!(decoded.verify_shape().is_ok());
+    }
 }

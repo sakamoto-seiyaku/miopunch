@@ -7,38 +7,182 @@ use crate::{
     native_file_transfer::tree_fs,
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
+/// Upper bound on directory handles held pinned by one clipboard selection.
+/// Regular files share their parent directory handle; selections spanning more
+/// than this many distinct directories reopen component-by-component safely.
+const MAX_PINNED_ROOT_HANDLES: usize = 64;
+
+#[derive(Clone, Debug)]
+enum DirAnchor {
+    Handle(Arc<File>),
+    Path(PathBuf),
+}
+
+impl DirAnchor {
+    fn open(&self) -> io::Result<File> {
+        match self {
+            Self::Handle(dir) => dir.try_clone(),
+            Self::Path(path) => {
+                let handle = open_selection_root(path)?;
+                let meta = handle.metadata()?;
+                tree_fs::check_object(&meta)?;
+                if !meta.is_dir() {
+                    return Err(io::Error::other("expected a directory"));
+                }
+                Ok(handle)
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
-pub(crate) struct SelectionRoots(Vec<(String, File)>);
+struct PinnedRoot {
+    name: String,
+    anchor: DirAnchor,
+    /// `Some` when this root is a regular file under `anchor`; `None` for directories.
+    file_version: Option<tree_fs::FileVersion>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SelectionRoots(Vec<PinnedRoot>);
 
 impl SelectionRoots {
     pub fn pin(paths: Vec<PathBuf>) -> Result<Self, ClipboardError> {
         if paths.is_empty() || paths.len() > MAX_FILE_SELECTION_ENTRIES {
             return Err(ClipboardError::SourceUnavailable);
         }
-        paths
-            .into_iter()
-            .map(|path| {
-                if !path.is_absolute() {
+        let mut parent_handles: HashMap<PathBuf, Arc<File>> = HashMap::new();
+        let mut pinned_handles = 0usize;
+        let mut roots = Vec::with_capacity(paths.len());
+        for path in paths {
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|item| matches!(item, Component::ParentDir | Component::CurDir))
+            {
+                return Err(ClipboardError::SourceUnavailable);
+            }
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .ok_or(ClipboardError::SourceUnavailable)?
+                .to_owned();
+            tree_fs::component(&name).map_err(|_| ClipboardError::SourceUnavailable)?;
+            let parent = path.parent().ok_or(ClipboardError::SourceUnavailable)?;
+
+            let (parent_ref, newly_opened_parent) = if let Some(cached) = parent_handles.get(parent)
+            {
+                (Some(Arc::clone(cached)), None)
+            } else {
+                let opened =
+                    open_selection_root(parent).map_err(|_| ClipboardError::SourceUnavailable)?;
+                let meta = opened
+                    .metadata()
+                    .map_err(|_| ClipboardError::SourceUnavailable)?;
+                tree_fs::check_object(&meta).map_err(|_| ClipboardError::SourceUnavailable)?;
+                if !meta.is_dir() {
                     return Err(ClipboardError::SourceUnavailable);
                 }
-                let name = path
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .ok_or(ClipboardError::SourceUnavailable)?;
-                let handle =
-                    open_selection_root(&path).map_err(|_| ClipboardError::SourceUnavailable)?;
-                Ok((name.to_owned(), handle))
-            })
-            .collect::<Result<_, _>>()
-            .map(Self)
+                (None, Some(opened))
+            };
+            let parent_file = parent_ref
+                .as_deref()
+                .or(newly_opened_parent.as_ref())
+                .ok_or(ClipboardError::SourceUnavailable)?;
+            let child = tree_fs::open_child(parent_file, &name)
+                .map_err(|_| ClipboardError::SourceUnavailable)?;
+            let meta = child
+                .metadata()
+                .map_err(|_| ClipboardError::SourceUnavailable)?;
+            tree_fs::check_object(&meta).map_err(|_| ClipboardError::SourceUnavailable)?;
+
+            if meta.is_dir() {
+                let anchor = if pinned_handles < MAX_PINNED_ROOT_HANDLES {
+                    pinned_handles += 1;
+                    DirAnchor::Handle(Arc::new(child))
+                } else {
+                    drop(child);
+                    DirAnchor::Path(path)
+                };
+                roots.push(PinnedRoot {
+                    name,
+                    anchor,
+                    file_version: None,
+                });
+            } else if meta.is_file() {
+                let version = tree_fs::FileVersion::from_handle(&child, &meta)
+                    .map_err(|_| ClipboardError::SourceUnavailable)?;
+                drop(child);
+                let anchor = if let Some(cached) = parent_ref {
+                    DirAnchor::Handle(cached)
+                } else if pinned_handles < MAX_PINNED_ROOT_HANDLES {
+                    let opened = newly_opened_parent.ok_or(ClipboardError::SourceUnavailable)?;
+                    let shared = Arc::new(opened);
+                    pinned_handles += 1;
+                    parent_handles.insert(parent.to_path_buf(), Arc::clone(&shared));
+                    DirAnchor::Handle(shared)
+                } else {
+                    DirAnchor::Path(parent.to_path_buf())
+                };
+                roots.push(PinnedRoot {
+                    name,
+                    anchor,
+                    file_version: Some(version),
+                });
+            } else {
+                return Err(ClipboardError::SourceUnavailable);
+            }
+        }
+        Ok(Self(roots))
     }
+
+    #[cfg(test)]
+    fn open_handle_count(&self) -> usize {
+        let mut ptrs = std::collections::HashSet::new();
+        for root in &self.0 {
+            if let DirAnchor::Handle(handle) = &root.anchor {
+                ptrs.insert(Arc::as_ptr(handle));
+            }
+        }
+        ptrs.len()
+    }
+}
+
+fn open_relative_dir(anchor: &DirAnchor, rel: &[String]) -> io::Result<File> {
+    let mut handle = anchor.open()?;
+    for component in rel {
+        handle = tree_fs::open_child(&handle, component)?;
+        let meta = handle.metadata()?;
+        tree_fs::check_object(&meta)?;
+        if !meta.is_dir() {
+            return Err(io::Error::other("expected a directory"));
+        }
+    }
+    Ok(handle)
+}
+
+fn open_relative_file(anchor: &DirAnchor, rel: &[String]) -> io::Result<(File, std::fs::Metadata)> {
+    let Some((leaf, parents)) = rel.split_last() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file path requires a basename component",
+        ));
+    };
+    let dir = open_relative_dir(anchor, parents)?;
+    let handle = tree_fs::open_child(&dir, leaf)?;
+    let meta = handle.metadata()?;
+    tree_fs::check_object(&meta)?;
+    if !meta.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    Ok((handle, meta))
 }
 
 fn open_selection_root(path: &Path) -> std::io::Result<File> {
@@ -72,10 +216,17 @@ fn open_selection_root(path: &Path) -> std::io::Result<File> {
     Ok(handle)
 }
 
+#[derive(Clone, Debug)]
+struct ScannedFile {
+    anchor: DirAnchor,
+    rel: Vec<String>,
+    version: tree_fs::FileVersion,
+}
+
 #[derive(Debug)]
 pub(crate) struct ScannedSelection {
     manifest: FileSelectionManifest,
-    files: Vec<Option<PinnedFile>>,
+    files: Vec<Option<ScannedFile>>,
 }
 
 #[derive(Clone, Debug)]
@@ -163,67 +314,129 @@ impl ScannedSelection {
     }
 
     pub fn file(&self, index: u32) -> Result<PinnedFile, ClipboardError> {
-        self.files
+        let entry = self
+            .files
             .get(index as usize)
             .and_then(Option::as_ref)
-            .cloned()
-            .ok_or(ClipboardError::Gone)
+            .ok_or(ClipboardError::Gone)?;
+        let (handle, meta) = open_relative_file(&entry.anchor, &entry.rel)
+            .map_err(|error| source_unavailable("open_file", entry.version.size, error))?;
+        let current = tree_fs::FileVersion::from_handle(&handle, &meta)
+            .map_err(|error| source_unavailable("open_file", entry.version.size, error))?;
+        if current != entry.version {
+            warn_file_failure!(
+                "open_file",
+                variant = "version_changed",
+                clipboard_error = "SourceUnavailable",
+                size = entry.version.size
+            );
+            return Err(ClipboardError::SourceUnavailable);
+        }
+        Ok(PinnedFile {
+            handle: Arc::new(Mutex::new(handle)),
+            version: entry.version,
+        })
     }
 }
 
 /// Scans clipboard file/directory roots into a validated `FileSelectionManifest`
-/// without reading any file body bytes. Empty directories are preserved as
-/// explicit directory entries, and symlinks/reparse points are rejected.
+/// without reading any file body bytes or retaining per-file open handles.
+/// Empty directories are preserved as explicit directory entries, and
+/// symlinks/reparse points are rejected.
 pub(crate) fn scan_selection(roots: &SelectionRoots) -> Result<ScannedSelection, ClipboardError> {
     let mut entries = Vec::new();
     let mut files = Vec::new();
-    let mut record = |path: String, handle: File| {
-        if path.encode_utf16().count() > MAX_FILE_SELECTION_PATH_UTF16
+    for root in &roots.0 {
+        if root.name.encode_utf16().count() > MAX_FILE_SELECTION_PATH_UTF16
             || entries.len() >= MAX_FILE_SELECTION_ENTRIES
         {
             return Err(ClipboardError::RepresentationTooLarge);
         }
-        let meta = handle
-            .metadata()
-            .map_err(|_| ClipboardError::SourceUnavailable)?;
-        tree_fs::check_object(&meta).map_err(|_| ClipboardError::SourceUnavailable)?;
-        let directory = meta.is_dir();
-        let size = if directory { 0 } else { meta.len() };
-        entries.push(FileSelectionEntry {
-            path,
-            directory,
-            size,
-        });
-        if directory {
-            files.push(None);
-            Ok(Some(handle))
-        } else {
+        if let Some(expected_version) = root.file_version {
+            let (handle, meta) =
+                open_relative_file(&root.anchor, std::slice::from_ref(&root.name))
+                    .map_err(|_| ClipboardError::SourceUnavailable)?;
             let version = tree_fs::FileVersion::from_handle(&handle, &meta)
                 .map_err(|_| ClipboardError::SourceUnavailable)?;
-            files.push(Some(PinnedFile {
-                handle: Arc::new(Mutex::new(handle)),
+            drop(handle);
+            if version != expected_version {
+                return Err(ClipboardError::SourceUnavailable);
+            }
+            entries.push(FileSelectionEntry {
+                path: root.name.clone(),
+                directory: false,
+                size: version.size,
+            });
+            files.push(Some(ScannedFile {
+                anchor: root.anchor.clone(),
+                rel: vec![root.name.clone()],
                 version,
             }));
-            Ok(None)
+            continue;
         }
-    };
-    for (name, root) in &roots.0 {
-        let handle = root
-            .try_clone()
-            .map_err(|_| ClipboardError::SourceUnavailable)?;
-        let mut queue = VecDeque::new();
-        if let Some(dir) = record(name.clone(), handle)? {
-            queue.push_back((name.clone(), dir));
-        }
-        while let Some((parent, dir)) = queue.pop_front() {
-            for name in tree_fs::names(&dir).map_err(|_| ClipboardError::SourceUnavailable)? {
-                let child = tree_fs::open_child(&dir, &name)
+
+        // Verify the directory root is still accessible and valid before queueing.
+        let root_dir =
+            open_relative_dir(&root.anchor, &[]).map_err(|_| ClipboardError::SourceUnavailable)?;
+        drop(root_dir);
+        entries.push(FileSelectionEntry {
+            path: root.name.clone(),
+            directory: true,
+            size: 0,
+        });
+        files.push(None);
+
+        let mut queue: VecDeque<(String, Vec<String>)> = VecDeque::new();
+        queue.push_back((root.name.clone(), Vec::new()));
+        while let Some((parent_path, rel_dir)) = queue.pop_front() {
+            let dir = open_relative_dir(&root.anchor, &rel_dir)
+                .map_err(|_| ClipboardError::SourceUnavailable)?;
+            let child_names =
+                tree_fs::names(&dir).map_err(|_| ClipboardError::SourceUnavailable)?;
+            for child_name in child_names {
+                let path = format!("{parent_path}\\{child_name}");
+                if path.encode_utf16().count() > MAX_FILE_SELECTION_PATH_UTF16
+                    || entries.len() >= MAX_FILE_SELECTION_ENTRIES
+                {
+                    return Err(ClipboardError::RepresentationTooLarge);
+                }
+                let child = tree_fs::open_child(&dir, &child_name)
                     .map_err(|_| ClipboardError::SourceUnavailable)?;
-                let path = format!("{parent}\\{name}");
-                if let Some(child_dir) = record(path.clone(), child)? {
-                    queue.push_back((path, child_dir));
+                let meta = child
+                    .metadata()
+                    .map_err(|_| ClipboardError::SourceUnavailable)?;
+                tree_fs::check_object(&meta).map_err(|_| ClipboardError::SourceUnavailable)?;
+                let mut child_rel = Vec::with_capacity(rel_dir.len() + 1);
+                child_rel.extend_from_slice(&rel_dir);
+                child_rel.push(child_name);
+                if meta.is_dir() {
+                    drop(child);
+                    entries.push(FileSelectionEntry {
+                        path: path.clone(),
+                        directory: true,
+                        size: 0,
+                    });
+                    files.push(None);
+                    queue.push_back((path, child_rel));
+                } else if meta.is_file() {
+                    let version = tree_fs::FileVersion::from_handle(&child, &meta)
+                        .map_err(|_| ClipboardError::SourceUnavailable)?;
+                    drop(child);
+                    entries.push(FileSelectionEntry {
+                        path,
+                        directory: false,
+                        size: version.size,
+                    });
+                    files.push(Some(ScannedFile {
+                        anchor: root.anchor.clone(),
+                        rel: child_rel,
+                        version,
+                    }));
+                } else {
+                    return Err(ClipboardError::SourceUnavailable);
                 }
             }
+            drop(dir);
         }
     }
     let manifest = FileSelectionManifest { entries };
@@ -309,7 +522,7 @@ mod tests {
             Err(ClipboardError::SourceUnavailable)
         );
         assert_eq!(
-            scan.file(0).unwrap().open_stream().unwrap_err(),
+            scan.file(0).and_then(PinnedFile::open_stream).unwrap_err(),
             ClipboardError::SourceUnavailable
         );
     }
@@ -344,11 +557,71 @@ mod tests {
         // A later rename/reparse cannot retarget either an advertised path or index.
         std::fs::remove_file(&doc).unwrap();
         symlink(&target, &doc).unwrap();
-        let mut contents = [0; 7];
         assert_eq!(
-            scanned.file(1).unwrap().read_at(0, &mut contents).unwrap(),
-            7
+            scanned.file(1).unwrap_err(),
+            ClipboardError::SourceUnavailable
         );
-        assert_eq!(&contents, b"initial");
+    }
+
+    #[test]
+    fn scan_selection_bounds_open_handles_for_large_selection() {
+        let root = tempfile::tempdir().unwrap();
+        let flat_dir = root.path().join("flat");
+        std::fs::create_dir(&flat_dir).unwrap();
+        let mut flat_files = Vec::new();
+        for index in 0..120 {
+            let file = flat_dir.join(format!("item_{index:03}.txt"));
+            std::fs::write(&file, format!("payload-{index}")).unwrap();
+            flat_files.push(file);
+        }
+        let flat_roots = SelectionRoots::pin(flat_files).unwrap();
+        assert_eq!(flat_roots.open_handle_count(), 1);
+        let flat_scanned = scan_selection(&flat_roots).unwrap();
+        assert_eq!(flat_scanned.manifest().entries.len(), 120);
+        let mut buf = [0u8; 16];
+        let n = flat_scanned.file(119).unwrap().read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"payload-119");
+
+        // Selections spanning more than MAX_PINNED_ROOT_HANDLES distinct directories
+        // stay strictly within the pinned handle cap and still reopen safely on demand.
+        let mut distinct_roots = Vec::new();
+        for index in 0..(MAX_PINNED_ROOT_HANDLES + 20) {
+            let sub = root.path().join(format!("dir_{index:03}"));
+            std::fs::create_dir(&sub).unwrap();
+            let file = sub.join(format!("file_{index:03}.txt"));
+            std::fs::write(&file, format!("dir-{index}")).unwrap();
+            distinct_roots.push(file);
+        }
+        let multi_roots = SelectionRoots::pin(distinct_roots).unwrap();
+        assert_eq!(multi_roots.open_handle_count(), MAX_PINNED_ROOT_HANDLES);
+        let multi_scanned = scan_selection(&multi_roots).unwrap();
+        assert_eq!(
+            multi_scanned.manifest().entries.len(),
+            MAX_PINNED_ROOT_HANDLES + 20
+        );
+        let last_index = (MAX_PINNED_ROOT_HANDLES + 19) as u32;
+        let n = multi_scanned
+            .file(last_index)
+            .unwrap()
+            .read_at(0, &mut buf)
+            .unwrap();
+        assert_eq!(
+            &buf[..n],
+            format!("dir-{}", MAX_PINNED_ROOT_HANDLES + 19).as_bytes()
+        );
+    }
+
+    #[test]
+    fn rejects_parent_dir_escape_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let file = root.path().join("escape.txt");
+        std::fs::write(&file, b"nope").unwrap();
+        let escaped = sub.join("..").join("escape.txt");
+        assert_eq!(
+            SelectionRoots::pin(vec![escaped]).unwrap_err(),
+            ClipboardError::SourceUnavailable
+        );
     }
 }

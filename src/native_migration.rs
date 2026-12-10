@@ -5,7 +5,7 @@ use std::{
     collections::BTreeSet,
     net::Ipv4Addr,
     path::Path,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, RwLock},
     time::Duration,
 };
 
@@ -81,7 +81,7 @@ pub(crate) struct MigrationDriver {
     pub(crate) transition: Mutex<()>,
     bind: Ipv4Addr,
     active: RwLock<ActiveNetwork>,
-    source: OnceLock<Arc<Mutex<NativeNetwork>>>,
+    source: RwLock<Option<Arc<Mutex<NativeNetwork>>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     exit_wake: Notify,
     #[cfg(feature = "replica-test-hooks")]
@@ -104,7 +104,7 @@ impl MigrationDriver {
                 runtime: Arc::new(runtime),
                 progress: None,
             }),
-            source: OnceLock::new(),
+            source: RwLock::new(None),
             worker: Mutex::new(None),
             exit_wake: Notify::new(),
             #[cfg(feature = "replica-test-hooks")]
@@ -159,8 +159,22 @@ impl MigrationDriver {
 
     pub(crate) async fn stop(&self) -> Result<(), ClientError> {
         self.cancel.cancel();
+        self.exit_wake.notify_waiters();
         if let Some(worker) = self.worker.lock().await.take() {
             worker.await?;
+        }
+        let active_node = self.completed_runtime().node.clone();
+        let source = self.source.write().expect("migration source").take();
+        if let Some(source) = source
+            && !Arc::ptr_eq(&source, &active_node)
+        {
+            match Arc::try_unwrap(source) {
+                Ok(source) => source.into_inner().close().await,
+                Err(source) => {
+                    let pool = source.lock().await.store.pool.clone();
+                    crate::sqlite_shutdown::close(&pool).await;
+                }
+            }
         }
         Ok(())
     }
@@ -219,14 +233,16 @@ impl MigrationDriver {
         Ok(client)
     }
 
+    fn source(&self) -> Option<Arc<Mutex<NativeNetwork>>> {
+        self.source.read().expect("migration source").clone()
+    }
+
     fn install_source(&self, source: Arc<Mutex<NativeNetwork>>) {
-        if let Some(existing) = self.source.get() {
+        let mut slot = self.source.write().expect("migration source");
+        if let Some(existing) = slot.as_ref() {
             assert!(Arc::ptr_eq(existing, &source), "migration source changed");
         } else {
-            assert!(
-                self.source.set(source).is_ok(),
-                "migration source installed once"
-            );
+            *slot = Some(source);
         }
     }
 
@@ -235,11 +251,11 @@ impl MigrationDriver {
         invitation: &ClientInvitation,
         progress: &mut NativeMigrationProgress,
     ) -> Result<(), ClientError> {
-        let source = self.source.get().expect("migration source");
+        let source = self.source().expect("migration source");
         if self.completed_runtime().transport_stopped() {
             let directory = source.lock().await.directory.clone();
             match committed_switch(&directory) {
-                Ok(false) => self.restore_source(source).await?,
+                Ok(false) => self.restore_source(&source).await?,
                 Ok(true) => {
                     return Err("migration switch already committed on disk; reopen required".into());
                 }
@@ -276,7 +292,7 @@ impl MigrationDriver {
                 if let Some(resources) = extra.take() {
                     ResourceEndpoint::close(resources).await;
                 }
-                return self.switch(source, &runtime, target, progress).await;
+                return self.switch(&source, &runtime, target, progress).await;
             }
 
             if extra.is_none()
@@ -452,7 +468,7 @@ impl MigrationDriver {
         resources: &ResourceEndpoint,
         mut progress: NativeMigrationProgress,
     ) {
-        let source = self.source.get().expect("migration source");
+        let source = self.source().expect("migration source");
         let mut last = None;
         while !self.cancel.is_cancelled() {
             let result = async {
@@ -477,7 +493,7 @@ impl MigrationDriver {
                     }
                 }
                 SourceExit::PendingDelivery { .. } => {
-                    let _ = deliver_migration_departure(source, resources, &mut last).await;
+                    let _ = deliver_migration_departure(&source, resources, &mut last).await;
                     if self.wait_to_retry().await {
                         return;
                     }
@@ -569,13 +585,11 @@ impl NativeClient {
             .progress()
             .filter(|progress| progress.switched)
             .ok_or("no switched migration")?;
-        let mut source = self
+        let source_handle = self
             .migration
-            .source
-            .get()
-            .expect("migration source")
-            .lock()
-            .await;
+            .source()
+            .ok_or("migration source already closed")?;
+        let mut source = source_handle.lock().await;
         if !matches!(
             migration_departure(&source)?,
             SourceExit::GenesisConfirmationRequired
@@ -902,5 +916,75 @@ mod tests {
             ),
             Err(SwitchFailure::UnknownCommit(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn stop_closes_independent_source_sqlite_pool_and_keeps_active_when_same() {
+        use crate::resources::{LanDiscovery, ResourceConfig, ResourceUse};
+
+        let mut offline_config = ResourceConfig::default();
+        offline_config.replacement = Some(vec![]);
+        offline_config.lan_discovery = LanDiscovery::Disabled;
+        offline_config.disabled_uses = BTreeSet::from([
+            ResourceUse::Observation,
+            ResourceUse::Lookup,
+            ResourceUse::Signaling,
+            ResourceUse::DataRelay,
+        ]);
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case 1: switched migration where source is distinct from active node.
+        let active = NativeNetwork::create(dir.path().join("active"))
+            .await
+            .unwrap();
+        active.save_resource_configuration(&offline_config).unwrap();
+        let source = NativeNetwork::create(dir.path().join("source"))
+            .await
+            .unwrap();
+        let source_pool = source.store.pool.clone();
+        let client = NativeClient::start(active, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let active_pool = client.runtime().node.lock().await.store.pool.clone();
+        client
+            .migration
+            .install_source(Arc::new(Mutex::new(source)));
+
+        client.migration.stop().await.unwrap();
+        assert!(
+            source_pool.is_closed(),
+            "independent migration source SQLite pool must close during stop()"
+        );
+        assert!(
+            !active_pool.is_closed(),
+            "active runtime SQLite pool must stay open until client close"
+        );
+        client.close().await.unwrap();
+        assert!(active_pool.is_closed());
+
+        // Case 2: pre-switch migration where source points to the same node as active.
+        let shared = NativeNetwork::create(dir.path().join("shared"))
+            .await
+            .unwrap();
+        shared.save_resource_configuration(&offline_config).unwrap();
+        let client = NativeClient::start(shared, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let shared_node = client.runtime().node.clone();
+        let shared_pool = shared_node.lock().await.store.pool.clone();
+        client.migration.install_source(shared_node);
+
+        client.migration.stop().await.unwrap();
+        assert!(
+            !shared_pool.is_closed(),
+            "shared active/source pool must not close prematurely in stop()"
+        );
+        assert!(
+            client.migration.source().is_none(),
+            "stop() must release its extra source handle so runtime teardown can unwrap"
+        );
+        client.close().await.unwrap();
+        assert!(shared_pool.is_closed());
     }
 }

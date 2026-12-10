@@ -7,6 +7,7 @@ publish = false
 
 [features]
 rtc-probe = ["miocube-core/rtc-probe"]
+probe-demo = []
 member-data-test-hooks = ["miocube-core/member-data-test-hooks"]
 
 [lib]

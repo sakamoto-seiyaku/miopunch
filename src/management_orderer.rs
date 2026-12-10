@@ -203,8 +203,14 @@ pub(crate) async fn retire(db: &mut SqliteConnection, id: &[u8]) -> Result<(), S
     Ok(())
 }
 
+/// Maximum number of terminally rejected management record tombstones kept in
+/// `management_records` to block immediate replays without allowing unbounded
+/// SQLite growth. Applied records and active pending records are never pruned.
+pub(crate) const MAX_REJECTED_MANAGEMENT_TOMBSTONES: i64 = 2048;
+
 /// A terminally rejected predecessor cannot satisfy any waiting descendant.
-/// Record the whole affected chain and release its budget in the same transaction.
+/// Record the whole affected chain, scrub rejected payloads, bound tombstones,
+/// and release its budget in the same transaction.
 pub(crate) async fn quarantine_dependents(db: &mut SqliteConnection) -> Result<(), StoreError> {
     sqlx::query(
         "WITH RECURSIVE rejected(id) AS (
@@ -212,8 +218,15 @@ pub(crate) async fn quarantine_dependents(db: &mut SqliteConnection) -> Result<(
             UNION
             SELECT d.record FROM management_requirements d JOIN rejected r ON d.dependency=r.id
          )
-         UPDATE management_records SET rejected_reason='rejected predecessor'
+         UPDATE management_records SET rejected_reason='rejected predecessor', header=X'', body=NULL
          WHERE applied_order IS NULL AND rejected_reason IS NULL AND id IN (SELECT id FROM rejected)",
+    )
+    .execute(&mut *db)
+    .await?;
+    sqlx::query(
+        "UPDATE management_records SET header=X'', body=NULL
+         WHERE applied_order IS NULL AND rejected_reason IS NOT NULL
+           AND (length(header)>0 OR body IS NOT NULL)",
     )
     .execute(&mut *db)
     .await?;
@@ -221,6 +234,20 @@ pub(crate) async fn quarantine_dependents(db: &mut SqliteConnection) -> Result<(
         .execute(&mut *db).await?;
     sqlx::query("DELETE FROM management_waiting WHERE record IN (SELECT id FROM management_records WHERE rejected_reason IS NOT NULL)")
         .execute(&mut *db).await?;
+    sqlx::query(
+        "DELETE FROM management_records
+         WHERE applied_order IS NULL
+           AND rejected_reason IS NOT NULL
+           AND arrival NOT IN (
+               SELECT arrival FROM management_records
+               WHERE applied_order IS NULL AND rejected_reason IS NOT NULL
+               ORDER BY arrival DESC
+               LIMIT ?
+           )",
+    )
+    .bind(MAX_REJECTED_MANAGEMENT_TOMBSTONES)
+    .execute(&mut *db)
+    .await?;
     sqlx::query(
         "UPDATE management_pending_budget SET
          records=(SELECT count(*) FROM management_waiting WHERE missing>0),
@@ -269,11 +296,30 @@ mod tests {
     #[tokio::test]
     async fn terminal_rejection_cascades_and_releases_budget() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        sqlx::query("CREATE TABLE management_records(id TEXT PRIMARY KEY, applied_order INTEGER, rejected_reason TEXT)")
-            .execute(&pool).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE management_records(
+                arrival INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT UNIQUE NOT NULL,
+                header BLOB NOT NULL DEFAULT X'',
+                body BLOB,
+                applied_order INTEGER,
+                rejected_reason TEXT
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         initialize(&pool).await.unwrap();
-        sqlx::query("INSERT INTO management_records VALUES ('a',NULL,'invalid'),('b',NULL,NULL),('c',NULL,NULL),('other',NULL,NULL)")
-            .execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO management_records (id,header,body,applied_order,rejected_reason) VALUES
+             ('a',X'aa',X'bb',NULL,'invalid'),
+             ('b',X'cc',X'dd',NULL,NULL),
+             ('c',X'ee',X'ff',NULL,NULL),
+             ('other',X'11',X'22',NULL,NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO management_requirements VALUES ('b','a'),('c','b'),('other','missing')",
         )
@@ -295,17 +341,28 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
+        let leaked_payloads: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM management_records
+             WHERE rejected_reason IS NOT NULL AND (length(header) > 0 OR body IS NOT NULL)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         let budget: (i64, i64) =
             sqlx::query_as("SELECT records,bytes FROM management_pending_budget")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
         assert_eq!(rejected, 3);
+        assert_eq!(leaked_payloads, 0);
         assert_eq!(budget, (1, 30));
-        sqlx::query("INSERT INTO management_records VALUES ('late',NULL,NULL)")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO management_records (id,header,body,applied_order,rejected_reason)
+             VALUES ('late',X'99',X'88',NULL,NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO management_requirements VALUES ('late','c')")
             .execute(&pool)
             .await
@@ -323,11 +380,80 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(reason.as_deref(), Some("rejected predecessor"));
+        let late_payload: (Vec<u8>, Option<Vec<u8>>) =
+            sqlx::query_as("SELECT header,body FROM management_records WHERE id='late'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(late_payload.0.is_empty());
+        assert!(late_payload.1.is_none());
         let budget: (i64, i64) =
             sqlx::query_as("SELECT records,bytes FROM management_pending_budget")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
         assert_eq!(budget, (1, 30));
+    }
+
+    #[tokio::test]
+    async fn quarantine_dependents_scrubs_payload_and_bounds_rejected_tombstones() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            "CREATE TABLE management_records(
+                arrival INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT UNIQUE NOT NULL,
+                header BLOB NOT NULL DEFAULT X'',
+                body BLOB,
+                applied_order INTEGER,
+                rejected_reason TEXT
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        initialize(&pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO management_records (id,header,body,applied_order,rejected_reason)
+             VALUES ('applied-1',X'0102',X'0304',1,NULL),
+                    ('pending-1',X'0506',X'0708',NULL,NULL)",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        for i in 0..(MAX_REJECTED_MANAGEMENT_TOMBSTONES + 50) {
+            sqlx::query(
+                "INSERT INTO management_records (id,header,body,applied_order,rejected_reason)
+                 VALUES (?,X'dead',X'beef',NULL,'invalid')",
+            )
+            .bind(format!("rej-{i}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        quarantine_dependents(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let rejected_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM management_records WHERE rejected_reason IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rejected_count, MAX_REJECTED_MANAGEMENT_TOMBSTONES);
+        let applied_payload: (Vec<u8>, Option<Vec<u8>>) =
+            sqlx::query_as("SELECT header,body FROM management_records WHERE id='applied-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(applied_payload.0, vec![0x01, 0x02]);
+        assert_eq!(applied_payload.1, Some(vec![0x03, 0x04]));
+        let pending_payload: (Vec<u8>, Option<Vec<u8>>) =
+            sqlx::query_as("SELECT header,body FROM management_records WHERE id='pending-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(pending_payload.0, vec![0x05, 0x06]);
+        assert_eq!(pending_payload.1, Some(vec![0x07, 0x08]));
     }
 }

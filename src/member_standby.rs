@@ -86,23 +86,19 @@ impl MemberStandby {
         if policy.standby_member_limit == Some(0) {
             return;
         }
-        let live = gate.live_member_connections();
-        let mut peers = gate.member_contact_peers();
-        peers.sort_by_key(|id| (self.last.is_some_and(|last| *id <= last), *id));
-        for id in peers {
-            if self.pending.len() >= MEMBER_BUILD_LIMIT {
-                break;
-            }
-            if self.pending.contains(&id)
-                || live.iter().any(|connection| {
-                    connection.remote_id() == id
-                        && connection.alpn() == crate::native_network::FUSED_MEMBER_ALPN
-                })
-                || !resources.contact_ready(id, ContactClass::Standby)
-            {
-                continue;
-            }
-            self.last = Some(id);
+        let live_fused: BTreeSet<EndpointId> = gate
+            .live_member_connections()
+            .into_iter()
+            .filter(|connection| connection.alpn() == crate::native_network::FUSED_MEMBER_ALPN)
+            .map(|connection| connection.remote_id())
+            .collect();
+        let chosen = self.select_candidates(
+            gate.member_contact_peers(),
+            &live_fused,
+            policy.standby_member_limit,
+            |id| resources.contact_ready(id, ContactClass::Standby),
+        );
+        for id in chosen {
             self.pending.insert(id);
             let resources = resources.clone();
             let handle = self.tasks.spawn(async move {
@@ -118,6 +114,42 @@ impl MemberStandby {
             });
             self.task_peers.insert(handle.id(), id);
         }
+    }
+
+    fn select_candidates(
+        &mut self,
+        mut peers: Vec<EndpointId>,
+        live_fused: &BTreeSet<EndpointId>,
+        standby_limit: Option<usize>,
+        mut contact_ready: impl FnMut(EndpointId) -> bool,
+    ) -> Vec<EndpointId> {
+        let mut remaining_slots = standby_limit.map(|limit| {
+            let occupied = live_fused.union(&self.pending).count();
+            limit.saturating_sub(occupied)
+        });
+        if remaining_slots == Some(0) {
+            return Vec::new();
+        }
+        peers.sort();
+        peers.dedup();
+        peers.sort_by_key(|id| (self.last.is_some_and(|last| *id <= last), *id));
+        let mut chosen = Vec::new();
+        for id in peers {
+            if self.pending.len() + chosen.len() >= MEMBER_BUILD_LIMIT
+                || remaining_slots == Some(0)
+            {
+                break;
+            }
+            if self.pending.contains(&id) || live_fused.contains(&id) || !contact_ready(id) {
+                continue;
+            }
+            self.last = Some(id);
+            chosen.push(id);
+            if let Some(slots) = &mut remaining_slots {
+                *slots = slots.saturating_sub(1);
+            }
+        }
+        chosen
     }
 }
 
@@ -158,5 +190,55 @@ mod tests {
         assert_eq!(standby.len(), 0);
         assert!(standby.pending.is_empty());
         assert!(standby.task_peers.is_empty());
+    }
+
+    #[test]
+    fn standby_scheduler_stops_dialing_when_positive_pool_limit_is_full() {
+        let mut standby = MemberStandby {
+            tasks: JoinSet::new(),
+            task_peers: HashMap::new(),
+            pending: BTreeSet::new(),
+            last: None,
+            next: None,
+        };
+        let p1 = iroh::SecretKey::from_bytes(&[11; 32]).public();
+        let p2 = iroh::SecretKey::from_bytes(&[12; 32]).public();
+        let p3 = iroh::SecretKey::from_bytes(&[13; 32]).public();
+        let p4 = iroh::SecretKey::from_bytes(&[14; 32]).public();
+        let peers = vec![p1, p2, p3, p4];
+
+        // Limit 0 never dials.
+        assert!(
+            standby
+                .select_candidates(peers.clone(), &BTreeSet::new(), Some(0), |_| true)
+                .is_empty()
+        );
+
+        // Limit 2 with 2 live fused peers is already full: no new background dials.
+        let full_live = BTreeSet::from([p1, p2]);
+        assert!(
+            standby
+                .select_candidates(peers.clone(), &full_live, Some(2), |_| true)
+                .is_empty()
+        );
+
+        // Limit 2 with 1 live peer and 1 pending dial is also full.
+        let partial_live = BTreeSet::from([p1]);
+        standby.pending.insert(p2);
+        assert!(
+            standby
+                .select_candidates(peers.clone(), &partial_live, Some(2), |_| true)
+                .is_empty()
+        );
+
+        // When pending finishes and leaves 1 free slot under limit 2, only 1 new peer is chosen.
+        standby.pending.clear();
+        let chosen = standby.select_candidates(peers.clone(), &partial_live, Some(2), |_| true);
+        assert_eq!(chosen.len(), 1);
+        assert!(!partial_live.contains(&chosen[0]));
+
+        // Unlimited (None) remains bounded only by MEMBER_BUILD_LIMIT and available peers.
+        let unlimited = standby.select_candidates(peers, &BTreeSet::new(), None, |_| true);
+        assert_eq!(unlimited.len(), 4.min(MEMBER_BUILD_LIMIT));
     }
 }

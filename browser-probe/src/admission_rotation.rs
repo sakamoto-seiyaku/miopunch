@@ -776,18 +776,21 @@ async fn send_rotation(
     };
     send_history(&wire, &rotation, predecessor, &history).await.map_err(error)?;
     if rotation.completion.is_none() {
-        {
+        let staged = {
             let (current, _write) = gate.write_node().await?;
             is_same_rotation(&current, &rotation)?;
             gate.check_rotation_contact(&current, connection, peer, profile)?;
-            let staged = current.rotation.unwrap().staged.ok_or_else(rejected)?;
-            wire.write_fixed(&staged).await.map_err(error)?;
-        }
+            current.rotation.unwrap().staged.ok_or_else(rejected)?
+        };
+        wire.write_fixed(&staged).await.map_err(error)?;
         let (ack, forwarded): (Signed, Vec<Signed>) =
             decode(&wire.read_frame().await.map_err(error)?).map_err(error)?;
         gate.update_saved(|saved| {
             is_same_rotation(saved, &rotation)?;
             gate.check_rotation_contact(saved, connection, peer, profile)?;
+            if saved.rotation.as_ref().and_then(|state| state.staged) != Some(staged) {
+                return Err(rejected());
+            }
             let retained = saved.retained(saved.rotation_auth()?.as_ref())?;
             let receipts = crate::admission_rotation_wire::verify_delivery_acks(
                 &rotation, peer, &retained, ack, forwarded,

@@ -256,6 +256,9 @@ struct CustomDataLimit {
     allowed: Vec<u64>,
 }
 impl DynEndpointAdmission for CustomDataLimit {
+    fn alternate_protocol(&self, alpn: &[u8]) -> Option<&dyn DynEndpointAdmission> {
+        self.inner.alternate_protocol(alpn)
+    }
     fn admit<'a>(
         &'a self,
         control: &'a ControlConnection,
@@ -287,8 +290,48 @@ impl DynEndpointAdmission for CustomDataLimit {
         self.inner.member_fusion()
     }
     #[cfg(not(wasm_browser))]
+    fn member_path_retry_base(&self) -> Duration {
+        self.inner.member_path_retry_base()
+    }
+    #[cfg(not(wasm_browser))]
+    fn member_udp_config(&self) -> Option<&super::MemberUdpConfig> {
+        self.inner.member_udp_config()
+    }
+    #[cfg(not(wasm_browser))]
+    fn member_udp_scope(
+        &self,
+        connection: &Connection,
+    ) -> Option<super::nat_selector::LearningScope> {
+        self.inner.member_udp_scope(connection)
+    }
+    #[cfg(not(wasm_browser))]
     fn permits_member_data_path(&self, path: &TransportAddr) -> bool {
-        self.inner.permits_member_data_path(path)
+        match path {
+            TransportAddr::Custom(addr) if !self.allowed.contains(&addr.id()) => false,
+            _ => self.inner.permits_member_data_path(path),
+        }
+    }
+    #[cfg(not(wasm_browser))]
+    fn member_direct(&self) -> Option<&dyn super::MemberDirectPaths> {
+        self.inner
+            .member_direct()
+            .filter(|paths| self.allowed.contains(&paths.transport_id()))
+    }
+    #[cfg(not(wasm_browser))]
+    fn member_relay_transport(&self) -> Option<u64> {
+        self.inner
+            .member_relay_transport()
+            .filter(|id| self.allowed.contains(id))
+    }
+    #[cfg(not(wasm_browser))]
+    fn shares_member_relay(
+        &self,
+        local: &iroh_base::CustomAddr,
+        remote: &iroh_base::CustomAddr,
+    ) -> bool {
+        self.allowed.contains(&local.id())
+            && self.allowed.contains(&remote.id())
+            && self.inner.shares_member_relay(local, remote)
     }
     fn fusion_event(&self, connection: &ControlConnection, event: MemberFusionEvent) {
         self.inner.fusion_event(connection, event)
@@ -1443,6 +1486,33 @@ impl ControlHandle {
     ) -> io::Result<super::UdpMappingSequence> {
         self.endpoint.observe_udp_mapping_round(qad, stun).await
     }
+
+    /// Collect per-family QAD/STUN mapping evidence on the actual UDP binding.
+    #[cfg(not(wasm_browser))]
+    pub async fn observe_udp_mapping_round_for_family(
+        &self,
+        qad: &crate::RelayMap,
+        stun: &[crate::RelayUrl],
+        family: super::ObservationFamily,
+    ) -> io::Result<super::UdpMappingSequence> {
+        self.endpoint
+            .observe_udp_mapping_round_for_family(qad, stun, family)
+            .await
+    }
+
+    /// Share the caller's absolute mapping deadline across observer stations.
+    #[cfg(not(wasm_browser))]
+    pub async fn observe_udp_mapping_round_for_family_until(
+        &self,
+        qad: &crate::RelayMap,
+        stun: &[crate::RelayUrl],
+        family: super::ObservationFamily,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<super::UdpMappingSequence> {
+        self.endpoint
+            .observe_udp_mapping_round_for_family_until(qad, stun, family, deadline)
+            .await
+    }
     /// Validate through the exact retained physical binding of this connection.
     #[cfg(not(wasm_browser))]
     pub async fn open_data_path_from(
@@ -2246,5 +2316,157 @@ pub(super) async fn bounded<T, E: AttemptError>(
         _ = cancelled => Err(E::cancelled()),
         _ = expired => Err(E::timed_out()),
         result = work => result,
+    }
+}
+
+#[cfg(all(test, not(wasm_browser)))]
+mod custom_data_limit_tests {
+    use super::*;
+    use iroh_base::CustomAddr;
+
+    #[derive(Debug)]
+    struct StubDirect(u64);
+
+    impl super::super::MemberDirectPaths for StubDirect {
+        fn transport_id(&self) -> u64 {
+            self.0
+        }
+
+        fn permits_candidate(&self, _address: &CustomAddr) -> bool {
+            true
+        }
+    }
+
+    #[derive(Debug)]
+    struct StubAlternate;
+
+    impl DynEndpointAdmission for StubAlternate {
+        fn admit<'a>(
+            &'a self,
+            _connection: &'a ControlConnection,
+        ) -> BoxFuture<'a, io::Result<AdmissionOutcome>> {
+            Box::pin(async { Ok(AdmissionOutcome::Pending) })
+        }
+
+        fn is_current(&self, _connection: &ControlConnection) -> bool {
+            true
+        }
+
+        fn business_released(&self, _connection: &Connection) {}
+    }
+
+    #[derive(Debug)]
+    struct StubInner {
+        retry_base: Duration,
+        udp: super::super::MemberUdpConfig,
+        direct: StubDirect,
+        relay_id: u64,
+        alternate: StubAlternate,
+    }
+
+    impl DynEndpointAdmission for StubInner {
+        fn alternate_protocol(&self, alpn: &[u8]) -> Option<&dyn DynEndpointAdmission> {
+            (alpn == b"alt").then_some(&self.alternate as &dyn DynEndpointAdmission)
+        }
+
+        fn admit<'a>(
+            &'a self,
+            _connection: &'a ControlConnection,
+        ) -> BoxFuture<'a, io::Result<AdmissionOutcome>> {
+            Box::pin(async { Ok(AdmissionOutcome::Pending) })
+        }
+
+        fn is_current(&self, _connection: &ControlConnection) -> bool {
+            true
+        }
+
+        fn business_released(&self, _connection: &Connection) {}
+
+        fn member_path_retry_base(&self) -> Duration {
+            self.retry_base
+        }
+
+        fn member_udp_config(&self) -> Option<&super::super::MemberUdpConfig> {
+            Some(&self.udp)
+        }
+
+        fn permits_member_data_path(&self, _path: &TransportAddr) -> bool {
+            true
+        }
+
+        fn member_direct(&self) -> Option<&dyn super::super::MemberDirectPaths> {
+            Some(&self.direct)
+        }
+
+        fn member_relay_transport(&self) -> Option<u64> {
+            Some(self.relay_id)
+        }
+
+        fn shares_member_relay(&self, _local: &CustomAddr, _remote: &CustomAddr) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn custom_data_limit_forwards_member_policies_and_enforces_allowed_ids() {
+        let udp = super::super::MemberUdpConfig {
+            enabled: true,
+            qad: crate::RelayMap::empty(),
+            stun: Vec::new(),
+            observations: 2,
+            peer_datagrams: 8,
+            round_timeout: Duration::from_secs(3),
+            round_interval: Duration::from_secs(4),
+            quality_interval: Duration::from_secs(5),
+        };
+        let inner = Arc::new(StubInner {
+            retry_base: Duration::from_millis(750),
+            udp,
+            direct: StubDirect(10),
+            relay_id: 20,
+            alternate: StubAlternate,
+        });
+
+        let limited = CustomDataLimit {
+            inner: inner.clone(),
+            allowed: vec![10],
+        };
+        assert!(limited.alternate_protocol(b"alt").is_some());
+        assert!(limited.alternate_protocol(b"other").is_none());
+        assert_eq!(limited.member_path_retry_base(), Duration::from_millis(750));
+        assert_eq!(
+            limited.member_udp_config().map(|cfg| cfg.peer_datagrams),
+            Some(8)
+        );
+        assert_eq!(limited.member_direct().map(|d| d.transport_id()), Some(10));
+        assert_eq!(limited.member_relay_transport(), None);
+        assert!(limited.permits_member_data_path(&TransportAddr::Custom(
+            CustomAddr::from_parts(10, b"a")
+        )));
+        assert!(!limited.permits_member_data_path(&TransportAddr::Custom(
+            CustomAddr::from_parts(20, b"b")
+        )));
+        assert!(limited.permits_member_data_path(&TransportAddr::Ip(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 4433))
+        )));
+        assert!(!limited.shares_member_relay(
+            &CustomAddr::from_parts(20, b"l"),
+            &CustomAddr::from_parts(20, b"r"),
+        ));
+
+        let relay_allowed = CustomDataLimit {
+            inner,
+            allowed: vec![20],
+        };
+        assert!(relay_allowed.member_direct().is_none());
+        assert_eq!(relay_allowed.member_relay_transport(), Some(20));
+        assert!(relay_allowed.shares_member_relay(
+            &CustomAddr::from_parts(20, b"l"),
+            &CustomAddr::from_parts(20, b"r"),
+        ));
+        assert!(!relay_allowed.shares_member_relay(
+            &CustomAddr::from_parts(20, b"l"),
+            &CustomAddr::from_parts(10, b"r"),
+        ));
     }
 }

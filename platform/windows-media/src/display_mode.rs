@@ -9,12 +9,15 @@
 //! switching to another display, on session end and on shutdown.
 
 use std::{
-    fs,
+    fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// File name of the crash-recovery record inside the application data directory.
 pub const DISPLAY_RESTORE_FILE_NAME: &str = "desktop-stream-display-restore.json";
@@ -165,10 +168,11 @@ impl DisplayRestoreStore {
             records: records.to_vec(),
         })?;
         let mut temp = self.path.clone().into_os_string();
-        temp.push(".tmp");
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        temp.push(format!(".tmp.{}.{seq}", std::process::id()));
         let temp = PathBuf::from(temp);
         let written = (|| -> io::Result<()> {
-            let mut file = fs::File::create(&temp)?;
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);
@@ -213,6 +217,7 @@ pub struct DisplayModeController<B: DisplayModeBackend> {
     backend: B,
     store: DisplayRestoreStore,
     saved: Vec<DisplayModeRecord>,
+    cleanup_pending: bool,
 }
 
 impl<B: DisplayModeBackend> DisplayModeController<B> {
@@ -221,6 +226,7 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
             backend,
             store,
             saved: Vec::new(),
+            cleanup_pending: false,
         }
     }
 
@@ -334,6 +340,7 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
                         };
                     }
                     self.saved = records;
+                    self.cleanup_pending = false;
                 }
                 match self.backend.apply(device_name, mode) {
                     Ok(()) => ModeOutcome {
@@ -362,18 +369,38 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
     /// Restores every display this controller changed, then clears the record.
     pub fn restore(&mut self) -> Result<(), DisplayModeError> {
         if self.saved.is_empty() {
+            if self.cleanup_pending {
+                self.store.clear()?;
+                self.cleanup_pending = false;
+            }
             // Nothing of ours to undo; a crash record is owned by `recover`.
             return Ok(());
         }
+        let mut popped = false;
         while let Some(record) = self.saved.last().cloned() {
             match self.backend.restore(&record) {
                 Ok(()) | Err(DisplayModeError::DeviceGone(_)) => {
                     self.saved.pop();
+                    popped = true;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if popped {
+                        let _ = self.store.save(&self.saved);
+                    }
+                    return Err(error);
+                }
             }
         }
-        self.store.clear()
+        match self.store.clear() {
+            Ok(()) => {
+                self.cleanup_pending = false;
+                Ok(())
+            }
+            Err(error) => {
+                self.cleanup_pending = true;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -925,6 +952,64 @@ mod tests {
         assert_eq!(store.load().unwrap(), vec![original_d1.clone()]);
         assert_eq!(fake.mode_of("D1"), mode(1920, 1080, 60));
 
+        controller.restore().unwrap();
+        assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
+        assert!(store.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_persists_remaining_records_on_partial_failure() {
+        struct FailDeviceRestore {
+            inner: Fake,
+            fail_device: String,
+        }
+        impl DisplayModeBackend for FailDeviceRestore {
+            fn current(&mut self, device_name: &str) -> Result<DisplayModeRecord, DisplayModeError> {
+                self.inner.current(device_name)
+            }
+            fn supported(&mut self, device_name: &str) -> Result<Vec<DisplayMode>, DisplayModeError> {
+                self.inner.supported(device_name)
+            }
+            fn apply(&mut self, device_name: &str, mode: DisplayMode) -> Result<(), DisplayModeError> {
+                self.inner.apply(device_name, mode)
+            }
+            fn restore(&mut self, record: &DisplayModeRecord) -> Result<(), DisplayModeError> {
+                if record.device_name == self.fail_device {
+                    return Err(DisplayModeError::Apply("forced restore failure".into()));
+                }
+                self.inner.restore(record)
+            }
+        }
+
+        let store = temp_store("partial-restore");
+        let original_d1 = DisplayModeRecord {
+            device_name: "D1".into(),
+            mode: mode(3840, 2160, 60),
+            bits_per_pel: 32,
+            position_x: 0,
+            position_y: 0,
+        };
+        store.save(std::slice::from_ref(&original_d1)).unwrap();
+
+        let fake = Fake::with(
+            &[("D1", mode(2560, 1440, 60)), ("D2", mode(3840, 2160, 60))],
+            modes(),
+        );
+        let backend = FailDeviceRestore {
+            inner: fake.clone(),
+            fail_device: "D1".into(),
+        };
+        let mut controller = DisplayModeController::new(backend, store.clone());
+        assert!(controller.apply_client_size("D2", (1920, 1080)).changed);
+        assert_eq!(store.load().unwrap().len(), 2);
+
+        // LIFO restore restores D2 first, then fails on D1 and persists only D1 back to disk.
+        assert!(controller.restore().is_err());
+        assert_eq!(fake.mode_of("D2"), mode(3840, 2160, 60));
+        assert_eq!(store.load().unwrap(), vec![original_d1]);
+
+        // Clearing failure allows the remaining D1 restore to succeed and clear the store.
+        controller.backend.fail_device.clear();
         controller.restore().unwrap();
         assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
         assert!(store.load().unwrap().is_empty());

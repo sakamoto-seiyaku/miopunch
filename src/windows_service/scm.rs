@@ -4,8 +4,9 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    ffi::c_void,
+    ffi::{OsString, c_void},
     fs,
+    os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -83,9 +84,14 @@ use windows::{
 };
 
 use super::{
-    agent_bridge::{AgentBridgeHub, ServiceClientCoordinator, ServiceSasDispatcher},
+    agent_bridge::{
+        AgentBridgeHub, ServiceClientCoordinator, ServiceSasDispatcher, unattended_open_retry_delay,
+    },
     agent_worker::{AgentBridgeConfig, WindowsAgentBackend, run_agent_bridge_session},
-    config::{ServiceConfig, strip_verbatim_prefix, validate_production_install_path},
+    config::{
+        ServiceConfig, strip_verbatim_prefix, validate_production_install_path,
+        validate_service_name,
+    },
     ipc::{
         ControlMessage, FrameReader, HANDSHAKE_TIMEOUT, HardenedPipeListener, PipeRole,
         WRITE_TIMEOUT, complete_agent_server_handshake, connect_named_pipe_with_retry,
@@ -770,7 +776,7 @@ where
     {
         let mut slot = SERVICE_BOOTSTRAP
             .lock()
-            .expect("service bootstrap lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         *slot = Some(ServiceBootstrap {
             config,
             runtime_fn: Box::new(runtime_fn),
@@ -795,7 +801,7 @@ where
     if let Err(err) = dispatch_result {
         let mut slot = SERVICE_BOOTSTRAP
             .lock()
-            .expect("service bootstrap lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let _ = slot.take();
         return Err(format!("StartServiceCtrlDispatcherW failed: {err}"));
     }
@@ -829,11 +835,28 @@ fn report_service_status(
     }
 }
 
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
+    // Never allow a Rust panic to unwind across the Windows SCM `extern "system"` FFI boundary.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        service_main_inner();
+    }));
+}
+
+fn service_main_inner() {
     let bootstrap = {
         let mut slot = SERVICE_BOOTSTRAP
             .lock()
-            .expect("service bootstrap lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         slot.take()
     };
     let Some(bootstrap) = bootstrap else {
@@ -862,7 +885,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
 
     let reporter = ServiceStatusReporter::new(status_handle);
     {
-        let mut active = ACTIVE_HANDLER.lock().expect("active handler lock poisoned");
+        let mut active = ACTIVE_HANDLER.lock().unwrap_or_else(|e| e.into_inner());
         *active = Some(Arc::new(HandlerState {
             reporter: reporter.clone(),
             event_tx,
@@ -883,12 +906,23 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         ),
     );
 
-    let runtime_result = (bootstrap.runtime_fn)(bootstrap.config, event_rx, reporter.clone());
+    let runtime_fn = bootstrap.runtime_fn;
+    let config = bootstrap.config;
+    let runtime_reporter = reporter.clone();
+    let runtime_result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        (runtime_fn)(config, event_rx, runtime_reporter)
+    })) {
+        Ok(res) => res,
+        Err(payload) => Err(format!(
+            "service runtime panicked: {}",
+            panic_payload_message(payload)
+        )),
+    };
 
     reporter.report_stop_pending(5_000);
 
     {
-        let mut active = ACTIVE_HANDLER.lock().expect("active handler lock poisoned");
+        let mut active = ACTIVE_HANDLER.lock().unwrap_or_else(|e| e.into_inner());
         *active = None;
     }
 
@@ -909,6 +943,18 @@ unsafe extern "system" fn service_ctrl_handler_ex(
     event_type: u32,
     event_data: *mut c_void,
     _context: *mut c_void,
+) -> u32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `event_data` is null- and `cbSize`-checked inside `service_ctrl_handler_ex_inner`.
+        unsafe { service_ctrl_handler_ex_inner(control, event_type, event_data) }
+    }))
+    .unwrap_or(NO_ERROR.0)
+}
+
+unsafe fn service_ctrl_handler_ex_inner(
+    control: u32,
+    event_type: u32,
+    event_data: *mut c_void,
 ) -> u32 {
     let state = ACTIVE_HANDLER.lock().ok().and_then(|guard| guard.clone());
     let Some(state) = state else {
@@ -959,6 +1005,48 @@ unsafe extern "system" fn service_ctrl_handler_ex(
     }
 }
 
+/// Newly created, suspended Session N Desktop agent awaiting `expected_agent`
+/// registration before its primary thread is resumed.
+struct SuspendedAgentProcess {
+    pid: u32,
+    session_id: u32,
+    process_guard: HandleGuard,
+    thread_guard: HandleGuard,
+}
+
+impl SuspendedAgentProcess {
+    fn terminate_and_wait(&self) {
+        // SAFETY: `self.process_guard.0` is an owned process handle created by CreateProcessAsUserW.
+        unsafe {
+            let _ = TerminateProcess(self.process_guard.0, 1);
+            let _ = WaitForSingleObject(
+                self.process_guard.0,
+                AGENT_TERMINATE_WAIT_TIMEOUT.as_millis() as u32,
+            );
+        }
+    }
+
+    fn resume(self) -> Result<SpawnedAgentProcess, String> {
+        // SAFETY: Resumes the newly assigned primary thread; `u32::MAX` signals failure.
+        let prev_suspend = unsafe { ResumeThread(self.thread_guard.0) };
+        if prev_suspend == u32::MAX {
+            let err = std::io::Error::last_os_error();
+            self.terminate_and_wait();
+            return Err(format!(
+                "ResumeThread(session={}, pid={}) failed: {err}",
+                self.session_id, self.pid
+            ));
+        }
+        drop(self.thread_guard);
+        Ok(SpawnedAgentProcess {
+            pid: self.pid,
+            session_id: self.session_id,
+            started_at: Instant::now(),
+            handle: Arc::new(self.process_guard),
+        })
+    }
+}
+
 /// Spawns the `NT AUTHORITY\SYSTEM` Desktop agent directly into `session_id`
 /// using the Win11-verified primary token duplication and `TokenSessionId`
 /// reassignment sequence.
@@ -967,15 +1055,15 @@ pub fn spawn_desktop_agent_in_session(
     config: &ServiceConfig,
     session_id: u32,
 ) -> Result<SpawnedAgentProcess, String> {
-    spawn_desktop_agent_in_session_with_job(exe_path, config, session_id, None)
+    spawn_desktop_agent_suspended(exe_path, config, session_id, None)?.resume()
 }
 
-fn spawn_desktop_agent_in_session_with_job(
+fn spawn_desktop_agent_suspended(
     exe_path: &Path,
     config: &ServiceConfig,
     session_id: u32,
     job: Option<HANDLE>,
-) -> Result<SpawnedAgentProcess, String> {
+) -> Result<SuspendedAgentProcess, String> {
     let mut raw_token = HANDLE::default();
     // SAFETY: Opens the current LocalSystem service process token with MAXIMUM_ALLOWED.
     unsafe {
@@ -1022,11 +1110,10 @@ fn spawn_desktop_agent_in_session_with_job(
         ..Default::default()
     };
     let mut process_info = PROCESS_INFORMATION::default();
-    let creation_flags = if job.is_some() {
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
-    } else {
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
-    };
+    // Always spawn suspended so Job Object assignment AND `expected_agent`
+    // registration complete strictly before the Desktop agent executes its
+    // first instruction and connects to the Agent Named Pipe.
+    let creation_flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
 
     // SAFETY: `dup_token` is a primary token reassigned to `session_id`; `cmdline` and `desktop`
     // are mutable NUL-terminated UTF-16 buffers valid for the duration of `CreateProcessAsUserW`.
@@ -1047,51 +1134,27 @@ fn spawn_desktop_agent_in_session_with_job(
     }
     .map_err(|err| format!("CreateProcessAsUserW(session={session_id}) failed: {err}"))?;
 
-    let process_guard = HandleGuard(process_info.hProcess);
-    let thread_guard = HandleGuard(process_info.hThread);
+    let suspended = SuspendedAgentProcess {
+        pid: process_info.dwProcessId,
+        session_id,
+        process_guard: HandleGuard(process_info.hProcess),
+        thread_guard: HandleGuard(process_info.hThread),
+    };
 
     if let Some(job_handle) = job {
         // SAFETY: Assigns the suspended Desktop agent to its generation-scoped kill-on-close
         // Job Object before its first instruction executes so it can never outlive a crashed service.
-        if let Err(err) = unsafe { AssignProcessToJobObject(job_handle, process_guard.0) } {
-            unsafe {
-                let _ = TerminateProcess(process_guard.0, 1);
-                let _ = WaitForSingleObject(
-                    process_guard.0,
-                    AGENT_TERMINATE_WAIT_TIMEOUT.as_millis() as u32,
-                );
-            }
+        if let Err(err) = unsafe { AssignProcessToJobObject(job_handle, suspended.process_guard.0) }
+        {
+            suspended.terminate_and_wait();
             return Err(format!(
                 "AssignProcessToJobObject(session={session_id}, pid={}) failed: {err}",
-                process_info.dwProcessId
-            ));
-        }
-        // SAFETY: Resumes the newly assigned primary thread; `u32::MAX` signals failure.
-        let prev_suspend = unsafe { ResumeThread(thread_guard.0) };
-        if prev_suspend == u32::MAX {
-            let err = std::io::Error::last_os_error();
-            unsafe {
-                let _ = TerminateProcess(process_guard.0, 1);
-                let _ = WaitForSingleObject(
-                    process_guard.0,
-                    AGENT_TERMINATE_WAIT_TIMEOUT.as_millis() as u32,
-                );
-            }
-            return Err(format!(
-                "ResumeThread(session={session_id}, pid={}) failed: {err}",
-                process_info.dwProcessId
+                suspended.pid
             ));
         }
     }
 
-    drop(thread_guard);
-
-    Ok(SpawnedAgentProcess {
-        pid: process_info.dwProcessId,
-        session_id,
-        started_at: Instant::now(),
-        handle: Arc::new(process_guard),
-    })
+    Ok(suspended)
 }
 
 /// Triggers the Windows Secure Attention Sequence (`Ctrl+Alt+Del`) from the
@@ -1249,37 +1312,103 @@ async fn host_service_async_main(
     // Start Session 0 unattended NativeClient hosting in the background so
     // SERVICE_RUNNING stays immediate while DesktopStream + DesktopInput host
     // bindings come online without waiting for any interactive user login.
+    // Recoverable open failures (`HostLease` contention or transient open error)
+    // retain error state and retry with bounded backoff until opened or stopped.
     let coord_data_dir = config.data_dir.clone();
     let coord_hub = Arc::clone(&agent_hub);
     let coord_leases = leases.clone();
     let coord_cancel = coord_shutdown.clone();
+    let coord_stop_retry = shutdown.clone();
     let coord_logs_dir = logs_dir.clone();
     let coord_node_host = user_hub.service_node_host().cloned();
     let coordinator_task = tokio::spawn(async move {
-        match ServiceClientCoordinator::start_unattended(
+        let mut coordinator = ServiceClientCoordinator::new_idle(
             &coord_data_dir,
             coord_hub,
-            coord_leases,
+            coord_leases.clone(),
             coord_cancel.clone(),
-        )
-        .await
-        {
-            Ok(coordinator) => {
-                if let (Some(host), Some(client)) = (&coord_node_host, coordinator.client()) {
-                    host.set_external_client(Some(client)).await;
+        );
+        let mut attempt: usize = 0;
+        loop {
+            if coord_node_host
+                .as_ref()
+                .is_some_and(|host| host.active_client().is_some())
+            {
+                if let Some(host) = &coord_node_host {
+                    host.set_startup_error(None);
                 }
-                coord_cancel.cancelled().await;
-                coordinator.shutdown().await;
+                break;
             }
-            Err(err) => {
-                error!(%err, "Session 0 ServiceClientCoordinator failed to start");
-                append_durable_service_log(
-                    &coord_logs_dir,
-                    "ERROR",
-                    &format!("ServiceClientCoordinator failed: {err}"),
-                );
+            match coordinator
+                .try_open_unattended(&coord_data_dir, coord_leases.clone())
+                .await
+            {
+                Ok(true) => {
+                    if let (Some(host), Some(client)) = (&coord_node_host, coordinator.client()) {
+                        host.set_external_client(Some(client)).await;
+                    }
+                    append_durable_service_log(
+                        &coord_logs_dir,
+                        "INFO",
+                        "Session 0 unattended NativeClient opened and published",
+                    );
+                    break;
+                }
+                Ok(false) => {
+                    if let Some(host) = &coord_node_host {
+                        host.set_startup_error(None);
+                    }
+                    break;
+                }
+                Err(err) => {
+                    let err_text = coordinator
+                        .last_open_error()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| err.to_string());
+                    if let Some(host) = &coord_node_host {
+                        host.set_startup_error(Some(err_text.clone()));
+                    }
+                    if !err.is_retryable() {
+                        error!(
+                            error = %err_text,
+                            "Session 0 ServiceClientCoordinator encountered non-retryable open failure"
+                        );
+                        append_durable_service_log(
+                            &coord_logs_dir,
+                            "ERROR",
+                            &format!("ServiceClientCoordinator failed: {err_text}"),
+                        );
+                        break;
+                    }
+                    let delay = unattended_open_retry_delay(attempt);
+                    attempt = attempt.saturating_add(1);
+                    warn!(
+                        attempt,
+                        retry_in_secs = delay.as_secs(),
+                        error = %err_text,
+                        "Session 0 ServiceClientCoordinator open failed; retaining error and retrying"
+                    );
+                    if attempt == 1 || attempt % 5 == 0 {
+                        append_durable_service_log(
+                            &coord_logs_dir,
+                            "WARN",
+                            &format!(
+                                "ServiceClientCoordinator open attempt {attempt} failed (retrying in {}s): {err_text}",
+                                delay.as_secs()
+                            ),
+                        );
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = coord_stop_retry.cancelled() => break,
+                        _ = coord_cancel.cancelled() => break,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
             }
         }
+        coord_cancel.cancelled().await;
+        coordinator.shutdown().await;
     });
 
     let mut supervisor = SessionSupervisor::new();
@@ -1317,7 +1446,7 @@ async fn host_service_async_main(
         let is_disconnect = matches!(event, SupervisorEvent::ConsoleDisconnect(_));
         if let SupervisorEvent::AgentExited { generation, .. } = &event {
             tracked_agents.remove(generation);
-            let mut slot = expected_agent.lock().unwrap();
+            let mut slot = expected_agent.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_some_and(|(g, _, _)| g == *generation) {
                 *slot = None;
             }
@@ -1387,7 +1516,7 @@ async fn host_service_async_main(
             {
                 Ok(()) => {
                     tracked_agents.remove(&generation);
-                    let mut slot = expected_agent.lock().unwrap();
+                    let mut slot = expected_agent.lock().unwrap_or_else(|e| e.into_inner());
                     if slot.is_some_and(|(g, _, _)| g == generation) {
                         *slot = None;
                     }
@@ -1443,7 +1572,7 @@ fn revoke_user_companions(
     close_permanently: bool,
 ) {
     let to_cancel = {
-        let mut guard = slot.lock().expect("user session cancel lock poisoned");
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
         if close_permanently {
             guard.clone()
         } else {
@@ -1501,7 +1630,7 @@ async fn execute_supervisor_commands(
                     {
                         Ok(()) => {
                             tracked_agents.remove(&generation);
-                            let mut slot = expected_agent.lock().unwrap();
+                            let mut slot = expected_agent.lock().unwrap_or_else(|e| e.into_inner());
                             if slot.is_some_and(|(g, _, _)| g == generation) {
                                 *slot = None;
                             }
@@ -1553,51 +1682,92 @@ async fn execute_supervisor_commands(
                         continue;
                     }
                 };
-                match spawn_desktop_agent_in_session_with_job(
+                match spawn_desktop_agent_suspended(
                     exe_path,
                     config,
                     session_id,
                     Some(generation_job.0),
                 ) {
-                    Ok(child) => {
-                        let pid = child.pid;
-                        info!(
-                            generation,
-                            session_id, pid, "spawned Session N SYSTEM Desktop agent"
-                        );
-                        append_durable_service_log(
-                            &logs_dir,
-                            "INFO",
-                            &format!(
-                                "spawned Desktop agent generation={generation} session={session_id} pid={pid}"
-                            ),
-                        );
-                        tracked_agents.insert(
-                            generation,
-                            TrackedAgent {
-                                pid,
-                                handle: child.shared_handle(),
-                                _job: generation_job,
-                            },
-                        );
-                        *expected_agent.lock().unwrap() = Some((generation, pid, session_id));
-                        let follow_up =
-                            supervisor.record_agent_started(generation, session_id, pid);
-                        queue.extend(follow_up);
-                        let exit_tx = internal_tx.clone();
-                        std::thread::Builder::new()
-                            .name(format!("miocube-agent-wait-{generation}-{pid}"))
-                            .spawn(move || {
-                                let (exit_code, ran_for) = child.wait_for_exit();
-                                let _ = exit_tx.send(SupervisorEvent::AgentExited {
+                    Ok(suspended) => {
+                        let pid = suspended.pid;
+                        // Register expected `(generation, pid, session_id)` BEFORE calling
+                        // `ResumeThread` so the newly resumed Desktop agent can never race
+                        // ahead of registration when connecting to the Agent Named Pipe.
+                        let prev_expected = {
+                            let mut slot =
+                                expected_agent.lock().unwrap_or_else(|e| e.into_inner());
+                            let prev = *slot;
+                            *slot = Some((generation, pid, session_id));
+                            prev
+                        };
+                        match suspended.resume() {
+                            Ok(child) => {
+                                info!(
+                                    generation,
+                                    session_id, pid, "spawned Session N SYSTEM Desktop agent"
+                                );
+                                append_durable_service_log(
+                                    &logs_dir,
+                                    "INFO",
+                                    &format!(
+                                        "spawned Desktop agent generation={generation} session={session_id} pid={pid}"
+                                    ),
+                                );
+                                tracked_agents.insert(
+                                    generation,
+                                    TrackedAgent {
+                                        pid,
+                                        handle: child.shared_handle(),
+                                        _job: generation_job,
+                                    },
+                                );
+                                let follow_up =
+                                    supervisor.record_agent_started(generation, session_id, pid);
+                                queue.extend(follow_up);
+                                let exit_tx = internal_tx.clone();
+                                std::thread::Builder::new()
+                                    .name(format!("miocube-agent-wait-{generation}-{pid}"))
+                                    .spawn(move || {
+                                        let (exit_code, ran_for) = child.wait_for_exit();
+                                        let _ = exit_tx.send(SupervisorEvent::AgentExited {
+                                            generation,
+                                            session_id,
+                                            pid,
+                                            exit_code,
+                                            ran_for,
+                                        });
+                                    })
+                                    .ok();
+                            }
+                            Err(err) => {
+                                {
+                                    let mut slot = expected_agent
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if *slot == Some((generation, pid, session_id)) {
+                                        *slot = prev_expected;
+                                    }
+                                }
+                                drop(generation_job);
+                                error!(
                                     generation,
                                     session_id,
                                     pid,
-                                    exit_code,
-                                    ran_for,
-                                });
-                            })
-                            .ok();
+                                    %err,
+                                    "failed to resume suspended Desktop agent; rolled back registration"
+                                );
+                                append_durable_service_log(
+                                    &logs_dir,
+                                    "ERROR",
+                                    &format!(
+                                        "failed to resume Desktop agent generation={generation} session={session_id} pid={pid}: {err}"
+                                    ),
+                                );
+                                let follow_up =
+                                    supervisor.record_agent_spawn_failed(generation, session_id);
+                                queue.extend(follow_up);
+                            }
+                        }
                     }
                     Err(err) => {
                         error!(generation, session_id, %err, "failed to spawn Desktop agent");
@@ -1728,7 +1898,7 @@ async fn run_agent_pipe_accept_loop(
                 // `(generation, pid, session_id)` currently owned by the
                 // SessionSupervisor — reject stale or unauthorized callers.
                 let authorized_gen = {
-                    let slot = expected_agent.lock().unwrap();
+                    let slot = expected_agent.lock().unwrap_or_else(|e| e.into_inner());
                     match *slot {
                         Some((gen_id, expected_pid, expected_session_id))
                             if expected_pid == client.pid
@@ -1881,22 +2051,25 @@ impl ServiceProcessStatus {
 /// Queries the Windows Service Control Manager for the current process state and
 /// authoritative PID of `service_name` using read-only
 /// `SC_MANAGER_CONNECT | SERVICE_QUERY_STATUS` access (works from unelevated
-/// Medium-IL user sessions).
-pub fn query_service_process_status(service_name: &str) -> ServiceProcessStatus {
+/// Medium-IL user sessions), propagating real SCM/permission/query failures
+/// rather than silently folding them into `NotInstalled` or `Indeterminate`.
+pub fn try_query_service_process_status(
+    service_name: &str,
+) -> Result<ServiceProcessStatus, String> {
     let wide_name = encode_wide(service_name);
     // SAFETY: Read-only SCM query; returned handles are closed by ScHandleGuard.
-    let Ok(scm) = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
         .map(ScHandleGuard)
-    else {
-        return ServiceProcessStatus::Indeterminate;
-    };
+        .map_err(|err| format!("OpenSCManagerW failed for '{service_name}': {err}"))?;
     let service =
         match unsafe { OpenServiceW(scm.0, PCWSTR(wide_name.as_ptr()), SERVICE_QUERY_STATUS) } {
             Ok(h) => ScHandleGuard(h),
             Err(err) if err.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {
-                return ServiceProcessStatus::NotInstalled;
+                return Ok(ServiceProcessStatus::NotInstalled);
             }
-            Err(_) => return ServiceProcessStatus::Indeterminate,
+            Err(err) => {
+                return Err(format!("OpenServiceW('{service_name}') failed: {err}"));
+            }
         };
     let mut ssp = SERVICE_STATUS_PROCESS::default();
     let mut bytes_needed = 0u32;
@@ -1906,28 +2079,48 @@ pub fn query_service_process_status(service_name: &str) -> ServiceProcessStatus 
             std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
         )
     };
-    if unsafe {
+    if let Err(err) = unsafe {
         QueryServiceStatusEx(
             service.0,
             SC_STATUS_PROCESS_INFO,
             Some(buf),
             &mut bytes_needed,
         )
-    }
-    .is_err()
-    {
-        return ServiceProcessStatus::Indeterminate;
+    } {
+        return Err(format!(
+            "QueryServiceStatusEx('{service_name}') failed: {err}"
+        ));
     }
     let pid = (ssp.dwProcessId != 0).then_some(ssp.dwProcessId);
     match ssp.dwCurrentState {
         SERVICE_RUNNING => match pid {
-            Some(pid) => ServiceProcessStatus::Running { pid },
-            None => ServiceProcessStatus::Indeterminate,
+            Some(pid) => Ok(ServiceProcessStatus::Running { pid }),
+            None => Err(format!(
+                "service '{service_name}' reported SERVICE_RUNNING with dwProcessId == 0"
+            )),
         },
-        SERVICE_START_PENDING => ServiceProcessStatus::Starting { pid },
-        SERVICE_STOP_PENDING => ServiceProcessStatus::Stopping { pid },
-        SERVICE_STOPPED => ServiceProcessStatus::Stopped,
-        _ => ServiceProcessStatus::Indeterminate,
+        SERVICE_START_PENDING => Ok(ServiceProcessStatus::Starting { pid }),
+        SERVICE_STOP_PENDING => Ok(ServiceProcessStatus::Stopping { pid }),
+        SERVICE_STOPPED => Ok(ServiceProcessStatus::Stopped),
+        _ => Ok(ServiceProcessStatus::Indeterminate),
+    }
+}
+
+/// Queries the Windows Service Control Manager for the current process state and
+/// authoritative PID of `service_name` using read-only
+/// `SC_MANAGER_CONNECT | SERVICE_QUERY_STATUS` access (works from unelevated
+/// Medium-IL user sessions).
+///
+/// Logs any real SCM/permission/query failure before falling back to
+/// [`ServiceProcessStatus::Indeterminate`]; callers that need structured error
+/// propagation should use [`try_query_service_process_status`].
+pub fn query_service_process_status(service_name: &str) -> ServiceProcessStatus {
+    match try_query_service_process_status(service_name) {
+        Ok(status) => status,
+        Err(err) => {
+            warn!(service_name, error = %err, "SCM service process status query failed");
+            ServiceProcessStatus::Indeterminate
+        }
     }
 }
 
@@ -1938,18 +2131,50 @@ pub fn query_service_status_kind(service_name: &str) -> ServiceStatusKind {
     query_service_process_status(service_name).kind()
 }
 
-/// Invokes UAC (`ShellExecuteW("runas", "sc.exe", ...)`) to start or stop the
-/// Windows Host Service on explicit user action from the User Companion tray.
-pub fn trigger_elevated_service_control(service_name: &str, start: bool) -> Result<(), String> {
-    if service_name.is_empty()
-        || !service_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return Err(format!("invalid service name: {service_name}"));
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+}
+
+/// Resolves the absolute `%SystemRoot%\System32\sc.exe` path via Win32
+/// `GetSystemDirectoryW` so elevated UAC execution never relies on `PATH` or CWD.
+fn system32_sc_exe_path() -> Result<PathBuf, String> {
+    let mut buf = vec![0u16; 260];
+    loop {
+        // SAFETY: `buf` is a writable UTF-16 buffer of length `buf.len()`.
+        let written = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if written == 0 {
+            return Err(format!(
+                "GetSystemDirectoryW failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let written = written as usize;
+        if written < buf.len() {
+            let dir = OsString::from_wide(&buf[..written]);
+            let path = PathBuf::from(dir).join("sc.exe");
+            if !path.is_absolute() {
+                return Err(format!(
+                    "resolved System32 sc.exe path is not absolute: '{}'",
+                    path.display()
+                ));
+            }
+            return Ok(path);
+        }
+        if written > 32_768 {
+            return Err("GetSystemDirectoryW returned implausibly large path length".to_owned());
+        }
+        buf.resize(written, 0);
     }
+}
+
+/// Invokes UAC (`ShellExecuteW("runas", "<System32>\\sc.exe", ...)`) to start or
+/// stop the Windows Host Service on explicit user action from the User Companion tray.
+pub fn trigger_elevated_service_control(service_name: &str, start: bool) -> Result<(), String> {
+    validate_service_name(service_name)?;
+    let sc_exe = system32_sc_exe_path()?;
     let verb = encode_wide("runas");
-    let file = encode_wide("sc.exe");
+    let file = encode_wide(&sc_exe.to_string_lossy());
     let action = if start { "start" } else { "stop" };
     let params = encode_wide(&format!("{action} {service_name}"));
     // SAFETY: All PCWSTR pointers are NUL-terminated UTF-16 buffers valid for the call.
@@ -1965,7 +2190,8 @@ pub fn trigger_elevated_service_control(service_name: &str, start: bool) -> Resu
     };
     if (res.0 as usize) <= 32 {
         return Err(format!(
-            "ShellExecuteW(runas sc.exe {action} {service_name}) failed with code {}",
+            "ShellExecuteW(runas '{}' {action} {service_name}) failed with code {}",
+            sc_exe.display(),
             res.0 as usize
         ));
     }
@@ -2059,7 +2285,7 @@ async fn run_user_pipe_accept_loop(
                 let cancel = shutdown.clone();
                 let session_cancel = user_session_cancel
                     .lock()
-                    .expect("user session cancel lock poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .clone();
                 active_tasks.spawn(async move {
                     if let Err(err) = hub

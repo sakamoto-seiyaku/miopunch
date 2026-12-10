@@ -1219,6 +1219,14 @@ pub enum PathEvent {
         /// The established binding that returned the matching response.
         id: PathId,
     },
+    /// An already-established path completed on-path `PATH_RESPONSE` validation
+    /// for a migrated 4-tuple.
+    #[doc(hidden)]
+    #[non_exhaustive]
+    Migrated {
+        /// The established path whose validated 4-tuple changed.
+        id: PathId,
+    },
     /// The remote changed the status of the path
     ///
     /// The local status is not changed because of this event. It is up to the application

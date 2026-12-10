@@ -17,6 +17,49 @@ pub fn remaining(deadline: Option<n0_future::time::Instant>) -> Duration {
 }
 
 pub fn deadline(caller: Option<n0_future::time::Instant>) -> n0_future::time::Instant {
-    let local = n0_future::time::Instant::now() + remaining(None);
-    caller.map_or(local, |deadline| deadline.min(local))
+    let now = n0_future::time::Instant::now();
+    caller.map_or(now + DEFAULT, |deadline| deadline.min(now + MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadline_defaults_to_60s_without_caller() {
+        let before = n0_future::time::Instant::now();
+        let got = deadline(None);
+        let after = n0_future::time::Instant::now();
+        assert!(got >= before + DEFAULT);
+        assert!(got <= after + DEFAULT);
+    }
+
+    #[test]
+    fn deadline_preserves_long_caller_budget_up_to_max() {
+        let now = n0_future::time::Instant::now();
+        let short = now + Duration::from_secs(10);
+        assert_eq!(deadline(Some(short)), short);
+
+        let long = now + Duration::from_secs(180);
+        assert_eq!(deadline(Some(long)), long);
+
+        let before_cap = n0_future::time::Instant::now();
+        let over_max = before_cap + Duration::from_secs(600);
+        let capped = deadline(Some(over_max));
+        let after_cap = n0_future::time::Instant::now();
+        assert!(capped >= before_cap + MAX);
+        assert!(capped <= after_cap + MAX);
+
+        let rem = remaining(Some(over_max));
+        assert_eq!(rem, MAX);
+    }
+
+    #[test]
+    fn deadline_keeps_elapsed_caller_deadline_expired() {
+        let past = n0_future::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(n0_future::time::Instant::now);
+        assert!(deadline(Some(past)) <= n0_future::time::Instant::now());
+        assert_eq!(remaining(Some(past)), Duration::ZERO);
+    }
 }

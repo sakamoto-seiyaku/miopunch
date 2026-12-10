@@ -31,7 +31,8 @@ pub(in crate::network) struct NodeVersion<'a> {
     pub(in crate::network) lease: u32,
 }
 
-/// Keep the writer through a recheck and the associated material release.
+/// Keep the writer only through local state validation and IndexedDB commits,
+/// never while waiting on network I/O.
 pub(in crate::network) struct NodeWrite<'a> {
     version: NodeVersion<'a>,
     _writer: tokio::sync::MutexGuard<'a, ()>,

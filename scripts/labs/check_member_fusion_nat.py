@@ -41,6 +41,7 @@ def topology(names):
 
 def rules(names, case, visitor, primary=PRIMARY):
     wan, *gateways, _, _ = names
+    nat3 = case == "nat3-auto"
     random = case.startswith("random")
     blocked = case.endswith("blocked") or case == "random-cancel"
     # For this role table the random phase always has B sending to A's listeners.
@@ -50,10 +51,22 @@ def rules(names, case, visitor, primary=PRIMARY):
         def iptables(*args):
             return run("ip", "netns", "exec", gateway, "iptables", *args)
 
-        iptables("-I", "FORWARD", "1", "-i", "wan0", "-o", "lan0", "-p", "udp",
-                 "-d", PRIVATE[side], "-j", "ACCEPT")
         iptables("-t", "raw", "-A", "PREROUTING", "-i", "wan0", "-p", "udp",
                  "-m", "ttl", "--ttl-lt", "8", "-j", "DROP")
+        if nat3:
+            # Mirror nat3_lab.sh Cone NAT3 (EIM + APDF): keep topology()'s strict
+            # FORWARD DROP + conntrack ESTABLISHED,RELATED filter with no
+            # unconditional WAN->LAN UDP ACCEPT, and preserve the mapped port
+            # across STUN observers and the peer.
+            iptables("-t", "nat", "-I", "POSTROUTING", "1", "-o", "wan0", "-p", "udp",
+                     "-s", PRIVATE[side], "--sport", str(primary[side]),
+                     "-j", "SNAT", "--to-source", f"{PUBLIC[side]}:{primary[side]}")
+            iptables("-t", "nat", "-I", "PREROUTING", "1", "-i", "wan0", "-p", "udp",
+                     "-d", PUBLIC[side], "--dport", str(primary[side]),
+                     "-j", "DNAT", "--to-destination", f"{PRIVATE[side]}:{primary[side]}")
+            continue
+        iptables("-I", "FORWARD", "1", "-i", "wan0", "-o", "lan0", "-p", "udp",
+                 "-d", PRIVATE[side], "-j", "ACCEPT")
         iptables("-t", "nat", "-A", "PREROUTING", "-i", "wan0", "-p", "udp",
                  "-d", PUBLIC[side], "-j", "DNAT", "--to-destination", PRIVATE[side])
         iptables("-t", "nat", "-I", "POSTROUTING", "1", "-o", "wan0", "-p", "udp",
@@ -100,14 +113,30 @@ def rules(names, case, visitor, primary=PRIMARY):
 
 def worker(stack, names, binary, test_name, directory, case, visitor, role):
     index = {"setup": 0, "a": 3, "b": 4}[role]
+    # nat3-auto exercises the same automatic UDP traversal + business verification worker
+    # under Cone NAT3 (EIM + APDF) gateway rules instead of a +10 symmetric port shift.
+    worker_case = "fixed-auto" if case == "nat3-auto" else case
     log = stack.enter_context((directory / f"{role}.log").open("w"))
     process = subprocess.Popen(
         ["ip", "netns", "exec", names[index], "env", f"MIO150_WORKER={role}",
-         f"MIO150_ROOT={directory / 'members'}", f"MIO150_CASE={case}",
+         f"MIO150_ROOT={directory / 'members'}", f"MIO150_CASE={worker_case}",
          f"MIO150_VISITOR={'ab'[visitor]}", str(binary), test_name, "--exact", "--ignored", "--nocapture"],
         stdout=log, stderr=subprocess.STDOUT)
     stack.callback(stop, process)
     return process
+
+
+def assert_apdf_forward(forward_stats):
+    """Verify Cone NAT3 gateways only admit WAN->LAN packets through conntrack."""
+    lines = forward_stats.splitlines()
+    assert lines and "Chain FORWARD (policy DROP" in lines[0], forward_stats
+    wan_to_lan_accept = []
+    for line in lines[2:]:
+        fields = line.split()
+        if len(fields) >= 7 and fields[0].isdigit() and fields[2] == "ACCEPT" and fields[5] == "wan0" and fields[6] == "lan0":
+            assert "ctstate" in line and "ESTABLISHED" in line, forward_stats
+            wan_to_lan_accept.append(int(fields[0]))
+    assert wan_to_lan_accept and any(packets > 0 for packets in wan_to_lan_accept), forward_stats
 
 
 def stop(process):
@@ -220,9 +249,13 @@ def cell(binary, test_name, output, case, visitor, trial):
             assert exits == [0, 0], (directory, exits)
         stats = run("ip", "netns", "exec", names[0], "iptables", "-nvxL", "FORWARD")
         (directory / "wan-forward.txt").write_text(stats)
+        gateway_forwards = {}
         for role, name in zip("ab", names[1:3]):
             (directory / f"gateway-{role}.txt").write_text(
                 run("ip", "netns", "exec", name, "iptables", "-t", "nat", "-nvxL"))
+            forward_stats = run("ip", "netns", "exec", name, "iptables", "-nvxL", "FORWARD")
+            gateway_forwards[role] = forward_stats
+            (directory / f"gateway-{role}-forward.txt").write_text(forward_stats)
         if restricted:
             return restricted_result(directory, case, visitor, trial, stats)
         a, b = (read_result(directory / f"{role}.log") for role in "ab")
@@ -249,6 +282,17 @@ def cell(binary, test_name, output, case, visitor, trial):
         if case == "validation-blocked":
             assert a["match"] and b["match"] and a["winner"] and b["winner"]
             assert a["ack_ms"] is None and b["ack_ms"] is None
+        if case == "nat3-auto":
+            assert a["success"] and b["success"]
+            assert a["mode"] == 0 and b["mode"] == 0
+            for forward_stats in gateway_forwards.values():
+                assert_apdf_forward(forward_stats)
+            sender = 0 if a["frp_role"] == "Sender" else 1
+            receiver = (a, b)[1 - sender]
+            expected_remote = f"{PUBLIC[sender]}:{PRIMARY[sender]}"
+            assert receiver["match"]["remote"] == expected_remote
+            assert receiver["winner"]["remote"] == expected_remote
+            assert receiver["winner"]["remote"] in (a, b)[sender]["samples"]
         if case in ("fixed", "fixed-auto"):
             assert a["success"]
             sender = 1 - visitor
@@ -258,7 +302,7 @@ def cell(binary, test_name, output, case, visitor, trial):
             assert receiver["match"]["remote"] == f"{PUBLIC[sender]}:{PRIMARY[sender] + 10}"
             assert receiver["winner"]["remote"] == receiver["match"]["remote"]
             assert receiver["winner"]["remote"] not in (a, b)[sender]["samples"]
-        if case in ("fixed-auto", "random-auto"):
+        if case in ("nat3-auto", "fixed-auto", "random-auto"):
             assert a["automatic_business_verified"] and b["automatic_business_verified"]
             assert not a["learned"] and not b["learned"]
         if case.startswith("random"):
@@ -281,7 +325,7 @@ def main():
     parser.add_argument("test_binary", type=Path)
     parser.add_argument("evidence", type=Path)
     cases = ("fixed", "fixed-blocked", "validation-blocked", "random", "random-blocked", "random-cancel")
-    parser.add_argument("--case", action="append", choices=(*cases, "fixed-auto", "random-auto", "standby-retry", "restricted-fixed", "restricted-fixed-blocked"))
+    parser.add_argument("--case", action="append", choices=(*cases, "nat3-auto", "fixed-auto", "random-auto", "standby-retry", "restricted-fixed", "restricted-fixed-blocked"))
     parser.add_argument("--random-trials", type=int, default=2)
     args = parser.parse_args()
     binary = args.test_binary.resolve(strict=True)

@@ -21,6 +21,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONObject;
 
 /** Foreground ownership belongs to the Service; Activities only attach. */
@@ -28,9 +29,17 @@ public final class HostService extends Service {
     public static final String OPEN = "org.miopunch.host.OPEN";
     public static final String QUIT = "org.miopunch.host.QUIT";
     private static final String CHANNEL = "miopunch-node";
+    private static final String TAG = "MioCubeHost";
+    private static final Object NATIVE_LOCK = new Object();
+    private static final Object STATE_FILE_LOCK = new Object();
+    private static final AtomicLong NEXT_GENERATION = new AtomicLong();
+    private static final AtomicLong ACTIVE_GENERATION = new AtomicLong();
+    private static long ownedNodeGeneration;
     public static volatile HostService current;
     public final String generation = UUID.randomUUID().toString();
+    private final long serviceGeneration = NEXT_GENERATION.incrementAndGet();
     private final AtomicBoolean stopping = new AtomicBoolean();
+    private final AtomicBoolean autoOpenQueued = new AtomicBoolean();
     private final ThreadPoolExecutor workers = new ThreadPoolExecutor(
         2, 2, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<Runnable>(16));
     private final Binder binder = new Binder();
@@ -40,6 +49,7 @@ public final class HostService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        ACTIVE_GENERATION.set(serviceGeneration);
         current = this;
         NotificationManager manager = getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Device connection", NotificationManager.IMPORTANCE_LOW));
@@ -61,52 +71,85 @@ public final class HostService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
         if (intent != null && QUIT.equals(intent.getAction())) { quit(); return START_NOT_STICKY; }
-        if (stopping.get()) return START_NOT_STICKY;
+        if (stopping.get() || !isActiveGeneration()) return START_NOT_STICKY;
+        if (!autoOpenQueued.compareAndSet(false, true)) return START_STICKY;
         try {
             workers.execute(() -> {
-                if (stopping.get()) return;
+                autoOpenQueued.set(false);
+                if (stopping.get() || !isActiveGeneration()) return;
                 try {
                     JSONObject initialized = new JSONObject(NativeHost.initialize(getApplicationContext()));
                     if (!initialized.optBoolean("ok")) throw new IllegalStateException("initialization failed");
-                    synchronized (this) {
-                        if (!stopping.get() && !running && new File(getFilesDir(), "node/node.key").isFile()) {
-                            startNode(new JSONObject().put("action", "open"), null);
+                    synchronized (NATIVE_LOCK) {
+                        if (!stopping.get() && isActiveGeneration() && !running && new File(getFilesDir(), "node/node.key").isFile()) {
+                            JSONObject started = startNode(new JSONObject().put("action", "open"), null);
+                            if (!started.optBoolean("ok")) {
+                                Log.w(TAG, "Auto-open failed: " + started.optString("error", "start_failed"));
+                                if (!stopping.get() && isActiveGeneration()) writeState("startup_failed");
+                            }
                         }
                     }
-                } catch (Exception failure) { if (!stopping.get()) writeState("startup_failed"); }
+                } catch (Exception failure) {
+                    Log.w(TAG, "Startup worker failed: " + failure.getClass().getSimpleName());
+                    if (!stopping.get() && isActiveGeneration()) writeState("startup_failed");
+                }
             });
-        } catch (RejectedExecutionException ended) {
-            // Replacement/quit may retire the worker after the initial check.
-            if (!stopping.get() && !workers.isShutdown()) throw ended;
-            return START_NOT_STICKY;
+        } catch (RejectedExecutionException rejected) {
+            autoOpenQueued.set(false);
+            if (stopping.get() || workers.isShutdown() || !isActiveGeneration()) return START_NOT_STICKY;
+            Log.w(TAG, "Worker pool saturated; skipping duplicate startup command");
+            return START_STICKY;
         }
         return START_STICKY;
     }
 
     /** The app's trusted command adapter uses these same methods in any Activity. */
-    public synchronized JSONObject startNode(JSONObject mode, JSONObject resources) throws Exception {
-        if (stopping.get()) throw new IllegalStateException("host is stopping");
-        JSONObject initialized = new JSONObject(NativeHost.initialize(getApplicationContext()));
-        if (!initialized.optBoolean("ok")) return initialized;
-        JSONObject result = new JSONObject(NativeHost.start(new File(getFilesDir(), "node").getAbsolutePath(), mode.toString(), resources == null ? "null" : resources.toString()));
-        if (result.optBoolean("ok")) {
-            running = true;
-            wakeLock.acquire();
-            writeState("running");
+    public JSONObject startNode(JSONObject mode, JSONObject resources) throws Exception {
+        synchronized (NATIVE_LOCK) {
+            if (stopping.get() || !isActiveGeneration()) throw new IllegalStateException("host is stopping");
+            JSONObject initialized = new JSONObject(NativeHost.initialize(getApplicationContext()));
+            if (!initialized.optBoolean("ok")) return initialized;
+            if (ownedNodeGeneration != 0 && ownedNodeGeneration != serviceGeneration) {
+                boolean staleStopped = false;
+                try { staleStopped = new JSONObject(NativeHost.stop()).optBoolean("ok"); }
+                catch (Exception failure) { /* rechecked below without secret input */ }
+                if (!staleStopped) {
+                    try { staleStopped = !new JSONObject(NativeHost.running()).getBoolean("running"); }
+                    catch (Exception unknown) { /* treat stale session as still active */ }
+                }
+                if (!staleStopped) {
+                    Log.w(TAG, "Failed to stop superseded native node owned by generation " + ownedNodeGeneration);
+                    return new JSONObject().put("ok", false).put("error", "previous_generation_stop_failed");
+                }
+                ownedNodeGeneration = 0;
+            }
+            JSONObject result = new JSONObject(NativeHost.start(new File(getFilesDir(), "node").getAbsolutePath(), mode.toString(), resources == null ? "null" : resources.toString()));
+            if (result.optBoolean("ok")) {
+                ownedNodeGeneration = serviceGeneration;
+                running = true;
+                if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire();
+                writeState("running");
+            } else if (ownedNodeGeneration != serviceGeneration) {
+                running = false;
+                if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+            }
+            return result;
         }
-        return result;
     }
 
     public JSONObject request(JSONObject input) throws Exception {
-        if (stopping.get()) throw new IllegalStateException("host is stopping");
+        if (stopping.get() || !isActiveGeneration()) throw new IllegalStateException("host is stopping");
         if ("stop".equals(input.optString("op"))) throw new IllegalArgumentException("use the Service quit operation");
         JSONObject result = new JSONObject(NativeHost.request(input.toString()));
         if (Boolean.TRUE.equals(result.remove("host_session_ended"))) {
-            synchronized (this) {
+            synchronized (NATIVE_LOCK) {
                 // A start may have completed after replacement released the SDK.
-                if (!workers.isShutdown() && !new JSONObject(NativeHost.running()).getBoolean("running")) {
+                if (ownedNodeGeneration == serviceGeneration
+                    && !workers.isShutdown()
+                    && !new JSONObject(NativeHost.running()).getBoolean("running")) {
+                    ownedNodeGeneration = 0;
                     stopping.set(true);
-                    finishStopped();
+                    finishStopped(isActiveGeneration());
                 }
             }
         }
@@ -119,7 +162,7 @@ public final class HostService extends Service {
             .put("shutdown_failed", shutdownFailed)
             .put("restore_after_reboot", getSharedPreferences("host", MODE_PRIVATE).getBoolean("restore_after_reboot", true))
             .put("pid", android.os.Process.myPid()).put("boot_elapsed_ms", android.os.SystemClock.elapsedRealtime());
-        if (running) {
+        if (running && isActiveGeneration()) {
             // The boot Service has no Activity or test mailbox. Its private
             // journal records current public node/address observations so a
             // real peer can verify restoration before any window is opened.
@@ -133,46 +176,72 @@ public final class HostService extends Service {
 
     public void quit() {
         if (!stopping.compareAndSet(false, true)) return;
+        final long stopGeneration = serviceGeneration;
         // Stop is independent of the bounded normal command workers, so a held
         // command cannot prevent the native owner from cancelling its work.
         new Thread(() -> {
-          synchronized (this) {
-            if (workers.isShutdown()) return;
-            boolean closed = false;
-            try { closed = new JSONObject(NativeHost.stop()).optBoolean("ok"); }
-            catch (Exception failure) { /* recorded below without secret input */ }
-            if (!closed) {
-                shutdownFailed = true;
-                Log.w("MioCubeHost", "Native stop failed; rechecking session ownership");
-                try { closed = !new JSONObject(NativeHost.running()).getBoolean("running"); }
-                catch (Exception unknown) { /* keep ownership until a later quit can confirm it */ }
-                if (!closed) {
-                    stopping.set(false);
-                    writeState("shutdown_failed");
-                    return;
+            synchronized (NATIVE_LOCK) {
+                if (workers.isShutdown()) return;
+                if (ownedNodeGeneration == stopGeneration) {
+                    boolean closed = false;
+                    try { closed = new JSONObject(NativeHost.stop()).optBoolean("ok"); }
+                    catch (Exception failure) { /* recorded below without secret input */ }
+                    if (!closed) {
+                        shutdownFailed = true;
+                        Log.w(TAG, "Native stop failed; rechecking session ownership");
+                        try { closed = !new JSONObject(NativeHost.running()).getBoolean("running"); }
+                        catch (Exception unknown) { /* keep ownership until a later quit can confirm it */ }
+                        if (!closed) {
+                            if (isActiveGeneration()) {
+                                stopping.set(false);
+                                writeState("shutdown_failed");
+                            } else {
+                                Log.w(TAG, "Superseded service generation " + stopGeneration + " could not stop native node");
+                                finishStopped(false);
+                            }
+                            return;
+                        }
+                    }
+                    ownedNodeGeneration = 0;
+                } else if (ownedNodeGeneration != 0) {
+                    Log.i(TAG, "Skipping native stop for superseded generation " + stopGeneration
+                        + " (owner=" + ownedNodeGeneration + ")");
                 }
+                finishStopped(isActiveGeneration());
             }
-            finishStopped();
-          }
         }, "miopunch-stop").start();
     }
 
-    private void finishStopped() {
+    private void finishStopped(boolean updateSharedState) {
         running = false;
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
-        writeState("stopped");
+        if (updateSharedState && isActiveGeneration()) writeState("stopped");
         workers.shutdown();
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
     }
 
-    private synchronized void writeState(String state) {
-        try {
-            JSONObject value = snapshot().put("state", state);
-            File temporary = new File(getFilesDir(), "host-state.pending");
-            Files.write(temporary.toPath(), value.toString().getBytes(StandardCharsets.UTF_8));
-            Files.move(temporary.toPath(), new File(getFilesDir(), "host-state.json").toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        } catch (Exception ignored) { /* operational status only; never a saved-node claim */ }
+    private void writeState(String state) {
+        synchronized (STATE_FILE_LOCK) {
+            if (!isActiveGeneration()) return;
+            File temporary = new File(getFilesDir(), "host-state-" + serviceGeneration + ".pending");
+            try {
+                JSONObject value = snapshot().put("state", state);
+                Files.write(temporary.toPath(), value.toString().getBytes(StandardCharsets.UTF_8));
+                if (!isActiveGeneration()) {
+                    Files.deleteIfExists(temporary.toPath());
+                    return;
+                }
+                Files.move(temporary.toPath(), new File(getFilesDir(), "host-state.json").toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (Exception ignored) {
+                try { Files.deleteIfExists(temporary.toPath()); } catch (Exception cleanupIgnored) { /* best effort */ }
+                /* operational status only; never a saved-node claim */
+            }
+        }
+    }
+
+    private boolean isActiveGeneration() {
+        return ACTIVE_GENERATION.get() == serviceGeneration;
     }
 
     @Override public IBinder onBind(Intent intent) { return binder; }

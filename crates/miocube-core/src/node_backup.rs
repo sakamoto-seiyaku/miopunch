@@ -124,7 +124,7 @@ impl PortableNode {
         self.operations.verify(self.network)?;
         self.custody.verify(self.network)?;
         self.admission.verify_history(self.identity(), &auth)?;
-        self.native_rotation.verify_shape()?;
+        self.native_rotation.verify_cryptographic(self.network)?;
         if self.recoveries.len() > 4096 {
             return Err(invalid());
         }
@@ -293,4 +293,199 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidData,
         "node backup or replacement receipt is invalid",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        admission_progress::AdmissionReceipt,
+        admission_proof::{AdmissionScope, AdmissionSecret},
+        admission_rotation_wire::{
+            ACK_DOMAIN, Acknowledgement, COMMIT_DOMAIN, Completion, PROPOSAL_DOMAIN, Proposal,
+            SavedRotation, Signed, decode, encode,
+        },
+        management_auth::ManagementExtension,
+        node_control_backup::{
+            AdmissionLedger, NativeRotationState, PendingAdmissionReceipt, RetainedRotation,
+            RetainedRotationAck, RetainedRotationMaterial,
+        },
+    };
+    use p2panda_auth::{
+        Access, GroupsExtensionArgs,
+        group::{GroupAction, GroupMember},
+    };
+    use p2panda_core::Header;
+
+    fn sample_backup() -> NodeBackup {
+        let root = SigningKey::generate();
+        let member = SigningKey::generate();
+        let create = Header::<ManagementExtension>::builder()
+            .build(
+                &root,
+                ManagementExtension {
+                    version: 1,
+                    log_id: [1u8; 16],
+                    group: GroupsExtensionArgs {
+                        group_id: root.verifying_key(),
+                        action: GroupAction::Create {
+                            initial_members: vec![
+                                (GroupMember::Individual(root.verifying_key()), Access::manage()),
+                                (
+                                    GroupMember::Individual(member.verifying_key()),
+                                    Access::manage(),
+                                ),
+                            ],
+                        },
+                        dependencies: Vec::new(),
+                    },
+                },
+            )
+            .encode();
+        let network = NetworkAnchor {
+            root: root.verifying_key(),
+            genesis: Hash::digest(&create),
+        };
+        let secret = AdmissionSecret::generate();
+        let scope = AdmissionScope::new(*network.root.as_bytes(), 1);
+        let proposal = Proposal {
+            network: *network.root.as_bytes(),
+            genesis: *network.genesis.as_bytes(),
+            id: [5u8; 16],
+            initiator: *member.verifying_key().as_bytes(),
+            previous_generation: 0,
+            generation: 1,
+            retained: vec![*member.verifying_key().as_bytes()],
+            fingerprint: secret.fingerprint(&scope),
+        };
+        let signed_proposal = Signed::sign(PROPOSAL_DOMAIN, &proposal, &root).unwrap();
+        let saved = SavedRotation::new(signed_proposal.clone(), proposal.clone(), None).unwrap();
+        let ack = Acknowledgement {
+            proposal: saved.proposal_hash,
+            member: *member.verifying_key().as_bytes(),
+        };
+        let signed_ack = Signed::sign(ACK_DOMAIN, &ack, &member).unwrap();
+        let completion = Completion {
+            proposal: saved.proposal_hash,
+            retained: proposal.retained.clone(),
+            acknowledgements: vec![signed_ack.clone()],
+        };
+        let signed_completion = Signed::sign(COMMIT_DOMAIN, &completion, &root).unwrap();
+        let receipt = AdmissionReceipt {
+            genesis: network.genesis,
+            request_id: [6u8; 16],
+            authorization: Hash::digest(b"node-backup-receipt"),
+        };
+        let contact = iroh::EndpointAddr::new(
+            iroh_base::EndpointId::from_bytes(member.verifying_key().as_bytes()).unwrap(),
+        );
+        let native_rotation = NativeRotationState {
+            rotations: vec![RetainedRotation {
+                generation: 1,
+                proposal: encode(&signed_proposal).unwrap(),
+                completion: encode(&signed_completion).unwrap(),
+            }],
+            acknowledgements: vec![RetainedRotationAck {
+                rotation: proposal.id,
+                member: *member.verifying_key().as_bytes(),
+                acknowledgement: encode(&signed_ack).unwrap(),
+            }],
+            materials: vec![RetainedRotationMaterial {
+                generation: 1,
+                bytes: secret.saved_bytes().to_vec(),
+            }],
+            pending_receipts: vec![PendingAdmissionReceipt {
+                receipt: receipt.encode().to_vec(),
+                contact,
+            }],
+        };
+        let node = PortableNode {
+            key: *member.as_bytes(),
+            network,
+            records: vec![(create, None)],
+            pending_records: Vec::new(),
+            authorization: Some(network.genesis),
+            generation: 1,
+            secret: Some(*secret.saved_bytes()),
+            device_naming: DeviceNaming::default(),
+            genesis_seed: None,
+            recovery_exported: false,
+            recovery_saved: false,
+            complete_invitation: None,
+            services: Vec::new(),
+            guest: None,
+            operations: OperationJournal::default(),
+            custody: CustodyJournal::default(),
+            recovery: None,
+            recoveries: Vec::new(),
+            admission: AdmissionLedger::default(),
+            native_rotation,
+            settings: PortableSettings {
+                source: SourceRuntime::Native,
+                native: None,
+                browser: None,
+                contact: BootstrapContact::default(),
+                path_selection: crate::path_selection::PathSelectionPolicy::default(),
+                maintenance: serde_json::Value::Null,
+            },
+        };
+        NodeBackup {
+            package: ReplacementPackage::new(member.verifying_key(), network),
+            node,
+        }
+    }
+
+    fn tamper_signed(raw: &[u8]) -> Vec<u8> {
+        let mut signed: Signed = decode(raw).unwrap();
+        signed.signature[0] ^= 0xff;
+        encode(&signed).unwrap()
+    }
+
+    #[test]
+    fn node_backup_decode_and_verify_reject_tampered_native_rotation() {
+        let valid = sample_backup();
+        let encoded = valid.encode().unwrap();
+        assert!(NodeBackup::decode(&encoded).is_ok());
+
+        let assert_rejected = |mutated: NodeBackup| {
+            assert!(mutated.node.verify().is_err());
+            assert!(mutated.verify().is_err());
+            let raw = serde_json::to_string(&mutated).unwrap();
+            assert!(NodeBackup::decode(&raw).is_err());
+        };
+
+        let mut bad_proposal = valid.clone();
+        bad_proposal.node.native_rotation.rotations[0].proposal =
+            tamper_signed(&bad_proposal.node.native_rotation.rotations[0].proposal);
+        assert_rejected(bad_proposal);
+
+        let mut bad_completion = valid.clone();
+        bad_completion.node.native_rotation.rotations[0].completion =
+            tamper_signed(&bad_completion.node.native_rotation.rotations[0].completion);
+        assert_rejected(bad_completion);
+
+        let mut bad_ack = valid.clone();
+        bad_ack.node.native_rotation.acknowledgements[0].acknowledgement =
+            tamper_signed(&bad_ack.node.native_rotation.acknowledgements[0].acknowledgement);
+        assert_rejected(bad_ack);
+
+        let mut bad_material = valid.clone();
+        bad_material.node.native_rotation.materials[0].bytes[0] ^= 0xff;
+        assert_rejected(bad_material);
+
+        let mut orphan_material = valid.clone();
+        orphan_material
+            .node
+            .native_rotation
+            .materials
+            .push(RetainedRotationMaterial {
+                generation: 2,
+                bytes: AdmissionSecret::generate().saved_bytes().to_vec(),
+            });
+        assert_rejected(orphan_material);
+
+        let mut bad_receipt = valid.clone();
+        bad_receipt.node.native_rotation.pending_receipts[0].receipt[0] ^= 0xff;
+        assert_rejected(bad_receipt);
+    }
 }

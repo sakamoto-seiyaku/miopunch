@@ -10,7 +10,7 @@ case_name=$1
 probe=$2
 qad=$3
 evidence=$4
-case "$case_name" in positive|tuning|blocked|wrong|stale|expire_mapping|late_control|cancel|old_round|old_receipt|network_after_plan|revoke_after_plan|unknown_mapping|jump_b|reversal|out_of_window|wide_claim|nonmember|revoked|no_secret|wrong_secret|wrong_identity|budget_exhausted) ;; *) exit 2 ;; esac
+case "$case_name" in positive|explore|baseline_unavailable|coord_unavailable|tuning|blocked|wrong|stale|expire_mapping|late_control|cancel|old_round|old_receipt|network_after_plan|revoke_after_plan|unknown_mapping|jump_b|reversal|out_of_window|wide_claim|nonmember|revoked|no_secret|wrong_secret|wrong_identity|budget_exhausted) ;; *) exit 2 ;; esac
 strategy=${MIOPUNCH_NAT_STRATEGY:-auto}
 seed=${MIOPUNCH_NAT_TEST_SEED:-mio59-default}
 allocator=$(dirname "$0")/nat4_irregular_allocator.py
@@ -20,6 +20,38 @@ dialer=${MIOPUNCH_NAT_DIALER:-a}
 case "$strategy" in baseline|auto) ;; *) exit 2 ;; esac
 case "$topology" in *-*) ;; *) exit 2 ;; esac
 case "$dialer" in a|b) ;; *) exit 2 ;; esac
+a_kind_check=${topology%-*}
+b_kind_check=${topology#*-}
+is_auto_coord_unavailable=0
+if [[ $strategy == auto && ( $topology == eim-eim || ( ${a_kind_check} == random || ${a_kind_check} == wide ) && ( ${b_kind_check} == random || ${b_kind_check} == wide ) ) ]]; then
+  is_auto_coord_unavailable=1
+fi
+case "$case_name" in
+  positive)
+    if [[ $strategy == baseline && $topology != eim-eim ]]; then
+      echo "positive requires topology=eim-eim when strategy=baseline; use baseline_unavailable for expected PATH_UNAVAILABLE" >&2
+      exit 2
+    fi
+    if [[ $is_auto_coord_unavailable == 1 ]]; then
+      echo "positive requires a direct-capable topology when strategy=auto; use coord_unavailable for topology=${topology}" >&2
+      exit 2
+    fi ;;
+  baseline_unavailable)
+    if [[ $strategy != baseline || $topology == eim-eim ]]; then
+      echo "baseline_unavailable requires strategy=baseline and topology!=eim-eim" >&2
+      exit 2
+    fi ;;
+  coord_unavailable)
+    if [[ $is_auto_coord_unavailable != 1 ]]; then
+      echo "coord_unavailable requires strategy=auto with topology=eim-eim or random/wide on both sides" >&2
+      exit 2
+    fi ;;
+  explore)
+    if [[ $strategy != auto || $is_auto_coord_unavailable == 1 ]]; then
+      echo "explore requires strategy=auto on a non-eim, non-both-random/wide topology" >&2
+      exit 2
+    fi ;;
+esac
 mkdir -p "$evidence"
 evidence=$(realpath "$evidence")
 runtime=$(mktemp -d /tmp/miopunch59.XXXXXX)
@@ -379,25 +411,20 @@ printf 'case=%s strategy=%s topology=%s dialer=%s client_rc=%s server_rc=%s seed
 sleep 0.3
 
 case "$case_name" in
-  tuning)
+  tuning|explore)
     grep -Eq 'DATA_OK|PATH_UNAVAILABLE' "$evidence/client.log"
     grep -Eq 'DATA_OK|PATH_UNAVAILABLE' "$evidence/server.log" ;;
   positive)
-    if [[ $strategy == baseline ]]; then
-      if [[ $topology == eim-eim ]]; then
-        grep -q DATA_OK "$evidence/client.log"
-        grep -q DATA_OK "$evidence/server.log"
-      else
-        grep -q PATH_UNAVAILABLE "$evidence/client.log"
-        grep -q PATH_UNAVAILABLE "$evidence/server.log"
-      fi
-    elif [[ $topology == eim-eim || ( ${a_kind} == random || ${a_kind} == wide ) && ( ${b_kind} == random || ${b_kind} == wide ) ]]; then
-      grep -q COORD_UNAVAILABLE "$evidence/client.log"
-      grep -q COORD_UNAVAILABLE "$evidence/server.log"
-    else
-      grep -Eq "DATA_OK|PATH_UNAVAILABLE" "$evidence/client.log"
-      grep -Eq "DATA_OK|PATH_UNAVAILABLE" "$evidence/server.log"
-    fi ;;
+    grep -q DATA_OK "$evidence/client.log"
+    grep -q DATA_OK "$evidence/server.log"
+    ! grep -q PATH_UNAVAILABLE "$evidence/client.log"
+    ! grep -q PATH_UNAVAILABLE "$evidence/server.log" ;;
+  baseline_unavailable)
+    grep -q PATH_UNAVAILABLE "$evidence/client.log"
+    grep -q PATH_UNAVAILABLE "$evidence/server.log" ;;
+  coord_unavailable)
+    grep -q COORD_UNAVAILABLE "$evidence/client.log"
+    grep -q COORD_UNAVAILABLE "$evidence/server.log" ;;
   blocked|wrong|jump_b|reversal|out_of_window|budget_exhausted|old_receipt|network_after_plan)
     grep -q PATH_UNAVAILABLE "$evidence/client.log"
     grep -q PATH_UNAVAILABLE "$evidence/server.log" ;;
@@ -430,8 +457,8 @@ esac
 if [[ $case_name != revoked && $case_name != no_secret && $case_name != wrong_secret && $case_name != wrong_identity && $case_name != revoke_after_plan ]]; then
   [[ $client_rc == 0 && $server_rc == 0 ]]
 fi
-! grep -q DATA_OK "$evidence/client.log" || [[ ( $case_name == positive || $case_name == tuning ) && ( $topology == eim-eim || $strategy == auto ) ]]
-! grep -q DATA_OK "$evidence/server.log" || [[ ( $case_name == positive || $case_name == tuning ) && ( $topology == eim-eim || $strategy == auto ) ]]
+! grep -q DATA_OK "$evidence/client.log" || [[ ( $case_name == positive || $case_name == explore || $case_name == tuning ) && ( $topology == eim-eim || $strategy == auto ) ]]
+! grep -q DATA_OK "$evidence/server.log" || [[ ( $case_name == positive || $case_name == explore || $case_name == tuning ) && ( $topology == eim-eim || $strategy == auto ) ]]
 
 ip netns exec "$nat_a" iptables -t nat -nvL > "$evidence/nat-a.txt"
 ip netns exec "$nat_b" iptables -t nat -nvL > "$evidence/nat-b.txt"

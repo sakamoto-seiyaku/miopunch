@@ -428,10 +428,11 @@ impl Worker {
             match other.stage() {
                 "Rejected" | "Removed" => return Ok(false),
                 "Complete" => {
-                    if migration.receipt_pending && self.retry_receipt(other, lease).await.is_ok() {
-                        self.mark_receipt_done().await?;
+                    let mut other = other.as_ref().clone();
+                    if migration.receipt_pending && self.retry_receipt(&other, lease).await.is_ok() {
+                        other = self.mark_receipt_done().await?;
                     }
-                    if self.validate_target(other, lease, last_peer).await? {
+                    if self.validate_target(&other, lease, last_peer).await? {
                         *last_peer = None;
                     }
                 }
@@ -653,17 +654,17 @@ impl Worker {
             .await
             .is_ok()
         {
-            self.mark_receipt_done().await?;
+            let _ = self.mark_receipt_done().await?;
         }
         Ok(())
     }
 
-    async fn mark_receipt_done(&self) -> Result<(), JsValue> {
+    async fn mark_receipt_done(&self) -> Result<SavedNode, JsValue> {
         self.gate.update_saved_owned(|node| {
             let migration = node.migration.as_mut().ok_or_else(rejected)?;
             migration.receipt_pending = false;
             migration.inactive.admission_history = None;
-            Ok(())
+            Ok(migration.inactive.as_ref().clone())
         })
         .await
     }
@@ -706,6 +707,7 @@ impl Worker {
             })
             .await?;
         let _close = RequestConnection(Some(connection.clone()));
+        let expected_target = Rc::new(std::cell::RefCell::new(target.clone()));
         let outbound = target.member_sync(&auth.nodes(), MemberSyncMode::Management);
         let incoming = self
             .network_until(deadline, async {
@@ -714,6 +716,7 @@ impl Worker {
                         let gate = self.gate.clone();
                         let cancel = self.cancel.clone();
                         let capture = capture.clone();
+                        let expected_target = expected_target.clone();
                         let expected = (
                             target.invitation().map(|v| v.anchor),
                             target.key,
@@ -722,28 +725,47 @@ impl Worker {
                         );
                         let (send, receive) = tokio::sync::oneshot::channel();
                         wasm_bindgen_futures::spawn_local(async move {
-                            let result = gate
-                                .update_saved(|active| {
-                                    let migration =
-                                        active.migration.as_mut().ok_or_else(rejected)?;
-                                    let target = migration.inactive.as_mut();
-                                    if cancel.is_cancelled()
-                                        || migration.verified.is_some()
-                                        || target.invitation()?.anchor != expected.0?
-                                        || target.key != expected.1
-                                        || target.generation != expected.2
-                                        || target.secret != expected.3
-                                        || !capture.is_current(
-                                            target.management_view()?.ok_or_else(rejected)?.as_ref(),
-                                            target.identity(),
-                                        )
-                                    {
-                                        return Err(rejected());
-                                    }
-                                    *target = target.merge_records(records)?;
-                                    Ok(())
-                                })
-                                .await;
+                            let expected_json =
+                                serde_json::to_string(&*expected_target.borrow()).map_err(error);
+                            let result = match expected_json {
+                                Ok(expected_json) => {
+                                    gate.update_saved(|active| {
+                                        let migration =
+                                            active.migration.as_mut().ok_or_else(rejected)?;
+                                        let target = migration.inactive.as_mut();
+                                        if cancel.is_cancelled()
+                                            || migration.verified.is_some()
+                                            || target.invitation()?.anchor != expected.0?
+                                            || target.key != expected.1
+                                            || target.generation != expected.2
+                                            || target.secret != expected.3
+                                            || !capture.is_current(
+                                                target
+                                                    .management_view()?
+                                                    .ok_or_else(rejected)?
+                                                    .as_ref(),
+                                                target.identity(),
+                                            )
+                                        {
+                                            return Err(rejected());
+                                        }
+                                        if serde_json::to_string(target).map_err(error)?
+                                            != expected_json
+                                        {
+                                            return Err(error(
+                                                "browser migration destination changed during validation",
+                                            ));
+                                        }
+                                        *target = target.merge_records(records)?;
+                                        Ok(target.clone())
+                                    })
+                                    .await
+                                }
+                                Err(err) => Err(err),
+                            };
+                            let result = result.map(|updated| {
+                                *expected_target.borrow_mut() = updated;
+                            });
                             let _ = send.send(result.map_err(|value| {
                                 std::io::Error::other(
                                     value
@@ -762,7 +784,8 @@ impl Worker {
                     .map_err(error)
             })
             .await?;
-        self.apply_validation(target, peer, capture, incoming).await
+        let tested = expected_target.borrow().clone();
+        self.apply_validation(&tested, peer, capture, incoming).await
     }
 
     async fn apply_validation(

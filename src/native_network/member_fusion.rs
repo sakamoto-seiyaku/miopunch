@@ -54,6 +54,13 @@ impl NativeNetwork {
                 .unwrap_or(usize::MAX),
         );
         let relays = resources.relay_map(ResourceUse::DataRelay)?;
+        if !self.replacement_ready {
+            self.gate
+                .restrict_lifecycle(Some(std::collections::BTreeSet::from([
+                    crate::admission_gate::ADMISSION_REQUEST_ALPN.to_vec(),
+                    crate::admission_gate::PRECODE_REQUEST_ALPN.to_vec(),
+                ])));
+        }
         self.gate
             .register_protocol(FUSED_MEMBER_ALPN, ProtocolScope::Member);
         if resources.allows_member_data_relay() {
@@ -452,6 +459,23 @@ impl MemberFusionAdmission for Authorization {
     }
 }
 
+fn preferred_tcp_binding(
+    bindings: &[std::net::SocketAddr],
+    observers: &[iroh::RelayUrl],
+) -> Option<std::net::SocketAddr> {
+    let ipv4 = bindings.iter().copied().find(|addr| addr.is_ipv4());
+    let ipv6 = bindings.iter().copied().find(|addr| addr.is_ipv6());
+    let observers_ipv6_only = !observers.is_empty()
+        && observers
+            .iter()
+            .all(|observer| matches!(observer.host(), Some(url::Host::Ipv6(_))));
+    if observers_ipv6_only {
+        ipv6.or(ipv4)
+    } else {
+        ipv4.or(ipv6)
+    }
+}
+
 impl MemberDirectPaths for Authorization {
     fn transport_id(&self) -> u64 {
         crate::tcp_transport::DATA_TRANSPORT_ID
@@ -470,7 +494,10 @@ impl MemberDirectPaths for Authorization {
     }
 
     fn binding(&self) -> Option<std::net::SocketAddr> {
-        self.tcp.as_ref()?.transport.bound_socket_addr()
+        let tcp = self.tcp.as_ref()?;
+        let bindings = tcp.transport.bound_socket_addrs();
+        preferred_tcp_binding(&bindings, &tcp.observers)
+            .or_else(|| tcp.transport.bound_socket_addr())
     }
 
     fn bindings(&self) -> Vec<std::net::SocketAddr> {
@@ -508,5 +535,51 @@ impl MemberDirectPaths for Authorization {
         physical: iroh::endpoint::MemberPunching,
     ) -> futures_util::future::BoxFuture<'a, io::Result<MemberDirectCandidate>> {
         Box::pin(self.prepare_tcp_candidate(original, exchange, true, physical))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn preferred_tcp_binding_handles_dual_stack_and_ipv6_only_observers() {
+        let v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 4001));
+        let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 4002));
+        let obs_v4: iroh::RelayUrl = "https://198.51.100.1:3478".parse().unwrap();
+        let obs_v6: iroh::RelayUrl = "https://[2001:db8::1]:3478".parse().unwrap();
+        let obs_domain: iroh::RelayUrl = "https://relay.example.com:3478".parse().unwrap();
+
+        // Dual-stack with IPv6-only observers selects IPv6 binding directly.
+        assert_eq!(preferred_tcp_binding(&[v4, v6], &[obs_v6.clone()]), Some(v6));
+        // Dual-stack with mixed or domain observers starts with IPv4 (and repair falls back to IPv6).
+        assert_eq!(
+            preferred_tcp_binding(&[v4, v6], &[obs_v4, obs_v6.clone()]),
+            Some(v4)
+        );
+        assert_eq!(preferred_tcp_binding(&[v4, v6], &[obs_domain]), Some(v4));
+        // IPv6-only listener always returns IPv6.
+        assert_eq!(preferred_tcp_binding(&[v6], &[]), Some(v6));
+        assert_eq!(preferred_tcp_binding(&[], &[obs_v6]), None);
+    }
+
+    #[tokio::test]
+    async fn bind_member_fusion_endpoint_respects_replacement_ready_quarantine() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_dir = dir.path().join("node");
+        let mut node = NativeNetwork::create(&node_dir).await.unwrap();
+        node.replacement_ready = false;
+
+        let endpoint = node
+            .bind_member_fusion_endpoint(Duration::from_secs(5))
+            .await
+            .unwrap();
+        let remote = iroh::EndpointAddr::new(SecretKey::generate().public());
+        assert!(matches!(
+            node.gate.before_connect(&remote, FUSED_MEMBER_ALPN),
+            iroh::endpoint::BeforeConnectOutcome::Reject
+        ));
+        endpoint.close().await;
     }
 }

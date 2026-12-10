@@ -96,7 +96,7 @@ pub async fn exchange<E: RecoveryEndpoint + ?Sized, C: AuthenticatedControl + ?S
         write(
             exchange,
             &Frame::Ready(RepairConfirmation {
-                path: path.address.clone(),
+                path: path.offered_address.clone(),
                 fresh_ack: true,
                 probe_watermark: path.watermark,
             }),
@@ -138,12 +138,12 @@ pub async fn exchange<E: RecoveryEndpoint + ?Sized, C: AuthenticatedControl + ?S
     }
     // Both sides confirm stream closure before retaining the validated path.
     check_original(original)?;
-    if !permits(&path.address) {
+    if !permits(&path.address) || !permits(&path.offered_address) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     futures_util::try_join!(exchange.finish_send_confirmed(), exchange.recv_finished())?;
     check_original(original)?;
-    if !permits(&path.address) {
+    if !permits(&path.address) || !permits(&path.offered_address) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     path.retain_candidate()?;

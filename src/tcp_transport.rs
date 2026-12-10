@@ -406,6 +406,14 @@ impl TcpTransport {
         decode_custom(addr)
     }
 
+    /// Unauthenticated hint from a live inbound circuit, not a routing key.
+    pub(crate) fn inbound_preface_hint(&self, peer: SocketAddr) -> Option<SocketAddr> {
+        let shared = self.shared.lock().unwrap().upgrade()?;
+        let channels = shared.channels.lock().unwrap();
+        let guard = channels.get(&peer)?.lock().unwrap();
+        guard.inbound_preface.filter(|_| guard.active)
+    }
+
     pub fn bound_addr(&self) -> Option<SocketAddrV4> {
         match self.bound_socket_addr()? {
             SocketAddr::V4(addr) => Some(addr),
@@ -419,6 +427,12 @@ impl TcpTransport {
             .unwrap()
             .upgrade()
             .map_or_else(Vec::new, |shared| shared.locals.clone())
+    }
+
+    pub(crate) fn bound_socket_addr_for_family(&self, ipv6: bool) -> Option<SocketAddr> {
+        self.bound_socket_addrs()
+            .into_iter()
+            .find(|addr| addr.is_ipv6() == ipv6)
     }
 
     pub fn bound_socket_addr(&self) -> Option<SocketAddr> {
@@ -487,6 +501,8 @@ struct Channel {
     sender: mpsc::Sender<QueuedPacket>,
     pending_queue: Option<mpsc::Receiver<QueuedPacket>>,
     active: bool,
+    inbound_preface: Option<SocketAddr>,
+    dial_in_flight: bool,
     local_addr: Option<SocketAddr>,
     handshakes: Vec<Weak<TcpHandshake>>,
     dial_cancel: tokio::sync::watch::Sender<bool>,
@@ -494,6 +510,7 @@ struct Channel {
     owners: usize,
     pending_owners: usize,
     established_data: bool,
+    quic_associated: bool,
     abandon_requested: bool,
 }
 
@@ -507,6 +524,37 @@ impl Channel {
         self.handshakes
             .retain(|handshake| handshake.strong_count() != 0);
         self.handshakes.push(Arc::downgrade(handshake));
+    }
+
+    fn is_associated(&self) -> bool {
+        self.owners > 0 || self.established_data || self.quic_associated
+    }
+
+    fn allows_inbound_attach(&self, socket_peer: SocketAddr, peer: SocketAddr) -> io::Result<()> {
+        if self.dial_in_flight || self.owners > 0 {
+            if socket_peer.ip().to_canonical() != peer.ip().to_canonical() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unauthenticated inbound TCP cannot preempt pending channel",
+                ));
+            }
+            if self.dial_in_flight && socket_peer != peer {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "outbound TCP dial in flight",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct DialInFlightGuard(Arc<Mutex<Channel>>);
+
+impl Drop for DialInFlightGuard {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().dial_in_flight = false;
     }
 }
 
@@ -579,6 +627,7 @@ fn retire_channel_if_canceled(shared: &Shared, peer: SocketAddr, channel: &Arc<M
             || (current.pending_owners == 0 && *current.cancel.borrow());
         if should_remove {
             current.active = false;
+            current.inbound_preface = None;
             current.abandon_requested = false;
             current.dial_cancel.send_replace(true);
             current.cancel.send_replace(true);
@@ -625,6 +674,7 @@ impl Drop for TcpCircuitLease {
                 || (channel.pending_owners == 0 && channel.abandon_requested);
             if should_retire {
                 channel.active = false;
+                channel.inbound_preface = None;
                 channel.abandon_requested = false;
                 channel.dial_cancel.send_replace(true);
                 channel.cancel.send_replace(true);
@@ -650,6 +700,8 @@ fn channel(
         sender,
         pending_queue: Some(queue),
         active: false,
+        inbound_preface: None,
+        dial_in_flight: false,
         local_addr: None,
         handshakes: Vec::new(),
         dial_cancel,
@@ -657,6 +709,7 @@ fn channel(
         owners: 0,
         pending_owners: 0,
         established_data: false,
+        quic_associated: false,
         abandon_requested: false,
     }))
 }
@@ -665,6 +718,7 @@ fn channel(
 struct OutboundCircuit {
     peer: SocketAddr,
     channel: Arc<Mutex<Channel>>,
+    _dial_guard: DialInFlightGuard,
 }
 
 #[derive(Debug)]
@@ -861,6 +915,17 @@ impl Shared {
         })
     }
 
+    fn associate_peer(&self, peer: SocketAddr) {
+        let Some(channel) = self.channels.lock().unwrap().get(&peer).cloned() else {
+            return;
+        };
+        let mut guard = channel.lock().unwrap();
+        if guard.active {
+            guard.quic_associated = true;
+            guard.abandon_requested = false;
+        }
+    }
+
     fn abandon_peer(&self, peer: SocketAddr) {
         let mut channels = self.channels.lock().unwrap();
         let Some(channel) = channels.get(&peer).cloned() else {
@@ -872,6 +937,7 @@ impl Shared {
             return;
         }
         guard.active = false;
+        guard.inbound_preface = None;
         guard.abandon_requested = false;
         guard.dial_cancel.send_replace(true);
         guard.cancel.send_replace(true);
@@ -1508,8 +1574,18 @@ impl CustomSender for TcpSender {
         self.0.data_path_qualified(addr, connection_id)
     }
 
+    fn path_associated(&self, addr: &CustomAddr) {
+        if addr.id() == TRANSPORT_ID
+            && let Ok(peer) = decode_custom(addr)
+        {
+            self.0.associate_peer(peer);
+        }
+    }
+
     fn path_abandoned(&self, addr: &CustomAddr) {
-        if let Ok(peer) = decode_custom(addr) {
+        if addr.id() == TRANSPORT_ID
+            && let Ok(peer) = decode_custom(addr)
+        {
             self.0.abandon_peer(peer);
         }
     }
@@ -1623,12 +1699,15 @@ fn ensure_channel_from(
             .or_insert_with(|| {
                 let (sender, receiver) = mpsc::channel(OUTBOUND_QUEUE_DEPTH);
                 let channel = channel(sender,receiver);
+                channel.lock().unwrap().dial_in_flight = true;
+                let dial_guard = DialInFlightGuard(channel.clone());
                 let shared = shared.clone();
                 let task_channel = channel.clone();
                 let mut cancel=channel.lock().unwrap().cancel.subscribe();
                 let mut dial_cancel=channel.lock().unwrap().dial_cancel.subscribe();
                 let mut shutdown=shared.shutdown.subscribe();
                 tokio::spawn(async move {
+                    let dial_guard = dial_guard;
                     let connecting=tokio::time::timeout(std::time::Duration::from_secs(5), async {
                         if shared.reuse_local_port {
                             connect_from_listener(source.unwrap_or(shared.local_for(target)?), target).await
@@ -1650,11 +1729,13 @@ fn ensure_channel_from(
                                 Some(OutboundCircuit {
                                     peer: target,
                                     channel: task_channel,
+                                    _dial_guard: dial_guard,
                                 }),
                             )
                             .await
                         }
                         result => {
+                            drop(dial_guard);
                             if !remove_inactive_channel(&shared, target, &task_channel) {
                                 return;
                             }
@@ -1689,6 +1770,8 @@ fn remove_channel(shared: &Shared, peer: SocketAddr, channel: &Arc<Mutex<Channel
         .is_some_and(|current| Arc::ptr_eq(current, channel))
     {
         let mut prepared = channel.lock().unwrap();
+        prepared.active = false;
+        prepared.inbound_preface = None;
         if prepared.owners != 0 && !prepared.established_data {
             // A failed physical dial still belongs to this preparation lease.
             // Preserve its queue so an incoming socket can still win. Neither
@@ -1769,14 +1852,27 @@ async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
     incoming: &tokio::sync::mpsc::Sender<Packet>,
     traffic: &Arc<Traffic>,
     partial_frame_timeout: Duration,
-    first_frame_timeout: Option<Duration>,
+    unassociated_timeout: Option<Duration>,
     mut is_associated: impl FnMut() -> bool,
 ) -> io::Result<()> {
     let mut read_buf = BytesMut::with_capacity(IO_BUFFER_CAPACITY);
-    let mut first_frame_deadline =
-        first_frame_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+    let mut unassociated_deadline =
+        unassociated_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     loop {
+        if unassociated_deadline.is_some() && is_associated() {
+            unassociated_deadline = None;
+        }
         while read_buf.len() >= 2 {
+            if let Some(deadline) = unassociated_deadline {
+                if is_associated() {
+                    unassociated_deadline = None;
+                } else if tokio::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "TCP unassociated circuit timeout",
+                    ));
+                }
+            }
             let len = u16::from_be_bytes([read_buf[0], read_buf[1]]) as usize;
             if len == 0 || len > MAX_FRAME {
                 return Err(io::Error::new(
@@ -1787,7 +1883,6 @@ async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
             if read_buf.len() < 2 + len {
                 break;
             }
-            first_frame_deadline = None;
             read_buf.advance(2);
             let bytes = read_buf.split_to(len).freeze();
             traffic.received_packets.fetch_add(1, Ordering::Relaxed);
@@ -1814,33 +1909,39 @@ async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
                     ));
                 }
             }
+            if unassociated_deadline.is_some() && is_associated() {
+                unassociated_deadline = None;
+            }
+        }
+        if unassociated_deadline.is_some() && is_associated() {
+            unassociated_deadline = None;
         }
         if read_buf.is_empty() {
             read_buf.clear();
             if read_buf.capacity() < IO_BUFFER_CAPACITY {
                 read_buf.reserve(IO_BUFFER_CAPACITY);
             }
-            if let Some(deadline) = first_frame_deadline {
+            if let Some(deadline) = unassociated_deadline {
                 match tokio::time::timeout_at(deadline, reader.read_buf(&mut read_buf)).await {
                     Ok(Ok(0)) => return Ok(()),
                     Ok(Ok(_)) => {}
                     Ok(Err(err)) => return Err(err),
                     Err(_) => {
                         if is_associated() {
-                            first_frame_deadline = None;
+                            unassociated_deadline = None;
                         } else {
                             return Err(io::Error::new(
                                 io::ErrorKind::TimedOut,
-                                "TCP first frame timeout",
+                                "TCP unassociated circuit timeout",
                             ));
                         }
                     }
                 }
             } else {
                 // No fixed idle timeout while waiting for the next frame header
-                // once associated or after receiving the first frame:
-                // unidirectional bursts may stay silent on the reverse path while
-                // OS TCP Keepalive and QUIC path probes monitor liveness.
+                // once QUIC association is established: unidirectional bursts may
+                // stay silent on the reverse path while OS TCP Keepalive and QUIC
+                // path probes monitor liveness.
                 match reader.read_buf(&mut read_buf).await {
                     Ok(0) => return Ok(()),
                     Ok(_) => {}
@@ -1852,8 +1953,8 @@ async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
                 read_buf.reserve(2 + MAX_FRAME);
             }
             let partial_deadline = tokio::time::Instant::now() + partial_frame_timeout;
-            let (deadline, waiting_first_frame) = match first_frame_deadline {
-                Some(first_deadline) if first_deadline < partial_deadline => (first_deadline, true),
+            let (deadline, waiting_association) = match unassociated_deadline {
+                Some(assoc_deadline) if assoc_deadline < partial_deadline => (assoc_deadline, true),
                 _ => (partial_deadline, false),
             };
             match tokio::time::timeout_at(deadline, reader.read_buf(&mut read_buf)).await {
@@ -1866,14 +1967,14 @@ async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) => return Err(err),
                 Err(_) => {
-                    if waiting_first_frame && is_associated() {
-                        first_frame_deadline = None;
+                    if waiting_association && is_associated() {
+                        unassociated_deadline = None;
                         continue;
                     }
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        if waiting_first_frame {
-                            "TCP first frame timeout"
+                        if waiting_association {
+                            "TCP unassociated circuit timeout"
                         } else {
                             "TCP partial frame timeout"
                         },
@@ -1936,29 +2037,53 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
         }
         let remote = decode(&preface)?;
         let is_inbound = outbound.is_none();
-        let (peer, channel) = if let Some(circuit) = outbound {
+        let socket_peer = stream.peer_addr()?;
+        let (peer, channel, _outbound_dial_guard) = if let Some(circuit) = outbound {
             // The dialed route may be a gateway mapping. Its private preface
             // is only an untrusted return hint, never endpoint authentication.
             // Keep responses on this circuit under the original dialed route;
             // inner iroh TLS authenticates the requested endpoint identity.
-            (circuit.peer, circuit.channel)
+            (circuit.peer, circuit.channel, Some(circuit._dial_guard))
         } else {
-            let socket_peer=stream.peer_addr()?;
-            // A coordinated same-port peer's actual connected tuple survives
-            // NAT. The private preface remains a hint and cannot authenticate it.
-            let peer=if shared.punching && (socket_peer.port()==remote.port() || shared.channels.lock().unwrap().contains_key(&socket_peer)) {socket_peer} else {remote};
+            // Never allow an unauthenticated inbound TCP preface (`remote`) to
+            // create and squat a new channel entry under an arbitrary third-party
+            // IP:port. Only attach to an already-registered channel for `remote`
+            // (which is still guarded by `allows_inbound_attach`); otherwise key
+            // the new inbound channel under the real TCP `socket_peer`.
             let mut channels = shared.channels.lock().unwrap();
-            if channels.len() >= MAX_CIRCUITS && !channels.contains_key(&peer) {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "TCP peer circuit unavailable",
-                ));
+            let peer = if channels.contains_key(&socket_peer) {
+                socket_peer
+            } else if (!shared.punching || socket_peer.port() != remote.port())
+                && channels.contains_key(&remote)
+            {
+                remote
+            } else {
+                socket_peer
+            };
+            if let Some(existing) = channels.get(&peer) {
+                existing
+                    .lock()
+                    .unwrap()
+                    .allows_inbound_attach(socket_peer, peer)?;
+                (peer, existing.clone(), None)
+            } else {
+                if channels.len() >= MAX_CIRCUITS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "TCP peer circuit unavailable",
+                    ));
+                }
+                let channel = channels
+                    .entry(peer)
+                    .or_insert_with(|| {
+                        let (sender, receiver) = mpsc::channel(OUTBOUND_QUEUE_DEPTH);
+                        channel(sender, receiver)
+                    })
+                    .clone();
+                (peer, channel, None)
             }
-            let channel=channels.entry(peer).or_insert_with(||{let (sender,receiver)=mpsc::channel(OUTBOUND_QUEUE_DEPTH);channel(sender,receiver)}).clone();
-            drop(channels);
-            (peer, channel)
         };
-        let (mut queue, first_frame_timeout) = {
+        let (mut queue, unassociated_timeout) = {
             let mut channel = channel.lock().unwrap();
             if *channel.cancel.borrow() {
                 return Err(io::Error::new(
@@ -1966,16 +2091,23 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
                     "TCP attempt canceled",
                 ));
             }
+            if is_inbound {
+                channel.allows_inbound_attach(socket_peer, peer)?;
+            }
             let queue = channel.pending_queue.take().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::AlreadyExists, "TCP circuit already active")
             })?;
             channel.active = true;
+            channel.inbound_preface = is_inbound.then_some(remote);
             channel.local_addr = Some(socket_local);
-            channel.dial_cancel.send_replace(true);
-            let unassociated_inbound =
-                is_inbound && channel.owners == 0 && !channel.established_data;
+            if !is_inbound || socket_peer == peer {
+                channel.dial_in_flight = false;
+                channel.dial_cancel.send_replace(true);
+            }
+            let unassociated_inbound = is_inbound && !channel.is_associated();
             (queue, unassociated_inbound.then_some(FIRST_FRAME_TIMEOUT))
         };
+        drop(_outbound_dial_guard);
         owns_channel=true;
         let mut circuit_cancel = channel.lock().unwrap().cancel.subscribe();
         let mut writer_cancel = channel.lock().unwrap().cancel.subscribe();
@@ -2060,18 +2192,15 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
             &shared.incoming,
             &shared.traffic,
             PARTIAL_FRAME_TIMEOUT,
-            first_frame_timeout,
-            || {
-                let ch = channel.lock().unwrap();
-                ch.owners > 0 || ch.established_data
-            },
+            unassociated_timeout,
+            || channel.lock().unwrap().is_associated(),
         );
         let mut writer_finished = false;
         let read_result = tokio::select! {
             result = read_packets => result,
             result = &mut writer_task => {
                 writer_finished = true;
-                result.map_err(io::Error::other)?
+                result.unwrap_or_else(|error| Err(io::Error::other(error)))
             }
             _ = wait_flag(&mut shutdown) => Err(io::Error::new(io::ErrorKind::Interrupted, "TCP endpoint closed")),
             _ = wait_flag(&mut circuit_cancel) => Err(io::Error::new(io::ErrorKind::Interrupted, "TCP attempt canceled")),
@@ -2140,6 +2269,42 @@ mod tests {
             .await
             .unwrap();
         (endpoint, stream)
+    }
+
+    #[tokio::test]
+    async fn inbound_preface_hint_is_scoped_to_the_live_socket_peer() {
+        let transport = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()));
+        let _endpoint = transport.bind().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let preface = listener.local_addr().unwrap();
+        let mut stream = TcpStream::connect(transport.bound_addr().unwrap())
+            .await
+            .unwrap();
+        let socket_peer = stream.local_addr().unwrap();
+        assert_ne!(socket_peer, preface);
+        let mut server_preface = [0; 6];
+        stream.read_exact(&mut server_preface).await.unwrap();
+        stream.write_all(&encode(preface)).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while transport.inbound_preface_hint(socket_peer).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("live inbound circuit must record its preface");
+        assert_eq!(transport.inbound_preface_hint(socket_peer), Some(preface));
+        assert!(!transport.has_circuit(preface));
+
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while transport.has_circuit(socket_peer) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("closed inbound circuit must retire");
+        assert_eq!(transport.inbound_preface_hint(socket_peer), None);
     }
 
     #[tokio::test]
@@ -2669,19 +2834,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unassociated_inbound_first_frame_times_out_while_bound_and_post_first_frame_survive_idle()
-    {
+    async fn unassociated_inbound_times_out_even_after_frames_until_quic_associated() {
+        use std::sync::atomic::AtomicBool;
+
         let peer = SocketAddr::from(([127, 0, 0, 1], 4011));
         let local = SocketAddr::from(([127, 0, 0, 1], 4010));
-        let first_timeout = Duration::from_millis(80);
+        let unassoc_timeout = Duration::from_millis(80);
         let partial_timeout = Duration::from_millis(80);
 
-        // 1. Silent unassociated inbound stream must time out at first_frame_timeout.
+        // 1. Silent unassociated inbound stream must time out at unassociated_timeout.
         let (_writer_silent, mut reader_silent) = tokio::io::duplex(4096);
         let (incoming_tx, _incoming_rx) = tokio::sync::mpsc::channel(8);
         let traffic = Arc::new(Traffic::default());
         let err = tokio::time::timeout(
-            first_timeout * 5,
+            unassoc_timeout * 5,
             read_framed_packets(
                 &mut reader_silent,
                 peer,
@@ -2689,7 +2855,7 @@ mod tests {
                 &incoming_tx,
                 &traffic,
                 partial_timeout,
-                Some(first_timeout),
+                Some(unassoc_timeout),
                 || false,
             ),
         )
@@ -2698,59 +2864,53 @@ mod tests {
         .expect_err("silent unassociated inbound stream must return TimedOut");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(
-            err.to_string().contains("first frame"),
+            err.to_string().contains("unassociated"),
             "unexpected error: {err}"
         );
 
-        // 2. Once a first frame arrives, idle time far beyond first_frame_timeout must NOT time out.
-        let (mut writer_bound, mut reader_bound) = tokio::io::duplex(4096);
+        // 2. Sending complete frames WITHOUT QUIC association must STILL time out at unassociated_timeout.
+        let (mut writer_garbage, mut reader_garbage) = tokio::io::duplex(4096);
         let (incoming_tx, mut incoming_rx) = tokio::sync::mpsc::channel(8);
         let traffic = Arc::new(Traffic::default());
         let task = tokio::spawn(async move {
             read_framed_packets(
-                &mut reader_bound,
+                &mut reader_garbage,
                 peer,
                 local,
                 &incoming_tx,
                 &traffic,
                 partial_timeout,
-                Some(first_timeout),
+                Some(unassoc_timeout),
                 || false,
             )
             .await
         });
         let f1 = b"first-frame";
-        writer_bound
+        writer_garbage
             .write_all(&(f1.len() as u16).to_be_bytes())
             .await
             .unwrap();
-        writer_bound.write_all(f1).await.unwrap();
+        writer_garbage.write_all(f1).await.unwrap();
         let p1 = tokio::time::timeout(Duration::from_secs(1), incoming_rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(p1.bytes.as_ref(), f1);
 
-        tokio::time::sleep(first_timeout * 4).await;
-        assert!(
-            !task.is_finished(),
-            "post-first-frame inbound stream must keep no idle read timeout"
-        );
-        let f2 = b"after-idle";
-        writer_bound
-            .write_all(&(f2.len() as u16).to_be_bytes())
+        let err = tokio::time::timeout(unassoc_timeout * 5, task)
             .await
-            .unwrap();
-        writer_bound.write_all(f2).await.unwrap();
-        let p2 = tokio::time::timeout(Duration::from_secs(1), incoming_rx.recv())
-            .await
+            .expect("unassociated stream after frames must still time out")
             .unwrap()
-            .unwrap();
-        assert_eq!(p2.bytes.as_ref(), f2);
-        drop(writer_bound);
-        task.await.unwrap().unwrap();
+            .expect_err("unassociated stream must return TimedOut");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            err.to_string().contains("unassociated"),
+            "unexpected error: {err}"
+        );
 
-        // 3. If the channel becomes associated before/at timeout, it must survive idle.
+        // 3. Once genuinely QUIC-associated, unidirectional idle beyond timeout must NOT disconnect.
+        let associated = Arc::new(AtomicBool::new(false));
+        let associated_check = associated.clone();
         let (mut writer_assoc, mut reader_assoc) = tokio::io::duplex(4096);
         let (incoming_tx, mut incoming_rx) = tokio::sync::mpsc::channel(8);
         let traffic = Arc::new(Traffic::default());
@@ -2762,16 +2922,29 @@ mod tests {
                 &incoming_tx,
                 &traffic,
                 partial_timeout,
-                Some(first_timeout),
-                || true,
+                Some(unassoc_timeout),
+                move || associated_check.load(Ordering::Acquire),
             )
             .await
         });
-        tokio::time::sleep(first_timeout * 3).await;
+        writer_assoc
+            .write_all(&(f1.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        writer_assoc.write_all(f1).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), incoming_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // QUIC validates and associates the channel before the deadline.
+        associated.store(true, Ordering::Release);
+
+        tokio::time::sleep(unassoc_timeout * 4).await;
         assert!(
             !task.is_finished(),
-            "associated channel must survive idle beyond first_frame_timeout"
+            "associated channel must survive unidirectional idle beyond unassociated_timeout"
         );
+        let f2 = b"after-idle";
         writer_assoc
             .write_all(&(f2.len() as u16).to_be_bytes())
             .await
@@ -2784,6 +2957,79 @@ mod tests {
         assert_eq!(p.bytes.as_ref(), f2);
         drop(writer_assoc);
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_inbound_cannot_preempt_in_flight_outbound_dial() {
+        let traffic = Arc::new(Traffic::default());
+        let transport = TcpTransport::new(Ipv4Addr::LOCALHOST, traffic.clone()).with_punching();
+        let _endpoint = transport.bind().unwrap();
+
+        // Peer accepts TCP socket but stalls preface so the outbound dial stays in flight.
+        let peer_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let peer_address = peer_listener.local_addr().unwrap();
+        let _lease = transport.prime(peer_address).unwrap();
+        let (_stalled_peer_conn, _) = peer_listener.accept().await.unwrap();
+
+        // An unauthenticated inbound connection from an ephemeral port spoofing peer_address
+        // in its preface must NOT preempt the pending outbound channel or fire dial_cancel.
+        let mut rogue = TcpStream::connect(transport.bound_addr().unwrap())
+            .await
+            .unwrap();
+        let mut preface = [0; 6];
+        rogue.read_exact(&mut preface).await.unwrap();
+        rogue.write_all(&encode(peer_address)).await.unwrap();
+
+        let closed = tokio::time::timeout(Duration::from_secs(1), rogue.read(&mut [0]))
+            .await
+            .expect("rogue inbound connection should be rejected promptly");
+        assert!(
+            matches!(closed, Ok(0))
+                || closed.as_ref().is_err_and(|e| matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                )),
+            "rogue inbound must be closed without preempting: {closed:?}"
+        );
+
+        // Verify the in-flight outbound channel's dial_cancel was NOT triggered.
+        let shared = transport.shared.lock().unwrap().upgrade().unwrap();
+        let channel = shared
+            .channels
+            .lock()
+            .unwrap()
+            .get(&peer_address)
+            .cloned()
+            .expect("pending outbound channel must still exist");
+        let ch = channel.lock().unwrap();
+        assert!(
+            !*ch.dial_cancel.borrow(),
+            "unauthenticated inbound must not trigger dial_cancel on in-flight outbound dial"
+        );
+        assert!(ch.dial_in_flight, "outbound dial must remain in flight");
+        assert!(
+            ch.pending_queue.is_some(),
+            "outbound pending_queue must not be stolen"
+        );
+        // Different IP spoofing preface is rejected with PermissionDenied.
+        let spoofed_ip = SocketAddr::from(([10, 0, 0, 9], peer_address.port()));
+        assert_eq!(
+            ch.allows_inbound_attach(spoofed_ip, peer_address)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // Exact simultaneous-open peer tuple is permitted to take over.
+        assert!(ch.allows_inbound_attach(peer_address, peer_address).is_ok());
+    }
+
+    #[tokio::test]
+    async fn bound_socket_addr_for_family_selects_matching_family_listener() {
+        let traffic = Arc::new(Traffic::default());
+        let transport = TcpTransport::new(Ipv4Addr::LOCALHOST, traffic);
+        let _endpoint = transport.bind().unwrap();
+        assert!(transport.bound_socket_addr_for_family(false).is_some());
+        assert!(transport.bound_socket_addr_for_family(true).is_none());
     }
 
     #[test]
@@ -3070,5 +3316,100 @@ mod tests {
         assert!(!is_transient_accept_error(&io::Error::from(
             io::ErrorKind::InvalidInput
         )));
+    }
+
+    #[test]
+    fn outbound_packets_never_associate_channel_until_authoritative_path_associated() {
+        let (incoming_tx, _incoming_rx) = tokio::sync::mpsc::channel(8);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let local = SocketAddr::from(([127, 0, 0, 1], 4000));
+        let peer = SocketAddr::from(([127, 0, 0, 1], 4001));
+        let shared = Arc::new(Shared {
+            locals: vec![local],
+            network_changed: Arc::new(tokio::sync::Notify::new()),
+            channels: Mutex::new(HashMap::new()),
+            pending_paths: Mutex::new(PendingPaths::default()),
+            incoming: incoming_tx,
+            inbound_limit: Arc::new(tokio::sync::Semaphore::new(MAX_CIRCUITS)),
+            shutdown: shutdown_tx,
+            traffic: Arc::new(Traffic::default()),
+            punching: false,
+            reuse_local_port: false,
+            observations: Arc::new(TcpObservations::default()),
+        });
+        let (sender_tx, _sender_rx) = mpsc::channel(OUTBOUND_QUEUE_DEPTH);
+        let ch = channel(sender_tx, _sender_rx);
+        ch.lock().unwrap().active = true;
+        shared.channels.lock().unwrap().insert(peer, ch.clone());
+
+        let tcp_sender = TcpSender(shared.clone());
+        let custom = CustomAddr::from_parts(TRANSPORT_ID, &encode(peer));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Sending Stateless Resets or 1-RTT short headers (e.g. pre-handshake
+        // CONNECTION_CLOSE / 0.5-RTT packets) must NEVER mark an inbound channel
+        // associated via packet-header heuristics.
+        for byte in [0xC0u8, 0xE0, 0x40, 0x41, 0x42] {
+            let mut payload = vec![byte; 48];
+            payload[1..9].copy_from_slice(&[0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80]);
+            let transmit = Transmit::new(&payload, None);
+            assert!(matches!(
+                tcp_sender.poll_send(&mut cx, &custom, None, &transmit),
+                Poll::Ready(Ok(()))
+            ));
+            assert!(
+                !ch.lock().unwrap().is_associated(),
+                "outbound packet (first byte {byte:#x}) must not associate inbound circuit"
+            );
+        }
+
+        // A path_associated signal for a different transport ID must be ignored.
+        let other_transport = CustomAddr::from_parts(TRANSPORT_ID + 1, custom.data());
+        tcp_sender.path_associated(&other_transport);
+        assert!(!ch.lock().unwrap().is_associated());
+
+        // Only the authoritative CustomSender::path_associated callback from iroh's
+        // established connection/path layer associates the active circuit.
+        tcp_sender.path_associated(&custom);
+        assert!(ch.lock().unwrap().is_associated());
+
+        // Paired path_abandoned closes and removes the circuit.
+        tcp_sender.path_abandoned(&custom);
+        assert!(!shared.channels.lock().unwrap().contains_key(&peer));
+        assert!(*ch.lock().unwrap().cancel.borrow());
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_inbound_cannot_squat_third_party_channel_via_preface() {
+        let traffic = Arc::new(Traffic::default());
+        let transport = TcpTransport::new(Ipv4Addr::LOCALHOST, traffic).with_punching();
+        let _endpoint = transport.bind().unwrap();
+
+        // Rogue client connects from a local ephemeral socket and claims an arbitrary
+        // third-party address in the untrusted TCP preface.
+        let spoofed_remote = SocketAddr::from(([198, 51, 100, 77], 4433));
+        let mut rogue = TcpStream::connect(transport.bound_addr().unwrap())
+            .await
+            .unwrap();
+        let rogue_socket_addr = rogue.local_addr().unwrap();
+        let mut preface = [0; 6];
+        rogue.read_exact(&mut preface).await.unwrap();
+        rogue.write_all(&encode(spoofed_remote)).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && transport.active_circuits() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(transport.active_circuits(), 1);
+        assert!(
+            !transport.has_circuit(spoofed_remote),
+            "untrusted preface must not register or squat a channel under third-party remote"
+        );
+        assert!(
+            transport.has_circuit(rogue_socket_addr),
+            "new unauthenticated inbound circuit must be keyed by its real socket_peer"
+        );
+        drop(rogue);
     }
 }

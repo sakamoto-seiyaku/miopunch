@@ -130,6 +130,7 @@ struct Route {
     ready: AtomicBool,
     qualified: AtomicBool,
     retired: AtomicBool,
+    tx_send_lock: Mutex<()>,
     tx: Arc<DatagramQueue>,
     rx: Arc<DatagramQueue>,
     sent_packets: AtomicU64,
@@ -407,6 +408,7 @@ impl RtcTransport {
             ready: AtomicBool::new(false),
             qualified: AtomicBool::new(false),
             retired: AtomicBool::new(false),
+            tx_send_lock: Mutex::new(()),
             tx: Arc::new(DatagramQueue::new(QUEUE_BYTES, MAX_DATAGRAM)),
             rx: Arc::new(DatagramQueue::new(QUEUE_BYTES, MAX_DATAGRAM)),
             sent_packets: AtomicU64::new(0),
@@ -1342,23 +1344,28 @@ impl CustomSender for RtcTransport {
                 "RTC bridge rejects GSO",
             )));
         }
-        match route.tx.poll_capacity(cx, transmit.contents.len()) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => Poll::Ready(Err(io::Error::other(error))),
-            Poll::Ready(Ok(())) => {
-                let result = route
-                    .tx
-                    .try_push(transmit.contents.to_vec())
-                    .map_err(io::Error::other);
-                if result.is_ok() {
-                    route.sent_packets.fetch_add(1, Ordering::Relaxed);
-                    route
-                        .sent_bytes
-                        .fetch_add(transmit.contents.len() as u64, Ordering::Relaxed);
-                }
-                Poll::Ready(result)
-            }
+        let result = poll_enqueue_tx(&route.tx_send_lock, &route.tx, cx, transmit.contents);
+        if let Poll::Ready(Ok(())) = &result {
+            route.sent_packets.fetch_add(1, Ordering::Relaxed);
+            route
+                .sent_bytes
+                .fetch_add(transmit.contents.len() as u64, Ordering::Relaxed);
         }
+        result
+    }
+}
+
+fn poll_enqueue_tx(
+    lock: &Mutex<()>,
+    queue: &DatagramQueue,
+    cx: &mut Context<'_>,
+    bytes: &[u8],
+) -> Poll<io::Result<()>> {
+    let _guard = lock.lock().unwrap();
+    match queue.poll_capacity(cx, bytes.len()) {
+        Poll::Pending => Poll::Pending,
+        Poll::Ready(Err(error)) => Poll::Ready(Err(io::Error::other(error))),
+        Poll::Ready(Ok(())) => Poll::Ready(queue.try_push(bytes.to_vec()).map_err(io::Error::other)),
     }
 }
 impl CustomEndpointShutdown for RtcTransport {
@@ -1392,5 +1399,52 @@ mod tests {
         assert!(futures_util::poll!(second.as_mut()).is_ready());
         let mut later = Box::pin(retirement.cancelled());
         assert!(futures_util::poll!(later.as_mut()).is_ready());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn concurrent_tx_capacity_check_and_enqueue_never_race_to_full() {
+        let queue = Arc::new(DatagramQueue::new(64, 64));
+        queue.open();
+        let lock = Arc::new(Mutex::new(()));
+        let done = Arc::new(AtomicBool::new(false));
+        let payload = [0xABu8; 32];
+
+        std::thread::scope(|scope| {
+            let consumer_queue = queue.clone();
+            let consumer_done = done.clone();
+            let consumer = scope.spawn(move || {
+                while !consumer_done.load(Ordering::Acquire) {
+                    while matches!(consumer_queue.try_pop(), Ok(Some(_))) {}
+                    std::thread::yield_now();
+                }
+            });
+
+            let mut senders = Vec::new();
+            for _ in 0..4 {
+                let queue = queue.clone();
+                let lock = lock.clone();
+                senders.push(scope.spawn(move || {
+                    let waker = futures_util::task::noop_waker();
+                    let mut cx = Context::from_waker(&waker);
+                    let mut pushed = 0usize;
+                    while pushed < 200 {
+                        match poll_enqueue_tx(&lock, &queue, &mut cx, &payload) {
+                            Poll::Ready(Ok(())) => pushed += 1,
+                            Poll::Pending => std::thread::yield_now(),
+                            Poll::Ready(Err(error)) => {
+                                panic!("concurrent tx enqueue raced into error: {error}")
+                            }
+                        }
+                    }
+                }));
+            }
+
+            for sender in senders {
+                sender.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+            consumer.join().unwrap();
+        });
     }
 }

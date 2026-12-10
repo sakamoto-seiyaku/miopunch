@@ -83,8 +83,15 @@ impl Root {
     }
 }
 
+struct TreeSourceEntry {
+    entry: TreeEntry,
+    identity: FileIdentity,
+    version: Option<fs::FileVersion>,
+}
+
 pub(super) struct TreeSource {
-    entries: Vec<(TreeEntry, Option<NativeSource>)>,
+    root: StdFile,
+    entries: Vec<TreeSourceEntry>,
     size: u64,
 }
 impl TreeSource {
@@ -94,22 +101,36 @@ impl TreeSource {
         cancelled: &AtomicBool,
     ) -> io::Result<Self> {
         let mut tree = Self {
+            root,
             entries: Vec::new(),
             size: 0,
         };
-        let mut dirs = VecDeque::from([(0, root, display.to_owned())]);
-        while let Some((parent, dir, path)) = dirs.pop_front() {
+        // Hold only the pinned root handle while enumerating in deterministic
+        // BFS order; reopen directories and files on demand so large trees
+        // never exhaust per-process descriptor/handle limits.
+        let mut dirs = VecDeque::from([(0u64, 0u16, display.to_owned())]);
+        while let Some((parent, depth, path)) = dirs.pop_front() {
             if cancelled.load(Ordering::Relaxed) {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "file selection cancelled",
                 ));
             }
+            let dir = tree.open_directory(parent)?;
             for name in fs::names(&dir)? {
                 if cancelled.load(Ordering::Relaxed) {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "file selection cancelled",
+                    ));
+                }
+                if tree.entries.len() as u64 >= file_transfer::MAX_TREE_ENTRIES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "directory exceeds maximum {} entries",
+                            file_transfer::MAX_TREE_ENTRIES
+                        ),
                     ));
                 }
                 let display = path.join(&name);
@@ -118,9 +139,20 @@ impl TreeSource {
                 let meta = file.metadata()?;
                 fs::check_object(&meta)
                     .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", display.display())))?;
+                let identity = file_identity(&file)?;
                 let id = tree.entries.len() as u64 + 1;
-                let (kind, source) = if meta.is_dir() {
-                    dirs.push_back((id, file, display));
+                let (kind, version) = if meta.is_dir() {
+                    if depth >= file_transfer::MAX_TREE_DEPTH {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "{}: directory exceeds maximum depth {}",
+                                display.display(),
+                                file_transfer::MAX_TREE_DEPTH
+                            ),
+                        ));
+                    }
+                    dirs.push_back((id, depth + 1, display));
                     (TreeKind::Directory, None)
                 } else {
                     let size = meta.len();
@@ -128,27 +160,82 @@ impl TreeSource {
                         .size
                         .checked_add(size)
                         .ok_or_else(|| io::Error::other("directory size overflow"))?;
+                    let version = fs::FileVersion::from_handle(&file, &meta)?;
                     (
                         TreeKind::File {
                             size,
                             sha256: String::new(),
                         },
-                        Some(NativeSource::new(File::from_std(file), size)),
+                        Some(version),
                     )
                 };
-                tree.entries.push((
-                    TreeEntry {
+                drop(file);
+                tree.entries.push(TreeSourceEntry {
+                    entry: TreeEntry {
                         id,
                         parent,
                         name,
                         kind,
                     },
-                    source,
-                ));
+                    identity,
+                    version,
+                });
             }
         }
         Ok(tree)
     }
+
+    fn open_directory(&self, mut id: u64) -> io::Result<StdFile> {
+        let mut chain = Vec::new();
+        while id != 0 {
+            let item = self
+                .entries
+                .get(usize::try_from(id - 1).map_err(|_| io::Error::other("invalid entry id"))?)
+                .filter(|item| matches!(item.entry.kind, TreeKind::Directory))
+                .ok_or_else(|| io::Error::other("invalid directory ancestor"))?;
+            chain.push(item);
+            id = item.entry.parent;
+        }
+        let mut dir = self.root.try_clone()?;
+        for item in chain.into_iter().rev() {
+            let child = fs::open_child(&dir, &item.entry.name)?;
+            let meta = child.metadata()?;
+            fs::check_object(&meta)?;
+            if !meta.is_dir() || file_identity(&child)? != item.identity {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "source directory changed during transfer",
+                ));
+            }
+            dir = child;
+        }
+        Ok(dir)
+    }
+
+    fn open_file(&self, index: usize) -> Result<NativeSource, FileError> {
+        let item = self.entries.get(index).ok_or(FileError::SourceFailed)?;
+        let expected_version = item.version.ok_or(FileError::SourceFailed)?;
+        let TreeKind::File { size, .. } = item.entry.kind else {
+            return Err(FileError::SourceFailed);
+        };
+        let parent = self
+            .open_directory(item.entry.parent)
+            .map_err(|_| FileError::SourceFailed)?;
+        let file = fs::open_child(&parent, &item.entry.name)
+            .map_err(|_| FileError::SourceFailed)?;
+        let meta = file.metadata().map_err(|_| FileError::SourceFailed)?;
+        fs::check_object(&meta).map_err(|_| FileError::SourceFailed)?;
+        if meta.is_dir() {
+            return Err(FileError::SourceFailed);
+        }
+        let actual_version = fs::FileVersion::from_handle(&file, &meta)
+            .map_err(|_| FileError::SourceFailed)?;
+        if actual_version != expected_version || meta.len() != size {
+            return Err(FileError::SourceFailed);
+        }
+        Ok(NativeSource::new(File::from_std(file), size))
+    }
+
     pub fn count(&self) -> u64 {
         self.entries.len() as u64
     }
@@ -162,10 +249,10 @@ impl TreeSource {
         Some(
             self.entries
                 .iter()
-                .map(|(entry, _)| DragEntry {
-                    parent: entry.parent as usize,
-                    name: entry.name.clone(),
-                    size: match entry.kind {
+                .map(|item| DragEntry {
+                    parent: item.entry.parent as usize,
+                    name: item.entry.name.clone(),
+                    size: match item.entry.kind {
                         TreeKind::Directory => None,
                         TreeKind::File { size, .. } => Some(size),
                     },
@@ -176,11 +263,15 @@ impl TreeSource {
 
     pub async fn prepare(&mut self) -> Result<String, FileError> {
         let mut digest = Sha256::new();
-        for (entry, source) in &mut self.entries {
-            if let (TreeKind::File { size, sha256 }, Some(source)) = (&mut entry.kind, source) {
-                *sha256 = file_transfer::source_digest(source, *size).await?;
+        for index in 0..self.entries.len() {
+            if let TreeKind::File { size, .. } = self.entries[index].entry.kind {
+                let mut source = self.open_file(index)?;
+                let hash = file_transfer::source_digest(&mut source, size).await?;
+                if let TreeKind::File { sha256, .. } = &mut self.entries[index].entry.kind {
+                    *sha256 = hash;
+                }
             }
-            file_transfer::update_tree_digest(&mut digest, entry);
+            file_transfer::update_tree_digest(&mut digest, &self.entries[index].entry);
         }
         Ok(hex::encode(digest.finalize()))
     }
@@ -206,13 +297,18 @@ impl TreeSource {
             };
         let prefix: u64 = self.entries[..(next - 1) as usize]
             .iter()
-            .filter_map(|(_, file)| file.as_ref().map(|f| f.size))
+            .filter_map(|item| match item.entry.kind {
+                TreeKind::File { size, .. } => Some(size),
+                TreeKind::Directory => None,
+            })
             .sum();
         let current_size = self
             .entries
             .get((next - 1) as usize)
-            .and_then(|(_, file)| file.as_ref())
-            .map_or(0, |file| file.size);
+            .map_or(0, |item| match item.entry.kind {
+                TreeKind::File { size, .. } => size,
+                TreeKind::Directory => 0,
+            });
         if prefix.checked_add(offset) != Some(bytes) || offset > current_size {
             return Err(SendError::Unconfirmed(FileError::InvalidFile));
         }
@@ -224,11 +320,13 @@ impl TreeSource {
             BodyMode::Framed => CHUNK_BYTES,
         };
         let send = async {
-            for (entry, source) in &mut self.entries[(next - 1) as usize..] {
+            for index in (next - 1) as usize..self.entries.len() {
+                let entry = &self.entries[index].entry;
                 writer.write_control(entry).await.map_err(SendError::wire)?;
-                if let Some(source) = source {
-                    while offset < source.size {
-                        let length = (source.size - offset).min(chunk_limit as u64) as usize;
+                if let TreeKind::File { size, .. } = entry.kind {
+                    let mut source = self.open_file(index)?;
+                    while offset < size {
+                        let length = (size - offset).min(chunk_limit as u64) as usize;
                         let block = source.read_at(offset, length).await?;
                         writer
                             .write_body_chunk(block)
@@ -310,6 +408,7 @@ impl Staging {
 pub(super) struct TreeSink {
     staging: Option<Staging>,
     destination: PathBuf,
+    max_name: usize,
     entries: Vec<CreatedEntry>,
     current: Option<File>,
     current_cursor: Option<u64>,
@@ -329,6 +428,10 @@ impl TreeSink {
     pub fn new(directory: &Path, name: &str) -> Result<Self, FileError> {
         fs::component(name).map_err(|_| FileError::InvalidFile)?;
         let parent = fs::open_root(directory, true).map_err(storage_error)?;
+        let max_name = super::native_name_limit(&parent).map_err(storage_error)?;
+        if super::NATIVE_NAME_UNITS.len(name) > max_name {
+            return Err(FileError::InvalidFile);
+        }
         let temp = format!(".miopunch-{:032x}.partial", rand::random::<u128>());
         let root = fs::create_dir(&parent, &temp).map_err(storage_error)?;
         Ok(Self {
@@ -338,6 +441,7 @@ impl TreeSink {
                 name: temp,
             }),
             destination: directory.join(name),
+            max_name,
             entries: Vec::new(),
             current: None,
             current_cursor: None,
@@ -362,6 +466,7 @@ impl TreeSink {
         let directory = path.parent().ok_or(FileError::SaveFailed)?;
         let name = path.file_name().and_then(|name| name.to_str()).ok_or(FileError::SaveFailed)?;
         let parent = fs::open_root(directory, true).map_err(|_| FileError::UnknownTask)?;
+        let max_name = super::native_name_limit(&parent).map_err(storage_error)?;
         let root = fs::open_staging(&parent, name).map_err(|_| FileError::UnknownTask)?;
         if file_identity(&root).map_err(storage_error)? != identity {
             return Err(FileError::UnknownTask);
@@ -369,6 +474,7 @@ impl TreeSink {
         let mut sink = Self {
             staging: Some(Staging { parent, root, name: name.into() }),
             destination: directory.join(&checkpoint.identity.offer.name),
+            max_name,
             entries: Vec::new(), current: None, current_cursor: None, saved: false, retained: true,
             pending: if checkpoint.current_offset.is_none() { manifest.read(checkpoint.next_entry)? } else { None },
             manifest: Some(manifest),
@@ -440,6 +546,7 @@ impl TreeSink {
         let mut sink = Self {
             staging: Some(Staging { parent, root, name: name.into() }),
             destination: directory.join(&checkpoint.identity.offer.name),
+            max_name: 0,
             entries: Vec::new(), current: None, current_cursor: None, saved: false, retained: true, manifest: None, pending: None,
         };
         // Include the entry recorded before a crash between creation and checkpoint.
@@ -575,32 +682,65 @@ impl TreeSink {
         Ok(())
     }
 
-    pub fn publish(&mut self, before: impl FnOnce(&Path) -> Result<(), FileError>) -> Result<String, FileError> {
-        let name = self.destination.file_name().and_then(|n| n.to_str()).ok_or(FileError::InvalidFile)?;
+    pub fn publish(&mut self, mut before: impl FnMut(&Path) -> Result<(), FileError>) -> Result<String, FileError> {
+        let original = self
+            .destination
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(FileError::InvalidFile)?
+            .to_owned();
+        let parent_dir = self
+            .destination
+            .parent()
+            .ok_or(FileError::SaveFailed)?
+            .to_owned();
         let stage = self.staging.as_ref().ok_or(FileError::SaveFailed)?;
         stage.check_name(&stage.name).map_err(|_| FileError::SaveFailed)?;
-        before(&self.destination)?;
-        fs::publish(&stage.parent, &stage.root, &stage.name, name).map_err(|error| {
-            // Some Windows filesystems report AccessDenied for a directory collision.
-            if error.kind() == io::ErrorKind::PermissionDenied && fs::open_child(&stage.parent, name).is_ok() {
-                FileError::NameConflict
-            } else {
-                storage_error(error)
+        let mut published = None;
+        for candidate in file_transfer::saved_names(&original, self.max_name, super::NATIVE_NAME_UNITS) {
+            fs::component(&candidate).map_err(|_| FileError::InvalidFile)?;
+            let destination = parent_dir.join(&candidate);
+            match std::fs::symlink_metadata(&destination) {
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+                Err(error) => return Err(storage_error(error)),
             }
-        })?;
-        #[cfg(feature = "nat-lab-test-hooks")]
-        journal::commit_fence("published", name);
-        stage.check_name(name).map_err(|_| FileError::SaveFailed)?;
+            before(&destination)?;
+            match fs::publish(&stage.parent, &stage.root, &stage.name, &candidate) {
+                Ok(()) => {
+                    #[cfg(feature = "nat-lab-test-hooks")]
+                    journal::commit_fence("published", &candidate);
+                    published = Some((candidate, destination));
+                    break;
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::AlreadyExists
+                        || (error.kind() == io::ErrorKind::PermissionDenied
+                            && (fs::open_child(&stage.parent, &candidate).is_ok()
+                                || std::fs::symlink_metadata(&destination).is_ok())) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(storage_error(error)),
+            }
+        }
+        let (name, destination) = published.ok_or(FileError::SaveFailed)?;
+        stage.check_name(&name).map_err(|_| FileError::SaveFailed)?;
         #[cfg(not(windows))]
         stage.parent.sync_all().map_err(storage_error)?;
+        self.destination = destination;
         self.staging = None;
         self.entries = Vec::new();
         self.saved = true;
-        Ok(name.to_owned())
+        Ok(name)
     }
 }
 impl FileSink for TreeSink {
     fn begin_entry(&mut self, entry: &TreeEntry) -> Result<(), FileError> {
+        fs::component(&entry.name).map_err(|_| FileError::InvalidFile)?;
+        if super::NATIVE_NAME_UNITS.len(&entry.name) > self.max_name {
+            return Err(FileError::InvalidFile);
+        }
         let parent = self.directory(entry.parent)?;
         let directory = matches!(entry.kind, TreeKind::Directory);
         let pending = self.pending.take();
@@ -611,33 +751,37 @@ impl FileSink for TreeSink {
         } else if let Some(manifest) = &self.manifest {
             manifest.write(entry, None)?;
         }
-        let reopen = |expected: Option<FileIdentity>| -> Result<StdFile, FileError> {
-            let file = if directory { fs::open_staging(&parent, &entry.name) } else { fs::open_partial(&parent, &entry.name) }
-                .map_err(|_| FileError::UnknownTask)?;
-            if let Some(expected) = expected {
-                if file_identity(&file).map_err(storage_error)? != expected {
-                    return Err(FileError::UnknownTask);
-                }
-            } else if directory {
-                if !fs::names(&file).map_err(storage_error)?.is_empty() {
-                    return Err(FileError::UnknownTask);
-                }
+        let opened = if let Some(expected) = pending.as_ref().and_then(|pending| pending.identity) {
+            let file = if directory {
+                fs::open_staging(&parent, &entry.name)
             } else {
-                let metadata = file.metadata().map_err(storage_error)?;
-                if !metadata.is_file() || metadata.len() != 0 {
-                    return Err(FileError::UnknownTask);
-                }
+                fs::open_partial(&parent, &entry.name)
             }
-            Ok(file)
-        };
-        let opened = if let Some(identity) = pending.as_ref().and_then(|pending| pending.identity) {
-            reopen(Some(identity))?
+            .map_err(|_| FileError::UnknownTask)?;
+            if file_identity(&file).map_err(storage_error)? != expected {
+                return Err(FileError::UnknownTask);
+            }
+            file
         } else {
-            let created = if directory { fs::create_dir(&parent, &entry.name) } else { fs::create_file(&parent, &entry.name) };
+            let created = if directory {
+                fs::create_dir(&parent, &entry.name)
+            } else {
+                fs::create_file(&parent, &entry.name)
+            };
             match created {
                 Ok(file) => file,
-                Err(error) if pending.is_some() && (error.kind() == io::ErrorKind::AlreadyExists
-                    || error.kind() == io::ErrorKind::PermissionDenied && fs::open_child(&parent, &entry.name).is_ok()) => reopen(None)?,
+                Err(error)
+                    if pending.is_some()
+                        && (error.kind() == io::ErrorKind::AlreadyExists
+                            || (error.kind() == io::ErrorKind::PermissionDenied
+                                && fs::open_child(&parent, &entry.name).is_ok())) =>
+                {
+                    // Per `docs/specs/services/files.md`, filename and zero length
+                    // never prove ownership: refuse to adopt an unidentified object
+                    // and leave it intact on disk.
+                    self.pending = pending;
+                    return Err(FileError::SaveFailed);
+                }
                 Err(error) => return Err(storage_error(error)),
             }
         };
@@ -771,16 +915,44 @@ mod tests {
         sink.finish_entry().await.unwrap();
         assert!(!dest.path().join("项目").exists());
         assert_eq!(sink.save().await.unwrap(), "项目");
+        assert_eq!(sink.local_path(), Some(dest.path().join("项目").as_path()));
         assert_eq!(
             std::fs::read(dest.path().join("项目/资料.txt")).unwrap(),
             b"123"
         );
         assert!(dest.path().join("项目/空目录").is_dir());
 
-        let mut conflict = stage("项目");
-        assert_eq!(conflict.save().await, Err(FileError::NameConflict));
-        conflict.discard().await.unwrap();
-        drop(conflict);
+        let mut second = stage("项目");
+        entry.id = 1;
+        entry.name = "副本.txt".into();
+        entry.kind = TreeKind::File {
+            size: 3,
+            sha256: String::new(),
+        };
+        second.begin_entry(&entry).unwrap();
+        second.write(0, b"456".to_vec()).await.unwrap();
+        second.finish_entry().await.unwrap();
+        assert_eq!(second.save().await.unwrap(), "项目 (2)");
+        assert_eq!(
+            second.local_path(),
+            Some(dest.path().join("项目 (2)").as_path())
+        );
+        assert_eq!(
+            std::fs::read(dest.path().join("项目/资料.txt")).unwrap(),
+            b"123"
+        );
+        assert_eq!(
+            std::fs::read(dest.path().join("项目 (2)/副本.txt")).unwrap(),
+            b"456"
+        );
+
+        let mut third = stage("项目");
+        assert_eq!(third.save().await.unwrap(), "项目 (3)");
+        assert_eq!(
+            third.local_path(),
+            Some(dest.path().join("项目 (3)").as_path())
+        );
+
         let mut cancelled = stage("取消");
         entry.id = 1;
         entry.name = "未完成".into();
@@ -788,7 +960,22 @@ mod tests {
         cancelled.write(0, vec![1]).await.unwrap();
         cancelled.discard().await.unwrap();
         drop(cancelled);
-        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 3);
+
+        // Invalid or oversized directory names fail before creating any staging directory.
+        assert_eq!(
+            TreeSink::new(dest.path(), "../escape").err(),
+            Some(FileError::InvalidFile)
+        );
+        assert_eq!(
+            TreeSink::new(dest.path(), "a/b").err(),
+            Some(FileError::InvalidFile)
+        );
+        assert_eq!(
+            TreeSink::new(dest.path(), &"x".repeat(file_transfer::MAX_BASENAME + 1)).err(),
+            Some(FileError::InvalidFile)
+        );
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 3);
     }
 
     #[test]
@@ -913,5 +1100,161 @@ mod tests {
             );
             assert!(!path.0.exists(), "owned empty staging tree must be removed");
         }
+    }
+
+    #[tokio::test]
+    async fn reopen_begin_entry_refuses_to_adopt_unidentified_foreign_empty_entries() {
+        let dest = tempdir().unwrap();
+        let journal_dir = tempdir().unwrap();
+        let journal = journal::Journal::open(journal_dir.path()).unwrap();
+
+        let make_checkpoint = |task_id: &str| ReceiveCheckpoint {
+            identity: file_transfer::TaskIdentity {
+                offer: FileOffer {
+                    selected_destination: false,
+                    tree_entries: Some(1),
+                    id: task_id.into(),
+                    name: "folder".into(),
+                    size: 0,
+                    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                        .into(),
+                },
+                peer: "peer".into(),
+                guest_grant: None,
+                attempts: 1,
+            },
+            offset: 0,
+            prefix: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            next_entry: 1,
+            current_offset: None,
+        };
+
+        // Foreign zero-byte file and foreign empty dir with manifest identity == None
+        // must never be adopted by begin_entry during recovery.
+        for (task_id, kind) in [
+            ("4123456789abcdef0123456789abcdef", TreeKind::Directory),
+            (
+                "5123456789abcdef0123456789abcdef",
+                TreeKind::File {
+                    size: 4,
+                    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                        .into(),
+                },
+            ),
+        ] {
+            let mut sink = TreeSink::new(dest.path(), "folder").unwrap();
+            sink.retain();
+            let journal::Location::Tree { path, identity } = sink.location().unwrap() else {
+                panic!("expected tree location");
+            };
+            let entry = TreeEntry {
+                id: 1,
+                parent: 0,
+                name: "foreign_zero".into(),
+                kind: kind.clone(),
+            };
+            journal.tree(task_id).write(&entry, None).unwrap();
+            let child = path.0.join("foreign_zero");
+            match kind {
+                TreeKind::Directory => std::fs::create_dir(&child).unwrap(),
+                TreeKind::File { .. } => std::fs::write(&child, b"").unwrap(),
+            }
+            drop(sink);
+
+            let checkpoint = make_checkpoint(task_id);
+            let (mut reopened, _, _) =
+                TreeSink::reopen(path.0.clone(), identity, journal.tree(task_id), &checkpoint)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                reopened.begin_entry(&entry),
+                Err(FileError::SaveFailed),
+                "begin_entry must refuse to adopt unidentified empty object"
+            );
+            assert_eq!(
+                journal.tree(task_id).read(1).unwrap().unwrap().identity,
+                None,
+                "manifest must not record foreign object identity"
+            );
+            assert!(child.exists(), "foreign empty object must remain intact");
+        }
+
+        // Pending manifest entry with identity == None when path does not exist on disk
+        // succeeds via exclusive creation.
+        {
+            let task_id = "6123456789abcdef0123456789abcdef";
+            let mut sink = TreeSink::new(dest.path(), "folder").unwrap();
+            sink.retain();
+            let journal::Location::Tree { path, identity } = sink.location().unwrap() else {
+                panic!("expected tree location");
+            };
+            let entry = TreeEntry {
+                id: 1,
+                parent: 0,
+                name: "fresh_child.txt".into(),
+                kind: TreeKind::File {
+                    size: 3,
+                    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                        .into(),
+                },
+            };
+            journal.tree(task_id).write(&entry, None).unwrap();
+            drop(sink);
+
+            let checkpoint = make_checkpoint(task_id);
+            let (mut reopened, _, _) =
+                TreeSink::reopen(path.0.clone(), identity, journal.tree(task_id), &checkpoint)
+                    .await
+                    .unwrap();
+            reopened.begin_entry(&entry).unwrap();
+            assert!(
+                journal
+                    .tree(task_id)
+                    .read(1)
+                    .unwrap()
+                    .unwrap()
+                    .identity
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tree_source_enforces_depth_limit_and_verifies_file_version_on_demand() {
+        let tmp = tempdir().unwrap();
+
+        // 1. Directory deeper than MAX_TREE_DEPTH (128) is rejected during scan.
+        let deep_root = tmp.path().join("too_deep");
+        std::fs::create_dir(&deep_root).unwrap();
+        let mut parent = fs::open_root(&deep_root, true).unwrap();
+        for level in 0..=file_transfer::MAX_TREE_DEPTH {
+            parent = fs::create_dir(&parent, &format!("d{level}")).unwrap();
+        }
+        drop(parent);
+        let selected = Root::select(deep_root).unwrap();
+        assert!(
+            selected.source.is_err(),
+            "tree deeper than MAX_TREE_DEPTH must be rejected during scan"
+        );
+
+        // 2. Files are opened on demand during prepare() and changes are detected via FileVersion.
+        let normal_root = tmp.path().join("normal");
+        std::fs::create_dir_all(normal_root.join("sub")).unwrap();
+        let file_a = normal_root.join("sub/a.txt");
+        let file_b = normal_root.join("b.txt");
+        std::fs::write(&file_a, b"alpha").unwrap();
+        std::fs::write(&file_b, b"beta").unwrap();
+
+        let selected = Root::select(normal_root).unwrap();
+        let Outgoing::Directory(mut tree) = selected.source.unwrap() else {
+            panic!("expected directory source");
+        };
+        assert_eq!(tree.count(), 3);
+        let digest = tree.prepare().await.unwrap();
+        assert_eq!(digest.len(), 64);
+
+        // Modifying a file after scan must cause on-demand open to fail with SourceFailed.
+        std::fs::write(&file_a, b"alpha-modified").unwrap();
+        assert_eq!(tree.prepare().await, Err(FileError::SourceFailed));
     }
 }

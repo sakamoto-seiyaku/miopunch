@@ -833,3 +833,167 @@ fn prepared_preview_and_publication_preserve_unconsumed_heads() {
         assert_eq!(published.len(), index as usize + 2);
     }
 }
+
+#[test]
+fn two_sequential_concurrent_bubbles_preserve_historical_authorization_validity() {
+    let root = SigningKey::generate();
+    let admin1 = SigningKey::generate();
+    let admin2 = SigningKey::generate();
+    let alice = SigningKey::generate();
+    let bob = SigningKey::generate();
+    let charlie = SigningKey::generate();
+    let dave = SigningKey::generate();
+
+    let (anchor, create) = genesis(&root, &admin1);
+    let mut auth = ManagementAuth::new(anchor);
+    let create_id = auth.accept(&create).unwrap();
+
+    let alice_grant = auth
+        .accept(&signed(
+            &admin1,
+            anchor.root,
+            GroupAction::Add {
+                member: individual(&alice),
+                access: Access::read(),
+            },
+            vec![create_id],
+            2,
+        ))
+        .unwrap();
+    let admin2_grant = auth
+        .accept(&signed(
+            &root,
+            anchor.root,
+            GroupAction::Add {
+                member: individual(&admin2),
+                access: Access::manage(),
+            },
+            vec![alice_grant],
+            3,
+        ))
+        .unwrap();
+
+    // Bubble 1: root demotes admin1 concurrently with admin1 removing alice and adding bob.
+    let demote1_id = auth
+        .accept(&signed(
+            &root,
+            anchor.root,
+            GroupAction::Demote {
+                member: individual(&admin1),
+                access: Access::read(),
+            },
+            vec![admin2_grant],
+            4,
+        ))
+        .unwrap();
+    let filtered_remove_alice_id = auth
+        .accept(&signed(
+            &admin1,
+            anchor.root,
+            GroupAction::Remove {
+                member: individual(&alice),
+            },
+            vec![admin2_grant],
+            5,
+        ))
+        .unwrap();
+    let filtered_add_bob_id = auth
+        .accept(&signed(
+            &admin1,
+            anchor.root,
+            GroupAction::Add {
+                member: individual(&bob),
+                access: Access::read(),
+            },
+            vec![admin2_grant],
+            6,
+        ))
+        .unwrap();
+
+    // Bridge: root validly admits bob after Bubble 1.
+    let valid_bob_grant = auth
+        .accept(&signed(
+            &root,
+            anchor.root,
+            GroupAction::Add {
+                member: individual(&bob),
+                access: Access::read(),
+            },
+            vec![demote1_id, filtered_remove_alice_id, filtered_add_bob_id],
+            7,
+        ))
+        .unwrap();
+
+    // Bubble 2: root demotes admin2 concurrently with admin2 adding charlie.
+    let demote2_id = auth
+        .accept(&signed(
+            &root,
+            anchor.root,
+            GroupAction::Demote {
+                member: individual(&admin2),
+                access: Access::read(),
+            },
+            vec![valid_bob_grant],
+            8,
+        ))
+        .unwrap();
+    let filtered_add_charlie_id = auth
+        .accept(&signed(
+            &admin2,
+            anchor.root,
+            GroupAction::Add {
+                member: individual(&charlie),
+                access: Access::read(),
+            },
+            vec![valid_bob_grant],
+            9,
+        ))
+        .unwrap();
+
+    let assert_consistent = |view: &ManagementAuth, charlie_valid_grant: Option<Hash>| {
+        assert!(view.filtered_operation(filtered_remove_alice_id));
+        assert!(view.filtered_operation(filtered_add_bob_id));
+        assert!(view.filtered_operation(filtered_add_charlie_id));
+        assert!(view.membership_authorization_valid(alice_grant, alice.verifying_key()));
+        assert!(!view.membership_authorization_valid(filtered_add_bob_id, bob.verifying_key()));
+        assert!(view.membership_authorization_valid(valid_bob_grant, bob.verifying_key()));
+        assert!(
+            !view.membership_authorization_valid(filtered_add_charlie_id, charlie.verifying_key())
+        );
+        if let Some(grant) = charlie_valid_grant {
+            assert!(view.membership_authorization_valid(grant, charlie.verifying_key()));
+        }
+    };
+
+    assert_consistent(&auth, None);
+
+    // Bubble 3: concurrent non-removal adds (empty filter) must also preserve prior filters.
+    let _dave_grant = auth
+        .accept(&signed(
+            &root,
+            anchor.root,
+            GroupAction::Add {
+                member: individual(&dave),
+                access: Access::read(),
+            },
+            vec![demote2_id, filtered_add_charlie_id],
+            10,
+        ))
+        .unwrap();
+    let valid_charlie_grant = auth
+        .accept(&signed(
+            &root,
+            anchor.root,
+            GroupAction::Add {
+                member: individual(&charlie),
+                access: Access::read(),
+            },
+            vec![demote2_id, filtered_add_charlie_id],
+            11,
+        ))
+        .unwrap();
+
+    assert_consistent(&auth, Some(valid_charlie_grant));
+    let replayed = ManagementAuth::replay(anchor, auth.headers()).unwrap();
+    assert_consistent(&replayed, Some(valid_charlie_grant));
+}

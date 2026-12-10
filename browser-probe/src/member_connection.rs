@@ -163,11 +163,12 @@ impl BrowserMemberConnection {
         )
     }
 
-    /// Cancel only the outstanding explicit path-maintenance operation.
+    /// Cancel any outstanding explicit path-maintenance operations.
     pub fn cancel_path_recovery(&self) {
         if let Some(cancel) = self.repair_cancel.lock().unwrap().as_ref() {
             cancel.cancel();
-        } else if let Some(cancel) = self.improvement_cancel.lock().unwrap().as_ref() {
+        }
+        if let Some(cancel) = self.improvement_cancel.lock().unwrap().as_ref() {
             cancel.cancel();
         }
     }

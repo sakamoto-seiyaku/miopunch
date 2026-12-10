@@ -16,7 +16,7 @@ use iroh::{
 use iroh_base::CustomAddr;
 use n0_watcher::{Direct, Watchable};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -26,13 +26,12 @@ use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_util::sync::{CancellationToken, PollSender};
 
-#[cfg(feature = "member-signaling-test-hooks")]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(
     feature = "miopunch-test-hooks",
     feature = "member-signaling-test-hooks"
 ))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 /// Independently qualified ordinary-member data carrier; never a signaling ID.
 pub use miocube_core::transport_ids::MEMBER_DATA_TRANSPORT_ID as DATA_TRANSPORT_ID;
@@ -237,13 +236,67 @@ struct ForwardLink {
     connection: Connection,
     sender: mpsc::Sender<Packet>,
     expires: Option<tokio::time::Instant>,
+    activated: Arc<AtomicBool>,
+    data_route_released: Arc<AtomicBool>,
 }
 type ForwardLinks = Arc<Mutex<HashMap<Route, Arc<ForwardLink>>>>;
+
+fn release_data_route(
+    data_routes: &Arc<Mutex<DataRouteRegistry>>,
+    route: Route,
+    released: &AtomicBool,
+    retire: bool,
+) {
+    if !released.swap(true, Ordering::AcqRel) {
+        data_routes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .release(route, retire);
+    }
+}
+#[derive(Debug, Default)]
+struct DataRouteRegistry {
+    active: HashSet<Route>,
+    retired: HashSet<Route>,
+    retired_order: VecDeque<Route>,
+}
+
+impl DataRouteRegistry {
+    fn reserve(&mut self, route: Route) -> io::Result<()> {
+        if self.active.contains(&route) || self.retired.contains(&route) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "member data route already active or retired",
+            ));
+        }
+        if self.active.len() >= MAX_LINKS {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "member signaling link limit or duplicate",
+            ));
+        }
+        self.active.insert(route);
+        Ok(())
+    }
+
+    fn release(&mut self, route: Route, retire: bool) {
+        self.active.remove(&route);
+        if retire && self.retired.insert(route) {
+            self.retired_order.push_back(route);
+            while self.retired_order.len() > MAX_DATA_REGISTRATIONS {
+                if let Some(oldest) = self.retired_order.pop_front() {
+                    self.retired.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MemberForwarder {
     carrier: Carrier,
     enabled: watch::Sender<bool>,
-    used_data_routes: Arc<Mutex<HashSet<Route>>>,
+    data_routes: Arc<Mutex<DataRouteRegistry>>,
     gate: AdmissionGate,
     links: ForwardLinks,
     #[cfg(any(
@@ -326,7 +379,7 @@ impl MemberForwarder {
         Self {
             carrier,
             enabled: watch::channel(matches!(carrier, Carrier::Signaling)).0,
-            used_data_routes: Arc::new(Mutex::new(HashSet::new())),
+            data_routes: Arc::new(Mutex::new(DataRouteRegistry::default())),
             gate,
             links: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(any(
@@ -416,10 +469,14 @@ impl MemberForwarder {
         let own: Route = hello[4..].try_into().unwrap();
         let (sender, mut queue) = mpsc::channel(QUEUE_DEPTH);
         let expires = lifetime.map(|lifetime| tokio::time::Instant::now() + lifetime);
+        let activated = Arc::new(AtomicBool::new(false));
+        let data_route_released = Arc::new(AtomicBool::new(false));
         let link = Arc::new(ForwardLink {
             connection: connection.clone(),
             sender,
             expires,
+            activated: activated.clone(),
+            data_route_released: data_route_released.clone(),
         });
         self.carrier.check(&self.gate, connection)?;
         {
@@ -442,18 +499,15 @@ impl MemberForwarder {
                 ));
             }
             if matches!(self.carrier, Carrier::Data) {
-                let mut used = self.used_data_routes.lock().unwrap();
-                if used.len() >= MAX_DATA_REGISTRATIONS || !used.insert(own) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "member data route retired or registration budget exhausted",
-                    ));
-                }
+                self.data_routes.lock().unwrap().reserve(own)?;
             }
             links.insert(own, link.clone());
         }
         let registration = Registration {
             links: self.links.clone(),
+            data_routes: matches!(self.carrier, Carrier::Data).then(|| self.data_routes.clone()),
+            data_route_released,
+            activated: activated.clone(),
             route: own,
             link,
         };
@@ -475,10 +529,13 @@ impl MemberForwarder {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
         }
+        activated.store(true, Ordering::Release);
         let carrier = self.carrier;
         let gate = self.gate.clone();
         let connection = connection.clone();
         let links = self.links.clone();
+        let receive_data_routes =
+            matches!(self.carrier, Carrier::Data).then(|| self.data_routes.clone());
         #[cfg(any(
             feature = "miopunch-test-hooks",
             feature = "member-signaling-test-hooks"
@@ -546,8 +603,21 @@ impl MemberForwarder {
                         .expires
                         .is_some_and(|end| tokio::time::Instant::now() >= end);
                     if !registered || target_check.is_err() || expired {
-                        if target_check.is_err() || expired {
-                            remove_registration_if_current(&mut links, &route, &target);
+                        let evicted = if target_check.is_err() || expired {
+                            remove_registration_if_current(&mut links, &route, &target)
+                        } else {
+                            false
+                        };
+                        drop(links);
+                        if evicted
+                            && let Some(data_routes) = &receive_data_routes
+                        {
+                            release_data_route(
+                                data_routes,
+                                route,
+                                &target.data_route_released,
+                                target.activated.load(Ordering::Acquire),
+                            );
                         }
                         return Ok(None);
                     }
@@ -662,15 +732,31 @@ impl MemberForwarder {
         ))
     }
 }
-struct Registration {
-    links: ForwardLinks,
+struct Registration<L = ForwardLink> {
+    links: Arc<Mutex<HashMap<Route, Arc<L>>>>,
+    data_routes: Option<Arc<Mutex<DataRouteRegistry>>>,
+    data_route_released: Arc<AtomicBool>,
+    activated: Arc<AtomicBool>,
     route: Route,
-    link: Arc<ForwardLink>,
+    link: Arc<L>,
 }
-impl Drop for Registration {
+impl<L> Drop for Registration<L> {
     fn drop(&mut self) {
-        let mut links = self.links.lock().unwrap();
-        remove_registration_if_current(&mut links, &self.route, &self.link);
+        {
+            let mut links = self.links.lock().unwrap_or_else(|error| error.into_inner());
+            remove_registration_if_current(&mut links, &self.route, &self.link);
+        }
+        // Unconditionally release the owned data_routes active slot (idempotently
+        // via data_route_released) even if `receive` or `set_enabled` already
+        // removed this link from `links`.
+        if let Some(data_routes) = &self.data_routes {
+            release_data_route(
+                data_routes,
+                self.route,
+                &self.data_route_released,
+                self.activated.load(Ordering::Acquire),
+            );
+        }
     }
 }
 
@@ -1012,16 +1098,32 @@ impl MemberDataRelay {
     /// Every change retires the existing leases. Re-enabling requires fresh
     /// registrations/tokens, so old addresses cannot silently revive.
     pub fn set_enabled(&self, enabled: bool) {
-        let mut links = self.0.links.lock().unwrap();
-        if self.0.enabled.send_if_modified(|old| {
-            if *old == enabled {
-                false
+        let drained: Vec<(Route, Arc<ForwardLink>)> = {
+            let mut links = self
+                .0
+                .links
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if self.0.enabled.send_if_modified(|old| {
+                if *old == enabled {
+                    false
+                } else {
+                    *old = enabled;
+                    true
+                }
+            }) {
+                links.drain().collect()
             } else {
-                *old = enabled;
-                true
+                Vec::new()
             }
-        }) {
-            links.clear();
+        };
+        for (route, link) in drained {
+            release_data_route(
+                &self.0.data_routes,
+                route,
+                &link.data_route_released,
+                link.activated.load(Ordering::Acquire),
+            );
         }
     }
     pub fn active_links(&self) -> usize {
@@ -1427,5 +1529,130 @@ mod readiness_tests {
             received.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn data_route_registry_reclaims_slots_beyond_4096_cycles_and_rolls_back_failed_handshakes() {
+        let mut registry = DataRouteRegistry::default();
+
+        // Failed handshake rollback releases active slot without retiring the route.
+        let rolled_back = [0x99u8; 16];
+        registry.reserve(rolled_back).expect("reserve before handshake");
+        assert_eq!(registry.active.len(), 1);
+        registry.release(rolled_back, false);
+        assert!(registry.active.is_empty());
+        assert!(registry.retired.is_empty());
+        registry
+            .reserve(rolled_back)
+            .expect("rolled back route may be reserved again");
+        registry.release(rolled_back, false);
+
+        // Repeated register + retire cycles beyond MAX_DATA_REGISTRATIONS (4096) keep succeeding.
+        let total = MAX_DATA_REGISTRATIONS + 256;
+        for i in 0..total {
+            let mut route = [0u8; 16];
+            route[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            registry
+                .reserve(route)
+                .unwrap_or_else(|e| panic!("cycle {i} should reserve route: {e}"));
+            registry.release(route, true);
+        }
+        assert!(registry.active.is_empty());
+        assert_eq!(registry.retired.len(), MAX_DATA_REGISTRATIONS);
+        assert_eq!(registry.retired_order.len(), MAX_DATA_REGISTRATIONS);
+
+        // Recently retired route is still rejected against immediate replay.
+        let mut recent = [0u8; 16];
+        recent[..8].copy_from_slice(&((total - 1) as u64).to_be_bytes());
+        assert_eq!(
+            registry.reserve(recent).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn evicted_data_link_releases_data_route_slot_without_max_links_lockout() {
+        let links: Arc<Mutex<HashMap<Route, Arc<u32>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let data_routes = Arc::new(Mutex::new(DataRouteRegistry::default()));
+
+        // Fill all MAX_LINKS active slots.
+        let mut registrations = Vec::new();
+        for i in 0..MAX_LINKS {
+            let mut route = [0u8; 16];
+            route[0] = i as u8;
+            data_routes.lock().unwrap().reserve(route).unwrap();
+            let link = Arc::new(i as u32);
+            links.lock().unwrap().insert(route, link.clone());
+            let activated = Arc::new(AtomicBool::new(true));
+            let released = Arc::new(AtomicBool::new(false));
+            registrations.push((
+                route,
+                link.clone(),
+                activated.clone(),
+                released.clone(),
+                Registration {
+                    links: links.clone(),
+                    data_routes: Some(data_routes.clone()),
+                    data_route_released: released,
+                    activated,
+                    route,
+                    link,
+                },
+            ));
+        }
+
+        // At capacity, reserving another route fails.
+        let overflow_route = [0xFEu8; 16];
+        assert_eq!(
+            data_routes.lock().unwrap().reserve(overflow_route).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+
+        // Case 1: `receive` evicts an expired/revoked link AND immediately releases its data_routes slot
+        // BEFORE its `Registration` drops.
+        let (route0, link0, activated0, released0, reg0) = registrations.remove(0);
+        let evicted = {
+            let mut table = links.lock().unwrap();
+            remove_registration_if_current(&mut table, &route0, &link0)
+        };
+        assert!(evicted);
+        release_data_route(
+            &data_routes,
+            route0,
+            &released0,
+            activated0.load(Ordering::Acquire),
+        );
+        assert_eq!(data_routes.lock().unwrap().active.len(), MAX_LINKS - 1);
+        assert!(data_routes.lock().unwrap().retired.contains(&route0));
+
+        // A new route can immediately claim the freed slot even while `reg0` is still alive.
+        let replacement_a = [0xAAu8; 16];
+        data_routes
+            .lock()
+            .unwrap()
+            .reserve(replacement_a)
+            .expect("evicted slot must be immediately reusable");
+        assert_eq!(data_routes.lock().unwrap().active.len(), MAX_LINKS);
+
+        // Dropping `reg0` afterwards is an idempotent no-op on `data_routes`.
+        drop(reg0);
+        assert_eq!(data_routes.lock().unwrap().active.len(), MAX_LINKS);
+        data_routes.lock().unwrap().release(replacement_a, true);
+
+        // Case 2: External removal from `links` (e.g. without explicit early release) still
+        // releases the `data_routes` slot when `Registration::drop` runs.
+        let (route1, link1, _activated1, _released1, reg1) = registrations.remove(0);
+        assert!(remove_registration_if_current(
+            &mut links.lock().unwrap(),
+            &route1,
+            &link1
+        ));
+        drop(reg1);
+        assert_eq!(data_routes.lock().unwrap().active.len(), MAX_LINKS - 2);
+        assert!(data_routes.lock().unwrap().retired.contains(&route1));
+
+        // Dropping all remaining registrations clears `active` to zero.
+        drop(registrations);
+        assert!(data_routes.lock().unwrap().active.is_empty());
     }
 }

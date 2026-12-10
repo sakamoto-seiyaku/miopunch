@@ -22,6 +22,7 @@ pub struct DataStream {
 
 pub struct DataWriter {
     inner: Option<Writer>,
+    finished: Option<FinishedWriter>,
     terminated: bool,
 }
 pub struct DataReader(Reader, ReadRecord);
@@ -35,6 +36,11 @@ struct ReadRecord {
 enum Writer {
     Quic(SendStream),
     Local(Option<tokio::io::DuplexStream>),
+}
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum FinishedWriter {
+    Quic(SendStream),
+    Local,
 }
 enum Reader {
     Quic(RecvStream),
@@ -73,6 +79,7 @@ impl DataStream {
         Self {
             send: DataWriter {
                 inner: Some(Writer::Quic(send)),
+                finished: None,
                 terminated: false,
             },
             recv: DataReader(Reader::Quic(recv), ReadRecord::default()),
@@ -101,6 +108,7 @@ impl DataStream {
             Self {
                 send: DataWriter {
                     inner: Some(Writer::Local(Some(send))),
+                    finished: None,
                     terminated: false,
                 },
                 recv: DataReader(Reader::Local(Some(recv)), ReadRecord::default()),
@@ -110,8 +118,10 @@ impl DataStream {
         )
     }
     pub(crate) fn stream_id(&self) -> Option<u64> {
-        match &self.send.inner {
-            Some(Writer::Quic(stream)) => Some(stream.id().into()),
+        match (&self.send.inner, &self.send.finished) {
+            (Some(Writer::Quic(stream)), _) | (_, Some(FinishedWriter::Quic(stream))) => {
+                Some(stream.id().into())
+            }
             _ => None,
         }
     }
@@ -151,11 +161,19 @@ impl DataStream {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn wait_until_sent(&self) -> io::Result<()> {
-        match &self.send.inner {
-            Some(Writer::Quic(stream)) if stream.stopped().await.map_err(transport)?.is_some() => {
-                Err(io::Error::from(io::ErrorKind::ConnectionAborted))
+        match (&self.send.inner, &self.send.finished) {
+            (Some(Writer::Quic(stream)), _) | (_, Some(FinishedWriter::Quic(stream))) => {
+                match n0_future::time::timeout(IDLE, stream.stopped())
+                    .await
+                    .map_err(transport)?
+                    .map_err(transport)?
+                {
+                    Some(_) => Err(io::Error::from(io::ErrorKind::ConnectionAborted)),
+                    None => Ok(()),
+                }
             }
-            _ => Ok(()),
+            (Some(Writer::Local(_)), _) | (_, Some(FinishedWriter::Local)) => Ok(()),
+            (None, None) => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
         }
     }
 
@@ -280,10 +298,20 @@ impl DataWriter {
     }
 
     pub fn finish(&mut self) -> io::Result<()> {
+        if self.terminated {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let result = match self.inner.take() {
-            Some(Writer::Quic(mut stream)) => stream.finish().map_err(transport),
+            Some(Writer::Quic(mut stream)) => {
+                let res = stream.finish().map_err(transport);
+                if res.is_ok() {
+                    self.finished = Some(FinishedWriter::Quic(stream));
+                }
+                res
+            }
             Some(Writer::Local(mut stream)) => {
                 drop(stream.take());
+                self.finished = Some(FinishedWriter::Local);
                 Ok(())
             }
             None => Err(io::ErrorKind::BrokenPipe.into()),
@@ -295,6 +323,9 @@ impl DataWriter {
         self.terminated = true;
         if let Some(mut writer) = self.inner.take() {
             writer.cancel();
+        }
+        if let Some(FinishedWriter::Quic(mut stream)) = self.finished.take() {
+            let _ = stream.reset(1u32.into());
         }
     }
 
@@ -310,6 +341,9 @@ impl DataWriter {
                     drop(stream.take());
                 }
             }
+        }
+        if let Some(FinishedWriter::Quic(mut stream)) = self.finished.take() {
+            let _ = stream.reset(code.into());
         }
     }
 
@@ -679,5 +713,107 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn wait_until_sent_rejects_cancelled_stream_and_allows_finished_local() {
+        let (mut local_ok, _outbound, _peer) = DataStream::local(64);
+        local_ok.write_control(&"ok").await.unwrap();
+        local_ok.finish().unwrap();
+        assert_eq!(
+            local_ok.finish().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        local_ok.wait_until_sent().await.unwrap();
+
+        let (mut cancelled, _outbound, _peer) = DataStream::local(64);
+        cancelled.cancel();
+        assert_eq!(
+            cancelled.wait_until_sent().await.unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn wait_until_sent_after_finish_observes_quic_ack_and_peer_stop() {
+        const TEST_ALPN: &[u8] = b"miopunch/data-stream-test/1";
+        let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let server = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let addr = server.bound_sockets()[0];
+        let (outgoing, incoming) = tokio::join!(
+            client.connect(
+                iroh::EndpointAddr::new(server.id()).with_ip_addr(addr),
+                TEST_ALPN
+            ),
+            async { server.accept().await.unwrap().await.unwrap() }
+        );
+        let outgoing = outgoing.unwrap();
+        let incoming = incoming;
+
+        // Case 1: peer stops the receive half before draining -> wait_until_sent must error.
+        let (mut sender, mut receiver) = tokio::join!(
+            async {
+                let mut stream = DataStream::open(&outgoing).await.unwrap();
+                stream.write_control(&"begin-paste-stop").await.unwrap();
+                stream
+            },
+            async { DataStream::accept(&incoming).await.unwrap() }
+        );
+        receiver.cancel();
+        // Wait for STOP_SENDING before finish can send a FIN.
+        let Some(Writer::Quic(wire)) = &sender.send.inner else {
+            panic!("expected an open QUIC send stream");
+        };
+        let stop_code = tokio::time::timeout(Duration::from_secs(5), wire.stopped())
+            .await
+            .expect("peer cancellation must reach the sender")
+            .unwrap();
+        assert_eq!(stop_code, Some(1u32.into()));
+        sender.finish().unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), sender.wait_until_sent())
+            .await
+            .expect("stopped stream must wake wait_until_sent")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+
+        // Case 2: peer drains to EOF -> wait_until_sent completes with Ok(()).
+        let (sender_ok, receiver_ok) = tokio::join!(
+            async {
+                let mut stream = DataStream::open(&outgoing).await.unwrap();
+                stream.write_control(&"begin-paste-ack").await.unwrap();
+                stream.finish().unwrap();
+                stream
+            },
+            async {
+                let mut stream = DataStream::accept(&incoming).await.unwrap();
+                let payload: String = stream.read_control().await.unwrap();
+                assert_eq!(payload, "begin-paste-ack");
+                assert!(stream.read_chunk_or_end().await.unwrap().is_none());
+                stream
+            }
+        );
+        tokio::time::timeout(Duration::from_secs(5), sender_ok.wait_until_sent())
+            .await
+            .expect("peer ack must complete wait_until_sent")
+            .unwrap();
+        drop(receiver_ok);
+
+        outgoing.close(0u32.into(), b"done");
+        incoming.close(0u32.into(), b"done");
+        client.close().await;
+        server.close().await;
     }
 }

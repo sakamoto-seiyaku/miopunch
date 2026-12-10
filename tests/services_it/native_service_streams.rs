@@ -122,15 +122,22 @@ impl Pair {
     }
 }
 
-async fn reopen_with_resources(
+async fn update_saved_resources(
     path: &std::path::Path,
     update: impl FnOnce(&mut ResourceConfig),
-) -> NativeClient {
+) {
     let node = NativeNetwork::open(path).await.unwrap();
     let mut resources = node.resource_configuration().unwrap();
     update(&mut resources);
     node.save_resource_configuration(&resources).unwrap();
     node.close().await;
+}
+
+async fn reopen_with_resources(
+    path: &std::path::Path,
+    update: impl FnOnce(&mut ResourceConfig),
+) -> NativeClient {
+    update_saved_resources(path, update).await;
     NativeClient::open(path, Ipv4Addr::LOCALHOST).await.unwrap()
 }
 
@@ -562,9 +569,22 @@ impl NativeStreamCut {
             resources.tcp_direct_disabled = false;
             resources.tcp_listen = Some((Ipv4Addr::LOCALHOST, 0).into());
         };
-        let provider = reopen_with_resources(&root.path().join("provider"), configure).await;
+        let provider_path = root.path().join("provider");
+        update_saved_resources(&provider_path, configure).await;
+        // Keep the proxy as the only initial path without hiding the TCP
+        // listener from the fixture or the restricted-contact repair.
+        let provider = NativeClient::test_open_without_member_direct_announcements(
+            provider_path,
+            Ipv4Addr::LOCALHOST,
+        )
+        .await
+        .unwrap();
         let [provider_route]: [String; 1] = broker.datagram_routes().try_into().unwrap();
-        let consumer = reopen_with_resources(&root.path().join("consumer"), configure).await;
+        let consumer_path = root.path().join("consumer");
+        update_saved_resources(&consumer_path, configure).await;
+        let consumer = NativeClient::open(consumer_path, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
         let [consumer_route]: [String; 1] = broker
             .datagram_routes()
             .into_iter()
@@ -770,7 +790,6 @@ async fn restricted_contact_repairs_the_live_native_forwarding_stream() {
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
     let direct = cut.block_direct_tcp();
     let started = Instant::now();
-    cut.proxy.cancel();
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
     {
         let iroh::TransportAddr::Custom(route) = cut.contact[0].addrs.first().unwrap() else {
@@ -779,6 +798,10 @@ async fn restricted_contact_repairs_the_live_native_forwarding_stream() {
         tokio::join!(
             sequence_reply(&mut cut.sender, &mut cut.receiver, 2),
             async {
+                // The provider listener is also the proxy's backend leg.
+                let [_, proxy_backend] = &direct;
+                wait_until(|| proxy_backend.dropped() > 0).await;
+                cut.proxy.cancel();
                 wait_until(|| cut.broker.initial_dials_to(route) > dials_before).await;
                 assert!(
                     direct.iter().any(|filter| filter.dropped() > 0),
@@ -790,6 +813,7 @@ async fn restricted_contact_repairs_the_live_native_forwarding_stream() {
     }
     #[cfg(not(all(target_os = "linux", feature = "nat-lab-test-hooks")))]
     {
+        cut.proxy.cancel();
         let iroh::TransportAddr::Custom(route) = cut.contact[0].addrs.first().unwrap() else {
             unreachable!("fixture uses an MQTT contact");
         };
@@ -982,8 +1006,15 @@ async fn membership_revocation_closes_the_original_even_when_path_repair_has_sta
     let initial = cut.broker.datagram_publishes();
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
     let direct = cut.block_direct_tcp();
+    #[cfg(not(all(target_os = "linux", feature = "nat-lab-test-hooks")))]
     cut.proxy.cancel();
     cut.sender.write_all(&2u64.to_be_bytes()).await.unwrap();
+    #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
+    {
+        let [_, proxy_backend] = &direct;
+        wait_until(|| proxy_backend.dropped() > 0).await;
+        cut.proxy.cancel();
+    }
     wait_until(|| cut.broker.datagram_publishes() > initial).await;
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
     assert!(
@@ -1020,8 +1051,9 @@ async fn membership_revocation_closes_the_original_even_when_path_repair_has_sta
         0
     );
     wait_until(|| cut.status()[1].is_null()).await;
+    // The outer guard must outlast NativeClient::ping's 5-second exchange_ping budget.
     assert!(
-        timeout(IO, cut.pair.consumer.ping(cut.pair.target.clone()))
+        timeout(IO + Duration::from_secs(2), cut.pair.consumer.ping(cut.pair.target.clone()))
             .await
             .unwrap()
             .is_err()

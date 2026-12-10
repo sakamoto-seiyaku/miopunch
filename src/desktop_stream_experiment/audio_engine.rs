@@ -325,36 +325,39 @@ impl AdaptiveJitterBuffer {
         let trimmed = self.append_bounded_sanitized_pcm(interleaved_pcm, usable_per_ch);
 
         if resuming_from_silence {
-            if self.phase == PlaybackPhase::Playing {
-                if pre_append_samples_per_ch == 0 || trimmed >= pre_append_samples_per_ch {
+            if pre_append_samples_per_ch == 0 || trimmed >= pre_append_samples_per_ch {
+                if self.phase == PlaybackPhase::Playing {
                     self.fade_out_remaining = 0;
                     self.fade_in_start = self.last_output;
                     self.fade_in_pos = 0;
                     self.fade_in_total = AUDIO_FADE_SAMPLES_PER_CH;
                     self.pending_fade_in = false;
                 } else {
-                    // Blend the start of the newly appended PCM smoothly from
-                    // the queued silence tail over 5 ms (240 samples/ch).
-                    let insert_start = pre_append_samples_per_ch - trimmed;
-                    let available_new = self.buffered_samples_per_ch().saturating_sub(insert_start);
-                    let blend_len = AUDIO_FADE_SAMPLES_PER_CH.min(available_new);
-                    for frame_idx in 0..blend_len {
-                        let base = (insert_start + frame_idx) * AUDIO_CHANNELS;
-                        if frame_idx == 0 {
-                            self.samples[base] = pre_append_tail[0];
-                            self.samples[base + 1] = pre_append_tail[1];
-                        } else {
-                            let w = frame_idx as f32 / AUDIO_FADE_SAMPLES_PER_CH as f32;
-                            let inv_w = 1.0 - w;
-                            self.samples[base] =
-                                pre_append_tail[0] * inv_w + self.samples[base] * w;
-                            self.samples[base + 1] =
-                                pre_append_tail[1] * inv_w + self.samples[base + 1] * w;
-                        }
-                    }
+                    self.pending_fade_in = true;
                 }
             } else {
-                self.pending_fade_in = true;
+                // Blend the start of the newly appended PCM smoothly from
+                // the queued silence tail over 5 ms (240 samples/ch), even when
+                // still Priming or in Underrun, so leading silence never consumes
+                // the fade-in ramp before audible PCM begins.
+                let insert_start = pre_append_samples_per_ch - trimmed;
+                let available_new = self.buffered_samples_per_ch().saturating_sub(insert_start);
+                let blend_len = AUDIO_FADE_SAMPLES_PER_CH.min(available_new);
+                for frame_idx in 0..blend_len {
+                    let base = (insert_start + frame_idx) * AUDIO_CHANNELS;
+                    if frame_idx == 0 {
+                        self.samples[base] = pre_append_tail[0];
+                        self.samples[base + 1] = pre_append_tail[1];
+                    } else {
+                        let w = frame_idx as f32 / AUDIO_FADE_SAMPLES_PER_CH as f32;
+                        let inv_w = 1.0 - w;
+                        self.samples[base] =
+                            pre_append_tail[0] * inv_w + self.samples[base] * w;
+                        self.samples[base + 1] =
+                            pre_append_tail[1] * inv_w + self.samples[base + 1] * w;
+                    }
+                }
+                self.pending_fade_in = false;
             }
         }
 
@@ -446,8 +449,13 @@ impl AdaptiveJitterBuffer {
                         self.pending_silence_fade = false;
                         self.fade_out_remaining = 0;
                     }
-                    self.samples
-                        .extend(std::iter::repeat_n(0.0f32, to_push * AUDIO_CHANNELS));
+                    // Do not accumulate stale zero-padding while already empty in
+                    // Underrun; pop() synthesizes silence directly and resuming
+                    // audio will prime cleanly without leading silence latency.
+                    if !(self.phase == PlaybackPhase::Underrun && buffered == 0) {
+                        self.samples
+                            .extend(std::iter::repeat_n(0.0f32, to_push * AUDIO_CHANNELS));
+                    }
                 }
             }
         }
@@ -478,23 +486,7 @@ impl AdaptiveJitterBuffer {
         match self.phase {
             PlaybackPhase::Priming => {
                 if self.in_silent_mode {
-                    let avail = self.buffered_samples_per_ch().min(requested_per_ch);
-                    let avail_floats = avail * AUDIO_CHANNELS;
-                    if avail > 0 {
-                        self.drain_into(&mut out_interleaved[..avail_floats]);
-                    }
-                    let tail = &mut out_interleaved[avail_floats..used_floats];
-                    if !tail.is_empty() {
-                        if self.fade_out_remaining == 0
-                            && (self.last_output[0] != 0.0 || self.last_output[1] != 0.0)
-                        {
-                            self.fade_out_start = self.last_output;
-                            self.fade_out_remaining = AUDIO_FADE_SAMPLES_PER_CH;
-                        }
-                        self.pending_silence_fade = false;
-                    }
-                    self.write_fade_out_or_silence(tail);
-                    return PopMode::SilentHeartbeat;
+                    return self.pop_silent_mode(&mut out_interleaved[..used_floats]);
                 }
                 if self.buffered_samples_per_ch() < self.target_fill_samples {
                     // Renders 5 ms fade-out after epoch reset, or literal 0.0 when silent.
@@ -512,8 +504,7 @@ impl AdaptiveJitterBuffer {
             }
             PlaybackPhase::Underrun => {
                 if self.in_silent_mode {
-                    self.write_fade_out_or_silence(&mut out_interleaved[..used_floats]);
-                    return PopMode::SilentHeartbeat;
+                    return self.pop_silent_mode(&mut out_interleaved[..used_floats]);
                 }
                 if self.buffered_samples_per_ch() < self.target_fill_samples {
                     self.write_fade_out_or_silence(&mut out_interleaved[..used_floats]);
@@ -743,6 +734,27 @@ impl AdaptiveJitterBuffer {
         self.overrun_trim_count += 1;
         self.trimmed_samples_per_ch += excess as u64;
         excess
+    }
+
+    fn pop_silent_mode(&mut self, dest: &mut [f32]) -> PopMode {
+        let requested_per_ch = dest.len() / AUDIO_CHANNELS;
+        let avail = self.buffered_samples_per_ch().min(requested_per_ch);
+        let avail_floats = avail * AUDIO_CHANNELS;
+        if avail > 0 {
+            self.drain_into(&mut dest[..avail_floats]);
+        }
+        let tail = &mut dest[avail_floats..];
+        if !tail.is_empty() {
+            if self.fade_out_remaining == 0
+                && (self.last_output[0] != 0.0 || self.last_output[1] != 0.0)
+            {
+                self.fade_out_start = self.last_output;
+                self.fade_out_remaining = AUDIO_FADE_SAMPLES_PER_CH;
+            }
+            self.pending_silence_fade = false;
+        }
+        self.write_fade_out_or_silence(tail);
+        PopMode::SilentHeartbeat
     }
 
     fn drain_into(&mut self, dest: &mut [f32]) {
@@ -1867,5 +1879,74 @@ mod tests {
             }
         }
         assert_eq!(idle_heartbeats_ms, vec![500, 750, 1000]);
+    }
+
+    #[test]
+    fn underrun_silence_heartbeat_drains_and_resumes_with_smooth_fade_in() {
+        let mut jb = AdaptiveJitterBuffer::new();
+        let tone = constant_frame(0.8, -0.8);
+        let mut out = vec![0.0f32; AUDIO_FRAME_INTERLEAVED_SAMPLES];
+
+        // 1. Prime and play two frames, then trigger a real underrun.
+        assert!(jb.push_audio_in_epoch(1, 1, &tone, 20_000).admitted);
+        assert!(jb.push_audio_in_epoch(1, 2, &tone, 40_000).admitted);
+        assert_eq!(jb.pop(&mut out), PopMode::Audio);
+        assert_eq!(jb.pop(&mut out), PopMode::Audio);
+        assert_eq!(jb.pop(&mut out), PopMode::Underrun);
+        assert_eq!(jb.buffered_samples_per_ch(), 0);
+        // Target fill bumped to 60 ms (2880 samples/ch) after underrun.
+        assert_eq!(jb.target_fill_samples_per_ch(), 2_880);
+
+        // 2. Host sends multiple silent heartbeats while in Underrun (both with and
+        //    without intervening pop calls). Stale zero padding must not build up.
+        assert!(
+            jb.push_silent_heartbeat_in_epoch(1, 3, AUDIO_FRAME_SAMPLES_PER_CH, 300_000)
+                .admitted
+        );
+        assert!(
+            jb.push_silent_heartbeat_in_epoch(1, 4, AUDIO_FRAME_SAMPLES_PER_CH, 550_000)
+                .admitted
+        );
+        assert!(
+            jb.push_silent_heartbeat_in_epoch(1, 5, AUDIO_FRAME_SAMPLES_PER_CH, 800_000)
+                .admitted
+        );
+        assert_eq!(jb.buffered_samples_per_ch(), 0);
+        assert_eq!(jb.pop(&mut out), PopMode::SilentHeartbeat);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        // 3. Audible audio resumes: must wait for real target fill (3 frames = 60 ms)
+        //    rather than immediately playing queued zeros, and fade in smoothly on the
+        //    first audible frame (0.0 -> 0.8 over 240 samples/ch).
+        assert!(jb.push_audio_in_epoch(1, 6, &tone, 820_000).admitted);
+        assert_eq!(jb.pop(&mut out), PopMode::Underrun);
+        assert!(jb.push_audio_in_epoch(1, 7, &tone, 840_000).admitted);
+        assert_eq!(jb.pop(&mut out), PopMode::Underrun);
+        assert!(jb.push_audio_in_epoch(1, 8, &tone, 860_000).admitted);
+        assert_eq!(jb.pop(&mut out), PopMode::Audio);
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[1], 0.0);
+        assert!((out[120 * AUDIO_CHANNELS] - 0.4).abs() < 1e-4);
+        assert!((out[120 * AUDIO_CHANNELS + 1] + 0.4).abs() < 1e-4);
+        assert!((out[240 * AUDIO_CHANNELS] - 0.8).abs() < 1e-4);
+        assert!((out[240 * AUDIO_CHANNELS + 1] + 0.8).abs() < 1e-4);
+
+        // 4. Priming with queued silence followed immediately by audible PCM (no
+        //    intervening pop) must STILL cross-fade the silence->PCM boundary cleanly.
+        let mut jb_priming = AdaptiveJitterBuffer::new();
+        assert!(
+            jb_priming
+                .push_silent_heartbeat_in_epoch(1, 1, AUDIO_FRAME_SAMPLES_PER_CH, 20_000)
+                .admitted
+        );
+        assert!(jb_priming.push_audio_in_epoch(1, 2, &tone, 40_000).admitted);
+        // First pop drains the 960 leading zeros; second pop enters audible PCM
+        // and must ramp smoothly from 0.0 to 0.8 over 240 samples/ch (no step click).
+        assert_eq!(jb_priming.pop(&mut out), PopMode::Audio);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(jb_priming.pop(&mut out), PopMode::Audio);
+        assert_eq!(out[0], 0.0);
+        assert!((out[120 * AUDIO_CHANNELS] - 0.4).abs() < 1e-4);
+        assert!((out[240 * AUDIO_CHANNELS] - 0.8).abs() < 1e-4);
     }
 }

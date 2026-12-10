@@ -200,6 +200,9 @@ impl Summary {
         if let Some(error) = state.last_error.clone() {
             errors.push(error);
         }
+        if let Some(error) = state.service_last_error.clone() {
+            errors.push(error);
+        }
 
         let last_error = errors
             .into_iter()
@@ -809,5 +812,142 @@ mod tests {
         assert_eq!(changed.text, "权限已撤销");
 
         assert!(sync_error(Some(&changed), None).is_none());
+    }
+
+    #[test]
+    fn service_error_refresh_keeps_seq_and_clearing_preserves_local_error() {
+        let mut snapshot = node::Snapshot::default();
+        snapshot.service_last_error = sync_error(
+            snapshot.service_last_error.as_ref(),
+            Some("远端服务错误".into()),
+        );
+        let initial_remote_seq = snapshot
+            .service_last_error
+            .as_ref()
+            .expect("remote error recorded")
+            .seq;
+        assert_eq!(
+            Summary::from_snapshot(&snapshot).last_error.as_deref(),
+            Some("远端服务错误")
+        );
+
+        snapshot.last_error = record_error("本地动作失败");
+        assert_eq!(
+            Summary::from_snapshot(&snapshot).last_error.as_deref(),
+            Some("本地动作失败")
+        );
+
+        // Repeating the same remote snapshot error keeps its original seq and
+        // must not overtake the newer local action error.
+        snapshot.service_last_error = sync_error(
+            snapshot.service_last_error.as_ref(),
+            Some("远端服务错误".into()),
+        );
+        assert_eq!(
+            snapshot.service_last_error.as_ref().map(|entry| entry.seq),
+            Some(initial_remote_seq)
+        );
+        assert_eq!(
+            Summary::from_snapshot(&snapshot).last_error.as_deref(),
+            Some("本地动作失败")
+        );
+
+        // Clearing the remote snapshot error must not wipe the local error.
+        snapshot.service_last_error = sync_error(snapshot.service_last_error.as_ref(), None);
+        assert!(snapshot.service_last_error.is_none());
+        assert_eq!(
+            Summary::from_snapshot(&snapshot).last_error.as_deref(),
+            Some("本地动作失败")
+        );
+
+        // A genuinely new remote error allocates a newer seq and becomes latest.
+        snapshot.service_last_error = sync_error(
+            snapshot.service_last_error.as_ref(),
+            Some("远端端口不可用".into()),
+        );
+        assert_eq!(
+            Summary::from_snapshot(&snapshot).last_error.as_deref(),
+            Some("远端端口不可用")
+        );
+
+        // Clearing both remote and local errors produces no diagnostic error.
+        snapshot.last_error = None;
+        snapshot.service_last_error = sync_error(snapshot.service_last_error.as_ref(), None);
+        assert_eq!(Summary::from_snapshot(&snapshot).last_error, None);
+    }
+
+    #[test]
+    fn service_log_status_syncs_error_seq_and_clears_when_both_none() {
+        let mut snapshot = node::Snapshot::default();
+        snapshot
+            .links
+            .set_service_log_status(None, Some("服务日志初始化失败".into()));
+        let first_seq = snapshot
+            .links
+            .diagnostic(&snapshot.devices)
+            .latest_error
+            .expect("log error recorded")
+            .seq;
+        assert_eq!(
+            Summary::from_snapshot(&snapshot).last_error.as_deref(),
+            Some("服务日志初始化失败")
+        );
+
+        snapshot.last_error = record_error("本地操作失败");
+        assert_eq!(
+            Summary::from_snapshot(&snapshot).last_error.as_deref(),
+            Some("本地操作失败")
+        );
+
+        // Repeated identical log error must keep its original seq.
+        snapshot
+            .links
+            .set_service_log_status(None, Some("服务日志初始化失败".into()));
+        assert_eq!(
+            snapshot
+                .links
+                .diagnostic(&snapshot.devices)
+                .latest_error
+                .map(|entry| entry.seq),
+            Some(first_seq)
+        );
+        assert_eq!(
+            Summary::from_snapshot(&snapshot).last_error.as_deref(),
+            Some("本地操作失败")
+        );
+
+        // Clearing both path and log error clears the stale log diagnostic.
+        snapshot.links.set_service_log_status(None, None);
+        assert!(
+            snapshot
+                .links
+                .diagnostic(&snapshot.devices)
+                .latest_error
+                .is_none()
+        );
+        assert_eq!(
+            Summary::from_snapshot(&snapshot).last_error.as_deref(),
+            Some("本地操作失败")
+        );
+
+        // A new log error gets a higher seq, and an active log path clears it.
+        snapshot
+            .links
+            .set_service_log_status(None, Some("服务日志磁盘已满".into()));
+        assert_eq!(
+            Summary::from_snapshot(&snapshot).last_error.as_deref(),
+            Some("服务日志磁盘已满")
+        );
+        snapshot.links.set_service_log_status(
+            Some(std::path::PathBuf::from("/var/log/miocube.log")),
+            Some("服务日志磁盘已满".into()),
+        );
+        assert!(
+            snapshot
+                .links
+                .diagnostic(&snapshot.devices)
+                .latest_error
+                .is_none()
+        );
     }
 }

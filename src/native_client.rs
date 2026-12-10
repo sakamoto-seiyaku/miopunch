@@ -266,6 +266,18 @@ impl NativeClient {
         Self::start(NativeNetwork::open(path).await?, bind).await
     }
 
+    /// Reopen a fixture with its TCP listener but without in-band direct offers.
+    #[cfg(feature = "miopunch-test-hooks")]
+    #[doc(hidden)]
+    pub async fn test_open_without_member_direct_announcements(
+        path: impl AsRef<Path>,
+        bind: Ipv4Addr,
+    ) -> Result<Self, ClientError> {
+        let mut node = NativeNetwork::open(path).await?;
+        node.test_suppress_member_direct_announcements();
+        Self::start(node, bind).await
+    }
+
     pub(crate) async fn start(node: NativeNetwork, bind: Ipv4Addr) -> Result<Self, ClientError> {
         let changes = node.store.changes.clone();
         let file_receive_preference = file_receive_preference(&node.directory);
@@ -500,9 +512,22 @@ impl NativeClientRuntime {
                 member_relay: resources.member_relay.as_ref().expect("native member relay").clone(),
                 relay_budget: Duration::from_millis(resources.maintenance_policy().contact_timeout_ms),
             };
+            let member_sessions = MemberSessionRegistry::new(cancel.clone());
+            {
+                let member_sessions = member_sessions.clone();
+                let members = members.clone();
+                let resources_for_mount = resources.clone();
+                resources.install_member_session_handler(move |connection| {
+                    mount_member_session(
+                        &member_sessions,
+                        &members,
+                        &resources_for_mount,
+                        connection.clone(),
+                    );
+                });
+            }
             tokio::spawn(async move {
                 let mut handlers = tokio::task::JoinSet::new();
-                let mut member_handlers = tokio::task::JoinSet::new();
                 let mut background = tokio::task::JoinSet::new();
                 background.spawn(admission_receipts(
                     node.clone(),
@@ -574,27 +599,8 @@ impl NativeClientRuntime {
                         _ = cancel.cancelled() => break,
                         _ = standby.completed(), if standby.len() > 0 => {},
                         Some(Ok(connection)) = fusion.accept() => {
-                            let relay_registration = members.member_relay.transport.track(&connection);
-                            let path_events = connection.path_events();
-                            let link_events = native_member_links::session_events(&connection);
-                            let members = members.clone();
-                            let member_contacts = member_contacts.clone();
-                            let resources = resources.clone();
-                            member_handlers.spawn(async move {
-                                let _relay_registration = relay_registration;
-                                let serving = async {
-                                    if connection.side().is_server()
-                                        && let Some(contacts) = member_contacts
-                                        && let Err(error) = contacts.observe_member(&connection).await
-                                    {
-                                        eprintln!("could not save inbound member data path: {error}");
-                                    }
-                                    Box::pin(native_member_services::receive(connection.clone(), members, path_events)).await;
-                                };
-                                tokio::join!(native_member_links::observe_session(&connection, &resources, link_events), serving);
-                            });
+                            mount_member_session(&member_sessions, &members, &resources, connection);
                         }
-                        _ = member_handlers.join_next(), if !member_handlers.is_empty() => {},
                         _ = standby_tick.tick() => {
                             if recovery_saved.load(Ordering::Acquire) && replacement_ready.load(Ordering::Acquire) {
                                 standby.schedule(&resources, &gate);
@@ -787,8 +793,9 @@ impl NativeClientRuntime {
                 // guard. Keep the endpoint alive while QUIC close frames are
                 // drained, so peer forwarding sockets need not wait for idle
                 // timeout after the local owners have already ended.
+                resources.clear_member_session_handler();
                 endpoint.close().await;
-                while member_handlers.join_next().await.is_some() {}
+                member_sessions.close_and_wait().await;
             })
         };
         let drop_cancel = cancel.clone().drop_guard();
@@ -821,6 +828,85 @@ impl NativeClientRuntime {
             rotation_confirmation,
         })
     }
+}
+
+#[derive(Clone)]
+struct MemberSessionRegistry {
+    mounted: Arc<std::sync::Mutex<std::collections::HashSet<usize>>>,
+    tasks: tokio_util::task::TaskTracker,
+    cancel: CancellationToken,
+}
+
+impl MemberSessionRegistry {
+    fn new(cancel: CancellationToken) -> Self {
+        Self {
+            mounted: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            tasks: tokio_util::task::TaskTracker::new(),
+            cancel,
+        }
+    }
+
+    fn try_spawn<F>(&self, stable_id: usize, alive: bool, start: impl FnOnce() -> F) -> bool
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if !alive || self.cancel.is_cancelled() || self.tasks.is_closed() {
+            return false;
+        }
+        {
+            let mut mounted = self.mounted.lock().unwrap();
+            if self.cancel.is_cancelled() || self.tasks.is_closed() || !mounted.insert(stable_id) {
+                return false;
+            }
+        }
+        let mounted = self.mounted.clone();
+        let task = start();
+        self.tasks.spawn(async move {
+            task.await;
+            mounted.lock().unwrap().remove(&stable_id);
+        });
+        true
+    }
+
+    async fn close_and_wait(&self) {
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
+}
+
+fn mount_member_session(
+    registry: &MemberSessionRegistry,
+    members: &native_member_services::MemberServices,
+    resources: &Arc<ResourceEndpoint>,
+    connection: iroh::endpoint::MemberConnection,
+) -> bool {
+    let stable_id = connection.stable_id();
+    let alive = connection.close_reason().is_none();
+    registry.try_spawn(stable_id, alive, || {
+        let relay_registration = members.member_relay.transport.track(&connection);
+        let path_events = connection.path_events();
+        let link_events = native_member_links::session_events(&connection);
+        let members = members.clone();
+        let resources = resources.clone();
+        async move {
+            let _relay_registration = relay_registration;
+            if connection.side().is_server() {
+                resources.schedule_member_contact_observation(
+                    connection.clone(),
+                    "could not save inbound member data path",
+                );
+            }
+            let serving = Box::pin(native_member_services::receive(
+                connection.clone(),
+                members,
+                path_events,
+            ));
+            tokio::join!(
+                native_member_links::observe_session(&connection, &resources, link_events),
+                serving
+            );
+        }
+    })
 }
 
 impl NativeClient {
@@ -2537,6 +2623,44 @@ mod tests {
         println!("native-ipv6 {reply}");
         consumer.close().await.unwrap();
         provider.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn member_session_registry_mounts_idempotently_and_reclaims_on_exit() {
+        let cancel = CancellationToken::new();
+        let registry = MemberSessionRegistry::new(cancel.clone());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Dead session is rejected immediately.
+        assert!(!registry.try_spawn(7, false, || async {}));
+
+        // Concurrent/duplicate inbound + outbound mounts for the same stable_id spawn once.
+        let gate_task = gate.clone();
+        let starts_task = starts.clone();
+        assert!(registry.try_spawn(42, true, move || async move {
+            starts_task.fetch_add(1, Ordering::AcqRel);
+            gate_task.notified().await;
+        }));
+        let starts_dup = starts.clone();
+        assert!(!registry.try_spawn(42, true, move || async move {
+            starts_dup.fetch_add(1, Ordering::AcqRel);
+        }));
+
+        gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while registry.mounted.lock().unwrap().contains(&42) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("exited session releases its mounted entry");
+        assert_eq!(starts.load(Ordering::Acquire), 1);
+
+        // After cancellation/close, new mounts are rejected.
+        cancel.cancel();
+        assert!(!registry.try_spawn(99, true, || async {}));
+        registry.close_and_wait().await;
     }
 }
 

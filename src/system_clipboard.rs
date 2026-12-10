@@ -612,6 +612,7 @@ mod test_host {
         payloads: HashMap<Format, Vec<u8>>,
         file_roots: Vec<PathBuf>,
         installed: Option<(Arc<DelayedEntry>, Vec<Format>)>,
+        fail_next_install: Option<ClipboardError>,
         requests: mpsc::Sender<RenderRequest>,
         changes: watch::Sender<Snapshot>,
         rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
@@ -623,6 +624,10 @@ mod test_host {
     }
 
     impl TestClipboardController {
+        pub fn fail_next_install(&self, error: ClipboardError) {
+            self.inner.lock().unwrap().fail_next_install = Some(error);
+        }
+
         pub fn set_local(&self, payloads: Vec<(Format, Vec<u8>)>) {
             let mut inner = self.inner.lock().unwrap();
             inner.installed = None;
@@ -807,6 +812,7 @@ mod test_host {
                 payloads: HashMap::new(),
                 file_roots: Vec::new(),
                 installed: None,
+                fail_next_install: None,
                 requests,
                 changes,
                 rendered,
@@ -867,6 +873,9 @@ mod test_host {
         ) -> Result<(), ClipboardError> {
             entry.apply(|| Ok(()))?;
             let mut inner = self.inner.lock().unwrap();
+            if let Some(error) = inner.fail_next_install.take() {
+                return Err(error);
+            }
             if inner.snapshot.revision != expected {
                 return Err(ClipboardError::SnapshotChanged);
             }
@@ -1112,8 +1121,8 @@ impl PinnedFileSelection for LocalPinnedFileSelection {
         offset: u64,
     ) -> ClipboardFuture<'_, Box<dyn ClipboardLocalFileStream>> {
         Box::pin(async move {
-            let file = self.scanned().await?.file(index)?;
-            let file = tokio::task::spawn_blocking(move || file.open_stream())
+            let scanned = self.scanned().await?;
+            let file = tokio::task::spawn_blocking(move || scanned.file(index)?.open_stream())
                 .await
                 .map_err(|_| ClipboardError::SourceUnavailable)??;
             let stream = LocalClipboardFileStream::start(file, offset)?;

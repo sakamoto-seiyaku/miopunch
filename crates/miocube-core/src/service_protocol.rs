@@ -132,7 +132,7 @@ impl ServiceBundle {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemberSyncMode {
     Full,
     Management,
@@ -248,36 +248,115 @@ impl MemberSync {
         Ok(reply)
     }
 
+    fn validate_service_tail(&self) -> io::Result<()> {
+        if self.bundle.services.len() > MAX_RECORDS {
+            return Err(rejected());
+        }
+        if self.management_only && (!self.bundle.services.is_empty() || !self.device_names.is_empty()) {
+            return Err(rejected());
+        }
+        let empty_tail = serde_json::to_vec(&MemberSyncWire::Page {
+            member_sync_page: Self {
+                bundle: ServiceBundle {
+                    management: Vec::new(),
+                    services: Vec::new(),
+                },
+                device_names: self.device_names.clone(),
+                management_only: self.management_only,
+            },
+            continues: false,
+        })?;
+        if empty_tail.len() > MAX_BUNDLE_BYTES {
+            return Err(rejected());
+        }
+        if self
+            .bundle
+            .services
+            .iter()
+            .any(|record| record.len() > MAX_BUNDLE_BYTES / 2)
+        {
+            return Err(rejected());
+        }
+        Ok(())
+    }
+
+    async fn write_service_tail(&self, stream: &mut DataStream) -> io::Result<()> {
+        let mut remaining = self.bundle.services.as_slice();
+        loop {
+            let raw_remaining: usize = remaining.iter().map(Vec::len).sum();
+            if raw_remaining <= MAX_BUNDLE_BYTES / 2 {
+                let final_bytes = serde_json::to_vec(&MemberSyncWire::Page {
+                    member_sync_page: Self {
+                        bundle: ServiceBundle {
+                            management: Vec::new(),
+                            services: remaining.to_vec(),
+                        },
+                        device_names: self.device_names.clone(),
+                        management_only: self.management_only,
+                    },
+                    continues: false,
+                })?;
+                if final_bytes.len() <= MAX_BUNDLE_BYTES {
+                    return write_bundle_bytes(&final_bytes, stream).await;
+                }
+            }
+            if remaining.is_empty() || self.management_only {
+                return Err(rejected());
+            }
+            let mut count = 0usize;
+            let mut raw = 0usize;
+            for record in remaining {
+                let next_raw = raw.saturating_add(record.len());
+                let estimated = next_raw
+                    .saturating_mul(4)
+                    .saturating_add(count.saturating_add(1).saturating_mul(4));
+                if count > 0 && estimated > MAX_BUNDLE_BYTES - 1024 {
+                    break;
+                }
+                raw = next_raw;
+                count += 1;
+            }
+            let (count, bytes) = loop {
+                let bytes = serde_json::to_vec(&MemberSyncWire::Page {
+                    member_sync_page: Self {
+                        bundle: ServiceBundle {
+                            management: Vec::new(),
+                            services: remaining[..count].to_vec(),
+                        },
+                        device_names: DeviceNames::default(),
+                        management_only: self.management_only,
+                    },
+                    continues: true,
+                })?;
+                if bytes.len() <= MAX_BUNDLE_BYTES {
+                    break (count, bytes);
+                }
+                if count <= 1 {
+                    return Err(rejected());
+                }
+                count /= 2;
+            };
+            write_bundle_bytes(&bytes, stream).await?;
+            remaining = &remaining[count..];
+        }
+    }
+
     pub async fn write(&self, stream: &mut DataStream) -> io::Result<()> {
+        self.validate_service_tail()?;
+        let raw_management_bytes: usize = self
+            .bundle
+            .management
+            .iter()
+            .map(|(header, body)| header.len() + body.as_ref().map_or(0, Vec::len))
+            .sum();
+        let raw_service_bytes: usize = self.bundle.services.iter().map(Vec::len).sum();
         if self.bundle.management.len() <= MAX_RECORDS
-            && self
-                .bundle
-                .management
-                .iter()
-                .map(|(header, body)| header.len() + body.as_ref().map_or(0, Vec::len))
-                .sum::<usize>()
-                <= MAX_BUNDLE_BYTES
+            && raw_management_bytes.saturating_add(raw_service_bytes) <= MAX_BUNDLE_BYTES / 2
         {
             let bytes = serde_json::to_vec(self)?;
             if bytes.len() <= MAX_BUNDLE_BYTES {
                 return write_bundle_bytes(&bytes, stream).await;
             }
-        }
-        // Validate the final policies and names before emitting any history.
-        let final_page = MemberSync {
-            bundle: ServiceBundle {
-                management: Vec::new(),
-                services: self.bundle.services.clone(),
-            },
-            device_names: self.device_names.clone(),
-            management_only: self.management_only,
-        };
-        let final_bytes = serde_json::to_vec(&MemberSyncWire::Page {
-            member_sync_page: final_page,
-            continues: false,
-        })?;
-        if final_bytes.len() > MAX_BUNDLE_BYTES {
-            return Err(rejected());
         }
         let mut remaining = self.bundle.management.as_slice();
         while !remaining.is_empty() {
@@ -299,20 +378,22 @@ impl MemberSync {
             write_bundle_bytes(&bytes, stream).await?;
             remaining = &remaining[count..];
         }
-        write_bundle_bytes(&final_bytes, stream).await
+        self.write_service_tail(stream).await
     }
 
     pub async fn write_resuming(&self, stream: &mut DataStream) -> io::Result<()> {
         const TARGET_RECORDS: usize = 128;
         const TARGET_BYTES: usize = 1024 * 1024;
+        self.validate_service_tail()?;
+        let raw_management_bytes: usize = self
+            .bundle
+            .management
+            .iter()
+            .map(|(header, body)| header.len() + body.as_ref().map_or(0, Vec::len))
+            .sum();
+        let raw_service_bytes: usize = self.bundle.services.iter().map(Vec::len).sum();
         if self.bundle.management.len() <= TARGET_RECORDS
-            && self
-                .bundle
-                .management
-                .iter()
-                .map(|(header, body)| header.len() + body.as_ref().map_or(0, Vec::len))
-                .sum::<usize>()
-                <= TARGET_BYTES
+            && raw_management_bytes.saturating_add(raw_service_bytes) <= TARGET_BYTES / 2
         {
             let bytes = serde_json::to_vec(self)?;
             if bytes.len() <= TARGET_BYTES {
@@ -369,18 +450,7 @@ impl MemberSync {
             }
             remaining = &remaining[count..];
         }
-        let final_page = MemberSyncWire::Page {
-            member_sync_page: Self {
-                bundle: ServiceBundle {
-                    management: Vec::new(),
-                    services: self.bundle.services.clone(),
-                },
-                device_names: self.device_names.clone(),
-                management_only: self.management_only,
-            },
-            continues: false,
-        };
-        write_bundle_bytes(&serde_json::to_vec(&final_page)?, stream).await
+        self.write_service_tail(stream).await
     }
 
     pub async fn exchange_resuming<F, Fut>(
@@ -515,34 +585,53 @@ impl MemberSync {
             } if anchor.is_some() => (member_sync_page, continues),
             MemberSyncWire::Page { .. } | MemberSyncWire::Offer { .. } => return Err(rejected()),
         };
-        if sync.bundle.management.len() > MAX_RECORDS {
+        if sync.bundle.management.len() > MAX_RECORDS || sync.bundle.services.len() > MAX_RECORDS {
             return Err(rejected());
         }
-        if resume_mode.is_some_and(|mode| {
-            mode != sync.management_only || continues || !sync.bundle.management.is_empty()
-        }) {
+        if resume_mode
+            .is_some_and(|mode| mode != sync.management_only || !sync.bundle.management.is_empty())
+        {
             return Err(rejected());
         }
+        let mut services = Vec::new();
+        let mut in_service_pages = resume_mode.is_some();
         loop {
-            if continues && sync.bundle.management.is_empty() {
+            let has_management = !sync.bundle.management.is_empty();
+            if in_service_pages && has_management {
                 return Err(rejected());
             }
-            if let Some(auth) = &mut auth {
-                sync.bundle
-                    .management
-                    .retain(|(header, _)| !auth.contains_operation(Hash::digest(header)));
-                for (header, body) in &sync.bundle.management {
-                    auth.accept_record(header, body.as_deref())
-                        .map_err(|_| rejected())?;
+            if continues && !sync.device_names.is_empty() {
+                return Err(rejected());
+            }
+            if has_management {
+                if continues && !sync.bundle.services.is_empty() {
+                    return Err(rejected());
                 }
+                if let Some(auth) = &mut auth {
+                    sync.bundle
+                        .management
+                        .retain(|(header, _)| !auth.contains_operation(Hash::digest(header)));
+                    for (header, body) in &sync.bundle.management {
+                        auth.accept_record(header, body.as_deref())
+                            .map_err(|_| rejected())?;
+                    }
+                }
+            }
+            if services.len() + sync.bundle.services.len() > MAX_RECORDS {
+                return Err(rejected());
             }
             if !continues {
                 break;
             }
-            if !sync.bundle.services.is_empty() || !sync.device_names.is_empty() {
-                return Err(rejected());
+            if has_management {
+                management.append(&mut sync.bundle.management);
+            } else {
+                if sync.management_only || sync.bundle.services.is_empty() {
+                    return Err(rejected());
+                }
+                in_service_pages = true;
+                services.append(&mut sync.bundle.services);
             }
-            management.append(&mut sync.bundle.management);
             let MemberSyncWire::Page {
                 member_sync_page: next,
                 continues: more,
@@ -550,14 +639,19 @@ impl MemberSync {
             else {
                 return Err(rejected());
             };
-            if next.mode() != sync.mode() || next.bundle.management.len() > MAX_RECORDS {
+            if next.mode() != sync.mode()
+                || next.bundle.management.len() > MAX_RECORDS
+                || next.bundle.services.len() > MAX_RECORDS
+            {
                 return Err(rejected());
             }
             sync = next;
             continues = more;
         }
         management.append(&mut sync.bundle.management);
+        services.append(&mut sync.bundle.services);
         sync.bundle.management = management;
+        sync.bundle.services = services;
         sync.restrict(sync.mode());
         Ok(sync)
     }
@@ -602,16 +696,11 @@ impl ServiceBundle {
         let auth = ManagementAuth::replay_records(anchor, &management).map_err(|_| rejected())?;
         let current =
             ServiceLedger::replay(anchor, &auth, &self.services).map_err(|_| rejected())?;
-        let policies = if incoming.services.len() > MAX_RECORDS {
-            Err(rejected())
+        let (ledger, policy_error) = if incoming.services.len() > MAX_RECORDS {
+            (current, Some(rejected()))
         } else {
-            current
-                .merge(anchor, &auth, &incoming.services)
-                .map_err(|_| rejected())
-        };
-        let (ledger, policy_error) = match policies {
-            Ok(ledger) => (ledger, None),
-            Err(error) => (current, Some(error)),
+            let (ledger, error) = current.reconcile(anchor, &auth, &incoming.services);
+            (ledger, error.map(|_| rejected()))
         };
         Ok(ServiceMerge {
             bundle: Self {
@@ -796,5 +885,251 @@ mod tests {
         wire.read_exact(&mut bytes).await.unwrap();
         assert_eq!(bytes, serde_json::to_vec(&sync).unwrap());
         assert_eq!(wire.read_u32().await.unwrap(), 0);
+    }
+
+    fn signed_genesis() -> (p2panda_core::SigningKey, NetworkAnchor, ManagementRecords) {
+        use crate::management_auth::ManagementExtension;
+        use p2panda_auth::{
+            Access, GroupsExtensionArgs,
+            group::{GroupAction, GroupMember},
+        };
+        let root = p2panda_core::SigningKey::generate();
+        let admin = p2panda_core::SigningKey::generate();
+        let create = p2panda_core::Header::builder().build(
+            &root,
+            ManagementExtension {
+                version: 1,
+                log_id: [0; 16],
+                group: GroupsExtensionArgs {
+                    group_id: root.verifying_key(),
+                    dependencies: vec![],
+                    action: GroupAction::Create {
+                        initial_members: vec![
+                            (
+                                GroupMember::Individual(root.verifying_key()),
+                                Access::manage(),
+                            ),
+                            (
+                                GroupMember::Individual(admin.verifying_key()),
+                                Access::manage(),
+                            ),
+                        ],
+                    },
+                },
+            },
+        );
+        let anchor = NetworkAnchor {
+            root: root.verifying_key(),
+            genesis: create.hash(),
+        };
+        (root, anchor, vec![(create.encode(), None)])
+    }
+
+    #[tokio::test]
+    async fn member_sync_resuming_pages_large_service_history_over_bundle_limit() {
+        let (root, anchor, management) = signed_genesis();
+        let mut device_names = DeviceNames::default();
+        device_names.set_local(&root, "LargeHistoryHost").unwrap();
+        // 300 valid-sized (16 KiB) service records filled with 0xff serialize
+        // above the 16 MiB single-frame JSON limit while staying well within
+        // the 4,096-record ledger limit.
+        let services: Vec<Vec<u8>> = (0u32..300)
+            .map(|index| {
+                let mut record = vec![0xffu8; 16 * 1024];
+                record[..4].copy_from_slice(&index.to_be_bytes());
+                record
+            })
+            .collect();
+        let sync = MemberSync::new(
+            ServiceBundle {
+                management: management.clone(),
+                services: services.clone(),
+            },
+            device_names.clone(),
+            MemberSyncMode::Full,
+        );
+        assert!(serde_json::to_vec(&sync).unwrap().len() > MAX_BUNDLE_BYTES);
+
+        // Resuming transfer (`write_resuming` <-> `read_resuming`) must page
+        // the service tail across frames and preserve management, services, and
+        // device display names.
+        let (mut sending, mut outgoing, mut sender_input) = DataStream::local(128 * 1024);
+        let (mut receiving, mut feedback, mut receiver_input) = DataStream::local(128 * 1024);
+        let writer = async {
+            sync.write_resuming(&mut sending).await?;
+            sending.finish()
+        };
+        let up = async {
+            tokio::io::copy(&mut outgoing, &mut receiver_input).await?;
+            receiver_input.shutdown().await
+        };
+        let down = async {
+            tokio::io::copy(&mut feedback, &mut sender_input).await?;
+            sender_input.shutdown().await
+        };
+        let reader = async {
+            let received = MemberSync::read_resuming(
+                &mut receiving,
+                anchor,
+                Vec::new(),
+                ManagementAuth::new(anchor),
+                |_| async { Ok(()) },
+            )
+            .await?;
+            receiving.finish()?;
+            Ok::<_, io::Error>(received)
+        };
+        let (_, _, _, resumed) = tokio::try_join!(writer, up, down, reader).unwrap();
+        assert_eq!(resumed.mode(), MemberSyncMode::Full);
+        assert_eq!(resumed.bundle.management, management);
+        assert_eq!(resumed.bundle.services, services);
+        assert_eq!(resumed.device_names, device_names);
+
+        // Non-resuming transfer (`write` <-> `read`) must also page the large
+        // service tail symmetrically.
+        let (mut sending, mut wire, _unused) = DataStream::local(128 * 1024);
+        let (mut receiving, _unused, mut input) = DataStream::local(128 * 1024);
+        let writer = async {
+            sync.write(&mut sending).await?;
+            sending.finish()
+        };
+        let relay = async {
+            tokio::io::copy(&mut wire, &mut input).await?;
+            input.shutdown().await
+        };
+        let (_, _, direct) =
+            tokio::try_join!(writer, relay, MemberSync::read(&mut receiving, anchor)).unwrap();
+        assert_eq!(direct.mode(), MemberSyncMode::Full);
+        assert_eq!(direct.bundle.management, management);
+        assert_eq!(direct.bundle.services, services);
+        assert_eq!(direct.device_names, device_names);
+    }
+
+    #[tokio::test]
+    async fn member_sync_rejects_invalid_service_pages() {
+        let (root, anchor, management) = signed_genesis();
+        let mut device_names = DeviceNames::default();
+        device_names.set_local(&root, "Peer").unwrap();
+
+        async fn read_frames(anchor: NetworkAnchor, frames: &[Vec<u8>]) -> io::Result<MemberSync> {
+            let (mut stream, _unused, mut input) = DataStream::local(128 * 1024);
+            let writer = async {
+                for frame in frames {
+                    for chunk in frame.chunks(crate::data_stream::CHUNK_BYTES) {
+                        input.write_u32(chunk.len() as u32).await?;
+                        input.write_all(chunk).await?;
+                    }
+                    input.write_u32(0).await?;
+                }
+                input.shutdown().await
+            };
+            let (_, result) = tokio::join!(writer, MemberSync::read(&mut stream, anchor));
+            result
+        }
+
+        let encode_page = |bundle: ServiceBundle,
+                           names: DeviceNames,
+                           management_only: bool,
+                           continues: bool| {
+            serde_json::to_vec(&MemberSyncWire::Page {
+                member_sync_page: MemberSync {
+                    bundle,
+                    device_names: names,
+                    management_only,
+                },
+                continues,
+            })
+            .unwrap()
+        };
+
+        // 1. Truncated continuing service page (EOF without final page).
+        let continuing_service = encode_page(
+            ServiceBundle {
+                management: Vec::new(),
+                services: vec![vec![1, 2, 3]],
+            },
+            DeviceNames::default(),
+            false,
+            true,
+        );
+        assert!(read_frames(anchor, std::slice::from_ref(&continuing_service)).await.is_err());
+
+        // 2. Empty continuing service page.
+        let empty_continuing = encode_page(
+            ServiceBundle::default(),
+            DeviceNames::default(),
+            false,
+            true,
+        );
+        let final_empty = encode_page(
+            ServiceBundle::default(),
+            DeviceNames::default(),
+            false,
+            false,
+        );
+        assert!(read_frames(anchor, &[empty_continuing, final_empty.clone()]).await.is_err());
+
+        // 3. Continuing service page in Management-only mode.
+        let mgmt_only_service = encode_page(
+            ServiceBundle {
+                management: Vec::new(),
+                services: vec![vec![9]],
+            },
+            DeviceNames::default(),
+            true,
+            true,
+        );
+        let mgmt_only_final = encode_page(
+            ServiceBundle::default(),
+            DeviceNames::default(),
+            true,
+            false,
+        );
+        assert!(read_frames(anchor, &[mgmt_only_service, mgmt_only_final]).await.is_err());
+
+        // 4. Continuing service page carrying device_names.
+        let service_with_names = encode_page(
+            ServiceBundle {
+                management: Vec::new(),
+                services: vec![vec![7]],
+            },
+            device_names,
+            false,
+            true,
+        );
+        assert!(read_frames(anchor, &[service_with_names, final_empty.clone()]).await.is_err());
+
+        // 5. Management page arriving after a continuing service page.
+        let late_management = encode_page(
+            ServiceBundle {
+                management,
+                services: Vec::new(),
+            },
+            DeviceNames::default(),
+            false,
+            false,
+        );
+        assert!(read_frames(anchor, &[continuing_service, late_management]).await.is_err());
+
+        // 6. Cumulative service count across pages exceeding MAX_RECORDS.
+        let full_page = encode_page(
+            ServiceBundle {
+                management: Vec::new(),
+                services: vec![vec![1]; MAX_RECORDS],
+            },
+            DeviceNames::default(),
+            false,
+            true,
+        );
+        let overflow_final = encode_page(
+            ServiceBundle {
+                management: Vec::new(),
+                services: vec![vec![2]],
+            },
+            DeviceNames::default(),
+            false,
+            false,
+        );
+        assert!(read_frames(anchor, &[full_page, overflow_final]).await.is_err());
     }
 }

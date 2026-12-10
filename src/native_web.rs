@@ -106,6 +106,12 @@ fn origin(value: &str) -> Result<String, ClientError> {
     }
     Ok(url.origin().ascii_serialization())
 }
+struct ProviderConfig {
+    origins: BTreeSet<String>,
+    client: reqwest::Client,
+    tls: Arc<rustls::ClientConfig>,
+}
+
 fn forward_header(name: &str) -> bool {
     !matches!(
         name.to_ascii_lowercase().as_str(),
@@ -120,6 +126,27 @@ fn forward_header(name: &str) -> bool {
             | "te"
             | "trailer"
     )
+}
+
+fn connection_nominated_headers<'a>(
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> BTreeSet<String> {
+    let mut nominated = BTreeSet::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("connection") {
+            for token in value.split(',') {
+                let token = token.trim();
+                if !token.is_empty() {
+                    nominated.insert(token.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    nominated
+}
+
+fn should_forward_header(name: &str, nominated: &BTreeSet<String>) -> bool {
+    forward_header(name) && !nominated.contains(&name.to_ascii_lowercase())
 }
 
 /// Count only waits on the HTTP target. The business stream's backpressure
@@ -334,21 +361,33 @@ impl NativeWeb {
             return Err("CONNECT is not a Web request".into());
         }
         let mut outgoing = client.request(method, &request.url).body(body);
+        let req_nominated = connection_nominated_headers(
+            request
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
         for (name, value) in request.headers {
-            if forward_header(&name) {
+            if should_forward_header(&name, &req_nominated) {
                 outgoing = outgoing.header(name, value);
             }
         }
         self.phase(owner, "requesting_target");
         let mut upstream_budget = Duration::from_secs(30);
         let mut response = upstream(&mut upstream_budget, outgoing.send()).await?;
+        let resp_nominated = connection_nominated_headers(
+            response
+                .headers()
+                .iter()
+                .filter_map(|(name, value)| value.to_str().ok().map(|v| (name.as_str(), v))),
+        );
         let head = ResponseHead {
             url: response.url().to_string(),
             status: response.status().as_u16(),
             headers: response
                 .headers()
                 .iter()
-                .filter(|(name, _)| forward_header(name.as_str()))
+                .filter(|(name, _)| should_forward_header(name.as_str(), &resp_nominated))
                 .map(|(name, value)| Ok((name.to_string(), value.to_str()?.to_string())))
                 .collect::<Result<Vec<_>, reqwest::header::ToStrError>>()?,
         };
@@ -380,7 +419,10 @@ impl NativeWeb {
         }
         Ok(())
     }
-    fn configure(&self, targets: Vec<String>, roots: Vec<String>) -> Result<(), ClientError> {
+    fn build_provider_config(
+        targets: Vec<String>,
+        roots: Vec<String>,
+    ) -> Result<ProviderConfig, ClientError> {
         if targets.is_empty() || targets.len() > 32 || roots.len() > 8 {
             return Err("invalid Web configuration".into());
         }
@@ -419,13 +461,25 @@ impl NativeWeb {
             .tls_sslkeylogfile(false)
             .tls_backend_preconfigured(tls.clone());
         let client = client.build()?;
+        Ok(ProviderConfig {
+            origins,
+            client,
+            tls: Arc::new(tls),
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.lock().unwrap().closed
+    }
+
+    fn install_provider_config(&self, config: ProviderConfig) -> Result<(), ClientError> {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return Err("Web host closed".into());
         }
-        state.origins = origins;
-        state.client = Some(client);
-        state.tls = Some(Arc::new(tls));
+        state.origins = config.origins;
+        state.client = Some(config.client);
+        state.tls = Some(config.tls);
         Ok(())
     }
     pub(crate) fn provider_enabled(&self) -> bool {
@@ -442,6 +496,36 @@ impl NativeWeb {
             "streaming_response_handles":state.responses.len(),"response_queue_capacity":web::RESPONSE_QUEUE_CAPACITY,
             "response_chunk_bytes":crate::data_stream::CHUNK_BYTES,
             "socket_handles":state.sockets.len(),"max_socket_message_bytes":web::MAX_SOCKET_MESSAGE,"socket_queue_capacity":16})
+    }
+    fn cancel_provider(&self) {
+        let state = self.state.lock().unwrap();
+        for flow in state.flows.values().filter(|flow| flow.provider) {
+            flow.cancel.cancel();
+            if let Some(connection) = &flow.connection {
+                connection.abort(1, b"Web provider disabled");
+            }
+        }
+    }
+    async fn wait_provider_flows_stopped(&self) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = self.joined.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .flows
+                    .values()
+                    .any(|flow| flow.provider)
+                {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
     }
     fn cancel_all(&self) {
         let state = self.state.lock().unwrap();
@@ -466,6 +550,8 @@ impl NativeWeb {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let notified = self.joined.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if self.state.lock().unwrap().flows.is_empty() {
                     break;
                 }
@@ -485,19 +571,22 @@ impl NativeClient {
     ) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
+        let config = NativeWeb::build_provider_config(targets, trust_roots_pem)?;
+        if client_runtime.web.is_closed() {
+            return Err("Web host closed".into());
+        }
         let node = client_runtime.node.lock().await;
         let mut services = client_runtime.services.lock().await;
         let access = services.access(&node).await?;
         if !access.member(access.local) {
             return Err("only members provide Web".into());
         }
-        client_runtime.web.configure(targets, trust_roots_pem)?;
         if let Some(change) = access.declaration_change(Service::Web, true, true) {
             services.apply(&node, &client_runtime.files, change).await?;
         }
-        client_runtime
-            .web
-            .enforce_access(&services.access(&node).await?);
+        let updated_access = services.access(&node).await?;
+        client_runtime.web.install_provider_config(config)?;
+        client_runtime.web.enforce_access(&updated_access);
         Ok(client_runtime.web.status())
     }
     pub async fn disable_web(&self) -> Result<Value, ClientError> {
@@ -508,7 +597,8 @@ impl NativeClient {
             state.tls = None;
             state.origins.clear();
         }
-        client_runtime.web.cancel_all();
+        client_runtime.web.cancel_provider();
+        client_runtime.web.wait_provider_flows_stopped().await;
         let node = client_runtime.node.lock().await;
         let mut services = client_runtime.services.lock().await;
         let access = services.access(&node).await?;
@@ -560,9 +650,9 @@ impl NativeClient {
         request: WebRequest,
     ) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
+        let owner = Self::prepare_web_request(&client_runtime, &address, &request).await?;
         let mut tasks = client_runtime.web.tasks.lock().await;
         while tasks.try_join_next().is_some() {}
-        let owner = Self::prepare_web_request(&client_runtime, &address, &request).await?;
         let id = owner.id;
         let slot = Arc::new(RequestSlot {
             cancel: owner.cancel.clone(),
@@ -640,6 +730,8 @@ impl NativeClient {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let notified = slot.joined.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if slot.done.load(Ordering::Acquire) {
                     break;
                 }
@@ -658,9 +750,9 @@ impl NativeClient {
         request: WebRequest,
     ) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
+        let owner = Self::prepare_web_request(&client_runtime, &address, &request).await?;
         let mut tasks = client_runtime.web.tasks.lock().await;
         while tasks.try_join_next().is_some() {}
-        let owner = Self::prepare_web_request(&client_runtime, &address, &request).await?;
         let id = owner.id;
         let (slot, sender) = web::ResponseSlot::new(owner.cancel.clone());
         {
@@ -753,5 +845,181 @@ impl NativeWeb {
                 Ok::<_, ClientError>(response)
             } => result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{admission_gate::AdmissionGate, admission_proof::AdmissionScope};
+    use std::sync::atomic::AtomicU64;
+
+    fn test_web() -> Arc<NativeWeb> {
+        let local_id = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
+        let gate = AdmissionGate::new(local_id, AdmissionScope::new([1u8; 32], 1), None);
+        NativeWeb::new(gate, Arc::new(AtomicU64::new(1)))
+    }
+
+    fn test_peer(seed: u8) -> VerifyingKey {
+        VerifyingKey::from_bytes(iroh::SecretKey::from_bytes(&[seed; 32]).public().as_bytes())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancel_provider_only_stops_provider_flows_and_preserves_consumer_flows() {
+        let web = test_web();
+        let peer_a = test_peer(11);
+        let peer_b = test_peer(22);
+        let provider_cancel = CancellationToken::new();
+        let consumer_cancel = CancellationToken::new();
+        let (response_slot, _sender) = web::ResponseSlot::new(consumer_cancel.clone());
+        let request_slot = Arc::new(RequestSlot {
+            cancel: consumer_cancel.clone(),
+            result: Mutex::new(None),
+            done: AtomicBool::new(false),
+            joined: Default::default(),
+        });
+
+        let provider_owner = FlowOwner {
+            runtime: web.clone(),
+            id: 1,
+            cancel: provider_cancel.clone(),
+        };
+        let consumer_owner = FlowOwner {
+            runtime: web.clone(),
+            id: 2,
+            cancel: consumer_cancel.clone(),
+        };
+        {
+            let mut state = web.state.lock().unwrap();
+            state.flows.insert(
+                1,
+                Flow {
+                    peer: peer_a,
+                    provider: true,
+                    origin: Some("http://127.0.0.1:8080".into()),
+                    connection: None,
+                    cancel: provider_cancel.clone(),
+                    phase: "serving",
+                    completed: false,
+                },
+            );
+            state.flows.insert(
+                2,
+                Flow {
+                    peer: peer_b,
+                    provider: false,
+                    origin: None,
+                    connection: None,
+                    cancel: consumer_cancel.clone(),
+                    phase: "streaming_response",
+                    completed: false,
+                },
+            );
+            state.responses.insert(2, response_slot.clone());
+            state.requests.insert(3, request_slot.clone());
+        }
+
+        web.cancel_provider();
+        assert!(provider_cancel.is_cancelled());
+        assert!(!consumer_cancel.is_cancelled());
+        assert!(!response_slot.cancel.is_cancelled());
+        assert!(!request_slot.cancel.is_cancelled());
+
+        let wait = web.wait_provider_flows_stopped();
+        let drop_provider = async {
+            tokio::task::yield_now().await;
+            drop(provider_owner);
+        };
+        tokio::join!(wait, drop_provider);
+
+        // Consumer flow remains active while provider flow has drained.
+        assert!(!consumer_cancel.is_cancelled());
+        assert!(web.state.lock().unwrap().flows.contains_key(&2));
+        assert!(!web.state.lock().unwrap().flows.contains_key(&1));
+        drop(consumer_owner);
+    }
+
+    #[test]
+    fn build_and_install_provider_config_keeps_state_clean_until_commit() {
+        let web = test_web();
+        assert!(!web.provider_enabled());
+        assert!(NativeWeb::build_provider_config(vec![], vec![]).is_err());
+        assert!(!web.provider_enabled());
+
+        let config =
+            NativeWeb::build_provider_config(vec!["http://127.0.0.1:8080/app".into()], vec![])
+                .unwrap();
+        // Building config must not mutate NativeWeb state before declaration succeeds.
+        assert!(!web.provider_enabled());
+        assert!(web.state.lock().unwrap().origins.is_empty());
+
+        web.install_provider_config(config).unwrap();
+        assert!(web.provider_enabled());
+        assert!(
+            web.state
+                .lock()
+                .unwrap()
+                .origins
+                .contains("http://127.0.0.1:8080")
+        );
+
+        web.state.lock().unwrap().closed = true;
+        let next =
+            NativeWeb::build_provider_config(vec!["http://127.0.0.1:9090".into()], vec![]).unwrap();
+        assert!(web.install_provider_config(next).is_err());
+    }
+
+    #[test]
+    fn connection_nominated_hop_by_hop_headers_are_filtered() {
+        let headers = [
+            ("Connection", "keep-alive, X-Hop-Secret, X-Temp"),
+            ("X-Hop-Secret", "drop-me"),
+            ("X-Temp", "drop-me-too"),
+            ("X-App-Header", "keep-me"),
+            ("Transfer-Encoding", "chunked"),
+        ];
+        let nominated = connection_nominated_headers(headers);
+        assert!(!should_forward_header("Connection", &nominated));
+        assert!(!should_forward_header("x-hop-secret", &nominated));
+        assert!(!should_forward_header("X-Temp", &nominated));
+        assert!(!should_forward_header("Transfer-Encoding", &nominated));
+        assert!(should_forward_header("X-App-Header", &nominated));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_provider_flows_stopped_does_not_lose_concurrent_wakeup() {
+        let web = test_web();
+        let peer = test_peer(33);
+        let started = std::time::Instant::now();
+        for id in 1..=200u64 {
+            let cancel = CancellationToken::new();
+            let owner = FlowOwner {
+                runtime: web.clone(),
+                id,
+                cancel: cancel.clone(),
+            };
+            web.state.lock().unwrap().flows.insert(
+                id,
+                Flow {
+                    peer,
+                    provider: true,
+                    origin: Some("http://127.0.0.1:8080".into()),
+                    connection: None,
+                    cancel,
+                    phase: "serving",
+                    completed: false,
+                },
+            );
+            let dropper = tokio::spawn(async move {
+                drop(owner);
+            });
+            web.wait_provider_flows_stopped().await;
+            dropper.await.unwrap();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "lost wakeup would stall for the 5s wait_provider_flows_stopped timeout"
+        );
     }
 }

@@ -260,12 +260,12 @@ impl ViewerPrefsStore {
         if next == guard.prefs {
             return Ok((guard.rev, guard.prefs));
         }
-        guard.rev = guard.rev.saturating_add(1);
-        guard.prefs = next;
-        self.tx.send_replace((guard.rev, next));
         if let Some(dir) = guard.data_dir.as_deref() {
             next.save(dir)?;
         }
+        guard.rev = guard.rev.saturating_add(1);
+        guard.prefs = next;
+        self.tx.send_replace((guard.rev, next));
         Ok((guard.rev, next))
     }
 
@@ -541,5 +541,41 @@ mod tests {
         assert!(!reloaded.audio_enabled());
         assert_eq!(reloaded.audio_volume_percent(), 75);
         assert!(!reloaded.host_mute_enabled());
+    }
+
+    #[test]
+    fn failed_save_does_not_mutate_memory_or_notify_subscribers_and_retry_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocked-data-dir");
+        fs::write(&blocker, b"not a directory").expect("create blocking file");
+
+        let store = ViewerPrefsStore::open(blocker.clone());
+        let mut rx = store.subscribe();
+        let initial = ViewerPrefs::default();
+        assert_eq!(store.current_with_rev(), (0, initial));
+
+        // Save must fail because `blocker` is a regular file, not a directory.
+        let _err = store
+            .set_audio_enabled(false)
+            .expect_err("save to file-backed data_dir path must fail");
+
+        // In-memory prefs, revision, and subscribers must remain completely untouched.
+        assert_eq!(store.current_with_rev(), (0, initial));
+        assert!(store.audio_enabled());
+        assert!(!rx.has_changed().expect("watch channel open"));
+        assert_eq!(*rx.borrow(), (0, initial));
+
+        // Clearing the disk failure and retrying the exact same update must NOT
+        // short-circuit as unchanged, and must persist and publish rev 1.
+        fs::remove_file(&blocker).expect("remove blocking file");
+        let (rev, saved) = store
+            .set_audio_enabled(false)
+            .expect("retry after clearing disk error succeeds");
+        assert_eq!(rev, 1);
+        assert!(!saved.audio_enabled);
+        assert_eq!(store.current_with_rev(), (1, saved));
+        assert!(rx.has_changed().expect("subscriber notified on persisted write"));
+        assert_eq!(*rx.borrow_and_update(), (1, saved));
+        assert_eq!(ViewerPrefs::load(&blocker), saved);
     }
 }

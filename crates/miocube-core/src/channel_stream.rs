@@ -50,6 +50,32 @@ impl Drop for CarrierFence {
     }
 }
 
+struct OpeningStreamFence {
+    stream: iroh::endpoint::StreamControl,
+    drop_code: Option<u32>,
+}
+
+impl OpeningStreamFence {
+    fn new(stream: iroh::endpoint::StreamControl, code: u32) -> Self {
+        Self {
+            stream,
+            drop_code: Some(code),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.drop_code = None;
+    }
+}
+
+impl Drop for OpeningStreamFence {
+    fn drop(&mut self) {
+        if let Some(code) = self.drop_code {
+            self.stream.abort(code.into());
+        }
+    }
+}
+
 pub struct ChannelStream {
     // Drop the fence before the streams, including during Open/Ready.
     pub(crate) fence: CarrierFence,
@@ -279,7 +305,10 @@ pub async fn open_scoped_terminal(
     // A guest has its own authorized terminal connection, not a member
     // session. The first stream retains the terminal request envelope.
     let control = DataStream::open(connection).await?;
+    let mut control_fence = OpeningStreamFence::new(control.quic_control(), END_CHANNEL);
     let (mut send, recv) = connection.open_bi().await.map_err(io::Error::other)?;
+    let fence = CarrierFence::new(send.control(), control.quic_control(), END_CHANNEL);
+    control_fence.disarm();
     let request = match previous {
         Some(previous) => previous.next_attempt()?,
         None => {
@@ -296,7 +325,12 @@ pub async fn open_scoped_terminal(
     let attempt = Attempt::from_request(&request)?;
     attempt.write(&mut send).await?;
     Ok((
-        ChannelStream::new((send, recv), control, attempt),
+        ChannelStream {
+            fence,
+            data: (send, recv),
+            control,
+            attempt,
+        },
         request,
     ))
 }
@@ -307,10 +341,18 @@ pub async fn accept_scoped_terminal(
     control: DataStream,
     request: &ChannelRequest,
 ) -> io::Result<ChannelStream> {
+    let mut control_fence = OpeningStreamFence::new(control.quic_control(), END_CHANNEL);
     let (send, mut recv) = connection.accept_bi().await.map_err(io::Error::other)?;
+    let fence = CarrierFence::new(send.control(), control.quic_control(), END_CHANNEL);
+    control_fence.disarm();
     let attempt = Attempt::read(&mut recv).await?;
     attempt.matches(request)?;
-    Ok(ChannelStream::new((send, recv), control, attempt))
+    Ok(ChannelStream {
+        fence,
+        data: (send, recv),
+        control,
+        attempt,
+    })
 }
 
 pub struct MemberPair {
@@ -497,5 +539,159 @@ impl Drop for Pending<'_> {
         {
             waiting.remove(&self.key);
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod scoped_terminal_fence_tests {
+    use super::*;
+    use std::{
+        net::{Ipv4Addr, SocketAddrV4},
+        time::Duration,
+    };
+
+    const TEST_ALPN: &[u8] = b"miopunch/scoped-terminal-fence-test/1";
+
+    async fn loopback_pair() -> (iroh::Endpoint, iroh::Endpoint, Connection, Connection) {
+        let server = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .expect("bind loopback server")
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind()
+            .await
+            .expect("server bind");
+        let client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .expect("bind loopback client")
+            .bind()
+            .await
+            .expect("client bind");
+        let addr = server.addr();
+        let (client_conn, server_conn) = tokio::join!(
+            client.connect(addr, TEST_ALPN),
+            async {
+                let incoming = server.accept().await.expect("incoming");
+                incoming.await
+            }
+        );
+        (
+            client,
+            server,
+            client_conn.expect("client connect"),
+            server_conn.expect("server accept"),
+        )
+    }
+
+    #[tokio::test]
+    async fn open_scoped_terminal_resets_both_streams_when_failing_before_attempt_write() {
+        let (client, server, client_conn, server_conn) = loopback_pair().await;
+        let bad_previous = ChannelRequest {
+            origin: ChannelOrigin {
+                connection: [7u8; 32],
+                stream: 1,
+            },
+            id: "not-valid-hex".to_string(),
+            resume: false,
+            generation: 0,
+        };
+
+        let result = open_scoped_terminal(&client_conn, Some(&bad_previous)).await;
+        assert!(result.is_err());
+
+        for _ in 0..2 {
+            let (_send, mut recv) = tokio::time::timeout(Duration::from_secs(2), server_conn.accept_bi())
+                .await
+                .expect("peer should receive reset stream")
+                .expect("accept_bi");
+            let reset = tokio::time::timeout(Duration::from_secs(2), recv.received_reset())
+                .await
+                .expect("reset frame should arrive")
+                .expect("received_reset");
+            assert_eq!(reset, Some(END_CHANNEL.into()));
+        }
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn accept_scoped_terminal_resets_both_streams_on_mismatch_and_cancellation() {
+        let (client, server, client_conn, server_conn) = loopback_pair().await;
+        let expected = ChannelRequest::new(ChannelOrigin {
+            connection: [9u8; 32],
+            stream: 42,
+        });
+
+        // Case 1: Attempt mismatch during accept_scoped_terminal resets both streams.
+        let (mut ctrl_send, mut ctrl_recv) = client_conn.open_bi().await.expect("open control");
+        ctrl_send.write_all(&[1]).await.expect("prime control");
+        let (srv_ctrl_send, mut srv_ctrl_recv) = server_conn.accept_bi().await.expect("accept control");
+        let mut prime = [0u8; 1];
+        srv_ctrl_recv.read_exact(&mut prime).await.expect("read control prime");
+        let srv_control = DataStream::from_parts(srv_ctrl_send, srv_ctrl_recv);
+
+        let (mut data_send, mut data_recv) = client_conn.open_bi().await.expect("open data");
+        let wrong_attempt = Attempt {
+            id: [0x55; 16],
+            generation: 0,
+            resume: false,
+        };
+        wrong_attempt.write(&mut data_send).await.expect("write mismatched attempt");
+
+        let err = accept_scoped_terminal(&server_conn, srv_control, &expected)
+            .await
+            .err()
+            .expect("mismatched attempt must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), data_recv.received_reset())
+                .await
+                .expect("data reset timeout")
+                .expect("data received_reset"),
+            Some(END_CHANNEL.into())
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), ctrl_recv.received_reset())
+                .await
+                .expect("control reset timeout")
+                .expect("control received_reset"),
+            Some(END_CHANNEL.into())
+        );
+
+        // Case 2: Cancellation while waiting to read Attempt resets both streams.
+        let (mut ctrl_send2, mut ctrl_recv2) = client_conn.open_bi().await.expect("open control 2");
+        ctrl_send2.write_all(&[2]).await.expect("prime control 2");
+        let (srv_ctrl_send2, mut srv_ctrl_recv2) = server_conn.accept_bi().await.expect("accept control 2");
+        srv_ctrl_recv2.read_exact(&mut prime).await.expect("read control prime 2");
+        let srv_control2 = DataStream::from_parts(srv_ctrl_send2, srv_ctrl_recv2);
+
+        let (mut data_send2, mut data_recv2) = client_conn.open_bi().await.expect("open data 2");
+        data_send2.write_all(&[0xAA]).await.expect("partial attempt byte");
+
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(50),
+            accept_scoped_terminal(&server_conn, srv_control2, &expected),
+        )
+        .await;
+        assert!(timed_out.is_err(), "partial attempt should time out and cancel");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), data_recv2.received_reset())
+                .await
+                .expect("data2 reset timeout")
+                .expect("data2 received_reset"),
+            Some(END_CHANNEL.into())
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), ctrl_recv2.received_reset())
+                .await
+                .expect("control2 reset timeout")
+                .expect("control2 received_reset"),
+            Some(END_CHANNEL.into())
+        );
+
+        client.close().await;
+        server.close().await;
     }
 }

@@ -42,7 +42,7 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-#[cfg(feature = "host-runtime")]
+#[cfg(any(test, feature = "host-runtime"))]
 use crate::diagnostics;
 use crate::{
     Ui, control,
@@ -248,6 +248,21 @@ impl Snapshot {
             .get(peer)
             .and_then(|ping| ping.last.as_ref())
             .map(|ping| ping.request_id)
+    }
+
+    #[cfg(any(test, feature = "host-runtime"))]
+    pub(crate) fn set_service_log_status(
+        &mut self,
+        path: Option<PathBuf>,
+        log_error: Option<String>,
+    ) {
+        self.log_path = path;
+        let next_error = if self.log_path.is_some() {
+            None
+        } else {
+            log_error
+        };
+        self.log_error = diagnostics::sync_error(self.log_error.as_ref(), next_error);
     }
 
     #[cfg(feature = "host-runtime")]
@@ -546,12 +561,7 @@ impl Controller {
         path: Option<PathBuf>,
         log_error: Option<String>,
     ) {
-        view.log_path = path;
-        if view.log_path.is_some() {
-            view.log_error = None;
-        } else if let Some(err) = log_error {
-            view.log_error = diagnostics::record_error(err);
-        }
+        view.set_service_log_status(path, log_error);
     }
 
     pub(crate) fn start_service_ping(

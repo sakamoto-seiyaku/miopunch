@@ -34,7 +34,7 @@ use super::{
     agent_protocol::{
         AgentInputPacket, PriorityEgressTx, StreamInputWireEvent, VideoFragmentReassembler,
         decode_audio_frame, decode_button, decode_cursor_update, decode_input_packet,
-        encode_input_packet, encode_release_input, priority_egress_channel,
+        encode_desktop_release_packet, encode_input_packet, priority_egress_channel,
     },
     ipc::{BinaryChannelKind, ControlMessage, FrameReader, IpcError, IpcFrame, WRITE_TIMEOUT},
     leases::LeaseRegistry,
@@ -946,6 +946,9 @@ impl AgentBridgeHub {
                     generation: focus_gen,
                     reason,
                 } => {
+                    self.desktop_input
+                        .focus_generation
+                        .fetch_max(focus_gen.saturating_add(1), Ordering::AcqRel);
                     let mut route = self.desktop_input.active_route.lock().unwrap();
                     if let Some((active_gen, stop)) = route.as_ref()
                         && *active_gen == focus_gen
@@ -997,6 +1000,7 @@ impl AgentBridgeHub {
                                             height: reconf.height,
                                             first_frame: video.frame,
                                             topology: reconf.topology,
+                                            on_epoch_switch: None,
                                         }
                                     } else {
                                         HostStreamItem::Frame(video.frame)
@@ -1658,20 +1662,26 @@ impl DesktopHost for AgentDesktopHost {
     }
 
     fn release(&self, input: Input) {
-        let Some(kind) = encode_release_input(input) else {
+        if !matches!(input, Input::Key { .. } | Input::Button { .. }) {
             return;
-        };
-        let focus_generation = self
+        }
+        // Advance Service and Agent focus_generation symmetrically so queued
+        // P1 ops predating this release are fenced without desynchronizing
+        // future injects on the Service side.
+        let next_gen = self
             .hub
             .desktop_input
             .focus_generation
-            .load(Ordering::Acquire);
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        let Some(frame) = encode_desktop_release_packet(next_gen, input) else {
+            return;
+        };
         if let Some(egress) = self.hub.active_egress() {
-            // P0 control priority: key/button release overtakes queued input/media.
-            egress.send_p0_control(ControlMessage::DesktopInputRelease {
-                focus_generation,
-                kind,
-            });
+            // P0 priority binary DesktopRelease preserves exact `down` edge
+            // (including Escape tap `down: true` + `down: false`) and uses
+            // reserved P0 release capacity.
+            egress.send_p0_frame(frame);
         }
     }
 }
@@ -1787,6 +1797,122 @@ pub(crate) async fn run_stream_suspension_coordinator(
     }
 }
 
+/// Probes whether `node_dir` already contains persisted MioCube node state.
+///
+/// Returns:
+/// - `Ok(false)` ONLY when `node_dir` does not exist (`NotFound`) or is a
+///   readable directory containing none of the persisted node-state markers.
+/// - `Ok(true)` when any persisted node-state marker exists.
+/// - `Err(io::Error)` on real filesystem failures (e.g., `PermissionDenied`,
+///   broken path, or non-directory at `node_dir`) so callers never silently
+///   collapse an unreadable initialized node into "fresh un-onboarded".
+#[cfg(any(windows, test))]
+pub(crate) fn probe_initialized_node_state(node_dir: &std::path::Path) -> io::Result<bool> {
+    let meta = match std::fs::metadata(node_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("node state path '{}' is not a directory", node_dir.display()),
+        ));
+    }
+    const NODE_STATE_MARKERS: &[&str] = &[
+        "node.key",
+        "network.anchor",
+        "management.sqlite",
+        // Legacy / compatibility marker names
+        "anchor",
+        "management.db",
+        "identity.key",
+        "migration.invitation",
+        "migration.managed",
+        "migration.restart",
+        "replacement.source",
+        "replacement.retired",
+    ];
+    for name in NODE_STATE_MARKERS {
+        if node_dir.join(name).try_exists()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Returns `true` when `node_dir` already contains persisted MioCube node state.
+/// Prefer [`probe_initialized_node_state`] whenever filesystem errors must be
+/// propagated rather than collapsed.
+#[cfg(any(windows, test))]
+pub(crate) fn has_initialized_node_state(node_dir: &std::path::Path) -> bool {
+    probe_initialized_node_state(node_dir).unwrap_or(false)
+}
+
+/// Bounded backoff schedule used when retrying recoverable Session 0
+/// `NativeClient` open failures (`HostLease` contention or transient startup errors).
+#[cfg(any(windows, test))]
+pub(crate) const UNATTENDED_OPEN_RETRY_BACKOFF: &[Duration] = &[
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
+
+/// Returns the bounded retry delay for `attempt` (0-indexed).
+#[cfg(any(windows, test))]
+pub(crate) fn unattended_open_retry_delay(attempt: usize) -> Duration {
+    let idx = attempt.min(UNATTENDED_OPEN_RETRY_BACKOFF.len().saturating_sub(1));
+    UNATTENDED_OPEN_RETRY_BACKOFF[idx]
+}
+
+/// Structured failure returned when opening an already-initialized Session 0
+/// MioCube node fails.
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum UnattendedOpenError {
+    /// Another process temporarily holds the directory's `HostLease`.
+    LeaseContention {
+        node_dir: std::path::PathBuf,
+        detail: String,
+    },
+    /// Persisted node state exists on disk, but `NativeClient::open` failed.
+    OpenFailed {
+        node_dir: std::path::PathBuf,
+        detail: String,
+    },
+}
+
+#[cfg(any(windows, test))]
+impl UnattendedOpenError {
+    /// Classifies whether this failure should be retried with bounded backoff.
+    pub(crate) fn is_retryable(&self) -> bool {
+        match self {
+            Self::LeaseContention { .. } | Self::OpenFailed { .. } => true,
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl std::fmt::Display for UnattendedOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LeaseContention { node_dir, detail } => write!(
+                f,
+                "Session 0 HostLease contention at '{}': {detail}",
+                node_dir.display()
+            ),
+            Self::OpenFailed { node_dir, detail } => write!(
+                f,
+                "Session 0 NativeClient::open failed at '{}': {detail}",
+                node_dir.display()
+            ),
+        }
+    }
+}
+
 /// Service-side unattended `NativeClient` coordinator running inside Session 0.
 #[cfg(windows)]
 pub struct ServiceClientCoordinator {
@@ -1795,6 +1921,7 @@ pub struct ServiceClientCoordinator {
     client: Option<Arc<crate::native_client::NativeClient>>,
     _lease: Option<crate::client_host::HostLease>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    last_open_error: Option<String>,
 }
 
 /// Installs `AgentDesktopHost`, restores `DesktopStreamHost`, binds the
@@ -1853,16 +1980,15 @@ pub async fn attach_service_client_subsystems(
 
 #[cfg(windows)]
 impl ServiceClientCoordinator {
-    /// Starts unattended hosting in Session 0 if `data_dir` contains an
-    /// initialized MioCube node. When `data_dir` has not yet been onboarded,
-    /// returns an idle coordinator so the Windows Service stays `SERVICE_RUNNING`
-    /// cleanly without failing startup.
-    pub async fn start_unattended(
+    /// Creates an idle Session 0 coordinator with persisted host-mute settings
+    /// loaded and companion-PID synchronization active, before attempting to
+    /// open an existing node.
+    pub fn new_idle(
         data_dir: &std::path::Path,
         hub: Arc<AgentBridgeHub>,
         leases: LeaseRegistry,
         shutdown: CancellationToken,
-    ) -> Result<Self, String> {
+    ) -> Self {
         let task_cancel = shutdown.child_token();
         // Initialize unattended host auto-mute from persisted machine preferences
         // (defaults to `true` when unset, matching docs/specs/services/stream.md).
@@ -1870,41 +1996,79 @@ impl ServiceClientCoordinator {
 
         let mut tasks = Vec::new();
         tasks.push(tokio::spawn(run_companion_pid_sync(
-            leases.clone(),
+            leases,
             Arc::clone(&hub),
             task_cancel.child_token(),
         )));
 
-        if !data_dir.exists() {
-            info!(
-                data_dir = %data_dir.display(),
-                "Service data_dir does not exist yet; unattended NativeClient idle until onboarded"
-            );
-            return Ok(Self {
-                hub,
-                shutdown: task_cancel,
-                client: None,
-                _lease: None,
-                tasks,
-            });
+        Self {
+            hub,
+            shutdown: task_cancel,
+            client: None,
+            _lease: None,
+            tasks,
+            last_open_error: None,
+        }
+    }
+
+    /// Attempts to open an already-initialized MioCube node under `data_dir`.
+    ///
+    /// - Returns `Ok(false)` ONLY when no initialized node state exists on disk
+    ///   (fresh installation awaiting onboarding).
+    /// - Returns `Ok(true)` when the node is opened and subsystems are attached.
+    /// - Returns `Err(UnattendedOpenError)` when initialized node state exists
+    ///   but `HostLease::acquire` or `NativeClient::open` fails, retaining the
+    ///   error text on this coordinator rather than silently collapsing to idle.
+    pub(crate) async fn try_open_unattended(
+        &mut self,
+        data_dir: &std::path::Path,
+        leases: LeaseRegistry,
+    ) -> Result<bool, UnattendedOpenError> {
+        if self.client.is_some() {
+            return Ok(true);
         }
 
         let node_dir = super::config::ServiceConfig::canonical_node_dir(data_dir);
-        let host_lease = match crate::client_host::HostLease::acquire(&node_dir) {
-            Ok(lease) => lease,
+        match probe_initialized_node_state(&node_dir) {
+            Ok(false) => {
+                self.last_open_error = None;
+                info!(
+                    data_dir = %data_dir.display(),
+                    node_dir = %node_dir.display(),
+                    "Service data_dir has no initialized MioCube node yet; unattended NativeClient idle until onboarded"
+                );
+                return Ok(false);
+            }
+            Ok(true) => {}
             Err(err) => {
+                let open_err = UnattendedOpenError::OpenFailed {
+                    node_dir: node_dir.clone(),
+                    detail: format!("failed to inspect node state directory: {err}"),
+                };
+                self.last_open_error = Some(open_err.to_string());
                 warn!(
                     data_dir = %node_dir.display(),
                     %err,
-                    "failed to acquire HostLease in Session 0 Service; unattended NativeClient idle"
+                    "failed to inspect Session 0 node state directory"
                 );
-                return Ok(Self {
-                    hub,
-                    shutdown: task_cancel,
-                    client: None,
-                    _lease: None,
-                    tasks,
-                });
+                return Err(open_err);
+            }
+        }
+
+        let host_lease = match crate::client_host::HostLease::acquire(&node_dir) {
+            Ok(lease) => lease,
+            Err(err) => {
+                let open_err = UnattendedOpenError::LeaseContention {
+                    node_dir: node_dir.clone(),
+                    detail: err.to_string(),
+                };
+                self.last_open_error = Some(open_err.to_string());
+                warn!(
+                    data_dir = %node_dir.display(),
+                    %err,
+                    "failed to acquire HostLease for initialized Session 0 node"
+                );
+                return Err(open_err);
             }
         };
 
@@ -1916,40 +2080,61 @@ impl ServiceClientCoordinator {
         {
             Ok(client) => Arc::new(client),
             Err(err) => {
-                info!(
+                let open_err = UnattendedOpenError::OpenFailed {
+                    node_dir: host_lease.directory().to_path_buf(),
+                    detail: err.to_string(),
+                };
+                self.last_open_error = Some(open_err.to_string());
+                warn!(
                     data_dir = %host_lease.directory().display(),
                     %err,
-                    "NativeClient node not yet initialized in data_dir; unattended hosting idle"
+                    "failed to open initialized Session 0 NativeClient"
                 );
                 drop(host_lease);
-                return Ok(Self {
-                    hub,
-                    shutdown: task_cancel,
-                    client: None,
-                    _lease: None,
-                    tasks,
-                });
+                return Err(open_err);
             }
         };
 
-        tasks.push(
+        self.tasks.push(
             attach_service_client_subsystems(
                 &client,
-                &hub,
+                &self.hub,
                 leases,
-                task_cancel.child_token(),
+                self.shutdown.child_token(),
                 host_lease.directory(),
             )
             .await,
         );
 
-        Ok(Self {
-            hub,
-            shutdown: task_cancel,
-            client: Some(client),
-            _lease: Some(host_lease),
-            tasks,
-        })
+        self.client = Some(client);
+        self._lease = Some(host_lease);
+        self.last_open_error = None;
+        Ok(true)
+    }
+
+    /// Starts unattended hosting in Session 0 if `data_dir` contains an
+    /// initialized MioCube node. Fresh un-onboarded installations return an
+    /// idle coordinator (`client() == None`); open failures on an initialized
+    /// node return `Err` instead of silently collapsing to idle.
+    #[allow(dead_code)]
+    pub async fn start_unattended(
+        data_dir: &std::path::Path,
+        hub: Arc<AgentBridgeHub>,
+        leases: LeaseRegistry,
+        shutdown: CancellationToken,
+    ) -> Result<Self, String> {
+        let mut coordinator = Self::new_idle(data_dir, hub, leases.clone(), shutdown);
+        if let Err(err) = coordinator.try_open_unattended(data_dir, leases).await {
+            let msg = err.to_string();
+            coordinator.shutdown().await;
+            return Err(msg);
+        }
+        Ok(coordinator)
+    }
+
+    /// Returns the most recent unattended node open error, if any.
+    pub fn last_open_error(&self) -> Option<&str> {
+        self.last_open_error.as_deref()
     }
 
     /// Returns a cloned handle to the active Session 0 `NativeClient`, if initialized.
@@ -2262,5 +2447,142 @@ mod generation_state_tests {
         assert!(hub.desktop_input.monitors.lock().unwrap().is_empty());
         assert!(!hub.desktop_input.interactive.load(Ordering::Acquire));
         assert_eq!(callbacks.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn unattended_node_state_detection_and_backoff_distinguish_uninitialized_from_open_errors() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let missing = temp.path().join("does-not-exist");
+        assert!(!has_initialized_node_state(&missing));
+
+        let empty = temp.path().join("empty-node");
+        std::fs::create_dir_all(&empty).expect("mkdir");
+        assert!(!has_initialized_node_state(&empty));
+        // A leftover HostLease lock file alone is not an initialized node.
+        std::fs::write(empty.join("host.lock"), b"1234").expect("write lock");
+        assert!(!has_initialized_node_state(&empty));
+
+        // Persisted node identity or management DB marks the directory as initialized.
+        let with_key = temp.path().join("with-key");
+        std::fs::create_dir_all(&with_key).expect("mkdir");
+        std::fs::write(with_key.join("node.key"), b"key").expect("write key");
+        assert!(has_initialized_node_state(&with_key));
+
+        let with_db = temp.path().join("with-db");
+        std::fs::create_dir_all(&with_db).expect("mkdir");
+        std::fs::write(with_db.join("management.db"), b"db").expect("write db");
+        assert!(has_initialized_node_state(&with_db));
+
+        let lease_err = UnattendedOpenError::LeaseContention {
+            node_dir: with_key.clone(),
+            detail: "already locked".to_owned(),
+        };
+        assert!(lease_err.is_retryable());
+        assert!(lease_err.to_string().contains("HostLease contention"));
+
+        let open_err = UnattendedOpenError::OpenFailed {
+            node_dir: with_db.clone(),
+            detail: "transient io".to_owned(),
+        };
+        assert!(open_err.is_retryable());
+        assert!(open_err.to_string().contains("NativeClient::open failed"));
+
+        // Bounded backoff progresses monotonically and saturates at 30s.
+        assert_eq!(unattended_open_retry_delay(0), Duration::from_secs(1));
+        assert_eq!(unattended_open_retry_delay(1), Duration::from_secs(2));
+        assert_eq!(unattended_open_retry_delay(5), Duration::from_secs(30));
+        assert_eq!(unattended_open_retry_delay(99), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn probe_initialized_node_state_detects_real_markers_and_propagates_fs_errors() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // Real network.anchor and management.sqlite markers from native_network.rs.
+        let with_anchor = temp.path().join("with-anchor");
+        std::fs::create_dir_all(&with_anchor).expect("mkdir");
+        std::fs::write(with_anchor.join("network.anchor"), b"anchor").expect("write anchor");
+        assert_eq!(probe_initialized_node_state(&with_anchor).unwrap(), true);
+
+        let with_sqlite = temp.path().join("with-sqlite");
+        std::fs::create_dir_all(&with_sqlite).expect("mkdir");
+        std::fs::write(with_sqlite.join("management.sqlite"), b"sqlite").expect("write sqlite");
+        assert_eq!(probe_initialized_node_state(&with_sqlite).unwrap(), true);
+
+        // Non-directory at node_dir must return Err rather than silently Ok(false).
+        let not_a_dir = temp.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, b"corrupt").expect("write file");
+        assert!(probe_initialized_node_state(&not_a_dir).is_err());
+
+        // Missing path cleanly returns Ok(false).
+        let missing = temp.path().join("missing-node-dir");
+        assert_eq!(probe_initialized_node_state(&missing).unwrap(), false);
+    }
+
+    #[tokio::test]
+    async fn agent_desktop_host_release_preserves_escape_down_and_syncs_focus_generation() {
+        let hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+            (CtrlAltDelOutcome::Unavailable, None)
+        })));
+        let (egress_tx, mut egress_rx) = priority_egress_channel();
+        {
+            let mut active = hub.active_agent.lock().unwrap();
+            active.highest_generation = 1;
+            active.current = Some(ActiveAgentHandle {
+                generation: 1,
+                egress: egress_tx.clone(),
+                cancel: CancellationToken::new(),
+            });
+        }
+        hub.desktop_input.focus_generation.store(5, Ordering::Release);
+
+        let host = hub.desktop_input_host();
+        let esc_down = Input::Key {
+            key: PhysicalKey {
+                page: 0x07,
+                usage: 0x29,
+            },
+            down: true,
+        };
+        host.release(esc_down);
+        assert_eq!(
+            hub.desktop_input.focus_generation.load(Ordering::Acquire),
+            6,
+            "release must advance Service focus_generation symmetrically"
+        );
+
+        let frame = egress_rx.recv().await.expect("P0 release frame");
+        let IpcFrame::Binary(bin) = frame else {
+            panic!("expected binary DesktopRelease frame");
+        };
+        assert_eq!(bin.channel, BinaryChannelKind::DesktopInputEvent);
+        assert_eq!(
+            decode_input_packet(&bin.payload).unwrap(),
+            AgentInputPacket::DesktopRelease {
+                focus_generation: 6,
+                input: esc_down,
+            }
+        );
+
+        // DesktopInputFocusEnded from Agent must also advance focus_generation.
+        let stop = FocusStop::new_for_agent();
+        *hub.desktop_input.active_route.lock().unwrap() = Some((6, stop.clone()));
+        assert!(!hub.handle_agent_frame(
+            1,
+            1,
+            &egress_tx,
+            IpcFrame::Control(ControlMessage::DesktopInputFocusEnded {
+                generation: 6,
+                reason: DesktopInputEndReason::InputQueueFull,
+            }),
+        ));
+        assert_eq!(
+            stop.recorded_reason(),
+            Some(DesktopInputEndReason::InputQueueFull)
+        );
+        assert_eq!(
+            hub.desktop_input.focus_generation.load(Ordering::Acquire),
+            7
+        );
     }
 }

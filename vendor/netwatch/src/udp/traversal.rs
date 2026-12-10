@@ -41,6 +41,9 @@ impl UdpSocket {
         ttl: u8,
         source: Option<IpAddr>,
     ) -> Poll<io::Result<bool>> {
+        if let Err(error) = validate_source_family(remote, source) {
+            return Poll::Ready(Err(error));
+        }
         loop {
             self.maybe_rebind()?;
             let guard = std::task::ready!(self.poll_read_socket(&self.send_waker, cx));
@@ -93,6 +96,18 @@ impl UdpSocket {
     }
 }
 
+fn validate_source_family(remote: SocketAddr, source: Option<IpAddr>) -> io::Result<()> {
+    if let Some(source) = source
+        && source.is_ipv4() != remote.is_ipv4()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "traversal source IP family does not match destination address family",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn send_with_ttl(
     socket: &tokio::net::UdpSocket,
@@ -102,6 +117,7 @@ fn send_with_ttl(
     source: Option<IpAddr>,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd;
+    validate_source_family(remote, source)?;
     let address = socket2::SockAddr::from(remote);
     let mut iov = libc::iovec {
         iov_base: data.as_ptr().cast_mut().cast(),
@@ -187,6 +203,51 @@ fn send_with_ttl(
             if error.kind() != io::ErrorKind::Interrupted {
                 return Err(error);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::poll_fn,
+        net::{Ipv4Addr, Ipv6Addr},
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn poll_send_datagram_from_rejects_mismatched_source_and_destination_families() {
+        let socket = UdpSocket::bind_local_v4(0).expect("bind local ipv4 udp socket");
+        let v4_remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+        let v6_remote = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 9);
+
+        for ttl in [0u8, 4u8] {
+            let err = poll_fn(|cx| {
+                socket.poll_send_datagram_from(
+                    cx,
+                    v4_remote,
+                    b"probe",
+                    ttl,
+                    Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+                )
+            })
+            .await
+            .expect_err("ipv4 remote with ipv6 source must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+            let err = poll_fn(|cx| {
+                socket.poll_send_datagram_from(
+                    cx,
+                    v6_remote,
+                    b"probe",
+                    ttl,
+                    Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                )
+            })
+            .await
+            .expect_err("ipv6 remote with ipv4 source must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
     }
 }

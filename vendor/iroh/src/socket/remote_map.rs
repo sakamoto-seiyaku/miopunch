@@ -111,6 +111,14 @@ impl MappedAddrs {
         })
     }
 
+    pub(crate) fn notify_custom_path_associated(&self, address: &CustomAddr) {
+        if let Some(senders) = &self.custom_route_senders {
+            for sender in senders {
+                sender.path_associated(address);
+            }
+        }
+    }
+
     pub(crate) fn notify_custom_path_abandoned(&self, address: &CustomAddr) {
         if let Some(senders) = &self.custom_route_senders {
             for sender in senders {

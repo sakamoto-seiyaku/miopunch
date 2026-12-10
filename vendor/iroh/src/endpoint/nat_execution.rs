@@ -442,7 +442,9 @@ pub async fn run(
     // UDP traffic in the capture, including the endpoint's native probes.
     if plan.behavior.role == Role::Receiver && run.receiver_wait {
         tracing::debug!(receiver_wait = true, "NAT receiver wait experiment");
-        return recv.await;
+        let winner = recv.await?;
+        (session.check)()?;
+        return Ok(winner);
     }
     // A filtering NAT still receives the scheduled probes after this wait.
     let send_delay_ms = if plan.behavior.role == Role::Receiver && run.peer_sends_immediately {
@@ -452,25 +454,35 @@ pub async fn run(
     };
     if send_delay_ms > 0 {
         tokio::select! {
-            result = &mut recv => { let mut winner=result?; winner.before_probe=true; return Ok(winner); }
+            biased;
+            result = &mut recv => {
+                let mut winner = result?;
+                (session.check)()?;
+                winner.before_probe = true;
+                return Ok(winner);
+            }
             _ = tokio::time::sleep(Duration::from_millis(send_delay_ms.into())) => {}
         }
     }
     let mut first = Box::pin(probe_round(plan, &senders, &session, true));
-    let mut received = None;
-    tokio::select! {
-        result = &mut recv => { received=Some(result?); (&mut first).await?; }
-        result = &mut first => { result?; }
-    }
+    let winner = tokio::select! {
+        biased;
+        result = &mut recv => Some(result?),
+        result = &mut first => {
+            result?;
+            None
+        }
+    };
     drop(first);
+    if let Some(winner) = winner {
+        (session.check)()?;
+        return Ok(winner);
+    }
     let mut random = FuturesUnordered::new();
     if plan.behavior.ports_random > 0 {
         for sender in &senders {
             random.push(random_probes(plan, sender, &session));
         }
-    }
-    if let Some(winner) = received {
-        return Ok(winner);
     }
     let probe = async {
         let mut ticker = tokio::time::interval_at(
@@ -488,7 +500,12 @@ pub async fn run(
     tokio::pin!(probe);
     loop {
         tokio::select! {
-            result = &mut recv => return result,
+            biased;
+            result = &mut recv => {
+                let winner = result?;
+                (session.check)()?;
+                return Ok(winner);
+            }
             result = &mut probe => { result?; unreachable!() }
             result = random.next(), if !random.is_empty() => { result.expect("active random probe")?; }
         }
@@ -512,5 +529,273 @@ mod tests {
         );
         assert_eq!(trace.targets, [target]);
         assert_eq!(trace.local_sockets, [socket]);
+    }
+
+    async fn loopback_traversal_lease(
+        round: [u8; 16],
+    ) -> (
+        crate::endpoint::RestrictedEndpoint,
+        crate::endpoint::RestrictedEndpoint,
+        crate::endpoint::ControlConnection,
+        crate::endpoint::ControlConnection,
+        UdpTraversalLease,
+    ) {
+        use crate::endpoint::{ControlConnection, EndpointAdmission};
+        use std::net::{Ipv4Addr, SocketAddrV4};
+
+        const ALPN: &[u8] = b"miopunch/nat-execution-test/1";
+
+        #[derive(Debug)]
+        struct NoopAdmission;
+
+        impl EndpointAdmission for NoopAdmission {
+            async fn admit(
+                &self,
+                _connection: &ControlConnection,
+            ) -> io::Result<crate::endpoint::AdmissionOutcome> {
+                Ok(crate::endpoint::AdmissionOutcome::ControlOnly)
+            }
+
+            fn is_current(&self, _connection: &ControlConnection) -> bool {
+                true
+            }
+        }
+
+        let server = crate::Endpoint::builder(crate::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .expect("bind loopback server")
+            .alpns(vec![ALPN.to_vec()])
+            .restricted(NoopAdmission)
+            .admission_timeout(Duration::from_secs(10))
+            .bind()
+            .await
+            .expect("server bind");
+        let client = crate::Endpoint::builder(crate::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .expect("bind loopback client")
+            .restricted(NoopAdmission)
+            .admission_timeout(Duration::from_secs(10))
+            .bind()
+            .await
+            .expect("client bind");
+        let addr = server.addr();
+        let (control, server_conn) = tokio::join!(
+            client.connect_control(addr, ALPN),
+            async {
+                let incoming = server.accept().await.expect("incoming");
+                incoming.accept_control().expect("accept_control").await
+            }
+        );
+        let control = control.expect("client connect_control");
+        let server_conn = server_conn.expect("server accept_control");
+        let lease = control
+            .register_udp_traversal(round)
+            .await
+            .expect("register traversal lease");
+        (client, server, control, server_conn, lease)
+    }
+
+    #[tokio::test]
+    async fn winner_cancels_remaining_first_round_probes_and_survives_low_budget() {
+        use crate::endpoint::nat_selector::Behavior;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let round = [0x21u8; 16];
+        let (client, server, _control, _server_conn, mut lease) =
+            loopback_traversal_lease(round).await;
+        let responder = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind responder udp");
+        let responder_addr = responder.local_addr().expect("responder local_addr");
+
+        let local_auth = PacketAuth {
+            key: [0x5Au8; 32],
+            local: [0x11u8; 32],
+            remote: [0x22u8; 32],
+        };
+        let peer_auth = PacketAuth {
+            key: local_auth.key,
+            local: local_auth.remote,
+            remote: local_auth.local,
+        };
+        let responder_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            loop {
+                let Ok((len, src)) = responder.recv_from(&mut buf).await else {
+                    break;
+                };
+                if len < 27 || &buf[..11] != b"\0MIOPUNCH63" || &buf[11..27] != &round {
+                    continue;
+                }
+                let payload = &buf[27..len];
+                if peer_auth.authenticate(payload) && payload[0] == 0 {
+                    let mut reply = b"\0MIOPUNCH63".to_vec();
+                    reply.extend_from_slice(&round);
+                    reply.extend_from_slice(&peer_auth.response(payload));
+                    let _ = responder.send_to(&reply, src).await;
+                    break;
+                }
+            }
+        });
+
+        let plan = PhasePlan {
+            behavior: Behavior {
+                role: Role::Sender,
+                ttl: 0,
+                send_delay_ms: 0,
+                ports_range: 300,
+                ports_random: 0,
+                listen_random: 0,
+            },
+            explicit: vec![responder_addr],
+            candidates: vec![responder_addr],
+            // 600 range targets take >1.2s at 2ms pacing and exceed the 200-packet budget
+            // if the first round is not cancelled immediately on winner arrival.
+            range: Some((20000, 20599)),
+            total_budget_ms: 5000,
+            read_budget_ms: 5000,
+        };
+        let remaining_budget = AtomicUsize::new(200);
+        let trace = Mutex::new(ExecutionTrace::default());
+        let started = Instant::now();
+        let winner = run(
+            &plan,
+            &mut lease,
+            &local_auth,
+            PhaseRun {
+                check: &|| Ok(()),
+                spend: &|| {
+                    remaining_budget
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                        .is_ok()
+                },
+                trace: &trace,
+                peer_sends_immediately: false,
+                receiver_wait: false,
+                event: &|_, _| {},
+            },
+        )
+        .await
+        .expect("winner must not be overwritten by remaining first-round probes");
+        let elapsed = started.elapsed();
+
+        assert_eq!(winner.remote, responder_addr);
+        assert!(winner.response);
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "remaining first-round probes should cancel promptly: {elapsed:?}"
+        );
+        let probes = trace.lock().unwrap().probes;
+        assert!(
+            probes < 200,
+            "first round should stop well before budget/range exhaustion: probes={probes}"
+        );
+
+        let _ = responder_task.await;
+        drop(lease);
+        drop(_control);
+        drop(_server_conn);
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn winner_rechecks_permission_before_commit() {
+        use crate::endpoint::nat_selector::Behavior;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let round = [0x22u8; 16];
+        let (client, server, _control, _server_conn, mut lease) =
+            loopback_traversal_lease(round).await;
+        let responder = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind responder udp");
+        let responder_addr = responder.local_addr().expect("responder local_addr");
+
+        let local_auth = PacketAuth {
+            key: [0x6Bu8; 32],
+            local: [0x33u8; 32],
+            remote: [0x44u8; 32],
+        };
+        let peer_auth = PacketAuth {
+            key: local_auth.key,
+            local: local_auth.remote,
+            remote: local_auth.local,
+        };
+        let responder_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            loop {
+                let Ok((len, src)) = responder.recv_from(&mut buf).await else {
+                    break;
+                };
+                if len < 27 || &buf[..11] != b"\0MIOPUNCH63" || &buf[11..27] != &round {
+                    continue;
+                }
+                let payload = &buf[27..len];
+                if peer_auth.authenticate(payload) && payload[0] == 0 {
+                    let mut reply = b"\0MIOPUNCH63".to_vec();
+                    reply.extend_from_slice(&round);
+                    reply.extend_from_slice(&peer_auth.response(payload));
+                    let _ = responder.send_to(&reply, src).await;
+                    break;
+                }
+            }
+        });
+
+        let plan = PhasePlan {
+            behavior: Behavior {
+                role: Role::Sender,
+                ttl: 0,
+                send_delay_ms: 0,
+                ports_range: 10,
+                ports_random: 0,
+                listen_random: 0,
+            },
+            explicit: vec![responder_addr],
+            candidates: vec![responder_addr],
+            range: Some((21000, 21010)),
+            total_budget_ms: 5000,
+            read_budget_ms: 5000,
+        };
+        let allowed = AtomicBool::new(true);
+        let trace = Mutex::new(ExecutionTrace::default());
+        let err = run(
+            &plan,
+            &mut lease,
+            &local_auth,
+            PhaseRun {
+                check: &|| {
+                    if allowed.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "permission revoked before winner return",
+                        ))
+                    }
+                },
+                spend: &|| true,
+                trace: &trace,
+                peer_sends_immediately: false,
+                receiver_wait: false,
+                event: &|event, _| {
+                    if matches!(event, PhaseEvent::FirstMatch { .. }) {
+                        allowed.store(false, Ordering::Release);
+                    }
+                },
+            },
+        )
+        .await
+        .expect_err("revoked permission must block returning winner");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let _ = responder_task.await;
+        drop(lease);
+        drop(_control);
+        drop(_server_conn);
+        client.close().await;
+        server.close().await;
     }
 }

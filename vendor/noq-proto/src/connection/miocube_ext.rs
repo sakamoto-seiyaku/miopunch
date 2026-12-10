@@ -221,19 +221,16 @@ impl Connection {
                 let has_own_ack = self.spaces[SpaceId::Data]
                     .path_space(path_id)
                     .is_some_and(|space| space.pending_acks.can_send());
-                if !has_own_ack
-                    || self.abandoned_paths.contains(&path_id)
-                    || !self.remote_cids.contains_key(&path_id)
-                {
+                if !has_own_ack {
                     continue;
                 }
-                let Some(path) = self.paths.get(&path_id) else {
+                let Some(path) = self.path_for_own_ack(path_id) else {
                     continue;
                 };
-                if path.data.draining || !path.data.validated || path.data.pto_count >= 2 {
+                if path.pto_count >= 2 {
                     continue;
                 }
-                let network_path = path.data.network_path;
+                let network_path = path.network_path;
                 let Some(path_limit) = path_options(network_path) else {
                     self.arm_ack_fallback_timer(now, path_id);
                     continue;
@@ -253,12 +250,7 @@ impl Connection {
                     }
                     return Some(transmit);
                 }
-                if self.spaces[SpaceId::Data]
-                    .path_space(path_id)
-                    .is_some_and(|space| space.pending_acks.can_send())
-                {
-                    self.arm_ack_fallback_timer(now, path_id);
-                }
+                self.arm_ack_fallback_timer(now, path_id);
             }
         }
 
@@ -290,24 +282,11 @@ impl Connection {
                     }
                     return Some(transmit);
                 }
-                if self.paths.len() > 1
-                    && self.spaces[SpaceId::Data]
-                        .path_space(path_id)
-                        .is_some_and(|space| space.pending_acks.can_send())
-                    && !self.cross_path_ack_fallback_allowed(now, path_id)
-                {
-                    self.arm_ack_fallback_timer(now, path_id);
-                }
             } else {
                 self.interrupt_pacing(path_id, now);
-                if self.paths.len() > 1
-                    && self.spaces[SpaceId::Data]
-                        .path_space(path_id)
-                        .is_some_and(|space| space.pending_acks.can_send())
-                    && !self.cross_path_ack_fallback_allowed(now, path_id)
-                {
-                    self.arm_ack_fallback_timer(now, path_id);
-                }
+            }
+            if self.paths.len() > 1 {
+                self.arm_ack_fallback_timer(now, path_id);
             }
 
             // Continue checking other paths, tail-loss probes may need to be sent
@@ -380,32 +359,37 @@ impl Connection {
     pub fn business_on_path(&self, path: PathId) -> bool {
         self.streams.has_business_on_path(path)
     }
-    pub(super) fn ack_stall_timeout(&self, path_id: PathId) -> Duration {
-        let pto = if self.paths.contains_key(&path_id) {
-            self.pto(SpaceKind::Data, path_id)
-        } else {
-            RttEstimator::new(self.config.initial_rtt).pto_base()
-                + self.ack_frequency.max_ack_delay_for_pto()
-        };
-        pto.max(2 * self.ack_frequency.max_ack_delay)
+    fn path_for_own_ack(&self, path_id: PathId) -> Option<&PathData> {
+        self.path(path_id).filter(|path| {
+            path.validated
+                && !path.draining
+                && !self.abandoned_paths.contains(&path_id)
+                && self.remote_cids.contains_key(&path_id)
+        })
     }
-    pub(super) fn cross_path_ack_fallback_allowed(&self, now: Instant, ack_path: PathId) -> bool {
-        let Some(path) = self.paths.get(&ack_path) else {
+    fn ack_fallback_deadline(&self, path_id: PathId) -> Option<Instant> {
+        let pending = &self.spaces[SpaceId::Data].path_space(path_id)?.pending_acks;
+        let due = pending.ack_due_since()?;
+        let stall_timeout = self
+            .pto(SpaceKind::Data, path_id)
+            .max(2 * self.ack_frequency.max_ack_delay);
+        Some(due + stall_timeout)
+    }
+    fn cross_path_ack_fallback_allowed(
+        &self,
+        now: Instant,
+        sending: PathId,
+        acknowledged: PathId,
+    ) -> bool {
+        let Some(path) = self.path_for_own_ack(acknowledged) else {
             return true;
         };
-        if self.abandoned_paths.contains(&ack_path)
-            || path.data.draining
-            || !path.data.validated
-            || !self.remote_cids.contains_key(&ack_path)
-            || path.data.pto_count >= 2
-        {
-            return true;
-        }
-        let stall_timeout = self.ack_stall_timeout(ack_path);
-        self.spaces[SpaceId::Data]
-            .path_space(ack_path)
-            .and_then(|space| space.pending_acks.ack_due_since())
-            .is_some_and(|due| now.saturating_duration_since(due) >= stall_timeout)
+        // An open path may still send its own ACK. Only a healthy sender may take over.
+        self.path_data(sending).pto_count < 2
+            && (path.pto_count >= 2
+                || self
+                    .ack_fallback_deadline(acknowledged)
+                    .is_some_and(|deadline| now >= deadline))
     }
     pub(super) fn allows_ack_for_path(
         &self,
@@ -418,21 +402,22 @@ impl Connection {
         if space_id != SpaceId::Data || sending == acknowledged {
             return true;
         }
-        !scheduling_info.is_abandoned
-            && scheduling_info.may_fallback_acks
-            && self.cross_path_ack_fallback_allowed(now, acknowledged)
+        scheduling_info.may_fallback_acks
+            && self.cross_path_ack_fallback_allowed(now, sending, acknowledged)
     }
-    pub(super) fn arm_ack_fallback_timer(&mut self, now: Instant, path_id: PathId) {
-        let Some(due) = self.spaces[SpaceId::Data]
+    fn arm_ack_fallback_timer(&mut self, now: Instant, path_id: PathId) {
+        if !self.spaces[SpaceId::Data]
             .path_space(path_id)
-            .and_then(|space| space.pending_acks.ack_due_since())
-        else {
-            return;
-        };
-        let deadline = due + self.ack_stall_timeout(path_id);
-        if deadline <= now {
+            .is_some_and(|space| space.pending_acks.can_send())
+            || !self
+                .path_for_own_ack(path_id)
+                .is_some_and(|path| path.pto_count < 2)
+        {
             return;
         }
+        let Some(deadline) = self.ack_fallback_deadline(path_id).filter(|&t| t > now) else {
+            return;
+        };
         let timer = Timer::PerPath(path_id, PathTimer::AckFallback);
         if self.timers.get(timer) != Some(deadline) {
             self.timers.set(timer, deadline, self.qlog.with_time(now));
@@ -859,6 +844,10 @@ impl Connection {
             .as_mut()
             .unwrap()
             .max_ack_delay(Some(delay));
+    }
+    #[cfg(test)]
+    pub(crate) fn set_path_pto_count_for_test(&mut self, path_id: PathId, pto_count: u32) {
+        self.path_data_mut(path_id).pto_count = pto_count;
     }
     /// Constrain a single 1-RTT transmit to exactly the size of its pending ACK.
     #[cfg(test)]

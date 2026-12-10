@@ -67,8 +67,8 @@
 | `vendor/` 包 | 当前基线 → 目标版 | 拆分与升级动作 |
 | :--- | :--- | :--- |
 | `iroh-mdns-address-lookup` | `0.5.0` → **删除 fork** | 从 `vendor/` 与 `[patch.crates-io]` 移除；核心协议实现内化至薄叶包 `crates/miocube-mdns`，原生层 `src/mdns_lookup.rs` 与 `vendor/p2panda-net/src/mdns/` 直接引用，零跨包 `#[path]`。 |
-| `js-sys` | `0.3.106` → **原位冻结** | 保留 16ms 浏览器帧预算让出队列扩展，匹配离线 `wasm-bindgen 0.2.129` ABI，不升级不裸删。 |
-| `p2panda-sync` | `0.7.1` → **`0.8.2` (核验保留薄补丁)** | 经核验上游 `0.8.2` 仍无条件启用 `p2panda-store/sqlite` 导致 `wasm32-unknown-unknown` 编译链接失败，故升级至 `0.8.2` 并保留 `native-sqlite` WASM feature 隔离与零拷贝薄补丁（记入 `vendor/PATCH_LEDGER.md`）。 |
+| `js-sys` | `0.3.106` → **原位冻结** | 保留 `10 ms`（RAIL 帧应用预算）浏览器让出队列扩展，匹配离线 `wasm-bindgen 0.2.129` ABI，不升级不裸删（同时保留 `src/lib.rs` 中 Promise `null`/`undefined` 与 TypedArray 复制初始化补丁，见 `vendor/js-sys/UPSTREAM.md`）。 |
+| `p2panda-sync` | `0.7.1` → **`0.8.2` (核验保留薄补丁)** | 经核验上游 `0.8.2` 仍无条件启用 `p2panda-store/sqlite` 导致 `wasm32-unknown-unknown` 编译链接失败，故升级至 `0.8.2` 并保留 `native-sqlite` WASM feature 隔离、零拷贝字节统计及 3 个协议文件的取消安全发送/双向交换/live-mode 驱动补丁（记入 `vendor/PATCH_LEDGER.md`）。 |
 | `netwatch` | `0.19.3` → **`0.20.x`** | 将 `interfaces.rs` 中 `+1,140` 行三层 `AddressScope` 分类引擎与单测抽为独立 `src/address_scope.rs`，原文件改动压至 `< 350` 行后三路合并。 |
 | `portmapper` | `0.19.3` → **`0.20.x`** | 保持 97 行薄补丁（`deactivate_and_wait` + RFC 6886 NAT-PMP 零端口释放）直接平移。 |
 | `swarm-discovery` | `0.6.3` → **`0.6.6+`** | 删除 `0.6.6` 已修的 `TTL=120`/无默认路由容错/GC 停止泄漏补丁，仅保留 ~300 行网卡热增删与 IPv6 `receive_scope`/`ENOBUFS` 驱逐。 |

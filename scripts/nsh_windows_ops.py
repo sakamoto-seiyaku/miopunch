@@ -764,7 +764,6 @@ def deploy_host(
         f"""
 $installDir = if ({ps_quote(install_dir) if install_dir else '$null'}) {{ {ps_quote(install_dir or '')} }} else {{ Join-Path $env:LOCALAPPDATA 'Temp\\miocube-manual-live' }}
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-Remove-Item -Path (Join-Path $env:LOCALAPPDATA 'Temp\\miocube-stage-*.zip') -Force -ErrorAction SilentlyContinue
 $exePath = Join-Path $installDir 'MioCube-Onboarding.exe'
 $existingExeSha = if (Test-Path -LiteralPath $exePath) {{ (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant() }} else {{ '' }}
 $mediaHashes = @{{}}
@@ -1201,18 +1200,22 @@ $wrapPs1 = $stem + '.wrap.ps1'
 $outFile = $stem + '.stdout.txt'
 $errFile = $stem + '.stderr.txt'
 $codeFile = $stem + '.exit.txt'
+$userPs1Lit = $userPs1.Replace("'", "''")
+$outFileLit = $outFile.Replace("'", "''")
+$errFileLit = $errFile.Replace("'", "''")
+$codeFileLit = $codeFile.Replace("'", "''")
 [IO.File]::WriteAllBytes($userPs1, [Convert]::FromBase64String({ps_quote(payload_b64)}))
 $wrapBody = @"
 `$ErrorActionPreference = 'Stop'
 try {{
-    & {ps_quote('$userPs1')} > '$outFile' 2> '$errFile'
+    & '$userPs1Lit' > '$outFileLit' 2> '$errFileLit'
     `$ec = if (`$null -ne `$LASTEXITCODE) {{ `$LASTEXITCODE }} else {{ 0 }}
-    Set-Content -LiteralPath '$codeFile' -Value `$ec -Encoding ASCII
+    Set-Content -LiteralPath '$codeFileLit' -Value `$ec -Encoding ASCII
 }} catch {{
-    Add-Content -LiteralPath '$errFile' -Value (`$_ | Out-String) -Encoding UTF8
-    Set-Content -LiteralPath '$codeFile' -Value 1 -Encoding ASCII
+    Add-Content -LiteralPath '$errFileLit' -Value (`$_ | Out-String) -Encoding UTF8
+    Set-Content -LiteralPath '$codeFileLit' -Value 1 -Encoding ASCII
 }}
-"@.Replace("'$userPs1'", "'" + $userPs1.Replace("'", "''") + "'")
+"@
 [IO.File]::WriteAllText($wrapPs1, $wrapBody, (New-Object System.Text.UTF8Encoding($true)))
 $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()

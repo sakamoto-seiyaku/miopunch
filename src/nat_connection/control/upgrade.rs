@@ -1,7 +1,7 @@
 //! Commit a prepared path and confirm it with business on the same connection.
 use super::{
-    ControlUdpTraversal, PreparedUdpPath, upgrade_cancelled_error, upgrade_deadline_error,
-    wait_for_invalidation,
+    ControlUdpTraversal, PreparedUdpPath, attempt_family, upgrade_cancelled_error,
+    upgrade_deadline_error, wait_for_invalidation,
 };
 use crate::{
     admission_gate::AdmissionGate,
@@ -171,7 +171,9 @@ impl ControlUdpTraversal {
         data: &DataSession,
         gate: &AdmissionGate,
     ) -> bool {
-        self.config.udp_enabled() && attempt.confirm_success(data, gate, &self.rounds().analyzer)
+        let family = attempt_family(attempt);
+        self.config.udp_enabled()
+            && attempt.confirm_success(data, gate, self.rounds().analyzer_for(family))
     }
 
     /// Real authorized bytes and an exact echo over the committed original

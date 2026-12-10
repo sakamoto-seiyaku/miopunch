@@ -12,7 +12,7 @@ use std::{
 };
 
 use iroh::endpoint::{
-    ObservationValidity, UdpMappingSequence, UdpObservation,
+    ObservationFamily, ObservationValidity, UdpMappingSequence, UdpObservation,
     nat_plan::{SnapshotWire, make_plan, validate_plan},
 };
 use serde::{Deserialize, Serialize};
@@ -80,7 +80,16 @@ impl MappingSnapshot {
         generation: ObservationValidity,
         observation: UdpObservation,
     ) -> io::Result<Self> {
-        let wire = SnapshotWire::existing(observation)?;
+        Self::fallback_generation_for_family(generation, observation, ObservationFamily::Ipv4)
+    }
+
+    /// Construct candidate-only evidence for a specific physical address family.
+    pub fn fallback_generation_for_family(
+        generation: ObservationValidity,
+        observation: UdpObservation,
+        family: ObservationFamily,
+    ) -> io::Result<Self> {
+        let wire = SnapshotWire::existing_for_family(observation, family)?;
         Ok(Self {
             wire,
             validity: Validity::Fallback { generation },

@@ -27,7 +27,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot, watch},
+    sync::{Notify, broadcast, mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -90,6 +90,13 @@ const ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 pub const SERVICE_USER_FILE_IO_UNAVAILABLE: &str =
     "服务模式下后台服务禁止直接访问用户文件路径；用户端文件数据面将在后续版本提供。";
+
+/// Explicit rejection returned when `SetClipboardEnabled(true)` is requested in
+/// Windows Host Service mode before Conn #3 user-companion clipboard hosting is
+/// wired up (ADR 0028 prohibits initializing OLE / `LocalClipboardHost` in
+/// Session 0).
+pub const SERVICE_CLIPBOARD_UNAVAILABLE: &str =
+    "服务模式下禁止在 Session 0 启动本机剪贴板宿主；剪贴板共享须经用户伴随进程承载，当前版本暂不可用。";
 
 /// Writes a recovery card exported by Session 0 inside the Medium-IL User
 /// Companion process with private permissions and parent-directory fsync.
@@ -308,11 +315,29 @@ struct ServiceNodeState {
     client: Option<Arc<NativeClient>>,
     pairing: Option<NativePairing>,
     pairing_code: Option<String>,
+    onboarding_busy: bool,
+    onboarding_cancel: Option<CancellationToken>,
+    shutting_down: bool,
     invitation: Option<ClientInvitation>,
     lease: Option<HostLease>,
     suspension_task: Option<tokio::task::JoinHandle<()>>,
     throughput_tasks: tokio::task::JoinSet<()>,
     last_error: Option<String>,
+}
+
+struct OnboardingOpGuard<'a> {
+    host: &'a ServiceNodeHost,
+}
+
+impl Drop for OnboardingOpGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.host.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.onboarding_busy = false;
+            state.onboarding_cancel = None;
+        }
+        self.host.onboarding_done.notify_waiters();
+    }
 }
 
 /// Production Session 0 node controller backing `UserBridgeHub`.
@@ -326,10 +351,15 @@ pub struct ServiceNodeHost {
     agent_hub: Arc<AgentBridgeHub>,
     leases: LeaseRegistry,
     shutdown: CancellationToken,
-    state: AsyncMutex<ServiceNodeState>,
+    /// Synchronous state lock — NEVER held across `.await` points so snapshot
+    /// reads, `CancelPairing`, and `shutdown()` can never be blocked by
+    /// in-flight network/onboarding futures.
+    state: Mutex<ServiceNodeState>,
+    /// Notified whenever an in-flight onboarding/pairing transition finishes.
+    onboarding_done: Notify,
     /// Fast non-blocking pointer to the active `NativeClient` for priority
-    /// `ForceReleaseDesktopInput` and viewer session open without locking the
-    /// async onboarding state mutex.
+    /// `ForceReleaseDesktopInput` and viewer session open without touching
+    /// onboarding state.
     active_client: Mutex<Option<Arc<NativeClient>>>,
 }
 
@@ -345,56 +375,147 @@ impl ServiceNodeHost {
             agent_hub,
             leases,
             shutdown,
-            state: AsyncMutex::new(ServiceNodeState {
+            state: Mutex::new(ServiceNodeState {
                 client: None,
                 pairing: None,
                 pairing_code: None,
+                onboarding_busy: false,
+                onboarding_cancel: None,
+                shutting_down: false,
                 invitation: None,
                 lease: None,
                 suspension_task: None,
                 throughput_tasks: tokio::task::JoinSet::new(),
                 last_error: None,
             }),
+            onboarding_done: Notify::new(),
             active_client: Mutex::new(None),
         })
     }
 
     /// Publishes an already-opened Session 0 `NativeClient` (e.g. from
-    /// `ServiceClientCoordinator::start_unattended`) into this host.
+    /// `ServiceClientCoordinator`) into this host.
     pub async fn set_external_client(&self, client: Option<Arc<NativeClient>>) {
-        *self.active_client.lock().unwrap_or_else(|e| e.into_inner()) = client.clone();
-        let mut guard = self.state.lock().await;
-        guard.client = client;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutting_down && client.is_some() {
+            return;
+        }
+        if client.is_some() && state.client.is_some() {
+            // Do not overwrite an already-installed onboarded client.
+            return;
+        }
+        if client.is_some() {
+            state.last_error = None;
+        }
+        state.client = client.clone();
+        *self.active_client.lock().unwrap_or_else(|e| e.into_inner()) = client;
     }
 
-    /// Releases any locally-owned `NativeClient` / `NativePairing` created via
-    /// onboarding RPCs on graceful service shutdown, bounded so a slow lock
-    /// holder cannot wedge SCM `SERVICE_STOP`.
+    /// Records or clears a Session 0 unattended startup error (e.g. `HostLease`
+    /// contention or transient `NativeClient::open` failure) so companion UI
+    /// snapshots surface it while background retries are in progress.
+    pub fn set_startup_error(&self, error: Option<String>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.client.is_none() {
+            state.last_error = error;
+        }
+    }
+
+    /// Cancels any in-flight onboarding/pairing operations and releases all
+    /// locally-owned `NativeClient` / `NativePairing` references on graceful
+    /// service shutdown without waiting behind a cross-`.await` mutex.
     pub async fn shutdown(&self) {
         *self.active_client.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let Ok(mut guard) = tokio::time::timeout(SERVICE_SHUTDOWN_TIMEOUT, self.state.lock()).await
-        else {
-            warn!("ServiceNodeHost::shutdown timed out waiting for state lock");
-            return;
+        let (
+            mut suspension_task,
+            mut throughput_tasks,
+            mut pairing,
+            mut client,
+            mut lease,
+            wait_onboarding,
+        ) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutting_down = true;
+            if let Some(cancel) = state.onboarding_cancel.take() {
+                cancel.cancel();
+            }
+            (
+                state.suspension_task.take(),
+                std::mem::take(&mut state.throughput_tasks),
+                state.pairing.take(),
+                state.client.take(),
+                state.lease.take(),
+                state.onboarding_busy,
+            )
         };
-        if let Some(task) = guard.suspension_task.take() {
+
+        if wait_onboarding {
+            let wait_fut = async {
+                loop {
+                    let notified = self.onboarding_done.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let busy = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .onboarding_busy;
+                    if !busy {
+                        break;
+                    }
+                    notified.await;
+                }
+            };
+            if tokio::time::timeout(SERVICE_SHUTDOWN_TIMEOUT, wait_fut)
+                .await
+                .is_err()
+            {
+                warn!(
+                    "ServiceNodeHost::shutdown timed out waiting for cancelled onboarding task to exit"
+                );
+            }
+            let extra_tasks = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if suspension_task.is_none() {
+                    suspension_task = state.suspension_task.take();
+                }
+                if pairing.is_none() {
+                    pairing = state.pairing.take();
+                }
+                if client.is_none() {
+                    client = state.client.take();
+                }
+                if lease.is_none() {
+                    lease = state.lease.take();
+                }
+                std::mem::take(&mut state.throughput_tasks)
+            };
+            let mut extra_tasks = extra_tasks;
+            extra_tasks.abort_all();
+            let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                while extra_tasks.join_next().await.is_some() {}
+            })
+            .await;
+        }
+
+        if let Some(task) = suspension_task.take() {
             task.abort();
             let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
         }
-        guard.throughput_tasks.abort_all();
+        throughput_tasks.abort_all();
         let _ = tokio::time::timeout(Duration::from_millis(500), async {
-            while guard.throughput_tasks.join_next().await.is_some() {}
+            while throughput_tasks.join_next().await.is_some() {}
         })
         .await;
-        if let Some(pairing) = guard.pairing.take() {
+        if let Some(pairing) = pairing.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), pairing.close()).await;
         }
-        if let Some(client) = guard.client.take() {
+        if let Some(client) = client.take() {
             if let Ok(owned) = Arc::try_unwrap(client) {
                 let _ = tokio::time::timeout(Duration::from_secs(2), owned.close()).await;
             }
         }
-        guard.lease.take();
+        drop(lease);
     }
 
     pub fn active_client(&self) -> Option<Arc<NativeClient>> {
@@ -408,15 +529,64 @@ impl ServiceNodeHost {
         ServiceConfig::canonical_node_dir(&self.data_dir)
     }
 
+    fn begin_onboarding_op(
+        &self,
+        conn_cancel: &CancellationToken,
+        take_existing_pairing: bool,
+    ) -> Result<(OnboardingOpGuard<'_>, CancellationToken, PathBuf, Option<NativePairing>), String>
+    {
+        let node_dir = self.node_dir();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutting_down || self.shutdown.is_cancelled() {
+            return Err("服务正在停止".to_owned());
+        }
+        if conn_cancel.is_cancelled() {
+            return Err("会话已断开，已取消未提交操作".to_owned());
+        }
+        if state.client.is_some() {
+            return Err("节点已存在".to_owned());
+        }
+        if state.onboarding_busy {
+            return Err("另一个入网或建网操作正在进行中".to_owned());
+        }
+        if state.lease.is_none() {
+            match HostLease::acquire(&node_dir) {
+                Ok(lease) => state.lease = Some(lease),
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        let dir = state
+            .lease
+            .as_ref()
+            .map(|l| l.directory().to_path_buf())
+            .unwrap_or(node_dir);
+        let prev_pairing = if take_existing_pairing {
+            state.pairing_code = None;
+            state.pairing.take()
+        } else {
+            None
+        };
+        let op_cancel = self.shutdown.child_token();
+        state.onboarding_busy = true;
+        state.onboarding_cancel = Some(op_cancel.clone());
+        Ok((OnboardingOpGuard { host: self }, op_cancel, dir, prev_pairing))
+    }
+
     async fn install_new_client(
         &self,
-        guard: &mut ServiceNodeState,
         client: NativeClient,
+        op_cancel: &CancellationToken,
     ) -> Result<Arc<NativeClient>, String> {
         let client = Arc::new(client);
 
         #[cfg(windows)]
         {
+            if op_cancel.is_cancelled() {
+                if let Ok(owned) = Arc::try_unwrap(client) {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), owned.close()).await;
+                }
+                return Err("操作已取消".to_owned());
+            }
             let captured = Arc::new(crate::native_desktop_input::CaptureQueue::default());
             self.agent_hub.bind_capture_queue(Arc::clone(&captured));
             let input_host = self.agent_hub.desktop_input_host();
@@ -437,63 +607,130 @@ impl ServiceNodeHost {
         if let Err(err) = client.restore_desktop_stream_host(stream_host).await {
             warn!(%err, "failed to restore DesktopStreamHost on newly onboarded Session 0 client");
         }
-        #[cfg(any(windows, test))]
-        if guard.suspension_task.is_none() {
-            let desktop_input = Arc::clone(&client.runtime().desktop_input);
-            guard.suspension_task = Some(tokio::spawn(
-                super::agent_bridge::run_stream_suspension_coordinator(
-                    self.leases.clone(),
-                    desktop_input,
-                    self.shutdown.child_token(),
-                ),
-            ));
-        }
 
-        *self.active_client.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&client));
-        guard.client = Some(Arc::clone(&client));
-        guard.last_error = None;
+        let cancelled = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutting_down || op_cancel.is_cancelled() {
+                true
+            } else {
+                #[cfg(any(windows, test))]
+                if state.suspension_task.is_none() {
+                    let desktop_input = Arc::clone(&client.runtime().desktop_input);
+                    state.suspension_task = Some(tokio::spawn(
+                        super::agent_bridge::run_stream_suspension_coordinator(
+                            self.leases.clone(),
+                            desktop_input,
+                            self.shutdown.child_token(),
+                        ),
+                    ));
+                }
+                *self.active_client.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Arc::clone(&client));
+                state.client = Some(Arc::clone(&client));
+                state.last_error = None;
+                false
+            }
+        };
+
+        if cancelled {
+            self.agent_hub.clear_on_agent_disconnect();
+            if let Ok(owned) = Arc::try_unwrap(client) {
+                let _ = tokio::time::timeout(Duration::from_secs(2), owned.close()).await;
+            }
+            return Err("操作已取消".to_owned());
+        }
         Ok(client)
     }
 
     async fn advance_pairing_if_received(&self, conn_cancel: &CancellationToken) {
-        let mut guard = self.state.lock().await;
-        if conn_cancel.is_cancelled() {
-            return;
-        }
-        let received = match guard.pairing.as_ref() {
-            Some(pairing) => pairing.received().await,
-            None => false,
+        let (pairing, op_cancel) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutting_down || conn_cancel.is_cancelled() || state.onboarding_busy {
+                return;
+            }
+            let Some(pairing) = state.pairing.take() else {
+                return;
+            };
+            let op_cancel = self.shutdown.child_token();
+            state.onboarding_busy = true;
+            state.onboarding_cancel = Some(op_cancel.clone());
+            (pairing, op_cancel)
         };
-        if !received || conn_cancel.is_cancelled() {
-            return;
-        }
-        let Some(pairing) = guard.pairing.take() else {
-            return;
+        let _op_guard = OnboardingOpGuard { host: self };
+
+        let received = tokio::select! {
+            biased;
+            _ = op_cancel.cancelled() => false,
+            _ = conn_cancel.cancelled() => false,
+            r = pairing.received() => r,
         };
-        guard.pairing_code = None;
-        let join_res = async {
-            let invitation = pairing.invitation().await?;
-            let client = pairing.join(Ipv4Addr::UNSPECIFIED).await?;
-            Ok::<_, ClientError>((invitation, client))
+        if !received {
+            let keep = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.shutting_down && !op_cancel.is_cancelled() && state.pairing_code.is_some()
+                {
+                    state.pairing = Some(pairing);
+                    return;
+                }
+                false
+            };
+            if !keep {
+                let _ = tokio::time::timeout(Duration::from_secs(2), pairing.close()).await;
+            }
+            return;
         }
-        .await;
+
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.pairing_code = None;
+        }
+
+        let join_res = tokio::select! {
+            biased;
+            _ = op_cancel.cancelled() => None,
+            _ = conn_cancel.cancelled() => None,
+            res = async {
+                let invitation = pairing.invitation().await?;
+                let client = pairing.join(Ipv4Addr::UNSPECIFIED).await?;
+                Ok::<_, ClientError>((invitation, client))
+            } => Some(res),
+        };
         match join_res {
-            Ok((invitation, client)) => {
-                guard.invitation = Some(invitation.clone());
-                match self.install_new_client(&mut guard, client).await {
+            Some(Ok((invitation, client))) => {
+                {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.invitation = Some(invitation.clone());
+                }
+                match self.install_new_client(client, &op_cancel).await {
                     Ok(installed) => {
-                        if let Err(err) = installed.request_admission(&invitation).await {
-                            guard.last_error = Some(err.to_string());
+                        let req_res = tokio::select! {
+                            biased;
+                            _ = op_cancel.cancelled() => None,
+                            _ = conn_cancel.cancelled() => None,
+                            res = installed.request_admission(&invitation) => Some(res),
+                        };
+                        if let Some(Err(err)) = req_res {
+                            self.state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .last_error = Some(err.to_string());
                         }
                     }
                     Err(err) => {
-                        guard.last_error = Some(err);
+                        self.state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .last_error = Some(err);
                     }
                 }
             }
-            Err(err) => {
-                guard.last_error = Some(err.to_string());
+            Some(Err(err)) => {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .last_error = Some(err.to_string());
             }
+            None => {}
         }
     }
 
@@ -504,7 +741,7 @@ impl ServiceNodeHost {
     ) -> ServiceUiSnapshot {
         self.advance_pairing_if_received(conn_cancel).await;
         let (client, pairing_code, last_error) = {
-            let guard = self.state.lock().await;
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.client.clone(),
                 guard.pairing_code.clone(),
@@ -737,37 +974,27 @@ impl UserControlBackend for ServiceNodeHost {
                         Ok(a) => a,
                         Err(message) => return UserControlResponse::Error { message },
                     };
-                    let mut guard = self.state.lock().await;
-                    if conn_cancel.is_cancelled() {
-                        return UserControlResponse::Error {
-                            message: "会话已断开，已取消未提交操作".to_owned(),
+                    let (_op_guard, op_cancel, dir, _) =
+                        match self.begin_onboarding_op(&conn_cancel, false) {
+                            Ok(v) => v,
+                            Err(message) => return UserControlResponse::Error { message },
                         };
-                    }
-                    if guard.client.is_some() {
-                        return UserControlResponse::Error {
-                            message: "节点已存在".to_owned(),
-                        };
-                    }
-                    let node_dir = self.node_dir();
-                    if guard.lease.is_none() {
-                        match HostLease::acquire(&node_dir) {
-                            Ok(lease) => guard.lease = Some(lease),
-                            Err(err) => {
-                                return UserControlResponse::Error {
-                                    message: err.to_string(),
-                                };
-                            }
+                    let created = tokio::select! {
+                        biased;
+                        _ = op_cancel.cancelled() => {
+                            return UserControlResponse::Error {
+                                message: "操作已取消".to_owned(),
+                            };
                         }
-                    }
-                    let dir = guard
-                        .lease
-                        .as_ref()
-                        .map(|l| l.directory().to_path_buf())
-                        .unwrap_or(node_dir);
-                    match NativeClient::create_named(&dir, Ipv4Addr::UNSPECIFIED, alias.as_ref())
-                        .await
-                    {
-                        Ok(client) => match self.install_new_client(&mut guard, client).await {
+                        _ = conn_cancel.cancelled() => {
+                            return UserControlResponse::Error {
+                                message: "会话已断开，已取消未提交操作".to_owned(),
+                            };
+                        }
+                        res = NativeClient::create_named(&dir, Ipv4Addr::UNSPECIFIED, alias.as_ref()) => res,
+                    };
+                    match created {
+                        Ok(client) => match self.install_new_client(client, &op_cancel).await {
                             Ok(_) => UserControlResponse::Ok,
                             Err(message) => UserControlResponse::Error { message },
                         },
@@ -793,53 +1020,61 @@ impl UserControlBackend for ServiceNodeHost {
                                 };
                             }
                         };
-                    let mut guard = self.state.lock().await;
-                    if conn_cancel.is_cancelled() {
-                        return UserControlResponse::Error {
-                            message: "会话已断开，已取消未提交操作".to_owned(),
+                    let (_op_guard, op_cancel, dir, prev_pairing) =
+                        match self.begin_onboarding_op(&conn_cancel, true) {
+                            Ok(v) => v,
+                            Err(message) => return UserControlResponse::Error { message },
                         };
+                    if let Some(pairing) = prev_pairing {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), pairing.close()).await;
                     }
-                    if let Some(pairing) = guard.pairing.take() {
-                        let _ = pairing.close().await;
-                    }
-                    guard.pairing_code = None;
-                    if guard.client.is_some() {
-                        return UserControlResponse::Error {
-                            message: "节点已存在".to_owned(),
-                        };
-                    }
-                    let node_dir = self.node_dir();
-                    if guard.lease.is_none() {
-                        match HostLease::acquire(&node_dir) {
-                            Ok(lease) => guard.lease = Some(lease),
-                            Err(err) => {
-                                return UserControlResponse::Error {
-                                    message: err.to_string(),
-                                };
-                            }
+                    let joined = tokio::select! {
+                        biased;
+                        _ = op_cancel.cancelled() => {
+                            return UserControlResponse::Error {
+                                message: "操作已取消".to_owned(),
+                            };
                         }
-                    }
-                    let dir = guard
-                        .lease
-                        .as_ref()
-                        .map(|l| l.directory().to_path_buf())
-                        .unwrap_or(node_dir);
-                    match NativeClient::join_named(
-                        &dir,
-                        &invitation,
-                        Ipv4Addr::UNSPECIFIED,
-                        alias.as_ref(),
-                    )
-                    .await
-                    {
+                        _ = conn_cancel.cancelled() => {
+                            return UserControlResponse::Error {
+                                message: "会话已断开，已取消未提交操作".to_owned(),
+                            };
+                        }
+                        res = NativeClient::join_named(
+                            &dir,
+                            &invitation,
+                            Ipv4Addr::UNSPECIFIED,
+                            alias.as_ref(),
+                        ) => res,
+                    };
+                    match joined {
                         Ok(client) => {
-                            guard.invitation = Some(invitation.clone());
-                            match self.install_new_client(&mut guard, client).await {
+                            {
+                                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                state.invitation = Some(invitation.clone());
+                            }
+                            match self.install_new_client(client, &op_cancel).await {
                                 Ok(installed) => {
-                                    if let Err(err) = installed.request_admission(&invitation).await
-                                    {
+                                    let req_res = tokio::select! {
+                                        biased;
+                                        _ = op_cancel.cancelled() => {
+                                            return UserControlResponse::Error {
+                                                message: "操作已取消".to_owned(),
+                                            };
+                                        }
+                                        _ = conn_cancel.cancelled() => {
+                                            return UserControlResponse::Error {
+                                                message: "会话已断开，已取消未提交操作".to_owned(),
+                                            };
+                                        }
+                                        res = installed.request_admission(&invitation) => res,
+                                    };
+                                    if let Err(err) = req_res {
                                         let message = err.to_string();
-                                        guard.last_error = Some(message.clone());
+                                        self.state
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .last_error = Some(message.clone());
                                         UserControlResponse::Error { message }
                                     } else {
                                         UserControlResponse::Ok
@@ -858,49 +1093,64 @@ impl UserControlBackend for ServiceNodeHost {
                         Ok(a) => a,
                         Err(message) => return UserControlResponse::Error { message },
                     };
-                    let mut guard = self.state.lock().await;
-                    if conn_cancel.is_cancelled() {
-                        return UserControlResponse::Error {
-                            message: "会话已断开，已取消未提交操作".to_owned(),
-                        };
-                    }
-                    if guard.client.is_some() {
-                        return UserControlResponse::Error {
-                            message: "节点已存在".to_owned(),
-                        };
-                    }
-                    if let Some(code) = &guard.pairing_code {
-                        return UserControlResponse::Code { code: code.clone() };
-                    }
-                    let node_dir = self.node_dir();
-                    if guard.lease.is_none() {
-                        match HostLease::acquire(&node_dir) {
-                            Ok(lease) => guard.lease = Some(lease),
-                            Err(err) => {
-                                return UserControlResponse::Error {
-                                    message: err.to_string(),
-                                };
-                            }
+                    {
+                        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !state.shutting_down
+                            && !conn_cancel.is_cancelled()
+                            && state.client.is_none()
+                            && let Some(code) = &state.pairing_code
+                        {
+                            return UserControlResponse::Code { code: code.clone() };
                         }
                     }
-                    let dir = guard
-                        .lease
-                        .as_ref()
-                        .map(|l| l.directory().to_path_buf())
-                        .unwrap_or(node_dir);
-                    match NativePairing::start_named(
-                        &dir,
-                        Ipv4Addr::UNSPECIFIED,
-                        Default::default(),
-                        alias,
-                    )
-                    .await
-                    {
+                    let (_op_guard, op_cancel, dir, _) =
+                        match self.begin_onboarding_op(&conn_cancel, false) {
+                            Ok(v) => v,
+                            Err(message) => return UserControlResponse::Error { message },
+                        };
+                    let started = tokio::select! {
+                        biased;
+                        _ = op_cancel.cancelled() => {
+                            return UserControlResponse::Error {
+                                message: "操作已取消".to_owned(),
+                            };
+                        }
+                        _ = conn_cancel.cancelled() => {
+                            return UserControlResponse::Error {
+                                message: "会话已断开，已取消未提交操作".to_owned(),
+                            };
+                        }
+                        res = NativePairing::start_named(
+                            &dir,
+                            Ipv4Addr::UNSPECIFIED,
+                            Default::default(),
+                            alias,
+                        ) => res,
+                    };
+                    match started {
                         Ok(pairing) => match pairing.information().text() {
                             Ok(code) => {
-                                guard.pairing = Some(pairing);
-                                guard.pairing_code = Some(code.clone());
-                                UserControlResponse::Code { code }
+                                let cancelled = {
+                                    let mut state =
+                                        self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    if state.shutting_down || op_cancel.is_cancelled() {
+                                        true
+                                    } else {
+                                        state.pairing = Some(pairing);
+                                        state.pairing_code = Some(code.clone());
+                                        return UserControlResponse::Code { code };
+                                    }
+                                };
+                                if cancelled {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        pairing.close(),
+                                    )
+                                    .await;
+                                }
+                                UserControlResponse::Error {
+                                    message: "操作已取消".to_owned(),
+                                }
                             }
                             Err(err) => {
                                 let _ = pairing.close().await;
@@ -915,16 +1165,22 @@ impl UserControlBackend for ServiceNodeHost {
                     }
                 }
                 UserControlRequest::CancelPairing => {
-                    let mut guard = self.state.lock().await;
-                    if conn_cancel.is_cancelled() {
-                        return UserControlResponse::Error {
-                            message: "会话已断开，已取消未提交操作".to_owned(),
-                        };
+                    let pairing = {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if conn_cancel.is_cancelled() {
+                            return UserControlResponse::Error {
+                                message: "会话已断开，已取消未提交操作".to_owned(),
+                            };
+                        }
+                        if let Some(cancel) = state.onboarding_cancel.as_ref() {
+                            cancel.cancel();
+                        }
+                        state.pairing_code = None;
+                        state.pairing.take()
+                    };
+                    if let Some(pairing) = pairing {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), pairing.close()).await;
                     }
-                    if let Some(pairing) = guard.pairing.take() {
-                        let _ = pairing.close().await;
-                    }
-                    guard.pairing_code = None;
                     UserControlResponse::Ok
                 }
                 UserControlRequest::CreateInvitation => {
@@ -1159,7 +1415,7 @@ impl UserControlBackend for ServiceNodeHost {
                         };
                     };
                     let invitation = {
-                        let guard = self.state.lock().await;
+                        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         if conn_cancel.is_cancelled() {
                             return UserControlResponse::Error {
                                 message: "会话已断开，已取消未提交操作".to_owned(),
@@ -1230,8 +1486,11 @@ impl UserControlBackend for ServiceNodeHost {
                     };
                     let peer_str = peer.clone();
                     let host_shutdown = self.shutdown.clone();
-                    let mut guard = self.state.lock().await;
-                    if conn_cancel.is_cancelled() || host_shutdown.is_cancelled() {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.shutting_down
+                        || conn_cancel.is_cancelled()
+                        || host_shutdown.is_cancelled()
+                    {
                         return UserControlResponse::Error {
                             message: "会话已断开，已取消未提交操作".to_owned(),
                         };
@@ -1424,17 +1683,17 @@ impl UserControlBackend for ServiceNodeHost {
                     }
                 }
                 UserControlRequest::SetClipboardEnabled { enabled } => {
+                    if enabled {
+                        return UserControlResponse::Error {
+                            message: SERVICE_CLIPBOARD_UNAVAILABLE.to_owned(),
+                        };
+                    }
                     let Some(client) = self.active_client() else {
                         return UserControlResponse::Error {
                             message: "节点尚未打开".to_owned(),
                         };
                     };
-                    let res = if enabled {
-                        client.enable_clipboard().await.map(|_| ())
-                    } else {
-                        client.disable_clipboard().await
-                    };
-                    match res {
+                    match client.disable_clipboard().await {
                         Ok(()) => UserControlResponse::Ok,
                         Err(err) => UserControlResponse::Error {
                             message: err.to_string(),
@@ -2004,6 +2263,13 @@ impl UserBridgeHub {
         let mut reader = FrameReader::new();
         let mut control_permit = None;
         let mut registration = None;
+        let mut viewer_binding: Option<(CancellationToken, tokio::sync::OwnedSemaphorePermit)> =
+            None;
+        let mut collab_binding: Option<(
+            u64,
+            CancellationToken,
+            tokio::sync::OwnedSemaphorePermit,
+        )> = None;
         let Some((role, lease_guard)) = complete_user_server_handshake_with_registration(
             &mut stream,
             &mut reader,
@@ -2015,8 +2281,8 @@ impl UserBridgeHub {
             HANDSHAKE_TIMEOUT,
             WRITE_TIMEOUT,
             &mut verify_active_session,
-            |role| {
-                if role == PipeRole::UserCompanion {
+            |role| match role {
+                PipeRole::UserCompanion => {
                     let permit = Arc::clone(&self.control_permits)
                         .try_acquire_owned()
                         .map_err(|_| {
@@ -2044,8 +2310,67 @@ impl UserBridgeHub {
                         generation,
                         cancel,
                     });
+                    Ok(())
                 }
-                Ok(())
+                PipeRole::UserViewer => {
+                    let companion_cancel = {
+                        let slot = self
+                            .active_companion
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        slot.as_ref()
+                            .filter(|active| {
+                                active.pid == client.pid && active.session_id == client.session_id
+                            })
+                            .map(|active| active.cancel.child_token())
+                    }
+                    .ok_or_else(|| {
+                        IpcError::UnauthorizedClient(
+                            "UserViewer rejected: no matching active UserCompanion Conn #1"
+                                .to_owned(),
+                        )
+                    })?;
+                    let permit = Arc::clone(&self.viewer_permits)
+                        .try_acquire_owned()
+                        .map_err(|_| {
+                            IpcError::UnauthorizedClient(
+                                "too many concurrent viewer proxy sessions".to_owned(),
+                            )
+                        })?;
+                    viewer_binding = Some((companion_cancel, permit));
+                    Ok(())
+                }
+                PipeRole::UserCollab => {
+                    let (companion_gen, companion_cancel) = {
+                        let slot = self
+                            .active_companion
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        slot.as_ref()
+                            .filter(|active| {
+                                active.pid == client.pid && active.session_id == client.session_id
+                            })
+                            .map(|active| (active.generation, active.cancel.child_token()))
+                    }
+                    .ok_or_else(|| {
+                        IpcError::UnauthorizedClient(
+                            "UserCollab rejected: no matching active UserCompanion Conn #1"
+                                .to_owned(),
+                        )
+                    })?;
+                    let permit = Arc::clone(&self.collab_permits)
+                        .try_acquire_owned()
+                        .map_err(|_| {
+                            IpcError::UnauthorizedClient(
+                                "too many concurrent UserCollab bridge sessions".to_owned(),
+                            )
+                        })?;
+                    collab_binding = Some((companion_gen, companion_cancel, permit));
+                    Ok(())
+                }
+                PipeRole::Agent => Err(IpcError::ProtocolViolation(
+                    "unexpected Agent role on user pipe".to_owned(),
+                )),
             },
         )
         .await?
@@ -2070,6 +2395,7 @@ impl UserBridgeHub {
                         client,
                         companion_gen,
                         lease_guard,
+                        control_permit,
                         shutdown,
                         session_cancel,
                         companion_cancel.clone(),
@@ -2077,46 +2403,14 @@ impl UserBridgeHub {
                     )
                     .await;
                 drop(registration);
-                drop(control_permit);
                 res
             }
             PipeRole::UserViewer => {
                 drop(lease_guard);
-                let companion_cancel = {
-                    let slot = self
-                        .active_companion
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    slot.as_ref()
-                        .filter(|active| {
-                            active.pid == client.pid && active.session_id == client.session_id
-                        })
-                        .map(|active| active.cancel.child_token())
-                };
-                let Some(companion_cancel) = companion_cancel else {
-                    let reason =
-                        "UserViewer rejected: no matching active UserCompanion Conn #1".to_owned();
-                    let _ = write_control_with_timeout(
-                        &mut stream,
-                        &ControlMessage::Shutdown {
-                            reason: Some(reason.clone()),
-                        },
-                        WRITE_TIMEOUT,
-                    )
-                    .await;
-                    return Err(IpcError::UnauthorizedClient(reason));
-                };
-                let Ok(viewer_permit) = Arc::clone(&self.viewer_permits).try_acquire_owned() else {
-                    let reason = "too many concurrent viewer proxy sessions".to_owned();
-                    let _ = write_control_with_timeout(
-                        &mut stream,
-                        &ControlMessage::Shutdown {
-                            reason: Some(reason.clone()),
-                        },
-                        WRITE_TIMEOUT,
-                    )
-                    .await;
-                    return Err(IpcError::UnauthorizedClient(reason));
+                let Some((companion_cancel, viewer_permit)) = viewer_binding else {
+                    return Err(IpcError::ProtocolViolation(
+                        "viewer binding missing".to_owned(),
+                    ));
                 };
                 drop(handshake_permit);
                 let res = self
@@ -2135,41 +2429,10 @@ impl UserBridgeHub {
             }
             PipeRole::UserCollab => {
                 drop(lease_guard);
-                let companion_binding = {
-                    let slot = self
-                        .active_companion
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    slot.as_ref()
-                        .filter(|active| {
-                            active.pid == client.pid && active.session_id == client.session_id
-                        })
-                        .map(|active| (active.generation, active.cancel.child_token()))
-                };
-                let Some((companion_gen, companion_cancel)) = companion_binding else {
-                    let reason =
-                        "UserCollab rejected: no matching active UserCompanion Conn #1".to_owned();
-                    let _ = write_control_with_timeout(
-                        &mut stream,
-                        &ControlMessage::Shutdown {
-                            reason: Some(reason.clone()),
-                        },
-                        WRITE_TIMEOUT,
-                    )
-                    .await;
-                    return Err(IpcError::UnauthorizedClient(reason));
-                };
-                let Ok(collab_permit) = Arc::clone(&self.collab_permits).try_acquire_owned() else {
-                    let reason = "too many concurrent UserCollab bridge sessions".to_owned();
-                    let _ = write_control_with_timeout(
-                        &mut stream,
-                        &ControlMessage::Shutdown {
-                            reason: Some(reason.clone()),
-                        },
-                        WRITE_TIMEOUT,
-                    )
-                    .await;
-                    return Err(IpcError::UnauthorizedClient(reason));
+                let Some((companion_gen, companion_cancel, collab_permit)) = collab_binding else {
+                    return Err(IpcError::ProtocolViolation(
+                        "collab binding missing".to_owned(),
+                    ));
                 };
                 // Drop pre-handshake admission permit immediately after classification
                 // (matching UserViewer) so active Conn #3 cannot starve Conn #1/#2 handshakes.
@@ -2203,6 +2466,7 @@ impl UserBridgeHub {
         client: ValidatedPipeClient,
         companion_gen: u64,
         lease_guard: ConnectionLeaseGuard,
+        control_permit: Option<tokio::sync::OwnedSemaphorePermit>,
         shutdown: CancellationToken,
         session_cancel: CancellationToken,
         conn_cancel: CancellationToken,
@@ -2388,8 +2652,10 @@ impl UserBridgeHub {
         };
 
         conn_cancel.cancel();
-        // Clear generation-matched active companion BEFORE dropping `lease_guard`
-        // so a replacement Conn #1 from the same PID can never have its slot cleared.
+        // Clear generation-matched active companion AND release the session-exclusive
+        // `UserCompanion` lease + control permit immediately before draining in-flight
+        // RPC/writer tasks so same-session reconnects are never blocked for up to 4s
+        // and `active_user_companion()` stops reporting the disconnected PID at once.
         {
             let mut slot = self
                 .active_companion
@@ -2402,6 +2668,9 @@ impl UserBridgeHub {
                 *slot = None;
             }
         }
+        let _ = lease_guard.release_now();
+        drop(control_permit);
+
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
             while rpc_tasks.join_next().await.is_some() {}
         })
@@ -2418,8 +2687,6 @@ impl UserBridgeHub {
             writer_task.abort();
             let _ = writer_task.await;
         }
-        // Explicitly drop lease_guard last so UserCompanion lease is always released on exit.
-        drop(lease_guard);
         info!(
             pid = client.pid,
             session_id = client.session_id,
@@ -4751,5 +5018,368 @@ mod viewer_lifetime_and_audio_tests {
             Some(Ok(ViewerAudioEvent::Frame { audio_epoch: 2, .. }))
         ));
         assert!(inbox.pop_next().is_none());
+    }
+
+    #[tokio::test]
+    async fn service_clipboard_enable_rejected_in_session_zero_while_disable_is_permitted() {
+        let agent = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+            (CtrlAltDelOutcome::Unavailable, None)
+        })));
+        let host = ServiceNodeHost::new(
+            PathBuf::new(),
+            agent,
+            LeaseRegistry::new(),
+            CancellationToken::new(),
+        );
+        let (events, _receiver) = mpsc::channel(1);
+        let enable_result = host
+            .handle_request(
+                UserControlRequest::SetClipboardEnabled { enabled: true },
+                ServiceRuntimeSnapshot::default(),
+                events.clone(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(enable_result, UserControlResponse::Error { ref message } if message == SERVICE_CLIPBOARD_UNAVAILABLE),
+            "expected SERVICE_CLIPBOARD_UNAVAILABLE, got {enable_result:?}"
+        );
+
+        // Disabling clipboard must NOT return SERVICE_CLIPBOARD_UNAVAILABLE; without an
+        // opened node it follows the standard "节点尚未打开" path.
+        let disable_result = host
+            .handle_request(
+                UserControlRequest::SetClipboardEnabled { enabled: false },
+                ServiceRuntimeSnapshot::default(),
+                events,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(disable_result, UserControlResponse::Error { ref message } if message == "节点尚未打开"),
+            "expected 节点尚未打开 on disable without client, got {disable_result:?}"
+        );
+    }
+
+    struct DummyViewerOpener;
+
+    impl UserViewerSessionOpener for DummyViewerOpener {
+        fn open<'a>(
+            &'a self,
+            _peer: VerifyingKey,
+            _settings: StreamSettings,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>> + Send + 'a>,
+        > {
+            Box::pin(async {
+                Err(UserViewerOpenFailure {
+                    issue: None,
+                    message: "dummy".to_owned(),
+                    retryable: false,
+                })
+            })
+        }
+    }
+
+    struct SlowRpcControlBackend {
+        started: Arc<Notify>,
+    }
+
+    impl UserControlBackend for SlowRpcControlBackend {
+        fn force_release_desktop_input(&self) {}
+
+        fn handle_request<'a>(
+            &'a self,
+            request: UserControlRequest,
+            _runtime: ServiceRuntimeSnapshot,
+            _event_tx: mpsc::Sender<UserControlServerMessage>,
+            _conn_cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = UserControlResponse> + Send + 'a>> {
+            let started = Arc::clone(&self.started);
+            Box::pin(async move {
+                match request {
+                    UserControlRequest::Ping { seq } => {
+                        started.notify_waiters();
+                        // Intentionally sleep longer than quick-reconnect window to verify
+                        // Conn #1 releases its UserCompanion lease before RPC drain finishes.
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        UserControlResponse::Pong { seq }
+                    }
+                    _ => UserControlResponse::Ok,
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn conn2_viewer_quota_rejection_sends_shutdown_without_welcome() {
+        let agent = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+            (CtrlAltDelOutcome::Unavailable, None)
+        })));
+        let leases = LeaseRegistry::new();
+        let backend = ServiceNodeHost::new(
+            PathBuf::new(),
+            Arc::clone(&agent),
+            leases.clone(),
+            CancellationToken::new(),
+        );
+        let hub = UserBridgeHub::new(
+            ServiceConfig::default(),
+            agent,
+            leases.clone(),
+            None,
+            Arc::new(Mutex::new(None)),
+            backend as Arc<dyn UserControlBackend>,
+            Arc::new(DummyViewerOpener),
+        );
+        let shutdown = CancellationToken::new();
+        let session_cancel = CancellationToken::new();
+
+        // Connect Conn #1 first.
+        let (ctrl_client_io, ctrl_server_io) = tokio::io::duplex(16 * 1024);
+        let ctrl_task = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            let shutdown = shutdown.clone();
+            let session_cancel = session_cancel.clone();
+            async move {
+                hub.serve_connection(
+                    ctrl_server_io,
+                    ValidatedPipeClient {
+                        pid: 8100,
+                        session_id: 1,
+                    },
+                    shutdown,
+                    session_cancel,
+                    || Some(1),
+                )
+                .await
+            }
+        });
+        let ctrl = UserControlClient::connect_stream(ctrl_client_io, 8100, 1)
+            .await
+            .expect("connect Conn #1");
+
+        // Exhaust all viewer_permits before a Conn #2 attempts handshake.
+        let held_permits: Vec<_> = (0..MAX_VIEWER_CONNECTIONS)
+            .map(|_| {
+                Arc::clone(&hub.viewer_permits)
+                    .try_acquire_owned()
+                    .expect("acquire permit")
+            })
+            .collect();
+
+        let (mut viewer_client_io, viewer_server_io) = tokio::io::duplex(16 * 1024);
+        let viewer_task = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            let shutdown = shutdown.clone();
+            let session_cancel = session_cancel.clone();
+            async move {
+                hub.serve_connection(
+                    viewer_server_io,
+                    ValidatedPipeClient {
+                        pid: 8100,
+                        session_id: 1,
+                    },
+                    shutdown,
+                    session_cancel,
+                    || Some(1),
+                )
+                .await
+            }
+        });
+        write_control_with_timeout(
+            &mut viewer_client_io,
+            &ControlMessage::Hello {
+                role: PipeRole::UserViewer,
+                pid: 8100,
+                session_id: 1,
+                protocol_version: IPC_VERSION,
+            },
+            WRITE_TIMEOUT,
+        )
+        .await
+        .expect("send viewer Hello");
+
+        // First server response MUST be Shutdown (never Welcome followed by Shutdown).
+        let reply = FrameReader::new()
+            .read_control(&mut viewer_client_io)
+            .await
+            .expect("read handshake rejection");
+        assert!(
+            matches!(
+                reply,
+                ControlMessage::Shutdown { reason: Some(ref r) }
+                    if r.contains("too many concurrent viewer proxy sessions")
+            ),
+            "expected direct Shutdown rejection without Welcome, got {reply:?}"
+        );
+        assert!(matches!(
+            viewer_task.await.unwrap(),
+            Err(IpcError::UnauthorizedClient(_))
+        ));
+
+        drop(held_permits);
+        ctrl.disconnect();
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), ctrl_task).await;
+    }
+
+    #[tokio::test]
+    async fn conn1_disconnect_releases_companion_lease_before_draining_slow_rpc() {
+        let agent = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+            (CtrlAltDelOutcome::Unavailable, None)
+        })));
+        let leases = LeaseRegistry::new();
+        let rpc_started = Arc::new(Notify::new());
+        let backend = Arc::new(SlowRpcControlBackend {
+            started: Arc::clone(&rpc_started),
+        });
+        let hub = UserBridgeHub::new(
+            ServiceConfig::default(),
+            agent,
+            leases.clone(),
+            None,
+            Arc::new(Mutex::new(None)),
+            backend as Arc<dyn UserControlBackend>,
+            Arc::new(DummyViewerOpener),
+        );
+        let shutdown = CancellationToken::new();
+        let session_cancel = CancellationToken::new();
+
+        // Connect first Conn #1 (PID 9101, session 1) and start a slow 1.5s RPC.
+        let (io1_client, io1_server) = tokio::io::duplex(16 * 1024);
+        let task1 = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            let shutdown = shutdown.clone();
+            let session_cancel = session_cancel.clone();
+            async move {
+                hub.serve_connection(
+                    io1_server,
+                    ValidatedPipeClient {
+                        pid: 9101,
+                        session_id: 1,
+                    },
+                    shutdown,
+                    session_cancel,
+                    || Some(1),
+                )
+                .await
+            }
+        });
+        let ctrl1 = UserControlClient::connect_stream(io1_client, 9101, 1)
+            .await
+            .expect("connect first Conn #1");
+        assert_eq!(leases.active_user_companion(), Some((9101, 1)));
+
+        let notified = rpc_started.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let slow_call = tokio::spawn({
+            let ctrl1 = ctrl1.clone();
+            async move {
+                let _ = ctrl1.call(UserControlRequest::Ping { seq: 1 }).await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("slow RPC started");
+
+        // Disconnect Conn #1 while the 1.5s RPC task is still draining.
+        ctrl1.disconnect();
+        slow_call.abort();
+
+        // Replacement Conn #1 (PID 9102, same session 1) must succeed well before the
+        // 1.5s RPC drain finishes and must immediately update active_user_companion().
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        while leases.active_user_companion().is_some()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            leases.active_user_companion(),
+            None,
+            "old UserCompanion lease must be released before slow RPC drain finishes"
+        );
+
+        let (io2_client, io2_server) = tokio::io::duplex(16 * 1024);
+        let task2 = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            let shutdown = shutdown.clone();
+            let session_cancel = session_cancel.clone();
+            async move {
+                hub.serve_connection(
+                    io2_server,
+                    ValidatedPipeClient {
+                        pid: 9102,
+                        session_id: 1,
+                    },
+                    shutdown,
+                    session_cancel,
+                    || Some(1),
+                )
+                .await
+            }
+        });
+        let ctrl2 = tokio::time::timeout(
+            Duration::from_millis(500),
+            UserControlClient::connect_stream(io2_client, 9102, 1),
+        )
+        .await
+        .expect("reconnect timed out")
+        .expect("reconnect must not fail with CompanionAlreadyRegistered");
+        assert_eq!(leases.active_user_companion(), Some((9102, 1)));
+
+        ctrl2.disconnect();
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(3), task1).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), task2).await;
+    }
+
+    #[tokio::test]
+    async fn service_node_host_shutdown_cancels_inflight_onboarding_without_blocking() {
+        let agent = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+            (CtrlAltDelOutcome::Unavailable, None)
+        })));
+        let host = ServiceNodeHost::new(
+            PathBuf::new(),
+            agent,
+            LeaseRegistry::new(),
+            CancellationToken::new(),
+        );
+        host.set_startup_error(Some("transient open failure".to_owned()));
+
+        // Simulate an in-flight onboarding operation owning `onboarding_busy` + `onboarding_cancel`
+        // without holding `self.state` across `.await`.
+        let op_cancel = host.shutdown.child_token();
+        {
+            let mut state = host.state.lock().unwrap();
+            state.onboarding_busy = true;
+            state.onboarding_cancel = Some(op_cancel.clone());
+        }
+        let op_task = tokio::spawn({
+            let host = Arc::clone(&host);
+            let cancel = op_cancel.clone();
+            async move {
+                let _guard = OnboardingOpGuard { host: &host };
+                cancel.cancelled().await;
+            }
+        });
+
+        // Snapshot read MUST NOT block while onboarding is in flight, and surfaces startup error.
+        let snap = tokio::time::timeout(
+            Duration::from_millis(200),
+            host.build_ui_snapshot(ServiceRuntimeSnapshot::default(), &CancellationToken::new()),
+        )
+        .await
+        .expect("build_ui_snapshot must not block on in-flight onboarding");
+        assert_eq!(snap.last_error.as_deref(), Some("transient open failure"));
+
+        // shutdown() MUST cancel `op_cancel` and finish cleanly without hitting the 3s timeout.
+        tokio::time::timeout(Duration::from_millis(500), host.shutdown())
+            .await
+            .expect("shutdown must cancel in-flight onboarding promptly");
+        assert!(op_cancel.is_cancelled());
+        op_task.await.unwrap();
     }
 }

@@ -8,8 +8,8 @@ use std::{
     ptr::{null, null_mut},
     slice,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -87,9 +87,15 @@ const WM_STREAM_TITLE_LIVE: u32 = WM_APP + 2;
 const WM_STREAM_CURSOR: u32 = WM_APP + 3;
 /// The Immersive low-level hook saw `Ctrl+Alt+~`; handled on the window proc.
 const WM_STREAM_IMMERSIVE_ESCAPE: u32 = WM_APP + 4;
+/// Hide the viewer window and release input/hooks without destroying the HWND yet
+/// (used while `HwPresenter` still owns the DXGI swap chain on the decode worker).
+const WM_STREAM_HIDE: u32 = WM_APP + 5;
 /// `HC_ACTION`: the hook code carrying a real keyboard event.
 const HC_ACTION: i32 = 0;
 const EVENT_CAPACITY: usize = 256;
+/// Reserve a small slice of the event queue so high-rate pointer moves cannot
+/// starve key-up/button-up events or local control signals.
+const CONTROL_HEADROOM: usize = 16;
 const DEFAULT_WINDOW_WIDTH: i32 = 1280;
 const DEFAULT_WINDOW_HEIGHT: i32 = 760;
 
@@ -227,7 +233,18 @@ struct Shared {
     client_size: AtomicU64,
     stop: CancellationToken,
     closed: CancellationToken,
+    /// Only set to `true` by `ViewerWindow::close()` / `join()` / `Drop` once any
+    /// `HwPresenter` bound to this HWND has been dropped. User close requests
+    /// (`WM_CLOSE` before this flag is set) hide the window and cancel `closed`,
+    /// letting the player tear down the swap chain before `DestroyWindow` runs.
+    destroy_allowed: AtomicBool,
     playback: PlaybackStatus,
+}
+
+impl Shared {
+    fn lock_state(&self) -> MutexGuard<'_, PresentationSlot> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 #[derive(Default)]
@@ -297,6 +314,7 @@ impl ViewerWindow {
             )),
             stop: CancellationToken::new(),
             closed: CancellationToken::new(),
+            destroy_allowed: AtomicBool::new(false),
             playback,
         });
         let (events_tx, events_rx) = channel(EVENT_CAPACITY);
@@ -342,7 +360,7 @@ impl ViewerWindow {
     }
 
     pub fn hwnd(&self) -> isize {
-        self.shared.state.lock().unwrap().window as isize
+        self.shared.lock_state().window as isize
     }
 
     pub fn client_size(&self) -> (u32, u32) {
@@ -351,7 +369,7 @@ impl ViewerWindow {
 
     /// Physical monitor resolution of the viewer window (for host `UseClient` mode).
     pub fn monitor_size(&self) -> Option<(u32, u32)> {
-        let hwnd = self.shared.state.lock().unwrap().window;
+        let hwnd = self.shared.lock_state().window;
         monitor_size_of(hwnd as HWND)
     }
 
@@ -367,7 +385,7 @@ impl ViewerWindow {
 
     pub fn set_prefs(&self, prefs: ViewerPrefs) {
         let hwnd = {
-            let mut slot = self.shared.state.lock().unwrap();
+            let mut slot = self.shared.lock_state();
             if slot.prefs == prefs {
                 return;
             }
@@ -385,7 +403,7 @@ impl ViewerWindow {
     /// the latest visibility and shape always win and nothing is dropped.
     pub fn apply_cursor(&self, update: CursorUpdate) {
         let hwnd = {
-            let mut slot = self.shared.state.lock().unwrap();
+            let mut slot = self.shared.lock_state();
             match slot.cursor.as_mut() {
                 Some(pending) => pending.merge(update),
                 None => slot.cursor = Some(update),
@@ -400,12 +418,12 @@ impl ViewerWindow {
     }
 
     pub fn start_paint_trace(&self, started: tokio::time::Instant) {
-        self.shared.state.lock().unwrap().paint_trace = Some((started, Timeline::new()));
+        self.shared.lock_state().paint_trace = Some((started, Timeline::new()));
     }
 
     pub fn next_generation(&self) -> io::Result<(u64, Option<Timeline<PaintPoint>>)> {
         let (generation, trace, hwnd) = {
-            let mut slot = self.shared.state.lock().unwrap();
+            let mut slot = self.shared.lock_state();
             let (generation, trace) = slot.bump_generation();
             (generation, trace, slot.window)
         };
@@ -417,7 +435,7 @@ impl ViewerWindow {
 
     pub fn restart_epoch(&self) -> io::Result<u64> {
         let (generation, hwnd) = {
-            let mut slot = self.shared.state.lock().unwrap();
+            let mut slot = self.shared.lock_state();
             let generation = slot.restart_epoch();
             (generation, slot.window)
         };
@@ -427,9 +445,24 @@ impl ViewerWindow {
         Ok(generation)
     }
 
-    pub fn close(&self) {
+    /// Immediately hide the viewer window, remove any low-level keyboard hook,
+    /// and release local input without destroying the HWND yet. Call this while
+    /// tearing down a D3D11/DXGI presenter bound to the HWND, then call `close`
+    /// or `join` once the presenter has been dropped.
+    pub fn prepare_close(&self) {
         self.shared.stop.cancel();
-        let hwnd = self.shared.state.lock().unwrap().window;
+        let hwnd = self.shared.lock_state().window;
+        if hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(hwnd as HWND, WM_STREAM_HIDE, 0, 0);
+            }
+        }
+    }
+
+    pub fn close(&self) {
+        self.shared.destroy_allowed.store(true, Ordering::Release);
+        self.shared.stop.cancel();
+        let hwnd = self.shared.lock_state().window;
         if hwnd != 0 {
             unsafe {
                 let _ = PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
@@ -463,7 +496,7 @@ impl WindowPresentation {
     }
 
     pub fn presented_sequence(&self, generation: u64) -> Option<u64> {
-        let slot = self.shared.state.lock().unwrap();
+        let slot = self.shared.lock_state();
         (slot.generation == generation)
             .then_some(slot.shown.map(|meta| meta.sequence))
             .flatten()
@@ -479,7 +512,7 @@ impl WindowPresentation {
         decode_started: Instant,
     ) -> bool {
         let (accepted, became_live, hwnd) = {
-            let mut slot = self.shared.state.lock().unwrap();
+            let mut slot = self.shared.lock_state();
             if slot.generation != generation {
                 return false;
             }
@@ -573,20 +606,104 @@ impl WindowState {
     }
 
     fn emit_input(&self, event: ViewerEvent) {
+        let is_pointer = matches!(event, ViewerEvent::Pointer { .. });
+        let reserve = CONTROL_HEADROOM.min(self.events.max_capacity() / 2);
+        if is_pointer && self.events.capacity() <= reserve {
+            // High-rate pointer moves are coalesced/dropped under pressure so
+            // they never kill the viewer window or starve key-ups/control events.
+            return;
+        }
         let signal = WindowSignal::Input {
             generation: self.generation.get(),
             event,
             created: Instant::now(),
         };
-        if let Err(error) = self.events.try_send(signal) {
-            self.fail(io::Error::other(format!(
-                "desktop input queue failed: {error}"
-            )));
+        match self.events.try_send(signal) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) if is_pointer => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                // Player has already stopped consuming window signals; do not
+                // surface a spurious fatal error during teardown.
+                self.shared.stop.cancel();
+            }
+            Err(error) => {
+                self.fail(io::Error::other(format!(
+                    "desktop input queue failed: {error}"
+                )));
+            }
         }
     }
 
     fn emit_signal(&self, signal: WindowSignal) {
-        let _ = self.events.try_send(signal);
+        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.events.try_send(signal) {
+            // Control headroom should prevent saturation; only surface when the
+            // player stops draining signals completely.
+            self.fail(io::Error::other("desktop control queue saturated"));
+        }
+    }
+
+    fn hide_for_teardown(&self, window: HWND) {
+        self.cursor.borrow_mut().set_window_focused(false);
+        self.immersive_escaped.set(true);
+        self.sync_immersive();
+        self.release(Boundary::StreamEnded);
+        let overlay = self.overlay_hwnd.get();
+        if !overlay.is_null() {
+            unsafe {
+                ShowWindow(overlay, SW_HIDE);
+            }
+        }
+        self.overlay_visible.set(false);
+        if !window.is_null() {
+            unsafe {
+                ShowWindow(window, SW_HIDE);
+            }
+        }
+    }
+
+    /// Handle a close request on the main video window (`WM_CLOSE`).
+    /// Destroys `window` only once `destroy_allowed` is set (after any
+    /// `HwPresenter` bound to this HWND has been dropped); otherwise hides the
+    /// window immediately and cancels `stop` + `closed` so the player tears
+    /// down the swap chain before calling `ViewerWindow::close()`.
+    /// Returns `true` when destruction was already permitted.
+    fn handle_close(&self, window: HWND) -> bool {
+        if self.shared.destroy_allowed.load(Ordering::Acquire) {
+            if !window.is_null() {
+                unsafe {
+                    DestroyWindow(window);
+                }
+            }
+            true
+        } else {
+            // User requested close (title-bar X, Alt+F4, or Disconnect button) while
+            // the D3D11 presenter may still own a DXGI swap chain bound to this HWND.
+            // Hide the window immediately and notify the player via `closed`; the
+            // player drops `HwPresenter` first and then calls `ViewerWindow::close()`.
+            self.hide_for_teardown(window);
+            self.shared.stop.cancel();
+            self.shared.closed.cancel();
+            false
+        }
+    }
+
+    /// Handle `OverlayAction::Disconnect` from the floating overlay bar.
+    /// Routes through `destroy_allowed` deferral (never calling
+    /// `DestroyWindow(video)` directly while `HwPresenter` may still own a DXGI
+    /// swap chain bound to `video`). Once `destroy_allowed` is already set,
+    /// posts `WM_CLOSE` to avoid destroying the owned overlay re-entrantly from
+    /// its own `WM_LBUTTONUP` handler.
+    fn handle_disconnect(&self, video: HWND) -> bool {
+        if self.shared.destroy_allowed.load(Ordering::Acquire) {
+            if !video.is_null() {
+                unsafe {
+                    let _ = PostMessageW(video, WM_CLOSE, 0, 0);
+                }
+            }
+            true
+        } else {
+            self.handle_close(video)
+        }
     }
 
     fn release(&self, boundary: Boundary) {
@@ -596,7 +713,7 @@ impl WindowState {
     }
 
     fn current_prefs(&self) -> ViewerPrefs {
-        self.shared.state.lock().unwrap().prefs
+        self.shared.lock_state().prefs
     }
 
     fn video_rect(&self, window: HWND) -> Option<PixelRect> {
@@ -609,7 +726,7 @@ impl WindowState {
         if client_w <= 0 || client_h <= 0 {
             return None;
         }
-        let slot = self.shared.state.lock().unwrap();
+        let slot = self.shared.lock_state();
         if !slot.live || slot.generation != self.generation.get() {
             return None;
         }
@@ -733,7 +850,7 @@ impl WindowState {
 
     /// Drain the pending host cursor update on the window thread.
     fn apply_pending_cursor(&self, window: HWND) {
-        let Some(update) = self.shared.state.lock().unwrap().cursor.take() else {
+        let Some(update) = self.shared.lock_state().cursor.take() else {
             return;
         };
         let mut handle = None;
@@ -781,14 +898,15 @@ impl WindowState {
     }
 
     /// Install or remove the low-level keyboard hook to match: Immersive pref
-    /// on, viewer focused, and no `Ctrl+Alt+~` escape in effect.
+    /// on, viewer focused, control bar collapsed, and no `Ctrl+Alt+~` escape in effect.
     fn sync_immersive(&self) {
         let pref = self.current_prefs().immersive_keys;
         if self.immersive_pref_seen.replace(pref) != pref {
             self.immersive_escaped.set(false);
         }
         let focused = self.cursor.borrow().window_focused;
-        let wanted = pref && focused && !self.immersive_escaped.get();
+        let bar_expanded = self.overlay.borrow().display() == OverlayDisplay::ExpandedBar;
+        let wanted = pref && focused && !self.immersive_escaped.get() && !bar_expanded;
         let released = {
             let mut immersive = self.immersive.borrow_mut();
             let mut released = immersive.set_focused(focused);
@@ -869,7 +987,7 @@ impl WindowState {
     fn escape_immersive(&self) {
         self.immersive_escaped.set(true);
         let turned_off = {
-            let mut slot = self.shared.state.lock().unwrap();
+            let mut slot = self.shared.lock_state();
             if slot.prefs.immersive_keys {
                 slot.prefs.immersive_keys = false;
                 true
@@ -1037,7 +1155,7 @@ impl WindowState {
         let prefs = self.current_prefs();
         if let Some(patch) = overlay_hit_patch(prefs, hit) {
             let hide_floating = {
-                let mut slot = self.shared.state.lock().unwrap();
+                let mut slot = self.shared.lock_state();
                 patch.apply(&mut slot.prefs);
                 slot.prefs.hide_floating_button
             };
@@ -1051,9 +1169,11 @@ impl WindowState {
         }
         match apply_overlay_hit(prefs, hit) {
             OverlayAction::ToggleBar => {
+                self.escape_immersive();
                 self.overlay.borrow_mut().toggle_expanded();
                 self.overlay_hovered.set(None);
                 self.overlay_pressed.set(None);
+                self.sync_immersive();
                 self.sync_overlay(video, true);
                 self.sync_escape_bar_cursor(video);
             }
@@ -1067,9 +1187,9 @@ impl WindowState {
             OverlayAction::SendCtrlAltDel => {
                 self.emit_signal(WindowSignal::SendCtrlAltDel);
             }
-            OverlayAction::Disconnect => unsafe {
-                DestroyWindow(video);
-            },
+            OverlayAction::Disconnect => {
+                self.handle_disconnect(video);
+            }
         }
     }
 
@@ -1233,7 +1353,7 @@ fn run_window(
     waiting_title: Vec<u16>,
     started: mpsc::SyncSender<io::Result<()>>,
 ) -> io::Result<()> {
-    let initial_hide = shared.state.lock().unwrap().prefs.hide_floating_button;
+    let initial_hide = shared.lock_state().prefs.hide_floating_button;
     let mut state = Box::new(WindowState {
         shared,
         events,
@@ -1364,6 +1484,7 @@ fn run_window(
     let result = if unsafe { SetTimer(window, 1, 250, None) } == 0 {
         let error = io::Error::last_os_error();
         let _ = started.send(Err(io::Error::other(error.to_string())));
+        state.overlay_hwnd.set(null_mut());
         unsafe {
             DestroyWindow(overlay);
             DestroyWindow(window);
@@ -1379,7 +1500,7 @@ fn run_window(
                 .client_size
                 .store(pack_size(w, h), Ordering::Release);
         }
-        state.shared.state.lock().unwrap().window = window as usize;
+        state.shared.lock_state().window = window as usize;
         unsafe {
             ShowWindow(window, SW_SHOW);
         }
@@ -1417,6 +1538,32 @@ fn run_window(
 }
 
 unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        window_proc_inner(window, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| {
+        let state = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const WindowState;
+        let destroy_allowed = if !state.is_null() {
+            let state = unsafe { &*state };
+            state.shared.stop.cancel();
+            state.shared.closed.cancel();
+            state.shared.destroy_allowed.load(Ordering::Acquire)
+        } else {
+            true
+        };
+        if message == WM_CLOSE && !destroy_allowed {
+            return 0;
+        }
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    })
+}
+
+unsafe fn window_proc_inner(
     window: HWND,
     message: u32,
     wparam: WPARAM,
@@ -1465,18 +1612,22 @@ unsafe extern "system" fn window_proc(
 
     match message {
         WM_TIMER => {
-            if state.shared.stop.is_cancelled() {
+            if state.shared.destroy_allowed.load(Ordering::Acquire) {
                 unsafe {
                     DestroyWindow(window);
                 }
-            } else {
+            } else if !state.shared.stop.is_cancelled() {
                 state.refresh_overlay_telemetry(window);
             }
             return 0;
         }
+        WM_STREAM_HIDE => {
+            state.hide_for_teardown(window);
+            return 0;
+        }
         WM_STREAM_SYNC => {
             let (generation, stream_generation) = {
-                let slot = state.shared.state.lock().unwrap();
+                let slot = state.shared.lock_state();
                 (slot.generation, slot.stream_generation)
             };
             if state.generation.get() != generation {
@@ -1642,9 +1793,7 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         WM_CLOSE => {
-            unsafe {
-                DestroyWindow(window);
-            }
+            state.handle_close(window);
             return 0;
         }
         WM_DESTROY => {
@@ -1659,7 +1808,7 @@ unsafe extern "system" fn window_proc(
                 }
             }
             {
-                let mut slot = state.shared.state.lock().unwrap();
+                let mut slot = state.shared.lock_state();
                 slot.window = 0;
                 slot.live = false;
                 slot.shown = None;
@@ -1744,6 +1893,18 @@ unsafe fn ll_keyboard_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> bool {
 }
 
 unsafe extern "system" fn overlay_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        overlay_proc_inner(window, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(window, message, wparam, lparam) })
+}
+
+unsafe fn overlay_proc_inner(
     window: HWND,
     message: u32,
     wparam: WPARAM,
@@ -1871,11 +2032,17 @@ struct DibSurface {
     bits: *mut u32,
     width: i32,
     height: i32,
+    pixel_count: usize,
 }
 
 impl DibSurface {
     fn new(width: i32, height: i32) -> Option<Self> {
-        if width <= 0 || height <= 0 {
+        let w = usize::try_from(width).ok().filter(|&v| v > 0)?;
+        let h = usize::try_from(height).ok().filter(|&v| v > 0)?;
+        let pixel_count = w.checked_mul(h)?;
+        // Also ensure 4-byte pixel buffer size fits in isize for slice construction.
+        let byte_len = pixel_count.checked_mul(size_of::<u32>())?;
+        if byte_len > isize::MAX as usize {
             return None;
         }
         let dc = unsafe { CreateCompatibleDC(null_mut()) };
@@ -1907,6 +2074,13 @@ impl DibSurface {
             return None;
         }
         let old_bitmap = unsafe { SelectObject(dc, bitmap) };
+        if old_bitmap.is_null() {
+            unsafe {
+                DeleteObject(bitmap);
+                DeleteDC(dc);
+            }
+            return None;
+        }
         let mut surface = Self {
             dc,
             bitmap,
@@ -1914,17 +2088,18 @@ impl DibSurface {
             bits: bits.cast::<u32>(),
             width,
             height,
+            pixel_count,
         };
         surface.pixels_mut().fill(0);
         Some(surface)
     }
 
     fn pixels_mut(&mut self) -> &mut [u32] {
-        unsafe { slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize) }
+        unsafe { slice::from_raw_parts_mut(self.bits, self.pixel_count) }
     }
 
     fn pixels(&self) -> &[u32] {
-        unsafe { slice::from_raw_parts(self.bits, (self.width * self.height) as usize) }
+        unsafe { slice::from_raw_parts(self.bits, self.pixel_count) }
     }
 }
 
@@ -2542,6 +2717,7 @@ mod tests {
                 client_size: AtomicU64::new(pack_size(1280, 760)),
                 stop: CancellationToken::new(),
                 closed: CancellationToken::new(),
+                destroy_allowed: AtomicBool::new(false),
                 playback: PlaybackStatus::default(),
             }),
             events,
@@ -2581,6 +2757,75 @@ mod tests {
     }
 
     #[test]
+    fn pointer_queue_overflow_drops_without_stopping_window_and_preserves_control_headroom() {
+        let (events, mut receiver) = channel(8);
+        let state = WindowState {
+            shared: Arc::new(Shared {
+                state: Mutex::new(PresentationSlot::default()),
+                client_size: AtomicU64::new(pack_size(1280, 760)),
+                stop: CancellationToken::new(),
+                closed: CancellationToken::new(),
+                destroy_allowed: AtomicBool::new(false),
+                playback: PlaybackStatus::default(),
+            }),
+            events,
+            show_overlay: false,
+            video_hwnd: Cell::new(null_mut()),
+            overlay_hwnd: Cell::new(null_mut()),
+            title: Vec::new(),
+            waiting_title: Vec::new(),
+            generation: Cell::new(1),
+            stream_generation: Cell::new(1),
+            tracking_mouse: Cell::new(false),
+            overlay_tracking_mouse: Cell::new(false),
+            input: RefCell::default(),
+            overlay: RefCell::new(OverlayState::new(false)),
+            overlay_layout: RefCell::new(None),
+            overlay_hovered: Cell::new(None),
+            overlay_pressed: Cell::new(None),
+            overlay_visible: Cell::new(false),
+            overlay_last_telemetry: RefCell::new(String::new()),
+            pending_display: Cell::new(None),
+            monitor_size: Cell::new(None),
+            windowed: Cell::new(None),
+            error: RefCell::new(None),
+            arrow: Cell::new(null_mut()),
+            cursor: RefCell::new(ViewerCursorState::new()),
+            cursor_handle: RefCell::new(None),
+            immersive: RefCell::new(ImmersiveKeyState::new()),
+            immersive_escaped: Cell::new(false),
+            immersive_pref_seen: Cell::new(false),
+            ll_hook: Cell::new(null_mut()),
+        };
+        for i in 0..32 {
+            state.emit_input(ViewerEvent::Pointer {
+                x: i * 10,
+                y: i * 10,
+            });
+        }
+        assert!(!state.shared.stop.is_cancelled());
+        assert!(state.error.borrow().is_none());
+        // Control signals and key/wheel input must still fit in the reserved headroom.
+        state.emit_signal(WindowSignal::SelectDisplay(2));
+        state.emit_input(ViewerEvent::Wheel { delta: 120 });
+        assert!(!state.shared.stop.is_cancelled());
+        assert!(state.error.borrow().is_none());
+        let mut saw_select = false;
+        let mut saw_wheel = false;
+        while let Ok(sig) = receiver.try_recv() {
+            match sig {
+                WindowSignal::SelectDisplay(2) => saw_select = true,
+                WindowSignal::Input {
+                    event: ViewerEvent::Wheel { delta: 120 },
+                    ..
+                } => saw_wheel = true,
+                _ => {}
+            }
+        }
+        assert!(saw_select && saw_wheel);
+    }
+
+    #[test]
     fn presentation_slot_restart_epoch_preserves_stream_generation_and_cursor() {
         let mut slot = PresentationSlot::default();
         let (gen1, _) = slot.bump_generation();
@@ -2603,5 +2848,94 @@ mod tests {
         assert_eq!(gen3, 3);
         assert_eq!(slot.stream_generation, 2);
         assert!(slot.cursor.is_none());
+    }
+
+    #[test]
+    fn overlay_disconnect_defers_destroy_until_destroy_allowed() {
+        assert_eq!(
+            apply_overlay_hit(ViewerPrefs::default(), OverlayHit::Disconnect),
+            OverlayAction::Disconnect
+        );
+        let (events, mut receiver) = channel(8);
+        let state = WindowState {
+            shared: Arc::new(Shared {
+                state: Mutex::new(PresentationSlot::default()),
+                client_size: AtomicU64::new(pack_size(1280, 760)),
+                stop: CancellationToken::new(),
+                closed: CancellationToken::new(),
+                destroy_allowed: AtomicBool::new(false),
+                playback: PlaybackStatus::default(),
+            }),
+            events,
+            show_overlay: true,
+            video_hwnd: Cell::new(null_mut()),
+            overlay_hwnd: Cell::new(null_mut()),
+            title: Vec::new(),
+            waiting_title: Vec::new(),
+            generation: Cell::new(1),
+            stream_generation: Cell::new(1),
+            tracking_mouse: Cell::new(false),
+            overlay_tracking_mouse: Cell::new(false),
+            input: RefCell::default(),
+            overlay: RefCell::new(OverlayState::new(false)),
+            overlay_layout: RefCell::new(None),
+            overlay_hovered: Cell::new(None),
+            overlay_pressed: Cell::new(None),
+            overlay_visible: Cell::new(true),
+            overlay_last_telemetry: RefCell::new(String::new()),
+            pending_display: Cell::new(None),
+            monitor_size: Cell::new(None),
+            windowed: Cell::new(None),
+            error: RefCell::new(None),
+            arrow: Cell::new(null_mut()),
+            cursor: RefCell::new(ViewerCursorState::new()),
+            cursor_handle: RefCell::new(None),
+            immersive: RefCell::new(ImmersiveKeyState::new()),
+            immersive_escaped: Cell::new(false),
+            immersive_pref_seen: Cell::new(false),
+            ll_hook: Cell::new(null_mut()),
+        };
+        state.cursor.borrow_mut().set_window_focused(true);
+        let pressed = state.input.borrow_mut().key(0x04, true, false);
+        assert!(matches!(
+            pressed,
+            Some(ViewerEvent::Key {
+                usage: 0x04,
+                down: true
+            })
+        ));
+
+        // While `destroy_allowed` is false, Disconnect must hide and cancel `stop` + `closed`
+        // without destroying the HWND out from under `HwPresenter`.
+        assert!(!state.handle_disconnect(null_mut()));
+        assert!(state.shared.stop.is_cancelled());
+        assert!(state.shared.closed.is_cancelled());
+        assert!(!state.overlay_visible.get());
+        assert!(state.immersive_escaped.get());
+        assert!(!state.cursor.borrow().window_focused);
+
+        let mut saw_release = false;
+        while let Ok(sig) = receiver.try_recv() {
+            if matches!(
+                sig,
+                WindowSignal::Input {
+                    event: ViewerEvent::Key {
+                        usage: 0x04,
+                        down: false,
+                    } | ViewerEvent::ReleaseInput,
+                    ..
+                }
+            ) {
+                saw_release = true;
+            }
+        }
+        assert!(saw_release, "disconnect teardown must release held input");
+
+        // `WM_CLOSE` also defers until `destroy_allowed` flips to true.
+        assert!(!state.handle_close(null_mut()));
+
+        state.shared.destroy_allowed.store(true, Ordering::Release);
+        assert!(state.handle_disconnect(null_mut()));
+        assert!(state.handle_close(null_mut()));
     }
 }

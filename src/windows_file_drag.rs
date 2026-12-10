@@ -5,6 +5,7 @@ use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
     path::PathBuf,
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -18,7 +19,7 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, POINTL, WPARAM},
         System::{
-            Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL},
+            Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, TYMED_HGLOBAL},
             Ole::{
                 CF_HDROP, DROPEFFECT, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
                 OleInitialize, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
@@ -64,9 +65,16 @@ impl Drop for Apartment {
     }
 }
 
+fn cancel_live(slot: &RefCell<Option<CancellationToken>>) {
+    if let Some(token) = slot.borrow_mut().take() {
+        token.cancel();
+    }
+}
+
 struct EdgeWindow {
     window: HWND,
     point: Point,
+    live: Rc<RefCell<Option<CancellationToken>>>,
     _apartment: Apartment,
 }
 impl EdgeWindow {
@@ -90,10 +98,11 @@ impl EdgeWindow {
                 None,
             )?
         };
+        let live = Rc::new(RefCell::new(None));
         let target: IDropTarget = EdgeTarget {
             events,
             delta,
-            live: RefCell::new(None),
+            live: live.clone(),
         }
         .into();
         let registered = unsafe {
@@ -101,6 +110,7 @@ impl EdgeWindow {
                 .and_then(|_| RegisterDragDrop(window, &target))
         };
         if let Err(error) = registered {
+            cancel_live(&live);
             unsafe {
                 let _ = DestroyWindow(window);
             }
@@ -112,12 +122,14 @@ impl EdgeWindow {
         Ok(Self {
             window,
             point,
+            live,
             _apartment: apartment,
         })
     }
 }
 impl Drop for EdgeWindow {
     fn drop(&mut self) {
+        cancel_live(&self.live);
         unsafe {
             let _ = RevokeDragDrop(self.window);
             let _ = DestroyWindow(self.window);
@@ -152,6 +164,16 @@ pub(crate) fn close_edge() {
     });
 }
 
+struct StgMediumGuard(STGMEDIUM);
+
+impl Drop for StgMediumGuard {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseStgMedium(&mut self.0);
+        }
+    }
+}
+
 fn dragged_files(data: &IDataObject) -> Option<Vec<PathBuf>> {
     let format = FORMATETC {
         cfFormat: CF_HDROP.0,
@@ -161,11 +183,21 @@ fn dragged_files(data: &IDataObject) -> Option<Vec<PathBuf>> {
         ..Default::default()
     };
     // The medium belongs to this GetData call; the shell continues to own the
-    // drag. Read only its names, then release it exactly once.
+    // drag. Read only its names, then release it exactly once on every exit path.
     unsafe {
-        let mut medium = data.GetData(&format).ok()?;
-        let drop = HDROP(medium.u.hGlobal.0);
+        let medium = StgMediumGuard(data.GetData(&format).ok()?);
+        if medium.0.tymed != TYMED_HGLOBAL.0 as u32 {
+            return None;
+        }
+        let hglobal = medium.0.u.hGlobal;
+        if hglobal.0.is_null() {
+            return None;
+        }
+        let drop = HDROP(hglobal.0);
         let count = DragQueryFileW(drop, u32::MAX, None);
+        if count == 0 {
+            return None;
+        }
         let paths = (0..count)
             .map(|index| {
                 let len = DragQueryFileW(drop, index, None) as usize;
@@ -175,7 +207,6 @@ fn dragged_files(data: &IDataObject) -> Option<Vec<PathBuf>> {
                     .filter(|p| p.is_absolute())
             })
             .collect::<Option<Vec<_>>>();
-        ReleaseStgMedium(&mut medium);
         paths.filter(|p| !p.is_empty())
     }
 }
@@ -184,7 +215,12 @@ fn dragged_files(data: &IDataObject) -> Option<Vec<PathBuf>> {
 struct EdgeTarget {
     events: Arc<CaptureQueue>,
     delta: Point,
-    live: RefCell<Option<CancellationToken>>,
+    live: Rc<RefCell<Option<CancellationToken>>>,
+}
+impl Drop for EdgeTarget {
+    fn drop(&mut self) {
+        cancel_live(&self.live);
+    }
 }
 impl IDropTarget_Impl for EdgeTarget_Impl {
     fn DragEnter(
@@ -203,7 +239,7 @@ impl IDropTarget_Impl for EdgeTarget_Impl {
                 source: crate::native_desktop_input::FileDragSource::LocalPaths(paths),
                 live: live.clone(),
             }) {
-                self.live.replace(Some(live));
+                self.live.borrow_mut().replace(live);
             }
         }
         // Explorer must never copy or move the original into the edge window.
@@ -219,9 +255,7 @@ impl IDropTarget_Impl for EdgeTarget_Impl {
         Ok(())
     }
     fn DragLeave(&self) -> Result<()> {
-        if let Some(token) = self.live.take() {
-            token.cancel();
-        }
+        cancel_live(&self.live);
         Ok(())
     }
     fn Drop(
@@ -363,5 +397,20 @@ mod tests {
         assert!(!mark_update(&pending));
         assert!(pending.swap(false, Ordering::AcqRel));
         assert!(mark_update(&pending));
+    }
+
+    #[test]
+    fn edge_target_drop_cancels_live_token() {
+        let token = CancellationToken::new();
+        let live = Rc::new(RefCell::new(Some(token.clone())));
+        let target = EdgeTarget {
+            events: Arc::new(CaptureQueue::default()),
+            delta: Point::default(),
+            live: live.clone(),
+        };
+        assert!(!token.is_cancelled());
+        drop(target);
+        assert!(token.is_cancelled());
+        assert!(live.borrow().is_none());
     }
 }

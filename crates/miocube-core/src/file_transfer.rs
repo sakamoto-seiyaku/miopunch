@@ -1290,7 +1290,6 @@ pub(crate) fn checked_receipt(
     if receipt.id != offer.id
         || receipt.size != offer.size
         || receipt.sha256 != offer.sha256
-        || (offer.tree_entries.is_some() && receipt.saved_name != offer.name)
         || !valid_saved_name(&offer.name, &receipt.saved_name)
     {
         return Err(FileError::IntegrityMismatch);
@@ -1367,7 +1366,7 @@ pub async fn run_receive<S: FileSink>(
         futures_util::select_biased! { _ = cancelled => Err(tasks.stop_reason(&id)),
         reason = peer_stopped => Err(reason), result = work => result }
     };
-    if result == Err(FileError::Interrupted)
+    let member_channel_stayed_open = if result == Err(FileError::Interrupted)
         && partial.receipt.is_none()
         && !cancel.is_cancelled()
         && connection.member_file()
@@ -1376,10 +1375,12 @@ pub async fn run_receive<S: FileSink>(
     {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => {}
-            _ = timeout(MEMBER_CLOSE_WAIT, connection.closed()) => {}
+            _ = cancel.cancelled() => false,
+            closed = timeout(MEMBER_CLOSE_WAIT, connection.closed()) => closed.is_err(),
         }
-    }
+    } else {
+        false
+    };
     let mut result = if let Some(receipt) = &partial.receipt {
         Ok(receipt.clone())
     } else if cancel.is_cancelled() {
@@ -1419,7 +1420,10 @@ pub async fn run_receive<S: FileSink>(
         }
     }
     let pause = result == Err(FileError::Interrupted)
-        && (cancel.is_cancelled() || !connection.member_file() || connection.finally_interrupted());
+        && (cancel.is_cancelled()
+            || !connection.member_file()
+            || connection.finally_interrupted()
+            || member_channel_stayed_open);
     if pause {
         let offset = partial.sink_offset();
         let saved = if partial.durable.is_some() {
@@ -1436,6 +1440,9 @@ pub async fn run_receive<S: FileSink>(
                 status.error = None;
                 status.local_path = partial.sink.partial_path();
             });
+            if connection.member_file() && !connection.finally_interrupted() {
+                connection.abort(stop_code(FileError::Interrupted), b"file receive paused");
+            }
             return Err(FileError::Paused);
         }
         result = Err(FileError::SaveFailed);
@@ -2664,6 +2671,17 @@ impl FileTasks {
             entry.offer = Some(offer.clone());
             entry.receive_owner = true;
             entry.touched = n0_future::time::Instant::now();
+            if !fresh && previous == FileState::Complete {
+                return Ok(ReceiveReservation {
+                    tasks: self,
+                    id: offer.id.clone(),
+                    cancel: entry.cancel.clone(),
+                    approval: None,
+                    preparation_started: false,
+                    retained: Some(previous),
+                    released: false,
+                });
+            }
             if require_approval
                 && (entry.approval.is_none() || !fresh && mode == ReceiveMode::Retained)
             {
@@ -3696,5 +3714,277 @@ mod storage_tests {
             tasks.status_for(&offer.id).unwrap().state,
             FileState::Cancelled
         );
+    }
+
+    #[test]
+    fn checked_receipt_accepts_suffixed_directory_name_and_rejects_unrelated_name() {
+        let mut dir_offer = offer();
+        dir_offer.name = "project".into();
+        dir_offer.tree_entries = Some(2);
+        let original = FileReceipt {
+            id: dir_offer.id.clone(),
+            size: dir_offer.size,
+            sha256: dir_offer.sha256.clone(),
+            saved_name: "project".into(),
+        };
+        let suffixed = FileReceipt {
+            saved_name: "project (2)".into(),
+            ..original.clone()
+        };
+        let unrelated = FileReceipt {
+            saved_name: "other".into(),
+            ..original.clone()
+        };
+        assert_eq!(checked_receipt(&dir_offer, original.clone()), Ok(original));
+        assert_eq!(checked_receipt(&dir_offer, suffixed.clone()), Ok(suffixed));
+        assert_eq!(
+            checked_receipt(&dir_offer, unrelated),
+            Err(FileError::IntegrityMismatch)
+        );
+    }
+
+    #[tokio::test]
+    async fn guest_resume_on_completed_receive_preserves_complete_state_without_reapproval() {
+        let tasks = FileTasks::default();
+        let offer = offer();
+        let receipt = FileReceipt {
+            id: offer.id.clone(),
+            size: offer.size,
+            sha256: offer.sha256.clone(),
+            saved_name: offer.name.clone(),
+        };
+        let mut first = tasks
+            .reserve_receive(&offer, "guest-peer", true, ReceiveMode::Direct, None)
+            .unwrap();
+        assert_eq!(
+            tasks.status_for(&offer.id).unwrap().state,
+            FileState::AwaitingApproval
+        );
+        assert!(tasks.decide_file(&offer.id, true).unwrap());
+        first.preparing();
+        tasks.finish_receive(&offer, "guest-peer", None, &Ok(receipt.clone()));
+        drop(first);
+
+        let reservation = tasks
+            .reserve_receive(&offer, "guest-peer", true, ReceiveMode::Retained, None)
+            .unwrap();
+        assert_eq!(
+            tasks.status_for(&offer.id).unwrap().state,
+            FileState::Complete
+        );
+        assert_eq!(reservation.completed_receipt(), Some(receipt.clone()));
+
+        #[derive(Clone)]
+        struct IdleTransport;
+        impl FileTransport for IdleTransport {
+            fn status(&self) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn abort(&self, _code: u32, _reason: &[u8]) {}
+            fn closed(&self) -> impl std::future::Future<Output = ()> + Send {
+                futures_util::future::pending()
+            }
+            fn peer_error(&self) -> Option<FileError> {
+                None
+            }
+        }
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            reservation.await_approval(&IdleTransport),
+        )
+        .await
+        .expect("completed receive resume must not block for approval")
+        .unwrap();
+        drop(reservation);
+        assert_eq!(
+            tasks.status_for(&offer.id).unwrap().state,
+            FileState::Complete
+        );
+        assert_eq!(tasks.status_for(&offer.id).unwrap().receipt, Some(receipt));
+    }
+
+    #[tokio::test]
+    async fn member_receive_interrupted_without_carrier_end_preserves_partial_and_aborts_flow() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        #[derive(Clone)]
+        struct LiveMemberTransport {
+            aborted_code: Arc<AtomicU32>,
+            closed_notify: Arc<tokio::sync::Notify>,
+        }
+        impl FileTransport for LiveMemberTransport {
+            fn status(&self) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn abort(&self, code: u32, _reason: &[u8]) {
+                self.aborted_code.store(code, Ordering::Release);
+                self.closed_notify.notify_waiters();
+            }
+            fn closed(&self) -> impl std::future::Future<Output = ()> + Send {
+                let notify = self.closed_notify.clone();
+                async move {
+                    notify.notified().await;
+                }
+            }
+            fn peer_error(&self) -> Option<FileError> {
+                None
+            }
+            fn member_file(&self) -> bool {
+                true
+            }
+            fn finally_interrupted(&self) -> bool {
+                false
+            }
+        }
+
+        struct RecordingSink {
+            written: Vec<u8>,
+            discarded: Arc<AtomicBool>,
+        }
+        impl FileSink for RecordingSink {
+            fn write(&mut self, offset: u64, bytes: Vec<u8>) -> FileFuture<'_, ()> {
+                Box::pin(async move {
+                    assert_eq!(offset as usize, self.written.len());
+                    self.written.extend_from_slice(&bytes);
+                    Ok(())
+                })
+            }
+            fn save(&mut self) -> FileFuture<'_, String> {
+                Box::pin(async { Ok("sample.bin".into()) })
+            }
+            fn discard(&mut self) -> FileFuture<'_, ()> {
+                Box::pin(async {
+                    self.discarded.store(true, Ordering::Release);
+                    Ok(())
+                })
+            }
+        }
+
+        let tasks = FileTasks::default();
+        let payload = b"hello partial bytes";
+        let mut offer = offer();
+        offer.size = payload.len() as u64;
+        offer.sha256 = hex::encode(Sha256::digest(payload));
+
+        let mut reservation = tasks
+            .reserve_receive(&offer, "member-peer", false, ReceiveMode::Direct, None)
+            .unwrap();
+        reservation.preparing();
+
+        let (data_stream, mut peer_read, mut peer_write) = DataStream::local(4096);
+        let mut file_stream = FileStream::from_data(data_stream);
+        let discarded = Arc::new(AtomicBool::new(false));
+        let mut partial = PartialFile::new(
+            offer.clone(),
+            "member-peer".into(),
+            RecordingSink {
+                written: Vec::new(),
+                discarded: discarded.clone(),
+            },
+        );
+        let aborted_code = Arc::new(AtomicU32::new(0));
+        let transport = LiveMemberTransport {
+            aborted_code: aborted_code.clone(),
+            closed_notify: Arc::new(tokio::sync::Notify::new()),
+        };
+
+        // Peer sends only the first 5 bytes of the body then closes the body
+        // stream prematurely without a carrier-level FILE_END.
+        let sender = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut len = [0u8; 4];
+            peer_read.read_exact(&mut len).await.unwrap();
+            let mut ready = vec![0u8; u32::from_be_bytes(len) as usize];
+            peer_read.read_exact(&mut ready).await.unwrap();
+            let chunk = &payload[..5];
+            peer_write
+                .write_all(&(chunk.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            peer_write.write_all(chunk).await.unwrap();
+            peer_write.shutdown().await.unwrap();
+            drop(peer_write);
+        });
+
+        let result = run_receive(&mut file_stream, &mut partial, &tasks, &transport, false).await;
+        sender.await.unwrap();
+
+        assert_eq!(result, Err(FileError::Paused));
+        assert!(!discarded.load(Ordering::Acquire));
+        assert_eq!(partial.offset, 5);
+        assert_eq!(partial.sink.written, &payload[..5]);
+        assert_eq!(
+            tasks.status_for(&offer.id).unwrap().state,
+            FileState::Paused
+        );
+        assert_eq!(
+            aborted_code.load(Ordering::Acquire),
+            stop_code(FileError::Interrupted)
+        );
+    }
+
+    #[tokio::test]
+    async fn member_receive_interrupted_after_carrier_close_discards_partial() {
+        use tokio::io::AsyncWriteExt;
+
+        #[derive(Clone)]
+        struct ClosedMemberTransport;
+        impl FileTransport for ClosedMemberTransport {
+            fn status(&self) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+            fn abort(&self, _code: u32, _reason: &[u8]) {}
+            fn peer_error(&self) -> Option<FileError> {
+                None
+            }
+            fn member_file(&self) -> bool {
+                true
+            }
+            // Local admission revocation already closed the carrier without a file stop reason.
+            async fn closed(&self) {}
+        }
+
+        let payload = b"hello partial bytes";
+        let chunk = &payload[..5];
+        let mut offer = offer();
+        offer.size = payload.len() as u64;
+        offer.sha256 = hex::encode(Sha256::digest(payload));
+        let tasks = FileTasks::default();
+        let peer = "member-peer";
+        let mut reservation = tasks
+            .reserve_receive(&offer, peer, false, ReceiveMode::Direct, None)
+            .unwrap();
+        reservation.preparing();
+
+        let directory = Directory::new();
+        let path = directory.0.join("partial");
+        std::fs::File::create(&path).unwrap();
+        let mut partial = PartialFile::new(
+            offer.clone(),
+            peer.into(),
+            Storage {
+                path: path.clone(),
+                release: None,
+            },
+        );
+        let (stream, _peer_read, mut peer_write) = DataStream::local(4096);
+        let mut stream = FileStream::from_data(stream);
+        peer_write
+            .write_all(&(chunk.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        peer_write.write_all(chunk).await.unwrap();
+        peer_write.shutdown().await.unwrap();
+
+        let result = run_receive(&mut stream, &mut partial, &tasks, &ClosedMemberTransport, false)
+            .await;
+
+        assert_eq!(result, Err(FileError::Interrupted));
+        let status = tasks.status_for(&offer.id).unwrap();
+        assert_eq!(status.bytes, chunk.len() as u64);
+        assert_eq!(status.state, FileState::Failed);
+        assert_eq!(status.error, Some(FileError::Interrupted));
+        assert!(!path.try_exists().unwrap());
     }
 }

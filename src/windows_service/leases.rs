@@ -213,6 +213,29 @@ impl LeaseRegistry {
         removed
     }
 
+    /// Releases any [`LeaseKind::UserCompanion`] lease owned by `conn_id`
+    /// without waiting for the entire connection teardown to finish, immediately
+    /// unblocking same-session reconnects and clearing stale companion PIDs.
+    pub fn release_user_companion(&self, conn_id: ConnectionId) -> bool {
+        let removed = {
+            let mut guard = self.inner.lock().expect("lease registry lock poisoned");
+            let Some(leases) = guard.by_connection.get_mut(&conn_id) else {
+                return false;
+            };
+            let before = leases.len();
+            leases.retain(|item| !matches!(item, LeaseKind::UserCompanion { .. }));
+            let changed = leases.len() != before;
+            if leases.is_empty() {
+                guard.by_connection.remove(&conn_id);
+            }
+            changed
+        };
+        if removed {
+            self.notify_change();
+        }
+        removed
+    }
+
     /// Atomically releases every lease owned by `conn_id` and returns them in
     /// acquisition order.
     pub fn release_connection(&self, conn_id: ConnectionId) -> Vec<LeaseKind> {
@@ -325,6 +348,13 @@ impl ConnectionLeaseGuard {
 
     pub fn release(&self, lease: &LeaseKind) -> bool {
         self.registry.release(self.conn_id, lease)
+    }
+
+    /// Immediately releases any [`LeaseKind::UserCompanion`] lease held by this
+    /// connection so a replacement companion in the same session can connect
+    /// while teardown drains remaining tasks.
+    pub fn release_user_companion(&self) -> bool {
+        self.registry.release_user_companion(self.conn_id)
     }
 
     /// Explicitly releases all leases owned by this connection and disarms
@@ -528,5 +558,59 @@ mod tests {
             ),
             Err(LeaseAcquireError::GlobalLimitExceeded)
         );
+    }
+
+    #[test]
+    fn early_companion_lease_release_unblocks_same_session_reconnect_immediately() {
+        let registry = LeaseRegistry::new();
+        let mut changes = registry.subscribe();
+        let old_guard = ConnectionLeaseGuard::allocate(registry.clone());
+        let new_guard = ConnectionLeaseGuard::allocate(registry.clone());
+        let peer = test_peer(0x55);
+
+        assert_eq!(
+            old_guard.try_acquire(LeaseKind::UserCompanion {
+                pid: 4100,
+                session_id: 1,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            old_guard.try_acquire(LeaseKind::StreamInputSuspension { peer }),
+            Ok(())
+        );
+        let rev_before = *changes.borrow_and_update();
+
+        // While old_guard still owns the session-1 UserCompanion lease, reconnect is blocked.
+        assert_eq!(
+            new_guard.try_acquire(LeaseKind::UserCompanion {
+                pid: 4200,
+                session_id: 1,
+            }),
+            Err(LeaseAcquireError::CompanionAlreadyRegistered)
+        );
+
+        // Releasing only the companion lease immediately clears active_user_companion(),
+        // notifies watchers, keeps any unrelated lease intact until drop, and unblocks
+        // same-session reconnect with the new PID.
+        assert!(old_guard.release_user_companion());
+        assert!(!old_guard.release_user_companion());
+        assert!(*changes.borrow_and_update() > rev_before);
+        assert_eq!(registry.active_user_companion(), None);
+        assert!(registry.is_input_suspended_for(&peer));
+
+        assert_eq!(
+            new_guard.try_acquire(LeaseKind::UserCompanion {
+                pid: 4200,
+                session_id: 1,
+            }),
+            Ok(())
+        );
+        assert_eq!(registry.active_user_companion(), Some((4200, 1)));
+
+        // Dropping the draining old_guard later must NOT affect new_guard's lease.
+        drop(old_guard);
+        assert_eq!(registry.active_user_companion(), Some((4200, 1)));
+        assert!(!registry.is_input_suspended_for(&peer));
     }
 }

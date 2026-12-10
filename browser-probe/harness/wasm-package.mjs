@@ -11,13 +11,15 @@ const wasm = 'miopunch_browser_probe_bg.wasm';
 
 // The repo build checks source/tool freshness and the WASM hash. Frozen
 // packages can use a separate build receipt, or carry a stamp for byte checks.
-export function checkWasmPackage(pkgDir) {
+export function checkWasmPackage(pkgDir, { probeDemo = false } = {}) {
   const pkg = resolve(pkgDir);
   const repoPackage = pkg === defaultPkg;
   const stampPath = join(pkg, '.stamp.json');
   try {
     if (repoPackage) {
-      execFileSync('python3', ['-B', join(root, 'scripts/build_browser_client.py'), '--check-stamp'], {
+      const args = ['-B', join(root, 'scripts/build_browser_client.py'), '--check-stamp'];
+      if (probeDemo) args.push('--probe-demo');
+      execFileSync('python3', args, {
         cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
       });
     }
@@ -41,7 +43,9 @@ export function checkWasmPackage(pkgDir) {
     return js;
   } catch (error) {
     const reason = error.stdout?.trim() || error.stderr?.trim() || error.message;
-    const remedy = repoPackage ? ' Refresh it with scripts/build_browser_client.py --if-needed.' : '';
+    const remedy = repoPackage
+      ? ` Refresh it with scripts/build_browser_client.py${probeDemo ? ' --probe-demo' : ''} --if-needed.`
+      : '';
     throw new Error(`WASM package stamp check failed for ${pkg}: ${reason}.${remedy}`, { cause: error });
   }
 }

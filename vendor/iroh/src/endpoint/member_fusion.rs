@@ -1,7 +1,7 @@
 //! Connection ownership for the native, ordinary member ALPN.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     sync::{Arc, Mutex, Weak},
 };
@@ -573,7 +573,7 @@ impl MemberFusionBuilder {
                 fusion: self.owner,
                 alpn: self.alpn,
                 setup: self.setup,
-                incoming: tokio::sync::Mutex::new(incoming),
+                incoming: IncomingQueue::Standalone(tokio::sync::Mutex::new(incoming)),
             }),
         })
     }
@@ -581,7 +581,7 @@ impl MemberFusionBuilder {
 
 pub(super) struct SharedOwner {
     fusion: Arc<Fusion>,
-    incoming: mpsc::Receiver<IncomingResult>,
+    incoming: Arc<SelectedQueue<Live>>,
 }
 
 pub(super) fn shared_policy(
@@ -593,9 +593,9 @@ pub(super) fn shared_policy(
     retention: MemberRetention,
     setup: Duration,
 ) -> (Arc<dyn DynEndpointAdmission>, SharedOwner) {
-    let (selected, incoming) = mpsc::channel(INCOMING_NOTIFICATIONS);
+    let selected = Arc::new(SelectedQueue::default());
     let fusion = Arc::new(Fusion {
-        selected: Some(selected),
+        selected: Some(selected.clone()),
         retention: retention.into(),
         handoff_timeout: setup.into(),
         standby_recycle_grace: standby_recycle_grace
@@ -609,7 +609,13 @@ pub(super) fn shared_policy(
         alternate: Some((alpn.to_vec(), fallback)),
         custom_data_limit,
     };
-    (Arc::new(policy), SharedOwner { fusion, incoming })
+    (
+        Arc::new(policy),
+        SharedOwner {
+            fusion,
+            incoming: selected,
+        },
+    )
 }
 
 impl SharedOwner {
@@ -625,7 +631,7 @@ impl SharedOwner {
                 fusion: self.fusion,
                 alpn: alpn.to_vec(),
                 setup,
-                incoming: tokio::sync::Mutex::new(self.incoming),
+                incoming: IncomingQueue::Shared(self.incoming),
             }),
         }
     }
@@ -638,12 +644,18 @@ pub struct MemberFusionEndpoint {
 }
 
 #[derive(Debug)]
+enum IncomingQueue {
+    Standalone(tokio::sync::Mutex<mpsc::Receiver<IncomingResult>>),
+    Shared(Arc<SelectedQueue<Live>>),
+}
+
+#[derive(Debug)]
 struct EndpointOwner {
     endpoint: RestrictedEndpoint,
     fusion: Arc<Fusion>,
     alpn: Vec<u8>,
     setup: Duration,
-    incoming: tokio::sync::Mutex<mpsc::Receiver<IncomingResult>>,
+    incoming: IncomingQueue,
 }
 
 impl Drop for EndpointOwner {
@@ -1168,24 +1180,32 @@ impl MemberFusionEndpoint {
 
     /// Receive an admitted peer's selected connection. A standalone endpoint
     /// reports incoming selection and setup errors, applying backpressure when
-    /// the queue is full. A shared endpoint reports selection in either
-    /// direction and drops new notifications when the queue is full.
+    /// the queue is full. A shared endpoint reports the latest live selection
+    /// per peer in either direction without dropping live sessions.
     pub async fn accept(&self) -> Option<Result<MemberConnection, ConnectingError>> {
-        let mut incoming = self.inner.incoming.lock().await;
-        loop {
-            let next = tokio::select! { biased;
-                _ = self.inner.fusion.shutdown.cancelled() => return None,
-                next = incoming.recv() => next?,
-            };
-            let live = match next {
-                Ok(live) => live.upgrade(),
-                Err(error) => return Some(Err(error)),
-            };
-            if let Some(live) = live
-                && live.connection.close_reason().is_none()
-            {
-                return Some(Ok(MemberConnection(live)));
+        match &self.inner.incoming {
+            IncomingQueue::Standalone(incoming) => {
+                let mut incoming = incoming.lock().await;
+                loop {
+                    let next = tokio::select! { biased;
+                        _ = self.inner.fusion.shutdown.cancelled() => return None,
+                        next = incoming.recv() => next?,
+                    };
+                    let live = match next {
+                        Ok(live) => live.upgrade(),
+                        Err(error) => return Some(Err(error)),
+                    };
+                    if let Some(live) = live
+                        && live.connection.close_reason().is_none()
+                    {
+                        return Some(Ok(MemberConnection(live)));
+                    }
+                }
             }
+            IncomingQueue::Shared(selected) => selected
+                .recv(&self.inner.fusion.shutdown)
+                .await
+                .map(|live| Ok(MemberConnection(live))),
         }
     }
 
@@ -1262,6 +1282,106 @@ const MAX_INCOMING_ADMISSIONS: usize = 64;
 // A pending incoming notification cannot extend the connection's idle lifetime.
 type IncomingResult = Result<Weak<Live>, ConnectingError>;
 
+trait SelectedEntry: std::fmt::Debug {
+    fn is_live(&self) -> bool;
+}
+
+impl SelectedEntry for Live {
+    fn is_live(&self) -> bool {
+        self.connection.close_reason().is_none()
+    }
+}
+
+/// Non-blocking, per-peer deduplicated notification queue for shared fusion endpoints.
+/// Keeps at most one latest weak session per peer so burst publication never drops
+/// live sessions and never blocks `Fusion::publish`.
+#[derive(Debug)]
+struct SelectedQueue<T> {
+    state: Mutex<SelectedQueueState<T>>,
+    notify: tokio::sync::Notify,
+}
+
+#[derive(Debug)]
+struct SelectedQueueState<T> {
+    order: VecDeque<EndpointId>,
+    latest: HashMap<EndpointId, Weak<T>>,
+}
+
+impl<T> Default for SelectedQueue<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(SelectedQueueState {
+                order: VecDeque::new(),
+                latest: HashMap::new(),
+            }),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl<T: SelectedEntry> SelectedQueue<T> {
+    fn push(&self, peer: EndpointId, live: Weak<T>) {
+        {
+            let mut state = self.state.lock().expect("selected queue lock");
+            if state.latest.contains_key(&peer) {
+                state.latest.insert(peer, live);
+            } else {
+                if state.latest.len() >= INCOMING_NOTIFICATIONS {
+                    Self::prune_dead(&mut state);
+                }
+                state.order.push_back(peer);
+                state.latest.insert(peer, live);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn prune_dead(state: &mut SelectedQueueState<T>) {
+        let mut kept = VecDeque::with_capacity(state.order.len());
+        while let Some(peer) = state.order.pop_front() {
+            let alive = state
+                .latest
+                .get(&peer)
+                .and_then(Weak::upgrade)
+                .is_some_and(|entry| entry.is_live());
+            if alive {
+                kept.push_back(peer);
+            } else {
+                state.latest.remove(&peer);
+            }
+        }
+        state.order = kept;
+    }
+
+    fn pop_live(&self) -> Option<Arc<T>> {
+        let mut state = self.state.lock().expect("selected queue lock");
+        while let Some(peer) = state.order.pop_front() {
+            if let Some(weak) = state.latest.remove(&peer)
+                && let Some(entry) = weak.upgrade()
+                && entry.is_live()
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    async fn recv(&self, shutdown: &CancellationToken) -> Option<Arc<T>> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(entry) = self.pop_live() {
+                return Some(entry);
+            }
+            tokio::select! { biased;
+                _ = shutdown.cancelled() => return None,
+                _ = notified => {}
+            }
+        }
+    }
+}
+
 async fn accept_connections(
     endpoint: RestrictedEndpoint,
     fusion: Arc<Fusion>,
@@ -1308,7 +1428,7 @@ pub(super) struct Fusion {
     standby: Arc<StandbyPool>,
     handoff_timeout: std::sync::OnceLock<Duration>,
     standby_recycle_grace: std::sync::OnceLock<Duration>,
-    selected: Option<mpsc::Sender<IncomingResult>>,
+    selected: Option<Arc<SelectedQueue<Live>>>,
     repair_contact: std::sync::OnceLock<RepairContact>,
     repair_exchange: std::sync::OnceLock<RepairExchange>,
     udp_planner: Arc<udp::Planner>,
@@ -1467,7 +1587,7 @@ impl Fusion {
             policy.fusion_event(control, MemberFusionEvent::OriginalReplaced { previous });
         }
         if let Some(selected) = &self.selected {
-            let _ = selected.try_send(Ok(live));
+            selected.push(connection.remote_id(), live);
         }
         Ok(())
     }
@@ -2350,4 +2470,95 @@ struct Live {
     udp: Option<Arc<udp::Planning>>,
     incoming: Option<tokio::sync::Mutex<mpsc::Receiver<IncomingMemberStream>>>,
     superseded: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(all(test, not(wasm_browser)))]
+mod selected_queue_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    struct StubLive {
+        id: usize,
+        alive: AtomicBool,
+    }
+
+    impl SelectedEntry for StubLive {
+        fn is_live(&self) -> bool {
+            self.alive.load(Ordering::Acquire)
+        }
+    }
+
+    fn peer_id(seed: u16) -> EndpointId {
+        let mut bytes = [0u8; 32];
+        bytes[..2].copy_from_slice(&seed.to_be_bytes());
+        iroh_base::SecretKey::from_bytes(&bytes).public()
+    }
+
+    #[tokio::test]
+    async fn shared_selected_queue_preserves_all_live_peers_past_128_and_deduplicates_updates() {
+        let queue = Arc::new(SelectedQueue::<StubLive>::default());
+        let shutdown = CancellationToken::new();
+
+        // Publish more live distinct peers than the old fixed 128-slot channel.
+        let total = INCOMING_NOTIFICATIONS + 72;
+        let mut keepers = Vec::with_capacity(total);
+        for i in 0..total {
+            let entry = Arc::new(StubLive {
+                id: i,
+                alive: AtomicBool::new(true),
+            });
+            queue.push(peer_id(i as u16), Arc::downgrade(&entry));
+            keepers.push(entry);
+        }
+        let mut received = Vec::with_capacity(total);
+        for _ in 0..total {
+            let item = queue.recv(&shutdown).await.expect("live item must not drop");
+            received.push(item.id);
+        }
+        assert_eq!(received, (0..total).collect::<Vec<_>>());
+
+        // Repeated publications for the same peer collapse to its latest live session.
+        let same_peer = peer_id(999);
+        let first = Arc::new(StubLive {
+            id: 1,
+            alive: AtomicBool::new(true),
+        });
+        let second = Arc::new(StubLive {
+            id: 2,
+            alive: AtomicBool::new(true),
+        });
+        queue.push(same_peer, Arc::downgrade(&first));
+        queue.push(same_peer, Arc::downgrade(&second));
+        let latest = queue.recv(&shutdown).await.expect("latest peer session");
+        assert_eq!(latest.id, 2);
+        assert!(queue.pop_live().is_none());
+
+        // Closed/dropped entries are pruned once the threshold is crossed without losing live ones.
+        let dead_count = INCOMING_NOTIFICATIONS + 16;
+        for i in 0..dead_count {
+            let dead = Arc::new(StubLive {
+                id: 10_000 + i,
+                alive: AtomicBool::new(false),
+            });
+            queue.push(peer_id((2000 + i) as u16), Arc::downgrade(&dead));
+        }
+        let survivor = Arc::new(StubLive {
+            id: 77_777,
+            alive: AtomicBool::new(true),
+        });
+        queue.push(peer_id(5000), Arc::downgrade(&survivor));
+        assert!(queue.state.lock().unwrap().latest.len() < INCOMING_NOTIFICATIONS);
+        let got = queue.recv(&shutdown).await.expect("survivor session");
+        assert_eq!(got.id, 77_777);
+        assert!(queue.state.lock().unwrap().latest.is_empty());
+
+        // Shutdown wakes a waiting consumer cleanly.
+        let waiter_queue = queue.clone();
+        let waiter_shutdown = shutdown.clone();
+        let waiter = tokio::spawn(async move { waiter_queue.recv(&waiter_shutdown).await });
+        tokio::task::yield_now().await;
+        shutdown.cancel();
+        assert!(waiter.await.unwrap().is_none());
+    }
 }

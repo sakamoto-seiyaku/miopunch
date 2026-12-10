@@ -4005,3 +4005,314 @@ fn qr_invitation_round_trips_into_a_normalized_join_link() {
     assert!(valid_link(&normalize_link("miopunch://pair/example")));
     assert!(!valid_link("https://example.com/"));
 }
+
+#[test]
+fn android_recovery_staging_paths_are_unique_and_cleanup_removes_stale_plaintext() {
+    let dir = std::env::temp_dir().join(format!(
+        "miocube-recovery-staging-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create staging test dir");
+
+    let first = recovery_staging::next_staging_path(&dir);
+    let second = recovery_staging::next_staging_path(&dir);
+    assert_ne!(
+        first, second,
+        "each recovery export must use a unique staging path"
+    );
+
+    let legacy = dir.join("MioCube-恢复卡.txt");
+    let unrelated = dir.join("keep.txt");
+    std::fs::write(&legacy, "old-card").expect("write legacy card");
+    std::fs::write(&first, "card-1").expect("write first staging card");
+    std::fs::write(&second, "card-2").expect("write second staging card");
+    std::fs::write(&unrelated, "keep").expect("write unrelated file");
+
+    recovery_staging::remove_legacy_card(&dir);
+    assert!(!legacy.exists(), "legacy recovery card must be removed");
+    assert!(first.exists() && second.exists() && unrelated.exists());
+
+    std::fs::write(&legacy, "old-card-again").expect("recreate legacy card");
+    recovery_staging::cleanup_stale_staging_files(&dir);
+    assert!(!legacy.exists(), "cleanup must remove legacy card");
+    assert!(!first.exists(), "cleanup must remove first staging card");
+    assert!(!second.exists(), "cleanup must remove second staging card");
+    assert!(unrelated.exists(), "cleanup must preserve unrelated files");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "host-runtime")]
+#[test]
+fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_errors() {
+    use miopunch_native_probe::windows_service::AgentBridgeHub;
+    use miopunch_native_probe::windows_service::config::ServiceConfig;
+    use miopunch_native_probe::windows_service::leases::LeaseRegistry;
+    use miopunch_native_probe::windows_service::user_bridge::{
+        ProxiedViewerSession, UserBridgeCancellationToken as CancellationToken, UserBridgeHub,
+        UserControlBackend, UserViewerOpenFailure, UserViewerSessionOpener,
+    };
+    use miopunch_native_probe::windows_service::user_protocol::{
+        MemberRoleDto, ServiceDeviceDto, ServiceNodeStage, ServiceRuntimeSnapshot,
+        ServiceUiSnapshot, UserControlRequest, UserControlResponse, UserControlServerMessage,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct DiagnosticBackend {
+        remote_error: Mutex<Option<String>>,
+        fail_ack: AtomicBool,
+        poll_count: AtomicUsize,
+    }
+
+    impl UserControlBackend for DiagnosticBackend {
+        fn handle_request<'a>(
+            &'a self,
+            request: UserControlRequest,
+            runtime: ServiceRuntimeSnapshot,
+            _event_tx: tokio::sync::mpsc::Sender<UserControlServerMessage>,
+            _conn_cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = UserControlResponse> + Send + 'a>> {
+            Box::pin(async move {
+                match request {
+                    UserControlRequest::GetUiSnapshot => {
+                        self.poll_count.fetch_add(1, Ordering::AcqRel);
+                        UserControlResponse::UiSnapshot {
+                            snapshot: Box::new(ServiceUiSnapshot {
+                                runtime,
+                                stage: ServiceNodeStage::Ready,
+                                node_id: Some("local-service-node".into()),
+                                network_anchor: None,
+                                display_name: Some("Service PC".into()),
+                                has_device_alias: true,
+                                administrator: true,
+                                holds_genesis: true,
+                                pairing_code: None,
+                                devices: vec![ServiceDeviceDto {
+                                    id: "local-service-node".into(),
+                                    name: Some("Service PC".into()),
+                                    current: true,
+                                    role: MemberRoleDto::Administrator,
+                                    online: true,
+                                }],
+                                requests: Vec::new(),
+                                links: None,
+                                files: None,
+                                desktop_input: None,
+                                desktop_stream: None,
+                                clipboard: None,
+                                last_error: self.remote_error.lock().unwrap().clone(),
+                            }),
+                        }
+                    }
+                    UserControlRequest::AcknowledgeRecoverySaved => {
+                        if self.fail_ack.load(Ordering::Acquire) {
+                            UserControlResponse::Error {
+                                message: "本地动作失败".into(),
+                            }
+                        } else {
+                            UserControlResponse::Ok
+                        }
+                    }
+                    _ => UserControlResponse::Ok,
+                }
+            })
+        }
+
+        fn force_release_desktop_input(&self) {}
+    }
+
+    struct NoopViewerOpener;
+    impl UserViewerSessionOpener for NoopViewerOpener {
+        fn open<'a>(
+            &'a self,
+            _peer: miopunch_native_probe::windows_service::user_bridge::VerifyingKey,
+            _settings: miopunch_native_probe::desktop_stream_experiment::StreamSettings,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Err(UserViewerOpenFailure {
+                    message: "unused".to_owned(),
+                    issue: None,
+                    retryable: false,
+                })
+            })
+        }
+    }
+
+    struct NoopSas;
+    impl miopunch_native_probe::desktop_stream_experiment::SasDispatcher for NoopSas {
+        fn send_ctrl_alt_del(
+            &self,
+        ) -> (
+            miopunch_native_probe::desktop_stream_experiment::CtrlAltDelOutcome,
+            Option<String>,
+        ) {
+            (
+                miopunch_native_probe::desktop_stream_experiment::CtrlAltDelOutcome::Sent,
+                None,
+            )
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("test tokio runtime");
+
+    let config = ServiceConfig::new(Some("MioCubeDiagTest".into()), None)
+        .expect("valid test service config");
+    let leases = LeaseRegistry::new();
+    let agent_hub = AgentBridgeHub::new(Arc::new(NoopSas));
+    let log_error = Arc::new(Mutex::new(Some("远端日志旧错误".to_owned())));
+    let backend = Arc::new(DiagnosticBackend {
+        remote_error: Mutex::new(Some("远端服务旧错误".to_owned())),
+        fail_ack: AtomicBool::new(true),
+        poll_count: AtomicUsize::new(0),
+    });
+    let hub = UserBridgeHub::new(
+        config,
+        agent_hub,
+        leases,
+        None,
+        log_error.clone(),
+        backend.clone(),
+        Arc::new(NoopViewerOpener),
+    );
+    let shutdown = CancellationToken::new();
+    let (control, server_task) = rt
+        .block_on(hub.connect_control_duplex(5201, 1, shutdown.clone()))
+        .expect("connect diagnostic companion");
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("miocube-nsh-diag-test-{}", std::process::id()));
+    let worker = Worker::start_with_service_control_for_test(
+        temp_dir.clone(),
+        "MioCubeDiagTest".into(),
+        control,
+    );
+
+    // 1. Wait for initial remote error + log error to appear.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let (initial_remote_seq, initial_log_seq) = loop {
+        let snap = worker.state.lock().unwrap().clone();
+        if let (Some(remote), Some(log_err)) = (
+            snap.service_last_error.as_ref(),
+            snap.links.diagnostic(&snap.devices).latest_error,
+        ) {
+            assert_eq!(remote.text, "远端服务旧错误");
+            assert_eq!(log_err.text, "远端日志旧错误");
+            break (remote.seq, log_err.seq);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for initial service diagnostics"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    // 2. Trigger a newer local action error and wait for subsequent service polls.
+    let polls_before = backend.poll_count.load(Ordering::Acquire);
+    worker
+        .sender
+        .send(Action::RecoverySaved)
+        .expect("send failing RecoverySaved");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let snap = worker.state.lock().unwrap().clone();
+        let polls = backend.poll_count.load(Ordering::Acquire);
+        if snap.last_error.as_ref().map(|e| e.text.as_str()) == Some("本地动作失败")
+            && polls >= polls_before + 3
+        {
+            assert_eq!(
+                snap.service_last_error.as_ref().map(|e| e.seq),
+                Some(initial_remote_seq),
+                "repeated remote snapshot error must not allocate a newer seq"
+            );
+            assert_eq!(
+                snap.links
+                    .diagnostic(&snap.devices)
+                    .latest_error
+                    .map(|e| e.seq),
+                Some(initial_log_seq),
+                "repeated service log error must not allocate a newer seq"
+            );
+            assert_eq!(
+                diagnostics::Summary::from_snapshot(&snap)
+                    .last_error
+                    .as_deref(),
+                Some("本地动作失败"),
+                "stale service errors must not overtake newer local error"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for local action error + repeated polls"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 3. Clear remote snapshot error and log error (with path still None):
+    //    both remote errors must clear while preserving the local action error.
+    *backend.remote_error.lock().unwrap() = None;
+    *log_error.lock().unwrap() = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let snap = worker.state.lock().unwrap().clone();
+        if snap.service_last_error.is_none()
+            && snap.links.diagnostic(&snap.devices).latest_error.is_none()
+        {
+            assert_eq!(
+                diagnostics::Summary::from_snapshot(&snap)
+                    .last_error
+                    .as_deref(),
+                Some("本地动作失败"),
+                "clearing remote diagnostics must preserve local action error"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for cleared remote diagnostics"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 4. Succeeding local action clears local error so summary reports no error.
+    backend.fail_ack.store(false, Ordering::Release);
+    worker
+        .sender
+        .send(Action::RecoverySaved)
+        .expect("send succeeding RecoverySaved");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let snap = worker.state.lock().unwrap().clone();
+        if diagnostics::Summary::from_snapshot(&snap).last_error.is_none() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for local error clear"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let (quit_tx, quit_rx) = tokio::sync::oneshot::channel();
+    worker
+        .sender
+        .send(Action::Quit(quit_tx))
+        .expect("send Quit");
+    let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), quit_rx).await });
+    shutdown.cancel();
+    let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), server_task).await });
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

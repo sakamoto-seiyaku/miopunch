@@ -1146,6 +1146,459 @@ mod policy_tests {
         );
         assert!(ledger.records().is_empty());
     }
+
+    #[test]
+    fn repeated_guest_end_records_are_idempotent_and_cannot_exhaust_ledger_capacity() {
+        let n = Network::new();
+        let guest = SigningKey::generate();
+        let outsider = SigningKey::generate();
+        let mut ledger = ServiceLedger::default();
+        let (invitation, _) = n.invite(&mut ledger, &guest);
+        let before_end = ledger.records().len();
+
+        let first_end = ledger
+            .author(
+                n.anchor,
+                &n.auth,
+                &guest,
+                ServiceAction::EndGuest { invitation },
+            )
+            .unwrap();
+        ledger = ledger.merge(n.anchor, &n.auth, &[first_end]).unwrap();
+        assert_eq!(ledger.records().len(), before_end + 1);
+        assert!(
+            ledger
+                .guests()
+                .iter()
+                .find(|g| g.invitation == invitation)
+                .unwrap()
+                .ended
+        );
+
+        // Repeatedly signing distinct EndGuest records (different nonces/IDs)
+        // for the already-ended invitation must never grow the ledger.
+        for _ in 0..64 {
+            let duplicate_end = ledger
+                .author(
+                    n.anchor,
+                    &n.auth,
+                    &guest,
+                    ServiceAction::EndGuest { invitation },
+                )
+                .unwrap();
+            ledger = ledger.merge(n.anchor, &n.auth, &[duplicate_end]).unwrap();
+            assert_eq!(ledger.records().len(), before_end + 1);
+        }
+
+        // Unauthorized third parties are still rejected on an already-ended invitation.
+        assert!(
+            ledger
+                .author(
+                    n.anchor,
+                    &n.auth,
+                    &outsider,
+                    ServiceAction::EndGuest { invitation },
+                )
+                .is_err()
+        );
+
+        // Ledger remains cleanly replayable and open for subsequent ACL/revocation updates.
+        let replayed = ServiceLedger::replay(n.anchor, &n.auth, ledger.records()).unwrap();
+        assert_eq!(replayed.records().len(), before_end + 1);
+        assert!(replayed.guest_end_record(invitation).is_some());
+        assert!(
+            replayed
+                .guests()
+                .iter()
+                .find(|g| g.invitation == invitation)
+                .unwrap()
+                .ended
+        );
+
+        let mut next = replayed;
+        n.append(
+            &mut next,
+            &n.provider,
+            ServiceAction::SetRule {
+                provider: n.provider.verifying_key(),
+                service: Service::Files,
+                previous: None,
+                rule: ServiceRule {
+                    members: false,
+                    guests: false,
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(!next.rule(n.provider.verifying_key(), Service::Files).rule.members);
+    }
+
+    #[test]
+    fn concurrent_guest_and_manager_end_records_converge_deterministically() {
+        let mut n = Network::new();
+        let guest = SigningKey::generate();
+        let bystander = SigningKey::generate();
+        let mut base = ServiceLedger::default();
+        let (invitation, _) = n.invite(&mut base, &guest);
+
+        // Guest authors exit at earlier management heads (covering BindGuest).
+        let end_guest = base
+            .author(
+                n.anchor,
+                &n.auth,
+                &guest,
+                ServiceAction::EndGuest { invitation },
+            )
+            .unwrap();
+
+        // Management advances before the provider concurrently revokes the same invitation.
+        n.management(
+            true,
+            GroupAction::Add {
+                member: GroupMember::Individual(bystander.verifying_key()),
+                access: Access::read(),
+            },
+        );
+        let end_manager = base
+            .author(
+                n.anchor,
+                &n.auth,
+                &n.provider,
+                ServiceAction::EndGuest { invitation },
+            )
+            .unwrap();
+        assert_ne!(Hash::digest(&end_guest), Hash::digest(&end_manager));
+
+        let replica_a = base.merge(n.anchor, &n.auth, &[end_guest.clone()]).unwrap();
+        let replica_b = base
+            .merge(n.anchor, &n.auth, &[end_manager.clone()])
+            .unwrap();
+
+        let converged_a = replica_a
+            .merge(n.anchor, &n.auth, replica_b.records())
+            .unwrap();
+        let converged_b = replica_b
+            .merge(n.anchor, &n.auth, replica_a.records())
+            .unwrap();
+
+        assert_eq!(converged_a.records(), converged_b.records());
+        assert_eq!(converged_a.records().len(), base.records().len() + 1);
+        let expected_id = [Hash::digest(&end_guest), Hash::digest(&end_manager)]
+            .into_iter()
+            .min_by_key(|id| *id.as_bytes())
+            .unwrap();
+        assert_eq!(
+            Hash::digest(converged_a.guest_end_record(invitation).unwrap()),
+            expected_id
+        );
+        let replayed = ServiceLedger::replay(n.anchor, &n.auth, converged_a.records()).unwrap();
+        assert_eq!(replayed.records(), converged_a.records());
+        assert!(
+            replayed
+                .guests()
+                .iter()
+                .find(|g| g.invitation == invitation)
+                .unwrap()
+                .ended
+        );
+    }
+
+    #[test]
+    fn reconcile_isolates_obsolete_or_invalid_service_records_while_committing_valid_acl_and_revocation()
+    {
+        use crate::service_protocol::ServiceBundle;
+
+        let mut n = Network::new();
+        let provider = n.provider.verifying_key();
+        let caller = n.caller.verifying_key();
+        let removed_provider = SigningKey::generate();
+        let guest = SigningKey::generate();
+
+        // Start with a shared active declaration, open ACL, and live bound guest.
+        let mut base = ServiceLedger::default();
+        n.append(
+            &mut base,
+            &n.provider,
+            ServiceAction::Declare {
+                provider,
+                service: Service::Files,
+                previous: None,
+                capable: true,
+                enabled: true,
+            },
+        );
+        let open_rule = n.append(
+            &mut base,
+            &n.provider,
+            ServiceAction::SetRule {
+                provider,
+                service: Service::Files,
+                previous: None,
+                rule: ServiceRule {
+                    members: true,
+                    guests: true,
+                    ..Default::default()
+                },
+            },
+        );
+        let invitation = n.append(
+            &mut base,
+            &n.provider,
+            ServiceAction::InviteGuest {
+                provider,
+                service: Service::Files,
+                token_hash: Hash::digest([7; 32]),
+                created: 100,
+                expires: 200,
+            },
+        );
+        n.append(
+            &mut base,
+            &n.provider,
+            ServiceAction::BindGuest {
+                invitation,
+                guest: guest.verifying_key(),
+            },
+        );
+        assert!(base.allows(provider, Service::Files, caller, &n.auth, 150));
+        assert!(base.allows(provider, Service::Files, guest.verifying_key(), &n.auth, 150));
+
+        // Concurrent StrongRemove bubble: admin admits removed_provider while root demotes admin.
+        let before_bubble = n.auth.tips();
+        let grant_header = Header::builder().build(
+            &n.admin,
+            ManagementExtension {
+                version: 1,
+                log_id: [11; 16],
+                group: GroupsExtensionArgs {
+                    group_id: n.anchor.root,
+                    dependencies: before_bubble.clone(),
+                    action: GroupAction::Add {
+                        member: GroupMember::Individual(removed_provider.verifying_key()),
+                        access: Access::read(),
+                    },
+                },
+            },
+        );
+        let demotion_header = Header::builder().build(
+            &n.root,
+            ManagementExtension {
+                version: 1,
+                log_id: [12; 16],
+                group: GroupsExtensionArgs {
+                    group_id: n.anchor.root,
+                    dependencies: before_bubble,
+                    action: GroupAction::Demote {
+                        member: GroupMember::Individual(n.admin.verifying_key()),
+                        access: Access::read(),
+                    },
+                },
+            },
+        );
+
+        // Before seeing the demotion, removed_provider signs an obsolete declaration.
+        let mut stale_auth = n.auth.clone();
+        stale_auth.accept(&grant_header.encode()).unwrap();
+        let obsolete_decl = ServiceLedger::default()
+            .author(
+                n.anchor,
+                &stale_auth,
+                &removed_provider,
+                ServiceAction::Declare {
+                    provider: removed_provider.verifying_key(),
+                    service: Service::Files,
+                    previous: None,
+                    capable: true,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+
+        // After the StrongRemove correction, provider's guest and caller still
+        // have access under `base`, and provider tightens ACL and revokes guest.
+        n.auth.accept(&grant_header.encode()).unwrap();
+        n.auth.accept(&demotion_header.encode()).unwrap();
+        assert!(base.allows(provider, Service::Files, caller, &n.auth, 150));
+        assert!(base.allows(provider, Service::Files, guest.verifying_key(), &n.auth, 150));
+        let tighten_rule = base
+            .author(
+                n.anchor,
+                &n.auth,
+                &n.provider,
+                ServiceAction::SetRule {
+                    provider,
+                    service: Service::Files,
+                    previous: Some(open_rule),
+                    rule: ServiceRule {
+                        members: false,
+                        guests: false,
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        let revoke_guest = base
+            .author(
+                n.anchor,
+                &n.auth,
+                &n.provider,
+                ServiceAction::EndGuest { invitation },
+            )
+            .unwrap();
+
+        let corrupt_record = b"not-a-signed-service-record".to_vec();
+        let management: Vec<_> = n
+            .auth
+            .headers()
+            .iter()
+            .cloned()
+            .map(|header| (header, None))
+            .collect();
+        let local = ServiceBundle {
+            management: management.clone(),
+            services: base.records().to_vec(),
+        };
+        let mut incoming_services = base.records().to_vec();
+        incoming_services.push(obsolete_decl.clone());
+        incoming_services.push(corrupt_record.clone());
+        incoming_services.push(tighten_rule.clone());
+        incoming_services.push(revoke_guest.clone());
+        let incoming = ServiceBundle {
+            management,
+            services: incoming_services.clone(),
+        };
+
+        // Strict merge still rejects a mixed batch.
+        assert!(base.merge(n.anchor, &n.auth, &incoming_services).is_err());
+
+        // Reconcile isolates obsolete/corrupt records while committing the valid
+        // ACL tightening and guest revocation.
+        let outcome = local.reconcile(n.anchor, &incoming).unwrap();
+        assert!(outcome.policy_error.is_some());
+        let (auth, ledger) = outcome.bundle.verify(n.anchor).unwrap();
+        assert!(!ledger.allows(provider, Service::Files, caller, &auth, 150));
+        assert!(!ledger.allows(provider, Service::Files, guest.verifying_key(), &auth, 150));
+        assert!(
+            !ledger
+                .rule(provider, Service::Files)
+                .rule
+                .members
+        );
+        assert!(
+            ledger
+                .guests()
+                .iter()
+                .find(|g| g.invitation == invitation)
+                .unwrap()
+                .ended
+        );
+        assert!(
+            ledger
+                .declaration(removed_provider.verifying_key(), Service::Files)
+                .is_none()
+        );
+        assert!(!ledger.records().contains(&obsolete_decl));
+        assert!(!ledger.records().contains(&corrupt_record));
+    }
+
+    #[test]
+    fn reconcile_same_stream_rejects_unverified_records_without_dropping_valid_rule_or_end() {
+        let mut n = Network::new();
+        let provider = n.provider.verifying_key();
+        let guest = SigningKey::generate();
+        let mut base = ServiceLedger::default();
+        let (invitation, _) = n.invite(&mut base, &guest);
+
+        // Before demotion, admin authors a rule update and a guest revocation.
+        let stale_rule = base
+            .author(
+                n.anchor,
+                &n.auth,
+                &n.admin,
+                ServiceAction::SetRule {
+                    provider,
+                    service: Service::Files,
+                    previous: None,
+                    rule: ServiceRule {
+                        members: true,
+                        guests: true,
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        let stale_end = base
+            .author(
+                n.anchor,
+                &n.auth,
+                &n.admin,
+                ServiceAction::EndGuest { invitation },
+            )
+            .unwrap();
+
+        // Root demotes admin.
+        n.management(
+            true,
+            GroupAction::Demote {
+                member: GroupMember::Individual(n.admin.verifying_key()),
+                access: Access::read(),
+            },
+        );
+
+        // Provider authors a competing valid tightening rule (previous: None) and
+        // a valid guest revocation after admin's demotion.
+        let valid_rule = base
+            .author(
+                n.anchor,
+                &n.auth,
+                &n.provider,
+                ServiceAction::SetRule {
+                    provider,
+                    service: Service::Files,
+                    previous: None,
+                    rule: ServiceRule {
+                        members: false,
+                        guests: false,
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        let valid_end = base
+            .author(
+                n.anchor,
+                &n.auth,
+                &n.provider,
+                ServiceAction::EndGuest { invitation },
+            )
+            .unwrap();
+
+        // Even when the demoted admin's records appear first in the same stream,
+        // reconcile discards them and lands the provider's valid rule and revocation.
+        let (converged, error) = base.reconcile(
+            n.anchor,
+            &n.auth,
+            &[
+                stale_rule.clone(),
+                valid_rule.clone(),
+                stale_end.clone(),
+                valid_end.clone(),
+            ],
+        );
+        assert!(error.is_some());
+        assert_eq!(
+            converged.rule(provider, Service::Files).revision,
+            Some(Hash::digest(&valid_rule))
+        );
+        assert!(!converged.rule(provider, Service::Files).rule.members);
+        assert_eq!(
+            Hash::digest(converged.guest_end_record(invitation).unwrap()),
+            Hash::digest(&valid_end)
+        );
+        assert!(!converged.records().contains(&stale_rule));
+        assert!(!converged.records().contains(&stale_end));
+        assert!(ServiceLedger::replay(n.anchor, &n.auth, converged.records()).is_ok());
+    }
 }
 
 mod guest_projection_tests {

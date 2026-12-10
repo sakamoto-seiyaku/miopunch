@@ -80,6 +80,10 @@ pub struct ImmersiveKeyState {
     shift_right: bool,
     /// Keys whose down was intercepted and forwarded; their up must follow.
     intercepted: BTreeSet<u32>,
+    /// System-key candidates whose down was passed through to local Windows;
+    /// their auto-repeats and key-up must stay local until released so focus,
+    /// Immersive, or modifier changes mid-hold never steal a key-up.
+    passed_through: BTreeSet<u32>,
     /// The escape key is physically held and its down was consumed.
     escape_held: bool,
 }
@@ -154,6 +158,7 @@ impl ImmersiveKeyState {
         self.win_right = false;
         self.shift_left = false;
         self.shift_right = false;
+        self.passed_through.clear();
         self.escape_held = false;
         self.drain_intercepted()
     }
@@ -168,6 +173,16 @@ impl ImmersiveKeyState {
         self.win_right = physical.win_right;
         self.shift_left = physical.shift_left;
         self.shift_right = physical.shift_right;
+        if physical.win_left {
+            self.passed_through.insert(VK_LWIN);
+        } else {
+            self.passed_through.remove(&VK_LWIN);
+        }
+        if physical.win_right {
+            self.passed_through.insert(VK_RWIN);
+        } else {
+            self.passed_through.remove(&VK_RWIN);
+        }
     }
 
     fn drain_intercepted(&mut self) -> Vec<u32> {
@@ -211,19 +226,30 @@ pub fn decide_ll_keyboard_event(
     state.track_modifier(vk, extended, down);
 
     if vk == VK_OEM_3 {
-        if state.escape_held {
-            // Auto-repeat and key-up of an escape press we consumed.
-            if !down {
+        if !down {
+            state.passed_through.remove(&vk);
+            if state.escape_held {
                 state.escape_held = false;
+                return LlKeyDecision::Swallow;
             }
+            return LlKeyDecision::PassThrough;
+        }
+        if state.escape_held {
+            // Auto-repeat of an escape press we consumed.
             return LlKeyDecision::Swallow;
         }
-        if down && state.focused && state.ctrl_down() && state.alt_down() {
+        if state.passed_through.contains(&vk) {
+            // Auto-repeat of a locally passed-through `~` stays local so its
+            // key-up is never swallowed mid-hold.
+            return LlKeyDecision::PassThrough;
+        }
+        if state.focused && state.ctrl_down() && state.alt_down() {
             state.escape_held = true;
             state.immersive_enabled = false;
             state.drain_intercepted();
             return LlKeyDecision::EscapeTriggered;
         }
+        state.passed_through.insert(vk);
         return LlKeyDecision::PassThrough;
     }
 
@@ -232,8 +258,10 @@ pub fn decide_ll_keyboard_event(
         VK_TAB | VK_ESCAPE => state.alt_down(),
         _ => false,
     };
+    let trackable_passthrough = matches!(vk, VK_LWIN | VK_RWIN | VK_TAB | VK_ESCAPE);
 
     if !down {
+        state.passed_through.remove(&vk);
         // Symmetry: release exactly what was intercepted, even if focus or
         // Immersive changed in between (those paths drain the set, so a key
         // released afterwards simply passes through).
@@ -244,13 +272,21 @@ pub fn decide_ll_keyboard_event(
         };
     }
 
+    if state.intercepted.contains(&vk) {
+        // Auto-repeat of an intercepted key stays intercepted.
+        return LlKeyDecision::InterceptForward;
+    }
+    if state.passed_through.contains(&vk) {
+        // Auto-repeat of a locally passed-through key stays local so local
+        // Windows always receives its matching key-up.
+        return LlKeyDecision::PassThrough;
+    }
     if candidate && state.focused && state.immersive_enabled {
         state.intercepted.insert(vk);
         return LlKeyDecision::InterceptForward;
     }
-    if state.intercepted.contains(&vk) {
-        // Auto-repeat of an intercepted key stays intercepted.
-        return LlKeyDecision::InterceptForward;
+    if trackable_passthrough {
+        state.passed_through.insert(vk);
     }
     LlKeyDecision::PassThrough
 }
@@ -560,5 +596,81 @@ mod tests {
         assert_eq!(key(&mut state, VK_OEM_3, true), EscapeTriggered);
         assert!(state.reset_modifiers().is_empty());
         assert_eq!(key(&mut state, VK_OEM_3, false), PassThrough);
+    }
+
+    #[test]
+    fn auto_repeat_of_locally_passed_through_win_does_not_steal_keyup() {
+        // 1. Pressed while unfocused, then focus returns while Win is still held.
+        let mut state = ImmersiveKeyState::new();
+        state.set_immersive(true);
+        assert_eq!(key(&mut state, VK_LWIN, true), PassThrough);
+        state.set_focused(true);
+        assert_eq!(key(&mut state, VK_LWIN, true), PassThrough);
+        assert_eq!(key(&mut state, VK_LWIN, true), PassThrough);
+        assert!(!state.has_intercepted_keys());
+        assert_eq!(key(&mut state, VK_LWIN, false), PassThrough);
+        // Once released, a fresh Win press while focused + immersive IS intercepted.
+        assert_eq!(key(&mut state, VK_LWIN, true), InterceptForward);
+        assert_eq!(key(&mut state, VK_LWIN, false), InterceptForward);
+
+        // 2. Pressed while Immersive is off, then Immersive turns on mid-hold.
+        let mut state = ImmersiveKeyState::new();
+        state.set_focused(true);
+        assert_eq!(key(&mut state, VK_RWIN, true), PassThrough);
+        state.set_immersive(true);
+        assert_eq!(key(&mut state, VK_RWIN, true), PassThrough);
+        assert!(!state.has_intercepted_keys());
+        assert_eq!(key(&mut state, VK_RWIN, false), PassThrough);
+        assert_eq!(key(&mut state, VK_RWIN, true), InterceptForward);
+        assert_eq!(key(&mut state, VK_RWIN, false), InterceptForward);
+    }
+
+    #[test]
+    fn auto_repeat_of_tab_or_esc_pressed_before_alt_does_not_steal_keyup() {
+        for vk in [VK_TAB, VK_ESCAPE] {
+            let mut state = immersive_focused();
+            // Plain Tab/Esc pressed without Alt -> passed through to local Windows.
+            assert_eq!(key(&mut state, vk, true), PassThrough);
+            // User presses Alt while still holding Tab/Esc and key auto-repeats.
+            assert_eq!(key(&mut state, VK_LMENU, true), PassThrough);
+            assert_eq!(key(&mut state, vk, true), PassThrough);
+            assert!(!state.has_intercepted_keys());
+            // Key-up must still pass through locally.
+            assert_eq!(key(&mut state, vk, false), PassThrough);
+            // Fresh press with Alt already held is intercepted as expected.
+            assert_eq!(key(&mut state, vk, true), InterceptForward);
+            assert_eq!(key(&mut state, vk, false), InterceptForward);
+            assert_eq!(key(&mut state, VK_LMENU, false), PassThrough);
+        }
+    }
+
+    #[test]
+    fn auto_repeat_of_plain_grave_does_not_trigger_escape_mid_hold() {
+        let mut state = immersive_focused();
+        assert_eq!(key(&mut state, VK_OEM_3, true), PassThrough);
+        hold_ctrl_alt(&mut state);
+        assert_eq!(key(&mut state, VK_OEM_3, true), PassThrough);
+        assert!(state.is_immersive());
+        assert_eq!(key(&mut state, VK_OEM_3, false), PassThrough);
+        // Fresh press with Ctrl+Alt held triggers escape normally.
+        assert_eq!(key(&mut state, VK_OEM_3, true), EscapeTriggered);
+        assert_eq!(key(&mut state, VK_OEM_3, false), Swallow);
+    }
+
+    #[test]
+    fn reinstall_with_physically_held_win_keeps_repeat_and_release_local() {
+        let mut state = immersive_focused();
+        uninstall_reinstall(
+            &mut state,
+            PhysicalModifiers {
+                win_left: true,
+                ..PhysicalModifiers::default()
+            },
+        );
+        assert_eq!(key(&mut state, VK_LWIN, true), PassThrough);
+        assert!(!state.has_intercepted_keys());
+        assert_eq!(key(&mut state, VK_LWIN, false), PassThrough);
+        assert_eq!(key(&mut state, VK_LWIN, true), InterceptForward);
+        assert_eq!(key(&mut state, VK_LWIN, false), InterceptForward);
     }
 }

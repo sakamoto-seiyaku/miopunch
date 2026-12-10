@@ -91,6 +91,10 @@ typedef struct MioPresenter {
     uint32_t vp_out_height;
     uint32_t width;
     uint32_t height;
+    uint32_t expected_width;
+    uint32_t expected_height;
+    uint32_t last_expected_width;
+    uint32_t last_expected_height;
     UINT swap_chain_flags;
     int allow_tearing;
     AVFrame *last_frame;
@@ -110,6 +114,7 @@ typedef struct PhysicalAdapterEntry {
 
 static int fail(char *error, size_t size, const char *format, ...)
 {
+    if (!error || size == 0) return -1;
     va_list arguments;
     va_start(arguments, format);
     vsnprintf(error, size, format, arguments);
@@ -145,6 +150,32 @@ static int fail_av(char *error, size_t size, const char *operation, int code)
 static int fail_hr(char *error, size_t size, const char *operation, HRESULT hr)
 {
     return fail(error, size, "%s: HRESULT 0x%08lx", operation, (unsigned long)hr);
+}
+
+static int is_device_lost_hr(HRESULT hr)
+{
+    return hr == DXGI_ERROR_DEVICE_REMOVED ||
+           hr == DXGI_ERROR_DEVICE_RESET ||
+           hr == DXGI_ERROR_DEVICE_HUNG ||
+           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR ||
+           hr == DXGI_ERROR_ACCESS_LOST ||
+           hr == DXGI_ERROR_SESSION_DISCONNECTED;
+}
+
+static int fail_hr_or_lost(char *error, size_t size, const char *operation, HRESULT hr)
+{
+    fail_hr(error, size, operation, hr);
+    return is_device_lost_hr(hr) ? MIO_ERR_DEVICE_LOST : -1;
+}
+
+static void lock_d3d11(AVD3D11VADeviceContext *d3d)
+{
+    if (d3d && d3d->lock) d3d->lock(d3d->lock_ctx);
+}
+
+static void unlock_d3d11(AVD3D11VADeviceContext *d3d)
+{
+    if (d3d && d3d->unlock) d3d->unlock(d3d->lock_ctx);
 }
 
 static int64_t luid_to_i64(LUID luid)
@@ -318,6 +349,31 @@ static AVD3D11VADeviceContext *device_context(AVBufferRef *reference)
     return context->hwctx;
 }
 
+static int fail_encoder_av(MioEncoder *encoder, char *error, size_t size,
+                           const char *operation, int result)
+{
+    if (encoder) {
+        if (encoder->device) {
+            AVD3D11VADeviceContext *d3d = device_context(encoder->device);
+            if (d3d && d3d->device) {
+                HRESULT reason = ID3D11Device_GetDeviceRemovedReason(d3d->device);
+                if (FAILED(reason)) {
+                    (void)fail_hr_or_lost(error, size, operation, reason);
+                    return MIO_ERR_DEVICE_LOST;
+                }
+            }
+        }
+        if (encoder->capture_device) {
+            HRESULT reason = ID3D11Device_GetDeviceRemovedReason(encoder->capture_device);
+            if (FAILED(reason)) {
+                (void)fail_hr_or_lost(error, size, operation, reason);
+                return MIO_ERR_DEVICE_LOST;
+            }
+        }
+    }
+    return fail_av(error, size, operation, result);
+}
+
 static ID3D11Device *create_hardware_d3d11_device(IDXGIAdapter1 *adapter, char *error, size_t size)
 {
     static const D3D_FEATURE_LEVEL levels_11_1[] = {
@@ -488,7 +544,7 @@ static int ensure_cross_adapter_surfaces(MioEncoder *encoder, ID3D11Device *capt
         HRESULT hr = ID3D11Device_CreateTexture2D(
             capture_dev, &staging_desc, NULL, &encoder->capture_staging);
         if (FAILED(hr) || !encoder->capture_staging)
-            return fail_hr(error, size, "create cross-adapter capture staging texture", hr);
+            return fail_hr_or_lost(error, size, "create cross-adapter capture staging texture", hr);
         ID3D11Device_AddRef(capture_dev);
         encoder->capture_device = capture_dev;
         ID3D11Device_GetImmediateContext(capture_dev, &encoder->capture_context);
@@ -509,7 +565,7 @@ static int ensure_cross_adapter_surfaces(MioEncoder *encoder, ID3D11Device *capt
         HRESULT hr = ID3D11Device_CreateTexture2D(
             encoder_dev, &upload_desc, NULL, &encoder->upload_texture);
         if (FAILED(hr) || !encoder->upload_texture)
-            return fail_hr(error, size, "create cross-adapter encoder upload texture", hr);
+            return fail_hr_or_lost(error, size, "create cross-adapter encoder upload texture", hr);
     }
     return 0;
 }
@@ -517,6 +573,9 @@ static int ensure_cross_adapter_surfaces(MioEncoder *encoder, ID3D11Device *capt
 static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
                            AVFrame *frame, char *error, size_t size)
 {
+    if (!encoder || !encoder->device || !source || !frame) {
+        return fail(error, size, "invalid encoder or capture texture");
+    }
     AVD3D11VADeviceContext *d3d = device_context(encoder->device);
     D3D11_TEXTURE2D_DESC source_desc;
     ID3D11Texture2D_GetDesc(source, &source_desc);
@@ -536,9 +595,10 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
     if (!same_device) {
         if (!actual)
             return fail(error, size, "capture texture has no owning D3D11 device");
-        if (ensure_cross_adapter_surfaces(encoder, actual, d3d->device, error, size) < 0) {
+        int stage_status = ensure_cross_adapter_surfaces(encoder, actual, d3d->device, error, size);
+        if (stage_status < 0) {
             ID3D11Device_Release(actual);
-            return -1;
+            return stage_status;
         }
         ID3D11DeviceContext_CopyResource(
             encoder->capture_context,
@@ -556,7 +616,7 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
         size_t row_bytes = (size_t)encoder->input_width * 4u;
         if (FAILED(map_hr)) {
             ID3D11Device_Release(actual);
-            return fail_hr(error, size, "map cross-adapter capture staging texture", map_hr);
+            return fail_hr_or_lost(error, size, "map cross-adapter capture staging texture", map_hr);
         }
         if (!mapped.pData || (size_t)mapped.RowPitch < row_bytes) {
             ID3D11DeviceContext_Unmap(
@@ -566,7 +626,7 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
                 error, size, "invalid staging row pitch (%u < %zu)", mapped.RowPitch, row_bytes);
         }
 
-        d3d->lock(d3d->lock_ctx);
+        lock_d3d11(d3d);
         ID3D11DeviceContext_UpdateSubresource(
             d3d->device_context,
             (ID3D11Resource *)encoder->upload_texture,
@@ -575,7 +635,7 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
             mapped.pData,
             mapped.RowPitch,
             0);
-        d3d->unlock(d3d->lock_ctx);
+        unlock_d3d11(d3d);
 
         ID3D11DeviceContext_Unmap(
             encoder->capture_context, (ID3D11Resource *)encoder->capture_staging, 0);
@@ -584,7 +644,7 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
     if (actual) ID3D11Device_Release(actual);
 
     int result = av_hwframe_get_buffer(encoder->frames, frame, 0);
-    if (result < 0) return fail_av(error, size, "allocate encoder-owned D3D11 NV12 frame", result);
+    if (result < 0) return fail_encoder_av(encoder, error, size, "allocate encoder-owned D3D11 NV12 frame", result);
 
     ID3D11Texture2D *dst_texture = (ID3D11Texture2D *)frame->data[0];
     D3D11_TEXTURE2D_DESC dst_desc;
@@ -596,7 +656,7 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
     input.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
     HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorInputView(encoder->video_device,
         (ID3D11Resource *)vp_source, encoder->processor_enum, &input, &input_view);
-    if (FAILED(hr)) return fail_hr(error, size, "create desktop GPU input view", hr);
+    if (FAILED(hr)) return fail_hr_or_lost(error, size, "create desktop GPU input view", hr);
 
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC output = {0};
     ID3D11Texture2D *vp_target = encoder->vp_nv12_target ? encoder->vp_nv12_target : dst_texture;
@@ -613,13 +673,13 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
         (ID3D11Resource *)vp_target, encoder->processor_enum, &output, &output_view);
     if (FAILED(hr)) {
         ID3D11VideoProcessorInputView_Release(input_view);
-        return fail_hr(error, size, "create NV12 GPU output view", hr);
+        return fail_hr_or_lost(error, size, "create NV12 GPU output view", hr);
     }
 
     D3D11_VIDEO_PROCESSOR_STREAM stream = {0};
     stream.Enable = TRUE;
     stream.pInputSurface = input_view;
-    d3d->lock(d3d->lock_ctx);
+    lock_d3d11(d3d);
     hr = ID3D11VideoContext_VideoProcessorBlt(encoder->video_context,
         encoder->processor, output_view, 0, 1, &stream);
     if (SUCCEEDED(hr) && encoder->vp_nv12_target) {
@@ -634,10 +694,10 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
             0,
             NULL);
     }
-    d3d->unlock(d3d->lock_ctx);
+    unlock_d3d11(d3d);
     ID3D11VideoProcessorOutputView_Release(output_view);
     ID3D11VideoProcessorInputView_Release(input_view);
-    if (FAILED(hr)) return fail_hr(error, size, "GPU BGRA-to-NV12 video processor", hr);
+    if (FAILED(hr)) return fail_hr_or_lost(error, size, "GPU BGRA-to-NV12 video processor", hr);
     return 0;
 }
 
@@ -880,6 +940,7 @@ void *mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t i
     MioSessionInfo *info, char *error, size_t size)
 {
     if (!device) { fail(error, size, "missing capture D3D11 device"); return NULL; }
+    if (!info) { fail(error, size, "missing encoder session info output"); return NULL; }
     if (codec_id(codec) == AV_CODEC_ID_NONE) { fail(error, size, "unsupported codec %d", codec); return NULL; }
     if (input_width == 0 || input_height == 0 || width == 0 || height == 0 || fps == 0 || bitrate_kbps == 0) {
         fail(error, size, "invalid encoder dimensions, fps, or bitrate");
@@ -887,6 +948,11 @@ void *mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t i
     }
 
     ID3D11Device *capture_dev = (ID3D11Device *)device;
+    HRESULT removed_reason = ID3D11Device_GetDeviceRemovedReason(capture_dev);
+    if (FAILED(removed_reason)) {
+        fail_hr(error, size, "capture D3D11 device removed before encoder open", removed_reason);
+        return NULL;
+    }
     DXGI_ADAPTER_DESC1 cap_desc;
     if (inspect_device_desc(capture_dev, &cap_desc, error, size) < 0)
         return NULL;
@@ -996,10 +1062,14 @@ int mio_encoder_send(void *opaque, void *texture, int64_t pts_ms,
                      int force_keyframe, char *error, size_t size)
 {
     MioEncoder *encoder = opaque;
+    if (!encoder || !encoder->codec || !texture) {
+        return fail(error, size, "encoder or capture texture is NULL");
+    }
     AVFrame *frame = av_frame_alloc();
     if (!frame) return fail(error, size, "allocate encoder frame");
-    if (convert_texture(encoder, texture, frame, error, size) < 0) {
-        av_frame_free(&frame); return -1;
+    int conv_status = convert_texture(encoder, texture, frame, error, size);
+    if (conv_status < 0) {
+        av_frame_free(&frame); return conv_status;
     }
     int is_key = force_keyframe || encoder->submitted == 0 ||
         (encoder->codec->gop_size > 0 &&
@@ -1034,7 +1104,7 @@ int mio_encoder_send(void *opaque, void *texture, int64_t pts_ms,
         if (result < 0) {
             av_frame_free(&qsv_frame);
             av_frame_free(&frame);
-            return fail_av(error, size, "map D3D11 frame to Intel QSV surface", result);
+            return fail_encoder_av(encoder, error, size, "map D3D11 frame to Intel QSV surface", result);
         }
         qsv_frame->pts = pts_ms;
         qsv_frame->time_base = (AVRational){1, 1000};
@@ -1055,7 +1125,7 @@ int mio_encoder_send(void *opaque, void *texture, int64_t pts_ms,
     }
 
     if (result == AVERROR(EAGAIN)) return 1;
-    if (result < 0) return fail_av(error, size, "submit hardware frame to encoder", result);
+    if (result < 0) return fail_encoder_av(encoder, error, size, "submit hardware frame to encoder", result);
     encoder->submitted++;
     return 0;
 }
@@ -1063,19 +1133,33 @@ int mio_encoder_send(void *opaque, void *texture, int64_t pts_ms,
 int mio_encoder_receive(void *opaque, MioPacket *output, char *error, size_t size)
 {
     MioEncoder *encoder = opaque;
+    if (!encoder || !encoder->codec || !output) {
+        return fail(error, size, "encoder or output packet is NULL");
+    }
+    memset(output, 0, sizeof(*output));
     AVPacket *packet = av_packet_alloc();
     if (!packet) return fail(error, size, "allocate encoded packet");
     int result = avcodec_receive_packet(encoder->codec, packet);
     if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) {
         av_packet_free(&packet); return 1;
     }
-    if (result < 0) { av_packet_free(&packet); return fail_av(error, size, "receive hardware packet", result); }
-    output->data = av_memdup(packet->data, packet->size);
-    output->size = packet->size;
+    if (result < 0) {
+        av_packet_free(&packet);
+        return fail_encoder_av(encoder, error, size, "receive hardware packet", result);
+    }
+    if (!packet->data || packet->size <= 0) {
+        av_packet_free(&packet);
+        return fail(error, size, "hardware encoder returned empty packet");
+    }
+    output->data = av_memdup(packet->data, (size_t)packet->size);
+    output->size = (size_t)packet->size;
     output->pts_ms = packet->pts;
     output->key = !!(packet->flags & AV_PKT_FLAG_KEY);
     av_packet_free(&packet);
-    if (!output->data) return fail(error, size, "copy encoded packet");
+    if (!output->data) {
+        output->size = 0;
+        return fail(error, size, "copy encoded packet");
+    }
     return 0;
 }
 
@@ -1202,20 +1286,6 @@ void *mio_decoder_open(int codec, MioSessionInfo *info, char *error, size_t size
     return open_decoder_internal(NULL, codec, info, error, size);
 }
 
-static int is_device_lost_hr(HRESULT hr)
-{
-    return hr == DXGI_ERROR_DEVICE_REMOVED ||
-           hr == DXGI_ERROR_DEVICE_RESET ||
-           hr == DXGI_ERROR_DEVICE_HUNG ||
-           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
-}
-
-static int fail_hr_or_lost(char *error, size_t size, const char *operation, HRESULT hr)
-{
-    fail_hr(error, size, operation, hr);
-    return is_device_lost_hr(hr) ? MIO_ERR_DEVICE_LOST : -1;
-}
-
 static int fail_decoder_av(MioDecoder *decoder, char *error, size_t size,
                            const char *operation, int result)
 {
@@ -1236,7 +1306,13 @@ int mio_decoder_send(void *opaque, const uint8_t *data, size_t data_size,
                      uint64_t seq, int64_t pts_ms, char *error, size_t size)
 {
     MioDecoder *decoder = opaque;
-    if (data_size > INT_MAX) return fail(error, size, "encoded access unit exceeds FFmpeg packet range");
+    if (!decoder || !decoder->codec) {
+        return fail(error, size, "decoder is not initialized");
+    }
+    /* Never forward NULL or 0-byte packets to avcodec_send_packet (triggers irreversible EOF drain). */
+    if (!data || data_size == 0u || data_size > (size_t)INT_MAX) {
+        return fail(error, size, "encoded access unit must be non-empty and within INT_MAX");
+    }
     AVPacket *packet = av_packet_alloc();
     if (!packet) return fail(error, size, "allocate decoder packet");
     int result = av_new_packet(packet, (int)data_size);
@@ -1259,6 +1335,10 @@ int mio_decoder_receive(void *opaque, MioDecodedFrame *output,
                         MioSessionInfo *info, char *error, size_t size)
 {
     MioDecoder *decoder = opaque;
+    if (!decoder || !decoder->codec || !output) {
+        return fail(error, size, "decoder or output frame is NULL");
+    }
+    memset(output, 0, sizeof(*output));
     AVFrame *hardware = av_frame_alloc();
     AVFrame *cpu = av_frame_alloc();
     int status = -1;
@@ -1276,6 +1356,9 @@ int mio_decoder_receive(void *opaque, MioDecodedFrame *output,
     if (hardware->format != AV_PIX_FMT_D3D11 || !hardware->hw_frames_ctx || !hardware->data[0]) {
         fail(error, size, "decoder returned a software or non-D3D11 frame; forbidden"); goto failed;
     }
+    if (hardware->width <= 0 || hardware->height <= 0) {
+        fail(error, size, "decoder returned invalid frame dimensions"); goto failed;
+    }
     if (!hardware->opaque_ref || hardware->opaque_ref->size != sizeof(MioPacketIdentity)) {
         fail(error, size, "decoder did not preserve the access-unit sequence identity"); goto failed;
     }
@@ -1292,21 +1375,28 @@ int mio_decoder_receive(void *opaque, MioDecodedFrame *output,
     output->hardware.adapter_luid = decoder->info.adapter_luid;
     output->hardware.texture_width = desc.Width;
     output->hardware.texture_height = desc.Height;
-    output->hardware.visible_width = hardware->width;
-    output->hardware.visible_height = hardware->height;
+    output->hardware.visible_width = (uint32_t)hardware->width;
+    output->hardware.visible_height = (uint32_t)hardware->height;
     AVHWFramesContext *frame_context = (AVHWFramesContext *)hardware->hw_frames_ctx->data;
+    const char *sw_fmt = av_get_pix_fmt_name(frame_context->sw_format);
     snprintf(output->hardware.format, sizeof(output->hardware.format), "d3d11/%s",
-             av_get_pix_fmt_name(frame_context->sw_format));
+             sw_fmt ? sw_fmt : "unknown");
     // This is readback of an already-proven hardware frame, not software decoding.
     result = av_hwframe_transfer_data(cpu, hardware, 0);
     if (result < 0) {
         status = fail_decoder_av(decoder, error, size, "read back hardware decoded frame", result);
         goto failed;
     }
-    output->width = hardware->width;
-    output->height = hardware->height;
-    output->stride = output->width * 4;
-    output->size = (size_t)output->stride * output->height;
+    uint32_t out_w = (uint32_t)hardware->width;
+    uint32_t out_h = (uint32_t)hardware->height;
+    if (out_w > (uint32_t)(INT_MAX / 4) ||
+        (size_t)out_h > SIZE_MAX / ((size_t)out_w * 4u)) {
+        fail(error, size, "decoded BGRA buffer dimensions overflow"); goto failed;
+    }
+    output->width = out_w;
+    output->height = out_h;
+    output->stride = out_w * 4u;
+    output->size = (size_t)output->stride * (size_t)out_h;
     output->data = av_malloc(output->size);
     if (!output->data) { fail(error, size, "allocate owned decoded BGRA pixels"); goto failed; }
     decoder->scaler = sws_getCachedContext(decoder->scaler, output->width, output->height,
@@ -1317,23 +1407,24 @@ int mio_decoder_receive(void *opaque, MioDecodedFrame *output,
     sws_setColorspaceDetails(decoder->scaler, coefficients, hardware->color_range == AVCOL_RANGE_JPEG,
                             coefficients, 1, 0, 1 << 16, 1 << 16);
     uint8_t *destination[4] = {output->data, NULL, NULL, NULL};
-    int strides[4] = {output->stride, 0, 0, 0};
+    int strides[4] = {(int)output->stride, 0, 0, 0};
     result = sws_scale(decoder->scaler, (const uint8_t *const *)cpu->data,
-        cpu->linesize, 0, output->height, destination, strides);
+        cpu->linesize, 0, (int)output->height, destination, strides);
     if (result != (int)output->height) { fail(error, size, "incomplete decoded BGRA readback"); goto failed; }
     output->seq = identity.seq;
     output->pts_ms = identity.pts_ms;
     decoder->info.visible_width = output->width;
     decoder->info.visible_height = output->height;
-    decoder->info.coded_width = decoder->codec->coded_width;
-    decoder->info.coded_height = decoder->codec->coded_height;
+    decoder->info.coded_width = (uint32_t)decoder->codec->coded_width;
+    decoder->info.coded_height = (uint32_t)decoder->codec->coded_height;
     snprintf(decoder->info.hardware_format, sizeof(decoder->info.hardware_format), "%s", output->hardware.format);
-    *info = decoder->info;
+    if (info) *info = decoder->info;
     av_frame_free(&hardware);
     av_frame_free(&cpu);
     return 0;
 failed:
     av_freep(&output->data);
+    output->size = 0;
     av_frame_free(&hardware);
     av_frame_free(&cpu);
     return status;
@@ -1347,16 +1438,6 @@ void mio_decoder_close(void *opaque)
     av_buffer_unref(&decoder->device);
     sws_freeContext(decoder->scaler);
     av_free(decoder);
-}
-
-static void lock_d3d11(AVD3D11VADeviceContext *d3d)
-{
-    if (d3d && d3d->lock) d3d->lock(d3d->lock_ctx);
-}
-
-static void unlock_d3d11(AVD3D11VADeviceContext *d3d)
-{
-    if (d3d && d3d->unlock) d3d->unlock(d3d->lock_ctx);
 }
 
 static uint32_t qpc_elapsed_us(LARGE_INTEGER start, LARGE_INTEGER end, LARGE_INTEGER freq)
@@ -1413,6 +1494,8 @@ static void presenter_release_video_processor(MioPresenter *presenter)
 static void presenter_release_resources(MioPresenter *presenter)
 {
     av_frame_free(&presenter->last_frame);
+    presenter->last_expected_width = 0;
+    presenter->last_expected_height = 0;
     presenter_release_video_processor(presenter);
     if (presenter->frame_latency_waitable) {
         CloseHandle(presenter->frame_latency_waitable);
@@ -1611,6 +1694,7 @@ static int presenter_do_present(MioPresenter *presenter, int vsync, char *error,
 }
 
 static int presenter_blit_and_present_frame(MioPresenter *presenter, AVFrame *frame,
+                                            uint32_t expected_w, uint32_t expected_h,
                                             int vsync, uint32_t *out_presented,
                                             uint32_t *out_present_us,
                                             char *error, size_t size)
@@ -1648,6 +1732,18 @@ static int presenter_blit_and_present_frame(MioPresenter *presenter, AVFrame *fr
     uint32_t crop_b = (frame->crop_bottom < vis_h && vis_h - (uint32_t)frame->crop_bottom > crop_t)
                           ? (vis_h - (uint32_t)frame->crop_bottom)
                           : vis_h;
+
+    /* Crop hardware encoder alignment padding (e.g. AMD AMF AV1 1920x1082 -> 1920x1080
+       or 64x16 alignment) to the negotiated visible desktop rectangle so the rendered
+       aspect ratio matches viewer pointer letterboxing pixel-for-pixel. */
+    uint32_t eff_w = crop_r - crop_l;
+    uint32_t eff_h = crop_b - crop_t;
+    if (expected_w > 0 && expected_h > 0 &&
+        expected_w <= eff_w && expected_h <= eff_h &&
+        (eff_w - expected_w) < 64u && (eff_h - expected_h) < 64u) {
+        crop_r = crop_l + expected_w;
+        crop_b = crop_t + expected_h;
+    }
 
     RECT src_rect = {(LONG)crop_l, (LONG)crop_t, (LONG)crop_r, (LONG)crop_b};
     RECT dst_rect = compute_letterbox_rect(
@@ -1884,6 +1980,18 @@ unlock_clear:
     return presenter_do_present(presenter, vsync, error, size);
 }
 
+int mio_presenter_set_expected_size(void *opaque, uint32_t width, uint32_t height,
+                                    char *error, size_t size)
+{
+    MioPresenter *presenter = opaque;
+    if (!presenter) {
+        return fail(error, size, "presenter is not initialized");
+    }
+    presenter->expected_width = width;
+    presenter->expected_height = height;
+    return 0;
+}
+
 int mio_presenter_present_last(void *opaque, int vsync, char *error, size_t size)
 {
     MioPresenter *presenter = opaque;
@@ -1897,7 +2005,9 @@ int mio_presenter_present_last(void *opaque, int vsync, char *error, size_t size
         uint32_t presented = 0;
         uint32_t present_us = 0;
         return presenter_blit_and_present_frame(
-            presenter, presenter->last_frame, vsync, &presented, &present_us, error, size);
+            presenter, presenter->last_frame,
+            presenter->last_expected_width, presenter->last_expected_height,
+            vsync, &presented, &present_us, error, size);
     }
     return mio_presenter_clear(presenter, vsync, error, size);
 }
@@ -1910,8 +2020,10 @@ int mio_presenter_recover(void *opaque, uint32_t width, uint32_t height,
         return fail(error, size, "presenter cannot recover without an HWND");
     }
     presenter_release_resources(presenter);
-    if (presenter_init_device_and_swapchain(presenter, width, height, error, size) < 0) {
-        return -1;
+    int status = presenter_init_device_and_swapchain(presenter, width, height, error, size);
+    if (status < 0) {
+        presenter_release_resources(presenter);
+        return status;
     }
     if (info) *info = presenter->info;
     return 0;
@@ -1943,7 +2055,7 @@ static int decoder_receive_zero_copy(void *decoder_opaque, void *presenter_opaqu
 {
     MioDecoder *decoder = decoder_opaque;
     MioPresenter *presenter = presenter_opaque;
-    if (!decoder || !presenter || !presenter->device) {
+    if (!decoder || !decoder->codec || !presenter || !presenter->device || !output) {
         return fail(error, size, "decoder or presenter is not initialized");
     }
     memset(output, 0, sizeof(*output));
@@ -1998,14 +2110,16 @@ static int decoder_receive_zero_copy(void *decoder_opaque, void *presenter_opaqu
     output->hardware.texture_height = desc.Height;
     output->hardware.visible_width = output->visible_width;
     output->hardware.visible_height = output->visible_height;
+    const char *sw_fmt = av_get_pix_fmt_name(frame_context->sw_format);
     snprintf(output->hardware.format, sizeof(output->hardware.format), "d3d11/%s",
-             av_get_pix_fmt_name(frame_context->sw_format));
+             sw_fmt ? sw_fmt : "unknown");
 
     uint32_t presented = 0;
     uint32_t present_us = 0;
     if (do_present) {
         int status = presenter_blit_and_present_frame(
-            presenter, hardware, vsync, &presented, &present_us, error, size);
+            presenter, hardware, presenter->expected_width, presenter->expected_height,
+            vsync, &presented, &present_us, error, size);
         if (status < 0) {
             av_frame_free(&hardware);
             return status;
@@ -2015,6 +2129,8 @@ static int decoder_receive_zero_copy(void *decoder_opaque, void *presenter_opaqu
     /* Cache last decoded hardware frame so WM_SIZE or deferred catch-up present re-blits immediately without black flash. */
     av_frame_free(&presenter->last_frame);
     presenter->last_frame = hardware;
+    presenter->last_expected_width = presenter->expected_width;
+    presenter->last_expected_height = presenter->expected_height;
 
     output->presented = presented;
     output->present_us = present_us;
@@ -2456,6 +2572,10 @@ int mio_opus_decoder_receive(void *opaque, MioAudioPcm *pcm,
         frame->sample_rate == (int)decoder->sample_rate &&
         frame->ch_layout.nb_channels == (int)decoder->channels) {
         size_t samples_per_ch = (size_t)frame->nb_samples;
+        if (samples_per_ch > SIZE_MAX / ((size_t)decoder->channels * sizeof(float))) {
+            av_frame_free(&frame);
+            return fail(error, error_size, "decoded Opus PCM buffer size overflow");
+        }
         size_t total_floats = samples_per_ch * (size_t)decoder->channels;
         float *out = av_malloc(total_floats * sizeof(float));
         if (!out) {
@@ -2482,7 +2602,8 @@ int mio_opus_decoder_receive(void *opaque, MioAudioPcm *pcm,
         return fail_av(error, error_size, "query Opus fallback SwrContext output bound", max_out);
     }
     size_t out_cap = (size_t)max_out + 32u;
-    if (out_cap > (size_t)INT_MAX) {
+    if (out_cap > (size_t)INT_MAX ||
+        out_cap > SIZE_MAX / ((size_t)decoder->channels * sizeof(float))) {
         av_frame_free(&frame);
         return fail(error, error_size, "Opus fallback SwrContext output size overflow");
     }

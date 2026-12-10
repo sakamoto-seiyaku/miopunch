@@ -888,6 +888,16 @@ impl Connection {
             .ok_or(ClosedPath { _private: () })
     }
 
+    /// Returns true if `path_id` is open, established (`OpenStatus::Informed`),
+    /// and its current 4-tuple has passed path validation.
+    pub fn path_is_validated(&self, path_id: PathId) -> Result<bool, ClosedPath> {
+        let path = self.path(path_id).ok_or(ClosedPath { _private: () })?;
+        let informed = self.spaces[SpaceKind::Data]
+            .path_space(path_id)
+            .is_some_and(|pns| matches!(pns.open_status, OpenStatus::Informed));
+        Ok(path.validated && informed)
+    }
+
     /// Sets the [`PathStatus`] for a known [`PathId`]
     ///
     /// Returns the previous path status on success.
@@ -1214,11 +1224,7 @@ impl Connection {
             && validated
             && status == PathStatus::Backup
             && !may_send_data;
-        let may_fallback_acks = application_data_allowed
-            && has_cids
-            && !is_abandoned
-            && !path_data.draining
-            && validated;
+        let may_fallback_acks = may_send_data && !path_data.draining && validated;
 
         PathSchedulingInfo {
             is_abandoned,
@@ -1539,8 +1545,7 @@ impl Connection {
                     || can_send.probing_frames
                     || (scheduling_info.validation_only && can_send.acks)
                 {
-                    // Path validation probes and eligible fallback ACKs may use a restricted path.
-                    // not abandoned.
+                    // Path validation probes and same-path ACKs may use a restricted path.
                     true
                 } else if scheduling_info.can_send_path_control && can_send.space_specific {
                     // Fresh PINGs and immediate ACKs can qualify a validated
@@ -6136,6 +6141,7 @@ impl Connection {
             }
             return;
         }
+        let was_validated = path.data.validated;
         match path.data.on_path_response_received(now, response.0) {
             paths::OnPathResponseReceived::OnPath if !self.abandoned_paths.contains(&path_id) => {
                 let qlog = self.qlog.with_time(now);
@@ -6165,6 +6171,9 @@ impl Connection {
                             addr: observed.socket_addr(),
                         }));
                     }
+                } else if !was_validated {
+                    self.events
+                        .push_back(Event::Path(PathEvent::Migrated { id: path_id }));
                 }
                 if let Some((_, ref mut prev)) = path.prev {
                     // If an on-path response was received while there is a
@@ -7910,8 +7919,8 @@ enum PollPathSpaceStatus {
 /// [`Connection::populate_packet`].
 #[derive(Debug, Copy, Clone)]
 struct PathSchedulingInfo {
-    /// Whether this path is healthy and authorized to piggyback cross-path
-    /// fallback PATH_ACKs for another closing or stalled path.
+    /// Whether this path is eligible to carry cross-path fallback PATH_ACKs.
+    /// Carrying ACKs for a stalled path also requires a healthy sender.
     may_fallback_acks: bool,
     /// Ordinary frames are prohibited even if this is the only validated path.
     validation_only: bool,
@@ -8498,6 +8507,39 @@ mod tests {
         assert_eq!(conn.path_data(id).network_path, original);
         assert!(conn.path_data(id).validated);
         assert!(conn.paths[&id].prev.is_none());
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn validated_migration_emits_migrated_event_once_after_path_response() {
+        let (now, mut conn) = crate::tests::established_test_connection();
+        let id = PathId::ZERO;
+        assert_eq!(conn.path_is_validated(id), Ok(true));
+        while conn.poll().is_some() {}
+
+        let candidate = FourTuple::from_remote("192.0.2.9:42000".parse().unwrap());
+        conn.migrate(id, now, candidate, None);
+        assert_eq!(conn.path_is_validated(id), Ok(false));
+        assert!(conn.poll().is_none());
+
+        // Simulate sending the on-path PATH_CHALLENGE and receiving its PATH_RESPONSE.
+        let token = 0x1122_3344_5566_7788u64;
+        conn.path_data_mut(id)
+            .record_path_challenge_sent(now, token, candidate);
+        conn.handle_path_response_on_path(now, frame::PathResponse(token), id, candidate);
+        assert_eq!(conn.path_is_validated(id), Ok(true));
+        assert!(matches!(
+            conn.poll(),
+            Some(Event::Path(PathEvent::Migrated { id: migrated })) if migrated == id
+        ));
+        assert!(conn.poll().is_none());
+
+        // Subsequent PATH_RESPONSE on an already-validated path must NOT re-emit Migrated.
+        let token2 = 0x8877_6655_4433_2211u64;
+        conn.path_data_mut(id)
+            .record_path_challenge_sent(now, token2, candidate);
+        conn.handle_path_response_on_path(now, frame::PathResponse(token2), id, candidate);
+        assert!(conn.poll().is_none());
     }
 
     #[test]

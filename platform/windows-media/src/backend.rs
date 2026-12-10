@@ -205,7 +205,7 @@ impl HwBackend {
                 error.len(),
             )
         };
-        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_open_error())?;
         let info = raw.into_public(parameters.codec);
         // Qualify the independently introspected physical GPU backend (AMD AMF,
         // NVIDIA NVENC, or Intel QSV). Cross-adapter sessions (e.g. virtual
@@ -248,7 +248,7 @@ impl HwBackend {
                 error.len(),
             )
         };
-        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_open_error())?;
         Ok(HwDecoder {
             library: self.library.clone(),
             pointer,
@@ -274,7 +274,7 @@ impl HwBackend {
                 error.len(),
             )
         };
-        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_open_error())?;
         Ok(HwPresenter {
             library: self.library.clone(),
             pointer,
@@ -303,7 +303,7 @@ impl HwBackend {
                 error.len(),
             )
         };
-        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_open_error())?;
         Ok(OpusEncoder {
             library: self.library.clone(),
             pointer,
@@ -327,7 +327,7 @@ impl HwBackend {
                 error.len(),
             )
         };
-        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_open_error())?;
         Ok(OpusDecoder {
             library: self.library.clone(),
             pointer,
@@ -348,7 +348,7 @@ impl HwBackend {
                 error.len(),
             )
         };
-        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_open_error())?;
         Ok(AudioResampler {
             library: self.library.clone(),
             pointer,
@@ -456,8 +456,20 @@ impl HwEncoder {
                 )
             } {
                 0 => {
-                    let data = unsafe { slice::from_raw_parts(packet.data, packet.size) }.to_vec();
-                    unsafe { (self.library.api().buffer_free)(packet.data.cast()) };
+                    let data = if !packet.data.is_null() && packet.size > 0 {
+                        let copy =
+                            unsafe { slice::from_raw_parts(packet.data, packet.size) }.to_vec();
+                        unsafe { (self.library.api().buffer_free)(packet.data.cast()) };
+                        copy
+                    } else {
+                        if !packet.data.is_null() {
+                            unsafe { (self.library.api().buffer_free)(packet.data.cast()) };
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "hardware encoder returned an empty packet",
+                        ));
+                    };
                     output.push(BackendPacket {
                         data,
                         pts_ms: packet.pts_ms,
@@ -490,6 +502,12 @@ impl HwDecoder {
     }
 
     pub fn decode(&mut self, bytes: &[u8], seq: u64, pts_ms: i64) -> io::Result<Vec<DecodedFrame>> {
+        if bytes.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "video decoder access unit must be non-empty",
+            ));
+        }
         let mut output = Vec::new();
         let mut error = ErrorBuffer::default();
         let mut status = unsafe {
@@ -544,8 +562,20 @@ impl HwDecoder {
                 )
             } {
                 0 => {
-                    let bgra = unsafe { slice::from_raw_parts(frame.data, frame.size) }.to_vec();
-                    unsafe { (self.library.api().buffer_free)(frame.data.cast()) };
+                    let bgra = if !frame.data.is_null() && frame.size > 0 {
+                        let copy =
+                            unsafe { slice::from_raw_parts(frame.data, frame.size) }.to_vec();
+                        unsafe { (self.library.api().buffer_free)(frame.data.cast()) };
+                        copy
+                    } else {
+                        if !frame.data.is_null() {
+                            unsafe { (self.library.api().buffer_free)(frame.data.cast()) };
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "hardware decoder returned an empty frame buffer",
+                        ));
+                    };
                     self.info = info.into_public(self.info.codec);
                     output.push(DecodedFrame {
                         seq: frame.seq,
@@ -613,7 +643,7 @@ impl HwPresenter {
                 error.len(),
             )
         };
-        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_open_error())?;
         Ok(HwZeroCopyDecoder {
             library: self.library.clone(),
             pointer,
@@ -637,6 +667,30 @@ impl HwPresenter {
         if status == 0 {
             self.info.width = width;
             self.info.height = height;
+            Ok(())
+        } else {
+            Err(status_to_error(status, error))
+        }
+    }
+
+    /// Set the negotiated visible desktop dimensions so the D3D11 VideoProcessor
+    /// crops hardware encoder alignment padding (e.g. AV1 1920x1082 -> 1920x1080)
+    /// to match pointer letterboxing pixel-for-pixel.
+    pub fn set_expected_size(&mut self, width: u32, height: u32) -> io::Result<()> {
+        let Some(setter) = self.library.api().presenter_set_expected_size else {
+            return Ok(());
+        };
+        let mut error = ErrorBuffer::default();
+        let status = unsafe {
+            setter(
+                self.pointer.as_ptr(),
+                width,
+                height,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status == 0 {
             Ok(())
         } else {
             Err(status_to_error(status, error))
@@ -755,6 +809,12 @@ impl HwZeroCopyDecoder {
         present: bool,
         vsync: bool,
     ) -> io::Result<Vec<PresentedFrame>> {
+        if bytes.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "video decoder access unit must be non-empty",
+            ));
+        }
         let mut output = Vec::new();
         let mut error = ErrorBuffer::default();
         let mut status = unsafe {
@@ -1080,7 +1140,14 @@ impl OpusDecoder {
             } {
                 0 => {
                     if pcm.samples_per_ch > 0 && !pcm.samples.is_null() {
-                        let count = pcm.samples_per_ch * pcm.channels as usize;
+                        let Some(count) = pcm.samples_per_ch.checked_mul(pcm.channels as usize)
+                        else {
+                            unsafe { (self.library.api().buffer_free)(pcm.samples.cast()) };
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Opus decoded PCM sample count overflow",
+                            ));
+                        };
                         let slice = unsafe { slice::from_raw_parts(pcm.samples, count) };
                         output.extend_from_slice(slice);
                     }
@@ -1181,7 +1248,13 @@ impl AudioResampler {
             return Err(status_to_error(status, error));
         }
         let result = if pcm.samples_per_ch > 0 && !pcm.samples.is_null() {
-            let count = pcm.samples_per_ch * pcm.channels as usize;
+            let Some(count) = pcm.samples_per_ch.checked_mul(pcm.channels as usize) else {
+                unsafe { (self.library.api().buffer_free)(pcm.samples.cast()) };
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "audio resampler PCM sample count overflow",
+                ));
+            };
             unsafe { slice::from_raw_parts(pcm.samples, count) }.to_vec()
         } else {
             Vec::new()
@@ -1342,6 +1415,7 @@ struct Api {
     decoder_close: CloseSession,
     presenter_open: OpenPresenter,
     presenter_resize: ResizePresenter,
+    presenter_set_expected_size: Option<ResizePresenter>,
     presenter_present_last: PresentFlagOp,
     presenter_clear: PresentFlagOp,
     presenter_recover: RecoverPresenter,
@@ -1393,6 +1467,10 @@ impl Api {
                 decoder_close: symbol(module, c"mio_decoder_close")?,
                 presenter_open: symbol(module, c"mio_presenter_open")?,
                 presenter_resize: symbol(module, c"mio_presenter_resize")?,
+                presenter_set_expected_size: optional_symbol(
+                    module,
+                    c"mio_presenter_set_expected_size",
+                ),
                 presenter_present_last: symbol(module, c"mio_presenter_present_last")?,
                 presenter_clear: symbol(module, c"mio_presenter_clear")?,
                 presenter_recover: symbol(module, c"mio_presenter_recover")?,
@@ -1431,6 +1509,11 @@ unsafe fn symbol<T: Copy>(module: HMODULE, name: &CStr) -> io::Result<T> {
     Ok(unsafe { std::mem::transmute_copy(&address) })
 }
 
+unsafe fn optional_symbol<T: Copy>(module: HMODULE, name: &CStr) -> Option<T> {
+    let address = unsafe { GetProcAddress(module, PCSTR(name.as_ptr().cast())) }?;
+    Some(unsafe { std::mem::transmute_copy(&address) })
+}
+
 fn codec_number(codec: Codec) -> i32 {
     match codec {
         Codec::H264 => 0,
@@ -1466,6 +1549,27 @@ impl ErrorBuffer {
     fn into_error(self) -> io::Error {
         io::Error::other(text(&self.0))
     }
+    fn into_open_error(self) -> io::Error {
+        let message = text(&self.0);
+        if looks_like_device_lost_message(&message) {
+            io::Error::other(DeviceLostError(message))
+        } else {
+            io::Error::other(message)
+        }
+    }
+}
+
+fn looks_like_device_lost_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    const RECOVERABLE_HRESULTS: &[&str] = &[
+        "0x887a0005", // DXGI_ERROR_DEVICE_REMOVED
+        "0x887a0006", // DXGI_ERROR_DEVICE_HUNG
+        "0x887a0007", // DXGI_ERROR_DEVICE_RESET
+        "0x887a0020", // DXGI_ERROR_DRIVER_INTERNAL_ERROR
+        "0x887a0026", // DXGI_ERROR_ACCESS_LOST
+        "0x887a0028", // DXGI_ERROR_SESSION_DISCONNECTED
+    ];
+    RECOVERABLE_HRESULTS.iter().any(|hr| lower.contains(hr))
 }
 
 #[repr(C)]

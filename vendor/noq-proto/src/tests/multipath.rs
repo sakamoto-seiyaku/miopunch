@@ -4480,6 +4480,81 @@ fn cross_path_ack_fallback_on_stalled_path_without_premature_hijack() -> TestRes
 }
 
 #[test]
+fn backup_path_does_not_steal_stalled_path_ack() -> TestResult {
+    // Keep the Backup below the PTO threshold to exercise the status gate independently.
+    assert_stalled_path_sends_own_ack(PathStatus::Backup, 0)
+}
+
+#[test]
+fn stalled_available_path_does_not_steal_stalled_path_ack() -> TestResult {
+    assert_stalled_path_sends_own_ack(PathStatus::Available, 2)
+}
+
+fn assert_stalled_path_sends_own_ack(primary_status: PathStatus, primary_pto: u32) -> TestResult {
+    let _guard = subscribe();
+    let (mut pair, second) = backup_ack_pair();
+    assert_eq!(second, PathId(1));
+    pair.set_path_status(Client, second, PathStatus::Available)?;
+    pair.set_path_status(Server, second, PathStatus::Available)?;
+    pair.set_path_status(Server, PathId::ZERO, primary_status)?;
+    pair.drive();
+
+    // Deliver a PING on path 1 without polling the server's transmit loop yet.
+    let now = pair.time;
+    let second_binding = pair.network_path(Server, second)?;
+    let mut wire = Vec::new();
+    pair.conn_mut(Client).ping_path(second)?;
+    let ping = pair
+        .conn_mut(Client)
+        .poll_transmit_with_socket(now, NonZeroUsize::MIN, &mut wire)
+        .expect("client ping on path 1");
+    assert_eq!(ping.network_path(), pair.network_path(Client, second)?);
+    let Some(crate::DatagramEvent::ConnectionEvent(_, event)) = pair.server.endpoint.handle(
+        now,
+        second_binding,
+        ping.transmit().ecn,
+        bytes::BytesMut::from(&wire[..ping.transmit().size]),
+        &mut Vec::new(),
+    ) else {
+        panic!("expected authenticated ping on path 1");
+    };
+    pair.conn_mut(Server).handle_event(event);
+    let ack_time = now + Duration::from_millis(25);
+    pair.handle_timeout(Server, ack_time);
+    pair.conn_mut(Server)
+        .set_path_pto_count_for_test(PathId::ZERO, primary_pto);
+    pair.conn_mut(Server).set_path_pto_count_for_test(second, 2);
+
+    let primary_before = pair
+        .path_stats(Server, PathId::ZERO)
+        .unwrap()
+        .frame_tx
+        .path_acks;
+    let second_before = pair.path_stats(Server, second).unwrap().frame_tx.path_acks;
+    // Both bindings remain writable, and path 0 is visited first in the regular send loop.
+    wire.clear();
+    let ack = pair
+        .conn_mut(Server)
+        .poll_transmit_with_socket(ack_time, NonZeroUsize::MIN, &mut wire)
+        .expect("path 1 still has an ACK to send");
+    assert_eq!(
+        pair.path_stats(Server, PathId::ZERO)
+            .unwrap()
+            .frame_tx
+            .path_acks,
+        primary_before,
+        "path 0 must not consume path 1's ACK"
+    );
+    assert_eq!(ack.network_path(), second_binding);
+    assert_eq!(
+        pair.path_stats(Server, second).unwrap().frame_tx.path_acks,
+        second_before + 1,
+        "path 1 must send its own PATH_ACK"
+    );
+    Ok(())
+}
+
+#[test]
 fn cross_path_ack_isolates_rtt_and_bbr3_without_packet_leak() -> TestResult {
     let _guard = subscribe();
     let client_fast = "[::1:2]:1".parse().unwrap();

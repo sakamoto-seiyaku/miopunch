@@ -21,7 +21,7 @@ use windows::{
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
                 D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
                 D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice,
-                ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+                ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
             },
             Dxgi::{
                 Common::{
@@ -348,6 +348,9 @@ impl DesktopCapture {
             }
             let device = device.ok_or_else(|| io::Error::other("D3D11 returned no device"))?;
             let context = context.ok_or_else(|| io::Error::other("D3D11 returned no context"))?;
+            if let Ok(multithread) = device.cast::<ID3D11Multithread>() {
+                let _ = multithread.SetMultithreadProtected(true);
+            }
             let duplication = output.DuplicateOutput(&device).map_err(capture_error)?;
             // DesktopCoordinates can be DPI-virtualized for a console caller.
             // DuplicateOutput's mode describes the real texture pixel dimensions

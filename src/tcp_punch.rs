@@ -6,18 +6,164 @@ use crate::{
 use iroh::{
     TransportAddr,
     endpoint::{
-        ControlExchange, ControlHandle, ControlMessageFormat, DataCandidatePath,
+        ControlExchange, ControlHandle, ControlMessageFormat, DataCandidatePath, ObservationFamily,
         WeakControlConnection,
     },
 };
 
+const TCP_EXCHANGE_TAG_IPV4: u8 = 1;
+const TCP_EXCHANGE_TAG_IPV6: u8 = 2;
+
+const FUSED_TCP_HAS_V4: u8 = 1 << 0;
+const FUSED_TCP_HAS_V6: u8 = 1 << 1;
+const FUSED_TCP_PRIMARY_V6: u8 = 1 << 2;
+const FUSED_TCP_MASK_VALID: u8 = FUSED_TCP_HAS_V4 | FUSED_TCP_HAS_V6 | FUSED_TCP_PRIMARY_V6;
+
+fn encode_fused_family_bits(
+    has_v4: bool,
+    has_v6: bool,
+    primary_family: ObservationFamily,
+) -> u8 {
+    u8::from(has_v4)
+        | (u8::from(has_v6) << 1)
+        | (u8::from(primary_family == ObservationFamily::Ipv6) << 2)
+}
+
+fn negotiate_fused_families(
+    local_bits: u8,
+    peer_bits: u8,
+    admission: bool,
+) -> Vec<ObservationFamily> {
+    let common = local_bits & peer_bits;
+    let common_v4 = (common & FUSED_TCP_HAS_V4) != 0;
+    let common_v6 = (common & FUSED_TCP_HAS_V6) != 0;
+    let local_v6 = (local_bits & FUSED_TCP_PRIMARY_V6) != 0;
+    let peer_v6 = (peer_bits & FUSED_TCP_PRIMARY_V6) != 0;
+    match (common_v4, common_v6) {
+        (false, false) => Vec::new(),
+        (true, false) => vec![ObservationFamily::Ipv4],
+        (false, true) => vec![ObservationFamily::Ipv6],
+        (true, true) => {
+            if admission {
+                if local_v6 && peer_v6 {
+                    vec![ObservationFamily::Ipv6]
+                } else {
+                    vec![ObservationFamily::Ipv4]
+                }
+            } else if local_v6 == peer_v6 {
+                // Both peers already entered with the same primary family (including
+                // per-family StreamKind::DirectTraversal / DirectTraversalIpv6).
+                // Stay strictly on that family so an IPv4 stream never secretly runs
+                // IPv6 or contaminates IPv4 traversal pacing.
+                if local_v6 {
+                    vec![ObservationFamily::Ipv6]
+                } else {
+                    vec![ObservationFamily::Ipv4]
+                }
+            } else {
+                // Single-stream repair where both peers are dual-stack but started
+                // with opposite primary bindings: align deterministically on IPv4
+                // first, then fall back to IPv6 only after a synchronized failure.
+                vec![ObservationFamily::Ipv4, ObservationFamily::Ipv6]
+            }
+        }
+    }
+}
+
+fn should_claim_initial(initial: bool, supports_punching: bool, has_family_listener: bool) -> bool {
+    initial && supports_punching && has_family_listener
+}
+
+pub(crate) struct DualStackTcpExchanges {
+    pub(crate) ipv4: ControlExchange,
+    pub(crate) ipv6: ControlExchange,
+}
+
+pub(crate) async fn open_tagged_exchange(
+    initiator: bool,
+    exchange_control: &ControlHandle,
+    tag: u8,
+) -> io::Result<ControlExchange> {
+    let format = ControlMessageFormat::Fixed { length: 1 };
+    if initiator {
+        let exchange = exchange_control.open_control_exchange().await?;
+        exchange.send_message(format, &[tag]).await?;
+        Ok(exchange)
+    } else {
+        let exchange = exchange_control.accept_control_exchange().await?;
+        let received = exchange.recv_message(format).await?;
+        if received != [tag] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected control exchange tag",
+            ));
+        }
+        Ok(exchange)
+    }
+}
+
+fn route_families(routes: &[SocketAddr]) -> Vec<bool> {
+    let mut families = Vec::with_capacity(2);
+    if routes.iter().any(|addr| addr.is_ipv4()) {
+        families.push(false);
+    }
+    if routes.iter().any(|addr| addr.is_ipv6()) {
+        families.push(true);
+    }
+    families
+}
+
+#[cfg(test)]
+fn alternate_family(family: ObservationFamily) -> ObservationFamily {
+    match family {
+        ObservationFamily::Ipv4 => ObservationFamily::Ipv6,
+        ObservationFamily::Ipv6 => ObservationFamily::Ipv4,
+    }
+}
+
+fn is_fatal_tcp_family_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::Interrupted
+    )
+}
+
+enum TcpExchangeOutcome {
+    Prepared(PreparedTcpPath),
+    /// Both peers consumed the exact same wire boundary for this family, so a
+    /// shared single-stream exchange may safely advance to the next family.
+    SynchronizedFailure(io::Error),
+    /// The exchange was interrupted, broken, or unilaterally aborted; callers
+    /// must not read or write further frames on the same exchange.
+    UnsynchronizedFailure(io::Error),
+}
+
+impl TcpExchangeOutcome {
+    fn into_result(self) -> io::Result<PreparedTcpPath> {
+        match self {
+            Self::Prepared(prepared) => Ok(prepared),
+            Self::SynchronizedFailure(err) | Self::UnsynchronizedFailure(err) => Err(err),
+        }
+    }
+}
+
 enum Preparation<'a> {
-    Admission,
-    Active(&'a ControlHandle),
+    Admission {
+        exchange: &'a ControlExchange,
+    },
+    Active {
+        control: &'a ControlHandle,
+        exchange: &'a ControlExchange,
+    },
     Fused {
         exchange: &'a ControlExchange,
         admission: bool,
-        physical: iroh::endpoint::MemberPunching,
+        physical: Option<iroh::endpoint::MemberPunching>,
     },
 }
 use serde_json::json;
@@ -198,52 +344,54 @@ impl Drop for AttemptClaim {
 }
 
 impl TcpPunch {
+    pub(crate) async fn open_dual_stack_exchanges(
+        connection: &ControlHandle,
+        exchange_control: &ControlHandle,
+    ) -> io::Result<DualStackTcpExchanges> {
+        let initiator = connection.side().is_client();
+        let ipv4 = open_tagged_exchange(initiator, exchange_control, TCP_EXCHANGE_TAG_IPV4).await?;
+        let ipv6 = open_tagged_exchange(initiator, exchange_control, TCP_EXCHANGE_TAG_IPV6).await?;
+        Ok(DualStackTcpExchanges { ipv4, ipv6 })
+    }
+
     pub(crate) async fn retain_existing_control(
         &self,
         connection: &ControlHandle,
     ) -> io::Result<()> {
-        let claim = self
-            .claim(
-                connection,
-                self.transport
-                    .bound_socket_addr()
-                    .is_some_and(|addr| addr.is_ipv6()),
-            )
-            .await?;
-        let routes: Vec<_> = connection
-            .paths()
-            .iter()
-            .filter_map(|path| match path.remote_addr() {
-                TransportAddr::Custom(address)
-                    if address.id() == crate::tcp_transport::DATA_TRANSPORT_ID =>
-                {
-                    Some(address.clone())
+        let mut routes = Vec::new();
+        for path in connection.paths().iter() {
+            if let TransportAddr::Custom(address) = path.remote_addr()
+                && address.id() == crate::tcp_transport::DATA_TRANSPORT_ID
+            {
+                if !self.resources.allows_custom(address) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "existing TCP route denied",
+                    ));
                 }
-                _ => None,
-            })
-            .collect();
+                let socket_addr = TcpTransport::socket_addr(address)?;
+                routes.push(socket_addr);
+            }
+        }
         if routes.is_empty() {
             return Err(io::Error::other("TCP path disappeared"));
         }
-        let mut circuits = Vec::new();
-        for address in routes {
-            if !self.resources.allows_custom(&address) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "existing TCP route denied",
-                ));
-            }
-            circuits.push(
-                self.transport
-                    .retain_existing(TcpTransport::socket_addr(&address)?)?,
-            );
+        let mut claims = Vec::new();
+        for ipv6 in route_families(&routes) {
+            claims.push(self.claim(connection, ipv6).await?);
         }
-        self.release_claim(&claim, connection)?;
+        let mut circuits = Vec::new();
+        for socket_addr in routes {
+            circuits.push(self.transport.retain_existing(socket_addr)?);
+        }
+        for claim in &claims {
+            self.release_claim(claim, connection)?;
+        }
         let closed = connection.weak_handle();
         let drained = connection.transport_drained();
         tokio::spawn(async move {
             closed.closed().await;
-            drop(claim);
+            drop(claims);
             drained.await;
             drop(circuits);
         });
@@ -344,7 +492,19 @@ impl TcpPunch {
         gate: &AdmissionGate,
         log: AttemptLog,
     ) -> io::Result<PreparedTcpPath> {
-        self.prepare_with_exchange(connection, gate, log, Preparation::Admission)
+        let exchanges = Self::open_dual_stack_exchanges(connection, connection).await?;
+        self.prepare_control_with_exchanges(connection, gate, log, &exchanges)
+            .await
+    }
+
+    pub(crate) async fn prepare_control_with_exchanges(
+        &self,
+        connection: &ControlHandle,
+        gate: &AdmissionGate,
+        log: AttemptLog,
+        exchanges: &DualStackTcpExchanges,
+    ) -> io::Result<PreparedTcpPath> {
+        self.prepare_dual_stack(connection, None, gate, log, exchanges)
             .await
     }
 
@@ -355,8 +515,94 @@ impl TcpPunch {
         gate: &AdmissionGate,
         log: AttemptLog,
     ) -> io::Result<PreparedTcpPath> {
-        self.prepare_with_exchange(original, gate, log, Preparation::Active(control))
+        let exchanges = Self::open_dual_stack_exchanges(original, control).await?;
+        self.prepare_active_with_exchanges(original, control, gate, log, &exchanges)
             .await
+    }
+
+    pub(crate) async fn prepare_active_with_exchanges(
+        &self,
+        original: &ControlHandle,
+        control: &ControlHandle,
+        gate: &AdmissionGate,
+        log: AttemptLog,
+        exchanges: &DualStackTcpExchanges,
+    ) -> io::Result<PreparedTcpPath> {
+        self.prepare_dual_stack(original, Some(control), gate, log, exchanges)
+            .await
+    }
+
+    async fn prepare_dual_stack(
+        &self,
+        connection: &ControlHandle,
+        active_control: Option<&ControlHandle>,
+        gate: &AdmissionGate,
+        log: AttemptLog,
+        exchanges: &DualStackTcpExchanges,
+    ) -> io::Result<PreparedTcpPath> {
+        let exchange_control = active_control.unwrap_or(connection);
+        let first_prep = match active_control {
+            Some(control) => Preparation::Active {
+                control,
+                exchange: &exchanges.ipv4,
+            },
+            None => Preparation::Admission {
+                exchange: &exchanges.ipv4,
+            },
+        };
+        let first_err = match self
+            .prepare_with_exchange(
+                connection,
+                gate,
+                log.clone(),
+                first_prep,
+                ObservationFamily::Ipv4,
+                true,
+            )
+            .await
+        {
+            Ok(prepared) => return Ok(prepared),
+            Err(err) => {
+                if is_fatal_tcp_family_error(&err)
+                    || connection.close_reason().is_some()
+                    || exchange_control.close_reason().is_some()
+                    || !gate.allows_member_path_upgrade(connection)
+                {
+                    return Err(err);
+                }
+                err
+            }
+        };
+        let second_prep = match active_control {
+            Some(control) => Preparation::Active {
+                control,
+                exchange: &exchanges.ipv6,
+            },
+            None => Preparation::Admission {
+                exchange: &exchanges.ipv6,
+            },
+        };
+        match self
+            .prepare_with_exchange(
+                connection,
+                gate,
+                log,
+                second_prep,
+                ObservationFamily::Ipv6,
+                true,
+            )
+            .await
+        {
+            Ok(prepared) => Ok(prepared),
+            Err(err) if is_fatal_tcp_family_error(&err) => Err(err),
+            Err(err) => {
+                if self.transport.bound_socket_addr_for_family(true).is_some() {
+                    Err(err)
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
     }
 
     pub(crate) async fn prepare_fused(
@@ -368,17 +614,91 @@ impl TcpPunch {
         admission: bool,
         physical: iroh::endpoint::MemberPunching,
     ) -> io::Result<PreparedTcpPath> {
-        self.prepare_with_exchange(
-            original,
-            gate,
-            log,
-            Preparation::Fused {
-                exchange,
-                admission,
-                physical,
-            },
-        )
-        .await
+        let has_v4 = self.transport.bound_socket_addr_for_family(false).is_some();
+        let has_v6 = self.transport.bound_socket_addr_for_family(true).is_some();
+        let primary_family = if let Some(binding) = physical.binding() {
+            if binding.is_ipv6() {
+                ObservationFamily::Ipv6
+            } else {
+                ObservationFamily::Ipv4
+            }
+        } else if has_v4 {
+            ObservationFamily::Ipv4
+        } else if has_v6 {
+            ObservationFamily::Ipv6
+        } else {
+            ObservationFamily::Ipv4
+        };
+        let local_bits = encode_fused_family_bits(has_v4, has_v6, primary_family);
+        let mask_format = ControlMessageFormat::Fixed { length: 1 };
+        exchange.send_message(mask_format, &[local_bits]).await?;
+        let received_bits = exchange.recv_message(mask_format).await?;
+        if received_bits.len() != 1 || (received_bits[0] & !FUSED_TCP_MASK_VALID) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid fused TCP family mask",
+            ));
+        }
+        let families = negotiate_fused_families(local_bits, received_bits[0], admission);
+        if families.is_empty() {
+            exchange.finish_send().await?;
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no common TCP address family",
+            ));
+        }
+        let mut first_err: Option<io::Error> = None;
+        for (index, family) in families.iter().copied().enumerate() {
+            let is_last = index + 1 == families.len();
+            // Keep `physical` armed across attempts (never call `physical.finish()`
+            // before handshake completion) so `direct.rs`'s `binding_lost_while_held`
+            // remains active throughout observation and single-stream fallback.
+            match self
+                .prepare_with_exchange_outcome(
+                    original,
+                    gate,
+                    log.clone(),
+                    Preparation::Fused {
+                        exchange,
+                        admission,
+                        physical: Some(physical.clone()),
+                    },
+                    family,
+                    is_last,
+                )
+                .await
+            {
+                TcpExchangeOutcome::Prepared(prepared) => return Ok(prepared),
+                TcpExchangeOutcome::UnsynchronizedFailure(err) => return Err(err),
+                TcpExchangeOutcome::SynchronizedFailure(err) => {
+                    if is_last
+                        || is_fatal_tcp_family_error(&err)
+                        || original.close_reason().is_some()
+                        || !gate.allows_member_path_upgrade(original)
+                    {
+                        if is_last
+                            && self
+                                .transport
+                                .bound_socket_addr_for_family(family == ObservationFamily::Ipv6)
+                                .is_none()
+                            && let Some(prev) = first_err
+                        {
+                            return Err(prev);
+                        }
+                        return Err(err);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        Err(first_err.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no common TCP address family",
+            )
+        }))
     }
 
     async fn prepare_with_exchange(
@@ -387,14 +707,42 @@ impl TcpPunch {
         gate: &AdmissionGate,
         log: AttemptLog,
         preparation: Preparation<'_>,
+        family: ObservationFamily,
+        finish_on_unavailable: bool,
     ) -> io::Result<PreparedTcpPath> {
+        self.prepare_with_exchange_outcome(
+            connection,
+            gate,
+            log,
+            preparation,
+            family,
+            finish_on_unavailable,
+        )
+        .await
+        .into_result()
+    }
+
+    async fn prepare_with_exchange_outcome(
+        &self,
+        connection: &ControlHandle,
+        gate: &AdmissionGate,
+        log: AttemptLog,
+        preparation: Preparation<'_>,
+        family: ObservationFamily,
+        finish_on_unavailable: bool,
+    ) -> TcpExchangeOutcome {
         let exchange_control = match preparation {
-            Preparation::Active(control) => control,
+            Preparation::Active { control, .. } => control,
             _ => connection,
+        };
+        let exchange = match preparation {
+            Preparation::Admission { exchange }
+            | Preparation::Active { exchange, .. }
+            | Preparation::Fused { exchange, .. } => exchange,
         };
         let initial = matches!(
             preparation,
-            Preparation::Admission
+            Preparation::Admission { .. }
                 | Preparation::Fused {
                     admission: true,
                     ..
@@ -413,50 +761,66 @@ impl TcpPunch {
                 Ok(())
             }
         };
-        check()?;
-        let mut physical = match &preparation {
-            Preparation::Fused { physical, .. } => Some(physical.clone()),
+        if let Err(err) = check() {
+            return TcpExchangeOutcome::UnsynchronizedFailure(err);
+        }
+        let physical_required = matches!(preparation, Preparation::Fused { .. });
+        let caller_physical = match &preparation {
+            Preparation::Fused { physical, .. } => physical.clone(),
             _ => None,
         };
-        let binding = physical
-            .as_ref()
-            .and_then(|permit| permit.binding())
-            .or_else(|| self.transport.bound_socket_addr());
-        let ipv6 = binding.is_some_and(|addr| addr.is_ipv6());
-        let family = if ipv6 {
-            iroh::endpoint::ObservationFamily::Ipv6
-        } else {
-            iroh::endpoint::ObservationFamily::Ipv4
-        };
+        let mut acquired_physical: Option<iroh::endpoint::MemberPunching> = None;
+        let ipv6 = family == ObservationFamily::Ipv6;
+        let has_family_listener = self.transport.bound_socket_addr_for_family(ipv6).is_some();
         // Active work already holds the exact M's reservation. Initial
         // contact deduplication must never replace or pin another living M.
-        let claim = if initial {
-            Some(self.claim(connection, ipv6).await?)
+        // Skip the 200ms deduplication wait when punching is unsupported or
+        // this family has no local listener (unavailable frame is guaranteed).
+        let claim = if should_claim_initial(
+            initial,
+            self.transport.supports_punching(),
+            has_family_listener,
+        ) {
+            match self.claim(connection, ipv6).await {
+                Ok(claim) => Some(claim),
+                Err(err) => return TcpExchangeOutcome::UnsynchronizedFailure(err),
+            }
         } else {
             None
         };
-        check()?;
-        let physical_required = physical.is_some();
+        if let Err(err) = check() {
+            return TcpExchangeOutcome::UnsynchronizedFailure(err);
+        }
         let mut observation = None;
         // Both peers consume the protected TCP phase even when only one can
-        // punch. Unsupported platforms neither query observers nor prime a
-        // circuit, and report unavailable before the shared UDP fallback.
-        if self.transport.supports_punching() {
+        // punch or lacks a listener for this address family. Unsupported
+        // platforms or absent families neither query observers nor prime a
+        // circuit, and report unavailable so both peers stay synchronized.
+        if self.transport.supports_punching() && has_family_listener {
             for (index, observer) in self.observers.iter().enumerate() {
-                check()?;
-                let phase = log.phase("observation", json!({"method":"tcp","observerIndex":index}));
+                if let Err(err) = check() {
+                    return TcpExchangeOutcome::UnsynchronizedFailure(err);
+                }
+                let phase = log.phase(
+                    "observation",
+                    json!({
+                        "method": "tcp",
+                        "family": if ipv6 { "ipv6" } else { "ipv4" },
+                        "observerIndex": index,
+                    }),
+                );
                 let sample = async {
                     if physical_required {
                         let destination = connection
                             .resolve_observation_addr(observer, family, 3478)
                             .await?;
                         let listener = self.transport.bound_socket_addr_for(destination)?;
-                        if let Some(previous) = physical.take() {
+                        if let Some(previous) = acquired_physical.take() {
                             previous.finish();
                         }
                         let permit = connection.try_member_punching(listener, destination, true)?;
                         let source = permit.binding().expect("TCP physical source");
-                        physical = Some(permit);
+                        acquired_physical = Some(permit);
                         crate::tcp_observation::observe_from(
                             connection,
                             &self.transport,
@@ -497,26 +861,16 @@ impl TcpPunch {
                 result.destination,
                 result.mapped
             );
-        } else if let Some(permit) = physical.take() {
+        } else if let Some(permit) = acquired_physical.take() {
             permit.finish();
         }
         let generation = observation
             .as_ref()
             .map(|result| result.generation.clone())
             .unwrap_or_else(|| connection.udp_network_generation());
-        check()?;
-        let owned_exchange;
-        let exchange = match preparation {
-            Preparation::Fused { exchange, .. } => exchange,
-            _ => {
-                owned_exchange = if connection.side().is_client() {
-                    exchange_control.open_control_exchange().await?
-                } else {
-                    exchange_control.accept_control_exchange().await?
-                };
-                &owned_exchange
-            }
-        };
+        if let Err(err) = check() {
+            return TcpExchangeOutcome::UnsynchronizedFailure(err);
+        }
         // Keep both peers in the TCP phase even when only one observer fails.
         // The retained observation socket lives through the path decision.
         let preface: &[u8; 8] = if ipv6 { b"MIOTCP02" } else { b"MIOTCP01" };
@@ -544,18 +898,27 @@ impl TcpPunch {
                 while generation.is_current() {
                     connection.wait_network_generation_change(&generation).await;
                 }
-            }, if observation.is_some() => return Err(io::ErrorKind::Interrupted.into()),
-            result = candidates => result?,
+            }, if observation.is_some() => {
+                return TcpExchangeOutcome::UnsynchronizedFailure(io::ErrorKind::Interrupted.into());
+            }
+            result = candidates => match result {
+                Ok(received) => received,
+                Err(err) => return TcpExchangeOutcome::UnsynchronizedFailure(err),
+            },
         };
         if received[..8] != *preface || received[8] > 1 {
-            return Err(io::Error::new(
+            return TcpExchangeOutcome::UnsynchronizedFailure(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid protected TCP candidate",
             ));
         }
         if candidate[8] == 0 || received[8] == 0 {
-            exchange.finish_send().await?;
-            return Err(io::Error::other("TCP observation unavailable at a peer"));
+            if finish_on_unavailable && let Err(err) = exchange.finish_send().await {
+                return TcpExchangeOutcome::UnsynchronizedFailure(err);
+            }
+            return TcpExchangeOutcome::SynchronizedFailure(io::Error::other(
+                "TCP observation unavailable at a peer",
+            ));
         }
         let ip = if ipv6 {
             std::net::IpAddr::V6(std::net::Ipv6Addr::from(
@@ -586,7 +949,10 @@ impl TcpPunch {
                             .data_path_qualified(&route, connection.stable_id())
                 });
             let pending = if owned {
-                Some(self.transport.qualify_after_commit(connection, remote)?)
+                match self.transport.qualify_after_commit(connection, remote) {
+                    Ok(pending) => Some(pending),
+                    Err(err) => return TcpExchangeOutcome::UnsynchronizedFailure(err),
+                }
             } else {
                 None
             };
@@ -601,29 +967,41 @@ impl TcpPunch {
         } else {
             None
         };
-        exchange
+        if let Err(err) = exchange
             .send_message(
                 iroh::endpoint::ControlMessageFormat::Fixed { length: 1 },
                 &[u8::from(allowed)],
             )
-            .await?;
-        let peer_allowed = exchange
+            .await
+        {
+            return TcpExchangeOutcome::UnsynchronizedFailure(err);
+        }
+        let peer_allowed = match exchange
             .recv_message(iroh::endpoint::ControlMessageFormat::Fixed { length: 1 })
-            .await?;
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) => return TcpExchangeOutcome::UnsynchronizedFailure(err),
+        };
         if peer_allowed[0] > 1 {
-            return Err(io::Error::new(
+            return TcpExchangeOutcome::UnsynchronizedFailure(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid TCP permission status",
             ));
         }
         if !allowed || peer_allowed[0] == 0 {
-            exchange.finish_send().await?;
-            return Err(io::Error::new(
+            if finish_on_unavailable && let Err(err) = exchange.finish_send().await {
+                return TcpExchangeOutcome::UnsynchronizedFailure(err);
+            }
+            return TcpExchangeOutcome::SynchronizedFailure(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "TCP candidate denied",
             ));
         }
-        check()?;
+        if let Err(err) = check() {
+            return TcpExchangeOutcome::UnsynchronizedFailure(err);
+        }
+        let has_physical = acquired_physical.is_some() || caller_physical.is_some();
         let mut circuit = None;
         let mut physical_finished = false;
         let validation = log
@@ -659,7 +1037,7 @@ impl TcpPunch {
                         check()?;
                         if !generation.is_current()
                             || connection.is_closed()
-                            || if physical.is_some()
+                            || if has_physical
                                 && active
                                     .as_ref()
                                     .and_then(|active| active.circuit.as_ref())
@@ -708,8 +1086,11 @@ impl TcpPunch {
                             .or(circuit.as_ref())
                             .is_some_and(|circuit| circuit.handshake_ready());
                         if handshake_ready && !physical_finished {
-                            if let Some(physical) = &physical {
-                                physical.finish();
+                            if let Some(permit) = &acquired_physical {
+                                permit.finish();
+                            }
+                            if let Some(permit) = &caller_physical {
+                                permit.finish();
                             }
                             physical_finished = true;
                             let _ = writeln!(
@@ -748,12 +1129,18 @@ impl TcpPunch {
         } else {
             ControlMessageFormat::EndTerminated { maximum: 1 }
         };
-        exchange
+        if let Err(err) = exchange
             .send_message(format, &[u8::from(validation.is_ok())])
-            .await?;
-        let peer_validated = exchange.recv_message(format).await?;
+            .await
+        {
+            return TcpExchangeOutcome::UnsynchronizedFailure(err);
+        }
+        let peer_validated = match exchange.recv_message(format).await {
+            Ok(bytes) => bytes,
+            Err(err) => return TcpExchangeOutcome::UnsynchronizedFailure(err),
+        };
         if peer_validated.len() != 1 || peer_validated[0] > 1 {
-            return Err(io::Error::new(
+            return TcpExchangeOutcome::UnsynchronizedFailure(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid TCP validation status",
             ));
@@ -762,17 +1149,25 @@ impl TcpPunch {
             if initial {
                 let _ = connection.retire_control_path(route).await;
             }
-            return Err(error);
+            if finish_on_unavailable && matches!(preparation, Preparation::Fused { .. }) {
+                let _ = exchange.finish_send().await;
+            }
+            return TcpExchangeOutcome::SynchronizedFailure(error);
         }
         if peer_validated[0] == 0 {
             if initial {
                 let _ = connection.retire_control_path(route).await;
             }
-            return Err(io::Error::other("TCP path unavailable at a peer"));
+            if finish_on_unavailable && matches!(preparation, Preparation::Fused { .. }) {
+                let _ = exchange.finish_send().await;
+            }
+            return TcpExchangeOutcome::SynchronizedFailure(io::Error::other(
+                "TCP path unavailable at a peer",
+            ));
         }
         if !generation.is_current()
             || connection.is_closed()
-            || if physical.is_some() {
+            || if has_physical {
                 !active
                     .as_ref()
                     .and_then(|active| active.circuit.as_ref())
@@ -789,11 +1184,11 @@ impl TcpPunch {
             if initial {
                 let _ = connection.retire_control_path(route).await;
             }
-            return Err(io::Error::other(
+            return TcpExchangeOutcome::UnsynchronizedFailure(io::Error::other(
                 "TCP observation invalidated before release",
             ));
         }
-        Ok(PreparedTcpPath {
+        TcpExchangeOutcome::Prepared(PreparedTcpPath {
             punch: self.clone(),
             claim,
             circuit,
@@ -803,7 +1198,120 @@ impl TcpPunch {
             route,
             original: connection.weak_handle(),
             connection_id: connection.stable_id(),
-            physical_complete: physical.is_some(),
+            physical_complete: has_physical,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn route_families_selects_actual_route_address_families() {
+        let v4 = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 10), 4000));
+        let v6 = SocketAddr::from(("2001:db8::1".parse::<Ipv6Addr>().unwrap(), 4000));
+        assert_eq!(route_families(&[v4]), vec![false]);
+        assert_eq!(route_families(&[v6]), vec![true]);
+        assert_eq!(route_families(&[v6, v4]), vec![false, true]);
+        assert!(route_families(&[]).is_empty());
+    }
+
+    #[test]
+    fn alternate_family_and_error_classification_support_dual_stack_fallback() {
+        assert_eq!(
+            alternate_family(ObservationFamily::Ipv4),
+            ObservationFamily::Ipv6
+        );
+        assert_eq!(
+            alternate_family(ObservationFamily::Ipv6),
+            ObservationFamily::Ipv4
+        );
+        assert!(is_fatal_tcp_family_error(&io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad frame",
+        )));
+        assert!(is_fatal_tcp_family_error(&io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "closed",
+        )));
+        assert!(is_fatal_tcp_family_error(&io::Error::new(
+            io::ErrorKind::Interrupted,
+            "network generation changed mid-exchange",
+        )));
+        assert!(!is_fatal_tcp_family_error(&io::Error::other(
+            "TCP observation unavailable at a peer",
+        )));
+        assert!(!is_fatal_tcp_family_error(&io::Error::new(
+            io::ErrorKind::TimedOut,
+            "validation timed out",
+        )));
+    }
+
+    #[test]
+    fn fused_family_negotiation_is_symmetric_and_respects_stream_family_isolation() {
+        let dual_v4 = encode_fused_family_bits(true, true, ObservationFamily::Ipv4);
+        let dual_v6 = encode_fused_family_bits(true, true, ObservationFamily::Ipv6);
+        let v4_only = encode_fused_family_bits(true, false, ObservationFamily::Ipv4);
+        let v6_only = encode_fused_family_bits(false, true, ObservationFamily::Ipv6);
+
+        // Dual-stack vs IPv6-only aligns symmetrically on IPv6 only (no MIOTCP01/MIOTCP02 mismatch).
+        assert_eq!(
+            negotiate_fused_families(dual_v4, v6_only, false),
+            vec![ObservationFamily::Ipv6]
+        );
+        assert_eq!(
+            negotiate_fused_families(v6_only, dual_v4, false),
+            vec![ObservationFamily::Ipv6]
+        );
+        // Dual-stack vs IPv4-only aligns symmetrically on IPv4 only.
+        assert_eq!(
+            negotiate_fused_families(dual_v6, v4_only, false),
+            vec![ObservationFamily::Ipv4]
+        );
+        assert_eq!(
+            negotiate_fused_families(v4_only, dual_v6, false),
+            vec![ObservationFamily::Ipv4]
+        );
+        // Disjoint single-stack peers negotiate empty instead of deadlocking.
+        assert!(negotiate_fused_families(v4_only, v6_only, false).is_empty());
+        assert!(negotiate_fused_families(v6_only, v4_only, false).is_empty());
+        // Per-family StreamKind::DirectTraversal (both IPv4) or DirectTraversalIpv6 (both IPv6)
+        // stays strictly on that single family.
+        assert_eq!(
+            negotiate_fused_families(dual_v4, dual_v4, false),
+            vec![ObservationFamily::Ipv4]
+        );
+        assert_eq!(
+            negotiate_fused_families(dual_v6, dual_v6, false),
+            vec![ObservationFamily::Ipv6]
+        );
+        // Asymmetric dual-stack primaries align deterministically across both sides.
+        assert_eq!(
+            negotiate_fused_families(dual_v4, dual_v6, false),
+            vec![ObservationFamily::Ipv4, ObservationFamily::Ipv6]
+        );
+        assert_eq!(
+            negotiate_fused_families(dual_v6, dual_v4, false),
+            vec![ObservationFamily::Ipv4, ObservationFamily::Ipv6]
+        );
+        // Admission (bootstrap) always runs a single family per tagged stream.
+        assert_eq!(
+            negotiate_fused_families(dual_v4, dual_v6, true),
+            vec![ObservationFamily::Ipv4]
+        );
+        assert_eq!(
+            negotiate_fused_families(dual_v6, dual_v6, true),
+            vec![ObservationFamily::Ipv6]
+        );
+    }
+
+    #[test]
+    fn initial_claim_skips_when_family_listener_or_punching_is_absent() {
+        assert!(should_claim_initial(true, true, true));
+        assert!(!should_claim_initial(true, true, false));
+        assert!(!should_claim_initial(true, false, true));
+        assert!(!should_claim_initial(false, true, true));
     }
 }

@@ -188,6 +188,106 @@ async fn observe_with_source(
     Ok(result)
 }
 
+fn is_known_comprehension_required_attr(kind: u16) -> bool {
+    matches!(
+        kind,
+        0x0001 // MAPPED-ADDRESS
+            | 0x0002 // RESPONSE-ADDRESS (RFC 3489)
+            | 0x0003 // CHANGE-REQUEST (RFC 5780 / RFC 3489)
+            | 0x0004 // SOURCE-ADDRESS (RFC 3489)
+            | 0x0005 // CHANGED-ADDRESS (RFC 3489)
+            | 0x0006 // USERNAME
+            | 0x0007 // PASSWORD (RFC 3489)
+            | 0x0008 // MESSAGE-INTEGRITY
+            | 0x0009 // ERROR-CODE
+            | 0x000a // UNKNOWN-ATTRIBUTES
+            | 0x000b // REFLECTED-FROM (RFC 3489)
+            | 0x0014 // REALM
+            | 0x0015 // NONCE
+            | 0x001c // MESSAGE-INTEGRITY-SHA256 (RFC 8489)
+            | 0x001d // PASSWORD-ALGORITHM (RFC 8489)
+            | 0x001e // USERHASH (RFC 8489)
+            | 0x0026 // PADDING (RFC 5780)
+            | 0x0027 // RESPONSE-PORT (RFC 5780)
+    )
+}
+
+fn parse_binding_response(
+    header: &[u8; 20],
+    attributes: &[u8],
+    transaction: &[u8; 12],
+) -> io::Result<SocketAddr> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid STUN TCP binding response",
+        )
+    };
+    let length = u16::from_be_bytes(header[2..4].try_into().unwrap()) as usize;
+    if header[..2] != [1, 1]
+        || header[4..8] != [0x21, 0x12, 0xa4, 0x42]
+        || header[8..] != transaction[..]
+        || length > 1024
+        || length % 4 != 0
+        || attributes.len() != length
+    {
+        return Err(invalid());
+    }
+    let mut offset = 0;
+    let mut candidate = None;
+    while offset < length {
+        if offset + 4 > length {
+            return Err(invalid());
+        }
+        let kind = u16::from_be_bytes(attributes[offset..offset + 2].try_into().unwrap());
+        let size =
+            u16::from_be_bytes(attributes[offset + 2..offset + 4].try_into().unwrap()) as usize;
+        let end = offset + 4 + size;
+        if offset + 4 + ((size + 3) & !3) > length {
+            return Err(invalid());
+        }
+        let value = &attributes[offset + 4..end];
+        if kind == 0x0020 {
+            // RFC 5389 §15.2 / RFC 8489 §14.2: receivers MUST ignore the first
+            // reserved byte (value[0]) of XOR-MAPPED-ADDRESS.
+            if candidate.is_some() || size < 4 {
+                return Err(invalid());
+            }
+            let port = u16::from_be_bytes(value[2..4].try_into().unwrap()) ^ 0x2112;
+            let address = match (value[1], size) {
+                (1, 8) => {
+                    let ip = Ipv4Addr::from(
+                        u32::from_be_bytes(value[4..8].try_into().unwrap()) ^ 0x2112a442,
+                    );
+                    if ip.is_broadcast() {
+                        return Err(invalid());
+                    }
+                    IpAddr::V4(ip)
+                }
+                (2, 20) => {
+                    let mut bytes = [0; 16];
+                    for index in 0..16 {
+                        bytes[index] = value[4 + index] ^ header[4 + index];
+                    }
+                    IpAddr::V6(Ipv6Addr::from(bytes))
+                }
+                _ => return Err(invalid()),
+            };
+            if port == 0 || address.is_unspecified() || address.is_multicast() {
+                return Err(invalid());
+            }
+            candidate = Some(SocketAddr::from((address, port)));
+        } else if kind < 0x8000 && !is_known_comprehension_required_attr(kind) {
+            return Err(invalid());
+        }
+        offset += 4 + ((size + 3) & !3);
+    }
+    if offset != length {
+        return Err(invalid());
+    }
+    candidate.ok_or_else(invalid)
+}
+
 pub(crate) async fn binding(mut stream: TcpStream) -> io::Result<(SocketAddr, TcpStream)> {
     let transaction: [u8; 12] = rand::random();
     let mut request = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
@@ -212,55 +312,146 @@ pub(crate) async fn binding(mut stream: TcpStream) -> io::Result<(SocketAddr, Tc
     }
     let mut attributes = vec![0; length];
     stream.read_exact(&mut attributes).await?;
-    let mut offset = 0;
-    let mut candidate = None;
-    while offset < length {
-        if offset + 4 > length {
-            return Err(invalid());
-        }
-        let kind = u16::from_be_bytes(attributes[offset..offset + 2].try_into().unwrap());
-        let size =
-            u16::from_be_bytes(attributes[offset + 2..offset + 4].try_into().unwrap()) as usize;
-        let end = offset + 4 + size;
-        if offset + 4 + ((size + 3) & !3) > length {
-            return Err(invalid());
-        }
-        let value = &attributes[offset + 4..end];
-        if kind == 0x0020 {
-            if candidate.is_some() || size < 4 || value[0] != 0 {
-                return Err(invalid());
-            }
-            let port = u16::from_be_bytes(value[2..4].try_into().unwrap()) ^ 0x2112;
-            let address = match (value[1], size) {
-                (1, 8) => {
-                    let ip = Ipv4Addr::from(
-                        u32::from_be_bytes(value[4..8].try_into().unwrap()) ^ 0x2112a442,
-                    );
-                    if ip.is_broadcast() {
-                        return Err(invalid());
-                    }
-                    IpAddr::V4(ip)
-                }
-                (2, 20) => {
-                    let mut bytes = [0; 16];
-                    for index in 0..16 {
-                        bytes[index] = value[4 + index] ^ request[4 + index];
-                    }
-                    IpAddr::V6(Ipv6Addr::from(bytes))
-                }
-                _ => return Err(invalid()),
-            };
-            if port == 0 || address.is_unspecified() || address.is_multicast() {
-                return Err(invalid());
-            }
-            candidate = Some(SocketAddr::from((address, port)));
-        } else if kind < 0x8000 {
-            return Err(invalid());
-        }
-        offset += 4 + ((size + 3) & !3);
+    let candidate = parse_binding_response(&header, &attributes, &transaction)?;
+    Ok((candidate, stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    fn append_attr(buf: &mut Vec<u8>, kind: u16, value: &[u8]) {
+        buf.extend_from_slice(&kind.to_be_bytes());
+        buf.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        buf.extend_from_slice(value);
+        let pad = (4 - (value.len() % 4)) % 4;
+        buf.extend(std::iter::repeat_n(0u8, pad));
     }
-    if offset != length {
-        return Err(invalid());
+
+    fn build_response(transaction: &[u8; 12], attributes: &[u8]) -> ([u8; 20], Vec<u8>) {
+        let mut header = [0u8; 20];
+        header[0..2].copy_from_slice(&[0x01, 0x01]);
+        header[2..4].copy_from_slice(&(attributes.len() as u16).to_be_bytes());
+        header[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+        header[8..20].copy_from_slice(transaction);
+        (header, attributes.to_vec())
     }
-    Ok((candidate.ok_or_else(invalid)?, stream))
+
+    fn encode_xor_mapped_v4(addr: std::net::SocketAddrV4, reserved: u8) -> Vec<u8> {
+        let mut value = Vec::with_capacity(8);
+        value.push(reserved);
+        value.push(1);
+        value.extend_from_slice(&(addr.port() ^ 0x2112).to_be_bytes());
+        value.extend_from_slice(&(u32::from(*addr.ip()) ^ 0x2112a442).to_be_bytes());
+        value
+    }
+
+    fn encode_xor_mapped_v6(
+        addr: std::net::SocketAddrV6,
+        transaction: &[u8; 12],
+        reserved: u8,
+    ) -> Vec<u8> {
+        let mut mask = [0u8; 16];
+        mask[0..4].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+        mask[4..16].copy_from_slice(transaction);
+        let mut value = Vec::with_capacity(20);
+        value.push(reserved);
+        value.push(2);
+        value.extend_from_slice(&(addr.port() ^ 0x2112).to_be_bytes());
+        let octets = addr.ip().octets();
+        for i in 0..16 {
+            value.push(octets[i] ^ mask[i]);
+        }
+        value
+    }
+
+    fn encode_mapped_v4(addr: std::net::SocketAddrV4) -> Vec<u8> {
+        let mut value = Vec::with_capacity(8);
+        value.push(0);
+        value.push(1);
+        value.extend_from_slice(&addr.port().to_be_bytes());
+        value.extend_from_slice(&addr.ip().octets());
+        value
+    }
+
+    #[test]
+    fn stun_binding_ignores_known_comprehension_required_attrs_and_nonzero_reserved() {
+        let tx = [0x11u8; 12];
+        let v4 = std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 42), 54321);
+        let mut attrs = Vec::new();
+        // Coexisting legacy MAPPED-ADDRESS (0x0001) and CHANGED-ADDRESS (0x0005)
+        append_attr(&mut attrs, 0x0001, &encode_mapped_v4(v4));
+        append_attr(&mut attrs, 0x0005, &encode_mapped_v4(v4));
+        // Non-zero reserved byte (0xab) in XOR-MAPPED-ADDRESS must be ignored per RFC 5389/8489
+        append_attr(&mut attrs, 0x0020, &encode_xor_mapped_v4(v4, 0xab));
+        // Comprehension-optional SOFTWARE (0x8022)
+        append_attr(&mut attrs, 0x8022, b"test-stun");
+        let (header, body) = build_response(&tx, &attrs);
+        let parsed = parse_binding_response(&header, &body, &tx).expect("valid v4 binding");
+        assert_eq!(parsed, SocketAddr::V4(v4));
+
+        // IPv6 with non-zero reserved byte and coexisting MAPPED-ADDRESS
+        let v6 = std::net::SocketAddrV6::new(
+            "2001:db8::99".parse::<Ipv6Addr>().unwrap(),
+            44321,
+            0,
+            0,
+        );
+        let mut attrs_v6 = Vec::new();
+        append_attr(&mut attrs_v6, 0x0001, &encode_mapped_v4(v4));
+        append_attr(&mut attrs_v6, 0x0020, &encode_xor_mapped_v6(v6, &tx, 0xff));
+        let (header_v6, body_v6) = build_response(&tx, &attrs_v6);
+        let parsed_v6 =
+            parse_binding_response(&header_v6, &body_v6, &tx).expect("valid v6 binding");
+        assert_eq!(parsed_v6, SocketAddr::V6(v6));
+    }
+
+    #[test]
+    fn stun_binding_rejects_unknown_comprehension_required_and_missing_xor_mapped() {
+        let tx = [0x22u8; 12];
+        let v4 = std::net::SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 41234);
+
+        // Truly unknown comprehension-required attribute (< 0x8000) must be rejected
+        let mut unknown_attrs = Vec::new();
+        append_attr(&mut unknown_attrs, 0x00ff, &[1, 2, 3, 4]);
+        append_attr(&mut unknown_attrs, 0x0020, &encode_xor_mapped_v4(v4, 0));
+        let (header, body) = build_response(&tx, &unknown_attrs);
+        let err = parse_binding_response(&header, &body, &tx)
+            .expect_err("unknown comprehension-required attribute must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Response containing only MAPPED-ADDRESS without XOR-MAPPED-ADDRESS must fail
+        let mut mapped_only = Vec::new();
+        append_attr(&mut mapped_only, 0x0001, &encode_mapped_v4(v4));
+        let (header, body) = build_response(&tx, &mapped_only);
+        let err = parse_binding_response(&header, &body, &tx)
+            .expect_err("response missing XOR-MAPPED-ADDRESS must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn binding_over_tcp_accepts_mapped_address_and_nonzero_reserved_byte() {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected = std::net::SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), 51515);
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 20];
+            sock.read_exact(&mut req).await.unwrap();
+            let tx: [u8; 12] = req[8..20].try_into().unwrap();
+            let mut attrs = Vec::new();
+            append_attr(&mut attrs, 0x0001, &encode_mapped_v4(expected));
+            append_attr(&mut attrs, 0x0020, &encode_xor_mapped_v4(expected, 0x55));
+            let (header, body) = build_response(&tx, &attrs);
+            sock.write_all(&header).await.unwrap();
+            sock.write_all(&body).await.unwrap();
+        });
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (mapped, _stream) = binding(client).await.expect("STUN TCP binding succeeds");
+        assert_eq!(mapped, SocketAddr::V4(expected));
+        server.await.unwrap();
+    }
 }

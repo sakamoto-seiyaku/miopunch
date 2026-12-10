@@ -547,6 +547,7 @@ impl Controller {
                 .map(|entry| entry.text.clone())
                 .unwrap_or_default();
             state.last_error = recorded;
+            state.service_last_error = None;
         }
     }
 
@@ -784,9 +785,20 @@ impl Controller {
                 self.install(result)?;
             }
             Action::ExportRecovery(path, receipt) => {
-                let export = self.client()?.export_recovery_card_to(&path, None).await;
+                let export = match self.client() {
+                    Ok(client) => client.export_recovery_card_to(&path, None).await,
+                    Err(error) => Err(error),
+                };
                 if let Some(receipt) = receipt {
-                    let _ = receipt.send(export.map_err(|error| error.to_string()));
+                    if export.is_err() {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    if receipt
+                        .send(export.map_err(|error| error.to_string()))
+                        .is_err()
+                    {
+                        let _ = std::fs::remove_file(&path);
+                    }
                 } else {
                     export?;
                     self.change(|state| state.message = "恢复卡已写入。请确认已妥善保存。".into());
@@ -1221,7 +1233,15 @@ impl Controller {
                         Err(err) => Err(err),
                     };
                 if let Some(receipt) = receipt {
-                    let _ = receipt.send(result.map_err(|error| error.to_string()));
+                    if result.is_err() {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    if receipt
+                        .send(result.map_err(|error| error.to_string()))
+                        .is_err()
+                    {
+                        let _ = std::fs::remove_file(&path);
+                    }
                 } else {
                     result?;
                     self.change(|state| state.message = "恢复卡已写入。请确认已妥善保存。".into());
@@ -1789,9 +1809,8 @@ impl Controller {
         state.display_name = snapshot.display_name;
         state.has_device_alias = snapshot.has_device_alias;
         apply_service_pairing_code(&mut state, stage, snapshot.pairing_code);
-        if let Some(err) = snapshot.last_error {
-            state.last_error = diagnostics::record_error(err);
-        }
+        state.service_last_error =
+            diagnostics::sync_error(state.service_last_error.as_ref(), snapshot.last_error);
         state.clipboard = clipboard.map(|mut next| {
             next.sync_error_from(state.clipboard.as_ref());
             next

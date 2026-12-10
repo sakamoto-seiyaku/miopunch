@@ -581,9 +581,7 @@ async fn mqtt_bootstrap_can_release_only_the_original_connection_over_an_allowed
         admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
         manual_admission::ManualExchange,
     };
-    let Some(broker) = std::env::var("MIOPUNCH_MQTT_BROKER").ok() else {
-        return;
-    };
+    let broker = crate::common::mqtt_broker::Broker::new().await;
     let mut server_config = iroh_relay::server::ServerConfig::default();
     server_config.relay = Some(iroh_relay::server::RelayConfig::new((
         Ipv4Addr::LOCALHOST,
@@ -611,6 +609,7 @@ async fn mqtt_bootstrap_can_release_only_the_original_connection_over_an_allowed
             limitation: "test relay".into(),
         }]);
         config.udp_direct_disabled = true;
+        config.tcp_direct_disabled = true;
         node.save_resource_configuration(&config).unwrap();
     }
     let a = admin
@@ -662,7 +661,7 @@ async fn mqtt_bootstrap_can_release_only_the_original_connection_over_an_allowed
     for node in [&admin, &member] {
         let mut config = node.resource_configuration().unwrap();
         config.replacement.as_mut().unwrap().push(Resource {
-            url: format!("mqtt://{broker}/"),
+            url: format!("mqtt://{}/", broker.address),
             uses: BTreeSet::from([ResourceUse::Signaling]),
             limitation: "test signaling".into(),
         });
@@ -703,6 +702,7 @@ async fn mqtt_bootstrap_can_release_only_the_original_connection_over_an_allowed
     b.close().await;
     admin.close().await;
     member.close().await;
+    broker.close().await;
     relay.shutdown().await.unwrap();
     result.expect("bounded MQTT-to-relay data release");
 }

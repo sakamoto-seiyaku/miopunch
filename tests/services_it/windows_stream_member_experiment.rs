@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -616,6 +616,7 @@ impl DesktopStreamHost for LiveSettingsHost {
                             data,
                         },
                         topology: None,
+                        on_epoch_switch: None,
                     };
                     seq += 10;
                     if reconfig_tx.send(Ok(item)).await.is_err() {
@@ -929,6 +930,243 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
         Some(Observed::Closed)
     );
     assert_eq!(viewer.ping(host.address()).await.unwrap()["reply"], "PONG");
+    viewer.close().await.unwrap();
+    host.close().await.unwrap();
+}
+
+struct ReconfigCallbackHost {
+    item_rx: Mutex<Option<mpsc::Receiver<io::Result<HostStreamItem>>>>,
+    result_tx: Mutex<Option<tokio::sync::oneshot::Sender<io::Result<()>>>>,
+}
+
+impl DesktopStreamHost for ReconfigCallbackHost {
+    fn serve(
+        &self,
+        _codec: Codec,
+        session: HostSession,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            let item_rx = self
+                .item_rx
+                .lock()
+                .unwrap()
+                .take()
+                .expect("single session item_rx");
+            let result = session
+                .serve_hardware_stream("av1_nvenc", 1920, 1080, item_rx, |_| Ok(()))
+                .await;
+            let report = match &result {
+                Ok(()) => Ok(()),
+                Err(err) => Err(io::Error::new(err.kind(), err.to_string())),
+            };
+            if let Some(tx) = self.result_tx.lock().unwrap().take() {
+                let _ = tx.send(report);
+            }
+            result
+        })
+    }
+}
+
+#[tokio::test]
+async fn desktop_stream_reconfigured_on_epoch_switch_fires_only_after_reset_media_succeeds() {
+    let root = tempfile::tempdir().unwrap();
+    let config = local_config();
+    let host = NativeClient::create_with_resources(
+        root.path().join("host"),
+        Ipv4Addr::LOCALHOST,
+        config.clone(),
+    )
+    .await
+    .unwrap();
+    host.export_recovery_card(None).await.unwrap();
+    host.acknowledge_recovery_saved().await.unwrap();
+    let invite = host.issue_precode(now() + 300, Some(1)).await.unwrap();
+    let viewer = NativeClient::join_with_resources(
+        root.path().join("viewer"),
+        &invite,
+        Ipv4Addr::LOCALHOST,
+        config,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        viewer.request_admission(&invite).await.unwrap(),
+        AdmissionStage::Complete
+    );
+    host.sync_services(viewer.address()).await.unwrap();
+
+    let peer = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
+    host.set_desktop_stream_member_allowed(peer, true)
+        .await
+        .unwrap();
+
+    // 1. In-session Reconfigured: callback fires once after valid reset_media / MediaReset,
+    //    and never fires when a subsequent Reconfigured fails validation.
+    let (item_tx, item_rx) = mpsc::channel(4);
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    host.set_desktop_stream_host_enabled(
+        true,
+        Some(Arc::new(ReconfigCallbackHost {
+            item_rx: Mutex::new(Some(item_rx)),
+            result_tx: Mutex::new(Some(result_tx)),
+        })),
+    )
+    .await
+    .unwrap();
+
+    item_tx
+        .send(Ok(HostStreamItem::Frame(Frame {
+            sequence: 1,
+            capture_us: 10_000,
+            random_access: true,
+            data: valid_av1_keyframe(),
+        })))
+        .await
+        .unwrap();
+
+    let mut view = viewer
+        .open_desktop_stream_at(host.address(), Codec::Av1)
+        .await
+        .unwrap();
+    let (video, _input) = view.parts();
+    assert!(matches!(
+        tokio::time::timeout(BUDGET, video.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        ViewerMediaEvent::Frame {
+            media_epoch: 1,
+            frame: Frame { sequence: 1, .. }
+        }
+    ));
+
+    let switched_ok = Arc::new(AtomicUsize::new(0));
+    let cb_ok = switched_ok.clone();
+    item_tx
+        .send(Ok(HostStreamItem::Reconfigured {
+            codec: Codec::Hevc,
+            encoder_implementation: "hevc_nvenc".to_owned(),
+            width: 1280,
+            height: 720,
+            first_frame: Frame {
+                sequence: 10,
+                capture_us: 100_000,
+                random_access: true,
+                data: valid_hevc_keyframe(),
+            },
+            topology: None,
+            on_epoch_switch: Some(Box::new(move || {
+                cb_ok.fetch_add(1, Ordering::SeqCst);
+            })),
+        }))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        tokio::time::timeout(BUDGET, video.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        ViewerMediaEvent::EpochReset {
+            media_epoch: 2,
+            codec: Codec::Hevc,
+            backend: EncoderBackend::Nvenc,
+            width: 1280,
+            height: 720,
+            reason: Some(MediaResetReason::SettingsChanged),
+        }
+    ));
+    assert!(matches!(
+        tokio::time::timeout(BUDGET, video.next_event())
+            .await
+            .unwrap()
+            .unwrap(),
+        ViewerMediaEvent::Frame {
+            media_epoch: 2,
+            frame: Frame { sequence: 10, .. }
+        }
+    ));
+    assert_eq!(switched_ok.load(Ordering::SeqCst), 1);
+
+    // Invalid in-session Reconfigured (non-keyframe first_frame) must abort before
+    // reset_media and must NOT invoke on_epoch_switch.
+    let switched_bad = Arc::new(AtomicUsize::new(0));
+    let cb_bad = switched_bad.clone();
+    item_tx
+        .send(Ok(HostStreamItem::Reconfigured {
+            codec: Codec::H264,
+            encoder_implementation: "h264_nvenc".to_owned(),
+            width: 1280,
+            height: 720,
+            first_frame: Frame {
+                sequence: 20,
+                capture_us: 200_000,
+                random_access: false,
+                data: valid_h264_keyframe(),
+            },
+            topology: None,
+            on_epoch_switch: Some(Box::new(move || {
+                cb_bad.fetch_add(1, Ordering::SeqCst);
+            })),
+        }))
+        .await
+        .unwrap();
+    let serve_err = tokio::time::timeout(BUDGET, result_rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect_err("invalid Reconfigured must fail HostSession");
+    assert_eq!(serve_err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(switched_bad.load(Ordering::SeqCst), 0);
+    drop(view);
+
+    // 2. Invalid initial first_item Reconfigured must also fail without invoking on_epoch_switch.
+    let (item_tx2, item_rx2) = mpsc::channel(2);
+    let (result_tx2, result_rx2) = tokio::sync::oneshot::channel();
+    host.set_desktop_stream_host_enabled(
+        true,
+        Some(Arc::new(ReconfigCallbackHost {
+            item_rx: Mutex::new(Some(item_rx2)),
+            result_tx: Mutex::new(Some(result_tx2)),
+        })),
+    )
+    .await
+    .unwrap();
+    let switched_init = Arc::new(AtomicUsize::new(0));
+    let cb_init = switched_init.clone();
+    item_tx2
+        .send(Ok(HostStreamItem::Reconfigured {
+            codec: Codec::Hevc,
+            encoder_implementation: "hevc_nvenc".to_owned(),
+            width: 1280,
+            height: 720,
+            first_frame: Frame {
+                sequence: 1,
+                capture_us: 10_000,
+                random_access: false,
+                data: valid_hevc_keyframe(),
+            },
+            topology: None,
+            on_epoch_switch: Some(Box::new(move || {
+                cb_init.fetch_add(1, Ordering::SeqCst);
+            })),
+        }))
+        .await
+        .unwrap();
+    assert!(
+        viewer
+            .open_desktop_stream_at(host.address(), Codec::Av1)
+            .await
+            .is_err()
+    );
+    let init_err = tokio::time::timeout(BUDGET, result_rx2)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect_err("invalid initial Reconfigured must fail HostSession");
+    assert_eq!(init_err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(switched_init.load(Ordering::SeqCst), 0);
+
     viewer.close().await.unwrap();
     host.close().await.unwrap();
 }

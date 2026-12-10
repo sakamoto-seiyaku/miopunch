@@ -128,8 +128,12 @@ class TestRunnerTests(unittest.TestCase):
                     self.assertEqual(env_args, [f"RUST_TEST_STACK={expected_value}",
                                                 f"RUST_MIN_STACK={expected_minimum}"])
                     self.assertIn(f"type=bind,src=/worker-bin/{suite},target=/worker,readonly", argv)
-                    expected_args = (["/worker", "/evidence/nat", "--case", "fixed-auto"] if name == "nat"
-                                     else ["/worker", "/iroh-relay", "/evidence/bootstrap", "positive"])
+                    expected_args = (
+                        ["/worker", "/evidence/nat"]
+                        + [arg for case in verify.L3_NAT_CASES for arg in ("--case", case)]
+                        if name == "nat"
+                        else ["/worker", "/iroh-relay", "/evidence/bootstrap", "positive"]
+                    )
                     self.assertEqual(argv[-len(expected_args):], expected_args)
                     self.assertEqual(argv[-len(expected_args) - 1],
                                      f"/repo/{verify.L3_DRIVERS[name].relative_to(verify.ROOT).as_posix()}")

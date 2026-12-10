@@ -125,6 +125,8 @@ MIO_EXPORT void *mio_presenter_open(void *hwnd, uint32_t width, uint32_t height,
     MioPresenterInfo *info, char *error, size_t error_size);
 MIO_EXPORT int mio_presenter_resize(void *presenter, uint32_t width, uint32_t height,
     char *error, size_t error_size);
+MIO_EXPORT int mio_presenter_set_expected_size(void *presenter, uint32_t width, uint32_t height,
+    char *error, size_t error_size);
 MIO_EXPORT int mio_presenter_present_last(void *presenter, int vsync,
     char *error, size_t error_size);
 MIO_EXPORT int mio_presenter_clear(void *presenter, int vsync,

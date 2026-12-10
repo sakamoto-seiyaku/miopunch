@@ -615,12 +615,17 @@ def gate_steps(with_windows=False, root=ROOT):
                          "--lib", "--no-default-features"]),
         ("browser-wasm", ["check", "--locked", "--offline", "--manifest-path", "browser-probe/Cargo.toml",
                           "--target", "wasm32-unknown-unknown"]),
+        ("browser-wasm-rtc-probe", ["check", "--locked", "--offline", "--manifest-path", "browser-probe/Cargo.toml",
+                                    "--target", "wasm32-unknown-unknown", "--lib", "--features", "rtc-probe"]),
     ]
     if with_windows:
         steps.extend([
             ("windows-nsh", ["check", "--locked", "--offline", "--manifest-path",
                              "platform/nsh-onboarding/Cargo.toml", "--target", "x86_64-pc-windows-gnu",
-                             "--bins", "--lib"]),
+                             "--bins", "--lib", "--tests"]),
+            ("windows-lib-tests", ["check", "--locked", "--offline", "--profile", "test",
+                                   "-p", "miopunch-native-probe", "-p", "miocube-windows-media",
+                                   "--target", "x86_64-pc-windows-gnu", "--lib"]),
             ("windows-share-shell", ["check", "--locked", "--offline", "--manifest-path",
                                      "platform/windows-share-shell/Cargo.toml", "--target", "x86_64-pc-windows-gnu"]),
         ])

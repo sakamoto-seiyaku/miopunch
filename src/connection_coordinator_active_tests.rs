@@ -670,6 +670,7 @@ struct ProbeAdapter {
     stages: Mutex<Vec<&'static str>>,
     production_native: bool,
     expect_tcp: bool,
+    expect_parallel: bool,
 }
 impl ProbeAdapter {
     fn new(
@@ -692,6 +693,7 @@ impl ProbeAdapter {
             stages: Mutex::new(Vec::new()),
             production_native: false,
             expect_tcp: false,
+            expect_parallel: false,
         }
     }
 }
@@ -786,9 +788,24 @@ impl MemberPathAdapter<iroh::endpoint::ControlHandle> for ProbeAdapter {
             assert!(matches!(plan, PathPlan::Native { udp: true, .. }));
             *self.control.lock().unwrap() = Some(control.weak_handle());
             if self.production_native {
+                if self.expect_parallel {
+                    assert!(
+                        matches!(plan, PathPlan::Native { tcp: true, udp: true }),
+                        "parallel race test requires both TCP and UDP enabled in plan: {plan:?}"
+                    );
+                }
+                let effective_plan = if self.expect_tcp {
+                    assert!(matches!(plan, PathPlan::Native { tcp: true, .. }));
+                    PathPlan::Native {
+                        tcp: true,
+                        udp: false,
+                    }
+                } else {
+                    plan
+                };
                 let mut candidate = self
                     .inner
-                    .prepare_active(_endpoint, original, control, _attempt, plan)
+                    .prepare_active(_endpoint, original, control, _attempt, effective_plan)
                     .await?;
                 candidate.check(original, true)?;
                 if self.expect_tcp {
@@ -1667,7 +1684,12 @@ async fn scripted_native_udp_result(offer_count: Option<u16>, reverse: bool) {
                     [1u8; 16]
                 };
                 let addresses = (0..offer_count.unwrap_or(0))
-                    .map(|offset| std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 47000 + offset)))
+                    .map(|offset| {
+                        std::net::SocketAddr::from((
+                            Ipv4Addr::new(192, 168, 250, 1),
+                            47000 + offset,
+                        ))
+                    })
                     .collect::<Vec<_>>();
                 for (expected, answer) in [
                     (
@@ -1691,6 +1713,19 @@ async fn scripted_native_udp_result(offer_count: Option<u16>, reverse: bool) {
                 }
             }
             if offer_count.is_some() {
+                // Enhanced UDP negotiates its schedule on a separate exchange.
+                // The original connection's dialer opens it.
+                let format = ControlMessageFormat::EndTerminated { maximum: 2 };
+                let schedule = [0x01, 1];
+                if control.is_dialing_side() {
+                    let exchange = control.open_control_exchange().await.unwrap();
+                    exchange.send_message(format, &schedule).await.unwrap();
+                    exchange.recv_message(format).await.unwrap();
+                } else {
+                    let exchange = control.accept_control_exchange().await.unwrap();
+                    exchange.recv_message(format).await.unwrap();
+                    exchange.send_message(format, &schedule).await.unwrap();
+                }
                 let error = crate::nat_punch::begin_round(&control, &b.admission_gate(), true)
                     .await
                     .err()
@@ -2369,6 +2404,15 @@ async fn scenario_with_native(
     production_native: bool,
     tcp_observer: Option<std::net::SocketAddr>,
 ) {
+    scenario_with_native_mode(fault, production_native, tcp_observer, tcp_observer.is_some()).await;
+}
+
+async fn scenario_with_native_mode(
+    fault: Fault,
+    production_native: bool,
+    tcp_observer: Option<std::net::SocketAddr>,
+    force_tcp_only: bool,
+) {
     let (_directory, a, b) = admitted_pair().await;
     if let Some(observer) = tcp_observer {
         for node in [&a, &b] {
@@ -2431,8 +2475,10 @@ async fn scenario_with_native(
         responder.inner = NativeControlAdapter(be.active_coordinator(responder.gate.clone()));
         initiator.production_native = true;
         responder.production_native = true;
-        initiator.expect_tcp = tcp_observer.is_some();
-        responder.expect_tcp = tcp_observer.is_some();
+        initiator.expect_tcp = force_tcp_only;
+        responder.expect_tcp = force_tcp_only;
+        initiator.expect_parallel = tcp_observer.is_some() && !force_tcp_only;
+        responder.expect_parallel = tcp_observer.is_some() && !force_tcp_only;
     }
     be.endpoint().set_alpns(vec![ACTIVE_IMPROVEMENT_ALPN.to_vec()]);
     let deadline = n0_future::time::Instant::now() + Duration::from_secs(5);
@@ -2525,7 +2571,7 @@ async fn scenario_with_native(
     let real_ack = responder.real_ack.load(Ordering::Acquire);
     let rolled_back = responder.rollback.load(Ordering::Acquire);
     let responder_reported = responder.report.lock().unwrap().is_some();
-    if tcp_observer.is_some() {
+    if force_tcp_only && fault == Fault::PreCommitControlClose {
         for connection in [&original, &remote] {
             assert!(
                 connection
@@ -2658,6 +2704,126 @@ async fn active_tcp_rollback_preserves_original_paths_and_streams() {
     .await
     .expect("native TCP rollback must preserve both original streams");
     server.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn parallel_native_race_with_tcp_and_udp_commits_cleanly() {
+    let (observer, server) = tcp_binding_observer::tcp_binding_observer(None, 0).await;
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        scenario_with_native_mode(Fault::CompletedControlClose, true, Some(observer), false),
+    )
+    .await
+    .expect("real parallel TCP+UDP native race must converge, drain, and commit cleanly");
+    server.abort();
+}
+
+#[tokio::test]
+async fn drain_cancelled_udp_exchanges_over_real_quic_control_handle_leaves_next_phase_clean() {
+    let (_directory, a, b) = admitted_pair().await;
+    let ae = a
+        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    let be = b
+        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    be.endpoint().set_alpns(vec![ACTIVE_IMPROVEMENT_ALPN.to_vec()]);
+    let deadline = n0_future::time::Instant::now() + Duration::from_secs(5);
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let options = iroh::endpoint::ConnectOptions::new()
+        .with_caller_deadline(deadline)
+        .with_attempt_cancellation(cancellation.clone());
+    let (control_owner, peer_control_owner) = tokio::join!(
+        async {
+            ae.endpoint()
+                .connect_control_with_opts(be.addr(), ACTIVE_IMPROVEMENT_ALPN, options)
+                .await
+                .unwrap()
+                .await
+                .unwrap()
+        },
+        async {
+            be.endpoint()
+                .accept()
+                .await
+                .unwrap()
+                .with_caller_deadline(deadline)
+                .with_attempt_cancellation(cancellation.clone())
+                .accept_control()
+                .unwrap()
+                .await
+                .unwrap()
+        }
+    );
+    let control = control_owner.control_handle();
+    let peer_control = peer_control_owner.control_handle();
+
+    let (init_sync, resp_sync) = tokio::try_join!(
+        crate::tcp_punch::open_tagged_exchange(true, &control, 3),
+        crate::tcp_punch::open_tagged_exchange(false, &peer_control, 3),
+    )
+    .expect("open race sync exchange over real QUIC control handle");
+
+    // Simulate cancelled initiator-opened UDP exchanges left unaccepted on the wire.
+    for byte in [0x11u8, 0x22, 0x33] {
+        let cancelled = control.open_control_exchange().await.unwrap();
+        cancelled
+            .send_message(ControlMessageFormat::Fixed { length: 1 }, &[byte])
+            .await
+            .unwrap();
+        drop(cancelled);
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::try_join!(
+            crate::native_path_adapter::drain_cancelled_udp_exchanges(true, &control, &init_sync),
+            async {
+                // Drop the responder's exchange as soon as its drain returns.
+                let resp_sync = resp_sync;
+                crate::native_path_adapter::drain_cancelled_udp_exchanges(
+                    false,
+                    &peer_control,
+                    &resp_sync,
+                )
+                .await
+            },
+        )
+    })
+    .await
+    .expect("drain over real QUIC control handle must not deadlock")
+    .expect("drain over real QUIC control handle must succeed");
+
+    // Immediately verify the very next coordinator-phase exchange is uncorrupted.
+    let expected = b"NEXT_PHASE_OK";
+    let fmt = ControlMessageFormat::Fixed {
+        length: expected.len(),
+    };
+    let ((), received) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::try_join!(
+            async {
+                let next = control.open_control_exchange().await?;
+                next.send_message(fmt, expected).await?;
+                next.finish_send().await
+            },
+            async {
+                let next = peer_control.accept_control_exchange().await?;
+                next.recv_message(fmt).await
+            }
+        )
+    })
+    .await
+    .expect("next phase exchange timeout")
+    .expect("next phase exchange must succeed cleanly");
+    assert_eq!(received.as_slice(), expected);
+
+    control.close(0u32.into(), b"drain test done");
+    peer_control.close(0u32.into(), b"drain test done");
+    drop((init_sync, control, peer_control, control_owner, peer_control_owner));
+    tokio::join!(ae.close(), be.close());
+    tokio::join!(a.close(), b.close());
 }
 
 #[tokio::test]

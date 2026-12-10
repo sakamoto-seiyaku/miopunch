@@ -61,7 +61,7 @@ async fn public_member_contact_bounds_cache_wait_and_revocation() {
 }
 
 // Start the writer only after candidate lookup, at the real dial hook.
-// The established member session must then survive its caller's observation timeout.
+// Slow contact-cache persistence must not time out an already qualified session.
 #[derive(Clone, Default)]
 struct DialWriter(Arc<Mutex<(Option<Arc<MemberContacts>>, Option<JoinHandle<()>>)>>);
 impl std::fmt::Debug for DialWriter {
@@ -153,8 +153,13 @@ async fn public_member_observation_timeout_keeps_session_and_published_contacts(
     .expect("the actual member dial establishes a session before observation waits");
     let elapsed = started.elapsed();
     let incoming = incoming.unwrap().unwrap();
-    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-    assert!(elapsed < Duration::from_millis(1250), "{elapsed:?}");
+    let connected = result.expect(
+        "slow contact-cache write must not time out an already qualified cold member dial",
+    );
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "qualified member session should deliver without waiting for contact persistence: {elapsed:?}"
+    );
     let writer = hook
         .0
         .lock()
@@ -162,9 +167,10 @@ async fn public_member_observation_timeout_keeps_session_and_published_contacts(
         .1
         .take()
         .expect("real dial entered the writer fixture");
-    // Reuse remains available while observation is queued; no second dial or socket owner.
+    // Reuse remains available while background contact persistence is queued; no second dial or socket owner.
     let reused = consumer.connect_member(target.clone()).await.unwrap();
-    let id = reused.stable_id();
+    let id = connected.stable_id();
+    assert_eq!(reused.stable_id(), id);
     assert!(incoming.close_reason().is_none());
     writer.join().unwrap();
     let file = directory.path().join("consumer/member.contacts.json");

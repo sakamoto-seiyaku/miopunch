@@ -1808,7 +1808,9 @@ impl State {
                     self.path_events.send(evt.clone()).ok();
                 }
                 Path(
-                    evt @ (PathEvent::RemoteStatus { .. } | PathEvent::ReturnConfirmed { .. }),
+                    evt @ (PathEvent::RemoteStatus { .. }
+                    | PathEvent::ReturnConfirmed { .. }
+                    | PathEvent::Migrated { .. }),
                 ) => {
                     self.path_events.send(evt).ok();
                 }

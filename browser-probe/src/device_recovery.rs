@@ -460,7 +460,7 @@ async fn serve_inner(
     if recovery_wire(deadline, recv_fixed::<4>(&exchange)).await? != *b"AUTH" {
         return Err(rejected());
     }
-    {
+    let (generation, secret, material) = {
         let (next, _write) = gate.write_node().await?;
         next.admissions_open()?;
         let auth = next.verify()?.ok_or_else(rejected)?;
@@ -469,18 +469,22 @@ async fn serve_inner(
         {
             return Err(rejected());
         }
+        let secret = next.secret.ok_or_else(rejected)?;
         let mut material = next.generation.to_be_bytes().to_vec();
-        material.extend_from_slice(&next.secret.ok_or_else(rejected)?);
-        recovery_wire(deadline, send_fixed(&exchange, &material)).await?;
-    }
+        material.extend_from_slice(&secret);
+        (next.generation, secret, material)
+    };
+    recovery_wire(deadline, send_fixed(&exchange, &material)).await?;
     if recovery_wire(deadline, recv_fixed::<4>(&exchange)).await? != *b"SAVE" {
         return Err(rejected());
     }
     gate.update_saved_owned(move |next| {
         let index = next.proof_index(target, attempt).ok_or_else(rejected)?;
-        if !next
-            .verify()?
-            .is_some_and(|a| a.administrator_authorization_valid(id, target))
+        if next.generation != generation
+            || next.secret != Some(secret)
+            || !next
+                .verify()?
+                .is_some_and(|a| a.administrator_authorization_valid(id, target))
         {
             return Err(rejected());
         }

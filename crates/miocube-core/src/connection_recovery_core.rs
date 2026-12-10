@@ -26,6 +26,14 @@ pub trait RecoveryEndpoint: Sync {
         options: ConnectOptions,
     ) -> impl Future<Output = io::Result<Self::Control>> + Send;
     fn original_control(&self, original: &Connection) -> iroh::endpoint::ControlHandle;
+    /// Match an observed QUIC path to an address from the peer's offer.
+    fn offered_candidate_for_path(
+        &self,
+        actual: &TransportAddr,
+        offered: &std::collections::BTreeSet<TransportAddr>,
+    ) -> Option<TransportAddr> {
+        offered.contains(actual).then(|| actual.clone())
+    }
     fn open_repair_candidate(
         &self,
         original: &Connection,
@@ -179,7 +187,10 @@ impl Drop for CancelContact {
 }
 
 pub struct ValidatedPath {
+    /// The actual QUIC remote address used for the probe.
     pub address: TransportAddr,
+    /// The address from the peer's offer used for confirmation.
+    pub offered_address: TransportAddr,
     pub id: String,
     pub watermark: u64,
     proof: iroh::endpoint::PathProbe,
@@ -268,15 +279,18 @@ pub(crate) async fn validate_updates<
                 _ => {}
             }
         }
-        probes.retain(|(_, _, probe): &(_, _, iroh::endpoint::PathProbe)| {
+        probes.retain(|(_, _, _, probe): &(_, _, _, iroh::endpoint::PathProbe)| {
             probe.is_acknowledged().is_ok()
         });
-        for path in original
-            .paths()
-            .iter()
-            .filter(|path| paths.contains(path.remote_addr()))
-        {
-            if probes.iter().any(|(id, _, _)| *id == path.id()) {
+        for path in original.paths().iter() {
+            if probes.iter().any(|(id, _, _, _)| *id == path.id()) {
+                continue;
+            }
+            let actual = path.remote_addr();
+            let Some(offered_address) = endpoint.offered_candidate_for_path(actual, &paths) else {
+                continue;
+            };
+            if !permits(actual) || !permits(&offered_address) {
                 continue;
             }
             let probe = if E::VALIDATE_RETURN_PATH {
@@ -285,20 +299,27 @@ pub(crate) async fn validate_updates<
                 path.start_scoped_probe()
             };
             if let Ok(probe) = probe {
-                probes.push((path.id(), path.remote_addr().clone(), probe));
+                probes.push((path.id(), actual.clone(), offered_address, probe));
             }
         }
         if let Some(index) = probes
             .iter()
-            .position(|(_, _, probe)| matches!(probe.is_acknowledged(), Ok(true)))
+            .position(|(_, _, _, probe)| matches!(probe.is_acknowledged(), Ok(true)))
         {
             check(original, control)?;
-            let (id, address, proof) = probes.swap_remove(index);
-            if !permits(&address) {
+            let (id, address, offered_address, proof) = probes.swap_remove(index);
+            if !permits(&address) || !permits(&offered_address) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "data permission changed during repair",
                 ));
+            }
+            if endpoint
+                .offered_candidate_for_path(&address, &paths)
+                .as_ref()
+                != Some(&offered_address)
+            {
+                continue;
             }
             let owner = candidates
                 .iter()
@@ -306,6 +327,7 @@ pub(crate) async fn validate_updates<
                 .map(|pos| candidates.swap_remove(pos));
             return Ok(ValidatedPath {
                 address,
+                offered_address,
                 id: id.to_string(),
                 watermark: proof.watermark(),
                 proof,
@@ -488,7 +510,7 @@ async fn recover_contact<E: RecoveryEndpoint>(
         }
         if E::VALIDATE_RETURN_PATH || path.owner.is_some() {
             check(original, &control.0)?;
-            if !permits(&path.address) {
+            if !permits(&path.address) || !permits(&path.offered_address) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "data permission changed during repair",

@@ -40,3 +40,17 @@ upstream examples and simulation suite are not vendored.
   receiver is gone. MioCube already fixes the leak with an actor-owned
   deadline; retaining it also lets expiration run while the mailbox is full.
   Expiry callbacks still carry empty addresses and clear TXT data and scope.
+
+## Verification
+
+The upstream `examples/` (`local.rs`, `multi_interface.rs`) and integration
+test file (`tests/discovery.rs`) are intentionally omitted from this vendored
+crate (`autotests = false`, `autoexamples = false` in `Cargo.toml`); do not
+reference `vendor/swarm-discovery/tests/discovery.rs` as a runnable test target.
+
+Active verification entrypoints:
+
+- `rtk proxy python3 scripts/verify.py l1`: runs `swarm-discovery --lib` unit
+  tests across `src/guardian.rs`, `src/lib.rs`, `src/sender.rs`,
+  `src/socket.rs`, and `src/socket/ipv6_interfaces.rs`, along with
+  `miocube-mdns --lib` and `p2panda-net --lib` mDNS tests.

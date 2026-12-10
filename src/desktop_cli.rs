@@ -25,6 +25,46 @@ use tokio::{
 const BUSINESS: &[u8] = b"miopunch/desktop-test/1";
 type CommandError = Box<dyn Error + Send + Sync>;
 
+#[derive(Debug)]
+struct ReplacementVerificationRequired;
+
+impl std::fmt::Display for ReplacementVerificationRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("replacement copy requires member verification")
+    }
+}
+
+impl Error for ReplacementVerificationRequired {}
+
+fn requires_replacement_qualification(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Invite { .. }
+            | Command::IssuePrecode { .. }
+            | Command::RevokePrecode { .. }
+            | Command::RefreshInvitation { .. }
+            | Command::Approve { .. }
+            | Command::OpenBusiness { .. }
+            | Command::Business
+            | Command::Ping { .. }
+            | Command::Sync { .. }
+            | Command::Manage { .. }
+            | Command::Elevate { .. }
+    )
+}
+
+fn session_alpns(replacement_ready: bool) -> Vec<Vec<u8>> {
+    if !replacement_ready {
+        return Vec::new();
+    }
+    vec![
+        ADMISSION_REQUEST_ALPN.to_vec(),
+        PRECODE_REQUEST_ALPN.to_vec(),
+        BUSINESS.to_vec(),
+        REPLICA_ALPN.to_vec(),
+    ]
+}
+
 #[derive(Serialize, Deserialize)]
 struct InvitationFile {
     version: u32,
@@ -165,6 +205,9 @@ enum Action {
 }
 
 fn error_code(error: &(dyn Error + Send + Sync + 'static)) -> &'static str {
+    if error.is::<ReplacementVerificationRequired>() {
+        return "replacement_verification_required";
+    }
     if let Some(error) = error.downcast_ref::<ManagementError>() {
         return match error {
             ManagementError::ElevationRequired => "elevation_required",
@@ -238,6 +281,9 @@ async fn dispatch(
     session: &mut ManagementSession,
     held: &mut Option<Connection>,
 ) -> Result<Value, CommandError> {
+    if !node.replacement_ready() && requires_replacement_qualification(&command) {
+        return Err(Box::new(ReplacementVerificationRequired));
+    }
     match command {
         Command::Invite { path } => {
             write_private(
@@ -511,6 +557,9 @@ async fn serve(
     node: Arc<Mutex<NativeNetwork>>,
 ) -> Result<(), CommandError> {
     let result = async {
+        if !node.lock().await.replacement_ready() {
+            return Err(Box::new(ReplacementVerificationRequired) as CommandError);
+        }
         if connection.alpn() == REPLICA_ALPN {
             node.lock().await.serve_replica(&connection).await?;
         } else if connection.alpn() == BUSINESS {
@@ -537,20 +586,16 @@ async fn serve_control(
     node: Arc<Mutex<NativeNetwork>>,
 ) -> Result<(), CommandError> {
     let result = async {
-        let stage = match connection.alpn() {
-            PRECODE_REQUEST_ALPN => {
-                node.lock()
-                    .await
-                    .serve_precode_admission(&connection)
-                    .await?
+        let stage = {
+            let mut node = node.lock().await;
+            if !node.replacement_ready() {
+                return Err(Box::new(ReplacementVerificationRequired) as CommandError);
             }
-            ADMISSION_REQUEST_ALPN => {
-                node.lock()
-                    .await
-                    .serve_manual_admission(&connection)
-                    .await?
+            match connection.alpn() {
+                PRECODE_REQUEST_ALPN => node.serve_precode_admission(&connection).await?,
+                ADMISSION_REQUEST_ALPN => node.serve_manual_admission(&connection).await?,
+                _ => return Err("unsupported control protocol".into()),
             }
-            _ => return Err("unsupported control protocol".into()),
         };
         emit(json!({"event":"admission","stage":format!("{stage:?}")}));
         connection.revocation_handle().closed().await;
@@ -565,10 +610,13 @@ async fn serve_control(
 
 pub async fn session(path: &str, bind_ip: Ipv4Addr) -> Result<(), Box<dyn Error>> {
     let node = NativeNetwork::open(path).await?;
-    node.admission_gate()
-        .register_protocol(BUSINESS, ProtocolScope::Member);
-    node.admission_gate()
-        .register_protocol(REPLICA_ALPN, ProtocolScope::Member);
+    let replacement_ready = node.replacement_ready();
+    if replacement_ready {
+        node.admission_gate()
+            .register_protocol(BUSINESS, ProtocolScope::Member);
+        node.admission_gate()
+            .register_protocol(REPLICA_ALPN, ProtocolScope::Member);
+    }
     let mut session = node.begin_management_session();
     let resources = if let Ok(proxy) = std::env::var("MIOPUNCH_RELAY_PROXY") {
         node.bind_configured_endpoint_with(
@@ -580,12 +628,9 @@ pub async fn session(path: &str, bind_ip: Ipv4Addr) -> Result<(), Box<dyn Error>
     } else {
         node.bind_configured_endpoint(bind_ip).await?
     };
-    resources.endpoint().set_alpns(vec![
-        ADMISSION_REQUEST_ALPN.to_vec(),
-        PRECODE_REQUEST_ALPN.to_vec(),
-        BUSINESS.to_vec(),
-        REPLICA_ALPN.to_vec(),
-    ]);
+    resources
+        .endpoint()
+        .set_alpns(session_alpns(replacement_ready));
     emit(
         json!({"event": "ready", "node": node.status().node_id.to_string(), "address": resources.addr()}),
     );
@@ -613,6 +658,10 @@ pub async fn session(path: &str, bind_ip: Ipv4Addr) -> Result<(), Box<dyn Error>
                 let Some(incoming) = incoming else { break };
                 let node = node.clone();
                 handlers.spawn(async move {
+                    if !node.lock().await.replacement_ready() {
+                        incoming.refuse();
+                        return Err(Box::new(ReplacementVerificationRequired) as CommandError);
+                    }
                     let mut accepting=incoming.accept()?;
                     let alpn=accepting.alpn().await?;
                     if matches!(alpn.as_slice(),ADMISSION_REQUEST_ALPN|PRECODE_REQUEST_ALPN) {
@@ -643,4 +692,188 @@ pub async fn session(path: &str, bind_ip: Ipv4Addr) -> Result<(), Box<dyn Error>
         .close()
         .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unqualified_replacement_session_omits_member_alpns_and_rejects_member_commands() {
+        let unqualified_alpns = session_alpns(false);
+        assert!(unqualified_alpns.is_empty());
+        assert!(!unqualified_alpns.iter().any(|alpn| alpn.as_slice() == ADMISSION_REQUEST_ALPN));
+        assert!(!unqualified_alpns.iter().any(|alpn| alpn.as_slice() == PRECODE_REQUEST_ALPN));
+        assert!(!unqualified_alpns.iter().any(|alpn| alpn.as_slice() == BUSINESS));
+        assert!(!unqualified_alpns.iter().any(|alpn| alpn.as_slice() == REPLICA_ALPN));
+
+        let qualified_alpns = session_alpns(true);
+        assert!(qualified_alpns.iter().any(|alpn| alpn.as_slice() == ADMISSION_REQUEST_ALPN));
+        assert!(qualified_alpns.iter().any(|alpn| alpn.as_slice() == PRECODE_REQUEST_ALPN));
+        assert!(qualified_alpns.iter().any(|alpn| alpn.as_slice() == BUSINESS));
+        assert!(qualified_alpns.iter().any(|alpn| alpn.as_slice() == REPLICA_ALPN));
+
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dir.path().join("origin");
+        let backup = dir.path().join("backup");
+        let restored_path = dir.path().join("restored");
+        let admin = NativeNetwork::create(&origin).await.unwrap();
+        let mut offline_config = miopunch_native_probe::resources::ResourceConfig::default();
+        offline_config.replacement = Some(vec![]);
+        offline_config.lan_discovery = miopunch_native_probe::resources::LanDiscovery::Disabled;
+        offline_config.disabled_uses = std::collections::BTreeSet::from([
+            miopunch_native_probe::resources::ResourceUse::Observation,
+            miopunch_native_probe::resources::ResourceUse::Lookup,
+            miopunch_native_probe::resources::ResourceUse::Signaling,
+            miopunch_native_probe::resources::ResourceUse::DataRelay,
+        ]);
+        admin.save_resource_configuration(&offline_config).unwrap();
+        let invitation = admin.manual_invitation().unwrap();
+        admin.create_backup(&backup).await.unwrap();
+
+        let mut restored = NativeNetwork::restore_backup(&backup, &restored_path)
+            .await
+            .unwrap();
+        assert!(!restored.replacement_ready());
+        let mut session = restored.begin_management_session();
+        let resources = restored
+            .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let mut held = None;
+        let peer_key = p2panda_core::SigningKey::generate().verifying_key();
+        let peer_addr = EndpointAddr::new(iroh::SecretKey::generate().public());
+        let invite_path = dir.path().join("invite.json");
+        let precode_path = dir.path().join("precode.json");
+        let refresh_dest = dir.path().join("refreshed.json");
+
+        for command in [
+            Command::Invite {
+                path: invite_path.to_string_lossy().into_owned(),
+            },
+            Command::IssuePrecode {
+                path: precode_path.to_string_lossy().into_owned(),
+                seconds: 300,
+                max_uses: Some(1),
+            },
+            Command::RevokePrecode {
+                path: precode_path.to_string_lossy().into_owned(),
+            },
+            Command::RefreshInvitation {
+                path: invite_path.to_string_lossy().into_owned(),
+                destination: refresh_dest.to_string_lossy().into_owned(),
+            },
+            Command::Approve {
+                applicant: peer_key.to_string(),
+                request_id: hex::encode([7u8; 16]),
+            },
+            Command::Elevate {
+                path: origin.join("genesis.credential").to_string_lossy().into_owned(),
+                seconds: 60,
+            },
+            Command::OpenBusiness {
+                address: peer_addr.clone(),
+                hints_only: true,
+            },
+            Command::Business,
+            Command::Ping {
+                address: peer_addr.clone(),
+                hints_only: true,
+            },
+            Command::Sync {
+                address: peer_addr,
+                hints_only: true,
+            },
+            Command::Manage {
+                action: Action::AddMember,
+                target: peer_key,
+            },
+        ] {
+            let err = dispatch(command, &mut restored, &resources, &mut session, &mut held)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error_code(err.as_ref()),
+                "replacement_verification_required"
+            );
+        }
+
+        assert!(!invite_path.exists());
+        assert!(!precode_path.exists());
+        assert!(!refresh_dest.exists());
+
+        assert!(
+            dispatch(
+                Command::Status,
+                &mut restored,
+                &resources,
+                &mut session,
+                &mut held,
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            dispatch(
+                Command::Requests,
+                &mut restored,
+                &resources,
+                &mut session,
+                &mut held,
+            )
+            .await
+            .is_ok()
+        );
+
+        session.end();
+
+        // Defense-in-depth: even if an inbound control connection reaches `serve_control`,
+        // an unqualified replacement copy must reject both admission and precode protocols.
+        let applicant = NativeNetwork::join(dir.path().join("applicant"), invitation)
+            .await
+            .unwrap();
+        applicant
+            .save_resource_configuration(&offline_config)
+            .unwrap();
+        let applicant_resources = applicant
+            .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        resources.endpoint().set_alpns(vec![
+            ADMISSION_REQUEST_ALPN.to_vec(),
+            PRECODE_REQUEST_ALPN.to_vec(),
+        ]);
+        let restored = Arc::new(Mutex::new(restored));
+        for alpn in [ADMISSION_REQUEST_ALPN, PRECODE_REQUEST_ALPN] {
+            let (client_conn, server_conn) = tokio::join!(
+                applicant_resources.connect_control(resources.addr(), alpn),
+                async {
+                    let incoming = resources.endpoint().accept().await.unwrap();
+                    let mut accepting = incoming.accept().unwrap();
+                    let accepted_alpn = accepting.alpn().await.unwrap();
+                    assert_eq!(accepted_alpn.as_slice(), alpn);
+                    Arc::new(accepting.into_control().await.unwrap())
+                }
+            );
+            let client_conn = client_conn.unwrap();
+            let err = serve_control(server_conn.retain_control(), restored.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error_code(err.as_ref()),
+                "replacement_verification_required"
+            );
+            client_conn.close(0u32.into(), b"test done");
+        }
+
+        applicant_resources.close().await;
+        applicant.close().await;
+        resources.close().await;
+        Arc::try_unwrap(restored)
+            .map_err(|_| "restored still owned")
+            .unwrap()
+            .into_inner()
+            .close()
+            .await;
+    }
 }

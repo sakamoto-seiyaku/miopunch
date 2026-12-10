@@ -27,6 +27,20 @@ use crate::manual_admission::{AdmissionRequest, AdmissionStage, ApprovedAdmissio
 
 pub use crate::management_record::ManagementRecord;
 
+/// Bounded retention limits for terminal admission/control history so long-running
+/// nodes never exceed the 4,096-entry portable backup export ceiling.
+pub(crate) const MAX_TERMINAL_ADMISSION_HISTORY: i64 = 1024;
+pub(crate) const MAX_RETAINED_MATERIAL_GENERATIONS: i64 = 1024;
+pub(crate) const MAX_RETAINED_TERMINAL_PRECODES: i64 = 1024;
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+        .unwrap_or(0)
+}
+
 fn decode_admission_request(row: &sqlx::sqlite::SqliteRow) -> Result<AdmissionRequest, StoreError> {
     let applicant = row
         .try_get::<Vec<u8>, _>("applicant")?
@@ -588,6 +602,171 @@ impl ManagementStore {
         }
         sqlx::query("INSERT INTO admission_material_generations VALUES (?, ?) ON CONFLICT(request_id) DO UPDATE SET generation=excluded.generation WHERE generation<=excluded.generation")
             .bind(request_id.as_slice()).bind(generation).execute(&self.pool).await?;
+        self.prune_bounded_history_with_protected(Some(request_id))
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn prune_bounded_history(&self) -> Result<(), StoreError> {
+        self.prune_bounded_history_with_protected(None).await
+    }
+
+    async fn prune_bounded_history_with_protected(
+        &self,
+        protected_generation_request: Option<[u8; 16]>,
+    ) -> Result<(), StoreError> {
+        let now = unix_now_secs();
+        let mut tx = self.pool.begin().await?;
+        // 1. Prune oldest terminal precodes (stopped, revoked, or expired) whose
+        //    redemptions have all reached delivery phase 3, deleting their
+        //    redemptions and code rows atomically to preserve precode ledger
+        //    consistency (`precodes.used == count(precode_redemptions)`).
+        sqlx::query(
+            "DELETE FROM precode_redemptions
+             WHERE token IN (
+                 SELECT p.token FROM precodes p
+                 WHERE (p.stopped != 0 OR p.revoked != 0 OR p.expires <= ?)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM precode_redemptions r
+                       LEFT JOIN admission_deliveries d
+                         ON d.applicant = r.applicant AND d.request_id = r.request_id
+                       WHERE r.token = p.token AND (d.authorization IS NULL OR d.phase < 3)
+                   )
+                   AND p.rowid NOT IN (
+                       SELECT rowid FROM precodes
+                       WHERE stopped != 0 OR revoked != 0 OR expires <= ?
+                       ORDER BY rowid DESC
+                       LIMIT ?
+                   )
+             )",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(MAX_RETAINED_TERMINAL_PRECODES)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM precodes
+             WHERE (stopped != 0 OR revoked != 0 OR expires <= ?)
+               AND NOT EXISTS (
+                   SELECT 1 FROM precode_redemptions r WHERE r.token = precodes.token
+               )
+               AND rowid NOT IN (
+                   SELECT rowid FROM precodes
+                   WHERE stopped != 0 OR revoked != 0 OR expires <= ?
+                   ORDER BY rowid DESC
+                   LIMIT ?
+               )",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(MAX_RETAINED_TERMINAL_PRECODES)
+        .execute(&mut *tx)
+        .await?;
+
+        // 2. Prune oldest terminal admission deliveries (completed phase 3 or
+        //    rejected) that are not referenced by any retained precode redemption.
+        //    Pending requests and in-flight approvals (phase < 3) are never pruned.
+        sqlx::query(
+            "DELETE FROM admission_deliveries
+             WHERE (
+                 (authorization IS NOT NULL AND phase = 3)
+                 OR EXISTS (
+                     SELECT 1 FROM admission_rejections r
+                     WHERE r.applicant = admission_deliveries.applicant
+                       AND r.request_id = admission_deliveries.request_id
+                 )
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM precode_redemptions pr
+                 WHERE pr.applicant = admission_deliveries.applicant
+                   AND pr.request_id = admission_deliveries.request_id
+             )
+             AND rowid NOT IN (
+                 SELECT d.rowid FROM admission_deliveries d
+                 WHERE (
+                     (d.authorization IS NOT NULL AND d.phase = 3)
+                     OR EXISTS (
+                         SELECT 1 FROM admission_rejections r
+                         WHERE r.applicant = d.applicant AND r.request_id = d.request_id
+                     )
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM precode_redemptions pr
+                     WHERE pr.applicant = d.applicant AND pr.request_id = d.request_id
+                 )
+                 ORDER BY d.rowid DESC
+                 LIMIT ?
+             )",
+        )
+        .bind(MAX_TERMINAL_ADMISSION_HISTORY)
+        .execute(&mut *tx)
+        .await?;
+
+        // 3. Prune orphaned/oldest admission rejections no longer linked to a
+        //    retained delivery or the active local admission attempt.
+        sqlx::query(
+            "DELETE FROM admission_rejections
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM admission_deliveries d
+                 WHERE d.applicant = admission_rejections.applicant
+                   AND d.request_id = admission_rejections.request_id
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM local_admission_attempt a
+                 WHERE a.request_id = admission_rejections.request_id
+             )
+             AND rowid NOT IN (
+                 SELECT rowid FROM admission_rejections
+                 ORDER BY rowid DESC
+                 LIMIT ?
+             )",
+        )
+        .bind(MAX_TERMINAL_ADMISSION_HISTORY)
+        .execute(&mut *tx)
+        .await?;
+
+        // 4. Prune oldest admission material generation records that are no
+        //    longer needed by the active local attempt, pending rejoin material,
+        //    active deliveries, or the caller's current request.
+        sqlx::query(
+            "DELETE FROM admission_material_generations
+             WHERE (? IS NULL OR request_id != ?)
+               AND NOT EXISTS (
+                   SELECT 1 FROM local_admission_attempt a
+                   WHERE a.request_id = admission_material_generations.request_id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM pending_rejoin_material p
+                   WHERE p.request_id = admission_material_generations.request_id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM admission_deliveries d
+                   WHERE d.request_id = admission_material_generations.request_id
+                     AND (
+                         (d.authorization IS NOT NULL AND d.phase < 3)
+                         OR (d.authorization IS NULL AND NOT EXISTS (
+                             SELECT 1 FROM admission_rejections r
+                             WHERE r.applicant = d.applicant AND r.request_id = d.request_id
+                         ))
+                     )
+               )
+               AND rowid NOT IN (
+                   SELECT rowid FROM admission_material_generations
+                   ORDER BY rowid DESC
+                   LIMIT ?
+               )",
+        )
+        .bind(protected_generation_request.as_ref().map(|id| id.as_slice()))
+        .bind(protected_generation_request.as_ref().map(|id| id.as_slice()))
+        .bind(MAX_RETAINED_MATERIAL_GENERATIONS)
+        .execute(&mut *tx)
+        .await?;
+
+        // 5. Scrub payloads and bound tombstones for terminally rejected management
+        //    records while keeping all applied and active pending records intact.
+        management_orderer::quarantine_dependents(&mut tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -837,6 +1016,7 @@ impl ManagementStore {
         .execute(&self.pool)
         .await?;
         if result.rows_affected() != 0 {
+            self.prune_bounded_history().await?;
             self.changes.publish();
         }
         Ok(())
@@ -925,6 +1105,7 @@ impl ManagementStore {
             return Err(StoreError::Corrupt("delivery result changed"));
         }
         if changed.rows_affected() != 0 && stage == AdmissionStage::Complete {
+            self.prune_bounded_history().await?;
             self.changes.publish();
         }
         Ok(())
@@ -1212,7 +1393,7 @@ impl ManagementStore {
                     }
                     let mut tx = self.pool.begin().await?;
                     sqlx::query(
-                        "UPDATE management_records SET rejected_reason = ?
+                        "UPDATE management_records SET rejected_reason = ?, header = X'', body = NULL
                      WHERE id = ? AND applied_order IS NULL AND rejected_reason IS NULL",
                     )
                     .bind(error.to_string())
@@ -1902,6 +2083,169 @@ mod tests {
         assert_eq!(staged_rows, 0);
         assert_eq!(orig_rows, 0);
         store.close().await;
+    }
+
+    #[tokio::test]
+    async fn bounded_history_pruning_keeps_active_entries_and_unblocks_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = crate::native_network::NativeNetwork::create(dir.path().join("node"))
+            .await
+            .unwrap();
+        let store = &node.store;
+        let applicant = SigningKey::generate().verifying_key();
+        let auth = Hash::digest(b"auth-grant");
+        let origin = Hash::digest(b"precode-origin");
+        let future_expires = unix_now_secs() + 3600;
+        let past_expires = unix_now_secs().saturating_sub(3600);
+
+        let mut tx = store.pool.begin().await.unwrap();
+        // Seed > 4096 terminal completed deliveries, > 4096 rejected deliveries,
+        // > 4096 material generations, and > 1100 expired terminal precodes.
+        for i in 0u32..4200 {
+            let mut req = [0u8; 16];
+            req[..4].copy_from_slice(&i.to_le_bytes());
+            req[15] = 1;
+            sqlx::query(
+                "INSERT INTO admission_deliveries (applicant, request_id, authorization, phase)
+                 VALUES (?, ?, ?, 3)",
+            )
+            .bind(applicant.as_bytes().as_slice())
+            .bind(req.as_slice())
+            .bind(auth.as_bytes().as_slice())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+
+            let mut rej_req = [0u8; 16];
+            rej_req[..4].copy_from_slice(&i.to_le_bytes());
+            rej_req[15] = 2;
+            sqlx::query(
+                "INSERT INTO admission_deliveries (applicant, request_id, authorization, phase)
+                 VALUES (?, ?, NULL, 0)",
+            )
+            .bind(applicant.as_bytes().as_slice())
+            .bind(rej_req.as_slice())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO admission_rejections (applicant, request_id) VALUES (?, ?)")
+                .bind(applicant.as_bytes().as_slice())
+                .bind(rej_req.as_slice())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+
+            sqlx::query("INSERT INTO admission_material_generations VALUES (?, ?)")
+                .bind(req.as_slice())
+                .bind(1i64)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        for i in 0u32..1100 {
+            let mut token = [0u8; 32];
+            token[..4].copy_from_slice(&i.to_le_bytes());
+            token[31] = 1;
+            sqlx::query(
+                "INSERT INTO precodes (token, origin, expires, max_uses, used, stopped, revoked)
+                 VALUES (?, ?, ?, 1, 0, 1, 0)",
+            )
+            .bind(token.as_slice())
+            .bind(origin.as_bytes().as_slice())
+            .bind(past_expires)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+
+        // Seed active/protected entries that MUST survive pruning.
+        let active_pending = [0xAAu8; 16];
+        let active_inflight = [0xBBu8; 16];
+        let active_rejoin_gen = [0xCCu8; 16];
+        let active_precode_token = [0xDDu8; 32];
+        sqlx::query(
+            "INSERT INTO admission_deliveries (applicant, request_id, authorization, phase)
+             VALUES (?, ?, NULL, 0)",
+        )
+        .bind(applicant.as_bytes().as_slice())
+        .bind(active_pending.as_slice())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO admission_deliveries (applicant, request_id, authorization, phase)
+             VALUES (?, ?, ?, 1)",
+        )
+        .bind(applicant.as_bytes().as_slice())
+        .bind(active_inflight.as_slice())
+        .bind(auth.as_bytes().as_slice())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO precodes (token, origin, expires, max_uses, used, stopped, revoked)
+             VALUES (?, ?, ?, 2, 1, 0, 0)",
+        )
+        .bind(active_precode_token.as_slice())
+        .bind(origin.as_bytes().as_slice())
+        .bind(future_expires)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO precode_redemptions VALUES (?, ?, ?)")
+            .bind(active_precode_token.as_slice())
+            .bind(applicant.as_bytes().as_slice())
+            .bind(active_inflight.as_slice())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO pending_rejoin_material VALUES (?)")
+            .bind(active_rejoin_gen.as_slice())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO admission_material_generations VALUES (?, ?)")
+            .bind(active_rejoin_gen.as_slice())
+            .bind(9i64)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        // Portable export runs bounded cleanup and must succeed instead of failing
+        // on the 4,096-entry shape limit.
+        let (admission, _rotation) = crate::native_control_backup::export(&node).await.unwrap();
+        assert!(admission.approvals.len() <= (MAX_TERMINAL_ADMISSION_HISTORY as usize) + 2);
+        assert!(
+            admission.material_generations.len()
+                <= (MAX_RETAINED_MATERIAL_GENERATIONS as usize) + 1
+        );
+        assert!(admission.codes.len() <= (MAX_RETAINED_TERMINAL_PRECODES as usize) + 1);
+        assert!(
+            admission
+                .approvals
+                .iter()
+                .any(|entry| entry.request == active_pending && entry.authorization.is_none())
+        );
+        assert!(
+            admission
+                .approvals
+                .iter()
+                .any(|entry| entry.request == active_inflight && entry.delivery_phase == Some(1))
+        );
+        assert!(
+            admission
+                .codes
+                .iter()
+                .any(|entry| entry.token == active_precode_token && entry.used == 1)
+        );
+        assert!(
+            admission
+                .material_generations
+                .iter()
+                .any(|entry| entry.request == active_rejoin_gen && entry.generation == 9)
+        );
+        node.close().await;
     }
 }
 

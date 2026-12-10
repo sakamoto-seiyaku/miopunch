@@ -10,8 +10,9 @@ use crate::{
     native_client::ClientError,
     native_network::NativeNetwork,
     node_control_backup::{
-        AdmissionLedger, JoinRequest, MaterialGeneration, NativeRotationState, RetainedRotation,
-        RetainedRotationAck, RetainedRotationMaterial, SavedApproval, SavedCode,
+        AdmissionLedger, JoinRequest, MaterialGeneration, NativeRotationState,
+        PendingAdmissionReceipt, RetainedRotation, RetainedRotationAck, RetainedRotationMaterial,
+        SavedApproval, SavedCode,
     },
 };
 
@@ -36,6 +37,7 @@ pub(crate) async fn export(
     node: &NativeNetwork,
 ) -> Result<(AdmissionLedger, NativeRotationState), ClientError> {
     node.store.ensure_admissions_open().await?;
+    node.store.prune_bounded_history().await?;
     let mut admission = AdmissionLedger::default();
     admission.own_request = node.join.map(|j| JoinRequest {
         contact: j.invitation.contact,
@@ -117,9 +119,12 @@ pub(crate) async fn export(
     )
     .fetch_all(&node.store.pool)
     .await?;
+    let mut retained_generations = std::collections::BTreeSet::new();
     for row in rows {
+        let generation = u64::try_from(row.try_get::<i64, _>("generation")?)?;
+        retained_generations.insert(generation);
         rotation.rotations.push(RetainedRotation {
-            generation: u64::try_from(row.try_get::<i64, _>("generation")?)?,
+            generation,
             proposal: row.try_get("proposal")?,
             completion: row
                 .try_get::<Option<Vec<u8>>, _>("completion")?
@@ -143,16 +148,24 @@ pub(crate) async fn export(
         if let Some(suffix) = name.strip_prefix("rotation.material.") {
             if suffix.len() == 16 {
                 if let Ok(generation) = u64::from_str_radix(suffix, 16) {
-                    rotation.materials.push(RetainedRotationMaterial {
-                        generation,
-                        bytes: std::fs::read(entry.path())?,
-                    });
+                    if retained_generations.contains(&generation) {
+                        rotation.materials.push(RetainedRotationMaterial {
+                            generation,
+                            bytes: std::fs::read(entry.path())?,
+                        });
+                    }
                 }
             }
         }
     }
     rotation.materials.sort_by_key(|m| m.generation);
-    rotation.verify_shape()?;
+    for (receipt, contact) in node.store.pending_admission_receipts().await? {
+        rotation.pending_receipts.push(PendingAdmissionReceipt {
+            receipt: receipt.encode().to_vec(),
+            contact,
+        });
+    }
+    rotation.verify_cryptographic(node.anchor)?;
     Ok((admission, rotation))
 }
 
@@ -163,7 +176,7 @@ pub(crate) async fn import(
     rotation: &NativeRotationState,
 ) -> Result<(), ClientError> {
     admission.verify_shape()?;
-    rotation.verify_shape()?;
+    rotation.verify_cryptographic(store.anchor())?;
     let mut tx = store.pool.begin().await?;
     for code in &admission.codes {
         sqlx::query("INSERT INTO precodes (token,origin,expires,max_uses,used,stopped,revoked) VALUES (?,?,?,?,?,1,?)")
@@ -219,6 +232,16 @@ pub(crate) async fn import(
             .execute(&mut *tx)
             .await?;
     }
+    for entry in &rotation.pending_receipts {
+        let contact = serde_json::to_string(&entry.contact)?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO pending_admission_receipts (receipt, contact) VALUES (?, ?)",
+        )
+        .bind(entry.receipt.as_slice())
+        .bind(contact)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     for material in &rotation.materials {
         crate::native_network::write_private(
@@ -227,4 +250,213 @@ pub(crate) async fn import(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        admission_progress::AdmissionReceipt,
+        admission_proof::{AdmissionScope, AdmissionSecret},
+        admission_rotation_wire::{
+            ACK_DOMAIN, Acknowledgement, COMMIT_DOMAIN, Completion, PROPOSAL_DOMAIN, Proposal,
+            SavedRotation, Signed, decode, encode,
+        },
+        management_auth::NetworkAnchor,
+    };
+    use p2panda_core::SigningKey;
+
+    fn signed_rotation_state(anchor: NetworkAnchor, root: &SigningKey) -> NativeRotationState {
+        let member = SigningKey::generate();
+        let secret = AdmissionSecret::generate();
+        let scope = AdmissionScope::new(*anchor.root.as_bytes(), 1);
+        let proposal = Proposal {
+            network: *anchor.root.as_bytes(),
+            genesis: *anchor.genesis.as_bytes(),
+            id: [7u8; 16],
+            initiator: *member.verifying_key().as_bytes(),
+            previous_generation: 0,
+            generation: 1,
+            retained: vec![*member.verifying_key().as_bytes()],
+            fingerprint: secret.fingerprint(&scope),
+        };
+        let signed_proposal = Signed::sign(PROPOSAL_DOMAIN, &proposal, root).unwrap();
+        let saved = SavedRotation::new(signed_proposal.clone(), proposal.clone(), None).unwrap();
+        let ack = Acknowledgement {
+            proposal: saved.proposal_hash,
+            member: *member.verifying_key().as_bytes(),
+        };
+        let signed_ack = Signed::sign(ACK_DOMAIN, &ack, &member).unwrap();
+        let completion = Completion {
+            proposal: saved.proposal_hash,
+            retained: proposal.retained.clone(),
+            acknowledgements: vec![signed_ack.clone()],
+        };
+        let signed_completion = Signed::sign(COMMIT_DOMAIN, &completion, root).unwrap();
+        NativeRotationState {
+            rotations: vec![RetainedRotation {
+                generation: 1,
+                proposal: encode(&signed_proposal).unwrap(),
+                completion: encode(&signed_completion).unwrap(),
+            }],
+            acknowledgements: vec![RetainedRotationAck {
+                rotation: proposal.id,
+                member: *member.verifying_key().as_bytes(),
+                acknowledgement: encode(&signed_ack).unwrap(),
+            }],
+            materials: vec![RetainedRotationMaterial {
+                generation: 1,
+                bytes: secret.saved_bytes().to_vec(),
+            }],
+            pending_receipts: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn import_rejects_tampered_rotation_before_persisting_sqlite_or_material() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = SigningKey::generate();
+        let anchor = NetworkAnchor {
+            root: root.verifying_key(),
+            genesis: Hash::digest(b"native-control-backup-tamper"),
+        };
+        let store = ManagementStore::open(dir.path().join("management.sqlite3"), anchor)
+            .await
+            .unwrap();
+        let mut rotation = signed_rotation_state(anchor, &root);
+        let mut forged: Signed = decode(&rotation.rotations[0].completion).unwrap();
+        forged.signature[0] ^= 0xff;
+        rotation.rotations[0].completion = encode(&forged).unwrap();
+
+        let err = import(&store, dir.path(), &AdmissionLedger::default(), &rotation).await;
+        assert!(err.is_err());
+
+        let rotation_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM admission_rotations")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(rotation_rows, 0);
+        assert!(!dir.path().join("rotation.material.0000000000000001").exists());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn export_and_import_roundtrips_pending_admission_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_dir = dir.path().join("source");
+        let target_dir = dir.path().join("target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let node = NativeNetwork::create(&source_dir).await.unwrap();
+        let receipt = AdmissionReceipt {
+            genesis: node.anchor.genesis,
+            request_id: [11u8; 16],
+            authorization: Hash::digest(b"pending-receipt-auth"),
+        };
+        let peer_key = SigningKey::generate();
+        let contact = iroh::EndpointAddr::new(
+            iroh::EndpointId::from_bytes(peer_key.verifying_key().as_bytes()).unwrap(),
+        );
+        let contact_json = serde_json::to_string(&contact).unwrap();
+        sqlx::query(
+            "INSERT INTO pending_admission_receipts (receipt, contact) VALUES (?, ?)",
+        )
+        .bind(receipt.encode().as_slice())
+        .bind(contact_json)
+        .execute(&node.store.pool)
+        .await
+        .unwrap();
+
+        let (admission, rotation) = export(&node).await.unwrap();
+        assert_eq!(rotation.pending_receipts.len(), 1);
+        assert_eq!(rotation.pending_receipts[0].receipt, receipt.encode());
+        assert_eq!(rotation.pending_receipts[0].contact, contact);
+
+        let target_store =
+            ManagementStore::open(target_dir.join("management.sqlite3"), node.anchor)
+                .await
+                .unwrap();
+        import(&target_store, &target_dir, &admission, &rotation)
+            .await
+            .unwrap();
+        let imported = target_store.pending_admission_receipts().await.unwrap();
+        assert!(imported == vec![(receipt, contact)]);
+
+        target_store.close().await;
+        node.close().await;
+    }
+
+    #[tokio::test]
+    async fn import_rejects_orphan_rotation_material_without_writing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = SigningKey::generate();
+        let anchor = NetworkAnchor {
+            root: root.verifying_key(),
+            genesis: Hash::digest(b"native-control-backup-orphan"),
+        };
+        let store = ManagementStore::open(dir.path().join("management.sqlite3"), anchor)
+            .await
+            .unwrap();
+        let mut rotation = signed_rotation_state(anchor, &root);
+        rotation.materials.push(RetainedRotationMaterial {
+            generation: 2,
+            bytes: AdmissionSecret::generate().saved_bytes().to_vec(),
+        });
+
+        let err = import(&store, dir.path(), &AdmissionLedger::default(), &rotation).await;
+        assert!(err.is_err());
+
+        let rotation_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM admission_rotations")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(rotation_rows, 0);
+        assert!(!dir.path().join("rotation.material.0000000000000001").exists());
+        assert!(!dir.path().join("rotation.material.0000000000000002").exists());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn export_filters_orphan_rotation_material_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_dir = dir.path().join("source");
+        let node = NativeNetwork::create(&source_dir).await.unwrap();
+
+        let orphan_gen1 = source_dir.join("rotation.material.0000000000000001");
+        crate::native_network::write_private(
+            &orphan_gen1,
+            AdmissionSecret::generate().saved_bytes(),
+        )
+        .unwrap();
+        let (_admission, exported) = export(&node).await.unwrap();
+        assert!(exported.rotations.is_empty());
+        assert!(exported.materials.is_empty());
+        std::fs::remove_file(&orphan_gen1).unwrap();
+
+        let root = node.saved_genesis_credential().unwrap().root;
+        let retained = signed_rotation_state(node.anchor, &root);
+        import(
+            &node.store,
+            &source_dir,
+            &AdmissionLedger::default(),
+            &retained,
+        )
+        .await
+        .unwrap();
+        crate::native_network::write_private(
+            &source_dir.join("rotation.material.0000000000000002"),
+            AdmissionSecret::generate().saved_bytes(),
+        )
+        .unwrap();
+
+        let (_admission, exported) = export(&node).await.unwrap();
+        assert_eq!(exported.rotations.len(), 1);
+        assert_eq!(exported.rotations[0].generation, 1);
+        assert_eq!(exported.materials.len(), 1);
+        assert_eq!(exported.materials[0].generation, 1);
+        assert_eq!(exported.materials[0].bytes, retained.materials[0].bytes);
+        assert!(exported.verify_cryptographic(node.anchor).is_ok());
+
+        node.close().await;
+    }
 }

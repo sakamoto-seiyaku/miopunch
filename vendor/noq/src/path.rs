@@ -294,6 +294,12 @@ impl Path {
         state.inner.network_path(self.id())
     }
 
+    /// Returns true if this path is established and its current 4-tuple is validated.
+    pub fn is_validated(&self) -> Result<bool, ClosedPath> {
+        let state = self.conn.lock_without_waking("path_is_validated");
+        state.inner.path_is_validated(self.id())
+    }
+
     /// Start a fresh acknowledgment probe on this original QUIC path.
     /// Existing packet acknowledgments cannot satisfy the captured watermark.
     ///

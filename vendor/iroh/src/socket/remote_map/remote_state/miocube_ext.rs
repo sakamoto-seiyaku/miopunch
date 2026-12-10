@@ -717,10 +717,17 @@ impl RemoteStateActor {
             Some(_) => true,
             None => false,
         });
+        let mut replaced_remotes = Vec::new();
         if let Some(policy) = member {
             // Sync tracked bindings with Noq's live 4-tuples (wildcard source-IP
             // resolution or NAT rebind on the same local socket) before policy checks.
-            Self::refresh_live_path_bindings(&self.state.mapped_addrs, state, &conn, false);
+            replaced_remotes = Self::refresh_live_path_bindings(
+                &self.state.mapped_addrs,
+                state,
+                &conn,
+                false,
+                false,
+            );
             // The admitted member planner decides which newly advertised
             // addresses to probe, even if a bootstrap round is still retrying.
             conn.defer_probes_for_new_nat_addresses();
@@ -800,6 +807,9 @@ impl RemoteStateActor {
             let interfaces = self.state.interfaces_snapshot();
             update_qnt_candidates(&conn, &local_candidates, interfaces.as_ref(), None);
             self.trigger_holepunching();
+        }
+        for old_remote in replaced_remotes {
+            self.mark_remote_path_unused(&old_remote);
         }
         self.select_path();
         self.update_member_udp(conn_id, false);
@@ -1267,7 +1277,9 @@ impl RemoteStateActor {
     }
 
     /// Synchronizes tracked path bindings with Noq's live 4-tuples on the same local socket
-    /// (covering wildcard source-IP completion and legitimate NAT rebinding on the same `PathId`).
+    /// (covering wildcard source-IP completion and validated NAT rebinding / migration on the
+    /// same `PathId`). Returns any replaced remote addresses so the caller can release unused
+    /// custom paths via `mark_remote_path_unused`.
     /// When `close_forbidden` is true, any path whose updated binding is now forbidden by policy
     /// is closed immediately.
     pub(super) fn refresh_live_path_bindings(
@@ -1275,8 +1287,10 @@ impl RemoteStateActor {
         state: &mut ConnectionState,
         conn: &noq::Connection,
         close_forbidden: bool,
-    ) {
+        allow_socket_change: bool,
+    ) -> Vec<transports::Addr> {
         let mut updated = Vec::new();
+        let mut replaced_remotes = Vec::new();
         for (id, binding) in &mut state.paths {
             let Some(path) = conn.path(*id) else { continue };
             let Some(actual) = path
@@ -1286,11 +1300,27 @@ impl RemoteStateActor {
             else {
                 continue;
             };
-            if actual.local_socket == binding.local_socket && actual != *binding {
+            if (allow_socket_change || actual.local_socket == binding.local_socket)
+                && actual != *binding
+            {
+                let old_remote = binding.remote();
+                let new_remote = actual.remote();
+                let remote_changed = old_remote != new_remote;
+                if remote_changed && !path.is_validated().unwrap_or(false) {
+                    continue;
+                }
                 *binding = actual.clone();
                 state
                     .path_state
                     .record_opened(path.weak_handle(), actual.clone());
+                if remote_changed {
+                    if let transports::Addr::Custom(new_addr) = &new_remote {
+                        mapped_addrs.notify_custom_path_associated(new_addr);
+                    }
+                    if !replaced_remotes.contains(&old_remote) {
+                        replaced_remotes.push(old_remote);
+                    }
+                }
                 if close_forbidden {
                     updated.push((*id, actual));
                 }
@@ -1303,6 +1333,7 @@ impl RemoteStateActor {
                 let _ = path.close();
             }
         }
+        replaced_remotes
     }
 }
 
@@ -2559,8 +2590,8 @@ impl RemoteStateActor {
             })
             .into_mut();
 
-        // Store PathId(0), set path_status and select best path, check if holepunching
-        // is needed.
+        // Store PathId(0), plus any multipath PathId > 0 that already finished
+        // validation before `conn.path_events()` subscribed above.
         if let Some(path) = conn.path(PathId::ZERO) {
             let path_remote = self
                 .state
@@ -2585,6 +2616,15 @@ impl RemoteStateActor {
                         .state
                         .open_path_on_conn(conn_id, conn_state, &conn, &open_addr, false);
                 }
+            }
+        }
+        for &(id, _) in &conn.network_paths() {
+            if id != PathId::ZERO
+                && !conn_state.paths.contains_key(&id)
+                && let Some(path) = conn.path(id)
+                && path.is_validated().unwrap_or(false)
+            {
+                Self::register_established_path(&mut self.state, conn_id, conn_state, &path);
             }
         }
         if !restricted {
@@ -2762,6 +2802,20 @@ impl RemoteStateActor {
                 Self::release_discarded_sockets(conn_state, &conn.network_paths());
             }
             NoqPathEvent::ReturnConfirmed { .. } => {
+                self.select_path();
+                self.update_member_udp(conn_id, false);
+            }
+            NoqPathEvent::Migrated { .. } => {
+                let replaced = Self::refresh_live_path_bindings(
+                    &self.state.mapped_addrs,
+                    conn_state,
+                    &conn,
+                    true,
+                    true,
+                );
+                for old_remote in replaced {
+                    self.mark_remote_path_unused(&old_remote);
+                }
                 self.select_path();
                 self.update_member_udp(conn_id, false);
             }
@@ -2945,14 +2999,28 @@ impl RemoteStateActor {
     /// selectors run later, once for each live connection's qualified paths.
     #[instrument(skip_all)]
     pub(super) fn select_path(&mut self) {
+        let mut replaced_remotes = Vec::new();
         for state in self.connections.values_mut() {
             if let Some(conn) = state
                 .handle
                 .upgrade()
                 .filter(|conn| conn.close_reason().is_none())
             {
-                Self::refresh_live_path_bindings(&self.state.mapped_addrs, state, &conn, true);
+                for remote in Self::refresh_live_path_bindings(
+                    &self.state.mapped_addrs,
+                    state,
+                    &conn,
+                    true,
+                    false,
+                ) {
+                    if !replaced_remotes.contains(&remote) {
+                        replaced_remotes.push(remote);
+                    }
+                }
             }
+        }
+        for old_remote in replaced_remotes {
+            self.mark_remote_path_unused(&old_remote);
         }
         self.retire_unavailable_custom_paths();
         if self.state.connection_path_selector.is_some() {
@@ -3181,6 +3249,9 @@ impl State {
             %network_path,
         );
         conn_state.add_open_path(network_path.clone(), path.id(), &self.metrics);
+        if let transports::Addr::Custom(addr) = network_path.remote() {
+            self.mapped_addrs.notify_custom_path_associated(&addr);
+        }
         if !conn_state.remote_path_status.contains_key(&path.id())
             && let Some(remote_status) = path.remote_status()
         {

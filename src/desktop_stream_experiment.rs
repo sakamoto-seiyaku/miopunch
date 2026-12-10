@@ -540,6 +540,21 @@ struct MotionFence {
     inner: Mutex<MotionFenceState>,
 }
 
+#[inline]
+fn is_motion_seq_newer(seq: u32, last: u32) -> bool {
+    if last == 0 {
+        return seq != 0;
+    }
+    // Viewer pointer sequence wraps u32::MAX -> 1 (skipping 0); advance by 1
+    // across the skipped 0 slot when computing RFC-1982 half-space distance.
+    let delta = if seq < last {
+        seq.wrapping_sub(last).wrapping_sub(1)
+    } else {
+        seq.wrapping_sub(last)
+    };
+    delta > 0 && delta < (1u32 << 31)
+}
+
 impl MotionFence {
     fn new(peer_bytes: [u8; 32], session_id: u64, motion_tx: mpsc::Sender<(u16, u16)>) -> Self {
         Self {
@@ -556,11 +571,12 @@ impl MotionFence {
     }
 
     fn on_datagram(&self, peer_bytes: [u8; 32], packet: PointerDatagram) -> bool {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if state.peer_bytes != peer_bytes
             || state.session_id != packet.session_id
             || !state.input_ready
-            || packet.motion_seq <= state.last_motion_seq
+            || packet.motion_seq == 0
+            || !is_motion_seq_newer(packet.motion_seq, state.last_motion_seq)
         {
             return false;
         }
@@ -570,14 +586,14 @@ impl MotionFence {
     }
 
     fn mark_first_frame_sent(&self, epoch: u64) {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if state.current_epoch == epoch {
             state.first_frame_sent = true;
         }
     }
 
     fn mark_presented(&self, epoch: u64) -> bool {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if state.current_epoch == epoch && state.first_frame_sent {
             state.input_ready = true;
             true
@@ -587,14 +603,17 @@ impl MotionFence {
     }
 
     fn begin_reset(&self, new_epoch: u64) {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.current_epoch = new_epoch;
         state.first_frame_sent = false;
         state.input_ready = false;
     }
 
     fn is_input_ready(&self) -> bool {
-        self.inner.lock().unwrap().input_ready
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .input_ready
     }
 }
 
@@ -711,6 +730,9 @@ pub enum HostStreamItem {
         /// Display topology to publish (`HostControl::DisplaysUpdated`) right
         /// after the `MediaReset`; set when the captured display changed.
         topology: Option<DisplayTopology>,
+        /// Invoked only after `HostSession` completes `reset_media` / epoch switch,
+        /// so active monitor / capture state is never published ahead of the new media epoch.
+        on_epoch_switch: Option<Box<dyn FnOnce() + Send + Sync>>,
     },
 }
 
@@ -965,7 +987,9 @@ impl HostSession {
         sas_override: Option<Arc<dyn SasDispatcher>>,
         mut input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
-        *self.encoder.lock().unwrap() = Some((self.codec, Some(initial_ready.backend)));
+        let _session_done_guard = self.session_done.clone().drop_guard();
+        *self.encoder.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((self.codec, Some(initial_ready.backend)));
         let mut topology = std::mem::take(&mut self.topology);
         let mut pending_cursor: Option<CursorUpdate> = None;
         let first_frame_deadline = Instant::now() + OPEN_TIMEOUT;
@@ -1003,25 +1027,32 @@ impl HostSession {
             };
             break item;
         };
-        let (mut active_codec, mut active_ready, first_frame) = match first_item {
-            HostStreamItem::Frame(frame) => (self.codec, initial_ready, frame),
-            HostStreamItem::Reconfigured {
-                codec,
-                encoder_implementation,
-                width,
-                height,
-                first_frame,
-                topology: reconfigured_topology,
-            } => {
-                if let Some(next) = reconfigured_topology {
-                    topology = next;
+        let (mut active_codec, mut active_ready, first_frame, mut on_initial_epoch_switch) =
+            match first_item {
+                HostStreamItem::Frame(frame) => (self.codec, initial_ready, frame, None),
+                HostStreamItem::Reconfigured {
+                    codec,
+                    encoder_implementation,
+                    width,
+                    height,
+                    first_frame,
+                    topology: reconfigured_topology,
+                    on_epoch_switch,
+                } => {
+                    if let Some(next) = reconfigured_topology {
+                        topology = next;
+                    }
+                    let ready = wire::validate_hardware_encoder(
+                        codec,
+                        &encoder_implementation,
+                        width,
+                        height,
+                    )?;
+                    *self.encoder.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((codec, Some(ready.backend)));
+                    (codec, ready, first_frame, on_epoch_switch)
                 }
-                let ready =
-                    wire::validate_hardware_encoder(codec, &encoder_implementation, width, height)?;
-                *self.encoder.lock().unwrap() = Some((codec, Some(ready.backend)));
-                (codec, ready, first_frame)
-            }
-        };
+            };
         wire::validate_first(active_codec, &first_frame)?;
 
         let (ready_audio_state, ready_audio_epoch, ready_host_muted) =
@@ -1053,7 +1084,10 @@ impl HostSession {
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return Ok(()),
-            written = tokio::time::timeout(OPEN_TIMEOUT, raw_control_tx.write_control(&handshake)) => {
+            written = tokio::time::timeout(
+                OPEN_TIMEOUT,
+                raw_control_tx.write_control_limited(&handshake, wire::HOST_CONTROL_BYTES),
+            ) => {
                 written.map_err(|_| {
                     io::Error::new(io::ErrorKind::TimedOut, "desktop stream ready timed out")
                 })??;
@@ -1125,6 +1159,9 @@ impl HostSession {
         if self.cancel.is_cancelled() {
             initial_writer.reset(MEDIA_RESET_STOPPED);
             return Ok(());
+        }
+        if let Some(cb) = on_initial_epoch_switch.take() {
+            cb();
         }
         self.motion_fence.mark_first_frame_sent(1);
 
@@ -1573,6 +1610,7 @@ impl HostSession {
                                 height,
                                 first_frame,
                                 topology: reconfigured_topology,
+                                on_epoch_switch,
                             } => {
                                 let next_ready = match wire::validate_hardware_encoder(
                                     codec,
@@ -1588,7 +1626,7 @@ impl HostSession {
                                 }
                                 active_codec = codec;
                                 active_ready = next_ready;
-                                *encoder_status.lock().unwrap() =
+                                *encoder_status.lock().unwrap_or_else(|e| e.into_inner()) =
                                     Some((active_codec, Some(active_ready.backend)));
                                 let _ = backlog_signal.take();
                                 let new_epoch = reset_media(
@@ -1614,7 +1652,11 @@ impl HostSession {
                                 )
                                 .await
                                 {
-                                    Ok(true) => {}
+                                    Ok(true) => {
+                                        if let Some(cb) = on_epoch_switch {
+                                            cb();
+                                        }
+                                    }
                                     Ok(false) => break Ok(()),
                                     Err(error) => break Err(error),
                                 }
@@ -2770,9 +2812,9 @@ impl ViewerInput {
     /// Send live in-session streaming parameter updates over the active control
     /// stream without tearing down or re-dialing the session.
     pub async fn update_settings(&mut self, settings: StreamSettings) -> io::Result<()> {
-        self.audio_slot.set_paused(!settings.audio_enabled);
         self.viewer_audio_enabled
             .send_replace(settings.audio_enabled);
+        let _ = self.audio_slot.set_paused(!settings.audio_enabled);
         self.control_tx
             .write_control(&ViewerControl::UpdateSettings {
                 codec: Some(settings.codec),
@@ -2791,8 +2833,8 @@ impl ViewerInput {
 
     /// Toggle desktop audio mid-session without touching video encoder settings.
     pub async fn set_audio_enabled(&mut self, audio_enabled: bool) -> io::Result<()> {
-        self.audio_slot.set_paused(!audio_enabled);
         self.viewer_audio_enabled.send_replace(audio_enabled);
+        let _ = self.audio_slot.set_paused(!audio_enabled);
         self.control_tx
             .write_control(&ViewerControl::UpdateSettings {
                 codec: None,
@@ -2960,7 +3002,7 @@ pub(crate) struct SessionLease(Arc<Provider>);
 
 impl Drop for SessionLease {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap();
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active = None;
         let _ = self.0.released.send_modify(|count| *count += 1);
     }
@@ -3014,11 +3056,11 @@ impl Provider {
         &self,
         classify: impl Fn(&iroh::TransportAddr) -> Option<MemberPathKind>,
     ) -> DesktopStreamStatus {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let active_encoder = state
             .active
             .as_ref()
-            .and_then(|active| *active.encoder.lock().unwrap());
+            .and_then(|active| *active.encoder.lock().unwrap_or_else(|e| e.into_inner()));
         let active_audio = state
             .active
             .as_ref()
@@ -3055,7 +3097,11 @@ impl Provider {
     }
 
     pub(crate) fn host_ready(&self) -> bool {
-        self.state.lock().unwrap().host.is_some()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .host
+            .is_some()
     }
 
     /// Revokes the active session and waits until its host worker has released
@@ -3064,14 +3110,19 @@ impl Provider {
     pub(crate) async fn close(&self) {
         // Stop accepting viewers first so none can attach while shutdown waits
         // for the active session to release capture.
-        let stopped_host = self.state.lock().unwrap().host.take();
+        let stopped_host = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .host
+            .take();
         drop(stopped_host);
         let mut released = self.released.subscribe();
         let deadline = tokio::time::Instant::now() + CLOSE_BUDGET;
         loop {
             released.borrow_and_update();
             {
-                let state = self.state.lock().unwrap();
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 match &state.active {
                     None => return,
                     Some(active) => {
@@ -3091,12 +3142,12 @@ impl Provider {
     }
 
     pub(crate) fn persisted_enabled(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.host.is_some() || state.access.as_ref().is_some_and(persisted_master_enabled)
     }
 
     fn set_host(&self, host: Option<InstalledHost>, access: Arc<ServiceAccess>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if host.is_none()
             && let Some(active) = &state.active
         {
@@ -3107,7 +3158,7 @@ impl Provider {
     }
 
     pub(crate) fn enforce_access(&self, access: &ServiceAccess) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = &state.active
             && !permitted(access, active.peer)
             && !active.cancel.is_cancelled()
@@ -3129,13 +3180,16 @@ impl Provider {
     ) {
         let (media_tx, media_rx) = mpsc::channel(8);
         let audio_slot = Arc::new(audio_session::LatestAudioSlot::new());
-        self.viewers.lock().unwrap().insert(
-            (peer, session_id),
-            ViewerChannels {
-                media: media_tx,
-                audio: audio_slot.clone(),
-            },
-        );
+        self.viewers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (peer, session_id),
+                ViewerChannels {
+                    media: media_tx,
+                    audio: audio_slot.clone(),
+                },
+            );
         (
             Arc::new(ViewerRegistration {
                 provider: self.clone(),
@@ -3147,7 +3201,12 @@ impl Provider {
     }
 
     fn unregister_viewer(&self, key: (VerifyingKey, u64)) {
-        if let Some(channels) = self.viewers.lock().unwrap().remove(&key) {
+        if let Some(channels) = self
+            .viewers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+        {
             channels.audio.close();
         }
     }
@@ -3157,7 +3216,7 @@ impl Provider {
             return;
         };
         let fence = {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state
                 .active
                 .as_ref()
@@ -3186,7 +3245,7 @@ impl Provider {
         let sender = self
             .viewers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&(peer, header.session_id))
             .map(|channels| channels.media.clone());
         let Some(sender) = sender else {
@@ -3224,7 +3283,7 @@ impl Provider {
         let audio_slot = self
             .viewers
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&(peer, header.session_id))
             .map(|channels| channels.audio.clone());
         let Some(audio_slot) = audio_slot else {
@@ -3258,7 +3317,7 @@ impl Provider {
         let mut released = self.released.subscribe();
         loop {
             let need_wait = {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if !state
                     .access
                     .as_ref()
@@ -3355,7 +3414,7 @@ impl Provider {
                 motion_tx,
             ));
             {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(active) = state.active.as_mut() {
                     active.motion_fence = Some(motion_fence.clone());
                 }
@@ -3449,7 +3508,7 @@ impl Provider {
             }
         };
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if cancel.is_cancelled() {
                 return;
             }
@@ -3700,7 +3759,7 @@ impl NativeClient {
                 .await
                 .map_err(remote_stream_error)?;
             let response: HostHandshake = control_rx
-                .read_control()
+                .read_control_limited(wire::HOST_CONTROL_BYTES)
                 .await
                 .map_err(remote_stream_error)?;
             match response {
@@ -3737,6 +3796,7 @@ impl NativeClient {
             let demux_video_mailbox = video_control_mailbox.clone();
             let demux_audio_control = audio_control.clone();
             let demux_audio_slot = audio_slot.clone();
+            let demux_viewer_audio_enabled = viewer_audio_enabled_rx.clone();
             tokio::spawn(async move {
                 loop {
                     let incoming = tokio::select! {
@@ -3752,21 +3812,29 @@ impl NativeClient {
                             audio_epoch,
                             reason,
                         }) => {
-                            demux_audio_slot.set_min_epoch(audio_epoch);
-                            demux_audio_control.push(audio_session::AudioControlEvent::Reset {
+                            let event = audio_session::AudioControlEvent::Reset {
                                 audio_epoch,
                                 reason,
-                            });
+                            };
+                            audio_session::apply_demux_audio_control(
+                                &demux_audio_slot,
+                                event,
+                                *demux_viewer_audio_enabled.borrow(),
+                            );
+                            demux_audio_control.push(event);
                             demux_video_mailbox.note_activity();
                         }
                         Ok(HostControl::AudioState { state, host_muted }) => {
-                            if state == AudioHostState::DisabledByViewer {
-                                demux_audio_slot.set_paused(true);
-                            }
-                            demux_audio_control.push(audio_session::AudioControlEvent::State {
+                            let event = audio_session::AudioControlEvent::State {
                                 state,
                                 host_muted,
-                            });
+                            };
+                            audio_session::apply_demux_audio_control(
+                                &demux_audio_slot,
+                                event,
+                                *demux_viewer_audio_enabled.borrow(),
+                            );
+                            demux_audio_control.push(event);
                             demux_video_mailbox.note_activity();
                         }
                         Ok(HostControl::Error { issue, detail }) => {
@@ -4028,5 +4096,106 @@ mod ctrl_alt_del_tests {
             gate.try_acquire(t0 + Duration::from_millis(500)).is_some(),
             "acquire after cooldown and completion must succeed"
         );
+    }
+
+    #[test]
+    fn motion_fence_handles_u32_motion_seq_wraparound_and_epoch_reset() {
+        let peer = [7u8; 32];
+        let (tx, mut rx) = mpsc::channel(8);
+        let fence = MotionFence::new(peer, 42, tx);
+
+        // Input rejected until epoch 1 first frame is sent and presented.
+        assert!(!fence.on_datagram(
+            peer,
+            PointerDatagram {
+                session_id: 42,
+                motion_seq: 1,
+                x: 10,
+                y: 20,
+            },
+        ));
+        fence.mark_first_frame_sent(1);
+        assert!(fence.mark_presented(1));
+
+        // Sequence 0 is always invalid.
+        assert!(!fence.on_datagram(
+            peer,
+            PointerDatagram {
+                session_id: 42,
+                motion_seq: 0,
+                x: 1,
+                y: 2,
+            },
+        ));
+
+        // Wraparound u32::MAX -> 1 -> 2 must be accepted while duplicates and
+        // stale pre-wrap packets are rejected.
+        assert!(fence.on_datagram(
+            peer,
+            PointerDatagram {
+                session_id: 42,
+                motion_seq: u32::MAX - 1,
+                x: 100,
+                y: 200,
+            },
+        ));
+        assert!(fence.on_datagram(
+            peer,
+            PointerDatagram {
+                session_id: 42,
+                motion_seq: u32::MAX,
+                x: 101,
+                y: 201,
+            },
+        ));
+        assert!(fence.on_datagram(
+            peer,
+            PointerDatagram {
+                session_id: 42,
+                motion_seq: 1,
+                x: 102,
+                y: 202,
+            },
+        ));
+        assert!(!fence.on_datagram(
+            peer,
+            PointerDatagram {
+                session_id: 42,
+                motion_seq: 1,
+                x: 999,
+                y: 999,
+            },
+        ));
+        assert!(!fence.on_datagram(
+            peer,
+            PointerDatagram {
+                session_id: 42,
+                motion_seq: u32::MAX,
+                x: 999,
+                y: 999,
+            },
+        ));
+        assert!(fence.on_datagram(
+            peer,
+            PointerDatagram {
+                session_id: 42,
+                motion_seq: 2,
+                x: 103,
+                y: 203,
+            },
+        ));
+        assert_eq!(rx.try_recv().ok(), Some((100, 200)));
+        assert_eq!(rx.try_recv().ok(), Some((101, 201)));
+        assert_eq!(rx.try_recv().ok(), Some((102, 202)));
+        assert_eq!(rx.try_recv().ok(), Some((103, 203)));
+
+        // Epoch reset closes the input fence until epoch 2 is sent and presented.
+        fence.begin_reset(2);
+        assert!(!fence.is_input_ready());
+        assert!(!fence.mark_presented(1));
+        assert!(!fence.mark_presented(2));
+        fence.mark_first_frame_sent(2);
+        assert!(fence.mark_presented(2));
+        assert!(fence.is_input_ready());
     }
 }

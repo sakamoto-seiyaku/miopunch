@@ -148,7 +148,11 @@ impl LatestAudioSlot {
                         .min_accept_epoch
                         .max(guard.last_admitted_epoch.saturating_add(1));
                 }
-                guard.pending.take()
+                let taken = guard.pending.take();
+                if taken.is_some() {
+                    guard.rejected_at_admission = guard.rejected_at_admission.saturating_add(1);
+                }
+                taken
             } else {
                 None
             }
@@ -172,6 +176,7 @@ impl LatestAudioSlot {
                 .as_ref()
                 .is_some_and(|cur| cur.header.audio_epoch < guard.min_accept_epoch)
             {
+                guard.rejected_at_admission = guard.rejected_at_admission.saturating_add(1);
                 guard.pending.take()
             } else {
                 None
@@ -290,6 +295,41 @@ pub(super) enum AudioControlEvent {
         state: AudioHostState,
         host_muted: bool,
     },
+}
+
+/// Applies host audio control updates to `LatestAudioSlot` in the session control
+/// demultiplexer, strictly gated by the viewer's current local `audio_enabled`
+/// intent so a delayed `DisabledByViewer` cannot pause an already re-enabled
+/// viewer and `ViewerResumed` / active states unpause the admission slot promptly.
+pub(super) fn apply_demux_audio_control(
+    slot: &LatestAudioSlot,
+    event: AudioControlEvent,
+    viewer_enabled: bool,
+) {
+    match event {
+        AudioControlEvent::Reset {
+            audio_epoch,
+            reason,
+        } => {
+            let _ = slot.set_min_epoch(audio_epoch);
+            if reason == AudioResetReason::ViewerResumed && viewer_enabled {
+                let _ = slot.set_paused(false);
+            }
+        }
+        AudioControlEvent::State { state, .. } => match state {
+            AudioHostState::DisabledByViewer => {
+                if !viewer_enabled {
+                    let _ = slot.set_paused(true);
+                }
+            }
+            AudioHostState::ProcessLoopback | AudioHostState::EndpointLoopbackNoMute => {
+                if viewer_enabled {
+                    let _ = slot.set_paused(false);
+                }
+            }
+            AudioHostState::Unavailable => {}
+        },
+    }
 }
 
 /// Keep the latest reset and the latest transition of each state class in
@@ -704,7 +744,7 @@ impl AudioSenderWorker {
                 changed = self.ready_rx.changed(), if !self.ready => {
                     match changed {
                         Ok(()) => {
-                            if *self.ready_rx.borrow() {
+                            if *self.ready_rx.borrow_and_update() {
                                 self.ready = true;
                                 self.flush_ready_waiters(true);
                                 let _ = self.sync_settings().await;
@@ -873,20 +913,27 @@ impl AudioSenderWorker {
             let _ = self.queue.drain_with(AudioSendOutcome::Paused);
         }
         if !self.ready {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = self.cancel.cancelled() => return Ok(()),
-                    changed = self.ready_rx.changed() => match changed {
-                        Ok(()) => {
-                            if *self.ready_rx.borrow() {
-                                self.ready = true;
-                                self.flush_ready_waiters(true);
-                                break;
+            if *self.ready_rx.borrow_and_update() {
+                self.ready = true;
+                self.flush_ready_waiters(true);
+                let _ = self.sync_settings().await?;
+            } else {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel.cancelled() => return Ok(()),
+                        changed = self.ready_rx.changed() => match changed {
+                            Ok(()) => {
+                                if *self.ready_rx.borrow_and_update() {
+                                    self.ready = true;
+                                    self.flush_ready_waiters(true);
+                                    let _ = self.sync_settings().await?;
+                                    break;
+                                }
                             }
-                        }
-                        Err(_) => return Ok(()),
-                    },
+                            Err(_) => return Ok(()),
+                        },
+                    }
                 }
             }
         }
@@ -1527,8 +1574,8 @@ impl AudioStreamReceiver {
             self.audio_slot
                 .state
                 .lock()
-                .map(|g| g.rejected_at_admission)
-                .unwrap_or(0),
+                .unwrap_or_else(|e| e.into_inner())
+                .rejected_at_admission,
         )
     }
 
@@ -1552,8 +1599,10 @@ impl AudioStreamReceiver {
         if next_min > self.min_accept_epoch {
             self.min_accept_epoch = next_min;
         }
-        let discarded = self.audio_slot.discard_below(self.min_accept_epoch);
-        self.stale_streams_rejected = self.stale_streams_rejected.saturating_add(discarded);
+        let _ = self.audio_slot.discard_below(self.min_accept_epoch);
+        self.stale_streams_rejected = self
+            .stale_streams_rejected
+            .saturating_add(self.audio_slot.take_admission_rejections());
     }
 
     /// Reads the next audio event (validated frame, independent `AudioReset`, or
@@ -1598,16 +1647,15 @@ impl AudioStreamReceiver {
                                 }
                                 self.active_epoch = audio_epoch;
                                 self.min_accept_epoch = self.min_accept_epoch.max(audio_epoch);
-                                let discarded = self.audio_slot.discard_below(self.min_accept_epoch);
+                                let _ = self.audio_slot.discard_below(self.min_accept_epoch);
                                 self.stale_streams_rejected = self
                                     .stale_streams_rejected
-                                    .saturating_add(discarded)
                                     .saturating_add(self.audio_slot.take_admission_rejections());
                                 if reason == AudioResetReason::ViewerResumed
                                     && *self.viewer_enabled_rx.borrow()
                                 {
                                     self.paused = false;
-                                    self.audio_slot.set_paused(false);
+                                    let _ = self.audio_slot.set_paused(false);
                                 }
                                 self.resets = self.resets.saturating_add(1);
                                 if audio_epoch > self.emitted_reset_epoch {
@@ -1622,20 +1670,23 @@ impl AudioStreamReceiver {
                         AudioControlEvent::State { state, host_muted } => {
                             self.host_state = state;
                             self.host_muted = host_muted;
+                            let viewer_enabled = *self.viewer_enabled_rx.borrow();
                             match state {
                                 AudioHostState::DisabledByViewer => {
-                                    self.paused = true;
-                                    self.audio_slot.set_paused(true);
-                                    self.retire_current_epoch(AUDIO_RESET_DISABLED);
+                                    if !viewer_enabled {
+                                        self.paused = true;
+                                        let _ = self.audio_slot.set_paused(true);
+                                        self.retire_current_epoch(AUDIO_RESET_DISABLED);
+                                    }
                                 }
                                 AudioHostState::Unavailable => {
                                     self.retire_current_epoch(AUDIO_RESET_DEVICE_CHANGED);
                                 }
                                 AudioHostState::ProcessLoopback
                                 | AudioHostState::EndpointLoopbackNoMute => {
-                                    if *self.viewer_enabled_rx.borrow() {
+                                    if viewer_enabled {
                                         self.paused = false;
-                                        self.audio_slot.set_paused(false);
+                                        let _ = self.audio_slot.set_paused(false);
                                     }
                                 }
                             }
@@ -1724,11 +1775,62 @@ impl Drop for AudioStreamReceiver {
     }
 }
 
+#[derive(Default)]
+struct AudioSeqUnwrapper {
+    epoch: u64,
+    last_wire_seq: Option<u32>,
+    last_unwrapped: u64,
+}
+
+impl AudioSeqUnwrapper {
+    fn reset_epoch(&mut self, epoch: u64) {
+        if epoch > self.epoch {
+            self.epoch = epoch;
+            self.last_wire_seq = None;
+            self.last_unwrapped = 0;
+        }
+    }
+
+    fn unwrap(&mut self, epoch: u64, wire_seq: u32) -> u64 {
+        if epoch < self.epoch {
+            return u64::from(wire_seq);
+        }
+        if epoch > self.epoch {
+            self.epoch = epoch;
+            self.last_wire_seq = Some(wire_seq);
+            self.last_unwrapped = u64::from(wire_seq);
+            return self.last_unwrapped;
+        }
+        match self.last_wire_seq {
+            None => {
+                self.last_wire_seq = Some(wire_seq);
+                self.last_unwrapped = u64::from(wire_seq);
+                self.last_unwrapped
+            }
+            Some(last) => {
+                let delta = wire_seq.wrapping_sub(last) as i32;
+                if delta > 0 {
+                    let next = self.last_unwrapped.wrapping_add(delta as u64);
+                    self.last_wire_seq = Some(wire_seq);
+                    self.last_unwrapped = next;
+                    next
+                } else if delta == 0 {
+                    self.last_unwrapped
+                } else {
+                    let back = (delta as i64).unsigned_abs();
+                    self.last_unwrapped.wrapping_sub(back)
+                }
+            }
+        }
+    }
+}
+
 /// Rolling 1-second audio bitrate tracker + bridge feeding [`ViewerAudioEvent`]s
 /// into [`AdaptiveJitterBuffer`] and [`PlaybackStatus`].
 #[derive(Default)]
 pub struct AudioTelemetryBridge {
     received_bytes: VecDeque<(Instant, usize)>,
+    seq_unwrapper: AudioSeqUnwrapper,
 }
 
 impl AudioTelemetryBridge {
@@ -1769,6 +1871,7 @@ impl AudioTelemetryBridge {
     ) {
         match event {
             ViewerAudioEvent::EpochReset { audio_epoch, .. } => {
+                self.seq_unwrapper.reset_epoch(*audio_epoch);
                 jitter.begin_epoch(*audio_epoch);
                 if let Some(status) = status {
                     status.record_audio_reset();
@@ -1789,18 +1892,20 @@ impl AudioTelemetryBridge {
             ViewerAudioEvent::Frame { audio_epoch, frame } => {
                 let now = Instant::now();
                 if frame.is_silence_heartbeat() {
+                    let unwrapped_seq = self.seq_unwrapper.unwrap(*audio_epoch, frame.seq);
                     jitter.push_silent_heartbeat_in_epoch(
                         *audio_epoch,
-                        u64::from(frame.seq),
+                        unwrapped_seq,
                         AUDIO_FRAME_SAMPLES_PER_CH,
                         arrival_us,
                     );
                 } else {
                     self.record_payload_bytes_at(now, frame.payload.len());
                     if let Some(pcm) = decode_opus(&frame.payload) {
+                        let unwrapped_seq = self.seq_unwrapper.unwrap(*audio_epoch, frame.seq);
                         jitter.push_audio_in_epoch(
                             *audio_epoch,
-                            u64::from(frame.seq),
+                            unwrapped_seq,
                             &pcm,
                             arrival_us,
                         );
@@ -1931,6 +2036,123 @@ mod tests {
         assert_eq!(bridge.received_bytes.len(), 50);
         let final_at = start + Duration::from_millis(499 * 20);
         assert_eq!(bridge.bitrate_kbps(final_at), 128);
+    }
+
+    #[test]
+    fn demux_audio_control_respects_viewer_enable_intent_and_unpauses_on_resume() {
+        let slot = LatestAudioSlot::new();
+        assert!(!slot.state.lock().unwrap().paused);
+
+        // 1. Delayed DisabledByViewer arriving AFTER viewer already re-enabled
+        //    audio must NOT re-pause the admission slot.
+        apply_demux_audio_control(
+            &slot,
+            AudioControlEvent::State {
+                state: AudioHostState::DisabledByViewer,
+                host_muted: false,
+            },
+            true,
+        );
+        assert!(!slot.state.lock().unwrap().paused);
+
+        // 2. DisabledByViewer while viewer actually has audio disabled DOES pause.
+        apply_demux_audio_control(
+            &slot,
+            AudioControlEvent::State {
+                state: AudioHostState::DisabledByViewer,
+                host_muted: false,
+            },
+            false,
+        );
+        assert!(slot.state.lock().unwrap().paused);
+
+        // 3. Delayed ProcessLoopback while viewer has audio disabled must NOT unpause.
+        apply_demux_audio_control(
+            &slot,
+            AudioControlEvent::State {
+                state: AudioHostState::ProcessLoopback,
+                host_muted: true,
+            },
+            false,
+        );
+        assert!(slot.state.lock().unwrap().paused);
+
+        // 4. AudioReset(ViewerResumed) when viewer has audio enabled updates min_epoch
+        //    and unpauses the admission slot immediately (even before receiver polls).
+        apply_demux_audio_control(
+            &slot,
+            AudioControlEvent::Reset {
+                audio_epoch: 5,
+                reason: AudioResetReason::ViewerResumed,
+            },
+            true,
+        );
+        {
+            let guard = slot.state.lock().unwrap();
+            assert!(!guard.paused);
+            assert_eq!(guard.min_accept_epoch, 5);
+        }
+
+        // 5. Re-pause then verify active AudioState also unpauses when viewer enabled.
+        let _ = slot.set_paused(true);
+        assert!(slot.state.lock().unwrap().paused);
+        apply_demux_audio_control(
+            &slot,
+            AudioControlEvent::State {
+                state: AudioHostState::EndpointLoopbackNoMute,
+                host_muted: false,
+            },
+            true,
+        );
+        assert!(!slot.state.lock().unwrap().paused);
+    }
+
+    #[test]
+    fn audio_telemetry_bridge_unwraps_u32_wire_seq_across_wraparound() {
+        let mut bridge = AudioTelemetryBridge::new();
+        let mut jitter = AdaptiveJitterBuffer::new();
+        let pcm = vec![0.25f32; AUDIO_FRAME_SAMPLES_PER_CH * 2];
+
+        for (step, seq) in [u32::MAX - 1, u32::MAX, 0, 1].into_iter().enumerate() {
+            let ev = ViewerAudioEvent::Frame {
+                audio_epoch: 1,
+                frame: AudioFrame::opus(seq, step as u64 * 20_000, vec![0xAA; 80]),
+            };
+            bridge.ingest_event(&ev, &mut jitter, step as u64 * 20_000, None, |_| {
+                Some(pcm.clone())
+            });
+        }
+        assert_eq!(jitter.stats().dropped_stale_seq_count, 0);
+        assert_eq!(jitter.buffered_samples_per_ch(), 4 * AUDIO_FRAME_SAMPLES_PER_CH);
+
+        // Stale pre-wrap seq (u32::MAX) after wrapping to 1 must still be rejected.
+        let stale = ViewerAudioEvent::Frame {
+            audio_epoch: 1,
+            frame: AudioFrame::opus(u32::MAX, 100_000, vec![0xBB; 80]),
+        };
+        bridge.ingest_event(&stale, &mut jitter, 100_000, None, |_| Some(pcm.clone()));
+        assert_eq!(jitter.stats().dropped_stale_seq_count, 1);
+
+        // EpochReset restarts sequence tracking cleanly for epoch 2.
+        bridge.ingest_event(
+            &ViewerAudioEvent::EpochReset {
+                audio_epoch: 2,
+                reason: Some(AudioResetReason::SendBacklog),
+            },
+            &mut jitter,
+            120_000,
+            None,
+            |_| None,
+        );
+        let epoch2_frame = ViewerAudioEvent::Frame {
+            audio_epoch: 2,
+            frame: AudioFrame::opus(0, 140_000, vec![0xCC; 80]),
+        };
+        bridge.ingest_event(&epoch2_frame, &mut jitter, 140_000, None, |_| {
+            Some(pcm.clone())
+        });
+        assert_eq!(jitter.stats().dropped_stale_seq_count, 1);
+        assert_eq!(jitter.buffered_samples_per_ch(), AUDIO_FRAME_SAMPLES_PER_CH);
     }
 }
 

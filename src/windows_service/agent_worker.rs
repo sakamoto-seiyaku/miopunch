@@ -35,6 +35,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::{
     desktop_input::{Input, Point, Rect},
@@ -455,6 +456,10 @@ fn enqueue_desktop_p0(q: &mut DesktopOpsQueueState, mut op: DesktopP0Op) -> bool
     true
 }
 
+fn held_input_eq(a: &HeldInput, b: &HeldInput) -> bool {
+    a.dragging == b.dragging && a.keys == b.keys && a.buttons == b.buttons
+}
+
 /// Off-runtime single-worker dispatcher for all potentially blocking
 /// `AgentBackend` desktop-input & snapshot calls (Win32 `SendInput`,
 /// `GetCursorPos`, `EnumDisplayMonitors`, `OpenInputDesktop`), keeping the
@@ -462,6 +467,7 @@ fn enqueue_desktop_p0(q: &mut DesktopOpsQueueState, mut op: DesktopP0Op) -> bool
 /// priority and generation fencing.
 struct DesktopOpsWorker {
     state: Arc<(Mutex<DesktopOpsQueueState>, Condvar)>,
+    events: AgentDesktopEvents,
     focus_generation: Arc<AtomicU64>,
     cancel: CancellationToken,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -485,10 +491,27 @@ impl DesktopOpsWorker {
         ));
         let worker_state = Arc::clone(&state);
         let worker_focus_gen = Arc::clone(&focus_generation);
+        let worker_events = events.clone();
         let thread = std::thread::Builder::new()
             .name("miocube-agent-desktop-ops".to_owned())
             .spawn(move || {
                 let mut last_snapshot: Option<AgentDesktopSnapshot> = None;
+                let mut last_held: Option<HeldInput> = None;
+                let sync_held_if_changed =
+                    |backend: &B,
+                     events: &AgentDesktopEvents,
+                     last_held: &mut Option<HeldInput>,
+                     force: bool| {
+                        let held = backend.held_input();
+                        if force
+                            || last_held
+                                .as_ref()
+                                .is_none_or(|prev| !held_input_eq(prev, &held))
+                        {
+                            events.send_held_state(&held);
+                            *last_held = Some(held);
+                        }
+                    };
                 loop {
                     enum NextOp {
                         P0(DesktopP0Op),
@@ -519,34 +542,36 @@ impl DesktopOpsWorker {
                     match next {
                         NextOp::P0(DesktopP0Op::SetCapture(enabled)) => {
                             backend.set_capture(enabled);
+                            sync_held_if_changed(&backend, &worker_events, &mut last_held, false);
                         }
                         NextOp::P0(DesktopP0Op::Route {
                             generation,
                             dragging,
                         }) => {
-                            if !backend.route(generation, dragging, events.clone()) {
-                                events.send_focus_ended(generation, DesktopInputEndReason::Closed);
+                            if !backend.route(generation, dragging, worker_events.clone()) {
+                                worker_events
+                                    .send_focus_ended(generation, DesktopInputEndReason::Closed);
                             }
+                            sync_held_if_changed(&backend, &worker_events, &mut last_held, false);
                         }
                         NextOp::P0(DesktopP0Op::ReceiveRoute { generation }) => {
-                            if !backend.receive_route(generation, events.clone()) {
-                                events.send_focus_ended(generation, DesktopInputEndReason::Closed);
+                            if !backend.receive_route(generation, worker_events.clone()) {
+                                worker_events
+                                    .send_focus_ended(generation, DesktopInputEndReason::Closed);
                             }
+                            sync_held_if_changed(&backend, &worker_events, &mut last_held, false);
                         }
                         NextOp::P0(DesktopP0Op::ResumeLocal { generation }) => {
                             backend.resume_local(generation);
-                            let held = backend.held_input();
-                            events.send_held_state(&held);
+                            sync_held_if_changed(&backend, &worker_events, &mut last_held, true);
                         }
                         NextOp::P0(DesktopP0Op::Release { input }) => {
                             backend.release(input);
-                            let held = backend.held_input();
-                            events.send_held_state(&held);
+                            sync_held_if_changed(&backend, &worker_events, &mut last_held, true);
                         }
                         NextOp::P0(DesktopP0Op::ReleaseAll) => {
                             backend.release_all_inputs();
-                            let held = backend.held_input();
-                            events.send_held_state(&held);
+                            sync_held_if_changed(&backend, &worker_events, &mut last_held, true);
                         }
                         NextOp::P0(DesktopP0Op::ReleaseAllAndStop) => {
                             backend.release_all_inputs();
@@ -561,7 +586,7 @@ impl DesktopOpsWorker {
                                 continue;
                             }
                             if let Ok(actual) = backend.place(point) {
-                                events.send_cursor_echo(motion_seq, actual);
+                                worker_events.send_cursor_echo(motion_seq, actual);
                             }
                         }
                         NextOp::P1(DesktopP1Op::Inject {
@@ -572,16 +597,26 @@ impl DesktopOpsWorker {
                             if op_gen < worker_focus_gen.load(Ordering::Acquire) {
                                 continue;
                             }
+                            let discrete = matches!(input, Input::Key { .. } | Input::Button { .. });
                             if let Ok(Some(cursor)) = backend.inject(input) {
-                                events.send_cursor_echo(motion_seq, cursor);
+                                worker_events.send_cursor_echo(motion_seq, cursor);
+                            }
+                            if discrete {
+                                sync_held_if_changed(
+                                    &backend,
+                                    &worker_events,
+                                    &mut last_held,
+                                    false,
+                                );
                             }
                         }
                         NextOp::Snapshot => {
                             let current = backend.snapshot();
                             if last_snapshot.as_ref() != Some(&current) {
-                                events.send_snapshot(&current);
+                                worker_events.send_snapshot(&current);
                                 last_snapshot = Some(current);
                             }
+                            sync_held_if_changed(&backend, &worker_events, &mut last_held, false);
                         }
                         NextOp::Exit => {
                             backend.release_all_inputs();
@@ -592,6 +627,7 @@ impl DesktopOpsWorker {
             })?;
         Ok(Self {
             state,
+            events,
             focus_generation,
             cancel,
             thread: Some(thread),
@@ -605,7 +641,9 @@ impl DesktopOpsWorker {
             return;
         }
         if !enqueue_desktop_p0(&mut q, op) {
-            self.focus_generation.fetch_add(1, Ordering::AcqRel);
+            let fenced_gen = self.focus_generation.fetch_add(1, Ordering::AcqRel);
+            self.events
+                .send_focus_ended(fenced_gen, DesktopInputEndReason::InputQueueFull);
             self.cancel.cancel();
         }
         cvar.notify_one();
@@ -618,9 +656,12 @@ impl DesktopOpsWorker {
             return;
         }
         if q.p1.len() >= MAX_QUEUED_DESKTOP_P1_OPS {
-            // Fence stale events and schedule a full release in reserved capacity.
-            self.focus_generation.fetch_add(1, Ordering::AcqRel);
+            // Fence stale events, notify Service so active focus routes and
+            // generation counters stay synchronized, and schedule a full release.
+            let fenced_gen = self.focus_generation.fetch_add(1, Ordering::AcqRel);
             q.p1.clear();
+            self.events
+                .send_focus_ended(fenced_gen, DesktopInputEndReason::InputQueueFull);
             if !enqueue_desktop_p0(&mut q, DesktopP0Op::ReleaseAll) {
                 self.cancel.cancel();
             }
@@ -996,6 +1037,7 @@ where
                                 stream_id,
                                 input_generation,
                             } => {
+                                let mut failed_stream: Option<String> = None;
                                 if let Some(active) = active_stream
                                     .as_mut()
                                     .filter(|s| s.stream_id == stream_id)
@@ -1005,9 +1047,21 @@ where
                                     if let Some(handle) = active.handle.as_mut()
                                         && let Err(err) = handle.release_inputs()
                                     {
-                                        loop_result = Err(err);
-                                        break;
+                                        failed_stream =
+                                            Some(format!("stream input release failed: {err}"));
                                     }
+                                }
+                                if let Some(reason) = failed_stream
+                                    && let Some(active) = active_stream.take()
+                                {
+                                    let failed_id = active.stream_id;
+                                    warn!(
+                                        stream_id = failed_id,
+                                        %reason,
+                                        "stopping stream after input release failure without tearing down Agent IPC"
+                                    );
+                                    active.stop(&egress_tx).await;
+                                    let _ = events.send_stream_failed(failed_id, reason);
                                 }
                             }
                             ControlMessage::DesktopInputCapture { enabled } => {
@@ -1067,6 +1121,7 @@ where
                                     input_generation,
                                     event,
                                 }) => {
+                                    let mut failed_stream: Option<String> = None;
                                     if let Some(active) = active_stream
                                         .as_mut()
                                         .filter(|s| s.stream_id == stream_id)
@@ -1077,11 +1132,36 @@ where
                                             continue;
                                         }
                                         if let Some(handle) = active.handle.as_mut()
-                                            && let Err(err) = handle.apply_viewer_event(event.into_viewer_event())
+                                            && let Err(err) =
+                                                handle.apply_viewer_event(event.into_viewer_event())
                                         {
-                                            loop_result = Err(err);
-                                            break;
+                                            if err.kind() == io::ErrorKind::WouldBlock {
+                                                // StreamInputQueue already fenced, dropped stale
+                                                // backlog, and triggered release_pending; isolate
+                                                // to the stream without tearing down Agent IPC.
+                                                warn!(
+                                                    stream_id,
+                                                    %err,
+                                                    "stream input queue saturated; released held inputs and dropped burst"
+                                                );
+                                            } else {
+                                                failed_stream = Some(format!(
+                                                    "stream input apply failed: {err}"
+                                                ));
+                                            }
                                         }
+                                    }
+                                    if let Some(reason) = failed_stream
+                                        && let Some(active) = active_stream.take()
+                                    {
+                                        let failed_id = active.stream_id;
+                                        warn!(
+                                            stream_id = failed_id,
+                                            %reason,
+                                            "stopping stream after input error without tearing down Agent IPC"
+                                        );
+                                        active.stop(&egress_tx).await;
+                                        let _ = events.send_stream_failed(failed_id, reason);
                                     }
                                 }
                                 Ok(AgentInputPacket::DesktopInject {
@@ -1099,7 +1179,21 @@ where
                                         });
                                     }
                                 }
-                                Ok(_) | Err(_) => {}
+                                Ok(AgentInputPacket::DesktopRelease {
+                                    focus_generation,
+                                    input,
+                                }) => {
+                                    desktop_focus_generation
+                                        .fetch_max(focus_generation, Ordering::AcqRel);
+                                    desktop_ops.push_p0(DesktopP0Op::Release { input });
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    warn!(
+                                        %err,
+                                        "dropping malformed binary DesktopInputEvent packet from Service"
+                                    );
+                                }
                             }
                         }
                     }
@@ -1282,7 +1376,7 @@ mod windows_backend {
         capture_queue: Arc<CaptureQueue>,
         input: Arc<WindowsInput>,
         route_cancel: std::sync::Mutex<Option<CancellationToken>>,
-        injected_held: std::sync::Mutex<HeldInput>,
+        injected_held: Arc<std::sync::Mutex<HeldInput>>,
     }
 
     impl WindowsAgentBackend {
@@ -1305,7 +1399,7 @@ mod windows_backend {
                 capture_queue,
                 input,
                 route_cancel: std::sync::Mutex::new(None),
-                injected_held: std::sync::Mutex::new(HeldInput::default()),
+                injected_held: Arc::new(std::sync::Mutex::new(HeldInput::default())),
             })
         }
 
@@ -1612,9 +1706,10 @@ mod windows_backend {
                                         height,
                                         first_frame,
                                         topology,
+                                        on_epoch_switch,
                                     }) => {
                                         reconfigure_epoch = reconfigure_epoch.saturating_add(1);
-                                        let _ = forward_events.send_stream_reconfigured(
+                                        if !forward_events.send_stream_reconfigured(
                                             stream_id,
                                             reconfigure_epoch,
                                             codec,
@@ -1622,13 +1717,18 @@ mod windows_backend {
                                             width,
                                             height,
                                             topology,
-                                        );
+                                        ) {
+                                            break;
+                                        }
                                         let _ = forward_events.send_video_frame(
                                             stream_id,
                                             &first_frame,
                                             true,
                                             reconfigure_epoch,
                                         );
+                                        if let Some(on_epoch_switch) = on_epoch_switch {
+                                            on_epoch_switch();
+                                        }
                                     }
                                     Err(err) => {
                                         let _ = forward_events
@@ -1802,6 +1902,7 @@ mod windows_backend {
             let (_, hook_held) = self.input.held_input();
             merged.keys.extend(hook_held.keys);
             merged.buttons.extend(hook_held.buttons);
+            merged.dragging |= hook_held.dragging;
             merged
         }
 
@@ -1811,7 +1912,30 @@ mod windows_backend {
             cancel: CancellationToken,
         ) {
             let queue = Arc::clone(&self.capture_queue);
+            let input = Arc::clone(&self.input);
+            let injected_held = Arc::clone(&self.injected_held);
             tokio::spawn(async move {
+                let mut last_held: Option<HeldInput> = None;
+                let sync_held = |events: &AgentDesktopEvents,
+                                 input: &WindowsInput,
+                                 injected_held: &std::sync::Mutex<HeldInput>,
+                                 last_held: &mut Option<HeldInput>| {
+                    let mut merged = injected_held
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let (_, hook_held) = input.held_input();
+                    merged.keys.extend(hook_held.keys);
+                    merged.buttons.extend(hook_held.buttons);
+                    merged.dragging |= hook_held.dragging;
+                    if last_held
+                        .as_ref()
+                        .is_none_or(|prev| !super::held_input_eq(prev, &merged))
+                    {
+                        let _ = events.send_held_state(&merged);
+                        *last_held = Some(merged);
+                    }
+                };
                 loop {
                     tokio::select! {
                         biased;
@@ -1823,15 +1947,17 @@ mod windows_backend {
                                     delta,
                                     left_held,
                                 } => {
+                                    sync_held(&events, &input, &injected_held, &mut last_held);
                                     if !events.send_captured_motion(cursor, delta, left_held) {
                                         cancel.cancel();
                                         break;
                                     }
                                 }
                                 Capture::Event {
-                                    generation, input, ..
+                                    generation, input: captured_input, ..
                                 } => {
-                                    if !events.send_captured_event(generation, input) {
+                                    sync_held(&events, &input, &injected_held, &mut last_held);
+                                    if !events.send_captured_event(generation, captured_input) {
                                         cancel.cancel();
                                         break;
                                     }
@@ -2000,5 +2126,53 @@ mod desktop_queue_tests {
         ));
         assert!(q.closed);
         assert!(matches!(q.p0.front(), Some(DesktopP0Op::ReleaseAllAndStop)));
+    }
+
+    #[tokio::test]
+    async fn desktop_ops_worker_p1_overflow_notifies_service_focus_ended() {
+        let (egress_tx, mut egress_rx) = priority_egress_channel();
+        let events = AgentDesktopEvents::new(egress_tx);
+        let state = Arc::new((Mutex::new(queue()), Condvar::new()));
+        let focus_generation = Arc::new(AtomicU64::new(10));
+        let worker = DesktopOpsWorker {
+            state: Arc::clone(&state),
+            events,
+            focus_generation: Arc::clone(&focus_generation),
+            cancel: CancellationToken::new(),
+            thread: None,
+        };
+
+        for seq in 0..MAX_QUEUED_DESKTOP_P1_OPS {
+            worker.push_p1(DesktopP1Op::Place {
+                focus_generation: 10,
+                point: Point::new(seq as i32, 0),
+                motion_seq: seq as u64,
+            });
+        }
+        assert_eq!(focus_generation.load(Ordering::Acquire), 10);
+
+        // One more P1 op triggers overflow: fence generation, clear P1,
+        // schedule ReleaseAll, and notify Service via DesktopInputFocusEnded.
+        worker.push_p1(DesktopP1Op::Place {
+            focus_generation: 10,
+            point: Point::new(999, 999),
+            motion_seq: 999,
+        });
+
+        assert_eq!(focus_generation.load(Ordering::Acquire), 11);
+        {
+            let q = state.0.lock().unwrap();
+            assert!(q.p1.is_empty());
+            assert!(matches!(q.p0.back(), Some(DesktopP0Op::ReleaseAll)));
+        }
+
+        let frame = egress_rx.recv().await.expect("DesktopInputFocusEnded frame");
+        assert!(matches!(
+            frame,
+            IpcFrame::Control(ControlMessage::DesktopInputFocusEnded {
+                generation: 10,
+                reason: DesktopInputEndReason::InputQueueFull,
+            })
+        ));
     }
 }

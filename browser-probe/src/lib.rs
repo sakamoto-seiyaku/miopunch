@@ -25,8 +25,11 @@ pub use miocube_core::service_protocol;
 use miocube_core::admission_request_wire;
 use miocube_core::admission_history_wire;
 use miocube_core::device_name;
+#[cfg(feature = "probe-demo")]
 use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};
+#[cfg(feature = "probe-demo")]
 use iroh_base::{PublicKey, RelayUrl, SecretKey};
+#[cfg(feature = "probe-demo")]
 use p2panda_core::SigningKey;
 use wasm_bindgen::prelude::*;
 
@@ -58,13 +61,16 @@ pub(crate) use miocube_core::session_maintenance;
 pub use mqtt::BrowserMqttDatagram;
 pub use network::{BrowserMemberAcceptAttempt, BrowserMemberConnection, BrowserNetwork};
 
-const KEY_NAME: &str = "miopunch-browser-probe-node-key";
-const ALPN: &[u8] = b"miopunch/browser-probe/1";
-
 fn error(value: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&value.to_string())
 }
 
+#[cfg(feature = "probe-demo")]
+const KEY_NAME: &str = "miopunch-browser-probe-node-key";
+#[cfg(feature = "probe-demo")]
+const ALPN: &[u8] = b"miopunch/browser-probe/1";
+
+#[cfg(feature = "probe-demo")]
 fn browser_key() -> Result<SecretKey, JsValue> {
     let storage = web_sys::window()
         .ok_or_else(|| error("missing browser window"))?
@@ -83,12 +89,14 @@ fn browser_key() -> Result<SecretKey, JsValue> {
     Ok(key)
 }
 
+#[cfg(feature = "probe-demo")]
 #[wasm_bindgen]
 pub struct BrowserNode {
     endpoint: Endpoint,
     relay_url: RelayUrl,
 }
 
+#[cfg(feature = "probe-demo")]
 #[wasm_bindgen]
 impl BrowserNode {
     pub async fn start(relay_url: String) -> Result<BrowserNode, JsValue> {

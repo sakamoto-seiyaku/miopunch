@@ -151,6 +151,7 @@ pub struct Snapshot {
     pub code: String,
     pub message: String,
     pub(crate) last_error: Option<DiagnosticError>,
+    pub(crate) service_last_error: Option<DiagnosticError>,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     pub(crate) files: crate::shares::Snapshot,
     #[cfg(windows)]

@@ -191,11 +191,11 @@ where
         authority_graphs: &mut AuthorityGraphs<ID, OP>,
     ) -> GroupCrdtInnerState<ID, OP, M, C> {
         // All operations which should be filtered out due to concurrent actions.
-        let mut filter = HashSet::new();
+        let mut filter: HashSet<OP> = HashSet::new();
 
         // All operations containing a removal/demote or add/promote which are part of a mutual
         // remove cycle.
-        let mut mutual_removes = HashSet::new();
+        let mut mutual_removes: HashSet<OP> = HashSet::new();
 
         // Iterate of all operations in the bubble.
         for operation_id in bubble {
@@ -231,8 +231,8 @@ where
             filter.extend(concurrent.iter());
         }
 
-        y.ignore = filter;
-        y.mutual_removes = mutual_removes;
+        y.ignore.extend(filter);
+        y.mutual_removes.extend(mutual_removes);
         y
     }
 
@@ -940,9 +940,13 @@ mod tests {
         // 6: Dave removes alice concurrently
         let op7 = remove_member(DAVE, 7, G0, GroupMember::Individual(ALICE), vec![op4.id()]);
 
+        let op2_id = op2.id();
+        let op5_id = op5.id();
         let expected_members = vec![(DAVE, Access::manage()), (EVE, Access::read())];
         let y_i = sync(y, &[op0, op1, op2, op3, op4, op5, op6, op7]);
         assert_members(&y_i, G0, &expected_members);
+        assert!(y_i.inner.ignore.contains(&op2_id));
+        assert!(y_i.inner.ignore.contains(&op5_id));
     }
 
     #[test]
@@ -1051,5 +1055,94 @@ mod tests {
         ];
         let y_i = sync(y, &[op0, op1, op2, op3]);
         assert_members(&y_i, G1, &expected);
+    }
+
+    #[test]
+    fn multiple_bubbles_preserve_prior_ignore_and_mutual_removes() {
+        let y = TestGroupState::new();
+
+        // 0: Alice creates group with Alice, Bob, Claire (manage)
+        let op0 = create_group(
+            ALICE,
+            0,
+            G1,
+            vec![
+                (GroupMember::Individual(ALICE), Access::manage()),
+                (GroupMember::Individual(BOB), Access::manage()),
+                (GroupMember::Individual(CLAIRE), Access::manage()),
+            ],
+            vec![],
+        );
+
+        // Bubble 1: Alice and Bob mutually remove each other; Claire remains.
+        let op1 = remove_member(ALICE, 1, G1, GroupMember::Individual(BOB), vec![op0.id()]);
+        let op2 = remove_member(BOB, 2, G1, GroupMember::Individual(ALICE), vec![op0.id()]);
+
+        // Merge Bubble 1 and add Dave + Eve as managers.
+        let op3 = add_member(
+            CLAIRE,
+            3,
+            G1,
+            GroupMember::Individual(DAVE),
+            Access::manage(),
+            vec![op1.id(), op2.id()],
+        );
+        let op4 = add_member(
+            CLAIRE,
+            4,
+            G1,
+            GroupMember::Individual(EVE),
+            Access::manage(),
+            vec![op3.id()],
+        );
+
+        // Bubble 2: Claire removes Dave concurrently with Dave adding Frank.
+        let op5 = remove_member(CLAIRE, 5, G1, GroupMember::Individual(DAVE), vec![op4.id()]);
+        let op6 = add_member(
+            DAVE,
+            6,
+            G1,
+            GroupMember::Individual(FRANK),
+            Access::read(),
+            vec![op4.id()],
+        );
+
+        // Bubble 3: Two concurrent adds with no removals (empty per-bubble filter).
+        let op7 = add_member(
+            CLAIRE,
+            7,
+            G1,
+            GroupMember::Individual(GRACE),
+            Access::read(),
+            vec![op5.id(), op6.id()],
+        );
+        let op8 = add_member(
+            EVE,
+            8,
+            G1,
+            GroupMember::Individual(FRANK),
+            Access::read(),
+            vec![op5.id(), op6.id()],
+        );
+
+        let op1_id = op1.id();
+        let op2_id = op2.id();
+        let op6_id = op6.id();
+        let y_final = sync(y, &[op0, op1, op2, op3, op4, op5, op6, op7, op8]);
+        assert_members(
+            &y_final,
+            G1,
+            &[
+                (CLAIRE, Access::manage()),
+                (EVE, Access::manage()),
+                (FRANK, Access::read()),
+                (GRACE, Access::read()),
+            ],
+        );
+        assert!(y_final.inner.ignore.contains(&op1_id));
+        assert!(y_final.inner.ignore.contains(&op2_id));
+        assert!(y_final.inner.ignore.contains(&op6_id));
+        assert!(y_final.inner.mutual_removes.contains(&op1_id));
+        assert!(y_final.inner.mutual_removes.contains(&op2_id));
     }
 }

@@ -401,17 +401,18 @@ async fn complex_directory_tree_empty_subdirs_duplicate_leaves_and_collisions() 
         b"deep-leaf-content"
     );
 
-    // Sending a colliding directory tree must refuse to overwrite the existing directory.
+    // Sending a colliding directory tree must not overwrite the existing directory and
+    // must save under an automatically suffixed name ("项目资料 (2)").
     std::fs::write(tree.join("分区甲/readme.txt"), b"must-not-overwrite").unwrap();
     let collide_ids = submit_and_first_task(pair.consumer(), pair.target.id, vec![tree]).await;
     let collide_id = &collide_ids[0];
     wait_for(
         Duration::from_secs(20),
-        "directory collision refused",
+        "directory collision saved with suffix",
         || {
-            task_for(pair.consumer(), collide_id).is_some_and(|t| {
-                t.state == FileState::Failed && t.error == Some(FileError::NameConflict)
-            })
+            task_for(pair.consumer(), collide_id).is_some_and(|t| t.state == FileState::Complete)
+                && task_for(pair.provider(), collide_id)
+                    .is_some_and(|t| t.state == FileState::Complete)
         },
         || {
             format!(
@@ -422,6 +423,18 @@ async fn complex_directory_tree_empty_subdirs_duplicate_leaves_and_collisions() 
         },
     )
     .await;
+    let collide_send = task_for(pair.consumer(), collide_id).unwrap();
+    let collide_recv = task_for(pair.provider(), collide_id).unwrap();
+    assert_eq!(collide_send.receipt, collide_recv.receipt);
+    assert_eq!(
+        collide_send.receipt.as_ref().unwrap().saved_name,
+        "项目资料 (2)"
+    );
+    let collide_saved = pair.provider().saved_file_path(collide_id).await.unwrap();
+    assert_eq!(
+        std::fs::read(collide_saved.join("分区甲/readme.txt")).unwrap(),
+        b"must-not-overwrite"
+    );
     // Original saved directory remains intact and uncorrupted.
     assert_eq!(
         std::fs::read(tree_saved.join("分区甲/readme.txt")).unwrap(),
