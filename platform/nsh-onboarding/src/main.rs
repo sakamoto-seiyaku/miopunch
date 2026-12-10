@@ -5,10 +5,18 @@ fn main() -> std::process::ExitCode {
     use miocube_onboarding::launch::{LaunchConfig, LaunchMode};
 
     install_panic_hook(None);
-    let launch = match LaunchConfig::parse(std::env::args_os().skip(1)) {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let share_activation = args
+        .iter()
+        .any(|arg| arg == "--share" || arg == "--share-host");
+    let launch = match LaunchConfig::parse(args) {
         Ok(config) => config,
         Err(error) => {
-            report_startup_error("cli-parse", &error);
+            if share_activation {
+                report_share_error(&error);
+            } else {
+                report_startup_error("cli-parse", &error);
+            }
             return std::process::ExitCode::FAILURE;
         }
     };
@@ -17,11 +25,30 @@ fn main() -> std::process::ExitCode {
         return run_non_ui_mode(&launch);
     }
 
+    // Explorer is a client of the interactive share receiver, never a second
+    // node or the owner of the companion's single-instance guard.
+    if !launch.share_paths.is_empty() {
+        return match miocube_onboarding::windows_share::prepare_launch(&launch) {
+            Ok(true) => std::process::ExitCode::SUCCESS,
+            Ok(false) => {
+                report_share_error("MioCube 未接管所选文件，请重试。");
+                std::process::ExitCode::FAILURE
+            }
+            Err(error) => {
+                report_share_error(&error);
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+
     let service_config = match launch.to_service_config() {
         Ok(config) => config,
         Err(error) => {
-            nsh_platform_windows::debug_output(&error);
-            eprintln!("{error}");
+            if launch.is_share_activation() {
+                report_share_error(&error);
+            } else {
+                report_startup_error("config", &error);
+            }
             return std::process::ExitCode::FAILURE;
         }
     };
@@ -48,7 +75,7 @@ fn main() -> std::process::ExitCode {
             &options.app_id,
         ) {
             Ok(Some(guard)) => Some(guard),
-            Ok(None) if launch.mode == LaunchMode::Tray && launch.share_paths.is_empty() => {
+            Ok(None) if launch.mode == LaunchMode::Tray && !launch.is_share_activation() => {
                 // Another companion instance is already running in this console session;
                 // duplicate `--tray` launches exit silently without popping the window.
                 return std::process::ExitCode::SUCCESS;
@@ -66,25 +93,48 @@ fn main() -> std::process::ExitCode {
     if let Some(data_dir) = data_dir {
         install_panic_hook(Some(data_dir.join("logs")));
     }
-    // Pipe ownership chooses the cold UI host before NSH can exit a second
-    // instance. An existing host handles this launch's live share first.
+    // Reserve the cold host's receiver before NSH's single-instance handoff.
     match miocube_onboarding::windows_share::prepare_launch(&launch) {
         Ok(true) => return std::process::ExitCode::SUCCESS,
         Ok(false) => (),
         Err(error) => {
-            nsh_platform_windows::debug_output(&error);
-            eprintln!("{error}");
+            if launch.is_share_activation() {
+                report_share_error(&error);
+            } else {
+                report_startup_error("share-activation", &error);
+            }
             return std::process::ExitCode::FAILURE;
         }
     }
     let mut root = miocube_onboarding::root().app_id(options.app_id.clone());
-    if launch.mode == LaunchMode::Tray {
+    if launch.mode == LaunchMode::Tray && !launch.host_only {
         let mut window_options = nsh_core::desktop::MainWindowOptions::default();
         window_options.default_visible = Some(false);
         root = root.main_window(window_options);
     }
     nsh_platform_windows::set_ui_sets(vec![nsh_base::registry()]);
     nsh_platform_windows::run_app(nsh_platform_windows::AppSource::Rust(root), options)
+}
+
+#[cfg(windows)]
+fn report_share_error(error: &str) {
+    use nsh_platform_windows::windows::{
+        Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW},
+        core::HSTRING,
+    };
+
+    report_startup_error("share", error);
+    let message = miocube_onboarding::launch::file_action_error(error);
+    // SAFETY: the title and message are live, NUL-terminated strings. Explorer
+    // starts this windowed executable without a console or an owner window.
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(format!("无法分享文件。\n\n{message}")),
+            &HSTRING::from("MioCube"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 #[cfg(windows)]

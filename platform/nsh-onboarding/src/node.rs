@@ -174,6 +174,7 @@ pub enum Stage {
     #[default]
     Starting,
     Unavailable,
+    Down,
     New,
     Recovery,
     Pairing,
@@ -183,6 +184,7 @@ pub enum Stage {
     Rejected,
     Ready,
     Removed,
+    GuestEnded,
 }
 
 pub(crate) const RECOVERY_PASSPHRASE_REQUIRED: &str = "请输入口令以加密恢复卡。";

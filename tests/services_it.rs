@@ -8,3 +8,5 @@ mod part_a;
 mod part_b;
 #[path = "services_it/part_c.rs"]
 mod part_c;
+#[path = "services_it/revocation_teardown.rs"]
+mod revocation_teardown;

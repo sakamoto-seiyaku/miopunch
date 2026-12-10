@@ -90,6 +90,10 @@ mod native_member_links;
 mod native_member_services;
 pub mod client_commands;
 pub mod client_host;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod local_api;
+#[cfg(unix)]
+pub mod unix_local_api;
 #[cfg(target_os = "linux")]
 pub mod headless_host;
 #[cfg(not(target_arch = "wasm32"))]

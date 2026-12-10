@@ -263,6 +263,8 @@ pub struct NativeNetwork {
     pub(crate) directory: PathBuf,
     pub(crate) device_naming: DeviceNaming,
     pub(crate) replacement_ready: bool,
+    pub(crate) external_file_backend:
+        Option<Arc<dyn crate::native_file_transfer::ExternalFileTransferBackend>>,
     udp: Arc<NatConnector>,
     control_udp_rounds: Arc<OnceLock<RoundState>>,
     #[cfg(feature = "miopunch-test-hooks")]
@@ -323,7 +325,12 @@ impl NativeNetwork {
         credential: &GenesisCredential,
         contact: iroh_base::EndpointId,
     ) -> Result<Self, NodeError> {
-        Self::initialize(path.as_ref(), Initialization::Recover(credential, contact), None).await
+        Self::initialize(
+            path.as_ref(),
+            Initialization::Recover(credential, contact),
+            None,
+        )
+        .await
     }
 
     async fn initialize(
@@ -601,10 +608,8 @@ impl NativeNetwork {
             None
         };
         if path.join(GENESIS_CREDENTIAL).exists() {
-            let credential = SavedGenesisCredential(
-                *CredentialFile::GenesisCredential.read(path)?,
-            )
-            .decode();
+            let credential =
+                SavedGenesisCredential(*CredentialFile::GenesisCredential.read(path)?).decode();
             if credential.anchor() != anchor {
                 return Err(NodeError::InvalidCredential);
             }
@@ -644,7 +649,9 @@ impl NativeNetwork {
         } else if path.join(ADMISSION_SECRET).exists() {
             (
                 AdmissionScope::new(*anchor.root.as_bytes(), 0),
-                Some(AdmissionSecret::from_saved(*CredentialFile::AdmissionSecret.read(path)?)),
+                Some(AdmissionSecret::from_saved(
+                    *CredentialFile::AdmissionSecret.read(path)?,
+                )),
             )
         } else if join.is_some() || recovery.is_some() {
             (AdmissionScope::new(*anchor.root.as_bytes(), 0), None)
@@ -667,10 +674,11 @@ impl NativeNetwork {
         let mut rejoin_pending = false;
         if let Some(binding) = join {
             rejoin_pending = store.pending_rejoin_material(binding.request_id).await?;
-            if rejoin_pending || store
-                .expected_admission_generation(binding.request_id)
-                .await?
-                .is_some_and(|generation| generation > scope.secret_generation())
+            if rejoin_pending
+                || store
+                    .expected_admission_generation(binding.request_id)
+                    .await?
+                    .is_some_and(|generation| generation > scope.secret_generation())
             {
                 secret = None;
             }
@@ -694,9 +702,7 @@ impl NativeNetwork {
         let device_naming = match fs::read(path.join(DEVICE_NAMES)) {
             Ok(raw) => DeviceNaming::from_native_storage(&raw, node_key.verifying_key())
                 .map_err(|_| NodeError::InvalidData)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                DeviceNaming::default()
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => DeviceNaming::default(),
             Err(error) => return Err(error.into()),
         };
         if !device_naming.names.is_valid() {
@@ -716,6 +722,7 @@ impl NativeNetwork {
             directory: path.to_path_buf(),
             device_naming,
             replacement_ready: true,
+            external_file_backend: None,
             udp: Arc::new(udp),
             control_udp_rounds: Arc::default(),
             #[cfg(feature = "miopunch-test-hooks")]
@@ -789,6 +796,10 @@ impl NativeNetwork {
     }
 
     pub(crate) fn copy_local_device_name_from(&mut self, source: &Self) -> std::io::Result<()> {
+        // The migration handoff must carry the host storage authority to the
+        // replacement runtime before that runtime opens its file journal.
+        self.external_file_backend
+            .clone_from(&source.external_file_backend);
         let local = self.node_key.verifying_key();
         if self.device_naming.names.record(local) == source.device_naming.names.record(local)
             && self.device_naming.has_alias() == source.device_naming.has_alias()
@@ -928,8 +939,11 @@ impl NativeNetwork {
         #[cfg(not(feature = "rtc-probe"))]
         let rtc_installed = false;
         let relay_transport = member_relay.map(|relay| relay.transport.clone());
-        let (mut builder, tcp) =
-            resources.configure_with_tcp_and_rtc(builder, rtc_installed, relay_transport.clone())?;
+        let (mut builder, tcp) = resources.configure_with_tcp_and_rtc(
+            builder,
+            rtc_installed,
+            relay_transport.clone(),
+        )?;
         if relay_transport.is_some() || resources.allows_member_data_relay() {
             self.gate
                 .register_data_carrier(crate::member_transport::DATA_TRANSPORT_ID);
@@ -1111,7 +1125,13 @@ impl NativeNetwork {
         );
         let (endpoint, fusion) = if protocols != MemberProtocols::Raw {
             let (endpoint, fusion) = self
-                .bind_shared_member_fusion(builder, resources, tcp_punch, coordinator, relay_transport)
+                .bind_shared_member_fusion(
+                    builder,
+                    resources,
+                    tcp_punch,
+                    coordinator,
+                    relay_transport,
+                )
                 .await?;
             (endpoint, Some(fusion))
         } else {
@@ -1299,8 +1319,13 @@ impl NativeNetwork {
         rtc: crate::rtc_transport::RtcTransport,
         contact: Arc<crate::mqtt_transport::MqttTransport>,
     ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
-        self.bind_configured_endpoint_with_options(builder, Some(rtc), Some(contact), MemberProtocols::Raw)
-            .await
+        self.bind_configured_endpoint_with_options(
+            builder,
+            Some(rtc),
+            Some(contact),
+            MemberProtocols::Raw,
+        )
+        .await
     }
 
     pub(crate) async fn bind_configured_endpoint_with_options(
@@ -1358,8 +1383,9 @@ impl NativeNetwork {
         let rtc_installed = rtc.is_some();
         #[cfg(not(feature = "rtc-probe"))]
         let rtc_installed = false;
-        let member_relay = (protocols == MemberProtocols::Shared)
-            .then(|| crate::member_relay_provider::MemberRelayProvider::new(self.gate.clone(), &config));
+        let member_relay = (protocols == MemberProtocols::Shared).then(|| {
+            crate::member_relay_provider::MemberRelayProvider::new(self.gate.clone(), &config)
+        });
         let (endpoint, tcp, mqtt, contact_listeners, native, fusion) = self
             .bind_endpoint_with_resources(
                 builder
@@ -1523,7 +1549,12 @@ impl NativeNetwork {
         };
         let rejoin_pending = self.store.known_removed(self.node_key.verifying_key());
         if rejoin_pending {
-            self.store.mark_pending_rejoin(binding.request_id, self.join.map(|previous| previous.request_id)).await?;
+            self.store
+                .mark_pending_rejoin(
+                    binding.request_id,
+                    self.join.map(|previous| previous.request_id),
+                )
+                .await?;
         }
         if let Some(contact) = contact {
             crate::client_contact::stage_rejoin_invitation(self, contact, binding.request_id)?;
@@ -1554,9 +1585,14 @@ impl NativeNetwork {
     ) -> Result<(), NodeError> {
         if self.membership_ended() {
             let previous = self.join.ok_or(NodeError::InvalidData)?;
-            if self.store.local_admission_progress().await?.is_some_and(|(attempt, _)| {
-                attempt.request_id == code.request_id(previous.request_id)
-            }) {
+            if self
+                .store
+                .local_admission_progress()
+                .await?
+                .is_some_and(|(attempt, _)| {
+                    attempt.request_id == code.request_id(previous.request_id)
+                })
+            {
                 return Err(NodeError::InvalidData);
             }
             return self.begin_rejoin(code.invitation()).await;
@@ -1722,10 +1758,9 @@ impl NativeNetwork {
     }
 
     pub(crate) fn saved_genesis_credential(&self) -> Result<GenesisCredential, NodeError> {
-        let credential = SavedGenesisCredential(
-            *CredentialFile::GenesisCredential.read(&self.directory)?,
-        )
-        .decode();
+        let credential =
+            SavedGenesisCredential(*CredentialFile::GenesisCredential.read(&self.directory)?)
+                .decode();
         if credential.anchor() != self.anchor {
             return Err(NodeError::InvalidCredential);
         }

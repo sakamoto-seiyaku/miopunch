@@ -940,21 +940,5 @@ fn log_file_error(operation: &'static str, error: ClipboardError) -> windows::co
 }
 
 fn temporary_backing() -> io::Result<SpoolFile> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
-    };
-
-    let path = std::env::temp_dir().join(format!(
-        "MioCube-Clipboard-{:032x}.tmp",
-        rand::random::<u128>(),
-    ));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .attributes(FILE_ATTRIBUTE_TEMPORARY)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(&path)?;
-    Ok(SpoolFile::new(file, Some(path)))
+    crate::spool_file::SpoolFile::create_delete_on_close_temp()
 }

@@ -1,4 +1,4 @@
-//! Session 0 Host Service <-> Session N User Companion double-connection
+//! Session 0 Host Service <-> Session N User Companion multi-connection
 //! Zero-HoL IPC bridge (server + client).
 //!
 //! - **Conn #1 (`PipeRole::UserCompanion`)**: Control RPC & streaming events
@@ -10,6 +10,8 @@
 //!   hardware cursor updates, display topology, route telemetry, and
 //!   `ViewerEvent` / `SendCtrlAltDel`, with shadow `HeldControls` cleanup on
 //!   abrupt companion disconnect.
+//! - **Conn #3 (`PipeRole::UserCollab`)**: Clipboard and desktop drag.
+//! - **Conn #4 (`PipeRole::UserFileData`)**: Interactive-user file storage.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -19,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -43,13 +45,17 @@ use super::{
         decode_audio_frame, decode_cursor_update, encode_audio_frame, encode_cursor_update,
         encode_video_frame_fragments,
     },
+    collab_bridge::{CollabAttachment, CollabConn, CollabHub, CollabSubsystemHandler},
+    collab_clipboard::ServiceClipboardHost,
+    collab_files::{ERR_NO_INTERACTIVE_COMPANION, FileDataReader, ServiceFileDataHub},
+    collab_proto::{CAP_CLIPBOARD_V1, CollabControl},
     config::ServiceConfig,
     ipc::{
         BinaryChannelKind, ControlMessage, FrameKind, FrameReader, HANDSHAKE_TIMEOUT, IPC_VERSION,
-        IpcError, IpcFrame, MAX_FRAME_BYTES, MAX_HELLO_FRAME_BYTES, PipeRole,
-        UserCompanionWelcome, ValidatedPipeClient, WRITE_TIMEOUT,
-        check_pipe_client_session, complete_user_server_handshake_with_registration,
-        write_control_with_timeout, write_frame_with_timeout, write_json_frame_with_timeout,
+        IpcError, IpcFrame, MAX_FRAME_BYTES, MAX_HELLO_FRAME_BYTES, PipeRole, UserCompanionWelcome,
+        ValidatedPipeClient, WRITE_TIMEOUT, check_pipe_client_session,
+        complete_user_server_handshake_with_registration, write_control_with_timeout,
+        write_frame_with_timeout, write_json_frame_with_timeout,
     },
     leases::{ConnectionLeaseGuard, LeaseAcquireError, LeaseKind, LeaseRegistry},
     user_protocol::{
@@ -64,6 +70,11 @@ use super::{
         UserViewerServerMessage, format_admission_request_id, map_admission_stage,
     },
 };
+#[cfg(windows)]
+use crate::local_api::{
+    self, ApiResult, LocalApiFileOperation, LocalApiHostFuture, LocalApiHostHooks,
+    LocalApiHostNode, LocalApiInitialization, LocalApiLiveClient,
+};
 use crate::{
     client_host::HostLease,
     desktop_stream_experiment::{
@@ -73,12 +84,22 @@ use crate::{
     desktop_stream_wire::{
         AudioFrame, AudioHostState, KeyframeReason, StreamIssue, StreamSettings,
     },
+    file_transfer::{FileError, FileFuture, FileSource, FileState},
     invitation_pairing::PairingInfo,
     native_client::{ClientError, ClientInvitation, DeviceAlias, NativeClient},
     native_pairing::NativePairing,
     path_selection::MemberPathKind,
-    service_policy::{RuleStatus, Service},
+    service_policy::{RuleStatus, Service, ServiceAccess},
+    system_clipboard::ClipboardHost,
 };
+#[cfg(windows)]
+use miocube_types::host_ipc::{
+    LocalApiErrorCode as ApiCode, LocalApiRequest as ApiRequest, LocalApiResponse as ApiResponse,
+    LocalApiStage as ApiStage,
+};
+
+use miocube_types::host_ipc::{GuestInfoDto, RemoteProviderPolicyDto};
+use p2panda_core::Hash;
 
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_EXPORT_UPGRADE_REQUIRED: &str =
@@ -130,9 +151,22 @@ async fn read_redacted_service_log(
 
 fn redact_service_log(bytes: &[u8], limit: usize) -> String {
     const SENSITIVE: &[&str] = &[
-        "password", "passwd", "passphrase", "pwd=", "token", "bearer", "authorization",
-        "secret", "credential", "recovery card", "recovery_card", "recovery-card",
-        "recoverycard", "miopunch-recovery", "api_key", "private_key",
+        "password",
+        "passwd",
+        "passphrase",
+        "pwd=",
+        "token",
+        "bearer",
+        "authorization",
+        "secret",
+        "credential",
+        "recovery card",
+        "recovery_card",
+        "recovery-card",
+        "recoverycard",
+        "miopunch-recovery",
+        "api_key",
+        "private_key",
     ];
     let mut text = String::new();
     for raw in bytes.split_inclusive(|&byte| byte == b'\n') {
@@ -160,15 +194,9 @@ fn redact_service_log(bytes: &[u8], limit: usize) -> String {
     text
 }
 
-pub const SERVICE_USER_FILE_IO_UNAVAILABLE: &str =
-    "服务模式下后台服务禁止直接访问用户文件路径；用户端文件数据面将在后续版本提供。";
-
 /// Explicit rejection returned when `SetClipboardEnabled(true)` is requested in
-/// Windows Host Service mode before Conn #3 user-companion clipboard hosting is
-/// wired up (ADR 0028 prohibits initializing OLE / `LocalClipboardHost` in
-/// Session 0).
-pub const SERVICE_CLIPBOARD_UNAVAILABLE: &str =
-    "服务模式下禁止在 Session 0 启动本机剪贴板宿主；剪贴板共享须经用户伴随进程承载，当前版本暂不可用。";
+/// Windows Host Service mode without an interactive Conn #3 clipboard host.
+pub const SERVICE_CLIPBOARD_UNAVAILABLE: &str = "剪贴板共享需要已连接的交互式用户伴随进程。";
 
 /// Writes a recovery card exported by Session 0 inside the Medium-IL User
 /// Companion process with private permissions and parent-directory fsync.
@@ -387,6 +415,8 @@ struct ServiceNodeState {
     client: Option<Arc<NativeClient>>,
     pairing: Option<NativePairing>,
     pairing_code: Option<String>,
+    #[cfg(windows)]
+    pairing_watched: bool,
     onboarding_busy: bool,
     onboarding_cancel: Option<CancellationToken>,
     shutting_down: bool,
@@ -395,6 +425,11 @@ struct ServiceNodeState {
     suspension_task: Option<tokio::task::JoinHandle<()>>,
     throughput_tasks: tokio::task::JoinSet<()>,
     last_error: Option<String>,
+    opening_existing: bool,
+    #[cfg(windows)]
+    suspended: bool,
+    #[cfg(windows)]
+    local_api_cancel: Option<CancellationToken>,
 }
 
 struct OnboardingOpGuard<'a> {
@@ -412,6 +447,191 @@ impl Drop for OnboardingOpGuard<'_> {
     }
 }
 
+/// Keep one advertised handler across enable/disable cycles. The native relay
+/// owns the current host and its render queue, so the hub must not keep it alive.
+#[derive(Default)]
+struct ServiceClipboardBridge {
+    host: Mutex<Weak<ServiceClipboardHost>>,
+    toggle: tokio::sync::Mutex<()>,
+}
+
+impl CollabSubsystemHandler for ServiceClipboardBridge {
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[CAP_CLIPBOARD_V1]
+    }
+
+    fn on_attach(&self, attachment: &CollabAttachment) {
+        if attachment
+            .conn
+            .capabilities()
+            .iter()
+            .any(|cap| cap == CAP_CLIPBOARD_V1)
+            && let Some(host) = self.host.lock().unwrap().upgrade()
+        {
+            host.on_attach(attachment);
+        }
+    }
+
+    fn on_detach(&self, bridge_id: u64, reason: &str) {
+        if let Some(host) = self.host.lock().unwrap().upgrade() {
+            host.on_detach(bridge_id, reason);
+        }
+    }
+
+    fn handle_message(
+        self: Arc<Self>,
+        bridge_id: u64,
+        conn: &Arc<CollabConn>,
+        message: &CollabControl,
+    ) -> bool {
+        let host = self.host.lock().unwrap().upgrade();
+        host.is_some_and(|host| host.handle_message(bridge_id, conn, message))
+    }
+}
+
+struct ApprovedCompanionShare {
+    hub: Arc<ServiceFileDataHub>,
+    backend: Arc<dyn crate::native_file_transfer::ExternalFileTransferBackend>,
+    share_id: String,
+    entry: u32,
+    path: PathBuf,
+    owner: CancellationToken,
+}
+
+impl Drop for ApprovedCompanionShare {
+    fn drop(&mut self) {
+        self.hub
+            .release_share_entry(self.share_id.clone(), self.entry);
+    }
+}
+
+struct CompanionShareSource {
+    approval: Arc<ApprovedCompanionShare>,
+    manifest: Vec<crate::native_file_transfer::DragEntry>,
+    paths: Vec<PathBuf>,
+}
+
+impl CompanionShareSource {
+    async fn describe(
+        approval: Arc<ApprovedCompanionShare>,
+    ) -> Result<(crate::native_file_transfer::DragFile, Arc<Self>), IpcError> {
+        let (descriptor, manifest) = approval
+            .hub
+            .describe_share_entry(&approval.share_id, approval.entry, &approval.path)
+            .await?;
+        let mut paths = vec![PathBuf::new()];
+        for item in &manifest {
+            paths.push(paths[item.parent].join(&item.name));
+        }
+        Ok((
+            descriptor,
+            Arc::new(Self {
+                approval,
+                manifest,
+                paths,
+            }),
+        ))
+    }
+}
+
+impl crate::native_file_transfer::DragSource for CompanionShareSource {
+    fn open(&self, _index: usize, entry: Option<u64>, size: u64) -> Box<dyn FileSource + Send> {
+        Box::new(CompanionSendSource {
+            approval: self.approval.clone(),
+            path: entry.map_or_else(
+                || self.approval.path.clone(),
+                |id| self.paths[id as usize].clone(),
+            ),
+            entry,
+            size,
+            cursor: None,
+        })
+    }
+
+    fn manifest(
+        &self,
+        _index: usize,
+        count: u64,
+    ) -> FileFuture<'_, Vec<crate::native_file_transfer::DragEntry>> {
+        Box::pin(async move {
+            if self.manifest.len() as u64 != count {
+                return Err(FileError::InvalidFile);
+            }
+            Ok(self.manifest.clone())
+        })
+    }
+}
+
+/// NativeFiles owns the peer protocol and journal. All user-file opens and
+/// seeks, including the per-entry tree reads, go through the approved Conn #4.
+struct CompanionSendSource {
+    approval: Arc<ApprovedCompanionShare>,
+    entry: Option<u64>,
+    path: PathBuf,
+    size: u64,
+    cursor: Option<(u64, FileDataReader)>,
+}
+
+impl FileSource for CompanionSendSource {
+    fn read_at(&mut self, offset: u64, length: usize) -> FileFuture<'_, Vec<u8>> {
+        Box::pin(async move {
+            let end = offset
+                .checked_add(length as u64)
+                .filter(|end| *end <= self.size)
+                .ok_or(FileError::SourceFailed)?;
+            let previous = self.cursor.take();
+            let approval = &self.approval;
+            let work = async {
+                let mut reader = match previous {
+                    Some((current, reader)) if current == offset => reader,
+                    other => {
+                        drop(other);
+                        let (length, reader) = approval
+                            .backend
+                            .open_approved_send_stream(
+                                &approval.share_id,
+                                approval.entry,
+                                self.entry,
+                                &self.path,
+                                offset,
+                            )
+                            .await
+                            .map_err(|error| {
+                                if error.kind() == io::ErrorKind::NotConnected {
+                                    FileError::Interrupted
+                                } else {
+                                    FileError::SourceFailed
+                                }
+                            })?;
+                        if length != self.size {
+                            return Err(FileError::IntegrityMismatch);
+                        }
+                        reader
+                    }
+                };
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).await.map_err(|error| {
+                    if error.kind() == io::ErrorKind::NotConnected {
+                        FileError::Interrupted
+                    } else {
+                        FileError::SourceFailed
+                    }
+                })?;
+                Ok((reader, bytes))
+            };
+            let (reader, bytes) = tokio::select! {
+                biased;
+                _ = approval.owner.cancelled() => return Err(FileError::Interrupted),
+                result = work => result?,
+            };
+            if end < self.size {
+                self.cursor = Some((end, reader));
+            }
+            Ok(bytes)
+        })
+    }
+}
+
 /// Production Session 0 node controller backing `UserBridgeHub`.
 ///
 /// Shares the single `NativeClient` owned by Session 0, allows initial
@@ -422,6 +642,10 @@ pub struct ServiceNodeHost {
     data_dir: PathBuf,
     agent_hub: Arc<AgentBridgeHub>,
     leases: LeaseRegistry,
+    collab_hub: Arc<CollabHub>,
+    clipboard: Arc<ServiceClipboardBridge>,
+    file_data: Arc<ServiceFileDataHub>,
+    receive_folder: Mutex<FileReceiveFolderDto>,
     shutdown: CancellationToken,
     /// Synchronous state lock — NEVER held across `.await` points so snapshot
     /// reads, `CancelPairing`, and `shutdown()` can never be blocked by
@@ -445,15 +669,41 @@ impl ServiceNodeHost {
         leases: LeaseRegistry,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
+        Self::with_companion_hubs(
+            data_dir,
+            agent_hub,
+            leases,
+            shutdown,
+            Arc::new(CollabHub::new()),
+            Arc::new(ServiceFileDataHub::new()),
+        )
+    }
+
+    fn with_companion_hubs(
+        data_dir: PathBuf,
+        agent_hub: Arc<AgentBridgeHub>,
+        leases: LeaseRegistry,
+        shutdown: CancellationToken,
+        collab_hub: Arc<CollabHub>,
+        file_data: Arc<ServiceFileDataHub>,
+    ) -> Arc<Self> {
+        let clipboard = Arc::new(ServiceClipboardBridge::default());
+        collab_hub.register_handler(clipboard.clone());
         Arc::new(Self {
             data_dir,
             agent_hub,
             leases,
+            collab_hub,
+            clipboard,
+            file_data,
+            receive_folder: Mutex::new(FileReceiveFolderDto::SystemDownloads),
             shutdown,
             state: Mutex::new(ServiceNodeState {
                 client: None,
                 pairing: None,
                 pairing_code: None,
+                #[cfg(windows)]
+                pairing_watched: false,
                 onboarding_busy: false,
                 onboarding_cancel: None,
                 shutting_down: false,
@@ -462,6 +712,11 @@ impl ServiceNodeHost {
                 suspension_task: None,
                 throughput_tasks: tokio::task::JoinSet::new(),
                 last_error: None,
+                opening_existing: false,
+                #[cfg(windows)]
+                suspended: false,
+                #[cfg(windows)]
+                local_api_cancel: None,
             }),
             onboarding_done: Notify::new(),
             active_client: Mutex::new(None),
@@ -469,22 +724,46 @@ impl ServiceNodeHost {
         })
     }
 
-    /// Publishes an already-opened Session 0 `NativeClient` (e.g. from
-    /// `ServiceClientCoordinator`) into this host.
+    /// Publishes an already-opened client with companion storage attached.
     pub async fn set_external_client(&self, client: Option<Arc<NativeClient>>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.shutting_down && client.is_some() {
+        if client.is_some()
+            && (state.shutting_down || state.onboarding_busy || state.client.is_some())
+        {
             return;
         }
-        if client.is_some() && state.client.is_some() {
-            // Do not overwrite an already-installed onboarded client.
-            return;
+        #[cfg(windows)]
+        {
+            if let Some(cancel) = state.local_api_cancel.take() {
+                cancel.cancel();
+            }
+            state.local_api_cancel = client.as_ref().map(|_| self.shutdown.child_token());
         }
-        if client.is_some() {
+        if let Some(client) = &client {
+            self.install_file_data_backend(client);
             state.last_error = None;
+            state.opening_existing = false;
+            #[cfg(windows)]
+            {
+                state.suspended = false;
+            }
         }
         state.client = client.clone();
         *self.active_client.lock().unwrap_or_else(|e| e.into_inner()) = client;
+    }
+
+    fn install_file_data_backend(&self, client: &Arc<NativeClient>) {
+        client
+            .runtime()
+            .files
+            .set_external_backend(self.file_data.into_native_file_transfer_backend());
+        self.file_data.set_node_client(client);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_unattended_open_pending(&self, pending: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.opening_existing = pending;
     }
 
     /// Records or clears a Session 0 unattended startup error (e.g. `HostLease`
@@ -501,7 +780,6 @@ impl ServiceNodeHost {
     /// locally-owned `NativeClient` / `NativePairing` references on graceful
     /// service shutdown without waiting behind a cross-`.await` mutex.
     pub async fn shutdown(&self) {
-        *self.active_client.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let (
             mut suspension_task,
             mut throughput_tasks,
@@ -512,6 +790,11 @@ impl ServiceNodeHost {
         ) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.shutting_down = true;
+            #[cfg(windows)]
+            if let Some(cancel) = state.local_api_cancel.take() {
+                cancel.cancel();
+            }
+            *self.active_client.lock().unwrap_or_else(|e| e.into_inner()) = None;
             if let Some(cancel) = state.onboarding_cancel.take() {
                 cancel.cancel();
             }
@@ -587,10 +870,21 @@ impl ServiceNodeHost {
             let _ = tokio::time::timeout(Duration::from_secs(2), pairing.close()).await;
         }
         if let Some(client) = client.take() {
-            if let Ok(owned) = Arc::try_unwrap(client) {
-                let _ = tokio::time::timeout(Duration::from_secs(2), owned.close()).await;
+            match Arc::try_unwrap(client) {
+                Ok(owned) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), owned.close()).await;
+                }
+                #[cfg(windows)]
+                Err(shared) => {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), local_api::retire(&shared))
+                            .await;
+                }
+                #[cfg(not(windows))]
+                Err(_) => {}
             }
         }
+        self.agent_hub.clear_on_agent_disconnect();
         drop(lease);
     }
 
@@ -609,8 +903,15 @@ impl ServiceNodeHost {
         &self,
         conn_cancel: &CancellationToken,
         take_existing_pairing: bool,
-    ) -> Result<(OnboardingOpGuard<'_>, CancellationToken, PathBuf, Option<NativePairing>), String>
-    {
+    ) -> Result<
+        (
+            OnboardingOpGuard<'_>,
+            CancellationToken,
+            PathBuf,
+            Option<NativePairing>,
+        ),
+        String,
+    > {
         let node_dir = self.node_dir();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.shutting_down || self.shutdown.is_cancelled() {
@@ -621,6 +922,13 @@ impl ServiceNodeHost {
         }
         if state.client.is_some() {
             return Err("节点已存在".to_owned());
+        }
+        #[cfg(windows)]
+        if state.suspended {
+            return Err("节点已存在，请先恢复运行".to_owned());
+        }
+        if state.opening_existing {
+            return Err("服务正在打开已有节点，请稍后重试".to_owned());
         }
         if state.onboarding_busy {
             return Err("另一个入网或建网操作正在进行中".to_owned());
@@ -645,7 +953,12 @@ impl ServiceNodeHost {
         let op_cancel = self.shutdown.child_token();
         state.onboarding_busy = true;
         state.onboarding_cancel = Some(op_cancel.clone());
-        Ok((OnboardingOpGuard { host: self }, op_cancel, dir, prev_pairing))
+        Ok((
+            OnboardingOpGuard { host: self },
+            op_cancel,
+            dir,
+            prev_pairing,
+        ))
     }
 
     async fn install_new_client(
@@ -654,6 +967,7 @@ impl ServiceNodeHost {
         op_cancel: &CancellationToken,
     ) -> Result<Arc<NativeClient>, String> {
         let client = Arc::new(client);
+        self.install_file_data_backend(&client);
 
         #[cfg(windows)]
         {
@@ -663,15 +977,7 @@ impl ServiceNodeHost {
                 }
                 return Err("操作已取消".to_owned());
             }
-            let captured = Arc::new(crate::native_desktop_input::CaptureQueue::default());
-            self.agent_hub.bind_capture_queue(Arc::clone(&captured));
-            let input_host = self.agent_hub.desktop_input_host();
-            if let Err(err) = client
-                .install_desktop_input_with_hosts(captured, input_host, None)
-                .await
-            {
-                warn!(%err, "failed to install AgentDesktopHost on newly onboarded Session 0 client");
-            }
+            self.agent_hub.install_desktop_input(&client).await;
         }
         let disconnect_client = Arc::downgrade(&client);
         self.agent_hub.set_on_agent_disconnect(Arc::new(move || {
@@ -704,6 +1010,12 @@ impl ServiceNodeHost {
                     Some(Arc::clone(&client));
                 state.client = Some(Arc::clone(&client));
                 state.last_error = None;
+                state.opening_existing = false;
+                #[cfg(windows)]
+                {
+                    state.suspended = false;
+                    state.local_api_cancel = Some(self.shutdown.child_token());
+                }
                 false
             }
         };
@@ -716,6 +1028,105 @@ impl ServiceNodeHost {
             return Err("操作已取消".to_owned());
         }
         Ok(client)
+    }
+
+    async fn start_pairing(
+        &self,
+        alias: Option<String>,
+        conn_cancel: &CancellationToken,
+    ) -> UserControlResponse {
+        let alias = match parse_optional_alias(alias) {
+            Ok(a) => a,
+            Err(message) => return UserControlResponse::Error { message },
+        };
+        {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.shutting_down
+                && !conn_cancel.is_cancelled()
+                && state.client.is_none()
+                && let Some(code) = &state.pairing_code
+            {
+                return UserControlResponse::Code { code: code.clone() };
+            }
+        }
+        let (_op_guard, op_cancel, dir, _) = match self.begin_onboarding_op(conn_cancel, false) {
+            Ok(v) => v,
+            Err(message) => return UserControlResponse::Error { message },
+        };
+        let started = tokio::select! {
+            biased;
+            _ = op_cancel.cancelled() => {
+                return UserControlResponse::Error {
+                    message: "操作已取消".to_owned(),
+                };
+            }
+            _ = conn_cancel.cancelled() => {
+                return UserControlResponse::Error {
+                    message: "会话已断开，已取消未提交操作".to_owned(),
+                };
+            }
+            res = NativePairing::start_named(
+                &dir,
+                Ipv4Addr::UNSPECIFIED,
+                Default::default(),
+                alias,
+            ) => res,
+        };
+        match started {
+            Ok(pairing) => match pairing.information().text() {
+                Ok(code) => {
+                    let cancelled = {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.shutting_down || op_cancel.is_cancelled() {
+                            true
+                        } else {
+                            state.pairing = Some(pairing);
+                            state.pairing_code = Some(code.clone());
+                            #[cfg(windows)]
+                            {
+                                state.pairing_watched = false;
+                            }
+                            return UserControlResponse::Code { code };
+                        }
+                    };
+                    if cancelled {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), pairing.close()).await;
+                    }
+                    UserControlResponse::Error {
+                        message: "操作已取消".to_owned(),
+                    }
+                }
+                Err(err) => {
+                    let _ = pairing.close().await;
+                    UserControlResponse::Error {
+                        message: err.to_string(),
+                    }
+                }
+            },
+            Err(err) => UserControlResponse::Error {
+                message: err.to_string(),
+            },
+        }
+    }
+
+    async fn cancel_pairing(&self, conn_cancel: &CancellationToken) -> UserControlResponse {
+        let pairing = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if conn_cancel.is_cancelled() {
+                return UserControlResponse::Error {
+                    message: "会话已断开，已取消未提交操作".to_owned(),
+                };
+            }
+            if let Some(cancel) = state.onboarding_cancel.as_ref() {
+                cancel.cancel();
+            }
+            state.pairing_code = None;
+            state.pairing.take()
+        };
+        if let Some(pairing) = pairing {
+            let _ = tokio::time::timeout(Duration::from_secs(2), pairing.close()).await;
+        }
+        UserControlResponse::Ok
     }
 
     async fn advance_pairing_if_received(&self, conn_cancel: &CancellationToken) {
@@ -741,18 +1152,15 @@ impl ServiceNodeHost {
             r = pairing.received() => r,
         };
         if !received {
-            let keep = {
+            {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if !state.shutting_down && !op_cancel.is_cancelled() && state.pairing_code.is_some()
                 {
                     state.pairing = Some(pairing);
                     return;
                 }
-                false
-            };
-            if !keep {
-                let _ = tokio::time::timeout(Duration::from_secs(2), pairing.close()).await;
             }
+            let _ = tokio::time::timeout(Duration::from_secs(2), pairing.close()).await;
             return;
         }
 
@@ -767,7 +1175,10 @@ impl ServiceNodeHost {
             _ = conn_cancel.cancelled() => None,
             res = async {
                 let invitation = pairing.invitation().await?;
-                let client = pairing.join(Ipv4Addr::UNSPECIFIED).await?;
+                let client = NativeClient::with_external_file_backend(
+                    self.file_data.into_native_file_transfer_backend(),
+                    pairing.join(Ipv4Addr::UNSPECIFIED),
+                ).await?;
                 Ok::<_, ClientError>((invitation, client))
             } => Some(res),
         };
@@ -816,16 +1227,21 @@ impl ServiceNodeHost {
         conn_cancel: &CancellationToken,
     ) -> ServiceUiSnapshot {
         self.advance_pairing_if_received(conn_cancel).await;
-        let (client, pairing_code, last_error) = {
+        let (client, pairing_code, last_error, opening_existing) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let client = self.active_client();
+            let starting = guard.opening_existing || (client.is_none() && guard.onboarding_busy);
             (
-                guard.client.clone(),
+                client,
                 guard.pairing_code.clone(),
                 guard.last_error.clone(),
+                starting,
             )
         };
         let Some(client) = client else {
-            let stage = if pairing_code.is_some() {
+            let stage = if opening_existing {
+                ServiceNodeStage::Starting
+            } else if pairing_code.is_some() {
                 ServiceNodeStage::Pairing
             } else {
                 ServiceNodeStage::New
@@ -914,7 +1330,7 @@ impl ServiceNodeHost {
                 .into_iter()
                 .map(|id| id.to_string())
                 .collect();
-            let receiving = client.files_enabled();
+            let receiving = self.file_data.is_attached() && client.files_enabled();
             let shares = client
                 .file_shares()
                 .iter()
@@ -925,12 +1341,16 @@ impl ServiceNodeHost {
                 .iter()
                 .map(FileTaskStatusDto::from)
                 .collect();
-            let receive_folder = Some(
-                client
-                    .file_receive_folder()
-                    .map(|(folder, path)| (FileReceiveFolderDto::from(&folder), path))
-                    .map_err(|err| err.to_string()),
-            );
+            let receive_folder = Some({
+                let folder = self.receive_folder.lock().unwrap().clone();
+                self.file_data
+                    .receive_dir()
+                    .map_err(|err| err.to_string())
+                    .and_then(|path| {
+                        path.map(|path| (folder, path))
+                            .ok_or_else(|| "交互式伴随进程尚未选择文件接收目录。".to_owned())
+                    })
+            });
             Some(ServiceFilesSnapshot {
                 targets,
                 receiving,
@@ -978,6 +1398,937 @@ impl ServiceNodeHost {
             last_error,
         }
     }
+
+    async fn set_clipboard_enabled(&self, enabled: bool) -> Result<(), ClientError> {
+        let _toggle = self.clipboard.toggle.lock().await;
+        if !enabled {
+            return self.require_client()?.disable_clipboard().await;
+        }
+        let attachment = self
+            .collab_hub
+            .active()
+            .filter(|a| {
+                a.conn
+                    .capabilities()
+                    .iter()
+                    .any(|cap| cap == CAP_CLIPBOARD_V1)
+            })
+            .ok_or(SERVICE_CLIPBOARD_UNAVAILABLE)?;
+        let client = self.require_client()?;
+        let runtime = client.runtime();
+        if runtime.clipboard.status().enabled {
+            return Ok(());
+        }
+        let (render_tx, renders) = mpsc::channel(16);
+        let wake = Arc::new(Notify::new());
+        let (host, snapshots) = ServiceClipboardHost::new(
+            self.collab_hub.clone(),
+            render_tx,
+            wake.clone(),
+            runtime.clipboard.render_outcome_callback(),
+        );
+        {
+            // Serialize installation and the new generation's on_attach callback.
+            let mut slot = self.clipboard.host.lock().unwrap();
+            let current = self
+                .collab_hub
+                .active()
+                .filter(|a| a.bridge_id == attachment.bridge_id)
+                .ok_or(SERVICE_CLIPBOARD_UNAVAILABLE)?;
+            host.on_attach(&current);
+            *slot = Arc::downgrade(&host);
+        }
+        if !host.is_attached() {
+            return Err(SERVICE_CLIPBOARD_UNAVAILABLE.into());
+        }
+        client
+            .enable_clipboard_with_host(host, snapshots, renders, wake)
+            .await?;
+        Ok(())
+    }
+
+    fn require_client(&self) -> Result<Arc<NativeClient>, ClientError> {
+        self.active_client().ok_or_else(|| "节点尚未打开".into())
+    }
+
+    fn require_file_data(&self) -> Result<(), IpcError> {
+        if self.file_data.is_attached() {
+            Ok(())
+        } else {
+            Err(IpcError::NoInteractiveCompanion)
+        }
+    }
+
+    async fn set_files_enabled(&self, enabled: bool) -> Result<(), ClientError> {
+        if enabled {
+            self.require_file_data()?;
+            let client = self.require_client()?;
+            if !client.files_enabled() {
+                let directory = self
+                    .file_data
+                    .receive_dir()?
+                    .ok_or("the interactive companion has no receive directory configured")?;
+                // This path is metadata. NativeFiles delegates the receive
+                // directory check and all storage to its installed backend.
+                let result = client.enable_files(directory).await;
+                if result.is_err() {
+                    self.require_file_data()?;
+                }
+                result?;
+            }
+            Ok(())
+        } else {
+            self.require_client()?.disable_files().await
+        }
+    }
+
+    fn decide_file(&self, task: &str, approve: bool) -> Result<bool, ClientError> {
+        if approve {
+            self.require_file_data()?;
+            self.require_client()?.approve_file(task)
+        } else {
+            self.require_client()?.reject_file(task)
+        }
+    }
+
+    fn cancel_file(&self, task: &str) -> Result<bool, ClientError> {
+        // NativeFiles owns the cancellation state and asks its backend to
+        // discard inbound bytes after the receive worker has stopped.
+        self.require_client()?.cancel_file(task)
+    }
+
+    async fn cleanup_file_partial(&self, task: &str) -> Result<(), ClientError> {
+        let result = self.require_client()?.clear_file_partial(task).await;
+        if result.is_err() {
+            self.require_file_data()?;
+        }
+        result
+    }
+
+    async fn submit_companion_share(
+        &self,
+        peer: &str,
+        paths: Vec<PathBuf>,
+        owner: &CancellationToken,
+    ) -> Result<(), ClientError> {
+        let endpoint = peer.parse()?;
+        let client = self.require_client()?;
+        if !client.file_targets().await?.contains(&endpoint) {
+            return Err("该设备当前不可接收文件。".into());
+        }
+        let approvals = self.approve_companion_share(peer, paths, owner).await?;
+        let mut files = Vec::with_capacity(approvals.len());
+        for approval in approvals {
+            files.push(CompanionShareSource::describe(approval).await?);
+        }
+        for (index, (descriptor, source)) in files.into_iter().enumerate() {
+            if owner.is_cancelled() {
+                return Err(IpcError::NoInteractiveCompanion.into());
+            }
+            client
+                .start_companion_share(endpoint, descriptor, source)
+                .await
+                .map_err(|error| {
+                    if index == 0 {
+                        error
+                    } else {
+                        format!("{index} share item(s) queued before submission stopped: {error}")
+                            .into()
+                    }
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn approve_companion_share(
+        &self,
+        peer: &str,
+        paths: Vec<PathBuf>,
+        owner: &CancellationToken,
+    ) -> Result<Vec<Arc<ApprovedCompanionShare>>, IpcError> {
+        let share_id = self.file_data.submit_share(peer, paths.clone()).await?;
+        let backend = self.file_data.into_native_file_transfer_backend();
+        Ok(paths
+            .into_iter()
+            .enumerate()
+            .map(|(entry, path)| {
+                Arc::new(ApprovedCompanionShare {
+                    hub: self.file_data.clone(),
+                    backend: backend.clone(),
+                    share_id: share_id.clone(),
+                    entry: entry as u32,
+                    path,
+                    owner: owner.clone(),
+                })
+            })
+            .collect())
+    }
+
+    async fn resume_companion_send(
+        &self,
+        task: &str,
+        replacement: Option<PathBuf>,
+        owner: Option<&CancellationToken>,
+    ) -> Result<(), ClientError> {
+        let client = self.require_client()?;
+        let Some(path) = replacement else {
+            // Receipt reconciliation does not need the companion or a source.
+            return client.continue_file(task).await;
+        };
+        let owner = owner
+            .filter(|owner| !owner.is_cancelled())
+            .ok_or(IpcError::NoInteractiveCompanion)?;
+        let status = client
+            .runtime()
+            .files
+            .tasks
+            .status_for(task)
+            .ok_or(FileError::UnknownTask)?;
+        if status.direction != "send"
+            || !matches!(
+                status.state,
+                FileState::Paused | FileState::ResultUnconfirmed
+            )
+        {
+            return Err(FileError::Busy.into());
+        }
+        let mut approvals = self
+            .approve_companion_share(&status.peer, vec![path], owner)
+            .await?;
+        let (descriptor, source) =
+            CompanionShareSource::describe(approvals.pop().expect("one approved entry")).await?;
+        client
+            .continue_companion_share(task, descriptor, source)
+            .await
+    }
+
+    fn guest_alias_path(&self, invitation: Hash) -> PathBuf {
+        self.node_dir()
+            .join(format!("guest-alias-{invitation}.txt"))
+    }
+
+    async fn create_guest_invitation(
+        &self,
+        alias: Option<String>,
+        services: Vec<String>,
+        ttl_secs: u64,
+    ) -> Result<UserControlResponse, ClientError> {
+        let [scope] = services.as_slice() else {
+            return Err("a guest invitation must name exactly one supported service".into());
+        };
+        let service = parse_service_scope(scope)?;
+        if !service.guest_supported() {
+            return Err("this service does not support guest invitations".into());
+        }
+        let alias = alias.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(alias) = alias {
+            DeviceAlias::new(alias)?;
+        }
+        let expires_at = crate::service_policy::now()
+            .checked_add(ttl_secs)
+            .filter(|_| ttl_secs != 0)
+            .ok_or("guest TTL must be positive and within range")?;
+        let expires_at_unix_ms = expires_at
+            .checked_mul(1000)
+            .ok_or("guest TTL is out of range")?;
+        let client = self.require_client()?;
+        let invitation = client
+            .issue_service_guest(client.address(), service, expires_at)
+            .await?;
+        let id = invitation.id();
+        if let Some(alias) = alias
+            && let Err(error) = crate::native_files::write_private_new_atomic(
+                &self.guest_alias_path(id),
+                alias.as_bytes(),
+            )
+        {
+            if let Err(revoke_error) = client.revoke_guest(id).await {
+                warn!(%revoke_error, %id, "failed to retire guest grant after alias write error");
+            }
+            return Err(error.into());
+        }
+        Ok(UserControlResponse::GuestInvitationCreated {
+            invitation_text: invitation.text()?.into(),
+            guest_id: id.to_string(),
+            expires_at_unix_ms,
+        })
+    }
+
+    async fn list_guests(&self) -> Result<UserControlResponse, ClientError> {
+        let client = self.require_client()?;
+        let access = service_access(&client).await?;
+        let now = crate::service_policy::now();
+        let mut guests = Vec::new();
+        for grant in access.ledger.guests() {
+            let participating = grant.issuer == access.local || grant.provider == access.local;
+            if !participating {
+                continue;
+            }
+            let alias = match std::fs::read_to_string(self.guest_alias_path(grant.invitation)) {
+                Ok(alias) => Some(alias),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            let active = !grant.ended
+                && grant.expires > now
+                && grant.guest.is_some_and(|node| {
+                    access.ledger.guest_access(
+                        grant.provider,
+                        grant.service,
+                        node,
+                        &access.auth,
+                        now,
+                    )
+                });
+            guests.push(GuestInfoDto {
+                // Pending grants have no bound node yet; use their revocable grant ID.
+                node: grant
+                    .guest
+                    .map_or_else(|| grant.invitation.to_string(), |node| node.to_string()),
+                alias,
+                services: vec![service_scope(grant.service)?],
+                expires_at_unix_ms: grant.expires.saturating_mul(1000),
+                active,
+            });
+        }
+        Ok(UserControlResponse::Guests { guests })
+    }
+
+    async fn revoke_guest(&self, node: &str) -> Result<(), ClientError> {
+        let client = self.require_client()?;
+        let access = service_access(&client).await?;
+        let mut found = false;
+        for grant in access.ledger.guests() {
+            if (grant.issuer == access.local || grant.provider == access.local)
+                && (grant.invitation.to_string() == node
+                    || grant.guest.is_some_and(|guest| guest.to_string() == node))
+            {
+                found = true;
+                if !grant.ended {
+                    // This publishes the updated ledger to the live service gates.
+                    client.revoke_guest(grant.invitation).await?;
+                }
+            }
+        }
+        if !found {
+            return Err("guest not found".into());
+        }
+        Ok(())
+    }
+
+    async fn remote_provider_policies(&self) -> Result<UserControlResponse, ClientError> {
+        let client = self.require_client()?;
+        let access = service_access(&client).await?;
+        let mut policies = Vec::new();
+        for policy in access.ledger.policies() {
+            if policy.provider != access.local && access.member(policy.provider) {
+                policies.push(RemoteProviderPolicyDto {
+                    provider: policy.provider.to_string(),
+                    scope: service_scope(policy.service)?,
+                    allowed: policy.rule.allows_member(access.local),
+                });
+            }
+        }
+        Ok(UserControlResponse::RemoteProviderPolicies { policies })
+    }
+
+    async fn set_remote_provider_policy(
+        &self,
+        provider: &str,
+        scope: &str,
+        allowed: bool,
+    ) -> Result<(), ClientError> {
+        let provider: VerifyingKey = provider.parse()?;
+        let service = parse_service_scope(scope)?;
+        let client = self.require_client()?;
+        let access = service_access(&client).await?;
+        if provider == access.local || !access.member(provider) {
+            return Err("provider must be a remote member".into());
+        }
+        // The wire has no subject field: this edits this node's entry in the
+        // remote provider's rule, preserving all other subjects and guest policy.
+        let RuleStatus {
+            mut rule, revision, ..
+        } = access.ledger.rule(provider, service);
+        if allowed {
+            rule.denied.remove(&access.local);
+            rule.allowed.insert(access.local);
+        } else {
+            rule.allowed.remove(&access.local);
+            rule.denied.insert(access.local);
+        }
+        client
+            .set_service_rule(provider, service, revision, rule)
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl ServiceNodeHost {
+    fn saved_node_directory(&self) -> io::Result<Option<PathBuf>> {
+        use super::agent_bridge::probe_initialized_node_state;
+
+        let nested = self.data_dir.join("node");
+        let dir = if nested.try_exists()? {
+            nested
+        } else {
+            self.data_dir.clone()
+        };
+        Ok(probe_initialized_node_state(&dir)?.then_some(dir))
+    }
+
+    pub(crate) async fn try_open_unattended(
+        &self,
+    ) -> Result<bool, super::agent_bridge::UnattendedOpenError> {
+        use super::agent_bridge::UnattendedOpenError;
+
+        let Some(dir) =
+            self.saved_node_directory()
+                .map_err(|error| UnattendedOpenError::OpenFailed {
+                    node_dir: self.node_dir(),
+                    detail: error.to_string(),
+                })?
+        else {
+            return Ok(false);
+        };
+        self.open_saved_node(dir).await?;
+        Ok(true)
+    }
+
+    async fn open_saved_node(
+        &self,
+        dir: PathBuf,
+    ) -> Result<(), super::agent_bridge::UnattendedOpenError> {
+        use super::agent_bridge::UnattendedOpenError;
+
+        let open_failed = |detail: String| UnattendedOpenError::OpenFailed {
+            node_dir: dir.clone(),
+            detail,
+        };
+        let (op_cancel, lease, open_dir) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.client.is_some() {
+                return Ok(());
+            }
+            if state.onboarding_busy || state.pairing_code.is_some() || state.shutting_down {
+                return Err(open_failed(
+                    "another node transition is in progress".to_owned(),
+                ));
+            }
+            let lease = if state.lease.is_none() {
+                Some(HostLease::acquire(&dir).map_err(|error| {
+                    UnattendedOpenError::LeaseContention {
+                        node_dir: dir.clone(),
+                        detail: error.to_string(),
+                    }
+                })?)
+            } else {
+                None
+            };
+            let op_cancel = self.shutdown.child_token();
+            state.onboarding_cancel = Some(op_cancel.clone());
+            state.onboarding_busy = true;
+            let open_dir = lease
+                .as_ref()
+                .or(state.lease.as_ref())
+                .expect("node lease was acquired")
+                .directory()
+                .to_owned();
+            (op_cancel, lease, open_dir)
+        };
+        let _operation = OnboardingOpGuard { host: self };
+
+        let client = tokio::select! {
+            biased;
+            _ = op_cancel.cancelled() => return Err(open_failed("node open cancelled".to_owned())),
+            result = NativeClient::with_external_file_backend(
+                self.file_data.into_native_file_transfer_backend(),
+                NativeClient::open(&open_dir, Ipv4Addr::UNSPECIFIED),
+            ) => {
+                result.map_err(|error| open_failed(error.to_string()))?
+            }
+        };
+        if let Some(lease) = lease {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).lease = Some(lease);
+        }
+        let client = self
+            .install_new_client(client, &op_cancel)
+            .await
+            .map_err(open_failed)?;
+        self.start_local_api_node_work(&client, None);
+        Ok(())
+    }
+
+    fn start_local_api_node_work(
+        &self,
+        client: &Arc<NativeClient>,
+        invitation: Option<ClientInvitation>,
+    ) {
+        let LocalApiHostNode::Running(active) = self.node() else {
+            return;
+        };
+        if !Arc::ptr_eq(&active.client, client) {
+            return;
+        }
+        tokio::spawn(async move {
+            if let Some(invitation) = invitation {
+                // A manual join must submit its first request before polling
+                // for approval. The operation and retries belong to this node.
+                tokio::select! {
+                    biased;
+                    _ = active.cancel.cancelled() => return,
+                    _ = active.client.request_admission(&invitation) => {}
+                }
+            }
+            local_api::start_node_work(active).await;
+        });
+    }
+
+    async fn local_api_lifecycle(self: &Arc<Self>, request: &ApiRequest) -> ApiResult {
+        match request {
+            ApiRequest::AcknowledgeRecoverySaved => {
+                let client = self.active_client().ok_or_else(|| {
+                    local_api::error(ApiCode::NotRunning, "the node is not running")
+                })?;
+                client
+                    .acknowledge_recovery_saved()
+                    .await
+                    .map_err(local_api::failed(
+                        "could not acknowledge the saved recovery kit",
+                    ))?;
+                Ok(ApiResponse::Ok)
+            }
+            ApiRequest::Up => {
+                match self.node() {
+                    LocalApiHostNode::Running(_) => return Ok(ApiResponse::Ok),
+                    LocalApiHostNode::Inactive(ApiStage::Starting | ApiStage::Pairing) => {
+                        return Err(local_api::error(
+                            ApiCode::Busy,
+                            "another node transition is in progress",
+                        ));
+                    }
+                    LocalApiHostNode::Inactive(_) => {}
+                }
+                let dir = self
+                    .saved_node_directory()
+                    .map_err(|_| {
+                        local_api::error(ApiCode::Internal, "could not inspect the saved node")
+                    })?
+                    .ok_or_else(|| {
+                        local_api::error(ApiCode::Unconfigured, "initialize or join a node first")
+                    })?;
+                self.open_saved_node(dir).await.map_err(|_| {
+                    local_api::error(ApiCode::Internal, "could not reopen the saved node")
+                })?;
+                Ok(ApiResponse::Ok)
+            }
+            ApiRequest::Down => {
+                // A CLI disconnect must not interrupt retirement after the
+                // host takes its live client out of circulation.
+                let host = self.clone();
+                tokio::spawn(async move { host.suspend_node().await })
+                    .await
+                    .map_err(|_| local_api::error(ApiCode::Internal, "could not stop the node"))?
+            }
+            ApiRequest::Init { .. } | ApiRequest::Join { .. } => {
+                let initialize = LocalApiInitialization::parse(request)?;
+                let (_operation, cancel, dir, pairing) = self
+                    .begin_onboarding_op(&self.shutdown, false)
+                    .map_err(|_| {
+                        local_api::error(
+                            ApiCode::Conflict,
+                            "the node already exists or is changing state",
+                        )
+                    })?;
+                debug_assert!(pairing.is_none());
+                if dir.exists() || self.node_is_pairing() {
+                    return Err(local_api::error(
+                        ApiCode::Conflict,
+                        "the node already exists or is pairing",
+                    ));
+                }
+                let client = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(local_api::error(ApiCode::Cancelled, "onboarding cancelled")),
+                    result = NativeClient::with_external_file_backend(self.file_data.into_native_file_transfer_backend(), initialize.open(&dir)) => result.map_err(local_api::failed("could not initialize the node"))?,
+                };
+                let client = self
+                    .install_new_client(client, &cancel)
+                    .await
+                    .map_err(|_| local_api::error(ApiCode::Cancelled, "onboarding cancelled"))?;
+                self.start_local_api_node_work(&client, initialize.invitation);
+                Ok(ApiResponse::Ok)
+            }
+            ApiRequest::PairStart { alias } => {
+                match self.start_pairing(alias.clone(), &self.shutdown).await {
+                    UserControlResponse::Code { code } => {
+                        self.watch_local_api_pairing(&code);
+                        Ok(ApiResponse::PairingStarted {
+                            pairing_text: code.into(),
+                        })
+                    }
+                    _ => Err(local_api::error(
+                        ApiCode::Conflict,
+                        "could not start pairing",
+                    )),
+                }
+            }
+            ApiRequest::PairCancel => {
+                self.cancel_pairing(&self.shutdown).await;
+                Ok(ApiResponse::Ok)
+            }
+            ApiRequest::LeaveNetwork { confirm } => {
+                let client = self.require_client().map_err(|_| {
+                    local_api::error(ApiCode::NotRunning, "the node is not running")
+                })?;
+                // Leaving changes membership on this generation. The host
+                // retains ownership so callers can observe Removed and reapply.
+                local_api::leave_network(&client, *confirm).await
+            }
+            _ => unreachable!("only host lifecycle requests reach this hook"),
+        }
+    }
+
+    fn watch_local_api_pairing(self: &Arc<Self>, code: &str) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.pairing_watched || state.pairing_code.as_deref() != Some(code) {
+                return;
+            }
+            state.pairing_watched = true;
+        }
+        let host = Arc::downgrade(self);
+        let cancel = self.shutdown.clone();
+        let code = code.to_owned();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+                }
+                let Some(host) = host.upgrade() else { break };
+                let current = {
+                    let state = host.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.pairing_code.as_deref() == Some(code.as_str())
+                };
+                if !current {
+                    break;
+                }
+                host.advance_pairing_if_received(&cancel).await;
+            }
+        });
+    }
+
+    fn node_is_pairing(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pairing_code
+            .is_some()
+    }
+
+    async fn suspend_node(&self) -> ApiResult {
+        let (client, pairing, suspension, mut throughput) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.onboarding_busy || state.opening_existing || state.shutting_down {
+                return Err(local_api::error(
+                    ApiCode::Busy,
+                    "another node transition is in progress",
+                ));
+            }
+            if state.suspended {
+                return Ok(ApiResponse::Ok);
+            }
+            if state.client.is_none() && state.pairing.is_none() {
+                return Err(local_api::error(
+                    ApiCode::NotRunning,
+                    "the node is not running",
+                ));
+            }
+            state.onboarding_busy = true;
+            state.pairing_code = None;
+            if let Some(cancel) = state.local_api_cancel.take() {
+                cancel.cancel();
+            }
+            *self.active_client.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            (
+                state.client.clone(),
+                state.pairing.take(),
+                state.suspension_task.take(),
+                std::mem::take(&mut state.throughput_tasks),
+            )
+        };
+        let _operation = OnboardingOpGuard { host: self };
+        if let Some(pairing) = pairing {
+            pairing
+                .close()
+                .await
+                .map_err(local_api::failed("could not stop pairing"))?;
+            return Ok(ApiResponse::Ok);
+        }
+        let client = client.expect("a client or pairing was reserved");
+        self.agent_hub.clear_on_agent_disconnect();
+        throughput.shutdown().await;
+        if let Some(task) = suspension {
+            task.abort();
+            let _ = task.await;
+        }
+        let retired = local_api::retire(&client).await;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.client = None;
+            state.suspended = true;
+        }
+        retired.map_err(local_api::failed("could not completely stop the node"))?;
+        Ok(ApiResponse::Ok)
+    }
+}
+
+#[cfg(windows)]
+impl LocalApiHostHooks for ServiceNodeHost {
+    fn node(&self) -> LocalApiHostNode {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(client), Some(cancel)) = (&state.client, &state.local_api_cancel) {
+            return LocalApiHostNode::Running(LocalApiLiveClient {
+                client: client.clone(),
+                cancel: cancel.clone(),
+            });
+        }
+        LocalApiHostNode::Inactive(if state.opening_existing || state.onboarding_busy {
+            ApiStage::Starting
+        } else if state.pairing_code.is_some() {
+            ApiStage::Pairing
+        } else if state.suspended {
+            ApiStage::Down
+        } else {
+            ApiStage::Unconfigured
+        })
+    }
+
+    fn lifecycle(self: Arc<Self>, request: &ApiRequest) -> LocalApiHostFuture<'_> {
+        Box::pin(async move {
+            self.local_api_lifecycle(request)
+                .await
+                .unwrap_or_else(ApiResponse::from)
+        })
+    }
+
+    fn set_service(&self, service: Service, enabled: bool) -> LocalApiHostFuture<'_> {
+        Box::pin(async move {
+            let result = match service {
+                Service::Clipboard => {
+                    let result = self.set_clipboard_enabled(enabled).await;
+                    if result
+                        .as_ref()
+                        .is_err_and(|error| error.to_string() == SERVICE_CLIPBOARD_UNAVAILABLE)
+                    {
+                        return local_api::error(
+                            ApiCode::NoInteractiveCompanion,
+                            SERVICE_CLIPBOARD_UNAVAILABLE,
+                        )
+                        .into();
+                    }
+                    result
+                }
+                Service::Files => self.set_files_enabled(enabled).await,
+                _ => unreachable!("only host-owned services reach this hook"),
+            };
+            local_api_file_result(result, "could not change the service")
+        })
+    }
+
+    fn send_cli_staged_file<'a>(
+        &'a self,
+        target: local_api::NodeAddress,
+        relative_name: &'a str,
+        staged_path: &'a Path,
+    ) -> Option<Pin<Box<dyn Future<Output = Result<String, local_api::LocalApiError>> + Send + 'a>>>
+    {
+        Some(Box::pin(async move {
+            let client = self
+                .active_client()
+                .ok_or_else(|| local_api::error(ApiCode::NotRunning, "the node is not running"))?;
+            client
+                .send_staged_local_file(target, relative_name, staged_path)
+                .await
+                .map_err(local_api::failed("could not start the peer file transfer"))
+        }))
+    }
+
+    fn stage_cli_receive_file<'a>(
+        &'a self,
+        task_id: &'a str,
+        receipt: &'a miocube_types::files::FileReceipt,
+        dest: &'a Path,
+        cancel: CancellationToken,
+    ) -> Option<Pin<Box<dyn Future<Output = Result<(), local_api::LocalApiError>> + Send + 'a>>>
+    {
+        Some(Box::pin(async move {
+            self.require_file_data().map_err(|_| {
+                local_api::error(
+                    ApiCode::NoInteractiveCompanion,
+                    ERR_NO_INTERACTIVE_COMPANION,
+                )
+            })?;
+            let client = self
+                .active_client()
+                .ok_or_else(|| local_api::error(ApiCode::NotRunning, "the node is not running"))?;
+            let saved = client
+                .runtime()
+                .files
+                .saved_cli_file(task_id, receipt)
+                .ok_or_else(|| {
+                    local_api::error(
+                        ApiCode::Conflict,
+                        "the file receipt does not match a completed receive task",
+                    )
+                })?;
+            self.file_data
+                .stage_saved_file(receipt, &saved, dest, cancel)
+                .await
+                .map_err(|error| match error {
+                    IpcError::NoInteractiveCompanion => local_api::error(
+                        ApiCode::NoInteractiveCompanion,
+                        ERR_NO_INTERACTIVE_COMPANION,
+                    ),
+                    IpcError::Io(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        local_api::error(ApiCode::Cancelled, "file staging was cancelled")
+                    }
+                    IpcError::Io(error) if error.kind() == io::ErrorKind::InvalidData => {
+                        local_api::error(
+                            ApiCode::Conflict,
+                            "the saved file no longer matches its receipt",
+                        )
+                    }
+                    _ => local_api::error(ApiCode::Internal, "could not stage the saved file"),
+                })
+        }))
+    }
+
+    fn files<'a>(&'a self, operation: LocalApiFileOperation<'a>) -> LocalApiHostFuture<'a> {
+        Box::pin(async move {
+            use LocalApiFileOperation::*;
+            let decision = match operation {
+                List => {
+                    let Some(client) = self.active_client() else {
+                        return local_api::error(ApiCode::NotRunning, "the node is not running")
+                            .into();
+                    };
+                    let tasks = client
+                        .file_tasks()
+                        .iter()
+                        .map(|task| {
+                            let mut dto = FileTaskStatusDto::from(task);
+                            dto.local_path = None;
+                            dto
+                        })
+                        .collect();
+                    return ApiResponse::Files { tasks };
+                }
+                Approve(task) => self.decide_file(task, true),
+                Reject(task) => self.decide_file(task, false),
+                Cancel(task) => self.cancel_file(task),
+                Resume(task) => {
+                    return local_api_file_result(
+                        self.resume_companion_send(task, None, None).await,
+                        "could not resume the file transfer",
+                    );
+                }
+                CleanupPartial(task) => {
+                    return local_api_file_result(
+                        self.cleanup_file_partial(task).await,
+                        "could not clean up the partial transfer",
+                    );
+                }
+            };
+            match decision {
+                Ok(false) => {
+                    local_api::error(ApiCode::Conflict, "file task is not awaiting that action")
+                        .into()
+                }
+                result => local_api_file_result(result, "could not update the file transfer"),
+            }
+        })
+    }
+}
+
+#[cfg(windows)]
+fn local_api_file_result<T>(result: Result<T, ClientError>, message: &'static str) -> ApiResponse {
+    match result {
+        Ok(_) => ApiResponse::Ok,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<IpcError>(),
+                Some(IpcError::NoInteractiveCompanion)
+            ) =>
+        {
+            local_api::error(
+                ApiCode::NoInteractiveCompanion,
+                ERR_NO_INTERACTIVE_COMPANION,
+            )
+            .into()
+        }
+        Err(error)
+            if matches!(
+                error.downcast_ref::<FileError>(),
+                Some(FileError::UnknownTask)
+            ) =>
+        {
+            local_api::error(ApiCode::NotFound, "file task does not exist").into()
+        }
+        Err(_) => local_api::error(ApiCode::Internal, message).into(),
+    }
+}
+
+async fn service_access(client: &NativeClient) -> Result<Arc<ServiceAccess>, ClientError> {
+    let runtime = client.runtime();
+    runtime.require_ready()?;
+    let node = runtime.node.lock().await;
+    runtime.services.lock().await.access_shared(&node)
+}
+
+fn parse_service_scope(scope: &str) -> Result<Service, serde_json::Error> {
+    serde_json::from_value(serde_json::Value::String(scope.to_owned()))
+}
+
+fn service_scope(service: Service) -> Result<String, serde_json::Error> {
+    serde_json::from_value(serde_json::to_value(service)?)
+}
+
+fn rpc_result<T>(result: Result<T, ClientError>) -> UserControlResponse {
+    rpc_response(result.map(|_| UserControlResponse::Ok))
+}
+
+fn rpc_response(result: Result<UserControlResponse, ClientError>) -> UserControlResponse {
+    match result {
+        Ok(response) => response,
+        Err(error) => UserControlResponse::Error {
+            message: error.to_string(),
+        },
+    }
+}
+
+fn file_data_error(error: IpcError) -> UserControlResponse {
+    match error {
+        IpcError::NoInteractiveCompanion => UserControlResponse::CodedError {
+            code: ERR_NO_INTERACTIVE_COMPANION.to_owned(),
+            message: "文件操作需要已连接的交互式用户伴随进程。".to_owned(),
+        },
+        other => UserControlResponse::Error {
+            message: other.to_string(),
+        },
+    }
+}
+
+fn file_rpc_result<T>(result: Result<T, ClientError>) -> UserControlResponse {
+    match result {
+        Err(error) => match error.downcast::<IpcError>() {
+            Ok(error) => file_data_error(*error),
+            Err(error) => rpc_result(Err::<(), _>(error)),
+        },
+        Ok(_) => UserControlResponse::Ok,
+    }
 }
 
 fn parse_optional_alias(raw: Option<String>) -> Result<Option<DeviceAlias>, String> {
@@ -1004,6 +2355,21 @@ impl UserControlBackend for ServiceNodeHost {
         conn_cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = UserControlResponse> + Send + 'a>> {
         Box::pin(async move {
+            if matches!(
+                &request,
+                UserControlRequest::SetFilesEnabled { enabled: true }
+                    | UserControlRequest::SetFileReceiveFolder { .. }
+                    | UserControlRequest::SubmitFileShare { .. }
+                    | UserControlRequest::CancelFileShare { .. }
+                    | UserControlRequest::CancelFile { .. }
+                    | UserControlRequest::SavedFilePath { .. }
+                    | UserControlRequest::ContinueFile { .. }
+                    | UserControlRequest::ClearFilePartial { .. }
+                    | UserControlRequest::DecideFile { approve: true, .. }
+            ) && !self.file_data.is_attached()
+            {
+                return file_data_error(IpcError::NoInteractiveCompanion);
+            }
             match request {
                 UserControlRequest::Ping { seq } => UserControlResponse::Pong { seq },
                 UserControlRequest::GetUiSnapshot => {
@@ -1067,7 +2433,10 @@ impl UserControlBackend for ServiceNodeHost {
                                 message: "会话已断开，已取消未提交操作".to_owned(),
                             };
                         }
-                        res = NativeClient::create_named(&dir, Ipv4Addr::UNSPECIFIED, alias.as_ref()) => res,
+                        res = NativeClient::with_external_file_backend(
+                            self.file_data.into_native_file_transfer_backend(),
+                            NativeClient::create_named(&dir, Ipv4Addr::UNSPECIFIED, alias.as_ref()),
+                        ) => res,
                     };
                     match created {
                         Ok(client) => match self.install_new_client(client, &op_cancel).await {
@@ -1116,17 +2485,16 @@ impl UserControlBackend for ServiceNodeHost {
                                 message: "会话已断开，已取消未提交操作".to_owned(),
                             };
                         }
-                        res = NativeClient::join_named(
-                            &dir,
-                            &invitation,
-                            Ipv4Addr::UNSPECIFIED,
-                            alias.as_ref(),
+                        res = NativeClient::with_external_file_backend(
+                            self.file_data.into_native_file_transfer_backend(),
+                            NativeClient::join_named(&dir, &invitation, Ipv4Addr::UNSPECIFIED, alias.as_ref()),
                         ) => res,
                     };
                     match joined {
                         Ok(client) => {
                             {
-                                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut state =
+                                    self.state.lock().unwrap_or_else(|e| e.into_inner());
                                 state.invitation = Some(invitation.clone());
                             }
                             match self.install_new_client(client, &op_cancel).await {
@@ -1165,100 +2533,9 @@ impl UserControlBackend for ServiceNodeHost {
                     }
                 }
                 UserControlRequest::StartPairing { alias } => {
-                    let alias = match parse_optional_alias(alias) {
-                        Ok(a) => a,
-                        Err(message) => return UserControlResponse::Error { message },
-                    };
-                    {
-                        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if !state.shutting_down
-                            && !conn_cancel.is_cancelled()
-                            && state.client.is_none()
-                            && let Some(code) = &state.pairing_code
-                        {
-                            return UserControlResponse::Code { code: code.clone() };
-                        }
-                    }
-                    let (_op_guard, op_cancel, dir, _) =
-                        match self.begin_onboarding_op(&conn_cancel, false) {
-                            Ok(v) => v,
-                            Err(message) => return UserControlResponse::Error { message },
-                        };
-                    let started = tokio::select! {
-                        biased;
-                        _ = op_cancel.cancelled() => {
-                            return UserControlResponse::Error {
-                                message: "操作已取消".to_owned(),
-                            };
-                        }
-                        _ = conn_cancel.cancelled() => {
-                            return UserControlResponse::Error {
-                                message: "会话已断开，已取消未提交操作".to_owned(),
-                            };
-                        }
-                        res = NativePairing::start_named(
-                            &dir,
-                            Ipv4Addr::UNSPECIFIED,
-                            Default::default(),
-                            alias,
-                        ) => res,
-                    };
-                    match started {
-                        Ok(pairing) => match pairing.information().text() {
-                            Ok(code) => {
-                                let cancelled = {
-                                    let mut state =
-                                        self.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    if state.shutting_down || op_cancel.is_cancelled() {
-                                        true
-                                    } else {
-                                        state.pairing = Some(pairing);
-                                        state.pairing_code = Some(code.clone());
-                                        return UserControlResponse::Code { code };
-                                    }
-                                };
-                                if cancelled {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_secs(2),
-                                        pairing.close(),
-                                    )
-                                    .await;
-                                }
-                                UserControlResponse::Error {
-                                    message: "操作已取消".to_owned(),
-                                }
-                            }
-                            Err(err) => {
-                                let _ = pairing.close().await;
-                                UserControlResponse::Error {
-                                    message: err.to_string(),
-                                }
-                            }
-                        },
-                        Err(err) => UserControlResponse::Error {
-                            message: err.to_string(),
-                        },
-                    }
+                    self.start_pairing(alias, &conn_cancel).await
                 }
-                UserControlRequest::CancelPairing => {
-                    let pairing = {
-                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if conn_cancel.is_cancelled() {
-                            return UserControlResponse::Error {
-                                message: "会话已断开，已取消未提交操作".to_owned(),
-                            };
-                        }
-                        if let Some(cancel) = state.onboarding_cancel.as_ref() {
-                            cancel.cancel();
-                        }
-                        state.pairing_code = None;
-                        state.pairing.take()
-                    };
-                    if let Some(pairing) = pairing {
-                        let _ = tokio::time::timeout(Duration::from_secs(2), pairing.close()).await;
-                    }
-                    UserControlResponse::Ok
-                }
+                UserControlRequest::CancelPairing => self.cancel_pairing(&conn_cancel).await,
                 UserControlRequest::CreateInvitation => {
                     let Some(client) = self.active_client() else {
                         return UserControlResponse::Error {
@@ -1440,7 +2717,8 @@ impl UserControlBackend for ServiceNodeHost {
                             message: "节点尚未打开".to_owned(),
                         };
                     };
-                    let Ok(permit) = self.recovery_export_permits.clone().try_acquire_owned() else {
+                    let Ok(permit) = self.recovery_export_permits.clone().try_acquire_owned()
+                    else {
                         return UserControlResponse::Error {
                             message: "正在导出另一张恢复卡，请稍后重试。".to_owned(),
                         };
@@ -1670,139 +2948,62 @@ impl UserControlBackend for ServiceNodeHost {
                     }
                 }
                 UserControlRequest::SetFilesEnabled { enabled } => {
-                    if enabled {
-                        // ADR 0028: LocalSystem must never enable native file receiving
-                        // or touch user receive folders until T5 (MIOPUNCH-293) proxies
-                        // user-file storage through the Medium-IL User Companion.
-                        return UserControlResponse::Error {
-                            message: SERVICE_USER_FILE_IO_UNAVAILABLE.to_owned(),
-                        };
-                    }
-                    let Some(client) = self.active_client() else {
-                        return UserControlResponse::Error {
-                            message: "节点尚未打开".to_owned(),
-                        };
+                    file_rpc_result(self.set_files_enabled(enabled).await)
+                }
+                UserControlRequest::SetFileReceiveFolder { folder } => {
+                    let path = match &folder {
+                        FileReceiveFolderDto::SystemDownloads => None,
+                        FileReceiveFolderDto::ChosenDirectory { path } => Some(path.clone()),
                     };
-                    match client.disable_files().await {
-                        Ok(()) => UserControlResponse::Ok,
-                        Err(err) => UserControlResponse::Error {
-                            message: err.to_string(),
-                        },
+                    match self.file_data.set_receive_dir(path).await {
+                        Ok(_) => {
+                            *self.receive_folder.lock().unwrap() = folder;
+                            UserControlResponse::Ok
+                        }
+                        Err(error) => file_data_error(error),
                     }
                 }
-                UserControlRequest::SetFileReceiveFolder { .. } => {
-                    // ADR 0028: LocalSystem must never accept or open caller-supplied user paths.
-                    UserControlResponse::Error {
-                        message: SERVICE_USER_FILE_IO_UNAVAILABLE.to_owned(),
-                    }
+                UserControlRequest::SubmitFileShare { peer, paths } => file_rpc_result(
+                    self.submit_companion_share(&peer, paths, &conn_cancel)
+                        .await,
+                ),
+                UserControlRequest::CancelFileShare { group } => rpc_result(
+                    self.require_client()
+                        .and_then(|client| client.cancel_file_share(group)),
+                ),
+                UserControlRequest::SavedFilePath { task } => {
+                    rpc_response(self.require_client().map(|client| {
+                        UserControlResponse::SavedFilePath {
+                            // This is journal metadata; only the companion opens the path.
+                            path: client
+                                .runtime()
+                                .files
+                                .tasks
+                                .status_for(&task)
+                                .and_then(|status| status.saved_receive_path().map(Path::to_owned)),
+                        }
+                    }))
                 }
-                UserControlRequest::SubmitFileShare { .. } => {
-                    // ADR 0028: LocalSystem must never open caller-supplied user paths;
-                    // T5 (MIOPUNCH-293) will stream user files from Medium-IL companion.
-                    UserControlResponse::Error {
-                        message: SERVICE_USER_FILE_IO_UNAVAILABLE.to_owned(),
-                    }
+                UserControlRequest::CancelFile { task } => file_rpc_result(self.cancel_file(&task)),
+                UserControlRequest::AbandonFile { task } => rpc_result(
+                    self.require_client()
+                        .and_then(|client| client.abandon_file(&task)),
+                ),
+                UserControlRequest::ClearFilePartial { task } => {
+                    file_rpc_result(self.cleanup_file_partial(&task).await)
                 }
-                UserControlRequest::CancelFileShare { group } => {
-                    let Some(client) = self.active_client() else {
-                        return UserControlResponse::Error {
-                            message: "节点尚未打开".to_owned(),
-                        };
-                    };
-                    match client.cancel_file_share(group) {
-                        Ok(_) => UserControlResponse::Ok,
-                        Err(err) => UserControlResponse::Error {
-                            message: err.to_string(),
-                        },
-                    }
-                }
-                UserControlRequest::SavedFilePath { .. } => UserControlResponse::Error {
-                    message: SERVICE_USER_FILE_IO_UNAVAILABLE.to_owned(),
-                },
-                UserControlRequest::CancelFile { task } => {
-                    let Some(client) = self.active_client() else {
-                        return UserControlResponse::Error {
-                            message: "节点尚未打开".to_owned(),
-                        };
-                    };
-                    match client.cancel_file(&task) {
-                        Ok(_) => UserControlResponse::Ok,
-                        Err(err) => UserControlResponse::Error {
-                            message: err.to_string(),
-                        },
-                    }
-                }
-                UserControlRequest::AbandonFile { task } => {
-                    let Some(client) = self.active_client() else {
-                        return UserControlResponse::Error {
-                            message: "节点尚未打开".to_owned(),
-                        };
-                    };
-                    match client.abandon_file(&task) {
-                        Ok(()) => UserControlResponse::Ok,
-                        Err(err) => UserControlResponse::Error {
-                            message: err.to_string(),
-                        },
-                    }
-                }
-                UserControlRequest::ClearFilePartial { .. } => UserControlResponse::Error {
-                    message: SERVICE_USER_FILE_IO_UNAVAILABLE.to_owned(),
-                },
-                UserControlRequest::CheckFileResult { task } => {
-                    let Some(client) = self.active_client() else {
-                        return UserControlResponse::Error {
-                            message: "节点尚未打开".to_owned(),
-                        };
-                    };
-                    match client.check_file_result(&task).await {
-                        Ok(()) => UserControlResponse::Ok,
-                        Err(err) => UserControlResponse::Error {
-                            message: err.to_string(),
-                        },
-                    }
-                }
-                UserControlRequest::ContinueFile { .. } => {
-                    // ADR 0028: LocalSystem must never reopen journaled user source
-                    // paths or write received user files; deferred to T5 (MIOPUNCH-293).
-                    UserControlResponse::Error {
-                        message: SERVICE_USER_FILE_IO_UNAVAILABLE.to_owned(),
-                    }
-                }
+                UserControlRequest::CheckFileResult { task } => rpc_result(
+                    async { self.require_client()?.check_file_result(&task).await }.await,
+                ),
+                UserControlRequest::ContinueFile { task, path } => file_rpc_result(
+                    self.resume_companion_send(&task, path, Some(&conn_cancel))
+                        .await,
+                ),
                 UserControlRequest::DecideFile { task, approve } => {
-                    if approve {
-                        return UserControlResponse::Error {
-                            message: SERVICE_USER_FILE_IO_UNAVAILABLE.to_owned(),
-                        };
-                    }
-                    let Some(client) = self.active_client() else {
-                        return UserControlResponse::Error {
-                            message: "节点尚未打开".to_owned(),
-                        };
-                    };
-                    match client.reject_file(&task) {
-                        Ok(_) => UserControlResponse::Ok,
-                        Err(err) => UserControlResponse::Error {
-                            message: err.to_string(),
-                        },
-                    }
+                    file_rpc_result(self.decide_file(&task, approve))
                 }
                 UserControlRequest::SetClipboardEnabled { enabled } => {
-                    if enabled {
-                        return UserControlResponse::Error {
-                            message: SERVICE_CLIPBOARD_UNAVAILABLE.to_owned(),
-                        };
-                    }
-                    let Some(client) = self.active_client() else {
-                        return UserControlResponse::Error {
-                            message: "节点尚未打开".to_owned(),
-                        };
-                    };
-                    match client.disable_clipboard().await {
-                        Ok(()) => UserControlResponse::Ok,
-                        Err(err) => UserControlResponse::Error {
-                            message: err.to_string(),
-                        },
-                    }
+                    rpc_result(self.set_clipboard_enabled(enabled).await)
                 }
                 UserControlRequest::SetClipboardAccess { peer, allowed } => {
                     let Some(client) = self.active_client() else {
@@ -2032,6 +3233,29 @@ impl UserControlBackend for ServiceNodeHost {
                         },
                     }
                 }
+                UserControlRequest::CreateGuestInvitation {
+                    alias,
+                    services,
+                    ttl_secs,
+                } => rpc_response(
+                    self.create_guest_invitation(alias, services, ttl_secs)
+                        .await,
+                ),
+                UserControlRequest::ListGuests => rpc_response(self.list_guests().await),
+                UserControlRequest::RevokeGuest { node } => {
+                    rpc_result(self.revoke_guest(&node).await)
+                }
+                UserControlRequest::GetRemoteProviderPolicies => {
+                    rpc_response(self.remote_provider_policies().await)
+                }
+                UserControlRequest::SetRemoteProviderPolicy {
+                    provider,
+                    scope,
+                    allowed,
+                } => rpc_result(
+                    self.set_remote_provider_policy(&provider, &scope, allowed)
+                        .await,
+                ),
             }
         })
     }
@@ -2117,6 +3341,7 @@ struct ActiveCompanionSession {
     generation: u64,
     pid: u32,
     session_id: u32,
+    sid: String,
     cancel: CancellationToken,
 }
 
@@ -2130,7 +3355,8 @@ pub struct UserBridgeHub {
     control_backend: Arc<dyn UserControlBackend>,
     viewer_opener: Arc<dyn UserViewerSessionOpener>,
     service_node_host: Option<Arc<ServiceNodeHost>>,
-    collab_hub: Arc<super::collab_bridge::CollabHub>,
+    collab_hub: Arc<CollabHub>,
+    file_data: Arc<ServiceFileDataHub>,
     active_companion: Mutex<Option<ActiveCompanionSession>>,
     next_companion_gen: AtomicU64,
     control_permits: Arc<tokio::sync::Semaphore>,
@@ -2182,7 +3408,8 @@ impl UserBridgeHub {
             control_backend,
             viewer_opener,
             service_node_host: None,
-            collab_hub: Arc::new(super::collab_bridge::CollabHub::new()),
+            collab_hub: Arc::new(CollabHub::new()),
+            file_data: Arc::new(ServiceFileDataHub::new()),
             active_companion: Mutex::new(None),
             next_companion_gen: AtomicU64::new(1),
             control_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_HANDSHAKES)),
@@ -2199,11 +3426,17 @@ impl UserBridgeHub {
         log_error: Arc<Mutex<Option<String>>>,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
-        let host = ServiceNodeHost::new(
+        let collab_hub = Arc::new(CollabHub::new());
+        #[cfg(windows)]
+        agent_hub.configure_companion_drag(&collab_hub);
+        let file_data = Arc::new(ServiceFileDataHub::new());
+        let host = ServiceNodeHost::with_companion_hubs(
             config.data_dir.clone(),
             Arc::clone(&agent_hub),
             leases.clone(),
             shutdown,
+            collab_hub.clone(),
+            file_data.clone(),
         );
         let opener = ServiceViewerOpener::new(Arc::clone(&host));
         Arc::new(Self {
@@ -2215,7 +3448,8 @@ impl UserBridgeHub {
             control_backend: Arc::clone(&host) as Arc<dyn UserControlBackend>,
             viewer_opener: opener as Arc<dyn UserViewerSessionOpener>,
             service_node_host: Some(host),
-            collab_hub: Arc::new(super::collab_bridge::CollabHub::new()),
+            collab_hub,
+            file_data,
             active_companion: Mutex::new(None),
             next_companion_gen: AtomicU64::new(1),
             control_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONTROL_HANDSHAKES)),
@@ -2224,8 +3458,13 @@ impl UserBridgeHub {
         })
     }
 
-    pub fn collab_hub(&self) -> &Arc<super::collab_bridge::CollabHub> {
+    pub fn collab_hub(&self) -> &Arc<CollabHub> {
         &self.collab_hub
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file_data_hub(&self) -> &Arc<ServiceFileDataHub> {
+        &self.file_data
     }
 
     pub fn service_node_host(&self) -> Option<&Arc<ServiceNodeHost>> {
@@ -2322,19 +3561,40 @@ impl UserBridgeHub {
         Ok((client, server_task))
     }
 
-    /// Serves one accepted User Pipe connection, routing `PipeRole::UserCompanion`
-    /// to Conn #1 (Control RPC) and `PipeRole::UserViewer` to Conn #2 (Viewer
-    /// Media Proxy).
-    pub async fn serve_connection<S, F>(
+    fn bind_sibling(
+        &self,
+        role: PipeRole,
+        client: ValidatedPipeClient,
+        sid: Option<&str>,
+    ) -> Result<(u64, CancellationToken), IpcError> {
+        self.active_companion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|active| {
+                active.pid == client.pid
+                    && active.session_id == client.session_id
+                    && (role != PipeRole::UserFileData || sid == Some(active.sid.as_str()))
+                    && !active.cancel.is_cancelled()
+            })
+            .map(|active| (active.generation, active.cancel.child_token()))
+            .ok_or_else(|| {
+                IpcError::UnauthorizedClient(format!(
+                    "{role:?} rejected: no matching active UserCompanion Conn #1"
+                ))
+            })
+    }
+
+    /// Serves an in-memory companion connection using a deterministic test SID.
+    pub async fn serve_connection<F>(
         self: &Arc<Self>,
-        stream: S,
+        stream: tokio::io::DuplexStream,
         client: ValidatedPipeClient,
         shutdown: CancellationToken,
         session_cancel: CancellationToken,
         verify_active_session: F,
     ) -> Result<(), IpcError>
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         F: FnMut() -> Option<u32> + Send,
     {
         self.serve_connection_with_handshake_permit(
@@ -2351,7 +3611,31 @@ impl UserBridgeHub {
     /// Same as [`Self::serve_connection`], releasing the pre-handshake admission
     /// permit as soon as the connection is classified into its role-specific
     /// quota so active Conn #2 viewers can never starve Conn #1 control capacity.
-    pub async fn serve_connection_with_handshake_permit<S, F>(
+    pub async fn serve_connection_with_handshake_permit<F>(
+        self: &Arc<Self>,
+        stream: tokio::io::DuplexStream,
+        client: ValidatedPipeClient,
+        shutdown: CancellationToken,
+        session_cancel: CancellationToken,
+        verify_active_session: F,
+        handshake_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<(), IpcError>
+    where
+        F: FnMut() -> Option<u32> + Send,
+    {
+        self.serve_authenticated_connection(
+            stream,
+            client,
+            shutdown,
+            session_cancel,
+            verify_active_session,
+            handshake_permit,
+            |_, _| Ok("S-1-5-21-1-2-3-1000".into()),
+        )
+        .await
+    }
+
+    pub(crate) async fn serve_authenticated_connection<S, F>(
         self: &Arc<Self>,
         mut stream: S,
         client: ValidatedPipeClient,
@@ -2359,6 +3643,7 @@ impl UserBridgeHub {
         session_cancel: CancellationToken,
         mut verify_active_session: F,
         handshake_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        authenticate_sid: impl Fn(&S, ValidatedPipeClient) -> Result<String, IpcError> + Send,
     ) -> Result<(), IpcError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -2367,6 +3652,7 @@ impl UserBridgeHub {
         let mut reader = FrameReader::new();
         let mut control_permit = None;
         let mut registration = None;
+        let mut file_binding = None;
         let mut viewer_binding: Option<(CancellationToken, tokio::sync::OwnedSemaphorePermit)> =
             None;
         let mut collab_binding: Option<(
@@ -2385,8 +3671,17 @@ impl UserBridgeHub {
             HANDSHAKE_TIMEOUT,
             WRITE_TIMEOUT,
             &mut verify_active_session,
-            |role| match role {
+            |stream, role| match role {
+                PipeRole::UserCompanion | PipeRole::UserFileData => {
+                    authenticate_sid(stream, client).map(Some)
+                }
+                _ => Ok(None),
+            },
+            |role, sid| match role {
                 PipeRole::UserCompanion => {
+                    let sid = sid.ok_or_else(|| {
+                        IpcError::UnauthorizedClient("missing authenticated console SID".into())
+                    })?;
                     let permit = Arc::clone(&self.control_permits)
                         .try_acquire_owned()
                         .map_err(|_| {
@@ -2405,6 +3700,7 @@ impl UserBridgeHub {
                             generation,
                             pid: client.pid,
                             session_id: client.session_id,
+                            sid,
                             cancel: cancel.clone(),
                         });
                     }
@@ -2417,23 +3713,7 @@ impl UserBridgeHub {
                     Ok(())
                 }
                 PipeRole::UserViewer => {
-                    let companion_cancel = {
-                        let slot = self
-                            .active_companion
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        slot.as_ref()
-                            .filter(|active| {
-                                active.pid == client.pid && active.session_id == client.session_id
-                            })
-                            .map(|active| active.cancel.child_token())
-                    }
-                    .ok_or_else(|| {
-                        IpcError::UnauthorizedClient(
-                            "UserViewer rejected: no matching active UserCompanion Conn #1"
-                                .to_owned(),
-                        )
-                    })?;
+                    let (_, companion_cancel) = self.bind_sibling(role, client, None)?;
                     let permit = Arc::clone(&self.viewer_permits)
                         .try_acquire_owned()
                         .map_err(|_| {
@@ -2445,23 +3725,8 @@ impl UserBridgeHub {
                     Ok(())
                 }
                 PipeRole::UserCollab => {
-                    let (companion_gen, companion_cancel) = {
-                        let slot = self
-                            .active_companion
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        slot.as_ref()
-                            .filter(|active| {
-                                active.pid == client.pid && active.session_id == client.session_id
-                            })
-                            .map(|active| (active.generation, active.cancel.child_token()))
-                    }
-                    .ok_or_else(|| {
-                        IpcError::UnauthorizedClient(
-                            "UserCollab rejected: no matching active UserCompanion Conn #1"
-                                .to_owned(),
-                        )
-                    })?;
+                    let (companion_gen, companion_cancel) =
+                        self.bind_sibling(role, client, None)?;
                     let permit = Arc::clone(&self.collab_permits)
                         .try_acquire_owned()
                         .map_err(|_| {
@@ -2470,6 +3735,19 @@ impl UserBridgeHub {
                             )
                         })?;
                     collab_binding = Some((companion_gen, companion_cancel, permit));
+                    Ok(())
+                }
+                PipeRole::UserFileData => {
+                    let (_, companion_cancel) = self.bind_sibling(role, client, sid.as_deref())?;
+                    let lease = ConnectionLeaseGuard::allocate(self.leases.clone());
+                    lease
+                        .try_acquire(LeaseKind::UserFileData {
+                            session_id: client.session_id,
+                        })
+                        .map_err(|error| {
+                            IpcError::UnauthorizedClient(error.description().to_owned())
+                        })?;
+                    file_binding = Some((companion_cancel, lease));
                     Ok(())
                 }
                 PipeRole::Agent => Err(IpcError::ProtocolViolation(
@@ -2559,6 +3837,34 @@ impl UserBridgeHub {
                 drop(collab_permit);
                 res
             }
+            PipeRole::UserFileData => {
+                drop(lease_guard);
+                drop(handshake_permit);
+                let Some((cancel, lease)) = file_binding else {
+                    return Err(IpcError::ProtocolViolation(
+                        "file data binding missing".to_owned(),
+                    ));
+                };
+                if cancel.is_cancelled() || session_cancel.is_cancelled() {
+                    return Ok(());
+                }
+                let _cancel_on_drop = cancel.clone().drop_guard();
+                let run =
+                    self.file_data
+                        .serve_connection(stream, reader, client, lease, cancel.clone());
+                tokio::pin!(run);
+                tokio::select! {
+                    biased;
+                    _ = session_cancel.cancelled() => {
+                        cancel.cancel();
+                        match tokio::time::timeout(super::collab_bridge::COLLAB_TEARDOWN_BUDGET, &mut run).await {
+                            Ok(result) => result,
+                            Err(_) => Err(IpcError::Timeout("UserFileData teardown")),
+                        }
+                    }
+                    result = &mut run => result,
+                }
+            }
             PipeRole::Agent => Err(IpcError::ProtocolViolation(
                 "unexpected Agent role on user pipe".to_owned(),
             )),
@@ -2617,11 +3923,16 @@ impl UserBridgeHub {
                         None => break,
                     },
                 };
-                if let Err(err) =
-                    write_json_frame_with_timeout(&mut write_half, &msg, WRITE_TIMEOUT).await
-                {
-                    debug!(%err, "Conn #1 control writer stopped");
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = writer_cancel.cancelled() => break,
+                    _ = writer_session_cancel.cancelled() => break,
+                    result = write_json_frame_with_timeout(&mut write_half, &msg, WRITE_TIMEOUT) => {
+                        if let Err(err) = result {
+                            debug!(%err, "Conn #1 control writer stopped");
+                            break;
+                        }
+                    }
                 }
             }
             writer_exited_signal.cancel();
@@ -2661,7 +3972,9 @@ impl UserBridgeHub {
                     if let Ok(ControlMessage::Shutdown { .. }) = serde_json::from_slice(&payload) {
                         break Ok(());
                     }
-                    break Err(IpcError::ProtocolViolation("malformed Conn #1 request".to_owned()));
+                    break Err(IpcError::ProtocolViolation(
+                        "malformed Conn #1 request".to_owned(),
+                    ));
                 }
             };
             drop(payload);
@@ -2788,7 +4101,10 @@ impl UserBridgeHub {
         })
         .await;
         rpc_tasks.abort_all();
-        while rpc_tasks.join_next().await.is_some() {}
+        let _ = tokio::time::timeout(VIEWER_CLOSE_DRAIN_TIMEOUT, async {
+            while rpc_tasks.join_next().await.is_some() {}
+        })
+        .await;
 
         drop(urgent_tx);
         drop(out_tx);
@@ -2797,7 +4113,6 @@ impl UserBridgeHub {
             .is_err()
         {
             writer_task.abort();
-            let _ = writer_task.await;
         }
         info!(
             pid = client.pid,
@@ -3905,11 +5220,14 @@ impl UserControlClient {
                         None => break,
                     },
                 };
-                if write_json_frame_with_timeout(&mut write_half, &env, WRITE_TIMEOUT)
-                    .await
-                    .is_err()
-                {
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = writer_cancel.cancelled() => break,
+                    result = write_json_frame_with_timeout(&mut write_half, &env, WRITE_TIMEOUT) => {
+                        if result.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             writer_closed.store(true, Ordering::Release);
@@ -4161,6 +5479,12 @@ impl UserControlClient {
             ))),
             Err(_) => Err(IpcError::Timeout("user control RPC response")),
         }
+    }
+
+    /// A sibling pipe is scoped to this exact Conn #1 session.
+    #[cfg(windows)]
+    pub fn session_cancellation(&self) -> CancellationToken {
+        self.cancel.child_token()
     }
 
     /// Explicitly shuts down Conn #1 immediately (cancelling reader/writer so
@@ -5056,10 +6380,16 @@ mod viewer_lifetime_and_audio_tests {
              relay=https://user:pass@example.com/\nrecovery_card=paper\n"
         );
         std::fs::write(&path, format!("token={tail}")).unwrap();
-        let text = read_redacted_service_log(Some(&path), Some(tail.len())).await.unwrap();
+        let text = read_redacted_service_log(Some(&path), Some(tail.len()))
+            .await
+            .unwrap();
         assert_eq!(text, format!("{safe}{}", "[redacted]\n".repeat(4)));
         assert!(read_redacted_service_log(None, None).await.is_err());
-        assert!(read_redacted_service_log(Some(&path.with_extension("missing")), None).await.is_err());
+        assert!(
+            read_redacted_service_log(Some(&path.with_extension("missing")), None)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -5085,7 +6415,7 @@ mod viewer_lifetime_and_audio_tests {
             )
             .await;
         assert!(
-            matches!(result, UserControlResponse::Error { message } if message == SERVICE_USER_FILE_IO_UNAVAILABLE)
+            matches!(result, UserControlResponse::CodedError { code, .. } if code == ERR_NO_INTERACTIVE_COMPANION)
         );
     }
 
@@ -5221,7 +6551,11 @@ mod viewer_lifetime_and_audio_tests {
             _peer: VerifyingKey,
             _settings: StreamSettings,
         ) -> Pin<
-            Box<dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>> + Send + 'a>,
+            Box<
+                dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>>
+                    + Send
+                    + 'a,
+            >,
         > {
             Box::pin(async {
                 Err(UserViewerOpenFailure {
@@ -5443,9 +6777,7 @@ mod viewer_lifetime_and_audio_tests {
         // Replacement Conn #1 (PID 9102, same session 1) must succeed well before the
         // 1.5s RPC drain finishes and must immediately update active_user_companion().
         let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
-        while leases.active_user_companion().is_some()
-            && tokio::time::Instant::now() < deadline
-        {
+        while leases.active_user_companion().is_some() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(

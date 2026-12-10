@@ -1,0 +1,1447 @@
+use std::sync::Mutex as SyncMutex;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures_util::FutureExt as _;
+use miocube_types::files::FileReceipt;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt as _;
+use zeroize::Zeroizing;
+
+use crate::{
+    file_transfer::{self, FileError, FileFuture, FileSource, FileState},
+    spool_file::SpoolFile,
+    terminal::{self, TerminalInput, TerminalOutput, TerminalRequest},
+    windows_service::{BinaryChannelKind, LeaseKind, write_raw_frame},
+};
+
+use super::*;
+
+const FILE_CHUNK: usize = 64 * 1024;
+const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024; // Shared native spool budget.
+static HOST_FILE_BYTES: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_FILE_BYTES as usize);
+static DISK_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+async fn disk_permit() -> tokio::sync::SemaphorePermit<'static> {
+    DISK_WORKERS
+        .acquire()
+        .await
+        .expect("static disk worker pool")
+}
+
+pub(super) struct NativeStream {
+    client: Arc<NativeClient>,
+    id: Option<String>,
+    kind: NativeKind,
+}
+
+enum NativeKind {
+    Terminal,
+    Forward,
+    File,
+}
+
+impl NativeStream {
+    fn new(client: Arc<NativeClient>, id: String, kind: NativeKind) -> Self {
+        Self {
+            client,
+            id: Some(id),
+            kind,
+        }
+    }
+
+    fn id(&self) -> &str {
+        self.id.as_deref().expect("open native stream")
+    }
+
+    pub(super) fn forward(client: Arc<NativeClient>, id: String) -> Self {
+        Self::new(client, id, NativeKind::Forward)
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.id = None;
+    }
+
+    pub(super) async fn stop(&mut self, graceful: bool) {
+        let Some(id) = self.id.clone() else { return };
+        stop_native(&self.client, &id, &self.kind, graceful).await;
+        self.id = None;
+    }
+}
+
+impl Drop for NativeStream {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else { return };
+        if matches!(self.kind, NativeKind::File) {
+            let _ = self.client.cancel_file(&id);
+        } else {
+            // Covers abrupt cancellation of the LocalAPI task itself. On EOF
+            // and explicit close the pump awaits the same cleanup before return.
+            let client = self.client.clone();
+            let kind = if matches!(self.kind, NativeKind::Terminal) {
+                NativeKind::Terminal
+            } else {
+                NativeKind::Forward
+            };
+            tokio::spawn(async move {
+                stop_native(&client, &id, &kind, false).await;
+            });
+        }
+    }
+}
+
+async fn stop_native(client: &NativeClient, id: &str, kind: &NativeKind, graceful: bool) {
+    match kind {
+        NativeKind::Terminal if graceful => {
+            let _ = client.detach_terminal(id).await;
+        }
+        NativeKind::Terminal => {
+            let _ = client.cancel_terminal(id).await;
+        }
+        NativeKind::Forward => {
+            let _ = client.stop_forwarding(id).await;
+        }
+        NativeKind::File => {
+            let _ = client.cancel_file(id);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Staged(Arc<SyncMutex<SpoolFile>>);
+
+impl Staged {
+    fn create(dir: &Path) -> io::Result<Self> {
+        Ok(Self(Arc::new(SyncMutex::new(SpoolFile::create_in(dir)?))))
+    }
+
+    async fn append(&self, bytes: Zeroizing<Vec<u8>>) -> ApiResult<()> {
+        let spool = self.0.clone();
+        let permit = disk_permit().await;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            spool.lock().unwrap().append(&bytes)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| error(Code::Internal, "could not stage file data"))
+    }
+
+    async fn into_host_path(self, dir: &Path, size: u64) -> ApiResult<HostFile> {
+        let dir = dir.to_owned();
+        let permit = disk_permit().await;
+        tokio::task::spawn_blocking(move || -> ApiResult<HostFile> {
+            let _permit = permit;
+            let file = HostFile::create(&dir, size)?;
+            // SpoolFile's Windows handle is exclusive. Commit into private
+            // host storage so the hook can open the path after the handle closes.
+            let spool = Arc::into_inner(self.0)
+                .expect("an upload spool has one owner before handoff")
+                .into_inner()
+                .unwrap();
+            spool
+                .commit(&file.path)
+                .map_err(|_| error(Code::Internal, "could not hand off the staged upload"))?;
+            Ok(file)
+        })
+        .await
+        .map_err(|_| error(Code::Internal, "file staging worker stopped"))?
+    }
+
+    fn spawn_read(
+        &self,
+        permit: tokio::sync::SemaphorePermit<'static>,
+        offset: u64,
+        length: usize,
+    ) -> tokio::task::JoinHandle<Result<Vec<u8>, FileError>> {
+        let spool = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut bytes = vec![0; length];
+            spool
+                .lock()
+                .unwrap()
+                .read_exact_at(offset, &mut bytes)
+                .map_err(|_| FileError::SourceFailed)?;
+            Ok(bytes)
+        })
+    }
+}
+
+impl FileSource for Staged {
+    fn read_at(&mut self, offset: u64, length: usize) -> FileFuture<'_, Vec<u8>> {
+        Box::pin(async move {
+            self.spawn_read(disk_permit().await, offset, length)
+                .await
+                .map_err(|_| FileError::SourceFailed)?
+        })
+    }
+}
+
+struct HostFile {
+    directory: PathBuf,
+    path: PathBuf,
+    _budget: tokio::sync::SemaphorePermit<'static>,
+}
+
+impl HostFile {
+    fn create(parent: &Path, size: u64) -> ApiResult<Self> {
+        let budget = HOST_FILE_BYTES
+            .try_acquire_many(size as u32)
+            .map_err(|_| error(Code::Busy, "the host file staging budget is exhausted"))?;
+        let directory = parent.join(format!(".localapi-file-{:032x}", rand::random::<u128>()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&directory)
+            .map_err(|_| error(Code::Internal, "could not allocate host file staging"))?;
+        Ok(Self {
+            path: directory.join("file"),
+            directory,
+            _budget: budget,
+        })
+    }
+
+    fn for_receive(parent: &Path, size: u64) -> ApiResult<Self> {
+        let file = Self::create(parent, size)?;
+        // The companion hook opens an existing destination for writing.
+        // Publish an empty private spool and release its exclusive handle.
+        SpoolFile::create_in(&file.directory)
+            .and_then(|spool| spool.commit(&file.path))
+            .map_err(|_| {
+                error(
+                    Code::Internal,
+                    "could not create the host receive destination",
+                )
+            })?;
+        Ok(file)
+    }
+}
+
+impl Drop for HostFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.directory);
+    }
+}
+
+struct Upload {
+    source: Option<Staged>,
+    target: NodeId,
+    name: String,
+    size: u64,
+    received: u64,
+    digest: Sha256,
+    expected: String,
+}
+
+struct Download {
+    source: Staged,
+    receipt: FileReceipt,
+    sent: u64,
+    read: Option<tokio::task::JoinHandle<Result<Vec<u8>, FileError>>>,
+}
+
+enum Resource {
+    Terminal(TerminalSession),
+    Forward(NativeStream),
+    Upload(Upload),
+    SendingFile {
+        owner: NativeStream,
+        total: u64,
+        reported: Option<u64>,
+        _host_file: Option<HostFile>,
+    },
+    Download(Download),
+}
+
+enum Output {
+    Bytes(Vec<u8>),
+    Progress { completed: u64, total: u64 },
+    Complete(Option<i32>),
+}
+
+impl Resource {
+    async fn stop(&mut self, graceful: bool) {
+        match self {
+            Self::Terminal(session) => session.stop(graceful).await,
+            Self::Forward(owner) | Self::SendingFile { owner, .. } => owner.stop(graceful).await,
+            Self::Upload(_) | Self::Download(_) => {}
+        }
+    }
+
+    fn receipt(&self) -> Option<FileReceipt> {
+        match self {
+            Self::Download(download) => Some(download.receipt.clone()),
+            _ => None,
+        }
+    }
+
+    async fn next_output(&mut self) -> ApiResult<Output> {
+        match self {
+            Self::Terminal(session) => session.next_output().await,
+            Self::Download(download) => {
+                let len = (download.receipt.size - download.sent).min(FILE_CHUNK as u64) as usize;
+                if len == 0 {
+                    return Ok(Output::Complete(None));
+                }
+                // A control frame may win select! while this read is pending.
+                // Keep its handle and do not start a second read for the same bytes.
+                if download.read.is_none() {
+                    let permit = disk_permit().await;
+                    download.read = Some(download.source.spawn_read(permit, download.sent, len));
+                }
+                let read = download.read.as_mut().expect("pending download read").await;
+                download.read = None;
+                let bytes = read
+                    .ok()
+                    .and_then(Result::ok)
+                    .ok_or_else(|| error(Code::Internal, "could not read staged file data"))?;
+                download.sent += bytes.len() as u64;
+                Ok(Output::Bytes(bytes))
+            }
+            Self::SendingFile {
+                owner,
+                total,
+                reported,
+                ..
+            } => loop {
+                let runtime = owner.client.runtime();
+                let task = runtime
+                    .files
+                    .tasks
+                    .status_for(owner.id())
+                    .ok_or_else(|| error(Code::NotFound, "file transfer task disappeared"))?;
+                if task.state == FileState::Complete {
+                    owner.disarm();
+                    return Ok(Output::Complete(None));
+                }
+                if !task.state.active() {
+                    return Err(error(
+                        Code::Conflict,
+                        "the receiver did not complete the file transfer",
+                    ));
+                }
+                if *reported != Some(task.bytes) {
+                    *reported = Some(task.bytes);
+                    return Ok(Output::Progress {
+                        completed: task.bytes,
+                        total: *total,
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            },
+            Self::Forward(owner) => loop {
+                let status = owner.client.forwarding_status();
+                let running =
+                    status["listeners"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|listener| {
+                            listener["id"].as_str() == Some(owner.id())
+                                && listener["running"] == true
+                        });
+                if !running {
+                    return Ok(Output::Complete(None));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            },
+            Self::Upload(_) => std::future::pending().await,
+        }
+    }
+
+    async fn input(
+        &mut self,
+        bytes: Zeroizing<Vec<u8>>,
+        client: &Arc<NativeClient>,
+        server: &LocalApiServer,
+    ) -> ApiResult<()> {
+        match self {
+            Self::Upload(_) if bytes.is_empty() => self.finish_upload(client, server).await,
+            // Older clients may still send an empty trailer, even though
+            // sending now starts as soon as the declared byte count is met.
+            Self::SendingFile { .. } if bytes.is_empty() => Ok(()),
+            Self::Upload(upload) if bytes.len() <= FILE_CHUNK => {
+                let received = upload
+                    .received
+                    .checked_add(bytes.len() as u64)
+                    .filter(|&received| received <= upload.size)
+                    .ok_or_else(|| invalid("upload exceeded its declared size"))?;
+                upload.digest.update(&*bytes);
+                upload
+                    .source
+                    .as_ref()
+                    .expect("upload spool")
+                    .append(bytes)
+                    .await?;
+                upload.received = received;
+                if received == upload.size {
+                    self.finish_upload(client, server).await?;
+                }
+                Ok(())
+            }
+            _ => Err(invalid(
+                "unexpected binary data or LocalAPI stream chunk is too large",
+            )),
+        }
+    }
+
+    async fn finish_upload(
+        &mut self,
+        client: &Arc<NativeClient>,
+        server: &LocalApiServer,
+    ) -> ApiResult<()> {
+        let Self::Upload(upload) = self else {
+            return Err(invalid("stream is not accepting an upload"));
+        };
+        if upload.received != upload.size
+            || hex::encode(upload.digest.clone().finalize()) != upload.expected
+        {
+            return Err(invalid(
+                "upload length or SHA-256 does not match the declared file",
+            ));
+        }
+        let source = upload.source.take().expect("upload spool");
+        let target = NodeAddress::new(commands::endpoint(upload.target)?);
+        let (id, host_file) = if let Some(hooks) = server.managed_file_hooks() {
+            let staged = source.into_host_path(&server.data_dir, upload.size).await?;
+            let id = hooks
+                .send_cli_staged_file(target, &upload.name, &staged.path)
+                .ok_or_else(|| {
+                    error(
+                        Code::Unsupported,
+                        "the host does not support CLI file uploads",
+                    )
+                })?
+                .await?;
+            (id, Some(staged))
+        } else {
+            let id = client
+                .start_file(target.id, upload.name.clone(), upload.size, source)
+                .await
+                .map_err(failed("could not start the peer file transfer"))?;
+            (id, None)
+        };
+        *self = Self::SendingFile {
+            owner: NativeStream::new(client.clone(), id, NativeKind::File),
+            total: upload.size,
+            reported: None,
+            _host_file: host_file,
+        };
+        Ok(())
+    }
+}
+
+struct WorkspaceGuard {
+    client: Arc<NativeClient>,
+    address: NodeAddress,
+    workspace: Option<String>,
+    cleanup: Option<TaskTrackerToken>,
+}
+
+impl WorkspaceGuard {
+    fn disarm(&mut self) {
+        self.workspace = None;
+    }
+
+    fn schedule_end(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let workspace = self.workspace.take()?;
+        let cleanup = self.cleanup.take().expect("workspace cleanup reservation");
+        let client = self.client.clone();
+        let address = self.address.clone();
+        Some(tokio::spawn(async move {
+            let _cleanup = cleanup;
+            end_workspace(&client, address, workspace).await;
+        }))
+    }
+
+    async fn end(&mut self) {
+        if let Some(task) = self.schedule_end() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for WorkspaceGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.schedule_end() {
+            drop(task); // Cleanup retains its reservation if the connection task is aborted.
+        }
+    }
+}
+
+async fn end_workspace(client: &NativeClient, address: NodeAddress, workspace: String) {
+    if !matches!(
+        tokio::time::timeout(
+            WRITE_TIMEOUT,
+            client.request_terminal(address, TerminalRequest::End { workspace })
+        )
+        .await,
+        Ok(Ok(_))
+    ) {
+        tracing::debug!("could not confirm LocalAPI terminal workspace removal");
+    }
+}
+
+// The existing terminal protocol carries PTY keystrokes, not process stdin.
+// Put the command behind a pipe and send ASCII records through the PTY, so
+// binary input and explicit EOF do not depend on the terminal's line settings.
+const COMMAND_RUNNER: &str = concat!(
+    r#"stty icanon -echo -opost || exit; printf '\036%s:R\037' "$1"; "#,
+    r#"encoded=; while IFS= read -r line && [ "$line" != . ]; do encoded+="$line"; done; "#,
+    r#"command=$(printf %s "$encoded" | base64 -d; printf .); unset encoded; "#,
+    r#"stdin_records() { while IFS= read -r line && [ "$line" != . ]; do "#,
+    r#"printf %s "$line" | base64 -d || return; done; }; "#,
+    r#"exec 3<&0; /bin/sh -c "${command%.}" < <(stdin_records <&3) 3<&-; "#,
+    r#"status=$?; printf '\036%s:%s\037' "$1" "$status"; "#,
+    // Keep the tmux pane alive until LocalAPI acknowledges the exit by ending it.
+    "exec /bin/sleep infinity",
+);
+
+fn command_bootstrap(nonce: &str) -> Vec<u8> {
+    // The launcher is fixed. User commands go in separate base64 records,
+    // so they cannot alter startup, the stdin pump, or the exit-status wrapper.
+    let script = COMMAND_RUNNER.replace('\'', "'\\''");
+    format!(" exec /bin/bash --noprofile --norc -c '{script}' miocube-cli {nonce}\n").into_bytes()
+}
+
+async fn terminal_records(client: &NativeClient, id: &str, bytes: &[u8]) -> ApiResult<()> {
+    // Records stay below the PTY's canonical line limit even after encoding.
+    for chunk in bytes.chunks(768) {
+        let mut line = STANDARD.encode(chunk).into_bytes();
+        line.push(b'\n');
+        send_terminal_input(client, id, TerminalInput::Bytes { data: line }).await?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CommandMarker {
+    Ready,
+    Exited(i32),
+}
+
+struct CommandOutput {
+    prefix: Vec<u8>,
+    pending: Vec<u8>,
+    exit_code: Option<i32>,
+}
+
+impl CommandOutput {
+    fn new(nonce: &str) -> Self {
+        Self {
+            prefix: format!("\x1e{nonce}:").into_bytes(),
+            pending: Vec::new(),
+            exit_code: None,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) -> ApiResult<(Vec<u8>, Option<CommandMarker>)> {
+        self.pending.extend_from_slice(data);
+        if let Some(start) = self
+            .pending
+            .windows(self.prefix.len())
+            .position(|s| s == self.prefix)
+        {
+            let mut record = self.pending.split_off(start);
+            let output = std::mem::take(&mut self.pending);
+            let payload = &record[self.prefix.len()..];
+            let Some(end) = payload.iter().position(|&b| b == 0x1f) else {
+                if payload.len() > 3 {
+                    return Err(error(Code::Conflict, "invalid remote terminal result"));
+                }
+                self.pending = record;
+                return Ok((output, None));
+            };
+            let marker = match &payload[..end] {
+                b"R" => CommandMarker::Ready,
+                code if (1..=3).contains(&code.len()) && code.iter().all(u8::is_ascii_digit) => {
+                    let code = std::str::from_utf8(code)
+                        .expect("ASCII digits")
+                        .parse::<u8>()
+                        .map_err(|_| error(Code::Conflict, "invalid remote exit status"))?;
+                    CommandMarker::Exited(i32::from(code))
+                }
+                _ => return Err(error(Code::Conflict, "invalid remote terminal result")),
+            };
+            record.drain(..self.prefix.len() + end + 1);
+            self.pending = record;
+            return Ok((output, Some(marker)));
+        }
+        // Preserve only a suffix that could start a split sentinel.
+        let keep = (1..self.prefix.len().min(self.pending.len() + 1))
+            .rev()
+            .find(|&len| self.pending.ends_with(&self.prefix[..len]))
+            .unwrap_or(0);
+        let suffix = self.pending.split_off(self.pending.len() - keep);
+        Ok((std::mem::replace(&mut self.pending, suffix), None))
+    }
+}
+
+struct TerminalSession {
+    owner: NativeStream,
+    workspace: Option<WorkspaceGuard>,
+    command: Option<CommandOutput>,
+}
+
+impl TerminalSession {
+    async fn read(&self) -> ApiResult<Option<Vec<u8>>> {
+        loop {
+            let value = self
+                .owner
+                .client
+                .read_terminal(self.owner.id(), Duration::from_secs(5))
+                .await
+                .map_err(failed("remote terminal ended"))?;
+            if let Some(message) = value.get("message") {
+                let output: TerminalOutput = serde_json::from_value(message.clone())
+                    .map_err(|_| error(Code::Internal, "invalid terminal output"))?;
+                return Ok(match output {
+                    TerminalOutput::Bytes { data } => Some(data),
+                    TerminalOutput::Detached => None,
+                });
+            }
+            if value["pending"] != true {
+                if value["failed"] == true {
+                    return Err(error(
+                        Code::Conflict,
+                        "remote terminal ended before detaching",
+                    ));
+                }
+                return Ok(None);
+            }
+        }
+    }
+
+    async fn start_command(&mut self, command: &str) -> ApiResult<()> {
+        let nonce = format!("{:032x}", rand::random::<u128>());
+        let mut output = CommandOutput::new(&nonce);
+        terminal_input(
+            &self.owner,
+            TerminalInput::Bytes {
+                data: command_bootstrap(&nonce),
+            },
+        )
+        .await?;
+        tokio::time::timeout(WRITE_TIMEOUT, async {
+            while let Some(bytes) = self.read().await? {
+                if output.push(&bytes)?.1 == Some(CommandMarker::Ready) {
+                    return Ok(());
+                }
+            }
+            Err(error(
+                Code::Conflict,
+                "remote terminal ended before command startup",
+            ))
+        })
+        .await
+        .map_err(|_| error(Code::TimedOut, "remote command startup timed out"))??;
+        terminal_records(&self.owner.client, self.owner.id(), command.as_bytes()).await?;
+        terminal_input(
+            &self.owner,
+            TerminalInput::Bytes {
+                data: b".\n".to_vec(),
+            },
+        )
+        .await?;
+        self.command = Some(output);
+        Ok(())
+    }
+
+    fn opened(&mut self) {
+        if self.command.is_none()
+            && let Some(mut workspace) = self.workspace.take()
+        {
+            // Interactive workspaces persist once the client learns it opened.
+            workspace.disarm();
+        }
+    }
+
+    async fn stop(&mut self, graceful: bool) {
+        self.owner.stop(graceful && self.command.is_none()).await;
+        if let Some(workspace) = &mut self.workspace {
+            workspace.end().await;
+        }
+    }
+
+    async fn next_output(&mut self) -> ApiResult<Output> {
+        loop {
+            if let Some(code) = self.command.as_ref().and_then(|command| command.exit_code) {
+                return Ok(Output::Complete(Some(code)));
+            }
+            let bytes = self.read().await?;
+            match (&mut self.command, bytes) {
+                (None, Some(bytes)) => return Ok(Output::Bytes(bytes)),
+                (None, None) => return Ok(Output::Complete(None)),
+                (Some(_), None) => {
+                    return Err(error(
+                        Code::Conflict,
+                        "remote terminal ended without an exit status",
+                    ));
+                }
+                (Some(command), Some(bytes)) => {
+                    let (output, marker) = command.push(&bytes)?;
+                    if let Some(CommandMarker::Exited(code)) = marker {
+                        command.exit_code = Some(code);
+                    }
+                    if !output.is_empty() {
+                        return Ok(Output::Bytes(output));
+                    }
+                }
+            }
+        }
+    }
+
+    fn stdin_eof(&self) -> InputWrite {
+        let client = self.owner.client.clone();
+        let id = self.owner.id().to_owned();
+        Box::pin(async move {
+            send_terminal_input(
+                &client,
+                &id,
+                TerminalInput::Bytes {
+                    data: b".\n".to_vec(),
+                },
+            )
+            .await
+        })
+    }
+
+    fn input(&self, bytes: Zeroizing<Vec<u8>>) -> InputWrite {
+        let client = self.owner.client.clone();
+        let id = self.owner.id().to_owned();
+        let one_shot = self.command.is_some();
+        Box::pin(async move {
+            if one_shot {
+                terminal_records(&client, &id, &bytes).await
+            } else {
+                send_terminal_input(
+                    &client,
+                    &id,
+                    TerminalInput::Bytes {
+                        data: bytes.to_vec(),
+                    },
+                )
+                .await
+            }
+        })
+    }
+}
+
+async fn terminal_input(owner: &NativeStream, input: TerminalInput) -> ApiResult<()> {
+    send_terminal_input(&owner.client, owner.id(), input).await
+}
+
+async fn send_terminal_input(
+    client: &NativeClient,
+    id: &str,
+    input: TerminalInput,
+) -> ApiResult<()> {
+    tokio::time::timeout(WRITE_TIMEOUT, client.send_terminal(id, input))
+        .await
+        .map_err(|_| error(Code::TimedOut, "remote terminal input is blocked"))?
+        .map_err(failed("could not send terminal input"))
+}
+
+impl LocalApiServer {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn serve_dedicated<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+        reader: &mut FrameReader,
+        authenticate: &mut impl FnMut(&S) -> Result<LocalApiConnectionContext, IpcError>,
+        opener: LocalApiConnectionContext,
+        tier: LocalApiAccessTier,
+        shutdown: &CancellationToken,
+        request_id: u64,
+        spec: &LocalApiStreamSpec,
+        operator_epoch: CancellationToken,
+        lease: ConnectionLeaseGuard,
+    ) -> Result<(), IpcError> {
+        let active = match self.active().await {
+            Ok(active) => active,
+            Err(err) => return respond(stream, request_id, err.into()).await,
+        };
+        let revoked = async {
+            if tier == Operator {
+                operator_epoch.cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(revoked);
+        let stream_id = lease.connection_id();
+        if let Err(err) = lease.try_acquire(LeaseKind::LocalApiStream { stream_id }) {
+            return respond(
+                stream,
+                request_id,
+                error(Code::Busy, err.description()).into(),
+            )
+            .await;
+        }
+
+        // A disconnect while dialing must also drop any already acquired SDK
+        // resource. The RAII guard is constructed before the next await.
+        let cancel = shutdown.child_token();
+        let _cancel_on_close = cancel.clone().drop_guard();
+        let accept_half_close = matches!(
+            spec,
+            LocalApiStreamSpec::Terminal {
+                command: Some(_),
+                ..
+            } | LocalApiStreamSpec::FileSend { .. }
+        );
+        let mut transport_eof = false;
+        let prepared = self.prepare_stream(&active, spec, &cancel);
+        tokio::pin!(prepared);
+        let mut resource = loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return Ok(()),
+                _ = active.cancel.cancelled() => return Ok(()),
+                _ = &mut revoked => return respond(stream, request_id, error(Code::PermissionDenied, "operator changed").into()).await,
+                frame = next_input_frame(stream, reader, transport_eof) => {
+                    if matches!(frame?, InputFrame::Eof) && accept_half_close {
+                        transport_eof = true;
+                    } else {
+                        return Ok(());
+                    }
+                }
+                ready = &mut prepared => break match ready {
+                    Ok(resource) => resource,
+                    Err(err) => return respond(stream, request_id, err.into()).await,
+                },
+            }
+        };
+        // Full open and pump writes are separately cancellable. Closing the
+        // transport cannot silently commit ownership of a new workspace.
+        let pump = async {
+            if tier == Operator && operator_epoch.is_cancelled() {
+                respond(
+                    stream,
+                    request_id,
+                    error(Code::PermissionDenied, "operator changed").into(),
+                )
+                .await?;
+                return Ok(StreamEnd::Disconnect);
+            }
+            send_event(
+                stream,
+                LocalApiEvent::StreamOpened {
+                    request_id,
+                    stream_id,
+                },
+            )
+            .await?;
+            respond(
+                stream,
+                request_id,
+                Response::StreamOpened {
+                    stream_id,
+                    receipt: resource.receipt(),
+                },
+            )
+            .await?;
+            if let Resource::Terminal(session) = &mut resource {
+                session.opened();
+            }
+            if matches!(&resource, Resource::Upload(upload) if upload.size == 0)
+                && let Err(Failure(code, _)) = resource.finish_upload(&active.client, self).await
+            {
+                return Ok(StreamEnd::error(code));
+            }
+            if transport_eof && matches!(resource, Resource::Upload(_)) {
+                return Ok(StreamEnd::error(Code::InvalidArgument));
+            }
+            // Keep at most one terminal write outstanding while still
+            // draining remote output. An EOF record goes behind any data.
+            let mut stdin_closed = transport_eof;
+            let mut input = match &resource {
+                Resource::Terminal(session) if stdin_closed && session.command.is_some() => {
+                    Some(session.stdin_eof())
+                }
+                _ => None,
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = active.cancel.cancelled() => return Ok(StreamEnd::error(Code::Cancelled)),
+                    _ = &mut revoked => return Ok(StreamEnd::error(Code::PermissionDenied)),
+                    written = wait_input(&mut input), if input.is_some() => {
+                        input = None;
+                        if let Err(Failure(code, _)) = written { return Ok(StreamEnd::error(code)); }
+                    }
+                    frame = next_input_frame(stream, reader, transport_eof), if input.is_none() => {
+                        let (kind, payload) = match frame? {
+                            InputFrame::Record(kind, payload) => (kind, payload),
+                            InputFrame::Disconnected => return Ok(StreamEnd::Disconnect),
+                            InputFrame::Eof => {
+                                transport_eof = true;
+                                match &resource {
+                                    Resource::Terminal(session) if session.command.is_some() => {
+                                        if !stdin_closed {
+                                            stdin_closed = true;
+                                            input = Some(session.stdin_eof());
+                                        }
+                                        continue;
+                                    }
+                                    Resource::Upload(_) => return Ok(StreamEnd::error(Code::InvalidArgument)),
+                                    Resource::SendingFile { .. } => continue,
+                                    _ => return Ok(StreamEnd::Disconnect),
+                                }
+                            }
+                        };
+                        let current = authenticate(stream)?;
+                        if current.caller_id != opener.caller_id || self.effective_tier(&current).await == ReadOnly {
+                            return Ok(StreamEnd::error(Code::PermissionDenied));
+                        }
+                        match kind {
+                            FrameKind::BinaryPayload => {
+                                if payload.first().copied() != Some(BinaryChannelKind::LocalApiStream as u8) {
+                                    return Err(protocol("unexpected LocalAPI binary channel"));
+                                }
+                                let bytes = Zeroizing::new(payload[1..].to_vec());
+                                drop(payload);
+                                if let Resource::Terminal(session) = &resource {
+                                    if stdin_closed || bytes.len() > terminal::MAX_BYTES {
+                                        return Ok(StreamEnd::error(Code::InvalidArgument));
+                                    }
+                                    input = Some(session.input(bytes));
+                                } else if let Err(Failure(code, _)) = resource.input(bytes, &active.client, self).await {
+                                    return Ok(StreamEnd::error(code));
+                                }
+                            }
+                            FrameKind::ControlJson => {
+                                let LocalApiEnvelope { request_id, request } = decode_envelope(&payload)?;
+                                drop(payload);
+                                let result = match (&request, &mut resource) {
+                                    (Request::StreamResize { stream_id: target, cols, rows }, Resource::Terminal(session)) if *target == stream_id => {
+                                        match terminal::validate_size(*cols, *rows) {
+                                            Ok(()) => terminal_input(&session.owner, TerminalInput::Resize { columns: *cols, rows: *rows }).await,
+                                            Err(_) => Err(invalid("invalid terminal size")),
+                                        }
+                                    }
+                                    (Request::StreamClose { stream_id: target }, Resource::Terminal(session))
+                                        if *target == stream_id && session.command.is_some() =>
+                                    {
+                                        if !stdin_closed {
+                                            stdin_closed = true;
+                                            input = Some(session.stdin_eof());
+                                        }
+                                        Ok(())
+                                    }
+                                    (Request::StreamClose { stream_id: target }, Resource::Upload(_)) if *target == stream_id => {
+                                        resource.finish_upload(&active.client, self).await
+                                    }
+                                    (Request::StreamClose { stream_id: target }, Resource::Download(_) | Resource::SendingFile { .. }) if *target == stream_id => {
+                                        respond(stream, request_id, Response::Ok).await?;
+                                        return Ok(StreamEnd::error(Code::Cancelled));
+                                    }
+                                    (Request::StreamClose { stream_id: target }, _) if *target == stream_id => {
+                                        respond(stream, request_id, Response::Ok).await?;
+                                        return Ok(StreamEnd::Closed { error: None, exit_code: None });
+                                    }
+                                    _ => Err(invalid("only resize or close for this stream is allowed")),
+                                };
+                                let close = matches!(request, Request::StreamClose { stream_id: target } if target == stream_id);
+                                let failure = result.as_ref().err().map(|Failure(code, _)| *code);
+                                respond(stream, request_id, result.map(|()| Response::Ok).unwrap_or_else(Response::from)).await?;
+                                if close && let Some(code) = failure {
+                                    return Ok(StreamEnd::error(code));
+                                }
+                            }
+                        }
+                    }
+                    output = resource.next_output() => match output {
+                        Ok(Output::Bytes(bytes)) => send_binary(stream, bytes).await?,
+                        Ok(Output::Progress { completed, total }) => send_event(stream, LocalApiEvent::Progress {
+                            request_id, completed, total: Some(total), message: "Sending file".to_owned(),
+                        }).await?,
+                        Ok(Output::Complete(exit_code)) => return Ok(StreamEnd::Closed { error: None, exit_code }),
+                        Err(Failure(code, _)) => return Ok(StreamEnd::error(code)),
+                    },
+                }
+            }
+        };
+        let result: Result<StreamEnd, IpcError> = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => Ok(StreamEnd::Disconnect),
+            result = pump => result,
+        };
+        let graceful = matches!(&result, Ok(StreamEnd::Closed { error: None, .. }));
+        resource.stop(graceful).await;
+        drop(resource);
+        drop(lease);
+        match result? {
+            StreamEnd::Disconnect => Ok(()),
+            StreamEnd::Closed { error, exit_code } => {
+                send_event(
+                    stream,
+                    LocalApiEvent::StreamClosed {
+                        stream_id,
+                        error,
+                        exit_code,
+                    },
+                )
+                .await
+            }
+        }
+    }
+
+    fn managed_file_hooks(&self) -> Option<&dyn LocalApiHostHooks> {
+        (self.host_mode == LocalApiHostMode::WindowsService)
+            .then(|| self.host_hooks.as_deref())
+            .flatten()
+    }
+
+    async fn prepare_stream(
+        &self,
+        active: &Active,
+        spec: &LocalApiStreamSpec,
+        cancel: &CancellationToken,
+    ) -> ApiResult<Resource> {
+        let client = &active.client;
+        match spec {
+            LocalApiStreamSpec::ForwardForeground {
+                peer,
+                bind_addr,
+                target,
+                protocol,
+            } => {
+                let id = commands::resolve(client, peer).await?;
+                let (bind, target, protocol) = commands::forward_args(bind_addr, target, protocol)?;
+                let status = commands::start_forward(client, id, bind, target, protocol).await?;
+                Ok(Resource::Forward(NativeStream::forward(
+                    client.clone(),
+                    commands::native_id(&status)?,
+                )))
+            }
+            LocalApiStreamSpec::Terminal {
+                peer,
+                workspace,
+                command,
+                cols,
+                rows,
+            } => {
+                terminal::validate_size(*cols, *rows)
+                    .map_err(|_| invalid("invalid terminal size"))?;
+                if let Some(command) = command
+                    && (command.len() >= terminal::MAX_BYTES || command.contains('\0'))
+                {
+                    return Err(invalid("invalid terminal command"));
+                }
+                if command.is_some() && workspace.is_some() {
+                    return Err(invalid(
+                        "a one-shot command requires a new terminal workspace",
+                    ));
+                }
+                let peer = commands::resolve(client, peer).await?;
+                let address = NodeAddress::new(commands::endpoint(peer)?);
+                let (workspace, guard) = match workspace {
+                    Some(workspace) => {
+                        terminal::validate_workspace(workspace)
+                            .map_err(|_| invalid("invalid terminal workspace"))?;
+                        (workspace.clone(), None)
+                    }
+                    None => {
+                        let cleanup = self.lifecycle.reserve_cleanup()?;
+                        let opened = client
+                            .request_terminal(address.clone(), TerminalRequest::Create)
+                            .await
+                            .map_err(failed("could not create the remote terminal workspace"))?;
+                        let workspace = opened["workspace"]
+                            .as_str()
+                            .ok_or_else(|| {
+                                error(Code::Internal, "remote terminal did not return a workspace")
+                            })?
+                            .to_owned();
+                        let guard = WorkspaceGuard {
+                            client: client.clone(),
+                            address: address.clone(),
+                            workspace: Some(workspace.clone()),
+                            cleanup: Some(cleanup),
+                        };
+                        (workspace, Some(guard))
+                    }
+                };
+                let attached = client
+                    .attach_terminal(address, workspace, *cols, *rows)
+                    .await
+                    .map_err(failed("could not attach the remote terminal workspace"))?;
+                let mut session = TerminalSession {
+                    owner: NativeStream::new(
+                        client.clone(),
+                        commands::native_id(&attached)?,
+                        NativeKind::Terminal,
+                    ),
+                    workspace: guard,
+                    command: None,
+                };
+                if let Some(command) = command {
+                    session.start_command(command).await?;
+                }
+                Ok(Resource::Terminal(session))
+            }
+            LocalApiStreamSpec::FileSend {
+                peer,
+                relative_name,
+                total_bytes,
+                sha256_hex,
+            } => {
+                if !file_transfer::is_basename(relative_name)
+                    || relative_name.encode_utf16().count() > file_transfer::MAX_BASENAME
+                    || !file_transfer::is_lowercase_hex(sha256_hex, 64)
+                    || *total_bytes > MAX_FILE_BYTES
+                {
+                    return Err(invalid("invalid file name, size, or SHA-256"));
+                }
+                let target = commands::resolve(client, peer).await?;
+                let dir = self.data_dir.clone();
+                let permit = disk_permit().await;
+                let source = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    Staged::create(&dir)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| error(Code::Internal, "could not allocate file staging"))?;
+                Ok(Resource::Upload(Upload {
+                    source: Some(source),
+                    target,
+                    name: relative_name.clone(),
+                    size: *total_bytes,
+                    received: 0,
+                    digest: Sha256::new(),
+                    expected: sha256_hex.clone(),
+                }))
+            }
+            LocalApiStreamSpec::FileRecv { task_id } => {
+                if !file_transfer::is_lowercase_hex(task_id, 32) {
+                    return Err(invalid("invalid file task ID"));
+                }
+                let runtime = client.runtime();
+                let task = runtime
+                    .files
+                    .tasks
+                    .status_for(task_id)
+                    .ok_or_else(|| error(Code::NotFound, "receive task does not exist"))?;
+                if task.state != FileState::Complete || task.direction != "receive" {
+                    return Err(error(Code::Conflict, "receive task is not complete"));
+                }
+                let receipt = task
+                    .receipt
+                    .as_ref()
+                    .ok_or_else(|| error(Code::Conflict, "receive task has no file receipt"))?;
+                if task.directory || receipt.size > MAX_FILE_BYTES {
+                    return Err(invalid(
+                        "only regular completed files within the staging limit can be streamed",
+                    ));
+                }
+                if receipt.id != *task_id
+                    || receipt.size != task.size
+                    || !file_transfer::is_lowercase_hex(&receipt.sha256, 64)
+                {
+                    return Err(error(Code::Conflict, "invalid saved file receipt"));
+                }
+                let host_file = if let Some(hooks) = self.managed_file_hooks() {
+                    let dir = self.data_dir.clone();
+                    let size = receipt.size;
+                    let permit = disk_permit().await;
+                    let file = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        HostFile::for_receive(&dir, size)
+                    })
+                    .await
+                    .map_err(|_| error(Code::Internal, "file staging worker stopped"))??;
+                    let hook_cancel = cancel.child_token();
+                    let _stop_hook = hook_cancel.clone().drop_guard();
+                    hooks
+                        .stage_cli_receive_file(task_id, receipt, &file.path, hook_cancel)
+                        .ok_or_else(|| {
+                            error(
+                                Code::Unsupported,
+                                "the host does not support CLI file downloads",
+                            )
+                        })?
+                        .await?;
+                    Some(file)
+                } else {
+                    None
+                };
+                let path = if let Some(file) = &host_file {
+                    file.path.as_path()
+                } else {
+                    task.saved_receive_path().ok_or_else(|| {
+                        error(Code::Conflict, "receive task has no saved file location")
+                    })?
+                }
+                .to_owned();
+                let receipt = receipt.clone();
+                let expected = receipt.clone();
+                let dir = self.data_dir.clone();
+                let copy_cancel = cancel.child_token();
+                let _abort_copy = copy_cancel.clone().drop_guard();
+                // Serve only a private snapshot matching the receipt, never
+                // directly from the path stored by the receiver.
+                let permit = disk_permit().await;
+                let source = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let _host_file = host_file;
+                    stage_receive(&dir, &path, &expected, copy_cancel)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| {
+                    error(
+                        Code::Conflict,
+                        "the saved file no longer matches its receive receipt",
+                    )
+                })?;
+                Ok(Resource::Download(Download {
+                    source,
+                    receipt,
+                    sent: 0,
+                    read: None,
+                }))
+            }
+        }
+    }
+}
+
+fn stage_receive(
+    dir: &Path,
+    path: &Path,
+    receipt: &miocube_types::files::FileReceipt,
+    cancel: CancellationToken,
+) -> io::Result<Staged> {
+    use std::io::Read as _;
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{Mode, OFlags, open};
+        std::fs::File::from(open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    };
+    #[cfg(windows)]
+    let mut file = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(path)?
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != receipt.size {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut spool = SpoolFile::create_in(dir)?;
+    let mut digest = Sha256::new();
+    let mut bytes = Zeroizing::new(vec![0; FILE_CHUNK]);
+    while spool.written_len() < receipt.size {
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let len = (receipt.size - spool.written_len()).min(FILE_CHUNK as u64) as usize;
+        file.read_exact(&mut bytes[..len])?;
+        digest.update(&bytes[..len]);
+        spool.append(&bytes[..len])?;
+    }
+    if hex::encode(digest.finalize()) != receipt.sha256 || file.read(&mut bytes[..1])? != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Staged(Arc::new(SyncMutex::new(spool))))
+}
+
+enum InputFrame {
+    Record(FrameKind, Zeroizing<Vec<u8>>),
+    Eof,
+    Disconnected,
+}
+
+async fn next_input_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    reader: &mut FrameReader,
+    transport_eof: bool,
+) -> Result<InputFrame, IpcError> {
+    if transport_eof {
+        // A clean write-half close supplies stdin EOF, but the client can
+        // still read results. A zero-byte probe lets a later full disconnect
+        // end a quiet command/transfer without putting anything on the wire.
+        loop {
+            if matches!(stream.write(&[]).now_or_never(), Some(Err(_))) {
+                return Ok(InputFrame::Disconnected);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    let frame = reader
+        .read_zeroizing_frame_with_limit(stream, FILE_CHUNK + 1)
+        .await;
+    if matches!(&frame, Err(IpcError::Io(err)) if is_clean_eof(err)) {
+        if matches!(stream.write(&[]).now_or_never(), Some(Err(_))) {
+            return Ok(InputFrame::Disconnected);
+        }
+        return Ok(InputFrame::Eof);
+    }
+    Ok(match connected_frame(frame)? {
+        Some((kind, payload)) => InputFrame::Record(kind, payload),
+        None => InputFrame::Disconnected,
+    })
+}
+
+type InputWrite = std::pin::Pin<Box<dyn std::future::Future<Output = ApiResult<()>> + Send>>;
+
+async fn wait_input(input: &mut Option<InputWrite>) -> ApiResult<()> {
+    input.as_mut().expect("pending terminal input").await
+}
+
+enum StreamEnd {
+    Disconnect,
+    Closed {
+        error: Option<Code>,
+        exit_code: Option<i32>,
+    },
+}
+
+impl StreamEnd {
+    fn error(code: Code) -> Self {
+        Self::Closed {
+            error: Some(code),
+            exit_code: None,
+        }
+    }
+}
+
+async fn send_binary<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: Vec<u8>,
+) -> Result<(), IpcError> {
+    let bytes = Zeroizing::new(bytes);
+    let mut record = Zeroizing::new(Vec::with_capacity(bytes.len() + 1));
+    record.push(BinaryChannelKind::LocalApiStream as u8);
+    record.extend_from_slice(&bytes);
+    tokio::time::timeout(
+        WRITE_TIMEOUT,
+        write_raw_frame(stream, FrameKind::BinaryPayload, &record),
+    )
+    .await
+    .map_err(|_| IpcError::Timeout("LocalAPI binary frame write"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_shot_filters_split_status_markers_without_dropping_stdout() {
+        let mut output = CommandOutput::new("nonce");
+        assert_eq!(
+            output.push(b"bash startup text\x1eno").unwrap(),
+            (b"bash startup text".to_vec(), None)
+        );
+        assert_eq!(
+            output.push(b"nce:R\x1f").unwrap(),
+            (vec![], Some(CommandMarker::Ready))
+        );
+        assert_eq!(
+            output.push(b"binary\0data\x1en").unwrap(),
+            (b"binary\0data".to_vec(), None)
+        );
+        assert_eq!(output.push(b"once:").unwrap(), (vec![], None));
+        assert_eq!(
+            output.push(b"1\x1f").unwrap(),
+            (vec![], Some(CommandMarker::Exited(1)))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_download_poll_keeps_the_same_disk_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"contents";
+        let source = Staged::create(dir.path()).unwrap();
+        source.append(Zeroizing::new(bytes.to_vec())).await.unwrap();
+
+        let (locked, lock_acquired) = tokio::sync::oneshot::channel();
+        let (unlock, release_lock) = std::sync::mpsc::channel();
+        let spool = source.0.clone();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _lock = spool.lock().unwrap();
+            locked.send(()).unwrap();
+            let _ = release_lock.recv();
+        });
+        lock_acquired.await.unwrap();
+
+        let mut resource = Resource::Download(Download {
+            source,
+            receipt: FileReceipt {
+                id: "task".into(),
+                size: bytes.len() as u64,
+                sha256: hex::encode(Sha256::digest(bytes)),
+                saved_name: "file".into(),
+            },
+            sent: 0,
+            read: None,
+        });
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), resource.next_output())
+                    .await
+                    .is_err()
+            );
+            let Resource::Download(download) = &resource else {
+                unreachable!()
+            };
+            ids.push(download.read.as_ref().unwrap().id());
+        }
+        unlock.send(()).unwrap();
+        blocker.await.unwrap();
+        assert_eq!(ids[0], ids[1]);
+        assert!(
+            matches!(resource.next_output().await.unwrap(), Output::Bytes(data) if data == bytes)
+        );
+        assert!(matches!(
+            resource.next_output().await.unwrap(),
+            Output::Complete(None)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_write_half_close_and_a_transport_disconnect_are_distinct() {
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let mut reader = FrameReader::new();
+        client.shutdown().await.unwrap();
+        assert!(matches!(
+            next_input_frame(&mut server, &mut reader, false)
+                .await
+                .unwrap(),
+            InputFrame::Eof
+        ));
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                next_input_frame(&mut server, &mut reader, true)
+            )
+            .await
+            .is_err()
+        );
+        drop(client);
+        assert!(matches!(
+            next_input_frame(&mut server, &mut reader, true)
+                .await
+                .unwrap(),
+            InputFrame::Disconnected
+        ));
+    }
+}

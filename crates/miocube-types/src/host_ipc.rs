@@ -1,8 +1,8 @@
 //! Wire protocol and strongly-typed DTOs for the Session 0 Host Service <->
-//! Session N User Companion double-connection Zero-HoL Named Pipe IPC.
+//! Session N User Companion Named Pipe IPC.
 //!
-//! Two dedicated connections share `\\.\pipe\MioCube.User.<service>` (and
-//! `tokio::io::duplex` in cross-platform Linux tests):
+//! The companion connections share `\\.\pipe\MioCube.User.<service>` (and
+//! use `tokio::io::duplex` in cross-platform tests):
 //!
 //! 1. **Conn #1 (`PipeRole::UserCompanion`) — Control RPC**:
 //!    Acquires the single-per-console-session `LeaseKind::UserCompanion` lease
@@ -17,6 +17,8 @@
 //!    uses the shared 64 KiB fragmented binary codecs from `agent_protocol`
 //!    for video (`VideoFrame`), Opus audio (`AudioFrame`), and hardware cursor
 //!    updates (`CursorUpdate`).
+//! 3. **Conn #3 (`PipeRole::UserCollab`) — Collaboration Bridge**.
+//! 4. **Conn #4 (`PipeRole::UserFileData`) — Dedicated File Data Plane** (reserved).
 
 use std::{collections::BTreeMap, error::Error, future::Future, path::PathBuf, pin::Pin};
 
@@ -53,6 +55,12 @@ pub const USER_VIEWER_VIDEO_CAPACITY: usize = 2;
 #[serde(transparent)]
 pub struct RecoveryPassphrase(String);
 
+impl RecoveryPassphrase {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl From<String> for RecoveryPassphrase {
     fn from(value: String) -> Self {
         Self(value)
@@ -63,33 +71,37 @@ impl std::ops::Deref for RecoveryPassphrase {
     type Target = str;
 
     fn deref(&self) -> &str {
-        &self.0
+        self.as_str()
     }
 }
 
 impl PartialEq<&str> for RecoveryPassphrase {
     fn eq(&self, other: &&str) -> bool {
-        self.0.as_str() == *other
+        self.as_str() == *other
     }
 }
 
 impl std::fmt::Debug for RecoveryPassphrase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RecoveryPassphrase([redacted])")
+        f.write_str("[REDACTED]")
     }
 }
 
 impl Drop for RecoveryPassphrase {
     fn drop(&mut self) {
-        // SAFETY: we have exclusive access and replace each byte with valid UTF-8.
-        // Volatile writes prevent dead-store elimination before deallocation.
-        unsafe {
-            for byte in self.0.as_bytes_mut() {
-                std::ptr::write_volatile(byte, 0);
-            }
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        wipe_rpc_secret(&mut self.0);
     }
+}
+
+fn wipe_rpc_secret(secret: &mut str) {
+    // SAFETY: we have exclusive access and replace each byte with valid UTF-8.
+    // Volatile writes prevent dead-store elimination before deallocation.
+    unsafe {
+        for byte in secret.as_bytes_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Request envelope sent from User Companion -> Session 0 Host Service on Conn #1.
@@ -283,6 +295,23 @@ pub enum UserControlRequest {
     SetDesktopStreamHostMuteEnabled {
         enabled: bool,
     },
+
+    // Timed guests and remote provider ACLs
+    CreateGuestInvitation {
+        alias: Option<String>,
+        services: Vec<String>,
+        ttl_secs: u64,
+    },
+    ListGuests,
+    RevokeGuest {
+        node: String,
+    },
+    GetRemoteProviderPolicies,
+    SetRemoteProviderPolicy {
+        provider: String,
+        scope: String,
+        allowed: bool,
+    },
 }
 
 /// The result of one host request, independent of how the client reaches the host.
@@ -341,6 +370,22 @@ pub enum UserControlResponse {
         version: (u64, String),
     },
     Error {
+        message: String,
+    },
+    GuestInvitationCreated {
+        invitation_text: LocalApiSecret,
+        guest_id: String,
+        expires_at_unix_ms: u64,
+    },
+    Guests {
+        guests: Vec<GuestInfoDto>,
+    },
+    RemoteProviderPolicies {
+        policies: Vec<RemoteProviderPolicyDto>,
+    },
+    /// Machine-readable error for new operations; legacy RPCs keep `Error`.
+    CodedError {
+        code: String,
         message: String,
     },
 }
@@ -857,9 +902,759 @@ impl FileTaskStatusDto {
     }
 }
 
+/// Timed guest grant for a bound guest node.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GuestInfoDto {
+    pub node: String,
+    pub alias: Option<String>,
+    pub services: Vec<String>,
+    pub expires_at_unix_ms: u64,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemoteProviderPolicyDto {
+    pub provider: String,
+    pub scope: String,
+    pub allowed: bool,
+}
+
+// LocalAPI control messages use MCIP JSON frames on all native transports.
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiAccessTier {
+    Admin,
+    Operator,
+    ReadOnly,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalApiEnvelope {
+    pub request_id: u64,
+    pub request: LocalApiRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalApiServerMessage {
+    Response {
+        request_id: u64,
+        result: LocalApiResponse,
+    },
+    Event {
+        event: LocalApiEvent,
+    },
+}
+
+/// Requests own any credential strings and wipe them on drop. Match by
+/// reference when accessing fields; move secrets into a wiping owner if needed.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum LocalApiRequest {
+    Ping {
+        seq: u64,
+    },
+    Status,
+    Up,
+    Down,
+    Init {
+        alias: Option<String>,
+    },
+    /// Admin only. Send after durably saving the recovery card from
+    /// initialization. Returns [`LocalApiResponse::Ok`] once recorded.
+    AcknowledgeRecoverySaved,
+    Join {
+        credential: LocalApiSecret,
+        alias: Option<String>,
+        precode: bool,
+    },
+    PairStart {
+        alias: Option<String>,
+    },
+    PairCancel,
+    SetConfig {
+        alias: Option<String>,
+        operator: Option<String>,
+        clear_operator: bool,
+    },
+    Peers,
+    PeerPing {
+        peer: String,
+        count: u32,
+    },
+    Netcheck,
+    Links {
+        peer: Option<String>,
+        throughput: bool,
+    },
+    InviteOneTime,
+    InvitePrecode {
+        max_uses: u32,
+        ttl_secs: u64,
+    },
+    InviteGuest {
+        alias: Option<String>,
+        services: Vec<String>,
+        ttl_secs: u64,
+    },
+    ListRequests,
+    ApproveRequest {
+        request_id: String,
+    },
+    RejectRequest {
+        request_id: String,
+    },
+    AclGet,
+    AclSetService {
+        service: String,
+        enabled: bool,
+    },
+    AclSetPeerRule {
+        peer: String,
+        service: String,
+        allowed: bool,
+    },
+    ServeList,
+    ServeAdd {
+        target: String,
+        label: Option<String>,
+        allowed_peers: Vec<String>,
+    },
+    ServeRemove {
+        target: String,
+    },
+    ForwardList,
+    ForwardAddBg {
+        peer: String,
+        bind_addr: String,
+        target: String,
+        protocol: String,
+    },
+    ForwardRemove {
+        id: String,
+    },
+    FilesList,
+    FileApprove {
+        task_id: String,
+    },
+    FileReject {
+        task_id: String,
+    },
+    FileCancel {
+        task_id: String,
+    },
+    FileResume {
+        task_id: String,
+    },
+    BackupExport {
+        passphrase: RecoveryPassphrase,
+    },
+    BackupImport {
+        bytes_b64: String,
+        passphrase: RecoveryPassphrase,
+    },
+    RecoveryCardExport {
+        passphrase: RecoveryPassphrase,
+    },
+    RecoveryCardExportPaper {
+        confirm_plaintext_paper: bool,
+    },
+    RecoveryCardVerify {
+        card_text: String,
+        passphrase: Option<RecoveryPassphrase>,
+    },
+    LeaveNetwork {
+        confirm: bool,
+    },
+    ReapplyAfterRemoval,
+    AdminAction {
+        action: LocalApiAdminAction,
+    },
+    ExportRedactedLog {
+        max_bytes: Option<usize>,
+    },
+    /// Dedicated connection: after StreamOpened the only permitted control
+    /// requests are StreamResize and StreamClose for that connection's stream.
+    OpenStream {
+        stream: LocalApiStreamSpec,
+    },
+    StreamResize {
+        stream_id: u64,
+        cols: u16,
+        rows: u16,
+    },
+    StreamClose {
+        stream_id: u64,
+    },
+}
+
+impl std::fmt::Debug for LocalApiRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Log the operation, never request arguments.
+        f.write_str(match self {
+            Self::Ping { .. } => "Ping",
+            Self::Status => "Status",
+            Self::Up => "Up",
+            Self::Down => "Down",
+            Self::Init { .. } => "Init",
+            Self::AcknowledgeRecoverySaved => "AcknowledgeRecoverySaved",
+            Self::Join { .. } => "Join",
+            Self::PairStart { .. } => "PairStart",
+            Self::PairCancel => "PairCancel",
+            Self::SetConfig { .. } => "SetConfig",
+            Self::Peers => "Peers",
+            Self::PeerPing { .. } => "PeerPing",
+            Self::Netcheck => "Netcheck",
+            Self::Links { .. } => "Links",
+            Self::InviteOneTime => "InviteOneTime",
+            Self::InvitePrecode { .. } => "InvitePrecode",
+            Self::InviteGuest { .. } => "InviteGuest",
+            Self::ListRequests => "ListRequests",
+            Self::ApproveRequest { .. } => "ApproveRequest",
+            Self::RejectRequest { .. } => "RejectRequest",
+            Self::AclGet => "AclGet",
+            Self::AclSetService { .. } => "AclSetService",
+            Self::AclSetPeerRule { .. } => "AclSetPeerRule",
+            Self::ServeList => "ServeList",
+            Self::ServeAdd { .. } => "ServeAdd",
+            Self::ServeRemove { .. } => "ServeRemove",
+            Self::ForwardList => "ForwardList",
+            Self::ForwardAddBg { .. } => "ForwardAddBg",
+            Self::ForwardRemove { .. } => "ForwardRemove",
+            Self::FilesList => "FilesList",
+            Self::FileApprove { .. } => "FileApprove",
+            Self::FileReject { .. } => "FileReject",
+            Self::FileCancel { .. } => "FileCancel",
+            Self::FileResume { .. } => "FileResume",
+            Self::BackupExport { .. } => "BackupExport",
+            Self::BackupImport { .. } => "BackupImport",
+            Self::RecoveryCardExport { .. } => "RecoveryCardExport",
+            Self::RecoveryCardExportPaper { .. } => "RecoveryCardExportPaper",
+            Self::RecoveryCardVerify { .. } => "RecoveryCardVerify",
+            Self::LeaveNetwork { .. } => "LeaveNetwork",
+            Self::ReapplyAfterRemoval => "ReapplyAfterRemoval",
+            Self::AdminAction { .. } => "AdminAction",
+            Self::ExportRedactedLog { .. } => "ExportRedactedLog",
+            Self::OpenStream { .. } => "OpenStream",
+            Self::StreamResize { .. } => "StreamResize",
+            Self::StreamClose { .. } => "StreamClose",
+        })
+    }
+}
+
+impl Drop for LocalApiRequest {
+    fn drop(&mut self) {
+        match self {
+            Self::BackupImport { bytes_b64, .. } => wipe_rpc_secret(bytes_b64),
+            Self::RecoveryCardVerify { card_text, .. } => wipe_rpc_secret(card_text),
+            _ => {}
+        }
+    }
+}
+
+/// A secret string carried verbatim on the wire, redacted in Debug and wiped on drop.
+pub type LocalApiSecret = RecoveryPassphrase;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalApiAdminAction {
+    RoleSet {
+        peer: String,
+        role: MemberRoleDto,
+    },
+    StrongRemove {
+        peer: String,
+        confirm: bool,
+    },
+    CustodyStatus,
+    RotationStatus,
+    RotationTrigger,
+    MigrationStatus,
+    ReplacementExport {
+        passphrase: RecoveryPassphrase,
+    },
+    ReplacementImport {
+        bytes_b64: LocalApiSecret,
+        passphrase: RecoveryPassphrase,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalApiStreamSpec {
+    Terminal {
+        peer: String,
+        workspace: Option<String>,
+        /// None opens an interactive terminal; Some runs the command once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
+    ForwardForeground {
+        peer: String,
+        bind_addr: String,
+        target: String,
+        protocol: String,
+    },
+    FileSend {
+        peer: String,
+        relative_name: String,
+        total_bytes: u64,
+        sha256_hex: String,
+    },
+    /// Read a completed receive task from a private snapshot verified against
+    /// the receipt returned in [`LocalApiResponse::StreamOpened`].
+    FileRecv { task_id: String },
+}
+
+impl std::fmt::Debug for LocalApiStreamSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Terminal {
+                peer,
+                workspace,
+                command,
+                cols,
+                rows,
+            } => f
+                .debug_struct("Terminal")
+                .field("peer", peer)
+                .field("workspace", workspace)
+                .field("command", &command.as_ref().map(|_| "[REDACTED]"))
+                .field("cols", cols)
+                .field("rows", rows)
+                .finish(),
+            Self::ForwardForeground {
+                peer,
+                bind_addr,
+                target,
+                protocol,
+            } => f
+                .debug_struct("ForwardForeground")
+                .field("peer", peer)
+                .field("bind_addr", bind_addr)
+                .field("target", target)
+                .field("protocol", protocol)
+                .finish(),
+            Self::FileSend {
+                peer,
+                relative_name,
+                total_bytes,
+                sha256_hex,
+            } => f
+                .debug_struct("FileSend")
+                .field("peer", peer)
+                .field("relative_name", relative_name)
+                .field("total_bytes", total_bytes)
+                .field("sha256_hex", sha256_hex)
+                .finish(),
+            Self::FileRecv { task_id } => f
+                .debug_struct("FileRecv")
+                .field("task_id", task_id)
+                .finish(),
+        }
+    }
+}
+
+impl Drop for LocalApiStreamSpec {
+    fn drop(&mut self) {
+        if let Self::Terminal {
+            command: Some(command),
+            ..
+        } = self
+        {
+            wipe_rpc_secret(command);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LocalApiResponse {
+    Ok,
+    Pong {
+        seq: u64,
+    },
+    Status {
+        snapshot: LocalApiStatusDto,
+    },
+    PairingStarted {
+        pairing_text: LocalApiSecret,
+    },
+    Peers {
+        peers: Vec<LocalApiPeerDto>,
+    },
+    PeerPing {
+        peer: NodeId,
+        replies: Vec<MemberPingDto>,
+    },
+    Netcheck {
+        report: LocalApiNetcheckDto,
+    },
+    Links {
+        links: MemberLinksDto,
+    },
+    Invitation {
+        invitation_text: LocalApiSecret,
+    },
+    GuestInvitation {
+        invitation_text: LocalApiSecret,
+        guest_id: String,
+        expires_at_unix_ms: u64,
+    },
+    Requests {
+        requests: Vec<ServiceJoinRequestDto>,
+    },
+    Acl {
+        services: Vec<LocalApiServiceAclDto>,
+    },
+    Serve {
+        entries: Vec<LocalApiServeEntryDto>,
+    },
+    Forwards {
+        entries: Vec<LocalApiForwardEntryDto>,
+    },
+    ForwardAdded {
+        entry: LocalApiForwardEntryDto,
+    },
+    Files {
+        tasks: Vec<FileTaskStatusDto>,
+    },
+    Backup {
+        bytes_b64: LocalApiSecret,
+    },
+    RecoveryCard {
+        card_text: LocalApiSecret,
+    },
+    RecoveryCardVerified {
+        network_id: NetworkId,
+    },
+    AdminAction {
+        result: LocalApiAdminResult,
+    },
+    RedactedLog {
+        text: String,
+    },
+    StreamOpened {
+        stream_id: u64,
+        /// Required for `FileRecv` and omitted for other streams. The daemon
+        /// must verify the snapshot against this receipt before opening the
+        /// stream. The client must require the requested task ID in `id`,
+        /// a clean close, exactly `size` bytes and a matching lowercase hex
+        /// SHA-256 digest in `sha256` before publishing the file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<FileReceipt>,
+    },
+    Error {
+        code: LocalApiErrorCode,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum LocalApiEvent {
+    ThroughputSample {
+        request_id: u64,
+        peer: NodeId,
+        sample: ThroughputSampleDto,
+    },
+    ThroughputFinished {
+        request_id: u64,
+        peer: NodeId,
+        result: ThroughputResultDto,
+    },
+    PingReply {
+        request_id: u64,
+        peer: NodeId,
+        reply: MemberPingDto,
+    },
+    /// Lifecycle notification. The open response carries any file receipt.
+    StreamOpened { request_id: u64, stream_id: u64 },
+    StreamClosed {
+        stream_id: u64,
+        error: Option<LocalApiErrorCode>,
+        /// Remote process status for completed one-shot terminal commands,
+        /// including nonzero exits. Omit for interactive terminals, non-command
+        /// streams and failures reported in `error`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+    Progress {
+        request_id: u64,
+        completed: u64,
+        total: Option<u64>,
+        message: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiErrorCode {
+    PermissionDenied,
+    Unconfigured,
+    NotRunning,
+    Removed,
+    AmbiguousPeer,
+    PeerNotFound,
+    NotFound,
+    InvalidArgument,
+    ConfirmationRequired,
+    NoInteractiveCompanion,
+    UpgradeRequired,
+    Busy,
+    Conflict,
+    Cancelled,
+    TimedOut,
+    Unsupported,
+    Internal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiStage {
+    Unconfigured,
+    Starting,
+    Pairing,
+    WaitingApproval,
+    Joining,
+    Rejected,
+    Running,
+    Down,
+    Removed,
+    RecoveryRequired,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiHostMode {
+    WindowsService,
+    Standalone,
+    UnixDaemon,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiPendingAction {
+    AdmissionApproval,
+    RecoveryCardExport,
+    ReapplyAfterRemoval,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiStatusDto {
+    pub stage: LocalApiStage,
+    pub node_id: Option<NodeId>,
+    pub network_id: Option<NetworkId>,
+    pub host_mode: LocalApiHostMode,
+    pub access_tier: LocalApiAccessTier,
+    pub operator: Option<String>,
+    pub alias: Option<String>,
+    pub active_services: Vec<String>,
+    pub pending_actions: Vec<LocalApiPendingAction>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiPeerDto {
+    pub node_id: NodeId,
+    pub alias: Option<String>,
+    pub role: MemberRoleDto,
+    pub online: bool,
+    pub active_services: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiNetcheckDto {
+    pub captured_at_unix_ms: u64,
+    pub udp_available: bool,
+    pub local_ipv4: Option<bool>,
+    pub local_ipv6: Option<bool>,
+    pub ipv4: Option<LocalApiObservedEndpointDto>,
+    pub ipv6: Option<LocalApiObservedEndpointDto>,
+    pub mapping_varies_by_dest_ip: Option<bool>,
+    pub hairpinning: Option<bool>,
+    pub upnp: Option<bool>,
+    pub nat_pmp: Option<bool>,
+    pub pcp: Option<bool>,
+    pub preferred_relay: Option<String>,
+    pub relays: Vec<LocalApiRelayLatencyDto>,
+    pub captive_portal_suspected: Option<bool>,
+    pub summary_zh: String,
+    pub summary_code: LocalApiNetcheckSummary,
+    pub diagnostics_redacted: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiObservedEndpointDto {
+    pub address: std::net::SocketAddr,
+    pub mapping_varies_by_dest_ip: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiRelayLatencyDto {
+    pub name: String,
+    pub url: String,
+    pub rtt_ms: Option<u64>,
+    pub reachable: bool,
+    pub preferred: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiNetcheckSummary {
+    DirectReady,
+    SymmetricNatRelayFallback,
+    RelayOnly,
+    UdpRestricted,
+    Offline,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiServiceAclDto {
+    pub service: String,
+    pub enabled: bool,
+    pub peer_rules: BTreeMap<NodeId, bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiServeEntryDto {
+    pub target: String,
+    pub label: Option<String>,
+    pub allowed_peers: Vec<NodeId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiForwardEntryDto {
+    pub id: String,
+    pub peer: NodeId,
+    pub bind_addr: String,
+    pub target: String,
+    pub protocol: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalApiAdminResult {
+    CustodyStatus {
+        holder: Option<VerifyingKeyId>,
+        holds_genesis: bool,
+    },
+    RotationStatus {
+        stage: Option<String>,
+        pending_peers: Vec<VerifyingKeyId>,
+    },
+    MigrationStatus {
+        stage: Option<String>,
+        destination: Option<NetworkId>,
+    },
+    ReplacementExport {
+        bytes_b64: LocalApiSecret,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_saved_acknowledgement_has_no_payload() {
+        let json = r#"{"op":"acknowledge_recovery_saved"}"#;
+        let request: LocalApiRequest = serde_json::from_str(json).unwrap();
+        assert!(matches!(request, LocalApiRequest::AcknowledgeRecoverySaved));
+        assert_eq!(serde_json::to_string(&request).unwrap(), json);
+    }
+
+    #[test]
+    fn terminal_command_and_close_exit_code_are_optional_on_the_wire() {
+        let mut open = serde_json::json!({
+            "kind": "terminal", "peer": "peer", "workspace": null, "cols": 80, "rows": 24
+        });
+        let spec: LocalApiStreamSpec = serde_json::from_value(open.clone()).unwrap();
+        assert!(matches!(
+            &spec,
+            LocalApiStreamSpec::Terminal { command: None, .. }
+        ));
+        assert_eq!(serde_json::to_value(&spec).unwrap(), open);
+
+        open["command"] = serde_json::json!("echo private-argument");
+        let spec: LocalApiStreamSpec = serde_json::from_value(open.clone()).unwrap();
+        assert!(!format!("{spec:?}").contains("private-argument"));
+        assert_eq!(serde_json::to_value(&spec).unwrap(), open);
+
+        let mut closed = serde_json::json!({
+            "kind": "event",
+            "event": {"event": "stream_closed", "stream_id": 7, "error": null}
+        });
+        let message: LocalApiServerMessage = serde_json::from_value(closed.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&message).unwrap(), closed);
+
+        closed["event"]["exit_code"] = serde_json::json!(23);
+        let message: LocalApiServerMessage = serde_json::from_value(closed.clone()).unwrap();
+        assert!(matches!(
+            message,
+            LocalApiServerMessage::Event {
+                event: LocalApiEvent::StreamClosed {
+                    exit_code: Some(23),
+                    error: None,
+                    ..
+                }
+            }
+        ));
+        assert_eq!(serde_json::to_value(&message).unwrap(), closed);
+    }
+
+    #[test]
+    fn file_receive_open_response_carries_the_typed_receipt() {
+        let mut opened = serde_json::json!({"status": "stream_opened", "stream_id": 8});
+        let response: LocalApiResponse = serde_json::from_value(opened.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&response).unwrap(), opened);
+
+        let expected = FileReceipt {
+            id: "task-1".into(),
+            size: 5,
+            sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".into(),
+            saved_name: "hello.txt".into(),
+        };
+        opened["receipt"] = serde_json::to_value(&expected).unwrap();
+        let response: LocalApiResponse = serde_json::from_value(opened.clone()).unwrap();
+        assert!(matches!(
+            &response,
+            LocalApiResponse::StreamOpened { stream_id: 8, receipt: Some(receipt) }
+                if receipt == &expected
+        ));
+        assert_eq!(serde_json::to_value(&response).unwrap(), opened);
+    }
+
+    #[test]
+    fn guest_bearer_text_stays_a_json_string_and_is_redacted() {
+        let guest = "miopunch://guest/example";
+        let json = serde_json::json!({
+            "status": "guest_invitation_created",
+            "invitation_text": guest,
+            "guest_id": "guest-1",
+            "expires_at_unix_ms": 1234
+        });
+        let response: UserControlResponse = serde_json::from_value(json.clone()).unwrap();
+        let UserControlResponse::GuestInvitationCreated {
+            invitation_text, ..
+        } = &response
+        else {
+            panic!("expected a guest invitation");
+        };
+        assert_eq!(invitation_text.as_str(), guest);
+        assert_eq!(format!("{invitation_text:?}"), "[REDACTED]");
+        assert!(!format!("{response:?}").contains(guest));
+        assert_eq!(serde_json::to_value(&response).unwrap(), json);
+
+        let json = serde_json::json!({
+            "op": "join", "credential": guest, "alias": null, "precode": false
+        });
+        let request: LocalApiRequest = serde_json::from_value(json.clone()).unwrap();
+        assert!(!format!("{request:?}").contains(guest));
+        assert_eq!(serde_json::to_value(&request).unwrap(), json);
+    }
 
     #[test]
     fn recovery_export_wire_tags_are_distinct_and_passphrases_are_redacted() {

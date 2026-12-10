@@ -7,6 +7,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use p2panda_auth::Access;
 use p2panda_core::{Hash, Header, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::management_auth::{ManagementAuth, NetworkAnchor};
 
@@ -16,13 +17,18 @@ pub const MAX_RECORDS: usize = 4096;
 
 /// Private, short-lived bearer material. It contains neither a genesis seed
 /// nor the network admission secret, and deliberately has no Debug output.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct GuestInvitation {
+    #[zeroize(skip)]
     pub anchor: NetworkAnchor,
+    #[zeroize(skip)]
     pub issuer: iroh::EndpointAddr,
+    #[zeroize(skip)]
     pub provider: iroh::EndpointAddr,
+    #[zeroize(skip)]
     pub bootstrap: crate::client_invitation::BootstrapContact,
+    #[zeroize(skip)]
     pub record: Vec<u8>,
     pub token: [u8; 32],
 }
@@ -64,23 +70,23 @@ impl GuestInvitation {
         Ok(bytes)
     }
     pub fn text(&self) -> Result<String, PolicyError> {
-        Ok(format!(
-            "miopunch://guest/{}",
-            URL_SAFE_NO_PAD.encode(self.encode()?)
-        ))
+        let bytes = Zeroizing::new(self.encode()?);
+        let mut link = String::from("miopunch://guest/");
+        URL_SAFE_NO_PAD.encode_string(bytes.as_slice(), &mut link);
+        Ok(link)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self, PolicyError> {
         if bytes.len() > crate::client_invitation::MAX_INVITATION_BYTES * 2 {
             return Err(PolicyError::History);
         }
-        let decoded;
+        let mut decoded = Zeroizing::new(Vec::new());
         let bytes = if let Some(value) = std::str::from_utf8(bytes)
             .ok()
             .map(str::trim)
             .and_then(|s| s.strip_prefix("miopunch://guest/"))
         {
-            decoded = URL_SAFE_NO_PAD
-                .decode(value)
+            URL_SAFE_NO_PAD
+                .decode_vec(value, &mut decoded)
                 .map_err(|_| PolicyError::Rejected)?;
             decoded.as_slice()
         } else {
@@ -138,7 +144,7 @@ impl GuestInvitation {
                 expires,
             } if provider.as_bytes() == self.provider.id.as_bytes()
                 && service.guest_supported()
-                && token_hash == Hash::digest(self.token)
+                && token_hash == Hash::digest(self.token.as_slice())
                 && created < expires =>
             {
                 Ok(())

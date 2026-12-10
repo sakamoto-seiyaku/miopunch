@@ -6,7 +6,10 @@ use std::{
     collections::{HashMap, VecDeque},
     ffi::{OsString, c_void},
     fs,
-    os::windows::ffi::OsStringExt,
+    os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -15,20 +18,33 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::{mpsc, watch};
+use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiHostMode};
+use tokio::{
+    net::windows::named_pipe::NamedPipeServer,
+    sync::{mpsc, watch},
+};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use windows::{
     Win32::{
         Foundation::{
             CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_FILE_NOT_FOUND,
-            ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
-            ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_SPECIFIC_ERROR, FreeLibrary, HANDLE, NO_ERROR,
+            ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
+            ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE,
+            ERROR_SERVICE_SPECIFIC_ERROR, FreeLibrary, HANDLE, HLOCAL, LocalFree, NO_ERROR,
             WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{
-            DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ACCESS_MASK,
-            TokenPrimary, TokenSessionId,
+            Authorization::{
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                SDDL_REVISION_1,
+            },
+            DuplicateTokenEx, GetTokenInformation, PSECURITY_DESCRIPTOR, RevertToSelf,
+            SECURITY_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ACCESS_MASK,
+            TOKEN_QUERY, TOKEN_USER, TokenPrimary, TokenSessionId, TokenUser,
+        },
+        Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
         },
         System::{
             JobObjects::{
@@ -37,6 +53,11 @@ use windows::{
                 SetInformationJobObject,
             },
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            Pipes::{
+                CreateNamedPipeW, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient,
+                PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+                PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+            },
             Registry::{
                 HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
                 REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
@@ -67,9 +88,9 @@ use windows::{
             SystemServices::MAXIMUM_ALLOWED,
             Threading::{
                 CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateMutexW,
-                CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, INFINITE,
-                OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
-                TerminateProcess, WaitForSingleObject,
+                CreateProcessAsUserW, GetCurrentProcess, GetCurrentThread, GetExitCodeProcess,
+                INFINITE, OpenProcessToken, OpenThreadToken, PROCESS_INFORMATION, ResumeThread,
+                STARTUPINFOW, TerminateProcess, WaitForSingleObject,
             },
         },
         UI::{
@@ -85,7 +106,7 @@ use windows::{
 
 use super::{
     agent_bridge::{
-        AgentBridgeHub, ServiceClientCoordinator, ServiceSasDispatcher, unattended_open_retry_delay,
+        AgentBridgeHub, ServiceSasDispatcher, run_companion_pid_sync, unattended_open_retry_delay,
     },
     agent_worker::{AgentBridgeConfig, WindowsAgentBackend, run_agent_bridge_session},
     config::{
@@ -93,16 +114,20 @@ use super::{
         validate_production_install_path, validate_service_name,
     },
     ipc::{
-        ControlMessage, FrameReader, HANDSHAKE_TIMEOUT, HardenedPipeListener, PipeRole,
+        ControlMessage, FrameReader, HANDSHAKE_TIMEOUT, HardenedPipeListener, IpcError, PipeRole,
         WRITE_TIMEOUT, complete_agent_server_handshake, connect_named_pipe_with_retry,
+        validate_cli_pipe_client,
     },
     leases::LeaseRegistry,
     supervisor::{
         SessionSupervisor, SupervisorCommand, SupervisorEvent, normalize_console_session,
     },
-    user_bridge::UserBridgeHub,
+    user_bridge::{ServiceNodeHost, UserBridgeHub},
 };
-use crate::native_client::LinkLog;
+use crate::{
+    local_api::{LocalApiConnectionContext, LocalApiServer},
+    native_client::LinkLog,
+};
 
 const DELETE_RIGHT: u32 = 0x0001_0000;
 const UNINSTALL_STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -775,9 +800,7 @@ where
     let mut wide_name = encode_wide(&config.service_name);
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     {
-        let mut slot = SERVICE_BOOTSTRAP
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut slot = SERVICE_BOOTSTRAP.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(ServiceBootstrap {
             config,
             runtime_fn: Box::new(runtime_fn),
@@ -800,9 +823,7 @@ where
     // `StartServiceCtrlDispatcherW` returns after the service stops.
     let dispatch_result = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
     if let Err(err) = dispatch_result {
-        let mut slot = SERVICE_BOOTSTRAP
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut slot = SERVICE_BOOTSTRAP.lock().unwrap_or_else(|e| e.into_inner());
         let _ = slot.take();
         return Err(format!("StartServiceCtrlDispatcherW failed: {err}"));
     }
@@ -855,9 +876,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
 
 fn service_main_inner() {
     let bootstrap = {
-        let mut slot = SERVICE_BOOTSTRAP
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut slot = SERVICE_BOOTSTRAP.lock().unwrap_or_else(|e| e.into_inner());
         slot.take()
     };
     let Some(bootstrap) = bootstrap else {
@@ -1256,7 +1275,6 @@ async fn host_service_async_main(
     let exe_path = std::env::current_exe()
         .map_err(|err| format!("failed to determine service executable path: {err}"))?;
     let shutdown = CancellationToken::new();
-    let coord_shutdown = CancellationToken::new();
     let user_session_cancel = Arc::new(Mutex::new(CancellationToken::new()));
     let leases = LeaseRegistry::new();
     let agent_hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::system()));
@@ -1271,7 +1289,7 @@ async fn host_service_async_main(
     let (active_session_tx, _active_session_rx) = watch::channel::<Option<u32>>(None);
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<SupervisorEvent>();
 
-    // Bind BOTH hardened Named Pipe listeners BEFORE publishing SERVICE_RUNNING.
+    // Bind all hardened Named Pipe listeners before publishing SERVICE_RUNNING.
     let agent_listener = HardenedPipeListener::bind(config.agent_pipe_name(), PipeRole::Agent)
         .map_err(|err| {
             format!(
@@ -1288,10 +1306,22 @@ async fn host_service_async_main(
                 )
             },
         )?;
+    let cli_listener =
+        HardenedPipeListener::bind(config.cli_pipe_name(), PipeRole::Cli).map_err(|err| {
+            format!(
+                "failed to bind CLI pipe '{}': {err}",
+                config.cli_pipe_name()
+            )
+        })?;
+    let node_host = user_hub
+        .service_node_host()
+        .expect("production node host")
+        .clone();
+    node_host.set_unattended_open_pending(true);
 
     let accept_cancel = CancellationToken::new();
     let expected_agent: Arc<Mutex<Option<(u64, u32, u32)>>> = Arc::new(Mutex::new(None));
-    let agent_task = tokio::spawn(run_agent_pipe_accept_loop(
+    let mut agent_task = tokio::spawn(run_agent_pipe_accept_loop(
         agent_listener,
         config.service_name.clone(),
         Arc::clone(&agent_hub),
@@ -1299,23 +1329,31 @@ async fn host_service_async_main(
         accept_cancel.clone(),
         shutdown.clone(),
     ));
-    let user_task = tokio::spawn(run_user_pipe_accept_loop(
+    let mut user_task = tokio::spawn(run_user_pipe_accept_loop(
         user_listener,
         Arc::clone(&user_hub),
         accept_cancel.clone(),
         shutdown.clone(),
         Arc::clone(&user_session_cancel),
     ));
+    let mut cli_task = tokio::spawn(run_cli_pipe_accept_loop(
+        cli_listener,
+        node_host.clone(),
+        config.clone(),
+        leases.clone(),
+        shutdown.clone(),
+    ));
 
-    // Only publish SERVICE_RUNNING now that both local IPC listeners are bound and accepting.
+    // All three local IPC listeners are bound and accepting.
     status_reporter.report_running();
     append_durable_service_log(
         &logs_dir,
         "INFO",
         &format!(
-            "SERVICE_RUNNING pipes bound agent='{}' user='{}'",
+            "SERVICE_RUNNING pipes bound agent='{}' user='{}' cli='{}'",
             config.agent_pipe_name(),
-            config.user_pipe_name()
+            config.user_pipe_name(),
+            config.cli_pipe_name(),
         ),
     );
 
@@ -1324,101 +1362,64 @@ async fn host_service_async_main(
     // bindings come online without waiting for any interactive user login.
     // Recoverable open failures (`HostLease` contention or transient open error)
     // retain error state and retry with bounded backoff until opened or stopped.
-    let coord_data_dir = config.data_dir.clone();
-    let coord_hub = Arc::clone(&agent_hub);
-    let coord_leases = leases.clone();
-    let coord_cancel = coord_shutdown.clone();
-    let coord_stop_retry = shutdown.clone();
-    let coord_logs_dir = logs_dir.clone();
-    let coord_node_host = user_hub.service_node_host().cloned();
-    let coordinator_task = tokio::spawn(async move {
-        let mut coordinator = ServiceClientCoordinator::new_idle(
-            &coord_data_dir,
-            coord_hub,
-            coord_leases.clone(),
-            coord_cancel.clone(),
-        );
+    agent_hub.load_host_mute_pref_from_data_dir(&config.data_dir);
+    let companion_pid_task = tokio::spawn(run_companion_pid_sync(
+        leases.clone(),
+        agent_hub.clone(),
+        shutdown.child_token(),
+    ));
+    let open_cancel = shutdown.clone();
+    let open_logs_dir = logs_dir.clone();
+    let open_host = node_host.clone();
+    let open_task = tokio::spawn(async move {
         let mut attempt: usize = 0;
         loop {
-            if coord_node_host
-                .as_ref()
-                .is_some_and(|host| host.active_client().is_some())
-            {
-                if let Some(host) = &coord_node_host {
-                    host.set_startup_error(None);
-                }
-                break;
-            }
-            match coordinator
-                .try_open_unattended(&coord_data_dir, coord_leases.clone())
-                .await
-            {
-                Ok(true) => {
-                    if let (Some(host), Some(client)) = (&coord_node_host, coordinator.client()) {
-                        host.set_external_client(Some(client)).await;
+            match open_host.try_open_unattended().await {
+                Ok(opened) => {
+                    open_host.set_startup_error(None);
+                    open_host.set_unattended_open_pending(false);
+                    if opened {
+                        append_durable_service_log(
+                            &open_logs_dir,
+                            "INFO",
+                            "Session 0 unattended NativeClient opened and published",
+                        );
                     }
-                    append_durable_service_log(
-                        &coord_logs_dir,
-                        "INFO",
-                        "Session 0 unattended NativeClient opened and published",
-                    );
                     break;
                 }
-                Ok(false) => {
-                    if let Some(host) = &coord_node_host {
-                        host.set_startup_error(None);
-                    }
+                Err(err) if open_cancel.is_cancelled() => {
+                    debug!(%err, "Session 0 unattended open cancelled");
                     break;
                 }
                 Err(err) => {
-                    let err_text = coordinator
-                        .last_open_error()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| err.to_string());
-                    if let Some(host) = &coord_node_host {
-                        host.set_startup_error(Some(err_text.clone()));
-                    }
-                    if !err.is_retryable() {
-                        error!(
-                            error = %err_text,
-                            "Session 0 ServiceClientCoordinator encountered non-retryable open failure"
-                        );
-                        append_durable_service_log(
-                            &coord_logs_dir,
-                            "ERROR",
-                            &format!("ServiceClientCoordinator failed: {err_text}"),
-                        );
-                        break;
-                    }
+                    let err_text = err.to_string();
+                    open_host.set_startup_error(Some(err_text.clone()));
                     let delay = unattended_open_retry_delay(attempt);
                     attempt = attempt.saturating_add(1);
                     warn!(
                         attempt,
                         retry_in_secs = delay.as_secs(),
                         error = %err_text,
-                        "Session 0 ServiceClientCoordinator open failed; retaining error and retrying"
+                        "Session 0 unattended open failed; retaining error and retrying"
                     );
                     if attempt == 1 || attempt % 5 == 0 {
                         append_durable_service_log(
-                            &coord_logs_dir,
+                            &open_logs_dir,
                             "WARN",
                             &format!(
-                                "ServiceClientCoordinator open attempt {attempt} failed (retrying in {}s): {err_text}",
+                                "Session 0 open attempt {attempt} failed (retrying in {}s): {err_text}",
                                 delay.as_secs()
                             ),
                         );
                     }
                     tokio::select! {
                         biased;
-                        _ = coord_stop_retry.cancelled() => break,
-                        _ = coord_cancel.cancelled() => break,
+                        _ = open_cancel.cancelled() => break,
                         _ = tokio::time::sleep(delay) => {}
                     }
                 }
             }
         }
-        coord_cancel.cancelled().await;
-        coordinator.shutdown().await;
     });
 
     let mut supervisor = SessionSupervisor::new();
@@ -1544,26 +1545,31 @@ async fn host_service_async_main(
     // before reporting SERVICE_STOPPED.
     shutdown.cancel();
     status_reporter.report_stop_pending(12_000);
-    let _ = tokio::time::timeout(Duration::from_secs(2), agent_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(4), user_task).await;
-    if let Some(host) = user_hub.service_node_host() {
-        host.shutdown().await;
-    }
-    coord_shutdown.cancel();
-    match tokio::time::timeout(Duration::from_secs(10), coordinator_task).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            let msg = format!("ServiceClientCoordinator task panicked during stop: {err}");
-            append_durable_service_log(&logs_dir, "ERROR", &msg);
-            cleanup_errors.push(msg);
-        }
-        Err(_) => {
-            let msg =
-                "ServiceClientCoordinator did not finish NativeClient::close within 10s".to_owned();
-            append_durable_service_log(&logs_dir, "ERROR", &msg);
-            cleanup_errors.push(msg);
+    for (task, timeout) in [
+        (&mut cli_task, Duration::from_secs(1)),
+        (&mut agent_task, Duration::from_secs(2)),
+        (&mut user_task, Duration::from_secs(4)),
+    ] {
+        if tokio::time::timeout(timeout, &mut *task).await.is_err() {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
         }
     }
+    for (name, mut task) in [
+        ("unattended node open", open_task),
+        ("companion PID sync", companion_pid_task),
+    ] {
+        match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => cleanup_errors.push(format!("{name} task failed during stop: {err}")),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                cleanup_errors.push(format!("{name} task did not stop in time"));
+            }
+        }
+    }
+    node_host.shutdown().await;
     if let Some(log) = service_link_log.take() {
         let _ = log.finish();
     }
@@ -1704,8 +1710,7 @@ async fn execute_supervisor_commands(
                         // `ResumeThread` so the newly resumed Desktop agent can never race
                         // ahead of registration when connecting to the Agent Named Pipe.
                         let prev_expected = {
-                            let mut slot =
-                                expected_agent.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut slot = expected_agent.lock().unwrap_or_else(|e| e.into_inner());
                             let prev = *slot;
                             *slot = Some((generation, pid, session_id));
                             prev
@@ -1751,9 +1756,8 @@ async fn execute_supervisor_commands(
                             }
                             Err(err) => {
                                 {
-                                    let mut slot = expected_agent
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
+                                    let mut slot =
+                                        expected_agent.lock().unwrap_or_else(|e| e.into_inner());
                                     if *slot == Some((generation, pid, session_id)) {
                                         *slot = prev_expected;
                                     }
@@ -2298,13 +2302,14 @@ async fn run_user_pipe_accept_loop(
                     .clone();
                 active_tasks.spawn(async move {
                     if let Err(err) = hub
-                        .serve_connection_with_handshake_permit(
+                        .serve_authenticated_connection(
                             pipe,
                             client,
                             cancel,
                             session_cancel,
                             current_active_console_session,
                             Some(permit),
+                            super::ipc::authenticate_companion_sid,
                         )
                         .await
                     {
@@ -2333,7 +2338,239 @@ async fn run_user_pipe_accept_loop(
     })
     .await;
     active_tasks.abort_all();
-    while active_tasks.join_next().await.is_some() {}
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        while active_tasks.join_next().await.is_some() {}
+    })
+    .await;
+}
+
+const MAX_CLI_CONNECTIONS: usize = 32;
+
+async fn run_cli_pipe_accept_loop(
+    mut listener: HardenedPipeListener,
+    host: Arc<ServiceNodeHost>,
+    config: ServiceConfig,
+    leases: LeaseRegistry,
+    shutdown: CancellationToken,
+) {
+    let mut connections = tokio::task::JoinSet::new();
+    let api = Arc::new(
+        LocalApiServer::new_unconfigured(
+            config.data_dir.clone(),
+            LocalApiHostMode::WindowsService,
+            config.operator_sid.clone(),
+            leases,
+        )
+        .with_host_hooks(host),
+    );
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            _ = connections.join_next(), if !connections.is_empty() => continue,
+            accepted = listener.accept_cli() => accepted,
+        };
+        let pipe = match accepted {
+            Ok(pipe) => pipe,
+            Err(error) => {
+                warn!(%error, "CLI pipe accept failed");
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+                continue;
+            }
+        };
+        if connections.len() >= MAX_CLI_CONNECTIONS {
+            continue;
+        }
+        let api = api.clone();
+        let config = config.clone();
+        let cancel = shutdown.child_token();
+        connections.spawn(async move {
+            let authenticate = |pipe: &NamedPipeServer| {
+                let operator = match LocalApiServer::load_operator(&config.data_dir) {
+                    Ok(Some(current)) => current,
+                    Ok(None) => config.operator_sid.clone(),
+                    Err(_) => None,
+                };
+                let tier = validate_cli_pipe_client(pipe, operator.as_deref())
+                    .map(LocalApiAccessTier::from)?;
+                let mut pid = 0;
+                // SAFETY: this is a connected pipe and the PID output is writable.
+                unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }
+                    .map_err(std::io::Error::other)?;
+                Ok(LocalApiConnectionContext {
+                    tier,
+                    caller_id: if tier == LocalApiAccessTier::Operator {
+                        // The classifier only grants Operator after matching this SID.
+                        operator.unwrap_or_else(|| format!("pid:{pid}"))
+                    } else {
+                        format!("pid:{pid}")
+                    },
+                    transport_label: "windows-service-pipe".to_owned(),
+                })
+            };
+            if let Err(error) = api.serve_stream(pipe, authenticate, cancel).await {
+                tracing::debug!(%error, "CLI pipe session closed");
+            }
+        });
+    }
+
+    // Drop in-flight RPCs before ServiceNodeHost releases the NativeClient.
+    connections.shutdown().await;
+}
+
+fn token_user_sid(token: HANDLE) -> std::io::Result<String> {
+    let mut bytes = 0u32;
+    // SAFETY: the first call measures the TokenUser buffer and the second
+    // writes to aligned storage that is live through SID conversion.
+    unsafe {
+        match GetTokenInformation(token, TokenUser, None, 0, &mut bytes) {
+            Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
+            Err(error) => return Err(std::io::Error::other(error)),
+            Ok(()) => return Err(std::io::Error::other("TokenUser returned no data")),
+        }
+        let mut storage = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(storage.as_mut_ptr().cast()),
+            bytes,
+            &mut bytes,
+        )
+        .map_err(std::io::Error::other)?;
+        let user = &*storage.as_ptr().cast::<TOKEN_USER>();
+        let mut sid = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut sid).map_err(std::io::Error::other)?;
+        let result = sid.to_string().map_err(std::io::Error::other);
+        let _ = LocalFree(Some(HLOCAL(sid.0.cast())));
+        result
+    }
+}
+
+/// A per-user standalone LocalAPI listener. Unlike the service listener its
+/// DACL never grants access to the Authenticated Users group.
+pub struct StandaloneCliPipe {
+    name: String,
+    owner_sid: String,
+    pending: NamedPipeServer,
+}
+
+impl StandaloneCliPipe {
+    /// Supplies the current account's SID to the kernel DACL, never an input string.
+    pub fn bind(profile: Option<&str>) -> std::io::Result<Self> {
+        let mut token = HANDLE::default();
+        // SAFETY: the process pseudo-handle is valid; OpenProcessToken returns an owned handle.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .map_err(std::io::Error::other)?;
+        // SAFETY: token was acquired above and is no longer used after the guard drops.
+        let _token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+        let owner_sid = token_user_sid(token)?;
+        let mut name = format!(r"\\.\pipe\MioCube.Cli.User.{owner_sid}");
+        if let Some(profile) = profile {
+            name.push('.');
+            name.push_str(profile);
+        }
+        let pending = Self::instance(&name, &owner_sid, true)?;
+        Ok(Self {
+            name,
+            owner_sid,
+            pending,
+        })
+    }
+
+    fn instance(
+        name: &str,
+        owner_sid: &str,
+        first_instance: bool,
+    ) -> std::io::Result<NamedPipeServer> {
+        let name = encode_wide(name);
+        let sddl = encode_wide(&format!("D:P(A;;GA;;;{owner_sid})"));
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: SDDL is NUL-terminated and the allocated descriptor is freed below.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+        }
+        .map_err(std::io::Error::other)?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: false.into(),
+        };
+        let mut access = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+        if first_instance {
+            access |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+        }
+        // SAFETY: Windows copies the live attributes and descriptor during this call.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(name.as_ptr()),
+                access,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                64 * 1024,
+                64 * 1024,
+                0,
+                Some(&attributes),
+            )
+        };
+        let error = handle.is_invalid().then(std::io::Error::last_os_error);
+        // SAFETY: Windows allocated the security descriptor; no handle borrows it.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        // SAFETY: transfers ownership of a valid overlapped server handle to Tokio.
+        unsafe { NamedPipeServer::from_raw_handle(handle.0) }
+    }
+
+    pub async fn accept(&mut self) -> std::io::Result<NamedPipeServer> {
+        self.pending.connect().await?;
+        let next = Self::instance(&self.name, &self.owner_sid, false)?;
+        Ok(std::mem::replace(&mut self.pending, next))
+    }
+
+    pub fn owner_sid(&self) -> &str {
+        &self.owner_sid
+    }
+
+    pub fn authenticate(
+        pipe: &NamedPipeServer,
+        owner_sid: &str,
+    ) -> Result<LocalApiConnectionContext, IpcError> {
+        let mut token = HANDLE::default();
+        // SAFETY: impersonation lasts only for OpenThreadToken. It never spans
+        // an await, and the worker may not continue if reverting fails.
+        let token = unsafe {
+            ImpersonateNamedPipeClient(HANDLE(pipe.as_raw_handle()))
+                .map_err(std::io::Error::other)?;
+            let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
+            if RevertToSelf().is_err() {
+                std::process::abort();
+            }
+            opened.map_err(std::io::Error::other)?;
+            OwnedHandle::from_raw_handle(token.0)
+        };
+        let sid = token_user_sid(HANDLE(token.as_raw_handle()))?;
+        if sid != owner_sid {
+            return Err(IpcError::UnauthorizedClient(
+                "standalone CLI pipe requires its owner SID".to_owned(),
+            ));
+        }
+        Ok(LocalApiConnectionContext {
+            tier: LocalApiAccessTier::Admin,
+            caller_id: sid,
+            transport_label: "windows-user-pipe".to_owned(),
+        })
+    }
 }
 
 fn has_interactive_desktop() -> bool {

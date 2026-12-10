@@ -19,7 +19,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
     sync::{Mutex as AsyncMutex, Notify, mpsc},
     task::JoinSet,
 };
@@ -33,6 +32,14 @@ struct Flow {
     connection: Option<ServiceTransport>,
     channel: Option<String>,
     header: bool,
+}
+impl Flow {
+    fn stop(&self, reason: &[u8]) {
+        self.cancel.cancel();
+        if let Some(connection) = &self.connection {
+            connection.abort(1, reason);
+        }
+    }
 }
 struct Attachment {
     peer: VerifyingKey,
@@ -171,13 +178,18 @@ impl NativeTerminal {
         let mut state = self.state.lock().unwrap();
         for flow in state.active.values() {
             if !Self::permitted(&state, access, flow) {
-                flow.cancel.cancel();
-                if let Some(connection) = &flow.connection {
-                    connection.abort(1, b"Terminal authorization ended");
-                }
+                flow.stop(b"Terminal authorization ended");
             }
         }
         state.access = Some(access.clone());
+    }
+    fn disable_provider(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.enabled = false;
+        for flow in state.active.values().filter(|flow| flow.provider) {
+            flow.stop(b"Terminal authorization ended");
+        }
+        state.backend.is_some()
     }
     fn claim(
         self: &Arc<Self>,
@@ -294,10 +306,7 @@ impl NativeTerminal {
     fn cancel_all(&self) {
         let state = self.state.lock().unwrap();
         for flow in state.active.values() {
-            flow.cancel.cancel();
-            if let Some(connection) = &flow.connection {
-                connection.abort(1, b"Terminal attachments stopped");
-            }
+            flow.stop(b"Terminal attachments stopped");
         }
     }
     async fn joined(&self, id: Option<u64>) {
@@ -408,19 +417,18 @@ impl NativeTerminal {
                     if connection.is_member() {
                         return Err("member terminal attachment requires a paired carrier".into());
                     }
-                    let mut client = backend.attach(&workspace, columns, rows, &owner.cancel).await?;
+                    let client = backend.attach(&workspace, columns, rows, &owner.cancel).await?;
                     let response = json!({"ok":true,"workspace":workspace,"attached":true,
                         "max_chunk_bytes":terminal::MAX_BYTES,"queue_capacity":terminal::QUEUE_CAPACITY});
                     let ready = tokio::select! { biased;
                         _ = owner.cancel.cancelled() => Err("terminal attachment cancelled".into()),
                         result = stream.write_control(&response) => result.map_err(Into::into),
                     };
-                    let result = if ready.is_ok() { self.serve_attachment(&owner, Some(&connection), stream, &mut client).await }
-                                 else { ready };
-                    let cleanup = client.close().await;
-                    result?;
-                    cleanup?;
-                    return Ok::<_, ClientError>(());
+                    if let Err(error) = ready {
+                        let _ = client.close(&owner.cancel).await;
+                        return Err(error);
+                    }
+                    return self.serve_attachment(&owner, Some(&connection), stream, client).await;
                 }
             };
             tokio::select! { biased;
@@ -443,14 +451,14 @@ impl NativeTerminal {
         owner: &Operation,
         connection: Option<&ServiceTransport>,
         stream: DataStream,
-        client: &mut ControlClient,
+        mut client: ControlClient,
     ) -> Result<(), ClientError> {
         let (mut writer, mut reader) = stream.split();
         let workspace = client.workspace().to_owned();
-        let mut input = client.input.take().ok_or("terminal input unavailable")?;
-        let mut output = client.output.take().ok_or("terminal output unavailable")?;
         let (events, mut incoming) = mpsc::channel(terminal::QUEUE_CAPACITY);
         let result = {
+            let input = client.input.as_mut().ok_or("terminal input unavailable")?;
+            let output = client.output.as_mut().ok_or("terminal output unavailable")?;
             let finish_sending = CancellationToken::new();
             let receiving = async {
                 loop {
@@ -463,16 +471,14 @@ impl NativeTerminal {
                     #[cfg(feature = "nat-lab-test-hooks")]
                     self.input_waiting.store(false, Ordering::SeqCst);
                     self.authorize(owner)?;
-                    input
-                        .write_all(&ControlClient::encode(&workspace, &message)?)
-                        .await?;
+                    ControlClient::write_input(input, &workspace, &message).await?;
                     if matches!(message, TerminalInput::Detach) {
                         return Ok::<_, ClientError>(());
                     }
                 }
             };
             let reading = async {
-                while let Some(bytes) = terminal_tmux::read_output(&mut output).await? {
+                while let Some(bytes) = terminal_tmux::read_output(output).await? {
                     self.authorize(owner)?;
                     for chunk in bytes.chunks(terminal::MAX_BYTES) {
                         events
@@ -520,11 +526,9 @@ impl NativeTerminal {
                 result = &mut sending => result,
             }
         };
-        client.input = Some(input);
-        client.output = Some(output);
         // Close/join the exact tmux attachment before publishing Detached.
         // The retained workspace is independent of this process.
-        let cleanup = client.close().await;
+        let cleanup = client.close(&owner.cancel).await;
         result?;
         cleanup?;
         tokio::select! { biased;
@@ -615,7 +619,7 @@ impl NativeTerminal {
             }
             Ok(None) => {}
         }
-        let mut client = match backend.attach(&workspace, columns, rows, &owner.cancel).await {
+        let client = match backend.attach(&workspace, columns, rows, &owner.cancel).await {
             Ok(client) => client,
             Err(error) => {
                 stream.finish_open(ChannelReady::Rejected).await?;
@@ -651,25 +655,31 @@ impl NativeTerminal {
                 self.attach_connection(owner, transport.clone())?;
             }
         };
-        let app = self.serve_attachment(owner, None, logical, &mut client);
-        let result: Result<(), ClientError> = tokio::select! { biased;
-            _ = owner.cancel.cancelled() => Err("terminal authorization or attachment ended".into()),
-            result = async {
-                let carried=channel.run(read,write,network);
-                tokio::pin!(app,carried);
-                tokio::select! {
-                    result=&mut app => { result?; carried.await },
-                    result=&mut carried => {
-                        let application=app.await;
-                        result?;
-                        application
-                    }
-                }
-            } => result,
+        let app = self.serve_attachment(owner, None, logical, client);
+        // Cancel the carrier independently. The application must keep being
+        // polled until it has detached and reaped its tmux control client.
+        let carried = async {
+            tokio::select! { biased;
+                _ = owner.cancel.cancelled() => Err("terminal authorization or attachment ended".into()),
+                result = channel.run(read, write, network) => result,
+            }
         };
-        let cleanup = client.close().await;
-        result?;
-        cleanup
+        tokio::pin!(app, carried);
+        tokio::select! {
+            result = &mut app => {
+                result?;
+                carried.await
+            }
+            result = &mut carried => {
+                // Only a fatal carrier result interrupts the detach receipt.
+                if result.is_err() {
+                    owner.cancel.cancel();
+                }
+                let application = app.await;
+                result?;
+                application
+            }
+        }
     }
 
     async fn reopen(
@@ -811,12 +821,12 @@ impl NativeClient {
     }
     pub async fn disable_terminal(&self) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
-        client_runtime.terminal.state.lock().unwrap().enabled = false;
+        let _configuring = client_runtime.terminal.configuring.lock().await;
+        let capable = client_runtime.terminal.disable_provider();
         let node = client_runtime.node.lock().await;
         let mut services = client_runtime.services.lock().await;
         let access = services.access(&node).await?;
         client_runtime.terminal.enforce_access(&access);
-        let capable = client_runtime.terminal.state.lock().unwrap().backend.is_some();
         if let Some(change) = access.declaration_change(Service::Terminal, capable, false) {
             services.apply(&node, &client_runtime.files, change).await?;
         }

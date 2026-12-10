@@ -40,6 +40,8 @@ pub enum LeaseAcquireError {
     InvalidPeerKey,
     /// Another connection already holds the authoritative `UserCompanion` lease for that console session.
     CompanionAlreadyRegistered,
+    /// The console session already has a Conn #4 file data owner.
+    FileDataAlreadyRegistered,
 }
 
 impl LeaseAcquireError {
@@ -51,6 +53,9 @@ impl LeaseAcquireError {
             Self::InvalidPeerKey => "invalid peer verifying key for stream input suspension",
             Self::CompanionAlreadyRegistered => {
                 "an authoritative UserCompanion is already registered for this console session"
+            }
+            Self::FileDataAlreadyRegistered => {
+                "a UserFileData connection is already registered for this console session"
             }
         }
     }
@@ -69,6 +74,10 @@ pub enum LeaseKind {
     StreamInputSuspension { peer: [u8; 32] },
     /// Identifies the active interactive Session N User companion process.
     UserCompanion { pid: u32, session_id: u32 },
+    /// Identifies the single companion file data connection in a console session.
+    UserFileData { session_id: u32 },
+    /// Owns a dedicated foreground LocalAPI stream for the life of its connection.
+    LocalApiStream { stream_id: u64 },
 }
 
 #[derive(Default)]
@@ -130,7 +139,7 @@ impl LeaseRegistry {
 
     /// Attempts to acquire `lease` under `conn_id`, enforcing per-connection and
     /// global bounds, valid Ed25519 peer keys, and single authoritative
-    /// `UserCompanion` registration per console session.
+    /// `UserCompanion` and `UserFileData` registrations per console session.
     pub fn try_acquire(
         &self,
         conn_id: ConnectionId,
@@ -165,6 +174,14 @@ impl LeaseRegistry {
                 if already_claimed {
                     return Err(LeaseAcquireError::CompanionAlreadyRegistered);
                 }
+            }
+            if matches!(lease, LeaseKind::UserFileData { .. })
+                && guard
+                    .by_connection
+                    .values()
+                    .any(|leases| leases.contains(&lease))
+            {
+                return Err(LeaseAcquireError::FileDataAlreadyRegistered);
             }
             let per_conn_len = guard
                 .by_connection

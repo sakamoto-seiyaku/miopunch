@@ -30,6 +30,13 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+#[cfg(windows)]
+use super::{
+    collab_bridge::{CollabAttachment, CollabConn, CollabHub, CollabSubsystemHandler},
+    collab_drag::{CompanionDesktopDragHost, DragHostAttachAdapter},
+    collab_proto::{CAP_FILE_DRAG_V1, CollabControl},
+};
+
 use super::{
     agent_protocol::{
         AgentInputPacket, PriorityEgressTx, StreamInputWireEvent, VideoFragmentReassembler,
@@ -411,6 +418,67 @@ pub struct AgentBridgeHub {
     sas_dispatcher: Arc<dyn SasDispatcher>,
     on_agent_disconnect: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     last_recovery_report: Mutex<Option<AgentRecoverySummary>>,
+    #[cfg(windows)]
+    drag: std::sync::OnceLock<ServiceDrag>,
+}
+
+#[cfg(windows)]
+struct ServiceDrag {
+    host: Arc<CompanionDesktopDragHost>,
+    adapter: Mutex<Option<Arc<DragHostAttachAdapter>>>,
+}
+
+/// Advertise drag before the node opens, without giving the collaboration hub
+/// a strong reference back to an agent or desktop-input host.
+#[cfg(windows)]
+struct ServiceDragHandler(std::sync::Weak<AgentBridgeHub>);
+
+#[cfg(windows)]
+impl CollabSubsystemHandler for ServiceDragHandler {
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[CAP_FILE_DRAG_V1]
+    }
+
+    fn on_attach(&self, attachment: &CollabAttachment) {
+        if attachment
+            .conn
+            .capabilities()
+            .iter()
+            .any(|cap| cap == CAP_FILE_DRAG_V1)
+            && let Some(hub) = self.0.upgrade()
+            && let Some(drag) = hub.drag.get()
+        {
+            let adapter = drag.adapter.lock().unwrap();
+            if let Some(adapter) = adapter.as_ref() {
+                adapter.on_attach(attachment);
+            } else {
+                drag.host.on_attach(attachment);
+            }
+        }
+    }
+
+    fn on_detach(&self, bridge_id: u64, reason: &str) {
+        if let Some(hub) = self.0.upgrade()
+            && let Some(drag) = hub.drag.get()
+        {
+            let _adapter = drag.adapter.lock().unwrap();
+            drag.host.on_detach(bridge_id, reason);
+        }
+    }
+
+    fn handle_message(
+        self: Arc<Self>,
+        bridge_id: u64,
+        conn: &Arc<CollabConn>,
+        message: &CollabControl,
+    ) -> bool {
+        let Some(hub) = self.0.upgrade() else {
+            return false;
+        };
+        hub.drag
+            .get()
+            .is_some_and(|drag| drag.host.clone().handle_message(bridge_id, conn, message))
+    }
 }
 
 impl AgentBridgeHub {
@@ -431,7 +499,49 @@ impl AgentBridgeHub {
             sas_dispatcher,
             on_agent_disconnect: Mutex::new(None),
             last_recovery_report: Mutex::new(None),
+            #[cfg(windows)]
+            drag: std::sync::OnceLock::new(),
         })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn configure_companion_drag(self: &Arc<Self>, collab: &Arc<CollabHub>) {
+        if self
+            .drag
+            .set(ServiceDrag {
+                host: CompanionDesktopDragHost::new(collab.clone()),
+                adapter: Mutex::new(None),
+            })
+            .is_ok()
+        {
+            collab.register_handler(Arc::new(ServiceDragHandler(Arc::downgrade(self))));
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn install_desktop_input(
+        self: &Arc<Self>,
+        client: &crate::native_client::NativeClient,
+    ) {
+        let captured = Arc::new(CaptureQueue::default());
+        self.bind_capture_queue(Arc::clone(&captured));
+        let drag = self.drag.get();
+        let drag_host = drag.map(|drag| {
+            Arc::clone(&drag.host) as Arc<dyn crate::native_desktop_input::DesktopDragHost>
+        });
+        if let Err(err) = client
+            .install_desktop_input_with_hosts(captured, self.desktop_input_host(), drag_host)
+            .await
+        {
+            warn!(%err, "failed to install AgentDesktopHost on Session 0 NativeClient");
+        }
+        if let Some(drag) = drag {
+            let mut adapter = drag.adapter.lock().unwrap();
+            *adapter = Some(DragHostAttachAdapter::new(
+                drag.host.clone(),
+                client.runtime().desktop_input.clone(),
+            ));
+        }
     }
 
     /// Loads the persisted machine host auto-mute preference from `data_dir`
@@ -1935,17 +2045,7 @@ pub async fn attach_service_client_subsystems(
     cancel: CancellationToken,
     data_dir: &std::path::Path,
 ) -> tokio::task::JoinHandle<()> {
-    // Install AgentDesktopHost with drag_host = None (UserCompanion drag
-    // host attaches later in T5 via NativeDesktopInput::set_drag_host).
-    let captured = Arc::new(CaptureQueue::default());
-    hub.bind_capture_queue(Arc::clone(&captured));
-    let input_host = hub.desktop_input_host();
-    if let Err(err) = client
-        .install_desktop_input_with_hosts(captured, input_host, None)
-        .await
-    {
-        warn!(%err, "failed to install AgentDesktopHost on Session 0 NativeClient");
-    }
+    hub.install_desktop_input(client).await;
 
     // Hold only a Weak<NativeClient> in the hub callback so shutdown
     // can cleanly Arc::try_unwrap and execute full NativeClient::close().await on SCM STOP.
@@ -2028,9 +2128,17 @@ impl ServiceClientCoordinator {
             return Ok(true);
         }
 
-        let node_dir = super::config::ServiceConfig::canonical_node_dir(data_dir);
-        match probe_initialized_node_state(&node_dir) {
-            Ok(false) => {
+        let nested = data_dir.join("node");
+        let probe = match std::fs::metadata(&nested) {
+            Ok(_) => probe_initialized_node_state(&nested).map(|exists| (nested.clone(), exists)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                probe_initialized_node_state(data_dir)
+                    .map(|exists| (data_dir.to_path_buf(), exists))
+            }
+            Err(error) => Err(error),
+        };
+        let node_dir = match probe {
+            Ok((node_dir, false)) => {
                 self.last_open_error = None;
                 info!(
                     data_dir = %data_dir.display(),
@@ -2039,21 +2147,21 @@ impl ServiceClientCoordinator {
                 );
                 return Ok(false);
             }
-            Ok(true) => {}
+            Ok((node_dir, true)) => node_dir,
             Err(err) => {
                 let open_err = UnattendedOpenError::OpenFailed {
-                    node_dir: node_dir.clone(),
+                    node_dir: nested,
                     detail: format!("failed to inspect node state directory: {err}"),
                 };
                 self.last_open_error = Some(open_err.to_string());
                 warn!(
-                    data_dir = %node_dir.display(),
+                    data_dir = %data_dir.display(),
                     %err,
                     "failed to inspect Session 0 node state directory"
                 );
                 return Err(open_err);
             }
-        }
+        };
 
         let host_lease = match crate::client_host::HostLease::acquire(&node_dir) {
             Ok(lease) => lease,

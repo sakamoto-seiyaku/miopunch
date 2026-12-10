@@ -1,5 +1,7 @@
 //! Node hosting, transport selection, and the UI-facing command/snapshot boundary.
 
+#[cfg(windows)]
+use super::runtime::supervise_companion_siblings;
 use super::{Action, Device, PendingRequest, RuntimeMode, Snapshot, Stage, WorkerOptions};
 #[cfg(windows)]
 use super::{ActiveClient, Worker};
@@ -13,8 +15,8 @@ use miocube_types::{
     MemberAccess,
     clipboard::ClipboardStatus,
     host_ipc::{
-        HostControl, RecoveryPassphrase, ServiceClipboardSnapshot, ServiceNodeStage, ServiceUiSnapshot,
-        UserControlRequest, UserControlResponse,
+        HostControl, RecoveryPassphrase, ServiceClipboardSnapshot, ServiceNodeStage,
+        ServiceUiSnapshot, UserControlRequest, UserControlResponse,
     },
 };
 use miopunch_native_probe::{
@@ -46,6 +48,9 @@ use std::{
 };
 #[cfg(any(windows, test))]
 use tokio::sync::mpsc::UnboundedSender;
+
+#[cfg(any(windows, test))]
+mod standalone_api;
 
 #[cfg(windows)]
 #[derive(Default)]
@@ -95,6 +100,9 @@ async fn rpc(
         .map_err(|error| error.to_string())?
     {
         UserControlResponse::Error { message } => Err(message.into()),
+        UserControlResponse::CodedError { code, message } => {
+            Err(format!("{code}: {message}").into())
+        }
         response => Ok(response),
     }
 }
@@ -668,6 +676,23 @@ impl FileController {
                     None => client.continue_file(&task).await,
                 },
                 NodeBackend::Service(control) => {
+                    #[cfg(windows)]
+                    if let Some(path) = &source {
+                        use miopunch_native_probe::windows_service::collab_files::CompanionFileDataClient;
+                        let response = rpc(*control, UserControlRequest::GetUiSnapshot).await?;
+                        let UserControlResponse::UiSnapshot { snapshot } = response else {
+                            return Err("后台服务返回了意外的文件任务响应".into());
+                        };
+                        let peer = snapshot
+                            .files
+                            .and_then(|files| files.tasks.into_iter().find(|file| file.id == task))
+                            .map(|file| file.peer)
+                            .ok_or("后台服务找不到要继续的文件任务")?;
+                        CompanionFileDataClient::authorize_windows_companion_share_paths(
+                            &peer,
+                            std::slice::from_ref(path),
+                        )?;
+                    }
                     rpc_ok(
                         *control,
                         UserControlRequest::ContinueFile { task, path: source },
@@ -712,6 +737,9 @@ impl FileController {
                 client.submit_share(peer, files).await?;
             }
             (NodeBackend::Service(control), Some((_, FileSelection::Paths(paths)))) => {
+                #[cfg(windows)]
+                miopunch_native_probe::windows_service::collab_files::CompanionFileDataClient::
+                    authorize_windows_companion_share_paths(&peer, paths)?;
                 rpc_ok(
                     *control,
                     UserControlRequest::SubmitFileShare {
@@ -1000,6 +1028,8 @@ pub(super) struct Controller {
     client: Option<Arc<NativeClient>>,
     #[cfg(windows)]
     active_client: ActiveClient,
+    #[cfg(any(windows, test))]
+    standalone_host: Option<Arc<standalone_api::StandaloneHost>>,
     pairing: Option<NativePairing>,
     invitation: Option<ClientInvitation>,
     sync_job: Option<tokio::task::JoinHandle<()>>,
@@ -1046,6 +1076,8 @@ impl Controller {
             client: None,
             #[cfg(windows)]
             active_client,
+            #[cfg(any(windows, test))]
+            standalone_host: None,
             pairing: None,
             invitation: None,
             sync_job: None,
@@ -1081,9 +1113,23 @@ impl Controller {
         let client = Arc::new(client);
         #[cfg(windows)]
         {
+            self.desktop_input_error = false;
             self.active_client.lock().unwrap().client = Arc::downgrade(&client);
         }
+        #[cfg(any(windows, test))]
+        if let Some(host) = &self.standalone_host {
+            host.publish(&client);
+        }
         self.client = Some(client);
+    }
+
+    #[cfg(windows)]
+    fn attach_service_control(&mut self, control: UserControlClient) {
+        if let Some(previous) = self.service_control() {
+            previous.disconnect();
+        }
+        supervise_companion_siblings(self.options.service_pipe_name.clone(), &control);
+        self.attach_control(Arc::new(control));
     }
 
     #[cfg(any(windows, test))]
@@ -1135,6 +1181,11 @@ impl Controller {
 
     fn is_service_attached(&self) -> bool {
         matches!(self.backend, ClientBackend::ServiceAttached { .. })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn can_serve_standalone_api(&self) -> bool {
+        !self.is_service_attached() && self.lease.is_some()
     }
 
     fn mark_service_disconnected(&mut self, message: impl Into<String>) {
@@ -1260,7 +1311,7 @@ impl Controller {
                 .await
                 {
                     Ok(control) => {
-                        self.attach_control(Arc::new(control));
+                        self.attach_service_control(control);
                         self.refresh().await;
                         return Ok(());
                     }
@@ -1279,18 +1330,22 @@ impl Controller {
         self.init_standalone_subsystems();
         let lease = HostLease::acquire(&self.path)?;
         self.path = lease.directory().to_path_buf();
+        self.lease = Some(lease);
         if !self.path.exists() {
-            self.lease = Some(lease);
             self.change(|state| state.stage = Stage::New);
             return Ok(());
         }
+        self.open_saved_standalone().await?;
+        self.refresh().await;
+        Ok(())
+    }
+
+    async fn open_saved_standalone(&mut self) -> Result<(), ClientError> {
         let client = NativeClient::open(&self.path, Ipv4Addr::UNSPECIFIED).await?;
-        self.lease = Some(lease);
         self.invitation = std::fs::read(self.path.join("client.invitation"))
             .ok()
             .and_then(|bytes| ClientInvitation::decode(&bytes).ok());
         self.set_client(client);
-        self.refresh().await;
         Ok(())
     }
 
@@ -1364,18 +1419,43 @@ impl Controller {
             }
             #[cfg(windows)]
             Action::ExternalShare(selection, done) => {
-                let unavailable = if self.is_service_attached() {
-                    Some(miopunch_native_probe::windows_service::user_bridge::SERVICE_USER_FILE_IO_UNAVAILABLE)
-                } else if self.state.lock().expect("onboarding view state").stage != Stage::Ready {
-                    Some("请先在 MioCube 完成入网，再分享文件。")
-                } else {
-                    None
-                };
-                if let Some(message) = unavailable {
+                if self.state.lock().expect("onboarding view state").stage != Stage::Ready {
+                    let message = "请先在 MioCube 完成入网，再分享文件。";
                     let _ = done.send(Err(message.into()));
                     return Err(message.into());
                 }
-                self.start_external_selection(selection, done);
+                if self.is_service_attached() {
+                    if let Err(error) = self.backend.require_control() {
+                        let _ = done.send(Err(error.to_string()));
+                        return Err(error);
+                    }
+                    // Shell-activation copies disappear when we acknowledge the
+                    // handoff. Conn #4 opens the path later, once a peer is chosen.
+                    if std::env::var_os("LOCALAPPDATA").is_some_and(|local| {
+                        let temporary = PathBuf::from(local).join("MioCube").join("ShareSources");
+                        selection
+                            .paths
+                            .iter()
+                            .any(|path| path.starts_with(&temporary))
+                    }) {
+                        let message = "请先将临时分享文件保存到本机，再通过 MioCube 分享。";
+                        let _ = done.send(Err(message.into()));
+                        return Err(message.into());
+                    }
+                    self.cancel_pending_selection();
+                    // Conn #4 opens the user's sources only after the user
+                    // picks a peer and the companion authorizes that share.
+                    done.send(Ok(()))
+                        .map_err(|_| "系统分享已结束，请重新选择文件。")?;
+                    self.shares.set_paths(selection.paths);
+                    self.change(|state| {
+                        state.external_share += 1;
+                        state.last_error = None;
+                    });
+                    self.refresh().await;
+                } else {
+                    self.start_external_selection(selection, done);
+                }
             }
             #[cfg(any(windows, test))]
             Action::DesktopStream(action) => self.perform_stream(action).await?,
@@ -1504,15 +1584,7 @@ impl Controller {
                 let alias = optional_alias(&name)?;
                 match &self.backend {
                     ClientBackend::Standalone => {
-                        self.require_new()?;
-                        self.change(|state| state.stage = Stage::Starting);
-                        let result = NativeClient::create_named(
-                            &self.path,
-                            Ipv4Addr::UNSPECIFIED,
-                            alias.as_ref(),
-                        )
-                        .await;
-                        self.install(result)?;
+                        self.create_standalone(alias.as_ref()).await?;
                     }
                     ClientBackend::ServiceAttached { .. } => {
                         let control = self.backend.require_control()?;
@@ -1536,20 +1608,7 @@ impl Controller {
                         if let Some(pairing) = self.pairing.take() {
                             pairing.close().await?;
                         }
-                        self.require_new()?;
-                        self.change(|state| {
-                            state.stage = Stage::Starting;
-                            state.code.clear();
-                        });
-                        let result = NativeClient::join_named(
-                            &self.path,
-                            &invitation,
-                            Ipv4Addr::UNSPECIFIED,
-                            alias.as_ref(),
-                        )
-                        .await;
-                        self.install(result)?;
-                        self.invitation = Some(invitation);
+                        self.join_standalone(invitation, alias.as_ref()).await?;
                     }
                     ClientBackend::ServiceAttached { .. } => {
                         let control = self.backend.require_control()?;
@@ -1571,33 +1630,17 @@ impl Controller {
             }
             Action::Pair(name) => {
                 let alias = optional_alias(&name)?;
-                let code = match &self.backend {
-                    ClientBackend::Standalone => {
-                        self.require_new()?;
-                        if self.pairing.is_some() {
-                            return Ok(());
-                        }
-                        let pairing = NativePairing::start_named(
-                            &self.path,
-                            Ipv4Addr::UNSPECIFIED,
-                            Default::default(),
-                            alias,
-                        )
-                        .await?;
-                        let code = pairing.information().text()?;
-                        self.pairing = Some(pairing);
-                        code
-                    }
-                    ClientBackend::ServiceAttached { .. } => {
-                        rpc_code(
-                            self.backend.require_control()?.as_ref(),
-                            UserControlRequest::StartPairing {
-                                alias: alias_text(alias, name),
-                            },
-                        )
-                        .await?
-                    }
-                };
+                if !self.is_service_attached() {
+                    self.pair_standalone(alias).await?;
+                    return Ok(());
+                }
+                let code = rpc_code(
+                    self.backend.require_control()?.as_ref(),
+                    UserControlRequest::StartPairing {
+                        alias: alias_text(alias, name),
+                    },
+                )
+                .await?;
                 self.change(|state| {
                     state.code = code;
                     state.stage = Stage::Pairing;
@@ -1606,9 +1649,7 @@ impl Controller {
             Action::CancelPair => {
                 match &self.backend {
                     ClientBackend::Standalone => {
-                        if let Some(pairing) = self.pairing.take() {
-                            pairing.close().await?;
-                        }
+                        return self.cancel_standalone_pair().await;
                     }
                     ClientBackend::ServiceAttached { .. } => {
                         rpc_ok(
@@ -1717,16 +1758,7 @@ impl Controller {
             Action::Manage(id, action) => {
                 match self.node_backend()? {
                     NodeBackend::Standalone(client) => {
-                        let proposal = client.propose_device_operation(action, id.parse()?).await?;
-                        let operation = proposal["operation"]["id"]
-                            .as_str()
-                            .ok_or("缺少操作标识")?
-                            .parse()?;
-                        if proposal["requires_genesis"] == false {
-                            client.execute_device_operation(operation).await?;
-                        } else {
-                            client.confirm_device_operation(operation).await?;
-                        }
+                        manage_standalone_device(client, action, &id).await?;
                     }
                     NodeBackend::Service(control) => {
                         rpc_ok(
@@ -2028,7 +2060,7 @@ impl Controller {
             )
             .await
             {
-                self.attach_control(Arc::new(control));
+                self.attach_service_control(control);
                 self.change(|state| {
                     state.message.clear();
                     state.last_error = None;
@@ -2038,45 +2070,62 @@ impl Controller {
     }
 
     #[cfg(any(windows, test))]
-    async fn close(&mut self) -> Result<(), ClientError> {
-        self.poll = SnapshotPoll::default();
+    async fn stop_session_work(&mut self) {
         self.cancel_pending_selection();
         #[cfg(windows)]
         if let Some(stream) = self.desktop_stream.as_mut() {
             stream.close().await;
         }
         self.links.stop_probes().await;
-        if let ClientBackend::ServiceAttached { control, .. } = &mut self.backend {
-            // Detach UI companion only — Session 0 background service keeps running!
-            if let Some(existing) = control.take() {
-                existing.disconnect();
-            }
-            #[cfg(windows)]
-            {
-                self.active_client.lock().unwrap().control = None;
-            }
-            self.shares.clear_selection();
-            self.closed = true;
-            return Ok(());
-        }
         if let Some(sync) = self.sync_job.take() {
             sync.abort();
             let _ = sync.await;
         }
-        if let Some(pairing) = self.pairing.take() {
-            pairing.close().await?;
+        self.shares.clear_selection();
+    }
+
+    #[cfg(any(windows, test))]
+    fn take_standalone_client(&mut self) -> Option<Arc<NativeClient>> {
+        if let Some(host) = &self.standalone_host {
+            host.unpublish();
         }
         #[cfg(windows)]
         {
             self.active_client.lock().unwrap().client = std::sync::Weak::new();
         }
-        if let Some(client) = self.client.take() {
-            Arc::try_unwrap(client)
-                .map_err(|_| "节点仍在使用中")?
-                .close()
-                .await?;
+        self.client.take()
+    }
+
+    #[cfg(any(windows, test))]
+    async fn close(&mut self) -> Result<(), ClientError> {
+        self.poll = SnapshotPoll::default();
+        if let Some(control) = self.service_control() {
+            control.disconnect();
         }
-        self.shares.clear_selection();
+        self.stop_session_work().await;
+        if let ClientBackend::ServiceAttached { control, .. } = &mut self.backend {
+            // Detach UI companion only — Session 0 background service keeps running!
+            control.take();
+            #[cfg(windows)]
+            {
+                self.active_client.lock().unwrap().control = None;
+            }
+            self.closed = true;
+            return Ok(());
+        }
+        if let Some(pairing) = self.pairing.take() {
+            pairing.close().await?;
+        }
+        if let Some(client) = self.take_standalone_client() {
+            if self.standalone_host.is_some() {
+                client.retire_runtime().await?;
+            } else {
+                Arc::try_unwrap(client)
+                    .map_err(|_| "节点仍在使用中")?
+                    .close()
+                    .await?;
+            }
+        }
         self.links.finish_log();
         self.closed = true;
         Ok(())
@@ -2088,6 +2137,70 @@ impl Controller {
         }
         if self.client.is_some() || self.path.exists() {
             return Err("这份实验数据已经有一个网络节点".into());
+        }
+        Ok(())
+    }
+
+    async fn create_standalone(&mut self, alias: Option<&DeviceAlias>) -> Result<(), ClientError> {
+        self.require_new()?;
+        if self.pairing.is_some() {
+            return Err("请先完成或取消配对".into());
+        }
+        self.change(|state| state.stage = Stage::Starting);
+        let result = NativeClient::create_named(&self.path, Ipv4Addr::UNSPECIFIED, alias).await;
+        self.install(result)
+    }
+
+    async fn join_standalone(
+        &mut self,
+        invitation: ClientInvitation,
+        alias: Option<&DeviceAlias>,
+    ) -> Result<(), ClientError> {
+        self.require_new()?;
+        self.change(|state| {
+            state.stage = Stage::Starting;
+            state.code.clear();
+        });
+        let result =
+            NativeClient::join_named(&self.path, &invitation, Ipv4Addr::UNSPECIFIED, alias).await;
+        self.install(result)?;
+        self.invitation = Some(invitation);
+        Ok(())
+    }
+
+    async fn pair_standalone(&mut self, alias: Option<DeviceAlias>) -> Result<String, ClientError> {
+        self.require_new()?;
+        if let Some(pairing) = &self.pairing {
+            return Ok(pairing.information().text()?);
+        }
+        let pairing = NativePairing::start_named(
+            &self.path,
+            Ipv4Addr::UNSPECIFIED,
+            Default::default(),
+            alias,
+        )
+        .await?;
+        let code = pairing.information().text()?;
+        self.pairing = Some(pairing);
+        self.change(|state| {
+            state.code = code.clone();
+            state.stage = Stage::Pairing;
+        });
+        Ok(code)
+    }
+
+    async fn cancel_standalone_pair(&mut self) -> Result<(), ClientError> {
+        if let Some(pairing) = self.pairing.take() {
+            let result = pairing.close().await;
+            #[cfg(any(windows, test))]
+            let saved = self.standalone_host.is_some() && self.path.exists();
+            #[cfg(not(any(windows, test)))]
+            let saved = false;
+            self.change(|state| {
+                state.code.clear();
+                state.stage = if saved { Stage::Down } else { Stage::New };
+            });
+            result?;
         }
         Ok(())
     }
@@ -2199,6 +2312,8 @@ impl Controller {
                 });
             }
         }
+        #[cfg(any(windows, test))]
+        self.advance_standalone_guest().await;
     }
 
     #[cfg(windows)]
@@ -2244,6 +2359,8 @@ impl Controller {
             return;
         };
         let status = client.status().await;
+        #[cfg(any(windows, test))]
+        let guest_stage = self.standalone_guest_stage(&client).await;
         let stage = stage_from_status(
             status.recovery_saved,
             status.membership_ended,
@@ -2251,6 +2368,8 @@ impl Controller {
             status.admission,
             status.admission_attempt.map(|attempt| attempt.progress),
         );
+        #[cfg(any(windows, test))]
+        let stage = guest_stage.unwrap_or(stage);
         let devices: Vec<_> = status
             .node
             .members
@@ -2520,6 +2639,24 @@ impl Controller {
                 .refresh(&mut state.links, self.poll.links_seq, links);
         }
     }
+}
+
+async fn manage_standalone_device(
+    client: &NativeClient,
+    action: miocube_types::device::DeviceAction,
+    id: &str,
+) -> Result<(), ClientError> {
+    let proposal = client.propose_device_operation(action, id.parse()?).await?;
+    let operation = proposal["operation"]["id"]
+        .as_str()
+        .ok_or("缺少操作标识")?
+        .parse()?;
+    if proposal["requires_genesis"] == false {
+        client.execute_device_operation(operation).await?;
+    } else {
+        client.confirm_device_operation(operation).await?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

@@ -424,7 +424,9 @@ struct MockViewerOpener {
 }
 
 impl MockViewerOpener {
-    fn with_session(route: Option<(MemberPathKind, Option<u64>)>) -> (Arc<Self>, MockViewerHarness) {
+    fn with_session(
+        route: Option<(MemberPathKind, Option<u64>)>,
+    ) -> (Arc<Self>, MockViewerHarness) {
         let (video_tx, video_rx) = mpsc::channel(32);
         let (audio_tx, audio_rx) = mpsc::channel(32);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
@@ -523,6 +525,134 @@ fn spawn_hub_connection(
             .await;
     });
     (client_io, task)
+}
+
+#[tokio::test]
+async fn file_data_requires_the_authenticated_control_sid_before_welcome() {
+    use crate::windows_service::ipc::{
+        ControlMessage, FrameReader, IPC_VERSION, IpcError, IpcFrame, PipeRole, WRITE_TIMEOUT,
+        write_control_with_timeout,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let leases = LeaseRegistry::new();
+    let hub = UserBridgeHub::with_service_node_host(
+        ServiceConfig::new(Some("MioCubeSidTest".into()), Some(dir.path().into())).unwrap(),
+        new_test_agent_hub(),
+        leases.clone(),
+        None,
+        Arc::new(Mutex::new(None)),
+        cancel.clone(),
+    );
+    let (mut foreign, server) = tokio::io::duplex(16 * 1024);
+    let rejected = tokio::spawn({
+        let hub = hub.clone();
+        let cancel = cancel.clone();
+        async move {
+            hub.serve_authenticated_connection(
+                server,
+                ValidatedPipeClient {
+                    pid: 73,
+                    session_id: 1,
+                },
+                cancel,
+                CancellationToken::new(),
+                || Some(1),
+                None,
+                |_, _| {
+                    Err(IpcError::UnauthorizedClient(
+                        "not the active console user SID".into(),
+                    ))
+                },
+            )
+            .await
+        }
+    });
+    write_control_with_timeout(
+        &mut foreign,
+        &ControlMessage::Hello {
+            role: PipeRole::UserCompanion,
+            pid: 73,
+            session_id: 1,
+            protocol_version: IPC_VERSION,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        FrameReader::new().read_frame(&mut foreign).await.unwrap(),
+        IpcFrame::Control(ControlMessage::Shutdown { .. })
+    ));
+    assert!(matches!(
+        rejected.await.unwrap(),
+        Err(IpcError::UnauthorizedClient(_))
+    ));
+    assert!(leases.active_user_companion().is_none());
+
+    let (control, conn1) = hub
+        .connect_control_duplex(73, 1, cancel.clone())
+        .await
+        .unwrap();
+
+    for sid in ["S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1000"] {
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        let task = tokio::spawn({
+            let hub = hub.clone();
+            let cancel = cancel.clone();
+            async move {
+                hub.serve_authenticated_connection(
+                    server,
+                    ValidatedPipeClient {
+                        pid: 73,
+                        session_id: 1,
+                    },
+                    cancel,
+                    CancellationToken::new(),
+                    || Some(1),
+                    None,
+                    |_, _| Ok(sid.into()),
+                )
+                .await
+            }
+        });
+        // The entire Hello, PID and session are identical; only the token SID changes.
+        write_control_with_timeout(
+            &mut client,
+            &ControlMessage::Hello {
+                role: PipeRole::UserFileData,
+                pid: 73,
+                session_id: 1,
+                protocol_version: IPC_VERSION,
+            },
+            WRITE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let reply = FrameReader::new().read_frame(&mut client).await.unwrap();
+        if sid.ends_with("1001") {
+            assert!(matches!(
+                reply,
+                IpcFrame::Control(ControlMessage::Shutdown { .. })
+            ));
+            assert!(matches!(
+                task.await.unwrap(),
+                Err(IpcError::UnauthorizedClient(_))
+            ));
+            assert!(!hub.file_data_hub().is_attached());
+        } else {
+            assert!(matches!(
+                reply,
+                IpcFrame::Control(ControlMessage::Welcome { .. })
+            ));
+            cancel.cancel();
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    drop(control);
+    conn1.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -1448,9 +1578,10 @@ async fn viewer_egress_handles_epoch_reset_route_clear_and_backpressure_keyframe
                     outcome: CtrlAltDelOutcome::Sent,
                     detail,
                 } if detail.as_deref() == Some("sas-ok") => saw_cad_result = true,
-                ViewerMediaEvent::Frame { media_epoch: 2, frame }
-                    if frame.random_access && frame.data.len() == 4096 =>
-                {
+                ViewerMediaEvent::Frame {
+                    media_epoch: 2,
+                    frame,
+                } if frame.random_access && frame.data.len() == 4096 => {
                     saw_epoch2_keyframe = true;
                 }
                 _ => {}
@@ -1584,13 +1715,10 @@ async fn control_client_cancelled_call_cleans_up_pending_and_urgent_force_releas
 
     // 2. While the blocking RPC is still running on the server, urgent ForceReleaseDesktopInput
     //    must bypass and complete immediately!
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        client.force_release_desktop_input(),
-    )
-    .await
-    .expect("urgent force release timeout")
-    .expect("urgent force release ok");
+    tokio::time::timeout(Duration::from_secs(2), client.force_release_desktop_input())
+        .await
+        .expect("urgent force release timeout")
+        .expect("urgent force release ok");
     assert_eq!(backend.force_release_count.load(Ordering::Acquire), 1);
 
     release_gate.notify_waiters();
@@ -1601,9 +1729,8 @@ async fn control_client_cancelled_call_cleans_up_pending_and_urgent_force_releas
 
 #[tokio::test]
 async fn service_node_host_rejects_user_file_io_and_companion_writes_recovery_card_locally() {
-    use super::user_bridge::{
-        SERVICE_USER_FILE_IO_UNAVAILABLE, ServiceNodeHost, write_recovery_card_file,
-    };
+    use super::collab_files::ERR_NO_INTERACTIVE_COMPANION;
+    use super::user_bridge::{ServiceNodeHost, write_recovery_card_file};
     use super::user_protocol::FileReceiveFolderDto;
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1641,19 +1768,25 @@ async fn service_node_host_rejects_user_file_io_and_companion_writes_recovery_ca
             task: "tx-1".to_owned(),
             path: Some(temp.path().join("user-recv")),
         },
+        UserControlRequest::CancelFile {
+            task: "tx-1".into(),
+        },
+        UserControlRequest::ClearFilePartial {
+            task: "tx-1".into(),
+        },
+        UserControlRequest::DecideFile {
+            task: "tx-1".into(),
+            approve: true,
+        },
     ] {
         let resp = host
             .handle_request(req, runtime.clone(), event_tx.clone(), conn_cancel.clone())
             .await;
-        match resp {
-            UserControlResponse::Error { message } => {
-                assert!(
-                    message.contains(SERVICE_USER_FILE_IO_UNAVAILABLE),
-                    "expected SERVICE_USER_FILE_IO_UNAVAILABLE, got: {message}"
-                );
-            }
-            other => panic!("expected Error for LocalSystem user-file I/O, got: {other:?}"),
-        }
+        assert!(
+            matches!(resp, UserControlResponse::CodedError { ref code, .. }
+            if code == ERR_NO_INTERACTIVE_COMPANION),
+            "{resp:?}"
+        );
     }
 
     // Companion-side recovery card helper writes locally at Medium IL without LocalSystem I/O.
@@ -1662,4 +1795,203 @@ async fn service_node_host_rejects_user_file_io_and_companion_writes_recovery_ca
         .expect("companion local recovery card write");
     let content = std::fs::read_to_string(&card_path).expect("read written card");
     assert_eq!(content, "MIOCUBE-RECOVERY-TEST-CARD");
+}
+
+#[tokio::test]
+async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
+-> Result<(), crate::native_client::ClientError> {
+    use std::net::Ipv4Addr;
+
+    use crate::{
+        manual_admission::AdmissionStage,
+        native_client::NativeClient,
+        resources::ResourceConfig,
+        service_policy::{GuestInvitation, Service, ServiceRule, now},
+    };
+
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("service");
+    let node_dir = base.join("node");
+    let resources = ResourceConfig {
+        replacement: Some(Vec::new()),
+        ..Default::default()
+    };
+    let client = Arc::new(
+        NativeClient::create_with_resources(&node_dir, Ipv4Addr::LOCALHOST, resources.clone())
+            .await?,
+    );
+    client
+        .export_recovery_card(Some("test recovery passphrase"))
+        .await?;
+    client.acknowledge_recovery_saved().await?;
+    client
+        .set_service_rule(
+            client.status().await.node.node_id,
+            Service::Files,
+            None,
+            ServiceRule {
+                guests: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    let member_invitation = client.issue_precode(now() + 300, Some(1)).await?;
+    let member = NativeClient::join_with_resources(
+        temp.path().join("member"),
+        &member_invitation,
+        Ipv4Addr::LOCALHOST,
+        resources.clone(),
+    )
+    .await?;
+    assert_eq!(
+        member.request_admission(&member_invitation).await?,
+        AdmissionStage::Complete
+    );
+    let provider = member.status().await.node.node_id.to_string();
+    let setup = |shutdown: CancellationToken| {
+        UserBridgeHub::with_service_node_host(
+            ServiceConfig::new(Some("MioCubeF56Test".into()), Some(base.clone())).unwrap(),
+            new_test_agent_hub(),
+            LeaseRegistry::new(),
+            None,
+            Arc::new(Mutex::new(None)),
+            shutdown,
+        )
+    };
+    let shutdown = CancellationToken::new();
+    let hub = setup(shutdown.clone());
+    let host = hub.service_node_host().unwrap();
+    host.set_external_client(Some(client)).await;
+    let (control, conn1) = hub
+        .connect_control_duplex(5056, 1, shutdown.clone())
+        .await?;
+
+    for (services, ttl_secs) in [
+        (vec![], 60),
+        (vec!["files".to_owned(), "clipboard".to_owned()], 60),
+        (vec!["files".to_owned()], 0),
+    ] {
+        assert!(matches!(
+            control
+                .call(UserControlRequest::CreateGuestInvitation {
+                    alias: None,
+                    services,
+                    ttl_secs,
+                })
+                .await?,
+            UserControlResponse::Error { .. }
+        ));
+    }
+
+    let before = now();
+    let created = control
+        .call(UserControlRequest::CreateGuestInvitation {
+            alias: Some("Visiting laptop".into()),
+            services: vec!["files".into()],
+            ttl_secs: 300,
+        })
+        .await?;
+    let UserControlResponse::GuestInvitationCreated {
+        invitation_text,
+        guest_id,
+        expires_at_unix_ms,
+    } = created
+    else {
+        panic!("expected a signed guest invitation, got {created:?}")
+    };
+    let invitation = GuestInvitation::decode(invitation_text.as_str().as_bytes())?;
+    assert_eq!(invitation.id().to_string(), guest_id);
+    assert_eq!(invitation.details()?.service, Service::Files);
+    assert_eq!(invitation.details()?.expires * 1000, expires_at_unix_ms);
+    assert!(((before + 300) * 1000..=(now() + 300) * 1000).contains(&expires_at_unix_ms));
+
+    let guest = NativeClient::join_guest_with_resources(
+        temp.path().join("guest"),
+        &invitation,
+        Ipv4Addr::LOCALHOST,
+        resources,
+    )
+    .await?;
+    assert_eq!(guest.redeem_guest().await?["stage"], "GuestActive");
+    let guest_node = guest.status().await.node.node_id.to_string();
+    let listed = control.call(UserControlRequest::ListGuests).await?;
+    assert!(
+        matches!(listed, UserControlResponse::Guests { guests } if guests.len() == 1
+        && guests[0].node == guest_node
+        && guests[0].alias.as_deref() == Some("Visiting laptop")
+        && guests[0].active
+        && guests[0].expires_at_unix_ms == expires_at_unix_ms)
+    );
+    assert!(matches!(
+        control
+            .call(UserControlRequest::RevokeGuest {
+                node: guest_node.clone()
+            })
+            .await?,
+        UserControlResponse::Ok
+    ));
+    assert!(
+        matches!(control.call(UserControlRequest::ListGuests).await?,
+        UserControlResponse::Guests { guests } if guests.len() == 1 && !guests[0].active)
+    );
+
+    assert!(matches!(
+        control
+            .call(UserControlRequest::SetRemoteProviderPolicy {
+                provider: provider.clone(),
+                scope: "files".into(),
+                allowed: true,
+            })
+            .await?,
+        UserControlResponse::Ok
+    ));
+    assert!(
+        matches!(control.call(UserControlRequest::GetRemoteProviderPolicies).await?,
+        UserControlResponse::RemoteProviderPolicies { policies } if policies.iter().any(|entry|
+            entry.provider == provider && entry.scope == "files" && entry.allowed))
+    );
+    assert!(matches!(
+        control
+            .call(UserControlRequest::SetRemoteProviderPolicy {
+                provider: provider.clone(),
+                scope: "files".into(),
+                allowed: false,
+            })
+            .await?,
+        UserControlResponse::Ok
+    ));
+    guest.close().await?;
+    member.close().await?;
+    control.disconnect();
+    shutdown.cancel();
+    conn1.await??;
+    host.shutdown().await;
+
+    let shutdown = CancellationToken::new();
+    let hub = setup(shutdown.clone());
+    let host = hub.service_node_host().unwrap();
+    host.set_external_client(Some(Arc::new(
+        NativeClient::open(&node_dir, Ipv4Addr::LOCALHOST).await?,
+    )))
+    .await;
+    let (control, conn1) = hub
+        .connect_control_duplex(5056, 1, shutdown.clone())
+        .await?;
+    assert!(
+        matches!(control.call(UserControlRequest::GetRemoteProviderPolicies).await?,
+        UserControlResponse::RemoteProviderPolicies { policies } if policies.iter().any(|entry|
+            entry.provider == provider && entry.scope == "files" && !entry.allowed))
+    );
+    assert!(
+        matches!(control.call(UserControlRequest::ListGuests).await?,
+        UserControlResponse::Guests { guests } if guests.len() == 1
+            && guests[0].node == guest_node
+            && guests[0].alias.as_deref() == Some("Visiting laptop")
+            && !guests[0].active)
+    );
+    control.disconnect();
+    shutdown.cancel();
+    conn1.await??;
+    host.shutdown().await;
+    Ok(())
 }

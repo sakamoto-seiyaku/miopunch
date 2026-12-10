@@ -17,6 +17,9 @@ use std::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Location {
+    Companion {
+        directory: StoredPath,
+    },
     File {
         path: StoredPath,
         identity: FileIdentity,
@@ -30,12 +33,14 @@ pub(super) enum Location {
 impl Location {
     pub fn path(&self) -> &Path {
         match self {
+            Self::Companion { directory } => &directory.0,
             Self::File { path, .. } | Self::Tree { path, .. } => &path.0,
         }
     }
 
     fn owns(&self, path: &Path) -> io::Result<bool> {
         match self {
+            Self::Companion { .. } => Err(io::Error::other("companion-owned staging")),
             Self::File { identity, .. } => Ok(path_identity(path)? == Some(*identity)),
             Self::Tree { identity, .. } => match fs::symlink_metadata(path) {
                 Ok(metadata) if metadata.is_dir() => {
@@ -49,6 +54,16 @@ impl Location {
     }
 
     fn is_staging_path(&self) -> bool {
+        if matches!(self, Self::Companion { .. }) {
+            return self.path().is_absolute();
+        }
+        self.is_native_staging()
+    }
+
+    fn is_native_staging(&self) -> bool {
+        if matches!(self, Self::Companion { .. }) {
+            return false;
+        }
         self.path().is_absolute()
             && self
                 .path()
@@ -63,6 +78,8 @@ impl Location {
 pub(super) struct Source {
     pub path: Option<StoredPath>,
     pub address: iroh::EndpointAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<[u8; 32]>,
 }
 
 pub(super) type Record = TaskRecord<Source, Location, StoredPath>;
@@ -136,7 +153,12 @@ struct Store {
 pub(super) struct Journal(Arc<Store>);
 
 impl Journal {
+    #[cfg(test)]
     pub fn open(profile: &Path) -> io::Result<Self> {
+        Self::open_with_mode(profile, false)
+    }
+
+    pub fn open_with_mode(profile: &Path, metadata_only: bool) -> io::Result<Self> {
         let directory = profile.join("file-tasks-v1");
         fs::create_dir_all(&directory)?;
         let mut records = BTreeMap::new();
@@ -187,14 +209,16 @@ impl Journal {
             if !valid_location {
                 return Err(io::Error::other("invalid file task location"));
             }
-            if let Record::Publishing {
-                checkpoint,
-                location,
-                receipt,
-                destination,
-            } = record
+            if !metadata_only
+                && let Record::Publishing {
+                    checkpoint,
+                    location,
+                    receipt,
+                    destination,
+                } = record
             {
-                if location.owns(&destination.0)?
+                if !matches!(location, Location::Companion { .. })
+                    && location.owns(&destination.0)?
                     && (matches!(location, Location::Tree { .. })
                         || fs::metadata(&destination.0)?.len() == receipt.size)
                 {
@@ -230,16 +254,18 @@ impl Journal {
                     };
                 }
             }
-            if let Record::Cleared {
-                identity,
-                staging: Some((checkpoint, location)),
-            } = &record
+            if !metadata_only
+                && let Record::Cleared {
+                    identity,
+                    staging: Some((checkpoint, location)),
+                } = &record
             {
                 let cleared = Record::Cleared {
                     identity: identity.clone(),
                     staging: None,
                 };
-                let saved = remove_staging(&directory, checkpoint, location).is_ok()
+                let saved = !matches!(location, Location::Companion { .. })
+                    && remove_staging(&directory, checkpoint, location).is_ok()
                     && remove_manifest(&directory, &id).is_ok()
                     && crate::native_files::write_private_atomic(
                         &path,
@@ -273,7 +299,12 @@ impl Journal {
     pub fn receive(&self, id: &str) -> Option<(ReceiveCheckpoint, Location)> {
         let records = self.0.records.lock().unwrap();
         match &records.get(id)?.1 {
-            Record::Receive {
+            Record::Publishing {
+                checkpoint,
+                location,
+                ..
+            }
+            | Record::Receive {
                 checkpoint,
                 location,
             } => Some((checkpoint.clone(), location.clone())),
@@ -318,6 +349,160 @@ impl Journal {
                 _ => None,
             })
             .collect()
+    }
+
+    pub fn legacy_intents(&self) -> Vec<String> {
+        self.records()
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Publishing { checkpoint, .. } => Some(checkpoint.identity.offer.id),
+                Record::Cleared {
+                    identity,
+                    staging: Some((_, Location::File { .. } | Location::Tree { .. })),
+                } => Some(identity.offer.id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn begin_legacy_cleanup(&self, id: &str) -> Result<(), FileError> {
+        let record = self
+            .0
+            .records
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|(_, record)| record.clone());
+        if let Some(Record::Receive {
+            checkpoint,
+            location: location @ (Location::File { .. } | Location::Tree { .. }),
+        }) = record
+        {
+            self.write(Record::Cleared {
+                identity: checkpoint.identity.clone(),
+                staging: Some((checkpoint, location)),
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn legacy_recovery_data(
+        &self,
+        id: &str,
+    ) -> Result<Option<(Record, Vec<serde_json::Value>)>, FileError> {
+        let record = self
+            .0
+            .records
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|(_, record)| record.clone());
+        let Some(record) = record.filter(|record| {
+            matches!(
+                record,
+                Record::Publishing {
+                    location: Location::File { .. } | Location::Tree { .. },
+                    ..
+                } | Record::Cleared {
+                    staging: Some((_, Location::File { .. } | Location::Tree { .. })),
+                    ..
+                }
+            )
+        }) else {
+            return Ok(None);
+        };
+        let mut entries = Vec::new();
+        if let Record::Cleared {
+            staging: Some((checkpoint, Location::Tree { .. })),
+            ..
+        } = &record
+        {
+            let manifest = self.tree(id);
+            for index in 1..=checkpoint.next_entry {
+                if let Some(entry) = manifest.read(index)? {
+                    entries.push(serde_json::to_value(entry).map_err(|_| FileError::SaveFailed)?);
+                } else if index <= checkpoint.entries() {
+                    return Err(FileError::SaveFailed);
+                }
+            }
+        }
+        Ok(Some((record, entries)))
+    }
+
+    pub fn completed_companion_checkpoint(&self, id: &str) -> Option<(ReceiveCheckpoint, PathBuf)> {
+        let (checkpoint, location) = self.receive(id)?;
+        if let Location::Companion { directory } = location
+            && checkpoint.offset == checkpoint.identity.offer.size
+            && checkpoint.current_offset.is_none()
+            && checkpoint
+                .identity
+                .offer
+                .tree_entries
+                .is_none_or(|count| checkpoint.entries() == count)
+        {
+            return Some((checkpoint, directory.0));
+        }
+        None
+    }
+
+    pub fn pending_companion_cleanup(&self) -> Vec<String> {
+        self.records()
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Cleared {
+                    identity,
+                    staging: Some((_, Location::Companion { .. })),
+                } => Some(identity.offer.id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn begin_companion_cleanup(
+        &self,
+        id: &str,
+    ) -> Result<Option<(ReceiveCheckpoint, PathBuf)>, FileError> {
+        let record = self
+            .0
+            .records
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|(_, record)| record.clone());
+        match record {
+            Some(Record::Receive {
+                checkpoint,
+                location: location @ Location::Companion { .. },
+            }) => {
+                self.write(Record::Cleared {
+                    identity: checkpoint.identity.clone(),
+                    staging: Some((checkpoint.clone(), location.clone())),
+                })?;
+                Ok(Some((checkpoint, location.path().to_owned())))
+            }
+            Some(Record::Cleared {
+                staging: Some((checkpoint, Location::Companion { directory })),
+                ..
+            }) => Ok(Some((checkpoint, directory.0))),
+            Some(Record::Cleared { staging: None, .. }) | None => Ok(None),
+            Some(Record::Receive { .. } | Record::Publishing { .. } | Record::Cleared { .. }) => {
+                Ok(None)
+            }
+            _ => Err(FileError::UnknownTask),
+        }
+    }
+
+    pub fn companion_cleanup_pending(&self, id: &str) -> bool {
+        matches!(
+            self.0.records.lock().unwrap().get(id),
+            Some((
+                _,
+                Record::Cleared {
+                    staging: Some((_, Location::Companion { .. })),
+                    ..
+                }
+            ))
+        )
     }
 
     pub fn clear_partial(&self, id: &str) -> Result<(), FileError> {
@@ -452,14 +637,28 @@ fn remove_staging(
     checkpoint: &ReceiveCheckpoint,
     location: &Location,
 ) -> Result<(), FileError> {
+    if matches!(location, Location::Companion { .. }) {
+        return Err(FileError::ServiceDisabled);
+    }
+    remove_staging_with(location, checkpoint, |index| {
+        TreeManifest(directory.join(format!("{}.tree", checkpoint.identity.offer.id))).read(index)
+    })
+}
+
+fn remove_staging_with(
+    location: &Location,
+    checkpoint: &ReceiveCheckpoint,
+    read_entry: impl Fn(u64) -> Result<Option<ManifestEntry>, FileError>,
+) -> Result<(), FileError> {
     let path = location.path();
-    let parent = path.parent().expect("validated staging parent");
+    let parent = path.parent().ok_or(FileError::SaveFailed)?;
     match fs::symlink_metadata(parent) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err(FileError::SaveFailed),
         Ok(_) => (),
     }
     match location {
+        Location::Companion { .. } => unreachable!("checked above"),
         Location::File { identity, .. } => {
             let directory = tree_fs::open_root(parent, true).map_err(|_| FileError::SaveFailed)?;
             let name = path
@@ -472,14 +671,79 @@ fn remove_staging(
                 Err(_) => return Err(FileError::SaveFailed),
             }
         }
-        Location::Tree { identity, .. } => super::tree::TreeSink::clear_staging(
-            path,
-            *identity,
-            TreeManifest(directory.join(format!("{}.tree", checkpoint.identity.offer.id))),
-            checkpoint,
-        )?,
+        Location::Tree { identity, .. } => {
+            super::tree::TreeSink::clear_staging_with(path, *identity, checkpoint, read_entry)?
+        }
     }
     crate::native_files::sync_directory(parent).map_err(|_| FileError::SaveFailed)
+}
+
+pub(super) fn recover_legacy_storage(
+    task: &str,
+    record: serde_json::Value,
+    manifest: Vec<serde_json::Value>,
+) -> io::Result<bool> {
+    let record: Record = serde_json::from_value(record)?;
+    record.validate().map_err(io::Error::other)?;
+    if record.identity().offer.id != task {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "legacy file task identity mismatch",
+        ));
+    }
+    match record {
+        Record::Cleared {
+            staging: Some((checkpoint, location)),
+            ..
+        } if location.is_native_staging() => {
+            remove_staging_with(&location, &checkpoint, |index| {
+                manifest
+                    .get(index as usize - 1)
+                    .map(|value| {
+                        serde_json::from_value(value.clone()).map_err(|_| FileError::SaveFailed)
+                    })
+                    .transpose()
+            })
+            .map_err(io::Error::other)?;
+            Ok(true)
+        }
+        Record::Publishing {
+            location,
+            receipt,
+            destination,
+            ..
+        } if location.is_native_staging()
+            && destination.0.parent() == location.path().parent()
+            && destination.0.file_name().and_then(|name| name.to_str())
+                == Some(&receipt.saved_name) =>
+        {
+            if !location.owns(&destination.0)?
+                || matches!(location, Location::File { .. })
+                    && fs::metadata(&destination.0)?.len() != receipt.size
+            {
+                return Ok(false);
+            }
+            if let Location::File { identity, .. } = &location {
+                let parent = destination.0.parent().expect("validated staging parent");
+                let dir = tree_fs::open_root(parent, true)?;
+                let name = location
+                    .path()
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .expect("validated staging name");
+                match tree_fs::remove_owned(&dir, name, false, *identity) {
+                    Ok(_) => crate::native_files::sync_directory(parent)?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(true)
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid legacy recovery operation",
+        )),
+    }
 }
 
 fn cleanup_terminal_manifest(directory: &Path, id: &str) {

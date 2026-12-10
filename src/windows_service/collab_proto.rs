@@ -2,11 +2,12 @@
 //! Host Service and the active console Session N User Companion.
 //!
 //! All control messages travel inside `ControlMessage::CollabMessage`, while
-//! bulk payloads (`> 64 KiB` clipboard representations, virtual clipboard file
-//! streams, and future T5-B file transfer chunks) travel over bounded-credit
+//! bulk payloads (`> 64 KiB` clipboard representations and virtual clipboard
+//! file streams) travel over bounded-credit
 //! `BinaryChannelKind::ClipboardChunk` (6) and `BinaryChannelKind::FileChunk` (5)
 //! frames prefixed with a 17-byte header:
 //! `subkind: u8 | stream_id: u64 LE | offset_or_seq: u64 LE`.
+//! Conn #4 file transfer uses the same chunk header on its own connection.
 
 use serde::{Deserialize, Serialize};
 
@@ -138,13 +139,8 @@ impl CollabChunkHeader {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClipboardPayloadRef {
-    Inline {
-        data: Vec<u8>,
-    },
-    Stream {
-        stream_id: u64,
-        total_len: u64,
-    },
+    Inline { data: Vec<u8> },
+    Stream { stream_id: u64, total_len: u64 },
 }
 
 /// Wire mirror of [`DragEntry`] that derives `Eq, PartialEq` for `ControlMessage`.
@@ -452,4 +448,194 @@ impl CollabControl {
             _ => None,
         }
     }
+}
+
+/// One file or directory relative to the offered share root.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FileDataOfferEntry {
+    pub relative_path: String,
+    pub size_bytes: u64,
+    pub directory: bool,
+}
+
+/// Open acknowledgement for the two Conn #4 stream directions.
+/// The wire carries exactly one of `total_bytes` and `written_bytes`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum FileDataStreamOpened {
+    Send { total_bytes: u64 },
+    Receive { written_bytes: u64 },
+}
+
+/// Conn #4 controls use `ControlMessage::FileDataMessage`; bulk data uses
+/// channel 5 with `CollabChunkHeader` and `FileChunkSubkind` on Conn #4 only.
+/// An `Error` carries the same request ID as its enclosing control message.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum FileDataControl {
+    HelloCapabilities {
+        capabilities: Vec<String>,
+        receive_dir: Option<String>,
+    },
+    SetReceiveDir {
+        path: Option<String>,
+    },
+    ReceiveDirSet {
+        path: Option<String>,
+    },
+    OfferInbound {
+        task_id: String,
+        peer: String,
+        files: Vec<FileDataOfferEntry>,
+        total_bytes: u64,
+    },
+    OfferDecision {
+        task_id: String,
+        accepted: bool,
+        error: Option<String>,
+    },
+    OpenSendStream {
+        stream_id: u64,
+        task_id: String,
+        entry_index: u32,
+        path: String,
+        offset: u64,
+    },
+    BindReceiveDirectory {
+        task_id: String,
+        directory: String,
+        tree: Option<bool>,
+    },
+    ReceiveDirectoryBound,
+    MakeTreeDirectory {
+        task_id: String,
+        relative_path: String,
+    },
+    VerifyTreeFile {
+        task_id: String,
+        relative_path: String,
+        size: u64,
+        blake3_hex: String,
+    },
+    TreeEntryReady,
+    PublishTree {
+        task_id: String,
+        name: String,
+    },
+    TreePublished {
+        saved_path: String,
+    },
+    OpenPartialRead {
+        stream_id: u64,
+        task_id: String,
+        relative_path: String,
+        prefix_bytes: u64,
+    },
+    TrimPartial {
+        task_id: String,
+        relative_path: String,
+        bytes: u64,
+        blake3_hex: String,
+    },
+    RecoverLegacyPage {
+        task_id: String,
+        record: Option<serde_json::Value>,
+        entries: Vec<serde_json::Value>,
+        last: bool,
+    },
+    LegacyRecoveryProgress {
+        recovered: Option<bool>,
+    },
+    LookupPublished {
+        task_id: String,
+        name: String,
+        size: u64,
+        tree: bool,
+    },
+    PublishedPath {
+        path: Option<String>,
+    },
+    OpenSavedRead {
+        stream_id: u64,
+        task_id: String,
+        path: String,
+        receipt: miocube_types::files::FileReceipt,
+    },
+    CheckpointReceive {
+        stream_id: Option<u64>,
+        task_id: String,
+        relative_path: String,
+        offset: u64,
+    },
+    ReceiveCheckpointed,
+    OpenTreeSendStream {
+        stream_id: u64,
+        share_id: String,
+        entry_index: u32,
+        tree_entry: u64,
+        path: String,
+        offset: u64,
+    },
+    DescribeShareEntry {
+        share_id: String,
+        entry_index: u32,
+        path: String,
+        start: u64,
+    },
+    ShareEntryDescription {
+        size: u64,
+        tree_entries: Option<u64>,
+        entries: Vec<crate::file_transfer::TreeEntry>,
+    },
+    ReleaseShareEntry {
+        share_id: String,
+        entry_index: u32,
+    },
+    ShareEntryReleased,
+    OpenReceiveStream {
+        stream_id: u64,
+        task_id: String,
+        relative_path: String,
+        expected_bytes: u64,
+        offset: u64,
+    },
+    StreamOpened {
+        stream_id: u64,
+        #[serde(flatten)]
+        progress: FileDataStreamOpened,
+    },
+    Credit {
+        stream_id: u64,
+        chunks: u32,
+    },
+    FinishStream {
+        stream_id: u64,
+        blake3_hex: Option<String>,
+    },
+    StreamFinished {
+        stream_id: u64,
+        saved_path: Option<String>,
+    },
+    AbortStream {
+        stream_id: u64,
+        reason: String,
+    },
+    CleanupPartial {
+        task_id: String,
+    },
+    PartialCleaned {
+        task_id: String,
+    },
+    SubmitShare {
+        peer: String,
+        paths: Vec<String>,
+    },
+    ShareSubmitted {
+        task_id: String,
+    },
+    Error {
+        request_id: u64,
+        code: String,
+        message: String,
+    },
 }

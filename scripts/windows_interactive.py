@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import uuid
 
@@ -12,7 +13,9 @@ OPTIONS = ['-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHos
 
 
 def quote(value):
-    return "'"+str(value).replace("'","''")+"'"
+    """Return a PowerShell expression, keeping the value out of script syntax."""
+    encoded = base64.b64encode(str(value).encode("utf-8")).decode("ascii")
+    return f"([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{encoded}')))"
 
 
 def run_task(output, root, pythonw, arguments, controller_sha256):
@@ -54,7 +57,9 @@ if($task.GetInstances(0).Count -ne 0){throw 'original_task_not_terminal_retained
 $result=$task.LastTaskResult
 $folder.DeleteTask(NAME,0)
 @{event='terminal';instance=$guid;name=NAME;exit=$result;registrationRemoved=$true}|ConvertTo-Json -Compress
-'''.replace('PYTHON',quote(pythonw)).replace('ARGUMENTS',quote(subprocess.list2cmdline(arguments))).replace('NAME',quote(name))
+'''
+    values = {"PYTHON": pythonw, "ARGUMENTS": subprocess.list2cmdline(arguments), "NAME": name}
+    body = re.sub(r"\b(PYTHON|ARGUMENTS|NAME)\b", lambda match: quote(values[match[0]]), body)
     script=output/'task-controller.ps1'
     script.write_text(body)
     digest=hashlib.sha256(script.read_bytes()).hexdigest()

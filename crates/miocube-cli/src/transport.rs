@@ -1,0 +1,609 @@
+use std::io;
+
+use miocube_types::files::FileReceipt;
+use miocube_types::host_ipc::{
+    LocalApiEnvelope, LocalApiEvent, LocalApiRequest, LocalApiResponse, LocalApiServerMessage,
+    LocalApiStreamSpec,
+};
+use miopunch_native_probe::windows_service::{
+    BinaryChannelKind, FrameKind, FrameReader, IpcError, WRITE_TIMEOUT,
+    ipc::{write_binary_frame_with_timeout, write_json_frame_with_timeout},
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
+use zeroize::Zeroizing;
+
+use crate::{
+    cli::Endpoint,
+    output::{CliError, Exit, Result},
+};
+
+#[cfg(unix)]
+type Connection = tokio::net::UnixStream;
+#[cfg(windows)]
+type Connection = tokio::net::windows::named_pipe::NamedPipeClient;
+
+#[cfg(unix)]
+pub(crate) fn runtime_socket() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("miocube/localapi.sock"))
+}
+
+#[cfg(unix)]
+pub(crate) fn user_data_dir() -> Option<std::path::PathBuf> {
+    std::env::home_dir().map(|dir| dir.join(".local/share/miocube"))
+}
+
+fn connect_error(name: impl std::fmt::Display, error: io::Error) -> CliError {
+    let exit = if error.kind() == io::ErrorKind::PermissionDenied {
+        Exit::PermissionDenied
+    } else {
+        Exit::Unavailable
+    };
+    CliError::new(
+        exit,
+        format!("cannot connect to LocalAPI at {name}: {error}"),
+    )
+}
+
+#[cfg(unix)]
+impl Endpoint {
+    pub async fn connect(&self) -> Result<Connection> {
+        use miopunch_native_probe::unix_local_api::{connect_unix_socket, default_socket_path};
+
+        if self.pipe.is_some() || self.service_name.is_some() {
+            return Err(CliError::usage(
+                "--pipe and --service-name are Windows options",
+            ));
+        }
+        if let Some(path) = &self.socket {
+            return connect_unix_socket(path)
+                .await
+                .map_err(|error| connect_error(path.display(), error));
+        }
+        if let Some(dir) = &self.data_dir {
+            let path = default_socket_path(dir);
+            return connect_unix_socket(&path)
+                .await
+                .map_err(|error| connect_error(path.display(), error));
+        }
+        let paths = runtime_socket()
+            .into_iter()
+            .chain([std::path::PathBuf::from("/run/miocube/localapi.sock")])
+            .chain(user_data_dir().map(|dir| default_socket_path(&dir)));
+        let mut attempted = Vec::new();
+        for path in paths {
+            match connect_unix_socket(&path).await {
+                Ok(connection) => return Ok(connection),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    attempted.push(path.display().to_string());
+                }
+                Err(error) => return Err(connect_error(path.display(), error)),
+            }
+        }
+        Err(CliError::new(
+            Exit::Unavailable,
+            format!("no LocalAPI listener at {}", attempted.join(", ")),
+        ))
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::{
+        fmt::Write as _,
+        io::Cursor,
+        mem::{MaybeUninit, size_of},
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        path::{Component, Path},
+        time::Duration,
+    };
+
+    use miocube_core::file_transfer::source_digest;
+    use miocube_types::host_ipc::{DEFAULT_SERVICE_NAME, sanitize_pipe_component};
+    use miopunch_native_probe::windows_service::{
+        ipc::connect_authenticated_service_pipe_with_retry, scm::try_query_service_process_status,
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE},
+        Security::{
+            EqualSid, GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount,
+            GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        },
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_WRITE_ATTRIBUTES,
+            FILE_WRITE_DATA, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        },
+        System::{
+            Pipes::GetNamedPipeServerProcessId,
+            Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+        },
+    };
+
+    use super::*;
+    use crate::file_stream::SeekSource;
+
+    const PIPE_PREFIX: &str = r"\\.\pipe\";
+
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+    const MANAGED_PREFIX: &str = "MioCube.Cli.";
+    const STANDALONE_PREFIX: &str = "MioCube.Cli.User.";
+
+    impl Endpoint {
+        pub async fn connect(&self) -> Result<Connection> {
+            if self.socket.is_some() {
+                return Err(CliError::usage(
+                    "--socket is a Unix option; use --pipe on Windows",
+                ));
+            }
+            if let Some(name) = &self.pipe {
+                let name = name
+                    .get(..PIPE_PREFIX.len())
+                    .filter(|prefix| prefix.eq_ignore_ascii_case(PIPE_PREFIX))
+                    .map_or(name.as_str(), |_| &name[PIPE_PREFIX.len()..]);
+                if name.is_empty() || name.contains(['\\', '/', '\0']) {
+                    return Err(CliError::usage("--pipe must be a local named pipe"));
+                }
+                let pipe = format!("{PIPE_PREFIX}{name}");
+                if let Some(service) = &self.service_name {
+                    return connect_service(&pipe, service).await;
+                }
+                let normalized = name.to_ascii_lowercase();
+                if let Some(service) = normalized.strip_prefix("miocube.cli.")
+                    && !normalized.starts_with("miocube.cli.user.s-1-")
+                {
+                    return connect_service(&pipe, service).await;
+                }
+                return connect_standalone(&pipe).await;
+            }
+            if let Some(dir) = &self.data_dir {
+                if self.service_name.is_some() {
+                    return Err(CliError::usage(
+                        "select a standalone --data-dir or a managed --service-name, not both",
+                    ));
+                }
+                let profile = profile_name(dir).await?;
+                let sid = current_user_sid()
+                    .map_err(|error| CliError::io(error, "read Windows user SID"))?;
+                let name = format!("{PIPE_PREFIX}{STANDALONE_PREFIX}{sid}.{profile}");
+                return connect_standalone(&name).await;
+            }
+            let service = self.service_name.as_deref().unwrap_or(DEFAULT_SERVICE_NAME);
+            let component = sanitize_pipe_component(service);
+            connect_service(
+                &format!("{PIPE_PREFIX}{MANAGED_PREFIX}{component}"),
+                service,
+            )
+            .await
+        }
+    }
+
+    async fn connect_service(pipe_name: &str, service_name: &str) -> Result<Connection> {
+        let status = try_query_service_process_status(service_name)
+            .map_err(|error| CliError::new(Exit::Unavailable, error))?;
+        let pid = status.service_pid().ok_or_else(|| {
+            CliError::new(
+                Exit::Unavailable,
+                format!("Windows service '{service_name}' is not running"),
+            )
+        })?;
+        connect_authenticated_service_pipe_with_retry(pipe_name, pid, CONNECT_TIMEOUT)
+            .await
+            .map_err(|error| match error {
+                IpcError::Io(error) => connect_error(pipe_name, error),
+                other => ipc_error(other),
+            })
+    }
+
+    async fn connect_standalone(name: &str) -> Result<Connection> {
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+        let pipe = loop {
+            match open_identification_pipe(&wide) {
+                Ok(pipe) => break pipe,
+                Err(error)
+                    if (error.kind() == io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32))
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => return Err(connect_error(name, error)),
+            }
+        };
+        verify_current_user_pipe(&pipe).map_err(|error| {
+            CliError::new(
+                Exit::PermissionDenied,
+                format!("cannot authenticate LocalAPI at {name}: {error}"),
+            )
+        })?;
+        Ok(pipe)
+    }
+
+    fn open_identification_pipe(name: &[u16]) -> io::Result<Connection> {
+        // SAFETY: name is a NUL-terminated local pipe path. Do not request
+        // GENERIC_WRITE, which includes FILE_CREATE_PIPE_INSTANCE on pipes.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: Tokio takes ownership of the overlapped handle, also on error.
+        unsafe { Connection::from_raw_handle(handle) }
+    }
+
+    fn verify_current_user_pipe(pipe: &Connection) -> io::Result<()> {
+        let mut pid = 0;
+        // SAFETY: the pipe owns its live handle; the OS initializes pid on success.
+        if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: process and token are independently owned handles, closed on drop.
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        let mut token = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let server = token_user(token.as_raw_handle())?;
+        let caller = token_user(CURRENT_PROCESS_TOKEN)?;
+        // SAFETY: both TOKEN_USER buffers keep their SIDs alive through comparison.
+        if unsafe { EqualSid(user_sid(&server), user_sid(&caller)) } == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "standalone pipe server does not belong to the current user",
+            ));
+        }
+        Ok(())
+    }
+
+    // Same profile key as the standalone Windows launcher: basename followed by
+    // the first 12 hex digits of SHA-256 over the normalized UTF-8 path.
+    async fn profile_name(path: &Path) -> Result<String> {
+        let path =
+            std::path::absolute(path).map_err(|error| CliError::io(error, "resolve --data-dir"))?;
+        let basename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| CliError::usage("--data-dir needs a valid profile name"))?;
+        let basename = sanitize_pipe_component(basename);
+        let mut root = String::new();
+        let mut segments = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => {
+                    let prefix = prefix.as_os_str().to_string_lossy().replace('\\', "/");
+                    root.push_str(prefix.strip_prefix("//?/").unwrap_or(&prefix));
+                }
+                Component::RootDir => root.push('/'),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    segments.pop();
+                }
+                Component::Normal(segment) => segments.push(segment.to_string_lossy()),
+            }
+        }
+        root.push_str(&segments.join("/"));
+        let normalized = root.to_lowercase();
+        let digest = source_digest(
+            &mut SeekSource(Cursor::new(normalized.as_bytes())),
+            normalized.len() as u64,
+        )
+        .await
+        .map_err(|error| CliError::failed(format!("compute standalone profile key: {error}")))?;
+        Ok(format!("{basename}-{}", &digest[..12]))
+    }
+
+    // GetCurrentProcessToken is a pseudo-handle and must not be closed.
+    const CURRENT_PROCESS_TOKEN: HANDLE = -4isize as HANDLE;
+
+    fn token_user(token: HANDLE) -> io::Result<Vec<MaybeUninit<usize>>> {
+        let mut size = 0;
+        // SAFETY: the first call asks for the buffer size. The second uses
+        // aligned storage and initializes a TOKEN_USER with an in-buffer SID.
+        unsafe {
+            if GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut size) != 0
+                || io::Error::last_os_error().raw_os_error()
+                    != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let mut buffer =
+                vec![MaybeUninit::<usize>::uninit(); (size as usize).div_ceil(size_of::<usize>())];
+            if GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                size,
+                &mut size,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(buffer)
+        }
+    }
+
+    unsafe fn user_sid(buffer: &[MaybeUninit<usize>]) -> PSID {
+        // SAFETY: buffer must come from a successful TokenUser query and remain live.
+        unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+
+    pub(crate) fn current_user_sid() -> io::Result<String> {
+        let user = token_user(CURRENT_PROCESS_TOKEN)?;
+        // SAFETY: the Windows token API returned a valid SID in the live buffer.
+        unsafe {
+            let sid = user_sid(&user);
+            let authority = (*GetSidIdentifierAuthority(sid)).Value;
+            let authority = authority
+                .into_iter()
+                .fold(0u64, |value, byte| (value << 8) | u64::from(byte));
+            let mut text = if authority > u64::from(u32::MAX) {
+                format!("S-1-0x{authority:012x}")
+            } else {
+                format!("S-1-{authority}")
+            };
+            for index in 0..u32::from(*GetSidSubAuthorityCount(sid)) {
+                write!(text, "-{}", *GetSidSubAuthority(sid, index)).expect("write to string");
+            }
+            Ok(text)
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use windows::current_user_sid;
+
+fn ipc_error(error: IpcError) -> CliError {
+    match error {
+        IpcError::Io(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            CliError::new(Exit::Unavailable, format!("LocalAPI disconnected: {error}"))
+        }
+        IpcError::Io(error) => CliError::io(error, "LocalAPI"),
+        IpcError::UnauthorizedClient(message) => CliError::new(Exit::PermissionDenied, message),
+        other => CliError::failed(format!("LocalAPI: {other}")),
+    }
+}
+
+async fn send_request(
+    writer: &mut (impl AsyncWrite + Unpin),
+    request_id: u64,
+    request: LocalApiRequest,
+) -> Result<()> {
+    write_json_frame_with_timeout(
+        writer,
+        &LocalApiEnvelope {
+            request_id,
+            request,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .map_err(ipc_error)
+}
+
+fn decode_message(payload: Vec<u8>) -> Result<LocalApiServerMessage> {
+    let payload = Zeroizing::new(payload);
+    serde_json::from_slice(&payload).map_err(|error| ipc_error(error.into()))
+}
+
+fn check_response(response: LocalApiResponse) -> Result<LocalApiResponse> {
+    match response {
+        LocalApiResponse::Error { code, message } => Err(CliError::remote(code, message)),
+        other => Ok(other),
+    }
+}
+
+fn event_request_id(event: &LocalApiEvent) -> Option<u64> {
+    match event {
+        LocalApiEvent::PingReply { request_id, .. }
+        | LocalApiEvent::ThroughputSample { request_id, .. }
+        | LocalApiEvent::ThroughputFinished { request_id, .. }
+        | LocalApiEvent::StreamOpened { request_id, .. }
+        | LocalApiEvent::Progress { request_id, .. } => Some(*request_id),
+        LocalApiEvent::StreamClosed { .. } => None,
+    }
+}
+
+pub(crate) async fn call(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    request: LocalApiRequest,
+    mut on_event: impl FnMut(&LocalApiEvent) -> Result<()>,
+) -> Result<LocalApiResponse> {
+    const REQUEST_ID: u64 = 1;
+    send_request(stream, REQUEST_ID, request).await?;
+    let mut reader = FrameReader::new();
+    loop {
+        let (kind, payload) = reader.read_raw_frame(stream).await.map_err(ipc_error)?;
+        if kind != FrameKind::ControlJson {
+            return Err(CliError::failed("expected a LocalAPI control frame"));
+        }
+        match decode_message(payload)? {
+            LocalApiServerMessage::Response {
+                request_id: REQUEST_ID,
+                result,
+            } => {
+                return check_response(result);
+            }
+            LocalApiServerMessage::Response { .. } => {
+                return Err(CliError::failed(
+                    "LocalAPI response request ID does not match",
+                ));
+            }
+            LocalApiServerMessage::Event { event }
+                if event_request_id(&event) == Some(REQUEST_ID) =>
+            {
+                on_event(&event)?;
+            }
+            LocalApiServerMessage::Event { .. } => {}
+        }
+    }
+}
+
+pub(crate) async fn open_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut connection: S,
+    stream: LocalApiStreamSpec,
+    on_event: impl FnMut(&LocalApiEvent) -> Result<()>,
+) -> Result<(
+    StreamReader<ReadHalf<S>>,
+    StreamWriter<WriteHalf<S>>,
+    Option<FileReceipt>,
+)> {
+    let response = call(
+        &mut connection,
+        LocalApiRequest::OpenStream { stream },
+        on_event,
+    )
+    .await?;
+    let LocalApiResponse::StreamOpened { stream_id, receipt } = response else {
+        return Err(CliError::failed("daemon did not return a stream ID"));
+    };
+    let (reader, writer) = tokio::io::split(connection);
+    Ok((
+        StreamReader {
+            reader,
+            frames: FrameReader::new(),
+            stream_id,
+        },
+        StreamWriter {
+            writer,
+            stream_id,
+            next_request: 2,
+        },
+        receipt,
+    ))
+}
+
+pub(crate) struct StreamReader<R> {
+    reader: R,
+    frames: FrameReader,
+    stream_id: u64,
+}
+
+pub(crate) enum StreamFrame {
+    Data(Vec<u8>),
+    Event(LocalApiEvent),
+    Closed { exit_code: Option<i32> },
+}
+
+impl<R: AsyncRead + Unpin> StreamReader<R> {
+    // FrameReader retains partially read frames when selected alongside input/resize.
+    pub async fn next(&mut self) -> Result<StreamFrame> {
+        loop {
+            let (kind, mut payload) = self
+                .frames
+                .read_raw_frame(&mut self.reader)
+                .await
+                .map_err(ipc_error)?;
+            match kind {
+                FrameKind::BinaryPayload
+                    if payload.first() == Some(&(BinaryChannelKind::LocalApiStream as u8)) =>
+                {
+                    payload.remove(0);
+                    return Ok(StreamFrame::Data(payload));
+                }
+                FrameKind::BinaryPayload => {
+                    return Err(CliError::failed("unexpected LocalAPI binary channel"));
+                }
+                FrameKind::ControlJson => match decode_message(payload)? {
+                    LocalApiServerMessage::Response { result, .. } => {
+                        if !matches!(check_response(result)?, LocalApiResponse::Ok) {
+                            return Err(CliError::failed(
+                                "unexpected LocalAPI stream control response",
+                            ));
+                        }
+                    }
+                    LocalApiServerMessage::Event {
+                        event:
+                            LocalApiEvent::StreamClosed {
+                                stream_id,
+                                error,
+                                exit_code,
+                            },
+                    } => {
+                        if stream_id != self.stream_id {
+                            return Err(CliError::failed(
+                                "LocalAPI closed an unexpected stream ID",
+                            ));
+                        }
+                        return match error {
+                            None => Ok(StreamFrame::Closed { exit_code }),
+                            Some(code) => {
+                                Err(CliError::remote(code, format!("stream closed: {code:?}")))
+                            }
+                        };
+                    }
+                    LocalApiServerMessage::Event { event } => return Ok(StreamFrame::Event(event)),
+                },
+            }
+        }
+    }
+}
+
+pub(crate) struct StreamWriter<W> {
+    writer: W,
+    stream_id: u64,
+    next_request: u64,
+}
+
+impl<W: AsyncWrite + Unpin> StreamWriter<W> {
+    pub async fn bytes(&mut self, data: &[u8]) -> Result<()> {
+        write_binary_frame_with_timeout(
+            &mut self.writer,
+            BinaryChannelKind::LocalApiStream,
+            data,
+            WRITE_TIMEOUT,
+        )
+        .await
+        .map_err(ipc_error)
+    }
+
+    pub async fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        let stream_id = self.stream_id;
+        self.control(LocalApiRequest::StreamResize {
+            stream_id,
+            cols,
+            rows,
+        })
+        .await
+    }
+
+    pub async fn close(&mut self) -> Result<()> {
+        let stream_id = self.stream_id;
+        self.control(LocalApiRequest::StreamClose { stream_id })
+            .await
+    }
+
+    async fn control(&mut self, request: LocalApiRequest) -> Result<()> {
+        let id = self.next_request;
+        self.next_request += 1;
+        send_request(&mut self.writer, id, request).await
+    }
+}

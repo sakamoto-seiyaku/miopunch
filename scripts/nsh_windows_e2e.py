@@ -6,7 +6,17 @@ Drives real running `MioCube-Onboarding.exe` instances across two Windows hosts
 UIAutomation, Win32 OLE/STA clipboard, `--share` IPC handoff, and structured
 `link-*.log` / `panic-*.log` verification.
 
-Scenarios:
+Service mode uses dedicated fixture machines with elevated host operations,
+unlocked Console Session 1 logons and an already joined service node pair for
+the live scenarios. The drag fixture has one monitor per host and the peer
+arranged to the initiator's right. CLI authorization also needs a logged-on,
+non-elevated RDP test user on the initiator and a TCP forwarding grant from the
+peer to the initiator. Run --service-mode --service-scenarios cold-install separately on blank
+fixtures with no registered service or MioCube machine state. It creates a
+node on each host; join the pair before running the live service suite
+(--service-mode, or --service-mode --service-scenarios all).
+
+Standalone scenarios:
 - `link`      : direct path health, live Ping rounds, and continuous throughput
                 probes across `--link-modes` (`channel-1`, `channel-4`, `raw-tcp-1`,
                 `raw-tcp-4`) with manual `停止测速`.
@@ -37,7 +47,8 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -54,19 +65,27 @@ from cargo_cache import ARTIFACTS
 from pin_artifact import create_active_directory, directory_is_active
 from nsh_windows_ops import (
     DEFAULT_PAIRS_FILE,
+    DEFAULT_RUNTIME_DIR,
+    REQUIRED_MEDIA_DLLS,
     HostBinding,
+    build_session1_launch_ps,
     build_status_ps,
+    build_ui_helpers_ps,
+    deploy_service_host,
     deploy_host,
     ensure_media_runtime,
     ensure_session1_bridge,
     exec_ps_on_host,
     fetch_logs,
+    finish_cold_service_host,
     parse_exec_ps_json,
     prepare_deploy_binary,
+    preflight_cold_service_host,
     resolve_binary,
     resolve_bindings,
     run_doctor,
     run_powershell_json,
+    run_service_powershell_json,
     sha256_file,
     start_host,
     stop_host,
@@ -76,6 +95,8 @@ from nsh_windows_ops import (
 )
 from windows_interactive import quote as ps_quote
 
+LIVE_SERVICE_SCENARIOS = ("desktop-agent", "collab-conn3", "files-conn4", "cli-localapi")
+SERVICE_SCENARIOS = ("cold-install", *LIVE_SERVICE_SCENARIOS)
 ALL_SCENARIOS = ("link", "clipboard", "files", "input", "stream")
 CORE_SCENARIOS = ("link", "clipboard", "files", "input")
 DEFAULT_KEEP_RUNS = 3
@@ -1049,13 +1070,16 @@ def matches_stream_codec(line: str, codec: str) -> bool:
     )
 
 
-def find_peer_action_button(texts: list[str], prefix: str, peer_name: str) -> str | None:
+def find_peer_action_button(texts: list[str], prefix: str, peer_name: str, *, strict: bool = False) -> str | None:
     """Find a peer-scoped button such as '禁止 <peer>' or '允许 <peer>' in UI texts."""
-    target = peer_name.lower()
-    for text in texts:
-        if text.startswith(prefix) and target in text.lower():
-            return text
     matches = [text for text in texts if text.startswith(prefix)]
+    target = peer_name.casefold()
+    if strict:
+        peers = [text for text in matches if text[len(prefix):].split(" · ", 1)[0].casefold() == target]
+        return peers[0] if len(peers) == 1 else None
+    for text in matches:
+        if target in text.casefold():
+            return text
     return matches[0] if len(matches) == 1 else None
 
 
@@ -1080,6 +1104,18 @@ def parse_scenarios(raw: str) -> list[str]:
                 selected.append(item)
     if not selected:
         raise ValueError("at least one scenario must be selected")
+    return selected
+
+
+def parse_service_scenarios(raw: str) -> list[str]:
+    parts = [part.strip().lower() for part in raw.split(",")]
+    selected = list(LIVE_SERVICE_SCENARIOS) if parts == ["all"] else list(dict.fromkeys(parts))
+    if not selected or any(name not in SERVICE_SCENARIOS for name in selected):
+        raise argparse.ArgumentTypeError(
+            f"expected all or a comma-separated selection of {', '.join(SERVICE_SCENARIOS)}"
+        )
+    if "cold-install" in selected and len(selected) != 1:
+        raise argparse.ArgumentTypeError("cold-install must run separately from the live service scenarios")
     return selected
 
 
@@ -1386,36 +1422,88 @@ def run_link_scenario(
     }
 
 
-def _prep_clipboard_host(binding: HostBinding, *, peer_name: str | None = None) -> tuple[dict[str, bool], dict]:
-    ui_click(binding.target, text="剪贴板")
+
+@contextmanager
+def _fixture_cleanup(*, on_error_only: bool = False):
+    """Run every registered cleanup, retaining the probe's failure if there was one."""
+    with ExitStack() as cleanup:
+        errors = []
+
+        def register(fn, *args, **kwargs):
+            def attempt():
+                try:
+                    fn(*args, **kwargs)
+                except Exception as error:
+                    errors.append(error)
+
+            cleanup.callback(attempt)
+
+        try:
+            yield register
+        except BaseException as failure:
+            cleanup.close()
+            for error in errors:
+                failure.add_note(f"fixture cleanup failed: {error}")
+            raise
+        else:
+            if on_error_only:
+                cleanup.pop_all()
+            cleanup.close()
+            if errors:
+                raise RuntimeError("fixture cleanup failed: " + "; ".join(map(str, errors)))
+
+
+def _click_fixture_setting(binding, tab, current, expected, *, restore=False):
+    if restore:
+        ui_click(binding.target, text=tab)
+        texts = ui_dump(binding.target).get("texts", [])
+        if expected in texts:
+            return
+        if current not in texts:
+            raise RuntimeError(f"[{binding.target.name}] cannot restore {expected!r}: setting not found")
+    ui_click(binding.target, text=current)
+    ok, _ = _poll_ui(binding.target, lambda d: expected in d.get("texts", []))
+    if not ok:
+        raise RuntimeError(f"[{binding.target.name}] expected setting control {expected!r}")
+
+
+def _enable_fixture_setting(binding, tab, enable, disable, cleanup) -> tuple[bool, dict]:
+    ui_click(binding.target, text=tab)
     dump = ui_dump(binding.target)
-    texts = dump.get("texts") or []
-    toggled_clip = False
-    if any(t == "开启剪贴板接力" for t in texts):
-        ui_click(binding.target, text="开启剪贴板接力")
-        _, dump = _poll_ui(
-            binding.target,
-            lambda d: not any(t == "开启剪贴板接力" for t in d.get("texts") or []),
-            timeout=5.0,
-        )
-        texts = dump.get("texts") or []
-        toggled_clip = True
-    files_already_on = any("文件 开" in t for t in texts if t.startswith("服务："))
-    toggled_files = False
-    if not files_already_on:
-        toggled_files = _ensure_toggle_on(binding, tab="分享文件", enable_button="开启文件接收")
-        ui_click(binding.target, text="剪贴板")
-        dump = ui_dump(binding.target)
+    texts = dump.get("texts", [])
+    if disable in texts:
+        return False, dump
+    if enable not in texts:
+        raise RuntimeError(f"[{binding.target.name}] missing setting controls for {tab}")
+    cleanup(_click_fixture_setting, binding, tab, disable, enable, restore=True)
+    _click_fixture_setting(binding, tab, enable, disable)
+    return True, ui_dump(binding.target)
+
+
+def _remove_fixture_path(binding: HostBinding, path_expr: str, *, recurse: bool = False) -> None:
+    _service_console(binding, f"""
+$path = {path_expr}
+if (Test-Path -LiteralPath $path) {{ Remove-Item -LiteralPath $path -Force {'-Recurse' if recurse else ''} }}
+@{{ cleaned = $true }} | ConvertTo-Json -Compress
+""")
+
+
+def _temp_fixture(tag: str) -> str:
+    return rf"(Join-Path $env:LOCALAPPDATA ('Temp\' + {ps_quote(tag)}))"
+
+
+def _prep_clipboard_host(binding: HostBinding, cleanup, *, peer_name: str | None = None) -> tuple[dict[str, bool], dict]:
+    files, _ = _enable_fixture_setting(binding, "分享文件", "开启文件接收", "关闭文件接收", cleanup)
+    clipboard, dump = _enable_fixture_setting(binding, "剪贴板", "开启剪贴板接力", "关闭剪贴板接力", cleanup)
     if peer_name:
-        pre_allow_btn = find_peer_action_button(dump.get("texts") or [], "允许 ", peer_name)
-        if pre_allow_btn:
-            ui_click(binding.target, text=pre_allow_btn)
-            _, dump = _poll_ui(
-                binding.target,
-                lambda d: bool(find_peer_action_button(d.get("texts") or [], "禁止 ", peer_name)),
-                timeout=5.0,
-            )
-    return {"clipboard": toggled_clip, "files": toggled_files}, dump
+        texts = dump.get("texts", [])
+        allow = find_peer_action_button(texts, "允许 ", peer_name, strict=binding.target.service_pid is not None)
+        if allow:
+            revoke = "禁止 " + allow[len("允许 "):]
+            cleanup(_click_fixture_setting, binding, "剪贴板", revoke, allow, restore=True)
+            _click_fixture_setting(binding, "剪贴板", allow, revoke)
+            dump = ui_dump(binding.target)
+    return {"clipboard": clipboard, "files": files}, dump
 
 
 def run_clipboard_scenario(
@@ -1427,11 +1515,14 @@ def run_clipboard_scenario(
     file_mb: int,
     screenshots: bool,
 ) -> dict:
+    with _fixture_cleanup() as cleanup:
+        return _run_clipboard_scenario(initiator, peer, names, run_dir, file_mb, screenshots, cleanup)
+
+
+def _run_clipboard_scenario(initiator, peer, names, run_dir, file_mb, screenshots, cleanup) -> dict:
     peer_name = names[peer.target.name]
-    (init_toggled, init_clip_dump), (peer_toggled, _) = _parallel_two(
-        lambda: _prep_clipboard_host(initiator, peer_name=peer_name),
-        lambda: _prep_clipboard_host(peer),
-    )
+    init_toggled, init_clip_dump = _prep_clipboard_host(initiator, cleanup, peer_name=peer_name)
+    peer_toggled, _ = _prep_clipboard_host(peer, cleanup)
     toggled = {
         initiator.target.name: init_toggled,
         peer.target.name: peer_toggled,
@@ -1530,6 +1621,8 @@ if (-not $ok) {{
 
     # 4. Zero-spool virtual file paste (`CF_HDROP` -> `OleGetClipboard` + `IStream::CopyTo`)
     tag = f"miocube-e2e-clip-{uuid.uuid4().hex[:8]}"
+    cleanup(_remove_fixture_path, initiator, _temp_fixture(tag), recurse=True)
+    cleanup(_remove_fixture_path, peer, _temp_fixture(tag + "-dst"), recurse=True)
     size_bytes = max(1, int(file_mb)) * 1024 * 1024
     prep_file_ps = f"""
 Add-Type -AssemblyName System.Windows.Forms
@@ -1721,7 +1814,6 @@ $entryName = [MioClipPaste]::PasteFirstFile($dstPath, [ref]$copied, [ref]$spools
 $sw.Stop()
 $sha = (Get-FileHash -LiteralPath $dstPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $spoolsAfter = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'MioCube-Clipboard-*.tmp' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
-Remove-Item -LiteralPath $dstDir -Recurse -Force -ErrorAction SilentlyContinue
 $mbps = if ($sw.Elapsed.TotalSeconds -gt 0) {{ ($copied / 1MB) / $sw.Elapsed.TotalSeconds }} else {{ 0 }}
 [ordered]@{{
     entryName = $entryName
@@ -1733,17 +1825,10 @@ $mbps = if ($sw.Elapsed.TotalSeconds -gt 0) {{ ($copied / 1MB) / $sw.Elapsed.Tot
     spoolsAfterPaste = $spoolsAfter
 }} | ConvertTo-Json -Compress
 """
-    try:
-        paste_info = parse_exec_ps_json(
-            exec_ps_on_host(peer.target, paste_ps, session1=True, sta=True, timeout=max(90, int(file_mb) * 2 + 45)),
-            peer.target.name,
-        )
-    finally:
-        cleanup_ps = f"Remove-Item -LiteralPath {ps_quote(src_info['dir'])} -Recurse -Force -ErrorAction SilentlyContinue; '[ok]'"
-        try:
-            exec_ps_on_host(initiator.target, cleanup_ps, session1=False, sta=False, timeout=20)
-        except Exception:
-            pass
+    paste_info = parse_exec_ps_json(
+        exec_ps_on_host(peer.target, paste_ps, session1=True, sta=True, timeout=max(90, int(file_mb) * 2 + 45)),
+        peer.target.name,
+    )
 
     if paste_info["sha256"] != src_info["sha256"]:
         raise RuntimeError(f"clipboard file SHA-256 mismatch: {paste_info['sha256']} != {src_info['sha256']}")
@@ -1754,11 +1839,12 @@ $mbps = if ($sw.Elapsed.TotalSeconds -gt 0) {{ ($copied / 1MB) / $sw.Elapsed.Tot
         )
 
     # 5. Revocation stop-leak check (`禁止 <peer>` -> secret not relayed -> re-allow `允许 <peer>`)
-    revoke_btn = find_peer_action_button(init_clip_dump.get("texts") or [], "禁止 ", peer_name)
+    strict = initiator.target.service_pid is not None
+    revoke_btn = find_peer_action_button(init_clip_dump.get("texts") or [], "禁止 ", peer_name, strict=strict)
     if not revoke_btn:
         ui_click(initiator.target, text="剪贴板")
         revoke_dump = ui_dump(initiator.target)
-        revoke_btn = find_peer_action_button(revoke_dump.get("texts") or [], "禁止 ", peer_name)
+        revoke_btn = find_peer_action_button(revoke_dump.get("texts") or [], "禁止 ", peer_name, strict=strict)
     if not revoke_btn:
         raise RuntimeError(
             f"clipboard peer revoke button '禁止 <{peer_name}>' not found on {initiator.target.name}"
@@ -1766,18 +1852,10 @@ $mbps = if ($sw.Elapsed.TotalSeconds -gt 0) {{ ($copied / 1MB) / $sw.Elapsed.Tot
 
     revoked_secret = f"miocube-e2e-revoked-{uuid.uuid4().hex[:12]}"
     leaked_secret = True
-    allow_btn = None
-    reallowed = False
-    revoked_clicked = False
-    try:
-        ui_click(initiator.target, text=revoke_btn)
-        revoked_clicked = True
-        _, after_revoke_dump = _poll_ui(
-            initiator.target,
-            lambda d: bool(find_peer_action_button(d.get("texts") or [], "允许 ", peer_name)),
-            timeout=5.0,
-        )
-        allow_btn = find_peer_action_button(after_revoke_dump.get("texts") or [], "允许 ", peer_name)
+    allow_btn = "允许 " + revoke_btn[len("禁止 "):]
+    with _fixture_cleanup() as restore:
+        restore(_click_fixture_setting, initiator, "剪贴板", allow_btn, revoke_btn, restore=True)
+        _click_fixture_setting(initiator, "剪贴板", revoke_btn, allow_btn)
 
         set_secret_ps = f"""
 Add-Type -AssemblyName System.Windows.Forms
@@ -1802,30 +1880,12 @@ if (-not $ok) {{ throw 'Clipboard.SetText(revoked_secret) failed after retries' 
         time.sleep(1.0)
         peer_after_revoke = _read_clipboard_text(peer)
         leaked_secret = revoked_secret in peer_after_revoke
-    finally:
-        if revoked_clicked:
-            try:
-                if not allow_btn:
-                    after_dump = ui_dump(initiator.target)
-                    allow_btn = find_peer_action_button(after_dump.get("texts") or [], "允许 ", peer_name)
-                if allow_btn:
-                    ui_click(initiator.target, text=allow_btn)
-                    reallowed, _ = _poll_ui(
-                        initiator.target,
-                        lambda d: bool(find_peer_action_button(d.get("texts") or [], "禁止 ", peer_name)),
-                        timeout=5.0,
-                    )
-            except Exception:
-                reallowed = False
-
     shot_init, shot_peer = _maybe_shots_pair(
         screenshots, initiator, "clipboard-initiator.png", peer, "clipboard-peer.png", run_dir
     )
 
     if leaked_secret:
         raise RuntimeError(f"clipboard revocation leaked secret {revoked_secret!r} to peer {peer.target.name}")
-    if not reallowed:
-        raise RuntimeError(f"clipboard peer {peer_name!r} was not cleanly re-allowed after revocation check")
 
     return {
         "ok": True,
@@ -1856,7 +1916,7 @@ if (-not $ok) {{ throw 'Clipboard.SetText(revoked_secret) failed after retries' 
             "revokedButton": revoke_btn,
             "reallowedButton": allow_btn,
             "leakedSecret": leaked_secret,
-            "reallowed": reallowed,
+            "reallowed": True,
         },
         "screenshots": [s for s in (shot_init, shot_peer) if s],
     }
@@ -1871,8 +1931,8 @@ def _detect_peer_receive_dir(peer: HostBinding, *, dump: dict | None = None) -> 
             candidate = m.group(1).strip()
             if "Downloads" in candidate or "接收" in text or "目录" in text:
                 return candidate
-    res = run_powershell_json(
-        peer.target,
+    res = _service_console(
+        peer,
         "[ordered]@{ dir = (Join-Path $env:USERPROFILE 'Downloads') } | ConvertTo-Json -Compress",
         timeout=20,
     )
@@ -1895,17 +1955,38 @@ def _click_send_to_peer(initiator: HostBinding, peer_name: str, *, timeout: floa
     raise RuntimeError(f"button matching {send_label!r} did not appear after --share handoff")
 
 
-def _prep_files_host(binding: HostBinding) -> dict:
-    ui_click(binding.target, text="分享文件")
-    dump = ui_dump(binding.target)
-    if any(t == "开启文件接收" for t in dump.get("texts") or []):
-        ui_click(binding.target, text="开启文件接收")
-        _, dump = _poll_ui(
-            binding.target,
-            lambda d: not any(t == "开启文件接收" for t in d.get("texts") or []),
-            timeout=5.0,
-        )
-    return dump
+
+_SHARE_HANDOFF_PS = r"""
+function Invoke-MioShare([string]$sharePath) {
+    $exe = Join-Path $installDir 'MioCube-Onboarding.exe'
+    $shareArgs = @()
+    if ($dataDir) { $shareArgs += @('--data-dir', $dataDir) }
+    $shareArgs += @('--share', $sharePath)
+    $oldExit = $global:LASTEXITCODE
+    Push-Location -LiteralPath $installDir
+    try {
+        # The pipeline waits for this GUI executable and keeps the response JSON clean.
+        & $exe @shareArgs | Out-Null
+        $code = $global:LASTEXITCODE
+    } finally {
+        $global:LASTEXITCODE = $oldExit
+        Pop-Location
+    }
+    $code
+}
+"""
+
+
+def _remove_received_share(binding: HostBinding, receive_dir: str, tag: str) -> None:
+    _service_console(binding, rf"""
+$root = {ps_quote(receive_dir)}
+$pattern = '^{{0}}( \([0-9]+\))?$' -f [regex]::Escape({ps_quote(tag)})
+if (Test-Path -LiteralPath $root) {{
+    Get-ChildItem -LiteralPath $root -Directory | Where-Object Name -Match $pattern |
+        ForEach-Object {{ Remove-Item -LiteralPath $_.FullName -Recurse -Force }}
+}}
+@{{ cleaned = $true }} | ConvertTo-Json -Compress
+""")
 
 
 def run_files_scenario(
@@ -1916,15 +1997,21 @@ def run_files_scenario(
     *,
     file_mb: int,
     screenshots: bool,
+    receiver_sid: str | None = None,
 ) -> dict:
-    peer_name = names[peer.target.name]
-    _, peer_files_dump = _parallel_two(
-        lambda: _prep_files_host(initiator),
-        lambda: _prep_files_host(peer),
-    )
-    receive_dir = _detect_peer_receive_dir(peer, dump=peer_files_dump)
+    with _fixture_cleanup() as cleanup:
+        return _run_files_scenario(initiator, peer, names, run_dir, file_mb, screenshots, receiver_sid, cleanup)
 
-    tag = f"miocube-e2e-share-{uuid.uuid4().hex[:8]}"
+
+def _run_files_scenario(initiator, peer, names, run_dir, file_mb, screenshots, receiver_sid, cleanup) -> dict:
+    peer_name = names[peer.target.name]
+    for binding in (initiator, peer):
+        _, dump = _enable_fixture_setting(binding, "分享文件", "开启文件接收", "关闭文件接收", cleanup)
+    receive_dir = _detect_peer_receive_dir(peer, dump=dump)
+
+    tag = f"miocube-e2e-share {uuid.uuid4().hex[:8]}"
+    cleanup(_remove_fixture_path, initiator, _temp_fixture(tag), recurse=True)
+    cleanup(_remove_received_share, peer, receive_dir, tag)
     share_mb = max(1, min(int(file_mb), 8))
     size_bytes = share_mb * 1024 * 1024
     note_text = f"miocube-files-e2e-{uuid.uuid4().hex}"
@@ -1936,7 +2023,7 @@ def run_files_scenario(
     data_expr = ps_quote(initiator.data_dir) if initiator.data_dir else "$null"
 
     # 1. Multi-file + subdir + nested empty subdir (`sub/empty_nested`) transfer
-    stage_and_share_ps = f"""
+    stage_and_share_ps = _SHARE_HANDOFF_PS + f"""
 $root = Join-Path $env:LOCALAPPDATA ('Temp\\' + {ps_quote(tag)})
 $sub = Join-Path $root 'sub'
 $emptyNested = Join-Path $sub 'empty_nested'
@@ -1962,18 +2049,14 @@ $binSha = (Get-FileHash -LiteralPath $binPath -Algorithm SHA256).Hash.ToLowerInv
 $noteSha = (Get-FileHash -LiteralPath $notePath -Algorithm SHA256).Hash.ToLowerInvariant()
 
 $installDir = {install_expr}
-$exe = Join-Path $installDir 'MioCube-Onboarding.exe'
-$argsList = @()
 $dataDir = {data_expr}
-if ($dataDir) {{ $argsList += @('--data-dir', $dataDir) }}
-$argsList += @('--share', $root)
-$proc = Start-Process -FilePath $exe -ArgumentList $argsList -WorkingDirectory $installDir -PassThru -Wait
+$shareExit = Invoke-MioShare $root
 [ordered]@{{
     dir = $root
     folderName = {ps_quote(tag)}
     binSha = $binSha
     noteSha = $noteSha
-    shareExit = $proc.ExitCode
+    shareExit = $shareExit
 }} | ConvertTo-Json -Compress
 """
     src_info = parse_exec_ps_json(
@@ -2021,53 +2104,36 @@ for ($r = 0; $r -lt 20; $r++) {{
 $noteSha = (Get-FileHash -LiteralPath (Join-Path $foundDir 'sub\\note.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
 $emptyDir = Join-Path $foundDir 'sub\\empty_nested'
 $emptyExists = Test-Path -LiteralPath $emptyDir -PathType Container
+$ownerSid = $null
+if ({'$true' if receiver_sid else '$false'}) {{
+    $ownerSid = (Get-Acl -LiteralPath $binPathOut).GetOwner([Security.Principal.SecurityIdentifier]).Value
+}}
 $emptyChildCount = if ($emptyExists) {{ @(Get-ChildItem -LiteralPath $emptyDir -Force -ErrorAction SilentlyContinue).Count }} else {{ -1 }}
 [ordered]@{{
     receivedDir = $foundDir
     binSha = $binSha
     noteSha = $noteSha
+    ownerSid = $ownerSid
     emptySubdirExists = [bool]$emptyExists
     emptySubdirChildCount = [int]$emptyChildCount
 }} | ConvertTo-Json -Compress
 """
     started = time.monotonic()
-    recv_info: dict = {}
-    dir_ui_tree_seen = False
-    dir_open_folder_seen = False
-    dir_open_parent_seen = False
-    try:
-        recv_info = run_powershell_json(peer.target, verify_ps, timeout=80)
-        # Verify directory-tree completion & task actions in peer UI before removing folder.
-        _, peer_dir_dump = _poll_ui(
-            peer.target,
-            lambda d: (
-                any(tag.lower() in t.lower() for t in d.get("texts") or [])
-                and any(t == "打开文件夹" for t in d.get("texts") or [])
-                and any(t == "打开所在目录" for t in d.get("texts") or [])
-            ),
-            timeout=5.0,
-        )
-        peer_dir_texts = peer_dir_dump.get("texts") or []
-        dir_ui_tree_seen = any(tag.lower() in t.lower() for t in peer_dir_texts)
-        dir_open_folder_seen = any(t == "打开文件夹" for t in peer_dir_texts)
-        dir_open_parent_seen = any(t == "打开所在目录" for t in peer_dir_texts)
-    finally:
-        cleanup_src_ps = f"Remove-Item -LiteralPath {ps_quote(src_info['dir'])} -Recurse -Force -ErrorAction SilentlyContinue; '[ok]'"
-        def _clean_src():
-            try:
-                exec_ps_on_host(initiator.target, cleanup_src_ps, session1=False, sta=False, timeout=20)
-            except Exception:
-                pass
-        def _clean_recv():
-            if recv_info.get("receivedDir"):
-                cleanup_recv_ps = (
-                    f"Remove-Item -LiteralPath {ps_quote(recv_info['receivedDir'])} -Recurse -Force -ErrorAction SilentlyContinue; '[ok]'"
-                )
-                try:
-                    exec_ps_on_host(peer.target, cleanup_recv_ps, session1=False, sta=False, timeout=20)
-                except Exception:
-                    pass
-        _parallel_two(_clean_src, _clean_recv)
+    recv_info = _service_console(peer, verify_ps, timeout=80)
+    # Verify directory-tree completion & task actions in peer UI before removing folder.
+    _, peer_dir_dump = _poll_ui(
+        peer.target,
+        lambda d: (
+            any(tag.lower() in t.lower() for t in d.get("texts") or [])
+            and any(t == "打开文件夹" for t in d.get("texts") or [])
+            and any(t == "打开所在目录" for t in d.get("texts") or [])
+        ),
+        timeout=5.0,
+    )
+    peer_dir_texts = peer_dir_dump.get("texts") or []
+    dir_ui_tree_seen = any(tag.lower() in t.lower() for t in peer_dir_texts)
+    dir_open_folder_seen = any(t == "打开文件夹" for t in peer_dir_texts)
+    dir_open_parent_seen = any(t == "打开所在目录" for t in peer_dir_texts)
     elapsed = round(time.monotonic() - started, 2)
 
     if recv_info["binSha"] != src_info["binSha"] or recv_info["noteSha"] != src_info["noteSha"]:
@@ -2087,21 +2153,19 @@ $emptyChildCount = if ($emptyExists) {{ @(Get-ChildItem -LiteralPath $emptyDir -
     dup_body_v1 = f"miocube-dup-v1-{uuid.uuid4().hex}"
     dup_body_v2 = f"miocube-dup-v2-{uuid.uuid4().hex}"
 
+    dup_source_tag = dup_stem + " source"
+
     def _stage_and_share_single(body: str) -> dict:
-        ps = f"""
-$dir = Join-Path $env:LOCALAPPDATA ('Temp\\' + {ps_quote(dup_stem + '-src')})
+        ps = _SHARE_HANDOFF_PS + f"""
+$dir = {_temp_fixture(dup_source_tag)}
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $filePath = Join-Path $dir {ps_quote(dup_filename)}
 [IO.File]::WriteAllText($filePath, {ps_quote(body)}, (New-Object Text.UTF8Encoding($false)))
 $sha = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
 $installDir = {install_expr}
-$exe = Join-Path $installDir 'MioCube-Onboarding.exe'
-$argsList = @()
 $dataDir = {data_expr}
-if ($dataDir) {{ $argsList += @('--data-dir', $dataDir) }}
-$argsList += @('--share', $filePath)
-$proc = Start-Process -FilePath $exe -ArgumentList $argsList -WorkingDirectory $installDir -PassThru -Wait
-[ordered]@{{ dir = $dir; filePath = $filePath; sha256 = $sha; shareExit = $proc.ExitCode }} | ConvertTo-Json -Compress
+$shareExit = Invoke-MioShare $filePath
+[ordered]@{{ dir = $dir; filePath = $filePath; sha256 = $sha; shareExit = $shareExit }} | ConvertTo-Json -Compress
 """
         info = parse_exec_ps_json(
             exec_ps_on_host(initiator.target, ps, session1=True, sta=True, timeout=45),
@@ -2111,18 +2175,12 @@ $proc = Start-Process -FilePath $exe -ArgumentList $argsList -WorkingDirectory $
             raise RuntimeError(f"single-file --share exited with {info['shareExit']}")
         return info
 
-    dup_src_dir = None
-    dup_v1_info: dict = {}
-    dup_v2_info: dict = {}
-    dup_peer_check: dict = {}
-    file_open_seen = False
-    file_open_parent_seen = False
-    collision_ui_arrow_seen = False
-    try:
-        dup_v1_info = _stage_and_share_single(dup_body_v1)
-        dup_src_dir = dup_v1_info.get("dir")
-        _click_send_to_peer(initiator, peer_name)
-        wait_v1_ps = f"""
+    cleanup(_remove_fixture_path, initiator, _temp_fixture(dup_source_tag), recurse=True)
+    for name in (dup_filename, dup_collision_filename):
+        cleanup(_remove_fixture_path, peer, f"(Join-Path {ps_quote(receive_dir)} {ps_quote(name)})")
+    dup_v1_info = _stage_and_share_single(dup_body_v1)
+    _click_send_to_peer(initiator, peer_name)
+    wait_v1_ps = f"""
 $target = Join-Path {ps_quote(receive_dir)} {ps_quote(dup_filename)}
 $deadline = [Diagnostics.Stopwatch]::StartNew()
 while ($deadline.Elapsed.TotalSeconds -lt 30) {{
@@ -2133,20 +2191,20 @@ if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {{ throw "first duplic
 $sha = $null
 for ($r = 0; $r -lt 20; $r++) {{
     try {{
-        $sha = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
-        break
+    $sha = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+    break
     }} catch {{ Start-Sleep -Milliseconds 50 }}
 }}
 [ordered]@{{ path = $target; sha256 = $sha }} | ConvertTo-Json -Compress
 """
-        first_recv = run_powershell_json(peer.target, wait_v1_ps, timeout=45)
-        if first_recv["sha256"] != dup_v1_info["sha256"]:
-            raise RuntimeError(f"first single-file SHA-256 mismatch: {first_recv} != {dup_v1_info}")
+    first_recv = _service_console(peer, wait_v1_ps, timeout=45)
+    if first_recv["sha256"] != dup_v1_info["sha256"]:
+        raise RuntimeError(f"first single-file SHA-256 mismatch: {first_recv} != {dup_v1_info}")
 
-        # Second send with identical basename -> must save safely as `<stem> (2).txt` without clobbering v1!
-        dup_v2_info = _stage_and_share_single(dup_body_v2)
-        _click_send_to_peer(initiator, peer_name)
-        wait_v2_ps = f"""
+    # Second send with identical basename -> must save safely as `<stem> (2).txt` without clobbering v1!
+    dup_v2_info = _stage_and_share_single(dup_body_v2)
+    _click_send_to_peer(initiator, peer_name)
+    wait_v2_ps = f"""
 $p1 = Join-Path {ps_quote(receive_dir)} {ps_quote(dup_filename)}
 $p2 = Join-Path {ps_quote(receive_dir)} {ps_quote(dup_collision_filename)}
 $deadline = [Diagnostics.Stopwatch]::StartNew()
@@ -2159,62 +2217,39 @@ $sha1 = (Get-FileHash -LiteralPath $p1 -Algorithm SHA256).Hash.ToLowerInvariant(
 $sha2 = $null
 for ($r = 0; $r -lt 20; $r++) {{
     try {{
-        $sha2 = (Get-FileHash -LiteralPath $p2 -Algorithm SHA256).Hash.ToLowerInvariant()
-        break
+    $sha2 = (Get-FileHash -LiteralPath $p2 -Algorithm SHA256).Hash.ToLowerInvariant()
+    break
     }} catch {{ Start-Sleep -Milliseconds 50 }}
 }}
 [ordered]@{{ firstPath = $p1; firstSha = $sha1; secondPath = $p2; secondSha = $sha2 }} | ConvertTo-Json -Compress
 """
-        dup_peer_check = run_powershell_json(peer.target, wait_v2_ps, timeout=45)
+    dup_peer_check = _service_console(peer, wait_v2_ps, timeout=45)
 
-        (_, peer_file_dump), init_file_dump = _parallel_two(
-            lambda: _poll_ui(
-                peer.target,
-                lambda d: (
-                    any(t == "打开文件" for t in d.get("texts") or [])
-                    and any(t == "打开所在目录" for t in d.get("texts") or [])
-                ),
-                timeout=5.0,
+    (_, peer_file_dump), init_file_dump = _parallel_two(
+        lambda: _poll_ui(
+            peer.target,
+            lambda d: (
+                any(t == "打开文件" for t in d.get("texts") or [])
+                and any(t == "打开所在目录" for t in d.get("texts") or [])
             ),
-            lambda: ui_dump(initiator.target),
-        )
-        peer_file_texts = peer_file_dump.get("texts") or []
-        file_open_seen = any(t == "打开文件" for t in peer_file_texts)
-        file_open_parent_seen = any(t == "打开所在目录" for t in peer_file_texts)
+            timeout=5.0,
+        ),
+        lambda: ui_dump(initiator.target),
+    )
+    peer_file_texts = peer_file_dump.get("texts") or []
+    file_open_seen = any(t == "打开文件" for t in peer_file_texts)
+    file_open_parent_seen = any(t == "打开所在目录" for t in peer_file_texts)
 
-        init_file_texts = init_file_dump.get("texts") or []
-        collision_ui_arrow_seen = any(
-            dup_filename in t and dup_collision_filename in t and "→" in t for t in init_file_texts
-        )
-    finally:
-        def _clean_dup_src():
-            if dup_src_dir:
-                try:
-                    exec_ps_on_host(
-                        initiator.target,
-                        f"Remove-Item -LiteralPath {ps_quote(dup_src_dir)} -Recurse -Force -ErrorAction SilentlyContinue; '[ok]'",
-                        session1=False,
-                        sta=False,
-                        timeout=20,
-                    )
-                except Exception:
-                    pass
-        def _clean_dup_recv():
-            cleanup_dups_ps = (
-                f"Remove-Item -LiteralPath (Join-Path {ps_quote(receive_dir)} {ps_quote(dup_filename)}) -Force -ErrorAction SilentlyContinue; "
-                f"Remove-Item -LiteralPath (Join-Path {ps_quote(receive_dir)} {ps_quote(dup_collision_filename)}) -Force -ErrorAction SilentlyContinue; "
-                "'[ok]'"
-            )
-            try:
-                exec_ps_on_host(peer.target, cleanup_dups_ps, session1=False, sta=False, timeout=20)
-            except Exception:
-                pass
-        _parallel_two(_clean_dup_src, _clean_dup_recv)
-
+    init_file_texts = init_file_dump.get("texts") or []
+    collision_ui_arrow_seen = any(
+        dup_filename in t and dup_collision_filename in t and "→" in t for t in init_file_texts
+    )
     shot_init, shot_peer = _maybe_shots_pair(
         screenshots, initiator, "files-initiator.png", peer, "files-peer.png", run_dir
     )
 
+    if receiver_sid and recv_info.get("ownerSid") != receiver_sid:
+        raise RuntimeError("received file is not owned by the interactive user")
     if dup_peer_check.get("firstSha") != dup_v1_info.get("sha256"):
         raise RuntimeError(f"duplicate-name collision overwrote first file: {dup_peer_check}")
     if dup_peer_check.get("secondSha") != dup_v2_info.get("sha256"):
@@ -2228,6 +2263,7 @@ for ($r = 0; $r -lt 20; $r++) {{
     return {
         "ok": True,
         "clickedSend": clicked_send,
+        **({"receiverOwnsFile": True, "explorerShareExit": src_info["shareExit"]} if receiver_sid else {}),
         "receiveDir": receive_dir,
         "bytes": size_bytes,
         "elapsedSeconds": elapsed,
@@ -2726,6 +2762,30 @@ def run_stream_scenario(
     stream_parsec: bool = False,
     stream_audio: bool = False,
     shot_prefix: str = "stream",
+    service_sas: bool = False,
+) -> dict:
+    with _fixture_cleanup() as cleanup:
+        return _run_stream_scenario(
+            initiator, peer, names, run_dir, screenshots=screenshots, stream_codecs=stream_codecs,
+            stream_fullscreen=stream_fullscreen, stream_parsec=stream_parsec, stream_audio=stream_audio,
+            shot_prefix=shot_prefix, service_sas=service_sas, cleanup=cleanup,
+        )
+
+
+def _run_stream_scenario(
+    initiator: HostBinding,
+    peer: HostBinding,
+    names: dict[str, str],
+    run_dir: Path,
+    *,
+    screenshots: bool,
+    stream_codecs: list[str] | None = None,
+    stream_fullscreen: bool = False,
+    stream_parsec: bool = False,
+    stream_audio: bool = False,
+    shot_prefix: str = "stream",
+    service_sas: bool = False,
+    cleanup,
 ) -> dict:
     init_name = names[initiator.target.name]
     peer_name = names[peer.target.name]
@@ -2746,6 +2806,10 @@ def run_stream_scenario(
         h_dump = ui_dump(initiator.target)
         toggled_master = False
         if any(t == "允许远程串流本机 · 已关闭" for t in h_dump.get("texts") or []):
+            cleanup(
+                _click_fixture_setting, initiator, "桌面串流",
+                "允许远程串流本机 · 已开启", "允许远程串流本机 · 已关闭", restore=True,
+            )
             ui_click(initiator.target, text="允许远程串流本机 · 已关闭")
             toggled_master = True
             _, h_dump = _poll_ui(
@@ -2754,11 +2818,24 @@ def run_stream_scenario(
                 timeout=5.0,
             )
         h_anchor = _find_anchor(h_dump, peer_name)
-        granted = False
         row_btn = _first_button_after(h_dump, h_anchor)
         if row_btn == "开启被控授权":
+            def revoke_stream_grant():
+                ui_click(initiator.target, text="桌面串流")
+                row = _first_button_after(ui_dump(initiator.target), h_anchor)
+                if row == "开启被控授权":
+                    return
+                if row != "立即撤权":
+                    raise RuntimeError(f"missing stream grant control for {peer_name}")
+                ui_click(initiator.target, text=row, after_text=h_anchor, after_exact=bool(h_anchor))
+                restored, _ = _poll_ui(
+                    initiator.target, lambda d: _first_button_after(d, h_anchor) == "开启被控授权",
+                )
+                if not restored:
+                    raise RuntimeError(f"stream grant for {peer_name} was not restored")
+
+            cleanup(revoke_stream_grant)
             ui_click(initiator.target, text="开启被控授权", after_text=h_anchor, after_exact=bool(h_anchor))
-            granted = True
             _poll_ui(
                 initiator.target,
                 lambda d: _first_button_after(d, h_anchor) == "立即撤权",
@@ -2770,13 +2847,13 @@ def run_stream_scenario(
             time.sleep(0.35)
         h_texts = list(h_dump.get("texts") or [])
         orig_host_mute_toggle = toggle_state(h_texts, STREAM_HOST_MUTE_LABEL)
-        return wake, h_anchor, granted, toggled_master, orig_host_mute_toggle
+        return wake, orig_host_mute_toggle
 
     def _prep_stream_viewer():
         ui_click(peer.target, text="桌面串流")
         return ui_dump(peer.target)
 
-    (wake_info, host_anchor, granted_access, toggled_master, orig_host_mute_toggle), v_dump = _parallel_two(
+    (wake_info, orig_host_mute_toggle), v_dump = _parallel_two(
         _prep_stream_host, _prep_stream_viewer
     )
     v_texts = list(v_dump.get("texts") or [])
@@ -2860,8 +2937,8 @@ def run_stream_scenario(
             except RuntimeError:
                 pass
 
-        ui_click(peer.target, text="打开观看窗口", after_text="观看端", after_exact=True)
         viewer_opened = True
+        ui_click(peer.target, text="打开观看窗口", after_text="观看端", after_exact=True)
 
         for idx, codec in enumerate(codecs):
             meta = STREAM_CODEC_META[codec]
@@ -3155,6 +3232,8 @@ def run_stream_scenario(
                 except Exception:
                     pass
 
+        sas_info = _exercise_service_sas(initiator, peer, codecs[-1]) if service_sas else None
+
         # Verify same-peer DesktopInput auto-suspension while viewer is open
         ui_click(peer.target, text="键鼠共享")
         suspended_seen, _ = _poll_ui(
@@ -3300,18 +3379,6 @@ def run_stream_scenario(
                     _set_host_audio_mute(initiator, orig_host_hw_muted, pinned_device_id=pinned_device_id)
                 except Exception:
                     pass
-        if granted_access:
-            try:
-                ui_click(initiator.target, text="桌面串流")
-                ui_click(initiator.target, text="立即撤权", after_text=host_anchor, after_exact=bool(host_anchor))
-            except Exception:
-                pass
-        if toggled_master:
-            try:
-                ui_click(initiator.target, text="桌面串流")
-                ui_click(initiator.target, text="允许远程串流本机 · 已开启")
-            except Exception:
-                pass
 
     if not suspended_seen or not restored_seen:
         raise RuntimeError(
@@ -3333,6 +3400,8 @@ def run_stream_scenario(
         "desktopInputRestored": restored_seen,
         "screenshots": shot_list,
     }
+    if sas_info is not None:
+        result["secureAttention"] = sas_info
     if audio_info is not None:
         result["audio"] = audio_info
     if fullscreen_info is not None:
@@ -3341,6 +3410,884 @@ def run_stream_scenario(
         result["parsec"] = parsec_info
         result["latencyBudgetMs"] = STREAM_PARSEC_LATENCY_BUDGET_MS
     return result
+
+
+
+_SERVICE_CLI_PS = r"""
+$ErrorActionPreference = 'Stop'
+$cli = Join-Path $installDir 'miocube.exe'
+function Invoke-MioCli([string[]]$Arguments, [int]$ExpectedExit = 0) {
+    $old = $ErrorActionPreference
+    $oldExit = $global:LASTEXITCODE
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = @(& $cli @Arguments --service-name 'MioCubeHostService' --json 2>&1 | ForEach-Object { "$_" })
+        $code = $global:LASTEXITCODE
+    } finally {
+        $global:LASTEXITCODE = $oldExit
+        $ErrorActionPreference = $old
+    }
+    if ($code -ne $ExpectedExit) { throw "miocube $($Arguments[0]) exit $code; expected $ExpectedExit" }
+    $line = $raw | Where-Object { $_.StartsWith('{') } | Select-Object -Last 1
+    if (-not $line) { throw "miocube $($Arguments[0]) did not return JSON" }
+    $line | ConvertFrom-Json
+}
+"""
+
+_SERVICE_PROCS_PS = r"""
+$svc = Get-CimInstance Win32_Service -Filter "Name='MioCubeHostService'"
+$exe = Join-Path $installDir 'MioCube-Onboarding.exe'
+function Confirm-MioServiceProcess {
+    if (-not $svc -or $svc.State -ne 'Running' -or $svc.StartName -ne 'LocalSystem' -or
+        -not $svc.ProcessId -or ($expectedServicePid -and $svc.ProcessId -ne $expectedServicePid)) {
+        throw 'expected the running MioCube SCM service under LocalSystem'
+    }
+    $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($svc.ProcessId)"
+    if (-not $process -or $process.SessionId -ne 0 -or $process.ExecutablePath -ne $exe) {
+        throw 'SCM PID is not running the expected installed executable in Session 0'
+    }
+    $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid
+    if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne 'S-1-5-18') {
+        throw 'SCM PID is not owned by LocalSystem'
+    }
+}
+$procs = @(Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" |
+    Where-Object { $_.ExecutablePath -eq $exe -and $_.SessionId -eq 1 })
+$agents = @($procs | Where-Object { $_.CommandLine -match '\s--desktop-agent(\s|$)' })
+$companions = @($procs | Where-Object {
+    $_.CommandLine -and
+    $_.CommandLine -notmatch '\s--(desktop-agent|standalone|share|service|install-service|uninstall-service|data-dir|service-name)([=\s]|$)'
+})
+"""
+
+
+def _service_dir(binding: HostBinding) -> str:
+    return ps_quote(binding.install_dir) if binding.install_dir else "(Join-Path $env:ProgramFiles 'MioCube')"
+
+
+def _service_admin(binding: HostBinding, body: str, *, timeout: int = 45) -> dict:
+    script = (
+        f"$installDir = [IO.Path]::GetFullPath({_service_dir(binding)})\n"
+        f"$expectedServicePid = {int(binding.target.service_pid or 0)}\n"
+        "$ErrorActionPreference = 'Stop'\n" + body
+    )
+    return run_service_powershell_json(binding.target, script, timeout=timeout)
+
+
+def _service_console(binding: HostBinding, body: str, *, timeout: int = 30) -> dict:
+    script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "if ((Get-Process -Id $PID).SessionId -ne 1) { throw 'Expected Console Session 1' }\n"
+        f"$installDir = {_service_dir(binding)}\n" + body
+    )
+    return parse_exec_ps_json(
+        exec_ps_on_host(binding.target, script, session1=True, sta=True, timeout=timeout),
+        binding.target.name,
+    )
+
+
+def _poll_service(check, description: str, *, seconds: float = 15):
+    deadline = time.monotonic() + seconds
+    while True:
+        evidence = check()
+        if evidence:
+            return evidence
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"timed out waiting for {description}")
+        time.sleep(0.2)
+
+
+def _service_status(binding: HostBinding, *, console: bool = False) -> dict:
+    runner = _service_console if console else _service_admin
+    result = runner(binding, _SERVICE_CLI_PS + """
+$result = Invoke-MioCli @('status')
+$result.snapshot | ConvertTo-Json -Compress -Depth 10
+""")
+    if result.get("host_mode") != "windows_service":
+        raise RuntimeError(f"[{binding.target.name}] CLI is not connected to the Windows service")
+    return result
+
+
+def _console_preflight(bindings: list[HostBinding]) -> None:
+    for binding in bindings:
+        _service_admin(binding, _WTS_PROBE_PS + """
+if ([MioE2eWts]::WTSGetActiveConsoleSessionId() -ne 1) { throw 'Session 1 is not the active Console' }
+if (Get-Process LogonUI -ErrorAction SilentlyContinue | Where-Object SessionId -eq 1) {
+    throw 'Console Session 1 must be unlocked'
+}
+@{ session = 1 } | ConvertTo-Json -Compress
+""")
+
+
+def _service_layout(bindings: list[HostBinding]) -> tuple[list[HostBinding], dict[str, str]]:
+    _console_preflight(bindings)
+    inventory = []
+    network_id = None
+    for binding in bindings:
+        info = _service_admin(binding, _SERVICE_PROCS_PS + """
+Confirm-MioServiceProcess
+@{ computer = $env:COMPUTERNAME; installDir = $installDir; servicePid = $svc.ProcessId } |
+    ConvertTo-Json -Compress
+""")
+        status = _service_status(binding)
+        if status["stage"] != "running" or not status.get("network_id"):
+            raise RuntimeError(f"[{binding.target.name}] use an onboarded service fixture (stage={status['stage']})")
+        if network_id is not None and status["network_id"] != network_id:
+            raise RuntimeError("live service scenarios require an already joined pair on the same network")
+        network_id = status["network_id"]
+        inventory.append((binding, info, status))
+
+    active = []
+    names = {}
+    for binding, info, status in inventory:
+        target = replace(binding.target, service_pid=int(info["servicePid"]), companion_pid=None)
+        current = HostBinding(target, None, info["installDir"])
+        _service_admin(current, _SERVICE_PROCS_PS + """
+Confirm-MioServiceProcess
+if ($companions.Count -gt 1) { throw 'expected at most one installed Session 1 companion' }
+if ($companions.Count -eq 0) {
+""" + build_session1_launch_ps("$exe", "", "$installDir", session_id=1) + """
+}
+@{ checked = $true } | ConvertTo-Json -Compress
+""")
+
+        def companion_pid():
+            result = _service_admin(current, _SERVICE_PROCS_PS + """
+Confirm-MioServiceProcess
+if ($companions.Count -gt 1) { throw 'multiple installed Session 1 companions' }
+@{ companionPid = $companions.ProcessId } | ConvertTo-Json -Compress
+""")
+            return result.get("companionPid")
+
+        pid = _poll_service(companion_pid, "the installed Session 1 companion")
+        current = replace(current, target=replace(target, companion_pid=int(pid)))
+        _service_console(current, """
+$clock = [Diagnostics.Stopwatch]::StartNew()
+do {
+    $proc = Get-Process -Id $MioCubeCompanionPid
+    if ($proc.SessionId -ne 1) { throw 'companion is not in Session 1' }
+    if ($proc.MainWindowHandle -ne 0) { break }
+    Start-Sleep -Milliseconds 100
+} while ($clock.Elapsed.TotalSeconds -lt 12)
+if ($proc.MainWindowHandle -eq 0) { throw 'open the validated MioCube companion on Console Session 1' }
+@{ ready = $true } | ConvertTo-Json -Compress
+""")
+        active.append(current)
+        names[binding.target.name] = status.get("alias") or info["computer"]
+    return active, names
+
+
+def _cold_install(args, bindings, run_dir, evidence):
+    source = args.service_bundle or resolve_binary(args.mode, None).parent
+    for name in ("MioCube-Onboarding.exe", "miocube.exe"):
+        if not (source / name).is_file():
+            raise FileNotFoundError(f"provide a prebuilt service bundle containing {source / name}")
+    media = source / "media-runtime"
+    if not media.is_dir():
+        media = DEFAULT_RUNTIME_DIR
+    with ExitStack() as stage:
+        # Deploy the existing binaries and media with the service helper's rollback and integrity check.
+        bundle = Path(stage.enter_context(tempfile.TemporaryDirectory(dir=run_dir, prefix="service-bundle-")))
+        for name in ("MioCube-Onboarding.exe", "miocube.exe"):
+            (bundle / name).symlink_to((source / name).resolve())
+        (bundle / "media-runtime").mkdir()
+        for name in REQUIRED_MEDIA_DLLS:
+            path = media / name
+            if not path.is_file():
+                raise FileNotFoundError(f"stage the prebuilt Windows media runtime: missing {path}")
+            (bundle / "media-runtime" / name).symlink_to(path.resolve())
+        for binding in bindings:
+            preflight_cold_service_host(binding.target, binding.install_dir)
+
+        cold_run = uuid.uuid4().hex
+        deployed = []
+        with _fixture_cleanup(on_error_only=True) as cleanup:
+            for binding in bindings:
+                host = evidence.setdefault(binding.target.name, {})
+                cleanup(finish_cold_service_host, binding.target, binding.install_dir, cold_run, rollback=True)
+                host["deploy"] = deploy_service_host(binding.target, bundle, binding.install_dir, cold_run=cold_run)
+                installed = replace(binding, install_dir=host["deploy"]["installDir"])
+                deployed.append(installed)
+                if host["deploy"]["verification"]["status"]["snapshot"]["stage"] != "unconfigured":
+                    raise RuntimeError("a blank service fixture did not report an unconfigured status")
+                _service_admin(installed, _SERVICE_CLI_PS + """
+Invoke-MioCli @('init', '--alias', $env:COMPUTERNAME) | Out-Null
+@{ created = $true } | ConvertTo-Json -Compress
+""")
+                host["initialized"] = True
+
+                before = _service_status(installed)
+                host["machineState"] = _service_admin(installed, _SERVICE_PROCS_PS + _SERVICE_DPAPI_PS)
+
+                def reopened():
+                    current = _service_status(installed)
+                    return current if current.get("node_id") else None
+
+                after = _poll_service(reopened, "service to reopen its protected node")
+                if before.get("node_id") != after["node_id"]:
+                    raise RuntimeError("service restart did not reopen the same protected node")
+                host["status"] = after
+
+        # Commit only once both hosts pass; try both journal removals independently.
+        with _fixture_cleanup() as cleanup:
+            for binding in deployed:
+                cleanup(finish_cold_service_host, binding.target, binding.install_dir, cold_run, rollback=False)
+
+
+_SERVICE_DPAPI_PS = r"""
+Confirm-MioServiceProcess
+$state = Join-Path $env:ProgramData 'MioCube'
+$node = Join-Path $state 'node'
+if (-not (Test-Path -LiteralPath $node -PathType Container)) { $node = $state }
+$system = 'S-1-5-18'
+$admins = 'S-1-5-32-544'
+function Confirm-PrivateState($path) {
+    $acl = Get-Acl -LiteralPath $path
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    $aces = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if (-not $acl.AreAccessRulesProtected -or $owner -notin @($system, $admins) -or $aces.Count -ne 2) {
+        throw "unexpected owner or DACL on $path"
+    }
+    foreach ($sid in @($system, $admins)) {
+        $ace = @($aces | Where-Object { $_.IdentityReference.Value -eq $sid -and
+            -not $_.IsInherited -and $_.AccessControlType -eq 'Allow' -and $_.FileSystemRights -eq 'FullControl' })
+        if ($ace.Count -ne 1) { throw "unexpected access for $sid on $path" }
+    }
+    $owner
+}
+$owner = Confirm-PrivateState $state
+$null = Confirm-PrivateState $node
+$labels = [ordered]@{'node.key'='node-key'; 'admission.secret'='admission-secret'; 'genesis.credential'='genesis-credential'}
+$sealed = @()
+foreach ($item in $labels.GetEnumerator()) {
+    $path = Join-Path $node $item.Key
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+    $null = Confirm-PrivateState $path
+    $data = [IO.File]::ReadAllBytes($path)
+    $label = 'MioCube/DPAPI/v1/' + $item.Value
+    $offset = 6 + $label.Length
+    if ($data.Length -lt ($offset + 20) -or [Text.Encoding]::ASCII.GetString($data, 0, 4) -ne 'MCDP' -or
+        $data[4] -ne 1 -or $data[5] -ne $label.Length -or
+        [Text.Encoding]::ASCII.GetString($data, 6, $label.Length) -ne $label -or
+        [BitConverter]::ToString($data, $offset, 20) -ne '01-00-00-00-D0-8C-9D-DF-01-15-D1-11-8C-7A-00-C0-4F-C2-97-EB') {
+        throw "invalid machine DPAPI envelope: $($item.Key)"
+    }
+    $sealed += $item.Key
+}
+if ($sealed -notcontains 'node.key') { throw 'no DPAPI-protected node key found' }
+Restart-Service -Name 'MioCubeHostService'
+(Get-Service -Name 'MioCubeHostService').WaitForStatus('Running', [TimeSpan]::FromSeconds(25))
+@{ session = 0; account = $svc.StartName; ownerSid = $owner; protectedDacl = $true
+   dpapiEnvelopeFiles = $sealed; restarted = $true } | ConvertTo-Json -Compress
+"""
+
+
+def _agent_snapshot(binding: HostBinding) -> dict:
+    return _service_admin(binding, _SERVICE_PROCS_PS + """
+Confirm-MioServiceProcess
+$agent = if ($agents.Count -eq 1) { $agents[0] } else { $null }
+$sid = if ($agent) { (Invoke-CimMethod -InputObject $agent -MethodName GetOwnerSid).Sid } else { $null }
+@{ servicePid = $svc.ProcessId; agentPid = $agent.ProcessId; agentSession = $agent.SessionId
+   agentSid = $sid } | ConvertTo-Json -Compress
+""")
+
+
+def _exercise_service_sas(host: HostBinding, viewer: HostBinding, codec: str) -> dict:
+    def secure_desktop():
+        return _service_admin(host, """
+@{ active = [bool](Get-Process LogonUI -ErrorAction SilentlyContinue |
+                    Where-Object SessionId -eq 1) } | ConvertTo-Json -Compress
+""")["active"]
+
+    def dismiss():
+        if not secure_desktop():
+            return
+        with _fixture_cleanup() as cleanup:
+            cleanup(_poll_service, lambda: not secure_desktop(), "secure desktop dismissal by viewer input", seconds=8)
+            _service_console(viewer, build_ui_helpers_ps() + """
+$window = Get-MioCubeMainWindow '桌面串流'
+[MioWin32Ui]::SetForegroundWindow($window.Hwnd) | Out-Null
+if ([MioWin32Ui]::GetForegroundWindow() -ne $window.Hwnd) { throw 'viewer did not take focus' }
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+@{ sentEscape = $true } | ConvertTo-Json -Compress
+""")
+
+    if secure_desktop():
+        raise RuntimeError("secure desktop already active before the SAS probe")
+    before = _wait_stream_alive(viewer, codec)
+    with _fixture_cleanup() as cleanup:
+        cleanup(dismiss)
+        ui_click(viewer.target, text="发送 Ctrl+Alt+Del")
+        replied, _ = _poll_ui(viewer.target, lambda d: "已发送 Ctrl+Alt+Del" in d.get("texts", []), timeout=5)
+        if not replied:
+            raise RuntimeError("the service did not acknowledge the viewer's SAS request")
+        _poll_service(secure_desktop, "SAS secure desktop", seconds=8)
+        during = _secure_desktop_presentations(viewer, codec, secure_desktop, before)
+    return {
+        "acknowledged": True,
+        "mediaOnSecureDesktop": during["samples"][-1],
+        "secureDesktopPresentations": during,
+        "escapeResumedMedia": _wait_stream_alive(viewer, codec),
+    }
+
+
+def _secure_desktop_presentations(viewer, codec, secure_desktop, before) -> dict:
+    # Viewer FPS counts GPU presentations in the trailing one second. Wait out
+    # every pre-SAS frame, then count two disjoint windows and reject cached UI.
+    interval = 1.1
+    sample_after = time.monotonic() + interval
+    samples = []
+    fps = []
+
+    def counters(media):
+        return media["fps"], media["kbps"], media["latencyMs"]
+
+    baseline = parse_stream_media_line(before)
+    seen = {counters(baseline)} if baseline else set()
+
+    def advance():
+        nonlocal sample_after
+        if not secure_desktop():
+            raise RuntimeError("secure desktop dismissed before the media check completed")
+        if time.monotonic() < sample_after:
+            return None
+        dump = ui_dump(viewer.target)
+        for line in dump.get("texts", []):
+            if not matches_stream_codec(line, codec):
+                continue
+            media = parse_stream_media_line(line)
+            if media and media["fps"] > 0 and counters(media) not in seen and secure_desktop():
+                seen.add(counters(media))
+                samples.append(line)
+                fps.append(int(media["fps"]))
+                sample_after = time.monotonic() + interval
+                if len(samples) == 2:
+                    return {"samples": samples, "presentedFramesAtLeast": sum(fps)}
+                break
+        return None
+
+    return _poll_service(advance, "advancing viewer presentations on the SAS secure desktop", seconds=8)
+
+
+def _desktop_agent(args, bindings, run_dir, evidence):
+    active, names = _service_layout(bindings)
+    for binding in active:
+        def system_agent():
+            info = _agent_snapshot(binding)
+            return info if info["agentSession"] == 1 and info["agentSid"] == "S-1-5-18" else None
+
+        before = _poll_service(system_agent, "SYSTEM desktop agent in Console Session 1")
+        _service_admin(binding, _SERVICE_PROCS_PS + f"""
+Confirm-MioServiceProcess
+$owned = @($agents | Where-Object ProcessId -eq {int(before['agentPid'])})
+if ($owned.Count -ne 1) {{ throw 'agent changed before the supervision check' }}
+Stop-Process -Id $owned[0].ProcessId -Force
+@{{ stopped = $true }} | ConvertTo-Json -Compress
+""")
+        def supervised():
+            info = system_agent()
+            if info and info["agentPid"] != before["agentPid"] and info["servicePid"] == before["servicePid"]:
+                return info
+            return None
+
+        after = _poll_service(supervised, "replacement agent under the original service", seconds=30)
+        evidence[binding.target.name] = {"originalAgent": before, "replacementAgent": after}
+    evidence["stream"] = run_stream_scenario(
+        *active, names, run_dir, screenshots=args.screenshots, service_sas=True,
+    )
+
+
+def _service_clipboard_and_drag(args, bindings, run_dir, evidence):
+    active, names = _service_layout(bindings)
+    evidence["clipboard"] = run_clipboard_scenario(
+        *active, names, run_dir, file_mb=args.file_mb, screenshots=args.screenshots,
+    )
+    evidence["drag"] = _exercise_service_drag(*active, names)
+    evidence["serviceLogs"] = {}
+    for binding in active:
+        evidence["serviceLogs"][binding.target.name] = _service_admin(binding, _SERVICE_PROCS_PS + r"""
+Confirm-MioServiceProcess
+$logs = Join-Path $env:ProgramData 'MioCube\logs'
+$runtime = Join-Path $logs ('service-runtime-' + $svc.ProcessId + '.log')
+if (-not (Select-String -LiteralPath $runtime -SimpleMatch 'SERVICE_RUNNING' -Quiet)) {
+    throw 'current Session 0 startup log is missing'
+}
+$files = @(Get-Item -LiteralPath $runtime) +
+    @(Get-ChildItem -LiteralPath $logs -Filter "link-*-$($svc.ProcessId).log" -File)
+$ole = '(?i)OLE.{0,80}(fail|error|unsupported|unavailable)|(?:fail|error).{0,80}(?:OLE|RegisterDragDrop)|local.{0,15}OLE|OLE.{0,40}fallback|CLIPBRD_E_|0x800401d0'
+$hits = @($files | Select-String -Pattern $ole)
+@{ pid = $svc.ProcessId; files = @($files.Name); oleErrorOrFallbackCount = $hits.Count } | ConvertTo-Json -Compress
+""")
+        if evidence["serviceLogs"][binding.target.name]["oleErrorOrFallbackCount"] != 0:
+            raise RuntimeError(f"[{binding.target.name}] Session 0 log contains OLE errors or local fallback")
+
+
+def _exercise_service_drag(source: HostBinding, receiver: HostBinding, names: dict) -> dict:
+    with _fixture_cleanup() as cleanup:
+        return _run_service_drag(source, receiver, names, cleanup)
+
+
+def _run_service_drag(source, receiver, names, cleanup):
+    tag = "miocube-e2e-drag-" + uuid.uuid4().hex[:12]
+    name = tag + ".txt"
+    for binding, other in ((source, receiver), (receiver, source)):
+        _, dump = _enable_fixture_setting(binding, "键鼠共享", "开启键鼠共享", "关闭键鼠共享", cleanup)
+        other_name = names[other.target.name]
+        allow = f"允许 {other_name} 控制此设备"
+        deny = f"禁止 {other_name} 控制此设备"
+        if not any(label in dump.get("texts", []) for label in (allow, deny)):
+            _, dump = _poll_ui(binding.target, lambda d: any(label in d.get("texts", []) for label in (allow, deny)))
+        if allow in dump.get("texts", []):
+            cleanup(_click_fixture_setting, binding, "键鼠共享", deny, allow, restore=True)
+            _click_fixture_setting(binding, "键鼠共享", allow, deny)
+        elif deny not in dump.get("texts", []):
+            raise RuntimeError(f"[{binding.target.name}] missing DesktopInput policy for {other_name}")
+
+    # Two owned Explorer folders, one file, one real button-down/edge/remote-drop path.
+    prepare = build_ui_helpers_ps() + r"""
+Add-Type -AssemblyName System.Windows.Forms
+if ([Windows.Forms.Screen]::AllScreens.Length -ne 1) { throw 'drag fixture requires one monitor per host' }
+$root = Join-Path $env:LOCALAPPDATA ('Temp\' + TAG)
+$null = New-Item -ItemType Directory -Path $root
+if (SOURCE) { [IO.File]::WriteAllText((Join-Path $root NAME), TAG) }
+Start-Process explorer.exe -ArgumentList ('/n,"' + $root + '"')
+$shell = New-Object -ComObject Shell.Application
+$deadline = [Diagnostics.Stopwatch]::StartNew()
+do {
+    $win = @($shell.Windows() | Where-Object { $_.Document.Folder.Self.Path -eq $root }) |
+        Select-Object -First 1
+    if ($win) { break }
+    Start-Sleep -Milliseconds 100
+} while ($deadline.Elapsed.TotalSeconds -lt 8)
+if (-not $win) { throw 'Explorer fixture folder did not open' }
+$handle = [IntPtr][long]$win.HWND
+[MioWin32Ui]::ShowWindow($handle, 3) | Out-Null
+[MioWin32Ui]::SetForegroundWindow($handle) | Out-Null
+@{ hwnd = $handle.ToInt64(); width = [Windows.Forms.Screen]::PrimaryScreen.Bounds.Width } | ConvertTo-Json -Compress
+"""
+    cleanup(_cleanup_drag_fixture, receiver, tag)
+    cleanup(_cleanup_drag_fixture, source, tag)
+    dest = _service_console(receiver, prepare.replace("SOURCE", "$false").replace("NAME", ps_quote(name)).replace("TAG", ps_quote(tag)))
+    src = _service_console(source, prepare.replace("SOURCE", "$true").replace("NAME", ps_quote(name)).replace("TAG", ps_quote(tag)))
+    _service_console(source, build_ui_helpers_ps() + rf"""
+$handle = [IntPtr]{int(src['hwnd'])}
+$window = [Windows.Automation.AutomationElement]::FromHandle($handle)
+$nameProp = [Windows.Automation.AutomationElement]::NameProperty
+$cond = [Windows.Automation.OrCondition]::new(
+    [Windows.Automation.PropertyCondition]::new($nameProp, {ps_quote(name)}),
+    [Windows.Automation.PropertyCondition]::new($nameProp, {ps_quote(tag)})
+)
+$file = $window.FindFirst([Windows.Automation.TreeScope]::Descendants, $cond)
+if (-not $file) {{ throw 'fixture Explorer file is not visible' }}
+$point = $file.GetClickablePoint()
+[MioWin32Ui]::SetForegroundWindow($handle) | Out-Null
+if ([MioWin32Ui]::GetForegroundWindow() -ne $handle) {{ throw 'Explorer did not take focus' }}
+[MioWin32Ui]::SetCursorPos([int]$point.X, [int]$point.Y) | Out-Null
+try {{
+    [MioWin32Ui]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    $bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $y = [int]($bounds.Height * 0.55)
+    $right = $bounds.Right - 2
+    for ($i = 1; $i -le 18; $i++) {{
+    $x = [int]($point.X + ($right - $point.X) * $i / 18)
+    $row = [int]($point.Y + ($y - $point.Y) * $i / 18)
+    [MioWin32Ui]::SetCursorPos($x, $row) | Out-Null
+    Start-Sleep -Milliseconds 35
+    }}
+    # Relative movement crosses the arranged right/left edge, then moves
+    # inside the maximized destination's file pane before releasing.
+    for ($i = 0; $i -lt 28; $i++) {{
+    [MioWin32Ui]::mouse_event(1, {max(16, int(dest['width']) // 65)}, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 60
+    }}
+}} finally {{ [MioWin32Ui]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero) }}
+@{{ dragged = $true }} | ConvertTo-Json -Compress
+""")
+    return _poll_service(lambda: _service_console(receiver, rf"""
+$path = Join-Path (Join-Path $env:LOCALAPPDATA ('Temp\' + {ps_quote(tag)})) {ps_quote(name)}
+$match = (Test-Path -LiteralPath $path) -and ([IO.File]::ReadAllText($path) -eq {ps_quote(tag)})
+@{{ exactDropBytes = [bool]$match }} | ConvertTo-Json -Compress
+""")["exactDropBytes"] and {"direction": "initiator-right-to-peer", "exactDropBytes": True},
+        "the drag payload at the peer Explorer drop location", seconds=25)
+
+
+def _cleanup_drag_fixture(binding, tag):
+    _service_console(binding, rf"""
+$root = {_temp_fixture(tag)}
+try {{
+    $shell = New-Object -ComObject Shell.Application
+    foreach ($win in @($shell.Windows())) {{ if ($win.Document.Folder.Self.Path -eq $root) {{ $win.Quit() }} }}
+}} finally {{
+    if (Test-Path -LiteralPath $root) {{ Remove-Item -LiteralPath $root -Recurse -Force }}
+}}
+@{{ cleaned = $true }} | ConvertTo-Json -Compress
+""")
+
+
+_CONN4_DETACHED_PS = r"""
+# A real Conn #1 client (kernel-authenticated PID/Session ID), deliberately
+# without the file-data sibling lease, asks to enable file reception.
+$access = [IO.Pipes.PipeAccessRights]0x12019b
+$pipe = [IO.Pipes.NamedPipeClientStream]::new('.', 'MioCube.User.MioCubeHostService', $access,
+    [IO.Pipes.PipeOptions]::None, [Security.Principal.TokenImpersonationLevel]::Identification,
+    [System.IO.HandleInheritability]::None)
+function Write-Mcip($frame) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($frame | ConvertTo-Json -Compress -Depth 8))
+    $writer.Write([byte[]](77,67,73,80,1,0,1,0))
+    $writer.Write([uint32]$bytes.Length)
+    $writer.Write($bytes)
+    $writer.Flush()
+}
+function Read-Mcip {
+    $header = $reader.ReadBytes(8)
+    if ([BitConverter]::ToString($header) -ne '4D-43-49-50-01-00-01-00') { throw 'invalid MCIP header' }
+    $len = $reader.ReadUInt32()
+    if ($len -lt 2 -or $len -gt 262144) { throw 'invalid MCIP length' }
+    [Text.Encoding]::UTF8.GetString($reader.ReadBytes([int]$len)) | ConvertFrom-Json
+}
+try {
+    $pipe.Connect(3000)
+    $writer = [IO.BinaryWriter]::new($pipe)
+    $reader = [IO.BinaryReader]::new($pipe)
+    Write-Mcip @{ type='hello'; role='user_companion'; pid=$PID; session_id=1; protocol_version=1 }
+    $welcome = Read-Mcip
+    if ($welcome.type -eq 'shutdown' -and $welcome.reason -like 'another MioCube companion UI is already attached*') {
+        @{ code = 'companion_detaching' } | ConvertTo-Json -Compress
+        return
+    }
+    if ($welcome.type -ne 'welcome' -or $welcome.active_console_session -ne 1) {
+        throw "expected a real Session 1 control connection, got $($welcome.type)"
+    }
+    Write-Mcip @{ request_id=1; request=@{ op='set_files_enabled'; enabled=$true } }
+    $response = Read-Mcip
+    if ($response.kind -ne 'response' -or $response.request_id -ne 1 -or
+        $response.result.code -ne 'NO_INTERACTIVE_COMPANION') { throw 'missing explicit Conn #4 denial' }
+    @{ code = $response.result.code; servicePid = $welcome.service_pid } | ConvertTo-Json -Compress
+} finally { $pipe.Dispose() }
+"""
+
+
+def _service_files(args, bindings, run_dir, evidence):
+    active, names = _service_layout(bindings)
+    sender, receiver = active
+    identity = _service_console(receiver, """
+@{ sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } | ConvertTo-Json -Compress
+""")
+    evidence["transfer"] = run_files_scenario(
+        sender, receiver, names, run_dir, file_mb=args.file_mb, screenshots=args.screenshots,
+        receiver_sid=identity["sid"],
+    )
+    def restore_companion():
+        restored, _ = _service_layout([receiver])
+        ui_click(restored[0].target, text="分享文件")
+
+    with _fixture_cleanup() as cleanup:
+        cleanup(restore_companion)
+        stopped = _service_admin(receiver, _SERVICE_PROCS_PS + f"""
+Confirm-MioServiceProcess
+$owned = @($companions | Where-Object ProcessId -eq {int(receiver.target.companion_pid)})
+if ($owned.Count -ne 1) {{ throw 'validated Session 1 companion is no longer running' }}
+$companion = Get-Process -Id $owned[0].ProcessId
+$companion.Kill()
+if (-not $companion.WaitForExit(3000)) {{ throw 'companion did not exit' }}
+@{{ companionPid = $companion.Id; servicePid = $svc.ProcessId }} | ConvertTo-Json -Compress
+""")
+
+        def detached():
+            result = _service_console(receiver, _CONN4_DETACHED_PS, timeout=10)
+            return result if result["code"] == "NO_INTERACTIVE_COMPANION" else None
+
+        denied = _poll_service(detached, "service to release the terminated companion lease", seconds=5)
+        if denied["servicePid"] != stopped["servicePid"]:
+            raise RuntimeError("service changed while the companion was stopped")
+        evidence["detached"] = denied
+    evidence["companionRestored"] = True
+
+
+
+_CLI_DENIAL_PS = r"""
+$snapshot = (Invoke-MioCli @('status')).snapshot
+if ($snapshot.host_mode -ne 'windows_service' -or $snapshot.access_tier -ne 'read_only') {
+    throw 'expected successful read-only status on the service CLI pipe'
+}
+$null = Invoke-MioCli @('peers')
+# "0" is not an allocated forward handle. Authorization must reject it before
+# lookup; even a regression to Operator must not remove a real forward.
+$operatorDenial = (Invoke-MioCli @('forward', 'rm', '0') 4).code
+$adminDenial = (Invoke-MioCli @('set', '--clear-operator') 4).code
+if ($operatorDenial -ne 'permission_denied' -or $adminDenial -ne 'permission_denied') {
+    throw 'mutation failed without the permission_denied code'
+}
+@{ tier = $snapshot.access_tier; denial = $operatorDenial; adminDenial = $adminDenial } | ConvertTo-Json -Compress
+"""
+
+
+def _cli_json(binding: HostBinding, *arguments: str, console: bool = False, timeout: int = 45) -> dict:
+    runner = _service_console if console else _service_admin
+    argv = ", ".join(map(ps_quote, arguments))
+    return runner(binding, _SERVICE_CLI_PS +
+                  f"Invoke-MioCli @({argv}) | ConvertTo-Json -Compress -Depth 20", timeout=timeout)
+
+
+def _set_service_operator(binding: HostBinding, sid: str | None):
+    if sid:
+        _cli_json(binding, "set", "--operator", sid)
+    else:
+        _cli_json(binding, "set", "--clear-operator")
+
+
+_WTS_PROBE_PS = r"""
+if (-not ('MioE2eWts' -as [type])) {
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class MioE2eWts {
+    [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("wtsapi32.dll", SetLastError=true)]
+    static extern bool WTSQuerySessionInformation(IntPtr server, int session, int info, out IntPtr data, out int bytes);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr data);
+    public static bool IsRdp(int session) {
+        IntPtr data; int bytes;
+        if (!WTSQuerySessionInformation(IntPtr.Zero, session, 16, out data, out bytes)) return false;
+        try { return bytes >= 2 && Marshal.ReadInt16(data) == 2; }
+        finally { WTSFreeMemory(data); }
+    }
+}
+'@
+}
+"""
+
+
+def _service_rdp_denial(binding: HostBinding) -> dict:
+    # Select a real logged-on RDP user. The task runs with that user's existing
+    # interactive token in that session; handing it a console token would make
+    # this test say nothing about the RDP boundary.
+    rdp = _service_admin(binding, _WTS_PROBE_PS + r"""
+$session = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" |
+    Where-Object { $_.SessionId -ne 1 -and [MioE2eWts]::IsRdp($_.SessionId) } | Select-Object -First 1
+if (-not $session) { throw 'log on a non-elevated RDP fixture user on the initiator before cli-localapi' }
+$owner = Invoke-CimMethod -InputObject $session -MethodName GetOwner
+$sid = (Invoke-CimMethod -InputObject $session -MethodName GetOwnerSid).Sid
+@{ id = $session.SessionId; account = "$($owner.Domain)\$($owner.User)"; sid = $sid } | ConvertTo-Json -Compress
+""")
+    _set_service_operator(binding, rdp["sid"])
+    child = (
+        f"$installDir = {_service_dir(binding)}\n" + _WTS_PROBE_PS +
+        f"""
+$session = (Get-Process -Id $PID).SessionId
+if ($session -ne {int(rdp['id'])} -or -not [MioE2eWts]::IsRdp($session) -or
+    [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne {ps_quote(rdp['sid'])}) {{
+    throw 'CLI not running with the selected RDP token'
+}}
+""" + _SERVICE_CLI_PS + _CLI_DENIAL_PS
+    )
+    return _service_admin(binding, rf"""
+$root = Join-Path $env:ProgramData ('MioCube-E2E-RDP-' + [guid]::NewGuid().ToString('N'))
+$script = Join-Path $root 'probe.ps1'
+$out = Join-Path $root 'out.json'
+$taskName = Split-Path -Leaf $root
+$scheduler = New-Object -ComObject Schedule.Service
+$scheduler.Connect()
+$folder = $scheduler.GetFolder('\')
+$task = $null
+$null = New-Item -ItemType Directory -Path $root
+try {{
+    & icacls.exe $root /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' {ps_quote('*' + rdp['sid'] + ':(OI)(CI)M')} | Out-Null
+    if ($LASTEXITCODE -ne 0) {{ throw 'could not grant the RDP user access to its probe directory' }}
+    $body = {ps_quote(child)}
+    $wrapped = "try {{ & {{`n$body`n}} | Set-Content -LiteralPath (Join-Path `$PSScriptRoot 'out.json') -Encoding UTF8 }} catch {{ exit 1 }}"
+    [IO.File]::WriteAllText($script, $wrapped, [Text.UTF8Encoding]::new($true))
+    $def = $scheduler.NewTask(0)
+    $def.Principal.UserId = {ps_quote(rdp['account'])}
+    $def.Principal.LogonType = 3
+    $def.Principal.RunLevel = 0
+    $def.Settings.DisallowStartIfOnBatteries = $false
+    $def.Settings.StopIfGoingOnBatteries = $false
+    $def.Settings.ExecutionTimeLimit = 'PT30S'
+    $action = $def.Actions.Create(0)
+    $action.Path = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $action.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $script + '"'
+    $task = $folder.RegisterTaskDefinition($taskName, $def, 2, $null, $null, 3, $null)
+    $null = $task.RunEx($null, 4, {int(rdp['id'])}, $null)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {{
+        Start-Sleep -Milliseconds 100
+        if ((Test-Path -LiteralPath $out) -and $task.State -ne 4) {{ break }}
+    }} while ($clock.Elapsed.TotalSeconds -lt 20)
+    if (-not (Test-Path -LiteralPath $out)) {{ throw 'RDP token did not complete the CLI probe' }}
+    $result = Get-Content -LiteralPath $out -Raw | ConvertFrom-Json
+    if ($result.denial -ne 'permission_denied' -or $result.adminDenial -ne 'permission_denied') {{
+        throw 'missing RDP mutation rejection'
+    }}
+    @{{ sessionId = {int(rdp['id'])}; tier = $result.tier
+       denial = $result.denial; adminDenial = $result.adminDenial }} | ConvertTo-Json -Compress
+}} finally {{
+    try {{
+        if ($task) {{
+            if ($task.State -eq 4) {{ $task.Stop(0) }}
+            $folder.DeleteTask($taskName, 0)
+        }}
+    }} finally {{ Remove-Item -LiteralPath $root -Recurse -Force }}
+}}
+""", timeout=35)
+
+
+_TCP_PORT_PS = """
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$listener.Start()
+try { @{ port = $listener.LocalEndpoint.Port } | ConvertTo-Json -Compress }
+finally { $listener.Stop() }
+"""
+
+
+def _cli_foreground_forward(binding: HostBinding, provider: HostBinding, peer: str, source_id: str) -> dict:
+    # A disposable allowlisted target is enough for the bind/RAII contract.
+    # This probe makes no assertion about forwarding payload throughput.
+    target = f"127.0.0.1:{_service_admin(provider, _TCP_PORT_PS)['port']}"
+    local = f"127.0.0.1:{_service_console(binding, _TCP_PORT_PS)['port']}"
+    acl = _cli_json(provider, "acl", "show")
+    rule = next((entry for entry in acl["services"] if entry["service"] == "tcp_forward"), None)
+    if rule is None:
+        raise RuntimeError("CLI ACL inventory did not include tcp_forward")
+    if rule["peer_rules"].get(source_id) is not True:
+        raise RuntimeError("grant the initiator tcp_forward on the peer fixture before cli-localapi")
+
+    def listed():
+        return any(entry["target"] == target for entry in _cli_json(provider, "serve", "list")["entries"])
+
+    if listed():
+        raise RuntimeError(f"fixture target {target} already has a serve ACL")
+
+    def remove_owned_target():
+        if listed():
+            _cli_json(provider, "serve", "remove", target)
+
+    with _fixture_cleanup() as cleanup:
+        cleanup(remove_owned_target)
+        _cli_json(provider, "serve", "add", target, "--allow", source_id)
+        return _service_console(binding, _SERVICE_CLI_PS + rf"""
+function Test-ForwardListed {{
+    [bool](@((Invoke-MioCli @('forward', 'ls')).entries |
+        Where-Object {{ $_.bind_addr -eq {ps_quote(local)} -and $_.target -eq {ps_quote(target)} }}).Count)
+}}
+if (Test-ForwardListed) {{ throw 'fixture port was already registered' }}
+$proc = Start-Process -FilePath $cli -ArgumentList @('forward', {ps_quote(peer)},
+    {ps_quote(local)}, {ps_quote(target)}) -PassThru -WindowStyle Hidden
+try {{
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-ForwardListed)) {{
+        if ($proc.HasExited -or $timer.Elapsed.TotalSeconds -gt 12) {{ throw 'foreground forward never listened' }}
+        Start-Sleep -Milliseconds 100
+    }}
+    $port = [int]({ps_quote(local)}.Split(':')[-1])
+    $probe = [Net.Sockets.TcpClient]::new()
+    try {{ $probe.Connect([Net.IPAddress]::Loopback, $port) }} finally {{ $probe.Dispose() }}
+}} finally {{
+    if (-not $proc.HasExited) {{ $proc.Kill() }}
+    if (-not $proc.WaitForExit(3000)) {{ throw 'foreground client did not exit' }}
+}}
+$timer.Restart()
+while (Test-ForwardListed) {{
+    if ($timer.Elapsed.TotalSeconds -gt 5) {{ throw 'forward survived the pipe owner exit' }}
+    Start-Sleep -Milliseconds 100
+}}
+$available = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $port)
+try {{ $available.Start() }} finally {{ $available.Stop() }}
+@{{ bound = $true; exitRemovedForward = $true; localPortRebound = $true }} | ConvertTo-Json -Compress
+""", timeout=30)
+
+
+def _service_cli(args, bindings, run_dir, evidence):
+    initiator, peer = bindings
+    _console_preflight(bindings)
+    admin = _service_status(initiator)
+    remote = _service_status(peer)
+    if admin["access_tier"] != "admin" or remote["access_tier"] != "admin":
+        raise RuntimeError("elevated Windows operations tokens are required for the admin and fixture probes")
+    if admin["stage"] != "running" or remote["stage"] != "running" or admin["network_id"] != remote["network_id"]:
+        raise RuntimeError("CLI acceptance requires two running nodes on the same service fixture network")
+    original_operator = admin["operator"]
+    console = _service_console(initiator, """
+@{ sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value } | ConvertTo-Json -Compress
+""")
+    with _fixture_cleanup() as cleanup:
+        cleanup(_set_service_operator, initiator, original_operator)
+        _set_service_operator(initiator, None)
+        evidence["nonOperator"] = _service_console(initiator, _SERVICE_CLI_PS + _CLI_DENIAL_PS)
+        rdp_error = None
+        try:
+            evidence["rdp"] = _service_rdp_denial(initiator)
+        except Exception as error:
+            rdp_error = error
+            evidence["rdp"] = {"ok": False, "error": str(error)}
+        _set_service_operator(initiator, console["sid"])
+        status = _service_status(initiator, console=True)
+        if status["access_tier"] != "operator" or status["node_id"] != admin["node_id"]:
+            raise RuntimeError("Console Session 1 CLI did not receive the operator tier on the service node")
+        evidence["operator"] = {"status": status}
+        daily = evidence["operator"]
+        peers = _cli_json(initiator, "peers", console=True)["peers"]
+        peer_id = remote["node_id"]
+        if not any(row["node_id"] == peer_id for row in peers):
+            raise RuntimeError("operator peers output omitted the fixture peer")
+        daily["peers"] = peers
+        daily["ping"] = _cli_json(initiator, "ping", peer_id, "-c", "1", console=True, timeout=30)
+        daily["netcheck"] = _cli_json(initiator, "netcheck", console=True, timeout=90)["report"]
+        if not daily["netcheck"]["diagnostics_redacted"]:
+            raise RuntimeError("operator netcheck did not return a redacted diagnostic report")
+        daily["serve"] = _cli_json(initiator, "serve", "list", console=True)["entries"]
+        daily["forward"] = _cli_foreground_forward(initiator, peer, peer_id, admin["node_id"])
+        denied = _service_console(initiator, _SERVICE_CLI_PS + """
+Invoke-MioCli @('admin', 'custody') 4 | ConvertTo-Json -Compress
+""")
+        if denied["code"] != "permission_denied":
+            raise RuntimeError("operator admin command did not return permission_denied")
+        evidence["admin"] = {
+            "status": admin,
+            "custody": _cli_json(initiator, "admin", "custody")["result"],
+            "rotation": _cli_json(initiator, "admin", "rotate")["result"],
+            "operatorAdminDenied": denied["code"],
+        }
+        if rdp_error is not None:
+            raise RuntimeError(f"RDP authorization: {rdp_error}") from rdp_error
+
+
+def _execute_service_e2e(args: argparse.Namespace, bindings: list[HostBinding], run_dir: Path) -> int:
+    dispatch = {
+        "cold-install": _cold_install,
+        "desktop-agent": _desktop_agent,
+        "collab-conn3": _service_clipboard_and_drag,
+        "files-conn4": _service_files,
+        "cli-localapi": _service_cli,
+    }
+    report = {
+        "mode": "service",
+        "runDir": str(run_dir),
+        "initiator": bindings[0].target.name,
+        "peer": bindings[1].target.name,
+        "scenarios": args.service_scenarios,
+        "results": {},
+        "ok": False,
+    }
+    for name in args.service_scenarios:
+        started = time.monotonic()
+        result = {"scenario": name, "ok": False, "checks": {}}
+        try:
+            dispatch[name](args, bindings, run_dir, result["checks"])
+            result["ok"] = True
+        except Exception as error:
+            result["error"] = str(error)
+            if getattr(error, "__notes__", None):
+                result["cleanupErrors"] = error.__notes__
+        result["seconds"] = round(time.monotonic() - started, 2)
+        (run_dir / f"{name}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n",
+                                              encoding="utf-8")
+        report["results"][name] = result
+    report["ok"] = all(result["ok"] for result in report["results"].values())
+    summary = json.dumps(report, indent=2, ensure_ascii=False)
+    (run_dir / "summary.json").write_text(summary + "\n", encoding="utf-8")
+    print(summary)
+    return 0 if report["ok"] else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3352,6 +4299,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--scenario",
         default="core",
         help="scenarios to run: core (link,clipboard,files,input), all (+stream), or comma-separated list",
+    )
+    parser.add_argument("--service-mode", action="store_true", help="run Windows service acceptance instead")
+    parser.add_argument(
+        "--service-scenarios", type=parse_service_scenarios, default="all",
+        help="all (live joined pair), cold-install (separate blank-fixture stage), or a comma-separated selection of "
+             + ", ".join(LIVE_SERVICE_SCENARIOS),
+    )
+    parser.add_argument(
+        "--service-bundle", type=Path,
+        help="prebuilt service bundle directory for cold-install (defaults to the selected build profile)",
     )
     parser.add_argument("--deploy", action="store_true", help="deploy & start both hosts before running scenarios")
     mode = parser.add_mutually_exclusive_group()
@@ -3417,27 +4374,42 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.service_mode and (args.deploy or args.restart):
+        parser.error("service deployment is the cold-install scenario; --deploy/--restart are standalone flags")
     if args.smoke:
         if "--file-mb" not in (argv if argv is not None else sys.argv[1:]):
             args.file_mb = 2
         if "--link-seconds" not in (argv if argv is not None else sys.argv[1:]):
             args.link_seconds = 2.0
 
-    scenarios = parse_scenarios(args.scenario)
-    link_modes = parse_link_modes(args.link_modes)
-    raw_argv = argv if argv is not None else sys.argv[1:]
-    if args.stream_audio and "--stream-codecs" not in raw_argv:
-        stream_codecs = parse_stream_codecs("h264,hevc")
-    else:
-        stream_codecs = parse_stream_codecs(args.stream_codecs)
+    if not args.service_mode:
+        scenarios = parse_scenarios(args.scenario)
+        link_modes = parse_link_modes(args.link_modes)
+        raw_argv = argv if argv is not None else sys.argv[1:]
+        if args.stream_audio and "--stream-codecs" not in raw_argv:
+            stream_codecs = parse_stream_codecs("h264,hevc")
+        else:
+            stream_codecs = parse_stream_codecs(args.stream_codecs)
     bindings = resolve_bindings(pair=args.pair, hosts=args.hosts, pairs_file=args.pairs_file)
     if len(bindings) != 2:
-        raise SystemExit(f"nsh_windows_e2e.py requires exactly 2 hosts, got {len(bindings)}")
+        parser.error(f"exactly 2 distinct Windows hosts are required, got {len(bindings)} after resolving aliases")
+    identities = {
+        run_powershell_json(binding.target, r"""
+@{ id = (Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid) } |
+    ConvertTo-Json -Compress
+""")["id"].lower()
+        for binding in bindings
+    }
+    if len(identities) != 2:
+        parser.error("both targets refer to the same Windows machine")
     if args.reverse:
         bindings = [bindings[1], bindings[0]]
     with ExitStack() as active:
         run_dir = allocate_run_dir(keep=args.keep_runs, active=active)
+        if args.service_mode:
+            return _execute_service_e2e(args, bindings, run_dir)
         return _execute_e2e(
             args,
             scenarios=scenarios,
@@ -3628,6 +4600,7 @@ def _execute_e2e(
                 "ok": False,
                 "seconds": round(time.monotonic() - t0, 2),
                 "error": str(exc),
+                **({"cleanupErrors": exc.__notes__} if getattr(exc, "__notes__", None) else {}),
             }
 
     report["postDoctor"] = run_doctor(bindings, wait_direct=10)

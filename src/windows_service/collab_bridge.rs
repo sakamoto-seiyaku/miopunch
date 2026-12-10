@@ -194,15 +194,16 @@ pub struct CollabConn {
     session_id: u32,
     capabilities: Vec<String>,
     outbound_tx: mpsc::Sender<IpcFrame>,
-    runtime: Option<tokio::runtime::Handle>,
     cancel: CancellationToken,
     rpc_permits: Arc<Semaphore>,
     next_req_id: AtomicU64,
     next_stream_id: AtomicU64,
+    next_clipboard_id: AtomicU64,
     shared: Arc<ConnSharedState>,
 }
 
 impl CollabConn {
+    #[allow(clippy::too_many_arguments)]
     fn spawn_from_stream<S>(
         stream: S,
         mut reader: FrameReader,
@@ -211,6 +212,7 @@ impl CollabConn {
         capabilities: Vec<String>,
         is_server: bool,
         cancel: CancellationToken,
+        start: impl FnOnce(&Arc<Self>) -> Option<ControlMessage>,
     ) -> (
         Arc<Self>,
         mpsc::Receiver<CollabControl>,
@@ -220,7 +222,7 @@ impl CollabConn {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (read_half, write_half) = tokio::io::split(stream);
+        let (read_half, mut write_half) = tokio::io::split(stream);
         let (outbound_tx, outbound_rx) = mpsc::channel(COLLAB_OUTBOUND_QUEUE_CAP);
         let (inbox_tx, inbox_rx) = mpsc::channel(COLLAB_INBOX_QUEUE_CAP);
         let shared = Arc::new(ConnSharedState::new());
@@ -232,23 +234,34 @@ impl CollabConn {
             session_id,
             capabilities,
             outbound_tx: outbound_tx.clone(),
-            runtime: tokio::runtime::Handle::try_current().ok(),
             cancel: cancel.clone(),
             rpc_permits: Arc::new(Semaphore::new(COLLAB_MAX_INFLIGHT_RPCS)),
             next_req_id: AtomicU64::new(1),
             next_stream_id: AtomicU64::new(initial_stream_id),
+            next_clipboard_id: AtomicU64::new(1),
             shared: Arc::clone(&shared),
         });
 
+        let first_frame = start(&conn);
         let writer_cancel = cancel.clone();
         let writer_shared = Arc::clone(&shared);
         let writer_task = tokio::spawn(async move {
-            let res = run_writer_loop(
-                write_half,
-                outbound_rx,
-                Arc::clone(&writer_shared),
-                writer_cancel.clone(),
-            )
+            let res = async {
+                if let Some(first_frame) = first_frame {
+                    tokio::select! {
+                        biased;
+                        _ = writer_cancel.cancelled() => return Ok(()),
+                        result = write_control_with_timeout(&mut write_half, &first_frame, WRITE_TIMEOUT) => result?,
+                    }
+                }
+                run_writer_loop(
+                    write_half,
+                    outbound_rx,
+                    Arc::clone(&writer_shared),
+                    writer_cancel.clone(),
+                )
+                .await
+            }
             .await;
             writer_shared.record_terminal_reason(if res.is_err() {
                 "writer_error"
@@ -314,6 +327,10 @@ impl CollabConn {
         self.allocate_stream_id()
     }
 
+    pub(crate) fn next_clipboard_id(&self) -> u64 {
+        self.next_clipboard_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Sends a one-way [`CollabControl`] message over the bounded outbound queue.
     pub async fn send_control(&self, message: CollabControl) -> Result<(), IpcError> {
         if !self.is_open() {
@@ -323,11 +340,23 @@ impl CollabConn {
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(closed_err()),
-            res = self.outbound_tx.send(frame) => res.map_err(|_| closed_err()),
+            res = tokio::time::timeout(WRITE_TIMEOUT, self.outbound_tx.send(frame)) => {
+                match res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(_)) => {
+                        self.close_for_control_error("outbound_closed");
+                        Err(closed_err())
+                    }
+                    Err(_) => {
+                        self.close_for_control_error("outbound_control_timeout");
+                        Err(IpcError::Timeout("Conn #3 outbound control queue"))
+                    }
+                }
+            }
         }
     }
 
-    /// Best-effort non-blocking control notification (for `Drop` paths & fast signals).
+    /// Best-effort non-blocking control notification for replaceable signals.
     pub fn try_send_control(&self, message: CollabControl) -> Result<(), IpcError> {
         if !self.is_open() {
             return Err(closed_err());
@@ -338,12 +367,10 @@ impl CollabConn {
     }
 
     /// Reliable non-blocking enqueue for RPC replies and lifecycle cleanup
-    /// notifications (such as lease releases, drop cancellations, or error
-    /// replies). Attempts an immediate `try_send`; if the 128-frame outbound
-    /// queue is momentarily full, offloads the bounded async send onto the
-    /// connection's Tokio runtime so the message is never silently dropped.
-    /// If no runtime is available or the outbound channel is closed, closes
-    /// the connection so waiting callers fail promptly instead of timing out.
+    /// notifications from synchronous or Drop paths. If the bounded queue
+    /// cannot accept the message, fail the connection and wake every waiter.
+    /// Do not spawn overflow sends: they can reorder lifecycle events and
+    /// accumulate without bound while a client is stalled.
     pub(crate) fn send_control_reliable(&self, message: CollabControl) -> bool {
         if !self.is_open() {
             return false;
@@ -352,35 +379,12 @@ impl CollabConn {
         match self.outbound_tx.try_send(frame) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.close("outbound_closed");
+                self.close_for_control_error("outbound_closed");
                 false
             }
-            Err(mpsc::error::TrySendError::Full(frame)) => {
-                let handle = tokio::runtime::Handle::try_current()
-                    .ok()
-                    .or_else(|| self.runtime.clone());
-                if let Some(handle) = handle {
-                    let tx = self.outbound_tx.clone();
-                    let cancel = self.cancel.clone();
-                    let shared = Arc::clone(&self.shared);
-                    handle.spawn(async move {
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {}
-                            res = tx.send(frame) => {
-                                if res.is_err() {
-                                    shared.record_terminal_reason("outbound_closed");
-                                    cancel.cancel();
-                                    shared.fail_all_pending("outbound_closed");
-                                }
-                            }
-                        }
-                    });
-                    true
-                } else {
-                    self.close("outbound_unavailable");
-                    false
-                }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.close_for_control_error("outbound_control_queue_full");
+                false
             }
         }
     }
@@ -553,6 +557,11 @@ impl CollabConn {
             finished: false,
             terminal_error: Some("sender_dropped".to_owned()),
         })
+    }
+
+    fn close_for_control_error(&self, reason: &'static str) {
+        self.shared.record_terminal_reason(reason);
+        self.close(reason);
     }
 
     /// Requests immediate teardown of this connection.
@@ -958,18 +967,9 @@ where
                         offset_or_seq: header.offset_or_seq,
                         payload: payload.to_vec(),
                     };
-                    match tx.try_send(Ok(packet)) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            let _ = outbound_tx.try_send(IpcFrame::Control(
-                                ControlMessage::CollabMessage {
-                                    message: CollabControl::StreamCancel {
-                                        stream_id: header.stream_id,
-                                        reason: "receiver_closed".to_owned(),
-                                    },
-                                },
-                            ));
-                        }
+                    let cancel_reason = match tx.try_send(Ok(packet)) {
+                        Ok(()) => None,
+                        Err(mpsc::error::TrySendError::Closed(_)) => Some("receiver_closed"),
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             let sink = shared
                                 .incoming_streams
@@ -982,15 +982,22 @@ where
                                         "collab stream exceeded its receive window".to_owned(),
                                     ));
                             }
-                            let _ = outbound_tx.try_send(IpcFrame::Control(
-                                ControlMessage::CollabMessage {
-                                    message: CollabControl::StreamCancel {
-                                        stream_id: header.stream_id,
-                                        reason: "receive_window_exceeded".to_owned(),
-                                    },
-                                },
-                            ));
+                            Some("receive_window_exceeded")
                         }
+                    };
+                    if let Some(reason) = cancel_reason {
+                        outbound_tx
+                            .try_send(IpcFrame::Control(ControlMessage::CollabMessage {
+                                message: CollabControl::StreamCancel {
+                                    stream_id: header.stream_id,
+                                    reason: reason.into(),
+                                },
+                            }))
+                            .map_err(|_| {
+                                std::io::Error::other(
+                                    "Conn #3 could not enqueue stream cancellation",
+                                )
+                            })?;
                     }
                 } else {
                     // Late chunk after receiver cancelled/dropped: ignore cleanly.
@@ -1048,6 +1055,7 @@ pub trait CollabSubsystemHandler: Send + Sync {
 struct ActiveCollabBridge {
     attachment: CollabAttachment,
     cancel: CancellationToken,
+    clipboard_snapshot: Option<CollabControl>,
 }
 
 #[derive(Default)]
@@ -1090,11 +1098,64 @@ impl CollabHub {
         let current = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.handlers.push(Arc::clone(&handler));
-            state.active.as_ref().map(|a| a.attachment.clone())
+            state
+                .active
+                .as_ref()
+                .map(|active| active.attachment.clone())
         };
         if let Some(attachment) = current {
             handler.on_attach(&attachment);
         }
+    }
+
+    pub(crate) fn clipboard_snapshot(&self, bridge_id: u64) -> Option<CollabControl> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .active
+            .as_ref()
+            .filter(|active| active.attachment.bridge_id == bridge_id)
+            .and_then(|active| active.clipboard_snapshot.clone())
+    }
+
+    pub(crate) fn unregister_handler(&self, handler: &dyn CollabSubsystemHandler) {
+        let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handlers
+            .retain(|registered| !std::ptr::addr_eq(Arc::as_ptr(registered), handler));
+    }
+
+    fn dispatch_control(&self, conn: &Arc<CollabConn>, message: &CollabControl) -> bool {
+        let clipboard_snapshot = matches!(message, CollabControl::ClipboardSnapshot { .. });
+        // Replay and live delivery of the clipboard baseline must be ordered
+        // when a host is registered after enabling clipboard on an open Conn #3.
+        let _lifecycle =
+            clipboard_snapshot.then(|| self.lifecycle.lock().unwrap_or_else(|e| e.into_inner()));
+        let handlers = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(active) = state.active.as_mut() else {
+                return false;
+            };
+            if active.attachment.bridge_id != conn.bridge_id() {
+                return false;
+            }
+            if clipboard_snapshot {
+                if !conn
+                    .capabilities()
+                    .iter()
+                    .any(|cap| cap == CAP_CLIPBOARD_V1)
+                {
+                    return false;
+                }
+                active.clipboard_snapshot = Some(message.clone());
+            }
+            state.handlers.clone()
+        };
+        handlers
+            .into_iter()
+            .any(|handler| handler.handle_message(conn.bridge_id(), conn, message))
+            || clipboard_snapshot
     }
 
     /// Returns the currently attached Conn #3 bridge, if any.
@@ -1126,6 +1187,7 @@ impl CollabHub {
             let prev = state.active.replace(ActiveCollabBridge {
                 attachment: attachment.clone(),
                 cancel,
+                clipboard_snapshot: None,
             });
             let handlers = state.handlers.clone();
             self.attachment_tx.send_replace(Some(attachment.clone()));
@@ -1266,20 +1328,6 @@ impl CollabHub {
             session_id: client.session_id,
             capabilities: negotiated_caps.clone(),
         };
-        tokio::select! {
-            biased;
-            _ = conn_cancel.cancelled() => {
-                watcher_task.abort();
-                return Ok(());
-            }
-            res = write_control_with_timeout(&mut stream, &attached_msg, WRITE_TIMEOUT) => {
-                if let Err(err) = res {
-                    watcher_task.abort();
-                    return Err(err);
-                }
-            }
-        }
-
         let (conn, mut inbox_rx, mut reader_task, mut writer_task) = CollabConn::spawn_from_stream(
             stream,
             reader,
@@ -1288,16 +1336,22 @@ impl CollabHub {
             negotiated_caps,
             true,
             conn_cancel.clone(),
+            |conn| {
+                // Conn #1 may enable clipboard as soon as the companion reads
+                // CollabAttached. Publish the attachment before sending it.
+                self.attach(
+                    CollabAttachment {
+                        bridge_id,
+                        pid: client.pid,
+                        session_id: client.session_id,
+                        companion_generation,
+                        conn: Arc::clone(conn),
+                    },
+                    conn_cancel.clone(),
+                );
+                Some(attached_msg)
+            },
         );
-
-        let attachment = CollabAttachment {
-            bridge_id,
-            pid: client.pid,
-            session_id: client.session_id,
-            companion_generation,
-            conn: Arc::clone(&conn),
-        };
-        self.attach(attachment, conn_cancel.clone());
         info!(
             bridge_id,
             pid = client.pid,
@@ -1319,21 +1373,8 @@ impl CollabHub {
                         None => break,
                     },
                 };
-                let handlers = hub_for_dispatch
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .handlers
-                    .clone();
-                let mut handled = false;
-                for h in &handlers {
-                    if Arc::clone(h).handle_message(bridge_id, &dispatch_conn, &msg) {
-                        handled = true;
-                        break;
-                    }
-                }
-                if !handled {
-                    debug!(bridge_id, ?msg, "unhandled Conn #3 CollabControl message");
+                if !hub_for_dispatch.dispatch_control(&dispatch_conn, &msg) {
+                    debug!(bridge_id, kind = ?std::mem::discriminant(&msg), "unhandled Conn #3 control");
                 }
             }
         });
@@ -1525,6 +1566,7 @@ impl CollabClient {
             negotiated_caps,
             false,
             cancel,
+            |_| None,
         );
 
         Ok((
@@ -1605,6 +1647,184 @@ impl CollabClient {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) async fn start_companion_drag<T>(
+    client: CollabClient,
+    start: impl FnOnce() -> std::io::Result<T>,
+) -> Result<(CollabClient, Option<T>), IpcError> {
+    if !client
+        .conn()
+        .capabilities()
+        .iter()
+        .any(|cap| cap == CAP_FILE_DRAG_V1)
+    {
+        return Ok((client, None));
+    }
+
+    match start() {
+        Ok(backend) => Ok((client, Some(backend))),
+        Err(error) => {
+            // The service already installed its drag host at CollabAttached.
+            // Retire that attachment before the companion supervisor retries.
+            client.close("companion_file_drag_start_failed").await;
+            Err(std::io::Error::other(format!(
+                "Conn #3 companion file drag backend failed to start: {error}"
+            ))
+            .into())
+        }
+    }
+}
+
+/// Run the interactive user's clipboard and drag adapters on the authenticated
+/// Conn #3 pipe. The pipe name is the one returned by `ServiceConfig::user_pipe_name`.
+#[cfg(windows)]
+pub async fn run_windows_companion_collab_session(
+    pipe_name: &str,
+    cancel: CancellationToken,
+) -> Result<(), IpcError> {
+    use super::{
+        collab_clipboard::{CompanionClipboardRunner, RelayHostCompanionBackend},
+        collab_drag::{CompanionDragRunner, WindowsCompanionDragBackend},
+    };
+
+    // The configured service name is already a safe pipe component. Recover it
+    // from the canonical pipe name to keep the existing SCM PID check, including
+    // for custom service names.
+    let service_name = service_name_for_collab_pipe(pipe_name)?;
+    let session = cancel.child_token();
+    let _cancel_on_exit = session.clone().drop_guard();
+    let (client, mut inbox) = tokio::select! {
+        biased;
+        _ = session.cancelled() => return Ok(()),
+        result = CollabClient::connect_named_pipe(
+            pipe_name,
+            service_name,
+            vec![CAP_CLIPBOARD_V1.to_owned(), CAP_FILE_DRAG_V1.to_owned()],
+            session.clone(),
+        ) => result?,
+    };
+    let (client, drag) = start_companion_drag(client, WindowsCompanionDragBackend::start).await?;
+    let conn = client.conn();
+    let bridge_id = conn.bridge_id();
+    let mut forwarders = Vec::new();
+    let clipboard = if conn
+        .capabilities()
+        .iter()
+        .any(|cap| cap == CAP_CLIPBOARD_V1)
+    {
+        match RelayHostCompanionBackend::start() {
+            Ok((backend, snapshots)) => {
+                let runner = CompanionClipboardRunner::new(conn.clone(), backend.clone());
+                forwarders.push(runner.spawn_snapshot_forwarder(snapshots));
+                Some((runner, backend))
+            }
+            Err(error) => {
+                warn!(bridge_id, subsystem = "clipboard", %error, "Conn #3 companion backend unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let drag = drag.map(|backend| {
+        let events = backend.events();
+        let runner = CompanionDragRunner::new(conn.clone(), backend);
+        forwarders.push(runner.spawn_capture_forwarder(events));
+        runner
+    });
+
+    let result = if clipboard.is_none() && drag.is_none() && !session.is_cancelled() {
+        Err(std::io::Error::other("no Conn #3 companion backend available").into())
+    } else {
+        loop {
+            let control = tokio::select! {
+                biased;
+                _ = session.cancelled() => break,
+                control = inbox.recv() => match control {
+                    Some(control) => control,
+                    None => break,
+                },
+            };
+            if let Some((runner, _)) = &clipboard
+                && runner.handle_control(control.clone()).await
+            {
+                continue;
+            }
+            if let Some(runner) = &drag
+                && runner.handle_control(control.clone()).await
+            {
+                continue;
+            }
+            if let Some(reply) = unavailable_companion_reply(control)
+                && conn.send_control(reply).await.is_err()
+            {
+                break;
+            }
+        }
+        Ok(())
+    };
+
+    session.cancel();
+    if let Some((runner, backend)) = clipboard {
+        backend.shutdown();
+        runner.clear_pinned();
+    }
+    if let Some(runner) = drag {
+        runner.cancel_all();
+    }
+    for forwarder in forwarders {
+        let _ = forwarder.await;
+    }
+    client.close("companion_collab_stopped").await;
+    result
+}
+
+#[cfg(any(windows, test))]
+fn service_name_for_collab_pipe(pipe_name: &str) -> Result<&str, IpcError> {
+    const PREFIX: &str = r"\\.\pipe\MioCube.User.";
+    let service_name = pipe_name
+        .strip_prefix(PREFIX)
+        .ok_or_else(|| IpcError::ProtocolViolation("expected the MioCube user pipe path".into()))?;
+    super::config::validate_service_name(service_name).map_err(IpcError::ProtocolViolation)?;
+    Ok(service_name)
+}
+
+#[cfg(any(windows, test))]
+fn unavailable_companion_reply(request: CollabControl) -> Option<CollabControl> {
+    use crate::clipboard::ClipboardError;
+    Some(match request {
+        CollabControl::ClipboardReadRequest { req_id, .. } => {
+            CollabControl::ClipboardReadResponse {
+                req_id,
+                result: Err(ClipboardError::Unavailable),
+            }
+        }
+        CollabControl::ClipboardPinFilesRequest { req_id, .. } => {
+            CollabControl::ClipboardPinFilesResponse {
+                req_id,
+                result: Err(ClipboardError::Unavailable),
+            }
+        }
+        CollabControl::ClipboardPinnedFileStreamOpen { req_id, .. } => {
+            CollabControl::ClipboardPinnedFileStreamOpenResponse {
+                req_id,
+                result: Err(ClipboardError::Unavailable),
+            }
+        }
+        CollabControl::ClipboardInstallDelayedRequest { req_id, .. } => {
+            CollabControl::ClipboardInstallDelayedResponse {
+                req_id,
+                result: Err(ClipboardError::Unavailable),
+            }
+        }
+        CollabControl::DragPrepareDrop { req_id, .. } => CollabControl::DragPrepareDropReply {
+            req_id,
+            result: Err(super::collab_drag::FILE_DRAG_UNAVAILABLE_ERROR.into()),
+        },
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1616,14 +1836,105 @@ mod tests {
             session_id: 1,
             capabilities: Vec::new(),
             outbound_tx,
-            runtime: tokio::runtime::Handle::try_current().ok(),
             cancel: CancellationToken::new(),
             rpc_permits: Arc::new(Semaphore::new(COLLAB_MAX_INFLIGHT_RPCS)),
             next_req_id: AtomicU64::new(1),
             next_stream_id: AtomicU64::new(1),
+            next_clipboard_id: AtomicU64::new(1),
             shared: Arc::new(ConnSharedState::new()),
         });
         (conn, outbound_rx)
+    }
+
+    #[test]
+    fn canonical_companion_pipe_keeps_custom_scm_service_name() {
+        let config =
+            super::super::config::ServiceConfig::new(Some("MioCube-Test.2".into()), None).unwrap();
+        let pipe = config.user_pipe_name();
+        assert_eq!(
+            service_name_for_collab_pipe(&pipe).unwrap(),
+            config.service_name
+        );
+        assert!(service_name_for_collab_pipe(&config.agent_pipe_name()).is_err());
+    }
+
+    #[test]
+    fn unavailable_companion_backend_declines_its_rpcs() {
+        assert_eq!(
+            unavailable_companion_reply(CollabControl::ClipboardPinFilesRequest {
+                req_id: 21,
+                revision: 1,
+            }),
+            Some(CollabControl::ClipboardPinFilesResponse {
+                req_id: 21,
+                result: Err(crate::clipboard::ClipboardError::Unavailable),
+            }),
+        );
+        let reply = unavailable_companion_reply(CollabControl::DragPrepareDrop {
+            req_id: 2,
+            drop_id: 23,
+            selection: super::super::collab_proto::CollabDragSelection { items: Vec::new() },
+        });
+        assert!(matches!(
+            reply,
+            Some(CollabControl::DragPrepareDropReply {
+                req_id: 2,
+                result: Err(_),
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn clipboard_enable_replays_the_latest_snapshot_without_reconnecting() {
+        use super::super::collab_clipboard::ServiceClipboardHost;
+        use crate::system_clipboard::ClipboardHost;
+
+        let hub = Arc::new(CollabHub::new());
+        let (mut conn, _outbound) = test_conn(8);
+        Arc::get_mut(&mut conn)
+            .unwrap()
+            .capabilities
+            .push(CAP_CLIPBOARD_V1.into());
+        hub.attach(
+            CollabAttachment {
+                bridge_id: 1,
+                pid: 1,
+                session_id: 1,
+                companion_generation: 1,
+                conn: conn.clone(),
+            },
+            conn.cancel_token().clone(),
+        );
+        let snapshot = |revision| CollabControl::ClipboardSnapshot {
+            revision,
+            formats: vec![crate::clipboard::Format::PlainUtf8],
+            owned: false,
+        };
+        assert!(hub.dispatch_control(&conn, &snapshot(3)));
+        let create_host = || {
+            let (render_tx, _) = mpsc::channel(1);
+            let (host, _) = ServiceClipboardHost::new(
+                hub.clone(),
+                render_tx,
+                Arc::new(Notify::new()),
+                Arc::new(|_| {}),
+            );
+            hub.register_handler(host.clone());
+            host
+        };
+        let old = create_host();
+        assert!(old.is_available());
+        assert_eq!(old.observed().revision.0, 3);
+        old.close().await;
+        assert!(!old.is_available());
+        assert!(hub.dispatch_control(&conn, &snapshot(4)));
+        let new = create_host();
+        assert!(new.is_available());
+        assert_eq!(new.observed().revision.0, 4);
+        assert!(hub.detach(conn.bridge_id(), "test"));
+        assert!(!new.is_available());
+        assert!(new.observed().formats.is_empty());
+        new.close().await;
     }
 
     #[test]
@@ -1765,35 +2076,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_finish_still_sends_its_terminal_frame() {
-        let (conn, mut outbound) = test_conn(1);
+    async fn abandoned_finish_with_a_full_queue_closes_the_connection() {
+        let (conn, _outbound) = test_conn(1);
         conn.outbound_tx
             .try_send(IpcFrame::Control(ControlMessage::Ping { seq: 1 }))
             .unwrap();
         let stream = conn
             .open_outgoing_stream(11, BinaryChannelKind::FileChunk, 1)
             .unwrap();
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(10),
-                stream.finish(Some("incomplete".to_owned()))
-            )
-            .await
-            .is_err()
+        let mut finish = Box::pin(stream.finish(Some("incomplete".to_owned())));
+        assert!(futures_util::poll!(&mut finish).is_pending());
+        assert!(conn.is_open());
+
+        drop(finish);
+        assert!(!conn.is_open());
+        assert_eq!(
+            conn.shared.terminal_reason(),
+            Some("outbound_control_queue_full")
         );
-        assert!(matches!(
-            outbound.recv().await,
-            Some(IpcFrame::Control(ControlMessage::Ping { .. }))
-        ));
-        let frame = tokio::time::timeout(Duration::from_secs(1), outbound.recv())
-            .await
-            .unwrap();
-        assert!(
-            matches!(frame, Some(IpcFrame::Control(ControlMessage::CollabMessage {
-            message: CollabControl::StreamEnd { stream_id: 11, error: Some(reason) }
-        })) if reason == "incomplete")
-        );
-        conn.close("test_complete");
     }
 
     #[tokio::test]
@@ -1880,37 +2180,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_control_reliable_delivers_when_outbound_queue_is_full() {
+    async fn async_save_error_reply_waits_for_outbound_capacity() {
         let (conn, mut outbound) = test_conn(1);
-        // Fill the single-slot outbound queue.
-        conn.try_send_control(CollabControl::DragClearEdge)
-            .expect("first slot fills queue");
-        assert!(conn.try_send_control(CollabControl::DragClearEdge).is_err());
+        conn.try_send_control(CollabControl::DragClearEdge).unwrap();
+        let reply = CollabControl::DragDropSaveReply {
+            req_id: 7,
+            result: Err("destination unavailable".into()),
+        };
+        let send = conn.send_control(reply.clone());
+        tokio::pin!(send);
+        assert!(futures_util::poll!(&mut send).is_pending());
 
-        // Reliable send must offload onto the runtime instead of dropping.
-        assert!(conn.send_control_reliable(CollabControl::DragDropDiscard { drop_id: 77 }));
-
-        let first = tokio::time::timeout(Duration::from_secs(1), outbound.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        outbound.recv().await.unwrap();
+        send.await.unwrap();
         assert!(matches!(
-            first,
-            IpcFrame::Control(ControlMessage::CollabMessage {
-                message: CollabControl::DragClearEdge
-            })
-        ));
-        let second = tokio::time::timeout(Duration::from_secs(1), outbound.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            second,
-            IpcFrame::Control(ControlMessage::CollabMessage {
-                message: CollabControl::DragDropDiscard { drop_id: 77 }
-            })
+            outbound.recv().await.unwrap(),
+            IpcFrame::Control(ControlMessage::CollabMessage { message }) if message == reply
         ));
         assert!(conn.is_open());
+    }
+
+    #[tokio::test]
+    async fn saturated_queue_fails_waiters_instead_of_losing_lease_release() {
+        let (conn, mut outbound) = test_conn(COLLAB_OUTBOUND_QUEUE_CAP);
+        let pending = conn.call(
+            |req_id| CollabControl::DragDropSave {
+                req_id,
+                drop_id: 42,
+                directory: "/unused".into(),
+            },
+            Duration::from_secs(30 * 60),
+        );
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(outbound.len(), 1);
+        for _ in 1..COLLAB_OUTBOUND_QUEUE_CAP {
+            conn.try_send_control(CollabControl::DragClearEdge).unwrap();
+        }
+
+        assert!(
+            !conn.send_control_reliable(CollabControl::ClipboardPasteLeaseRelease { lease_id: 17 })
+        );
+        let error = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .expect("saturation must wake an RPC waiter promptly")
+            .unwrap_err();
+        assert!(matches!(error, IpcError::Io(err) if err.kind() == std::io::ErrorKind::BrokenPipe));
+        assert_eq!(
+            conn.shared.terminal_reason(),
+            Some("outbound_control_queue_full")
+        );
+        assert!(!conn.is_open());
+        outbound.close();
     }
 
     #[tokio::test]

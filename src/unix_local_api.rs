@@ -1,0 +1,1168 @@
+//! Unix domain socket transport for LocalAPI.
+
+use std::{
+    ffi::{OsStr, OsString},
+    fs::{self, File},
+    io,
+    net::Ipv4Addr,
+    os::fd::OwnedFd,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiHostMode};
+use rustix::{
+    fs::{self as fd_fs, AtFlags, FileType, Mode, OFlags, Stat},
+    io::Errno,
+};
+use tokio::{
+    net::{UnixListener, UnixStream},
+    sync::Semaphore,
+    task::JoinSet,
+    time::timeout,
+};
+pub use tokio_util::sync::CancellationToken;
+
+use crate::{
+    client_host::HostLease,
+    local_api::{LocalApiConnectionContext, LocalApiServer, OperatorTransportPolicy},
+    native_client::NativeClient,
+    windows_service::LeaseRegistry,
+};
+
+const MAX_CONNECTIONS: usize = 64;
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Debug)]
+pub struct UnixDaemonConfig {
+    pub data_dir: PathBuf,
+    pub socket_path: PathBuf,
+    pub operator_uid: Option<u32>,
+}
+
+pub fn default_socket_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("localapi.sock")
+}
+
+// The rustix process feature is not enabled for normal builds.
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+
+fn effective_uid() -> u32 {
+    unsafe { geteuid() }
+}
+
+fn access_tier(uid: u32, owner: u32, operator: Option<u32>) -> Option<LocalApiAccessTier> {
+    if uid == 0 || uid == owner {
+        Some(LocalApiAccessTier::Admin)
+    } else if operator == Some(uid) {
+        Some(LocalApiAccessTier::Operator)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DirectoryPolicy {
+    Private,
+    SocketParent { public_if_created: bool },
+}
+
+struct PinnedDirectory {
+    // Keep the entire validated chain, both for traversal policy and to
+    // ensure all socket operations use the exact directory we inspected.
+    chain: Vec<OwnedFd>,
+}
+
+impl PinnedDirectory {
+    fn open(path: &Path, owner: u32, policy: DirectoryPolicy) -> Result<Self, String> {
+        Self::open_inner(path, owner, policy)
+            .map_err(|error| format!("unsafe LocalAPI directory {}: {error}", path.display()))
+    }
+
+    fn open_inner(path: &Path, owner: u32, policy: DirectoryPolicy) -> io::Result<Self> {
+        if path.as_os_str().is_empty() {
+            return Err(io::Error::other("directory path is empty"));
+        }
+        let absolute = std::path::absolute(path)?;
+        let mut components = absolute.components();
+        if components.next() != Some(Component::RootDir) {
+            return Err(io::Error::other("directory path must start at /"));
+        }
+        let mut components = components.peekable();
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let readable = flags | OFlags::RDONLY;
+        // A searchable Linux ancestor need not be readable. O_PATH pins
+        // searchable directories without requiring directory listing access.
+        #[cfg(target_os = "linux")]
+        let pinned = flags | OFlags::PATH;
+        #[cfg(not(target_os = "linux"))]
+        let pinned = readable;
+        let mut chain = vec![fd_fs::open("/", pinned, Mode::empty())?];
+        loop {
+            let current = chain.last().expect("root directory");
+            let stat = fd_fs::fstat(current)?;
+            let is_final = components.peek().is_none();
+            // The owner of a directory can change its mode. In a sticky
+            // ancestor such as /tmp, only its trusted owner or the owner of
+            // the next component (also checked) can replace that component.
+            let trusted = stat.st_uid == owner || stat.st_uid == 0;
+            let writable = stat.st_mode & 0o022 != 0;
+            let sticky_ancestor = !is_final && stat.st_mode & 0o1000 != 0;
+            if !trusted || writable && !sticky_ancestor {
+                return Err(io::Error::other(
+                    "untrusted directory owner or writable ancestor",
+                ));
+            }
+            let Some(Component::Normal(name)) = components.next() else {
+                if !is_final {
+                    return Err(io::Error::other("parent components are not allowed"));
+                }
+                if matches!(policy, DirectoryPolicy::Private) {
+                    if chain.len() == 1 || stat.st_uid != owner {
+                        return Err(io::Error::other(
+                            "the private data directory must belong to the daemon",
+                        ));
+                    }
+                    if stat.st_mode & 0o7777 != 0o700 {
+                        fd_fs::fchmod(current, Mode::from_bits_truncate(0o700))?;
+                    }
+                }
+                return Ok(Self { chain });
+            };
+
+            let flags = if components.peek().is_none() && matches!(policy, DirectoryPolicy::Private)
+            {
+                readable
+            } else {
+                pinned
+            };
+            let next = match fd_fs::openat(current, name, flags, Mode::empty()) {
+                Ok(next) => next,
+                Err(Errno::NOENT) => {
+                    let public = components.peek().is_none()
+                        && matches!(
+                            policy,
+                            DirectoryPolicy::SocketParent {
+                                public_if_created: true
+                            }
+                        );
+                    // Use a private creation mode regardless of the process
+                    // umask, then widen only a directory this call created.
+                    let created =
+                        match fd_fs::mkdirat(current, name, Mode::from_bits_truncate(0o700)) {
+                            Ok(()) => true,
+                            Err(Errno::EXIST) => false,
+                            Err(error) => return Err(error.into()),
+                        };
+                    let flags = if created && public { readable } else { flags };
+                    let next = fd_fs::openat(current, name, flags, Mode::empty())?;
+                    if created && public {
+                        let stat = fd_fs::fstat(&next)?;
+                        if stat.st_uid != owner || stat.st_mode & 0o022 != 0 {
+                            return Err(io::Error::other("new runtime directory changed"));
+                        }
+                        fd_fs::fchmod(&next, Mode::from_bits_truncate(0o755))?;
+                    }
+                    next
+                }
+                Err(error) => return Err(error.into()),
+            };
+            chain.push(next);
+        }
+    }
+
+    fn fd(&self) -> &OwnedFd {
+        self.chain.last().expect("validated runtime directory")
+    }
+
+    fn publicly_traversable(&self) -> bool {
+        self.chain
+            .iter()
+            .all(|fd| fd_fs::fstat(fd).is_ok_and(|stat| stat.st_mode & 0o001 != 0))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn proc_fd_path(fd: &OwnedFd) -> PathBuf {
+    use std::os::fd::AsRawFd as _;
+    PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
+fn socket_parent_is_separate(data_dir: &Path, parent: &Path) -> Result<bool, String> {
+    let absolute = |path: &Path| -> io::Result<PathBuf> {
+        let path = std::path::absolute(path)?;
+        Ok(path.components().collect())
+    };
+    let data_dir = absolute(data_dir).map_err(|e| format!("invalid data directory: {e}"))?;
+    let parent = absolute(parent).map_err(|e| format!("invalid socket directory: {e}"))?;
+    Ok(!parent.starts_with(&data_dir))
+}
+
+fn socket_mode(owner: u32, traversable: bool, operator: Option<u32>) -> Result<u32, String> {
+    if operator.is_some_and(|uid| uid != 0 && uid != owner) {
+        if !traversable {
+            return Err("a different-UID operator requires a traversable, dedicated socket directory outside the private data directory".to_owned());
+        }
+        // The operator's group need not match the daemon's. SO_PEERCRED
+        // rejects unrecognized UIDs before any protocol data is read.
+        Ok(0o666)
+    } else {
+        Ok(0o600)
+    }
+}
+
+// Any durable initialization or migration marker must cause an open attempt,
+// so partial or corrupt state cannot be mistaken for a fresh node.
+fn has_node_state(directory: &Path) -> Result<bool, String> {
+    const MARKERS: &[&str] = &[
+        "node.key",
+        "network.anchor",
+        "management.sqlite",
+        "management.sqlite-wal",
+        "identity.key",
+        "anchor",
+        "management.db",
+        "management.sqlite-shm",
+        "genesis.credential",
+        "join.invitation",
+        "recovery.binding",
+        "admission.secret",
+        "admission.material",
+        "migration.invitation",
+        "migration.restart",
+        "migration.managed",
+        "migration-target",
+        "migration.validated",
+        "migration.switched",
+        "migration.exited",
+        "migration.cancelling",
+        "migration.cancelled",
+        "replacement.source",
+        "replacement.retired",
+    ];
+    for name in MARKERS {
+        let path = directory.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect node state {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn persisted_node_dir(data_dir: &Path) -> Result<PathBuf, String> {
+    let nested = data_dir.join("node");
+    match fs::symlink_metadata(&nested) {
+        Ok(metadata) if metadata.is_dir() => Ok(nested),
+        Ok(_) => Err(format!("unsafe node directory: {}", nested.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if has_node_state(data_dir)? {
+                Ok(data_dir.to_owned())
+            } else {
+                Ok(nested)
+            }
+        }
+        Err(error) => Err(format!(
+            "cannot inspect node directory {}: {error}",
+            nested.display()
+        )),
+    }
+}
+
+fn socket_stat(directory: &PinnedDirectory, name: &OsStr) -> Result<Stat, Errno> {
+    fd_fs::statat(directory.fd(), name, AtFlags::SYMLINK_NOFOLLOW)
+}
+
+#[derive(Clone, Copy)]
+struct SocketIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl SocketIdentity {
+    #[allow(clippy::unnecessary_cast)] // Unix dev_t and ino_t vary by target.
+    fn of(stat: &Stat) -> Option<Self> {
+        (FileType::from_raw_mode(stat.st_mode) == FileType::Socket).then_some(Self {
+            dev: stat.st_dev as u64,
+            ino: stat.st_ino as u64,
+        })
+    }
+
+    fn matches(self, stat: &Stat) -> bool {
+        Self::of(stat).is_some_and(|id| id.dev == self.dev && id.ino == self.ino)
+    }
+}
+
+struct SocketGuard {
+    path: PathBuf,
+    name: OsString,
+    directory: PinnedDirectory,
+    identity: SocketIdentity,
+    // The persistent file is never unlinked: concurrent daemons must lock
+    // the same inode, including while probing or unlinking a stale socket.
+    _lock: File,
+}
+
+impl SocketGuard {
+    fn chmod(&self, mode: u32) -> io::Result<()> {
+        let mode = Mode::from_bits_truncate(mode);
+        #[cfg(target_os = "linux")]
+        {
+            // O_PATH opens the socket inode (without connecting to it).
+            // chmod through procfs targets that inode, not a replacement name.
+            let socket = fd_fs::openat(
+                self.directory.fd(),
+                self.name.as_os_str(),
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            if !self.identity.matches(&fd_fs::fstat(&socket)?) {
+                return Err(io::Error::other("LocalAPI socket changed"));
+            }
+            fd_fs::chmod(proc_fd_path(&socket), mode)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if !self
+                .identity
+                .matches(&socket_stat(&self.directory, &self.name)?)
+            {
+                return Err(io::Error::other("LocalAPI socket changed"));
+            }
+            // No untrusted user can rename any component in the checked chain.
+            fd_fs::chmod(&self.path, mode)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        if socket_stat(&self.directory, &self.name).is_ok_and(|stat| self.identity.matches(&stat))
+            && let Err(error) =
+                fd_fs::unlinkat(self.directory.fd(), self.name.as_os_str(), AtFlags::empty())
+        {
+            tracing::warn!(path = %self.path.display(), %error, "failed to remove LocalAPI socket");
+        }
+    }
+}
+
+struct OperatorSocket {
+    guard: SocketGuard,
+    owner: u32,
+    separate: bool,
+}
+
+impl OperatorSocket {
+    fn mode(&self, operator: Option<u32>) -> Result<u32, String> {
+        socket_mode(
+            self.owner,
+            self.separate && self.guard.directory.publicly_traversable(),
+            operator,
+        )
+    }
+}
+
+impl OperatorTransportPolicy for OperatorSocket {
+    fn validate_operator(&self, operator: Option<u32>) -> Result<(), String> {
+        self.mode(operator).map(|_| ())
+    }
+
+    fn update_permissions(&self, operator: Option<u32>) -> Result<(), String> {
+        self.guard.chmod(self.mode(operator)?).map_err(|error| {
+            format!(
+                "cannot secure socket {}: {error}",
+                self.guard.path.display()
+            )
+        })
+    }
+}
+
+async fn authenticate_uid(
+    server: &LocalApiServer,
+    uid: u32,
+    owner: u32,
+) -> Option<(LocalApiAccessTier, CancellationToken)> {
+    let (operator, epoch) = server.unix_operator().await;
+    Some((access_tier(uid, owner, operator)?, epoch))
+}
+
+struct BoundSocket {
+    // Drop the listener before the guard unlinks its socket.
+    listener: UnixListener,
+    guard: SocketGuard,
+}
+
+async fn bind_socket(
+    path: &Path,
+    directory: PinnedDirectory,
+    owner: u32,
+) -> Result<BoundSocket, String> {
+    std::os::unix::net::SocketAddr::from_pathname(path)
+        .map_err(|error| format!("invalid LocalAPI socket path {}: {error}", path.display()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| "socket path has no file name".to_owned())?;
+    let mut lock_name = name.to_os_string();
+    lock_name.push(".lock");
+    let lock = (|| -> io::Result<File> {
+        let fd = fd_fs::openat(
+            directory.fd(),
+            lock_name.as_os_str(),
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )?;
+        let stat = fd_fs::fstat(&fd)?;
+        if stat.st_uid != owner
+            || stat.st_nlink != 1
+            || stat.st_mode & 0o022 != 0
+            || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+        {
+            return Err(io::Error::other("unsafe LocalAPI socket lock file"));
+        }
+        let file = File::from(fd);
+        file.try_lock()
+            .map_err(|error| io::Error::other(format!("socket lock is unavailable: {error}")))?;
+        Ok(file)
+    })()
+    .map_err(|error| format!("cannot lock LocalAPI socket {}: {error}", path.display()))?;
+
+    #[cfg(target_os = "linux")]
+    let bound_path = proc_fd_path(directory.fd()).join(name);
+    #[cfg(not(target_os = "linux"))]
+    let bound_path = path.to_owned();
+    match socket_stat(&directory, name) {
+        Ok(stat) => {
+            let identity = SocketIdentity::of(&stat)
+                .ok_or_else(|| format!("refusing to replace non-socket path {}", path.display()))?;
+            match timeout(PROBE_TIMEOUT, UnixStream::connect(&bound_path)).await {
+                Ok(Ok(_)) => {
+                    return Err(format!(
+                        "another miocube daemon is already listening on {}",
+                        path.display()
+                    ));
+                }
+                Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    if !socket_stat(&directory, name).is_ok_and(|stat| identity.matches(&stat)) {
+                        return Err(format!(
+                            "socket changed during stale check: {}",
+                            path.display()
+                        ));
+                    }
+                    fd_fs::unlinkat(directory.fd(), name, AtFlags::empty()).map_err(|e| {
+                        format!("cannot remove stale socket {}: {e}", path.display())
+                    })?;
+                }
+                Ok(Err(error)) => {
+                    return Err(format!("cannot probe socket {}: {error}", path.display()));
+                }
+                Err(_) => return Err(format!("timed out probing socket {}", path.display())),
+            }
+        }
+        Err(Errno::NOENT) => {}
+        Err(error) => return Err(format!("cannot inspect socket {}: {error}", path.display())),
+    }
+    let listener = UnixListener::bind(&bound_path)
+        .map_err(|e| format!("cannot bind socket {}: {e}", path.display()))?;
+    let identity = socket_stat(&directory, name)
+        .ok()
+        .and_then(|stat| SocketIdentity::of(&stat))
+        .ok_or_else(|| format!("cannot identify bound socket {}", path.display()))?;
+    let bound = BoundSocket {
+        listener,
+        guard: SocketGuard {
+            path: path.to_owned(),
+            name: name.to_owned(),
+            identity,
+            directory,
+            _lock: lock,
+        },
+    };
+    bound
+        .guard
+        .chmod(0o600)
+        .map_err(|e| format!("cannot secure socket {}: {e}", path.display()))?;
+    Ok(bound)
+}
+
+pub async fn run_unix_daemon(
+    config: UnixDaemonConfig,
+    shutdown: CancellationToken,
+) -> Result<(), String> {
+    let owner = effective_uid();
+    let parent = config
+        .socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "socket path must have a parent directory".to_owned())?;
+    let separate = socket_parent_is_separate(&config.data_dir, parent)?;
+    let _data = PinnedDirectory::open(&config.data_dir, owner, DirectoryPolicy::Private)?;
+    let directory = PinnedDirectory::open(
+        parent,
+        owner,
+        DirectoryPolicy::SocketParent {
+            public_if_created: separate,
+        },
+    )?;
+    let _lease = HostLease::acquire(&config.data_dir).map_err(|e| {
+        format!(
+            "cannot acquire daemon lock for {}: {e}",
+            config.data_dir.display()
+        )
+    })?;
+    let node_dir = persisted_node_dir(&config.data_dir)?;
+    let _node_lease = if node_dir != config.data_dir {
+        Some(HostLease::acquire(&node_dir).map_err(|e| {
+            format!(
+                "cannot acquire node host lock for {}: {e}",
+                node_dir.display()
+            )
+        })?)
+    } else {
+        None
+    };
+    let paused = match fs::symlink_metadata(node_dir.join("replacement.source")) {
+        Ok(marker) if marker.is_file() => true,
+        Ok(_) => {
+            return Err(format!(
+                "unsafe replacement source marker in {}",
+                node_dir.display()
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect replacement source in {}: {error}",
+                node_dir.display()
+            ));
+        }
+    };
+    let saved = has_node_state(&node_dir)?;
+    if !saved && node_dir.exists() {
+        let entries = fs::read_dir(&node_dir)
+            .map_err(|error| format!("cannot inspect {}: {error}", node_dir.display()))?;
+        return Err(if entries.into_iter().next().is_none() {
+            format!(
+                "remove the empty node directory {} before initializing or joining",
+                node_dir.display()
+            )
+        } else {
+            format!(
+                "{} is not a recognized node directory; move it aside before initializing or joining",
+                node_dir.display()
+            )
+        });
+    }
+    let operator = config.operator_uid.map(|uid| uid.to_string());
+    let bound = bind_socket(&config.socket_path, directory, owner).await?;
+    let server = if paused {
+        LocalApiServer::new_down(config.data_dir, operator, LeaseRegistry::new())
+    } else if saved {
+        let client = NativeClient::open(&node_dir, Ipv4Addr::UNSPECIFIED)
+            .await
+            .map_err(|e| {
+                format!(
+                    "cannot open existing node in {} (check its lock and persisted state): {e}",
+                    node_dir.display()
+                )
+            })?;
+        LocalApiServer::new_with_client(
+            Arc::new(client),
+            config.data_dir,
+            LocalApiHostMode::UnixDaemon,
+            operator,
+            LeaseRegistry::new(),
+        )
+    } else {
+        LocalApiServer::new_unconfigured(
+            config.data_dir,
+            LocalApiHostMode::UnixDaemon,
+            operator,
+            LeaseRegistry::new(),
+        )
+    };
+    let BoundSocket { listener, guard } = bound;
+    let socket = OperatorSocket {
+        guard,
+        owner,
+        separate,
+    };
+    let (operator, _) = server.unix_operator().await;
+    let permissions = socket.update_permissions(operator);
+    let server = Arc::new(server.with_unix_transport(node_dir, socket));
+    if let Err(error) = permissions {
+        drop(listener);
+        server.shutdown().await;
+        return Err(error);
+    }
+    if saved && !paused {
+        server.start_saved_generation().await;
+    }
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let connection_shutdown = CancellationToken::new();
+    let mut tasks = JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break Ok(()),
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => break Err(format!("LocalAPI accept failed: {error}")),
+                };
+                let cred = match stream.peer_cred() { Ok(cred) => cred, Err(_) => continue };
+                let Some((tier, epoch)) = authenticate_uid(&server, cred.uid(), owner).await else { continue };
+                let Some(pid) = cred.pid() else { continue };
+                let Ok(permit) = connections.clone().try_acquire_owned() else { continue };
+                let context = LocalApiConnectionContext {
+                    tier,
+                    caller_id: format!("uid:{}:pid:{pid}", cred.uid()),
+                    transport_label: "unix-uds".to_owned(),
+                };
+                let server = server.clone();
+                let cancel = connection_shutdown.child_token();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let operator_epoch = (tier == LocalApiAccessTier::Operator).then_some(epoch);
+                    let authenticate = |_: &UnixStream| Ok(context.clone());
+                    if let Err(error) = server.serve_authenticated_stream(stream, authenticate, cancel, operator_epoch).await {
+                        tracing::debug!(%error, "LocalAPI connection closed");
+                    }
+                });
+            }
+        }
+    };
+    drop(listener);
+    server.stop_accepting_lifecycle_work();
+    connection_shutdown.cancel();
+    if timeout(DRAIN_TIMEOUT, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+    server.shutdown().await;
+    result
+}
+
+/// Connects to the daemon from a Tokio runtime with I/O enabled.
+pub async fn connect_unix_socket(socket_path: &Path) -> io::Result<UnixStream> {
+    UnixStream::connect(socket_path).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local_api::connect_and_call;
+    use miocube_types::host_ipc::{
+        LocalApiErrorCode, LocalApiRequest, LocalApiResponse, LocalApiStage,
+    };
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use tokio::io::AsyncReadExt as _;
+
+    const PUBLIC_IF_CREATED: DirectoryPolicy = DirectoryPolicy::SocketParent {
+        public_if_created: true,
+    };
+
+    async fn bind_test_socket(path: &Path) -> Result<BoundSocket, String> {
+        let owner = effective_uid();
+        let directory = PinnedDirectory::open(path.parent().unwrap(), owner, PUBLIC_IF_CREATED)?;
+        bind_socket(path, directory, owner).await
+    }
+
+    #[test]
+    fn peer_tiers_prioritize_root_and_owner() {
+        assert_eq!(
+            access_tier(0, 1000, Some(2000)),
+            Some(LocalApiAccessTier::Admin)
+        );
+        assert_eq!(
+            access_tier(1000, 1000, Some(1000)),
+            Some(LocalApiAccessTier::Admin)
+        );
+        assert_eq!(
+            access_tier(2000, 1000, Some(2000)),
+            Some(LocalApiAccessTier::Operator)
+        );
+        assert_eq!(access_tier(3000, 1000, Some(2000)), None);
+    }
+
+    #[test]
+    fn private_directories_and_node_markers() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("node");
+        PinnedDirectory::open(&directory, effective_uid(), DirectoryPolicy::Private).unwrap();
+        assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o777, 0o700);
+        assert!(!has_node_state(&directory).unwrap());
+        fs::write(directory.join("network.anchor"), b"corrupt").unwrap();
+        assert!(has_node_state(&directory).unwrap());
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o720)).unwrap();
+        assert!(
+            PinnedDirectory::open(&directory, effective_uid(), DirectoryPolicy::Private).is_err()
+        );
+        let link = temp.path().join("link");
+        symlink(&directory, &link).unwrap();
+        assert!(PinnedDirectory::open(&link, effective_uid(), DirectoryPolicy::Private).is_err());
+    }
+
+    #[test]
+    fn runtime_directory_policy_keeps_node_state_private() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = effective_uid();
+        let data = temp.path().join("data");
+        let run = temp.path().join("run");
+        PinnedDirectory::open(&data, owner, DirectoryPolicy::Private).unwrap();
+        PinnedDirectory::open(&run, owner, PUBLIC_IF_CREATED).unwrap();
+        assert_eq!(fs::metadata(&data).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&run).unwrap().mode() & 0o777, 0o755);
+        assert!(!socket_parent_is_separate(&data, &data.join("sockets")).unwrap());
+        assert!(socket_parent_is_separate(&data, &run).unwrap());
+        let operator = if owner == 1000 { 1001 } else { 1000 };
+        assert!(socket_mode(owner, false, Some(operator)).is_err());
+        assert_eq!(socket_mode(owner, true, Some(operator)).unwrap(), 0o666);
+        assert_eq!(socket_mode(owner, true, Some(owner)).unwrap(), 0o600);
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(PinnedDirectory::open(&run, owner, PUBLIC_IF_CREATED).is_err());
+        let link = temp.path().join("runtime-link");
+        symlink(&run, &link).unwrap();
+        assert!(PinnedDirectory::open(&link, owner, PUBLIC_IF_CREATED).is_err());
+    }
+
+    #[test]
+    fn rejects_replaceable_ancestors_and_never_widens_existing_socket_parents() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = effective_uid();
+        let ancestor = temp.path().join("ancestor");
+        let parent = ancestor.join("runtime");
+        fs::create_dir_all(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(PinnedDirectory::open(&parent, owner, PUBLIC_IF_CREATED).is_err());
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o1777)).unwrap();
+        let directory = PinnedDirectory::open(&parent, owner, PUBLIC_IF_CREATED).unwrap();
+        assert!(!directory.publicly_traversable());
+        assert_eq!(fs::metadata(&parent).unwrap().mode() & 0o777, 0o700);
+        let link = ancestor.join("link");
+        symlink(&parent, &link).unwrap();
+        assert!(PinnedDirectory::open(&link, owner, PUBLIC_IF_CREATED).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bind_and_cleanup_keep_using_the_pinned_runtime_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("run");
+        let moved = temp.path().join("moved");
+        let replacement = temp.path().join("replacement");
+        let uid = effective_uid();
+        let directory = PinnedDirectory::open(&parent, uid, PUBLIC_IF_CREATED).unwrap();
+        fs::rename(&parent, &moved).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        fs::write(replacement.join("api.sock"), b"keep").unwrap();
+        symlink(&replacement, &parent).unwrap();
+        let bound = bind_socket(&parent.join("api.sock"), directory, uid)
+            .await
+            .unwrap();
+        assert!(UnixStream::connect(moved.join("api.sock")).await.is_ok());
+        drop(bound);
+        assert!(!moved.join("api.sock").exists());
+        assert_eq!(fs::read(parent.join("api.sock")).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn cross_uid_operator_cannot_use_an_existing_private_socket_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("runtime");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket_path = parent.join("api.sock");
+        let err = run_unix_daemon(
+            UnixDaemonConfig {
+                data_dir: temp.path().join("data"),
+                socket_path: socket_path.clone(),
+                operator_uid: Some(if effective_uid() == 1000 { 1001 } else { 1000 }),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("traversable, dedicated socket directory"));
+        assert!(!socket_path.exists());
+        assert_eq!(fs::metadata(parent).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn node_reopen_prefers_canonical_state_and_preserves_legacy_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let nested = data.join("node");
+        assert_eq!(persisted_node_dir(data).unwrap(), nested);
+        fs::write(data.join("node.key"), b"legacy").unwrap();
+        assert_eq!(persisted_node_dir(data).unwrap(), data);
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("network.anchor"), b"nested").unwrap();
+        let selected = persisted_node_dir(data).unwrap();
+        assert_eq!(selected, nested);
+        assert!(has_node_state(&selected).unwrap());
+    }
+
+    #[tokio::test]
+    async fn changing_operator_reloads_peer_policy_and_socket_permissions() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = effective_uid();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let old = if owner == 1000 { 1001 } else { 1000 };
+        let new = if owner == 1002 { 1003 } else { 1002 };
+        let data = temp.path().join("data");
+        let run = temp.path().join("run");
+        PinnedDirectory::open(&data, owner, DirectoryPolicy::Private).unwrap();
+        PinnedDirectory::open(&run, owner, PUBLIC_IF_CREATED).unwrap();
+        let path = run.join("api.sock");
+        let BoundSocket { listener, guard } = bind_test_socket(&path).await.unwrap();
+        let socket = OperatorSocket {
+            guard,
+            owner,
+            separate: true,
+        };
+        socket.update_permissions(Some(old)).unwrap();
+        let server = LocalApiServer::new_unconfigured(
+            data.clone(),
+            LocalApiHostMode::UnixDaemon,
+            Some(old.to_string()),
+            LeaseRegistry::new(),
+        )
+        .with_unix_transport(data.join("node"), socket);
+
+        let _caller = UnixStream::connect(&path).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        let uid = accepted.peer_cred().unwrap().uid();
+        assert_eq!(uid, owner);
+        let (tier, _) = authenticate_uid(&server, uid, owner).await.unwrap();
+        let (operator, epoch) = authenticate_uid(&server, old, owner).await.unwrap();
+        assert_eq!(operator, LocalApiAccessTier::Operator);
+        assert!(authenticate_uid(&server, new, owner).await.is_none());
+        let context = LocalApiConnectionContext {
+            tier,
+            caller_id: format!("uid:{uid}:pid:{}", std::process::id()),
+            transport_label: "unix-uds".to_owned(),
+        };
+        let (mut idle_operator, operator_transport) = UnixStream::pair().unwrap();
+        let operator_session = tokio::spawn({
+            let server = server.clone();
+            let epoch = epoch.clone();
+            async move {
+                server
+                    .serve_authenticated_stream(
+                        operator_transport,
+                        |_| {
+                            Ok(LocalApiConnectionContext {
+                                tier: LocalApiAccessTier::Operator,
+                                caller_id: format!("uid:{old}:pid:1"),
+                                transport_label: "unix-uds".to_owned(),
+                            })
+                        },
+                        CancellationToken::new(),
+                        Some(epoch),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let pong = connect_and_call(&mut idle_operator, LocalApiRequest::Ping { seq: 1 })
+            .await
+            .unwrap();
+        assert!(matches!(pong, LocalApiResponse::Pong { seq: 1 }));
+        let set_operator = |uid: Option<u32>| LocalApiRequest::SetConfig {
+            alias: None,
+            operator: uid.map(|uid| uid.to_string()),
+            clear_operator: uid.is_none(),
+        };
+        for requested in [None, Some(new)] {
+            assert!(matches!(
+                server
+                    .handle_request(&context, set_operator(requested))
+                    .await,
+                LocalApiResponse::Ok
+            ));
+            assert!(epoch.is_cancelled());
+            assert!(authenticate_uid(&server, old, owner).await.is_none());
+            assert_eq!(
+                authenticate_uid(&server, new, owner)
+                    .await
+                    .map(|(tier, _)| tier),
+                requested.map(|_| LocalApiAccessTier::Operator),
+            );
+            assert_eq!(
+                fs::metadata(&path).unwrap().mode() & 0o777,
+                if requested.is_some() { 0o666 } else { 0o600 },
+            );
+            assert_eq!(
+                LocalApiServer::load_operator(&data).unwrap(),
+                Some(requested.map(|uid| uid.to_string())),
+            );
+        }
+
+        assert_eq!(
+            timeout(Duration::from_secs(1), idle_operator.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        operator_session.await.unwrap();
+
+        let private_path = data.join("private.sock");
+        let BoundSocket {
+            listener: _private_listener,
+            guard,
+        } = bind_test_socket(&private_path).await.unwrap();
+        let private = LocalApiServer::new_unconfigured(
+            data.clone(),
+            LocalApiHostMode::UnixDaemon,
+            None,
+            LeaseRegistry::new(),
+        )
+        .with_unix_transport(
+            data.join("node"),
+            OperatorSocket {
+                guard,
+                owner,
+                separate: false,
+            },
+        );
+        assert!(matches!(
+            private
+                .handle_request(&context, set_operator(Some(old)))
+                .await,
+            LocalApiResponse::Error {
+                code: LocalApiErrorCode::InvalidArgument,
+                ..
+            }
+        ));
+        assert_eq!(
+            LocalApiServer::load_operator(&data).unwrap(),
+            Some(Some(new.to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_live_and_non_socket_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("api.sock");
+        let stale = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(stale);
+        let BoundSocket {
+            listener: live,
+            guard,
+        } = bind_test_socket(&path).await.unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        let error = bind_test_socket(&path).await.err().unwrap();
+        assert!(error.contains("socket lock is unavailable"));
+        assert!(UnixStream::connect(&path).await.is_ok());
+        drop(live);
+        drop(guard);
+        assert!(!path.exists());
+
+        fs::write(&path, b"keep").unwrap();
+        assert!(bind_test_socket(&path).await.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        fs::remove_file(&path).unwrap();
+        let target = temp.path().join("target");
+        fs::write(&target, b"keep").unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(bind_test_socket(&path).await.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn shutdown_guard_does_not_remove_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("api.sock");
+        let BoundSocket { listener, guard } = bind_test_socket(&path).await.unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        drop(listener);
+        drop(guard);
+        assert_eq!(fs::read(path).unwrap(), b"replacement");
+    }
+
+    #[tokio::test]
+    async fn corrupt_existing_node_is_not_unconfigured() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(data.join("node.key"), b"corrupt").unwrap();
+        let socket = temp.path().join("run").join("api.sock");
+        let result = run_unix_daemon(
+            UnixDaemonConfig {
+                data_dir: data,
+                socket_path: socket.clone(),
+                operator_uid: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(result.unwrap_err().contains("cannot open existing node"));
+        assert!(!socket.exists());
+    }
+
+    #[tokio::test]
+    async fn existing_empty_node_directory_has_explicit_remediation() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        fs::create_dir_all(data_dir.join("node")).unwrap();
+        let socket_path = temp.path().join("run").join("api.sock");
+        let err = run_unix_daemon(
+            UnixDaemonConfig {
+                data_dir,
+                socket_path: socket_path.clone(),
+                operator_uid: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("remove the empty node directory"));
+        assert!(!socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn paused_replacement_source_starts_down() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        fs::create_dir_all(data_dir.join("node")).unwrap();
+        let marker = data_dir.join("node/replacement.source");
+        fs::write(&marker, b"durable pause").unwrap();
+        let socket_path = temp.path().join("run").join("api.sock");
+        let shutdown = CancellationToken::new();
+        let daemon = tokio::spawn(run_unix_daemon(
+            UnixDaemonConfig {
+                data_dir,
+                socket_path: socket_path.clone(),
+                operator_uid: None,
+            },
+            shutdown.clone(),
+        ));
+        let mut caller = wait_for_socket(&socket_path).await;
+        let status = timeout(
+            Duration::from_secs(5),
+            connect_and_call(&mut caller, LocalApiRequest::Status),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            matches!(status, LocalApiResponse::Status { snapshot } if snapshot.stage == LocalApiStage::Down)
+        );
+        shutdown.cancel();
+        daemon.await.unwrap().unwrap();
+        assert_eq!(fs::read(marker).unwrap(), b"durable pause");
+    }
+
+    async fn wait_for_socket(socket_path: &Path) -> UnixStream {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match connect_unix_socket(socket_path).await {
+                    Ok(stream) => break stream,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("daemon did not bind")
+    }
+
+    #[tokio::test]
+    async fn unix_daemon_reopens_the_node_created_by_local_api() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = UnixDaemonConfig {
+            data_dir: temp.path().join("data"),
+            socket_path: temp.path().join("run").join("api.sock"),
+            operator_uid: None,
+        };
+        let shutdown = CancellationToken::new();
+        let daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
+        let mut stream = wait_for_socket(&config.socket_path).await;
+        let pong = timeout(
+            Duration::from_secs(5),
+            connect_and_call(&mut stream, LocalApiRequest::Ping { seq: 42 }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(pong, LocalApiResponse::Pong { seq: 42 }));
+        let status = timeout(
+            Duration::from_secs(5),
+            connect_and_call(&mut stream, LocalApiRequest::Status),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        match status {
+            LocalApiResponse::Status { snapshot } => {
+                assert_eq!(snapshot.stage, LocalApiStage::Unconfigured);
+                assert_eq!(snapshot.host_mode, LocalApiHostMode::UnixDaemon);
+                assert_eq!(snapshot.access_tier, LocalApiAccessTier::Admin);
+            }
+            _ => panic!("expected unconfigured status"),
+        }
+        let initialized = timeout(
+            Duration::from_secs(15),
+            connect_and_call(
+                &mut stream,
+                LocalApiRequest::Init {
+                    alias: Some("daemon".to_owned()),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(initialized, LocalApiResponse::Ok));
+        let LocalApiResponse::Status { snapshot: created } =
+            connect_and_call(&mut stream, LocalApiRequest::Status)
+                .await
+                .unwrap()
+        else {
+            panic!("expected initialized node status")
+        };
+        assert!(created.node_id.is_some());
+        assert!(config.data_dir.join("node").join("node.key").exists());
+        drop(stream);
+        shutdown.cancel();
+        daemon.await.unwrap().unwrap();
+        assert!(!config.socket_path.exists());
+
+        let shutdown = CancellationToken::new();
+        let daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
+        let mut stream = wait_for_socket(&config.socket_path).await;
+        let LocalApiResponse::Status { snapshot: reopened } =
+            connect_and_call(&mut stream, LocalApiRequest::Status)
+                .await
+                .unwrap()
+        else {
+            panic!("expected reopened node status")
+        };
+        assert_eq!(reopened.stage, LocalApiStage::Running);
+        assert_eq!(reopened.node_id, created.node_id);
+        assert_eq!(reopened.alias.as_deref(), Some("daemon"));
+        drop(stream);
+        shutdown.cancel();
+        daemon.await.unwrap().unwrap();
+        assert!(!config.socket_path.exists());
+    }
+}

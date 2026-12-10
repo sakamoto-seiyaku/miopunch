@@ -11,7 +11,7 @@ crate-type = ["rlib"]
 
 [workspace]
 resolver = "2"
-members = ["browser-probe", "crates/miocube-types", "crates/miocube-core", "crates/miocube-mdns", "crates/miocube-share-ipc", "vendor/iroh", "vendor/iroh-relay", "vendor/netwatch", "vendor/noq", "vendor/noq-proto", "vendor/portmapper", "vendor/swarm-discovery", "vendor/p2panda-auth", "vendor/p2panda-net", "vendor/p2panda-sync", "tools/native", "platform/windows-media"]
+members = ["browser-probe", "crates/miocube-types", "crates/miocube-core", "crates/miocube-cli", "crates/miocube-mdns", "crates/miocube-share-ipc", "vendor/iroh", "vendor/iroh-relay", "vendor/netwatch", "vendor/noq", "vendor/noq-proto", "vendor/portmapper", "vendor/swarm-discovery", "vendor/p2panda-auth", "vendor/p2panda-net", "vendor/p2panda-sync", "tools/native", "platform/windows-media"]
 default-members = ["."]
 
 [workspace.lints.clippy]

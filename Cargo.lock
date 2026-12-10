@@ -3712,6 +3712,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "miocube-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "libc",
+ "miocube-core",
+ "miocube-types",
+ "miopunch-native-probe",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "miocube-core"
 version = "0.1.0"
 dependencies = [

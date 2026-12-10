@@ -1,15 +1,19 @@
 //! Dedicated reverse-pairing receiver before a network has been selected.
 use crate::{
-    client_invitation::ClientInvitation,
+    client_invitation::{
+        BootstrapContact, ClientInvitation, MAX_CONTACT_ADDRESSES, MAX_INVITATION_BYTES,
+    },
     control_protocol::{AuthenticatedControl, OwnedControl},
     invitation_pairing::{PAIRING_ALPN, PairingGate, PairingInfo},
     native_client::{ClientError, DeviceAlias, NativeClient},
     native_network::{NativeNetwork, NodeError},
     resources::{ResourceConfig, ResourceUse},
+    tcp_transport::TcpTransport,
 };
-use iroh::endpoint::presets;
+use iroh::{EndpointAddr, TransportAddr, endpoint::presets};
 use std::{
-    net::Ipv4Addr,
+    io,
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -68,8 +72,8 @@ impl NativePairing {
             .await?;
         let mut address = endpoint.addr();
         address.addrs.retain(|route| match route {
-            iroh::TransportAddr::Ip(_) => !config.udp_direct_disabled,
-            iroh::TransportAddr::Relay(url) => config.allows(url.as_str(), ResourceUse::DataRelay),
+            TransportAddr::Ip(_) => !config.udp_direct_disabled,
+            TransportAddr::Relay(url) => config.allows(url.as_str(), ResourceUse::DataRelay),
             _ => false,
         });
         address.addrs.extend(
@@ -77,9 +81,9 @@ impl NativePairing {
                 .custom_addrs()
                 .into_iter()
                 .filter(|a| config.allows_custom(a))
-                .map(iroh::TransportAddr::Custom),
+                .map(TransportAddr::Custom),
         );
-        let bootstrap = crate::client_invitation::BootstrapContact {
+        let bootstrap = BootstrapContact {
             relays: config
                 .relay_map(ResourceUse::DataRelay)?
                 .urls::<Vec<_>>()
@@ -88,7 +92,7 @@ impl NativePairing {
                 .collect(),
             ..Default::default()
         };
-        let info = PairingInfo::new(address, bootstrap);
+        let info = PairingInfo::new(bound_pairing_addrs(address, &bootstrap)?, bootstrap);
         let saved = Arc::new(Mutex::new(None::<Vec<u8>>));
         let acknowledged = Arc::new(Mutex::new(None::<Vec<u8>>));
         let cancel = CancellationToken::new();
@@ -200,6 +204,73 @@ impl NativePairing {
     }
 }
 
+fn bound_pairing_addrs(
+    mut address: EndpointAddr,
+    bootstrap: &BootstrapContact,
+) -> io::Result<EndpointAddr> {
+    bootstrap.validate()?;
+    let mut ranked: Vec<_> = std::mem::take(&mut address.addrs).into_iter().collect();
+    ranked.sort_by_key(pairing_addr_priority);
+
+    // Measure the envelope with an empty address list and the largest possible
+    // JSON capability, so the selected routes fit regardless of the random bytes.
+    let mut envelope = serde_json::to_value(PairingInfo::new(address.clone(), bootstrap.clone()))
+        .map_err(io::Error::other)?;
+    envelope["capability"] = serde_json::to_value([u8::MAX; 32]).map_err(io::Error::other)?;
+    let mut size = serde_json::to_vec(&envelope)
+        .map_err(io::Error::other)?
+        .len();
+    let over_budget =
+        || io::Error::new(io::ErrorKind::InvalidInput, "pairing contact is too large");
+    if size > MAX_INVITATION_BYTES {
+        return Err(over_budget());
+    }
+
+    // Keep the longest priority prefix that fits. Every route after the first
+    // non-fitting one would have been dropped before it when trimming the tail.
+    for route in ranked.into_iter().take(MAX_CONTACT_ADDRESSES) {
+        size += serde_json::to_vec(&route).map_err(io::Error::other)?.len()
+            + usize::from(!address.addrs.is_empty());
+        if size > MAX_INVITATION_BYTES {
+            if route.is_relay() {
+                return Err(over_budget());
+            }
+            break;
+        }
+        address.addrs.insert(route);
+    }
+    Ok(address)
+}
+
+fn pairing_addr_priority(route: &TransportAddr) -> u8 {
+    match route {
+        TransportAddr::Relay(_) => 0,
+        TransportAddr::Ip(addr) if !is_local_pairing_ip(addr.ip()) => {
+            if addr.is_ipv4() {
+                1
+            } else {
+                2
+            }
+        }
+        TransportAddr::Custom(addr)
+            if TcpTransport::socket_addr(addr)
+                .is_ok_and(|addr| !is_local_pairing_ip(addr.ip())) =>
+        {
+            3
+        }
+        _ => 4,
+    }
+}
+
+fn is_local_pairing_ip(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_loopback()
+        || match ip {
+            IpAddr::V4(ip) => ip.is_link_local(),
+            IpAddr::V6(ip) => ip.is_unicast_link_local(),
+        }
+}
+
 /// A canceled handler can have published the complete node before its in-memory
 /// receipt was set. Retry may reopen that exact state, never overwrite another
 /// identity or invitation that appeared at the target path.
@@ -234,6 +305,82 @@ async fn save_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use miocube_core::transport_ids::tcp_address;
+
+    #[test]
+    fn pairing_address_limit_prefers_relays_and_routable_addresses() {
+        let id = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
+        let bootstrap = BootstrapContact {
+            relays: vec![
+                "https://relay-a.example/".into(),
+                "https://relay-b.example/".into(),
+            ],
+            ..Default::default()
+        };
+        let mut address = EndpointAddr::from_parts(
+            id,
+            bootstrap
+                .relays
+                .iter()
+                .map(|url| TransportAddr::Relay(url.parse().unwrap())),
+        );
+        for n in 1..=12 {
+            address.addrs.insert(TransportAddr::Ip(
+                format!("192.0.2.{n}:4433").parse().unwrap(),
+            ));
+            address.addrs.insert(TransportAddr::Ip(
+                format!("[2001:db8::{n}]:4433").parse().unwrap(),
+            ));
+        }
+        let mut expected = address.addrs.clone();
+        for n in 1..=24 {
+            let tcp =
+                TransportAddr::Custom(tcp_address(format!("192.0.2.{n}:4433").parse().unwrap()));
+            if n <= 6 {
+                expected.insert(tcp.clone());
+            }
+            address.addrs.extend([
+                tcp,
+                TransportAddr::Ip(format!("127.0.0.{n}:4433").parse().unwrap()),
+                TransportAddr::Ip(format!("[fe80::{n}]:4433").parse().unwrap()),
+                TransportAddr::Custom(tcp_address(format!("169.254.0.{n}:4433").parse().unwrap())),
+            ]);
+        }
+        assert!(address.addrs.len() > 80);
+
+        let bounded = bound_pairing_addrs(address, &bootstrap).unwrap();
+        assert_eq!(bounded.addrs.len(), MAX_CONTACT_ADDRESSES);
+        assert_eq!(bounded.addrs, expected);
+        PairingInfo::new(bounded, bootstrap).text().unwrap();
+    }
+
+    #[test]
+    fn pairing_byte_limit_trims_non_relay_tail_below_address_limit() {
+        let id = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
+        let bootstrap = BootstrapContact {
+            relays: vec!["https://relay.example/".into()],
+            ..Default::default()
+        };
+        let mut address = EndpointAddr::new(id)
+            .with_relay_url(bootstrap.relays[0].parse().unwrap())
+            .with_ip_addr("192.0.2.1:4433".parse().unwrap());
+        let expected = address.clone();
+        address
+            .addrs
+            .insert(TransportAddr::Custom(iroh_base::CustomAddr::from_parts(
+                1,
+                &vec![u8::MAX; MAX_INVITATION_BYTES],
+            )));
+        assert!(
+            PairingInfo::new(address.clone(), bootstrap.clone())
+                .encode()
+                .is_err()
+        );
+
+        let bounded = bound_pairing_addrs(address, &bootstrap).unwrap();
+        assert_eq!(bounded, expected);
+        PairingInfo::new(bounded, bootstrap).text().unwrap();
+    }
 
     #[tokio::test]
     async fn pairing_not_received_before_acknowledgement_and_closes_cleanly() {

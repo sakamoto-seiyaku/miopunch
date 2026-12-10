@@ -9,6 +9,7 @@ use ::windows::{
         System::{
             Com::IDataObject,
             Ole::{OleInitialize, OleSetClipboard, OleUninitialize},
+            RemoteDesktop::ProcessIdToSessionId,
         },
         UI::Shell::{DragQueryFileW, HDROP, IDataObjectAsyncCapability},
     },
@@ -784,6 +785,10 @@ impl Drop for OleGuard {
 }
 
 fn pump(owner: &Window, startup: SyncSender<Result<usize, ClipboardError>>) {
+    if let Err(error) = interactive() {
+        let _ = startup.send(Err(error));
+        return;
+    }
     let _ole = match unsafe { OleInitialize(None) } {
         Ok(()) => OleGuard,
         Err(_) => {
@@ -792,7 +797,6 @@ fn pump(owner: &Window, startup: SyncSender<Result<usize, ClipboardError>>) {
         }
     };
     let result = (|| {
-        interactive()?;
         let class: Vec<_> = "MioCubeClipboardRelay\0".encode_utf16().collect();
         let instance = unsafe { GetModuleHandleW(null_mut()) };
         let definition = WindowClass {
@@ -881,6 +885,8 @@ impl RelayHost {
         wake: Arc<tokio::sync::Notify>,
         rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
     ) -> Result<(Arc<Self>, watch::Receiver<Snapshot>), ClipboardError> {
+        // Refuse to start before even querying the clipboard sequence or formats.
+        interactive()?;
         let snapshot = Snapshot {
             revision: HostRevision(0),
             formats: Vec::new(),
@@ -1024,6 +1030,9 @@ pub(crate) fn capability() -> ClipboardCapability {
 }
 
 pub(crate) async fn current_capability() -> ClipboardCapability {
+    if let Err(error) = interactive() {
+        return ClipboardCapability::unavailable("windows/delayed-unicode", error.to_string());
+    }
     match tokio::task::spawn_blocking(|| ClipboardGuard::open(null_mut()).map(drop)).await {
         Ok(Ok(())) => available_capability(),
         _ => ClipboardCapability::unavailable(
@@ -1056,6 +1065,12 @@ fn desktop_name(handle: Handle) -> Option<Vec<u16>> {
     Some(name.into_iter().take_while(|unit| *unit != 0).collect())
 }
 fn interactive() -> Result<(), ClipboardError> {
+    let mut session_id = 0;
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session_id) }.is_err()
+        || session_id == 0
+    {
+        return Err(ClipboardError::Unavailable);
+    }
     let mut flags = UserFlags {
         inherit: 0,
         reserved: 0,

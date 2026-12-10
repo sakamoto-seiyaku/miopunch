@@ -41,11 +41,11 @@ use crate::{
     resources::{ContactClass, ResourceEndpoint},
 };
 
+pub use crate::device_name::DeviceAlias;
 pub use crate::native_file_transfer::{
     FileSelection, FileShareItem, FileShareItemOutcome, FileShareStatus, OwnedFileSelection,
 };
 pub use crate::native_files::FileReceiveFolder;
-pub use crate::device_name::DeviceAlias;
 pub use crate::{
     connection_coordinator::connection_diagnostic::LinkLog,
     native_link_throughput::{
@@ -168,6 +168,10 @@ pub(crate) struct NativeClientRuntime {
     admission_operation: Mutex<()>,
     pub(crate) rotation_confirmation: Arc<RotationConfirmation>,
 }
+tokio::task_local! {
+    static FILE_STORAGE_BACKEND: Arc<dyn crate::native_file_transfer::ExternalFileTransferBackend>;
+}
+
 impl NativeClient {
     pub async fn create(path: impl AsRef<Path>, bind: Ipv4Addr) -> Result<Self, ClientError> {
         Self::create_with_resources(path, bind, Default::default()).await
@@ -266,6 +270,13 @@ impl NativeClient {
         Self::start(NativeNetwork::open(path).await?, bind).await
     }
 
+    pub(crate) async fn with_external_file_backend<T>(
+        backend: Arc<dyn crate::native_file_transfer::ExternalFileTransferBackend>,
+        open: impl Future<Output = T>,
+    ) -> T {
+        FILE_STORAGE_BACKEND.scope(backend, open).await
+    }
+
     /// Reopen a fixture with its TCP listener but without in-band direct offers.
     #[cfg(feature = "miopunch-test-hooks")]
     #[doc(hidden)]
@@ -281,7 +292,12 @@ impl NativeClient {
     pub(crate) async fn start(node: NativeNetwork, bind: Ipv4Addr) -> Result<Self, ClientError> {
         let changes = node.store.changes.clone();
         let file_receive_preference = file_receive_preference(&node.directory);
-        let runtime = NativeClientRuntime::start(Arc::new(Mutex::new(node)), bind, Arc::new(AtomicU64::new(1))).await?;
+        let runtime = NativeClientRuntime::start(
+            Arc::new(Mutex::new(node)),
+            bind,
+            Arc::new(AtomicU64::new(1)),
+        )
+        .await?;
         let migration = Arc::new(MigrationDriver::new(changes, bind, runtime));
         let migration_cancel = migration.cancel.clone().drop_guard();
         Ok(Self {
@@ -316,15 +332,21 @@ impl NativeClient {
     pub async fn close(self) -> Result<(), ClientError> {
         self.runtime().desktop_input.close().await;
         self.migration.stop().await?;
-        let migration = Arc::try_unwrap(self.migration).map_err(|_| "client migration still owned")?;
+        let migration =
+            Arc::try_unwrap(self.migration).map_err(|_| "client migration still owned")?;
         Arc::try_unwrap(migration.into_runtime())
             .map_err(|_| "client runtime still owned")?
-            .close().await
+            .close()
+            .await
     }
 }
 
 impl NativeClientRuntime {
-    pub(crate) async fn start(shared_node: Arc<Mutex<NativeNetwork>>, bind: Ipv4Addr, service_handles: Arc<AtomicU64>) -> Result<Self, ClientError> {
+    pub(crate) async fn start(
+        shared_node: Arc<Mutex<NativeNetwork>>,
+        bind: Ipv4Addr,
+        service_handles: Arc<AtomicU64>,
+    ) -> Result<Self, ClientError> {
         Self::start_with_bind_handoff(shared_node, bind, service_handles, async { Ok(()) }).await
     }
 
@@ -352,11 +374,16 @@ impl NativeClientRuntime {
             .register_protocol(crate::web::WEB_ALPN, ProtocolScope::Member);
         node.admission_gate()
             .register_protocol(crate::terminal::TERMINAL_ALPN, ProtocolScope::Member);
-        for protocol in [crate::forwarding::Protocol::Tcp, crate::forwarding::Protocol::Udp] {
-            node.admission_gate().register_protocol(protocol.alpn(), ProtocolScope::Member);
+        for protocol in [
+            crate::forwarding::Protocol::Tcp,
+            crate::forwarding::Protocol::Udp,
+        ] {
+            node.admission_gate()
+                .register_protocol(protocol.alpn(), ProtocolScope::Member);
         }
         for alpn in crate::clipboard::CLIPBOARD_ALPNS {
-            node.admission_gate().register_protocol(alpn, ProtocolScope::Member);
+            node.admission_gate()
+                .register_protocol(alpn, ProtocolScope::Member);
         }
         node.admission_gate()
             .register_protocol(crate::file_transfer::FILE_ALPN, ProtocolScope::Member);
@@ -392,19 +419,39 @@ impl NativeClientRuntime {
         );
         let resources_config = node.resource_configuration()?;
         resources_config.validate_contact_facilities()?;
-        ResourceEndpoint::validate_contact_timeout(Duration::from_millis(resources_config.maintenance.contact_timeout_ms))?;
-        let forwarding = crate::native_forwarding::NativeForwarding::new(node.admission_gate().clone(), resources_config.business_channel, service_handles.clone())?;
+        ResourceEndpoint::validate_contact_timeout(Duration::from_millis(
+            resources_config.maintenance.contact_timeout_ms,
+        ))?;
+        let forwarding = crate::native_forwarding::NativeForwarding::new(
+            node.admission_gate().clone(),
+            resources_config.business_channel,
+            service_handles.clone(),
+        )?;
         crate::native_custody::validate(&node)?;
         let mut services = crate::native_services::NativeServices::load(&node).await?;
-        let files = Arc::new(crate::native_file_transfer::NativeFiles::open(
-            node.admission_gate().clone(),
-            forwarding.channel_budget.clone(),
-            &node.directory,
-            services.guest.as_ref().map(crate::service_policy::GuestInvitation::id),
-        )?);
-        let desktop_input = crate::native_desktop_input::NativeDesktopInput::open(node.directory.join("desktop-input.json"))?;
+        if let Ok(backend) = FILE_STORAGE_BACKEND.try_with(Arc::clone) {
+            node.external_file_backend = Some(backend);
+        }
+        use crate::native_file_transfer::NativeFiles;
+        let gate = node.admission_gate().clone();
+        let budget = forwarding.channel_budget.clone();
+        let guest = services
+            .guest
+            .as_ref()
+            .map(crate::service_policy::GuestInvitation::id);
+        let files = Arc::new(match node.external_file_backend.clone() {
+            Some(backend) => {
+                NativeFiles::open_with_backend(gate, budget, &node.directory, guest, Some(backend))
+            }
+            None => NativeFiles::open(gate, budget, &node.directory, guest),
+        }?);
+        let desktop_input = crate::native_desktop_input::NativeDesktopInput::open(
+            node.directory.join("desktop-input.json"),
+        )?;
         let desktop_stream = Arc::new(crate::desktop_stream_experiment::Provider::default());
-        services.declare_desktop_input(&node, &files, desktop_input.capability()).await?;
+        services
+            .declare_desktop_input(&node, &files, desktop_input.capability())
+            .await?;
         services.declare_files(&node, &files, false).await?;
         services
             .declare_clipboard(
@@ -414,18 +461,25 @@ impl NativeClientRuntime {
                 false,
             )
             .await?;
-        for protocol in [crate::forwarding::Protocol::Tcp, crate::forwarding::Protocol::Udp] {
+        for protocol in [
+            crate::forwarding::Protocol::Tcp,
+            crate::forwarding::Protocol::Udp,
+        ] {
             let access = services.access(&node).await?;
             if let Some(change) = access.declaration_change(protocol.service(), true, false) {
                 services.apply(&node, &files, change).await?;
             }
         }
         let access = services.access(&node).await?;
-        if let Some(change) = access.declaration_change(crate::service_policy::Service::Web, true, false) {
+        if let Some(change) =
+            access.declaration_change(crate::service_policy::Service::Web, true, false)
+        {
             services.apply(&node, &files, change).await?;
         }
         let access = services.access(&node).await?;
-        if let Some(change) = access.declaration_change(crate::service_policy::Service::Terminal, false, false) {
+        if let Some(change) =
+            access.declaration_change(crate::service_policy::Service::Terminal, false, false)
+        {
             services.apply(&node, &files, change).await?;
         }
         let access = services.access(&node).await?;
@@ -435,13 +489,25 @@ impl NativeClientRuntime {
             files.clone(),
             forwarding.channel_budget.clone(),
         );
-        let web = crate::native_web::NativeWeb::new(node.admission_gate().clone(), service_handles.clone());
+        let web = crate::native_web::NativeWeb::new(
+            node.admission_gate().clone(),
+            service_handles.clone(),
+        );
         let terminal = crate::native_terminal::NativeTerminal::new(
             node.admission_gate().clone(),
             forwarding.channel_budget.clone(),
             service_handles.clone(),
         );
-        services.attach_runtimes(&files, &clipboard, &forwarding, &web, &terminal, &desktop_input, &desktop_stream, access);
+        services.attach_runtimes(
+            &files,
+            &clipboard,
+            &forwarding,
+            &web,
+            &terminal,
+            &desktop_input,
+            &desktop_stream,
+            access,
+        );
         let services = Arc::new(Mutex::new(services));
         before_bind.await?;
         // Keep the transport bind future out of the caller's startup stack.
@@ -452,31 +518,35 @@ impl NativeClientRuntime {
             .expect("native client member owner")
             .clone();
         resources.install_member_repair();
-        resources.endpoint().set_alpns(vec![
-            ADMISSION_REQUEST_ALPN.to_vec(),
-            PRECODE_REQUEST_ALPN.to_vec(),
-            ADMISSION_RECEIPT_ALPN.to_vec(),
-            ADMISSION_ROTATION_ALPN.to_vec(),
-            ROTATION_DELIVERY_ALPN.to_vec(),
-            MEMBER_MESSAGE.to_vec(),
-            crate::connection_coordinator::MEMBER_ALPN.to_vec(),
-            crate::native_network::FUSED_MEMBER_ALPN.to_vec(),
-            crate::connection_recovery::CONNECTION_RECOVERY_ALPN.to_vec(),
-            crate::web::WEB_ALPN.to_vec(),
-            crate::terminal::TERMINAL_ALPN.to_vec(),
-            crate::forwarding::TCP_ALPN.to_vec(),
-            crate::forwarding::UDP_ALPN.to_vec(),
-
-            crate::file_transfer::FILE_ALPN.to_vec(),
-            crate::service_policy::POLICY_ALPN.to_vec(),
-            crate::device_operation::DEVICE_ALPN.to_vec(),
-            crate::credential_custody::CUSTODY_ALPN.to_vec(),
-            crate::device_operation::DEVICE_RESULT_ALPN.to_vec(),
-            crate::device_protocol::DEPARTURE_ALPN.to_vec(),
-            crate::device_protocol::REMOVAL_ALPN.to_vec(),
-            crate::management_recovery::MANAGEMENT_RECOVERY_ALPN.to_vec(),
-            crate::service_policy::GUEST_ALPN.to_vec(),
-        ].into_iter().chain(crate::clipboard::CLIPBOARD_ALPNS.map(<[u8]>::to_vec)).collect());
+        resources.endpoint().set_alpns(
+            vec![
+                ADMISSION_REQUEST_ALPN.to_vec(),
+                PRECODE_REQUEST_ALPN.to_vec(),
+                ADMISSION_RECEIPT_ALPN.to_vec(),
+                ADMISSION_ROTATION_ALPN.to_vec(),
+                ROTATION_DELIVERY_ALPN.to_vec(),
+                MEMBER_MESSAGE.to_vec(),
+                crate::connection_coordinator::MEMBER_ALPN.to_vec(),
+                crate::native_network::FUSED_MEMBER_ALPN.to_vec(),
+                crate::connection_recovery::CONNECTION_RECOVERY_ALPN.to_vec(),
+                crate::web::WEB_ALPN.to_vec(),
+                crate::terminal::TERMINAL_ALPN.to_vec(),
+                crate::forwarding::TCP_ALPN.to_vec(),
+                crate::forwarding::UDP_ALPN.to_vec(),
+                crate::file_transfer::FILE_ALPN.to_vec(),
+                crate::service_policy::POLICY_ALPN.to_vec(),
+                crate::device_operation::DEVICE_ALPN.to_vec(),
+                crate::credential_custody::CUSTODY_ALPN.to_vec(),
+                crate::device_operation::DEVICE_RESULT_ALPN.to_vec(),
+                crate::device_protocol::DEPARTURE_ALPN.to_vec(),
+                crate::device_protocol::REMOVAL_ALPN.to_vec(),
+                crate::management_recovery::MANAGEMENT_RECOVERY_ALPN.to_vec(),
+                crate::service_policy::GUEST_ALPN.to_vec(),
+            ]
+            .into_iter()
+            .chain(crate::clipboard::CLIPBOARD_ALPNS.map(<[u8]>::to_vec))
+            .collect(),
+        );
         drop(node);
         let node = shared_node;
         let cancel = CancellationToken::new();
@@ -502,15 +572,26 @@ impl NativeClientRuntime {
             let terminal = terminal.clone();
             let member_contacts = resources.member_contacts.clone();
             let members = native_member_services::MemberServices {
-                terminal: terminal.clone(), files: files.clone(), forwarding: forwarding.clone(),
-                web: web.clone(), clipboard: clipboard.clone(), node: node.clone(), policies: services.clone(),
+                terminal: terminal.clone(),
+                files: files.clone(),
+                forwarding: forwarding.clone(),
+                web: web.clone(),
+                clipboard: clipboard.clone(),
+                node: node.clone(),
+                policies: services.clone(),
                 desktop_input: desktop_input.clone(),
                 desktop_stream: desktop_stream.clone(),
                 link_probes: link_probes.clone(),
                 resources: resources.clone(),
                 member_contacts: member_contacts.clone(),
-                member_relay: resources.member_relay.as_ref().expect("native member relay").clone(),
-                relay_budget: Duration::from_millis(resources.maintenance_policy().contact_timeout_ms),
+                member_relay: resources
+                    .member_relay
+                    .as_ref()
+                    .expect("native member relay")
+                    .clone(),
+                relay_budget: Duration::from_millis(
+                    resources.maintenance_policy().contact_timeout_ms,
+                ),
             };
             let member_sessions = MemberSessionRegistry::new(cancel.clone());
             {
@@ -536,11 +617,15 @@ impl NativeClientRuntime {
                     replacement_ready.clone(),
                 ));
                 background.spawn(native_admission_rotation::maintain(
-                    node.clone(), resources.clone(),
-                    recovery_saved.clone(), replacement_ready.clone(),
+                    node.clone(),
+                    resources.clone(),
+                    recovery_saved.clone(),
+                    replacement_ready.clone(),
                 ));
                 background.spawn(native_admission_rotation::commit_when_ready(
-                    node.clone(), resources.clone(), rotation_confirmation,
+                    node.clone(),
+                    resources.clone(),
+                    rotation_confirmation,
                 ));
                 background.spawn(sync_member_management(
                     members.clone(),
@@ -814,7 +899,9 @@ impl NativeClientRuntime {
             web,
             _terminal_owner: crate::native_terminal::TerminalOwner(terminal.clone()),
             terminal,
-            _desktop_input_owner: crate::native_desktop_input::DesktopInputOwner(desktop_input.clone()),
+            _desktop_input_owner: crate::native_desktop_input::DesktopInputOwner(
+                desktop_input.clone(),
+            ),
             desktop_input,
             desktop_stream,
             link_probes,
@@ -915,7 +1002,6 @@ impl NativeClient {
         let node = client_runtime.node.lock().await;
         client_runtime.status_of(&node).await
     }
-
 }
 
 impl NativeClientRuntime {
@@ -928,9 +1014,16 @@ impl NativeClientRuntime {
         };
         let status = node.status();
         let membership_ended = node.membership_ended();
-        let member_display_names = node.device_naming.names.display_names(status.members.iter().map(|(id, _)| *id));
+        let member_display_names = node
+            .device_naming
+            .names
+            .display_names(status.members.iter().map(|(id, _)| *id));
         ClientStatus {
-            display_name: node.device_naming.names.name(status.node_id).map(str::to_owned),
+            display_name: node
+                .device_naming
+                .names
+                .name(status.node_id)
+                .map(str::to_owned),
             has_device_alias: node.device_naming.has_alias(),
             member_display_names,
             node: status,
@@ -945,7 +1038,6 @@ impl NativeClientRuntime {
             replacement_ready: self.replacement_ready.load(Ordering::Acquire),
         }
     }
-
 }
 
 impl NativeClient {
@@ -968,7 +1060,6 @@ impl NativeClient {
         node.use_system_device_name(&name)?;
         Ok(())
     }
-
 }
 
 impl NativeClientRuntime {
@@ -994,7 +1085,6 @@ impl NativeClientRuntime {
             cursor: node.store.changes.cursor(),
         })
     }
-
 }
 
 impl NativeClient {
@@ -1004,7 +1094,6 @@ impl NativeClient {
         let client_runtime = self.runtime();
         NativeClientRuntime::read_admission_attempt(&*client_runtime.node.lock().await).await
     }
-
 }
 
 impl NativeClientRuntime {
@@ -1013,7 +1102,9 @@ impl NativeClientRuntime {
             && node.store.local_admission_progress().await?.is_none()
             && let Ok(Some(attempt)) = Self::read_admission_attempt(node).await
         {
-            node.store.save_local_admission_progress(attempt.request_id, attempt.progress).await?;
+            node.store
+                .save_local_admission_progress(attempt.request_id, attempt.progress)
+                .await?;
         }
         Ok(())
     }
@@ -1021,7 +1112,9 @@ impl NativeClientRuntime {
     pub(crate) async fn read_admission_attempt(
         node: &NativeNetwork,
     ) -> Result<Option<AdmissionAttempt>, ClientError> {
-        let Some(binding) = node.join else { return Ok(None) };
+        let Some(binding) = node.join else {
+            return Ok(None);
+        };
         let Some(invitation) = crate::client_contact::load_invitation(node)? else {
             return Ok(None);
         };
@@ -1029,13 +1122,16 @@ impl NativeClientRuntime {
             return Err("saved invitation does not match the local request".into());
         }
         let code = invitation.code()?;
-        let request_id = code.map_or(binding.request_id, |code| code.request_id(binding.request_id));
+        let request_id = code.map_or(binding.request_id, |code| {
+            code.request_id(binding.request_id)
+        });
         let stage = node.admission_stage();
         let progress = match node.store.local_admission_progress().await? {
             Some((attempt, authorization)) if attempt.request_id == request_id => {
                 if attempt.progress == ApplicationProgress::Delivered
                     && authorization.is_some_and(|id| {
-                        node.store.membership_authorization_valid(id, node.node_key.verifying_key())
+                        node.store
+                            .membership_authorization_valid(id, node.node_key.verifying_key())
                     })
                     && p2panda_core::VerifyingKey::from_bytes(binding.invitation.contact.as_bytes())
                         .is_ok_and(|provider| node.is_admin(provider))
@@ -1055,12 +1151,21 @@ impl NativeClientRuntime {
             },
         };
         let progress = match (progress, stage) {
-            _ if code.is_none() && node.manual_request_declined().await? => ApplicationProgress::Rejected,
-            (ApplicationProgress::Authorized, AdmissionStage::Complete) => ApplicationProgress::Complete,
-            (ApplicationProgress::Complete, AdmissionStage::PendingMaterials) => ApplicationProgress::Authorized,
+            _ if code.is_none() && node.manual_request_declined().await? => {
+                ApplicationProgress::Rejected
+            }
+            (ApplicationProgress::Authorized, AdmissionStage::Complete) => {
+                ApplicationProgress::Complete
+            }
+            (ApplicationProgress::Complete, AdmissionStage::PendingMaterials) => {
+                ApplicationProgress::Authorized
+            }
             _ => progress,
         };
-        Ok(Some(AdmissionAttempt { request_id, progress }))
+        Ok(Some(AdmissionAttempt {
+            request_id,
+            progress,
+        }))
     }
 }
 
@@ -1112,7 +1217,9 @@ impl NativeClient {
         let bytes = serde_json::to_vec(&folder)?;
         let directory = tokio::task::spawn_blocking(move || folder.writable_directory()).await??;
         crate::native_files::replace_private_contents(&self.file_receive_preference, &bytes)?;
-        self.runtime().files.set_receive_directory(directory.clone());
+        self.runtime()
+            .files
+            .set_receive_directory(directory.clone());
         Ok(directory)
     }
 
@@ -1135,15 +1242,20 @@ impl NativeClient {
     ) -> Result<(), ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
-        let _writer = crate::native_services::NativeServices::lock_policy_writer(&client_runtime.services).await;
+        let _writer =
+            crate::native_services::NativeServices::lock_policy_writer(&client_runtime.services)
+                .await;
         let node = client_runtime.node.lock().await;
         {
             let mut services = client_runtime.services.lock().await;
             let access = services.access(&node).await?;
-            if node.admission_stage() != AdmissionStage::Complete && access.guest_pairs().is_empty() {
+            if node.admission_stage() != AdmissionStage::Complete && access.guest_pairs().is_empty()
+            {
                 return Err("membership required".into());
             }
-            services.refresh_access(&node, &client_runtime.files).await?;
+            services
+                .refresh_access(&node, &client_runtime.files)
+                .await?;
         }
         client_runtime.files.enable(directory).await?;
         if let Err(error) = client_runtime
@@ -1163,7 +1275,8 @@ impl NativeClient {
 impl NativeClientRuntime {
     async fn disable_files(&self) -> Result<(), ClientError> {
         self.files.disable().await;
-        let _writer = crate::native_services::NativeServices::lock_policy_writer(&self.services).await;
+        let _writer =
+            crate::native_services::NativeServices::lock_policy_writer(&self.services).await;
         let node = self.node.lock().await;
         self.services
             .lock()
@@ -1204,9 +1317,18 @@ impl NativeClient {
         address: EndpointAddr,
         path: impl AsRef<Path>,
     ) -> Result<String, ClientError> {
+        if self.runtime().files.has_external_backend() {
+            return Err(crate::file_transfer::FileError::ServiceDisabled.into());
+        }
         let selection = FileSelection::open(path).await?;
-        self.send_file_source(address, selection.name, selection.size, selection.source, Some(selection.path))
-            .await
+        self.send_file_source(
+            address,
+            selection.name,
+            selection.size,
+            selection.source,
+            Some(selection.path),
+        )
+        .await
     }
 
     pub async fn send_selected_file(
@@ -1214,8 +1336,14 @@ impl NativeClient {
         peer: iroh::EndpointId,
         selection: FileSelection,
     ) -> Result<String, ClientError> {
-        self.send_file_source(EndpointAddr::new(peer), selection.name, selection.size, selection.source, Some(selection.path))
-            .await
+        self.send_file_source(
+            EndpointAddr::new(peer),
+            selection.name,
+            selection.size,
+            selection.source,
+            Some(selection.path),
+        )
+        .await
     }
 
     /// Start one file job from the source owned by the caller's selection.
@@ -1230,6 +1358,56 @@ impl NativeClient {
             .await
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn send_staged_local_file(
+        &self,
+        target: EndpointAddr,
+        relative_name: &str,
+        staged_path: &Path,
+    ) -> Result<String, ClientError> {
+        let selection = FileSelection::open(staged_path).await?;
+        // The private spool handle is retained by the job. No source path is
+        // sent to the interactive backend or retained in the user-file journal.
+        self.send_file_source(
+            target,
+            relative_name.to_owned(),
+            selection.size,
+            selection.source,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_companion_share(
+        &self,
+        peer: iroh::EndpointId,
+        descriptor: crate::native_file_transfer::DragFile,
+        source: Arc<dyn crate::native_file_transfer::DragSource>,
+    ) -> Result<String, ClientError> {
+        let runtime = self.ready_file_sender().await?;
+        Ok(runtime.files.start_companion_share(
+            runtime.resources.clone(),
+            EndpointAddr::new(peer),
+            descriptor,
+            source,
+        )?)
+    }
+
+    pub(crate) async fn continue_companion_share(
+        &self,
+        task: &str,
+        descriptor: crate::native_file_transfer::DragFile,
+        source: Arc<dyn crate::native_file_transfer::DragSource>,
+    ) -> Result<(), ClientError> {
+        let runtime = self.ready_file_sender().await?;
+        Ok(runtime.files.continue_companion_send(
+            runtime.resources.clone(),
+            task,
+            descriptor,
+            source,
+        )?)
+    }
+
     async fn send_file_source(
         &self,
         address: EndpointAddr,
@@ -1239,9 +1417,14 @@ impl NativeClient {
         path: Option<PathBuf>,
     ) -> Result<String, ClientError> {
         let runtime = self.ready_file_sender().await?;
-        Ok(runtime
-            .files
-            .start_file(runtime.resources.clone(), address, name, size, source, path)?)
+        Ok(runtime.files.start_file(
+            runtime.resources.clone(),
+            address,
+            name,
+            size,
+            source,
+            path,
+        )?)
     }
 
     /// Give one immutable device target to all the files in this selection.
@@ -1268,10 +1451,13 @@ impl NativeClient {
             let node = client_runtime.node.lock().await;
             let mut services = client_runtime.services.lock().await;
             let access = services.access(&node).await?;
-            if node.admission_stage() != AdmissionStage::Complete && access.guest_pairs().is_empty() {
+            if node.admission_stage() != AdmissionStage::Complete && access.guest_pairs().is_empty()
+            {
                 return Err("membership required".into());
             }
-            services.refresh_access(&node, &client_runtime.files).await?;
+            services
+                .refresh_access(&node, &client_runtime.files)
+                .await?;
         }
         Ok(client_runtime)
     }
@@ -1290,19 +1476,29 @@ impl NativeClient {
     /// Continue the paused task with its still-selected source and original peer.
     pub async fn continue_file(&self, id: &str) -> Result<(), ClientError> {
         let runtime = self.ready_file_sender().await?;
-        Ok(runtime.files.continue_send(runtime.resources.clone(), id, None, false)?)
+        Ok(runtime
+            .files
+            .continue_send(runtime.resources.clone(), id, None, false)?)
     }
 
     /// Use a newly selected source only if it matches the paused task's content.
-    pub async fn continue_file_from_path(&self, id: &str, path: PathBuf) -> Result<(), ClientError> {
+    pub async fn continue_file_from_path(
+        &self,
+        id: &str,
+        path: PathBuf,
+    ) -> Result<(), ClientError> {
         let runtime = self.ready_file_sender().await?;
-        Ok(runtime.files.continue_send(runtime.resources.clone(), id, Some(path), false)?)
+        Ok(runtime
+            .files
+            .continue_send(runtime.resources.clone(), id, Some(path), false)?)
     }
 
     /// Ask whether the receiving device saved the original task. This never uploads a file.
     pub async fn check_file_result(&self, id: &str) -> Result<(), ClientError> {
         let runtime = self.ready_file_sender().await?;
-        Ok(runtime.files.continue_send(runtime.resources.clone(), id, None, true)?)
+        Ok(runtime
+            .files
+            .continue_send(runtime.resources.clone(), id, None, true)?)
     }
 
     /// Look up the file or directory that was published by a completed receive.
@@ -1313,7 +1509,9 @@ impl NativeClient {
             .tasks
             .status_for(id)
             .ok_or("没有可打开的本机接收文件。")?;
-        let path = task.saved_receive_path().ok_or("没有可打开的本机接收文件。")?;
+        let path = task
+            .saved_receive_path()
+            .ok_or("没有可打开的本机接收文件。")?;
         let metadata = tokio::fs::symlink_metadata(path).await?;
         if (task.directory && !metadata.is_dir()) || (!task.directory && !metadata.is_file()) {
             return Err("保存位置的项目类型已更改。".into());
@@ -1339,9 +1537,15 @@ impl NativeClient {
         Ok(client_runtime.files.tasks.disconnect(id)?)
     }
     #[cfg(feature = "nat-lab-test-hooks")]
-    pub async fn test_file_records(&self, address: EndpointAddr) -> Result<crate::data_stream::DataStream, ClientError> {
+    pub async fn test_file_records(
+        &self,
+        address: EndpointAddr,
+    ) -> Result<crate::data_stream::DataStream, ClientError> {
         let runtime = self.ready_file_sender().await?;
-        Ok(runtime.files.test_file_records(runtime.resources.clone(), address).await?)
+        Ok(runtime
+            .files
+            .test_file_records(runtime.resources.clone(), address)
+            .await?)
     }
 
     #[cfg(feature = "nat-lab-test-hooks")]
@@ -1354,7 +1558,10 @@ impl NativeClient {
     }
     #[cfg(feature = "nat-lab-test-hooks")]
     pub fn test_cut_file_after(&self, name: String, after: u64, permanent: bool) {
-        self.runtime().files.tasks.test_cut_after(name, after, permanent);
+        self.runtime()
+            .files
+            .tasks
+            .test_cut_after(name, after, permanent);
     }
     pub fn approve_file(&self, id: &str) -> Result<bool, ClientError> {
         let client_runtime = self.runtime();
@@ -1369,7 +1576,12 @@ impl NativeClient {
         client_runtime.require_ready()?;
         let (address, bootstrap) = client_runtime.resources.invitation_contact()?;
         Ok(ClientInvitation::new(
-            client_runtime.node.lock().await.manual_invitation()?.encode(),
+            client_runtime
+                .node
+                .lock()
+                .await
+                .manual_invitation()?
+                .encode(),
             address,
             None,
             bootstrap,
@@ -1402,12 +1614,22 @@ impl NativeClient {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         let code = invitation.code()?.ok_or("not a precode")?;
-        Ok(client_runtime.node.lock().await.revoke_precode(&code).await?)
+        Ok(client_runtime
+            .node
+            .lock()
+            .await
+            .revoke_precode(&code)
+            .await?)
     }
     pub async fn precode_uses(&self, invitation: &ClientInvitation) -> Result<u64, ClientError> {
         let client_runtime = self.runtime();
         let code = invitation.code()?.ok_or("not a precode")?;
-        let status = client_runtime.node.lock().await.precode_usage_status(&code).await?;
+        let status = client_runtime
+            .node
+            .lock()
+            .await
+            .precode_usage_status(&code)
+            .await?;
         if !status.count_trusted {
             return Err("untrusted precode count".into());
         }
@@ -1435,7 +1657,11 @@ impl NativeClient {
             .await?
             .into_iter()
             .map(|request| {
-                let name = node.device_naming.names.name(request.applicant).map(str::to_owned);
+                let name = node
+                    .device_naming
+                    .names
+                    .name(request.applicant)
+                    .map(str::to_owned);
                 (request, name)
             })
             .collect())
@@ -1458,10 +1684,17 @@ impl NativeClient {
         client_runtime.require_ready()?;
         let mut node = client_runtime.node.lock().await;
         node.recover_admission_state().await?;
-        Ok(node.store.admission_history().await?
+        Ok(node
+            .store
+            .admission_history()
+            .await?
             .into_iter()
             .map(|entry| {
-                let name = node.device_naming.names.name(entry.applicant).map(str::to_owned);
+                let name = node
+                    .device_naming
+                    .names
+                    .name(entry.applicant)
+                    .map(str::to_owned);
                 (entry, name)
             })
             .collect())
@@ -1489,7 +1722,10 @@ impl NativeClient {
     /// Explicitly start a fresh request under this device identity. The full
     /// invitation may be an ordinary invitation or a new precode. Newly
     /// imported contact facilities take effect the next time the SDK opens.
-    pub async fn new_rejoin_attempt(&self, invitation: &ClientInvitation) -> Result<(), ClientError> {
+    pub async fn new_rejoin_attempt(
+        &self,
+        invitation: &ClientInvitation,
+    ) -> Result<(), ClientError> {
         let client_runtime = self.runtime();
         let _operation = client_runtime.admission_operation.lock().await;
         let mut node = client_runtime.node.lock().await;
@@ -1506,9 +1742,10 @@ impl NativeClient {
                 return Err("rejoining with a precode requires a new code".into());
             }
         }
-        client_runtime.start_admission_attempt(&mut node, invitation).await
+        client_runtime
+            .start_admission_attempt(&mut node, invitation)
+            .await
     }
-
 }
 
 fn file_receive_preference(node: &Path) -> PathBuf {
@@ -1538,28 +1775,40 @@ impl NativeClientRuntime {
             return Err("invitation belongs to another network".into());
         }
         let config = crate::client_contact::import_contact(
-            node.resource_configuration()?, invitation.bootstrap(),
+            node.resource_configuration()?,
+            invitation.bootstrap(),
         )?;
         node.save_resource_configuration(&config)?;
-        node.begin_rejoin_with_contact(material, Some(invitation)).await?;
-        self.services.lock().await.refresh_access(node, &self.files).await?;
+        node.begin_rejoin_with_contact(material, Some(invitation))
+            .await?;
+        self.services
+            .lock()
+            .await
+            .refresh_access(node, &self.files)
+            .await?;
         Ok(())
     }
-
 }
 
 impl NativeClient {
     pub async fn new_saved_manual_attempt(&self) -> Result<(), ClientError> {
         let client_runtime = self.runtime();
         let _operation = client_runtime.admission_operation.lock().await;
-        client_runtime.begin_new_manual_attempt(&client_runtime.saved_admission_invitation().await?).await
+        client_runtime
+            .begin_new_manual_attempt(&client_runtime.saved_admission_invitation().await?)
+            .await
     }
     pub async fn approve(&self, request: &AdmissionRequest) -> Result<AdmissionStage, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         let mut node = client_runtime.node.lock().await;
         let stage = node.approve_manual_admission(request).await?.stage;
-        client_runtime.services.lock().await.refresh_access(&node, &client_runtime.files).await?;
+        client_runtime
+            .services
+            .lock()
+            .await
+            .refresh_access(&node, &client_runtime.files)
+            .await?;
         Ok(stage)
     }
     /// Resume the same durable SDK attempt. Complete is returned only after
@@ -1592,16 +1841,20 @@ impl NativeClient {
     ) -> Result<AdmissionStage, ClientError> {
         let client_runtime = self.runtime();
         let _operation = client_runtime.admission_operation.lock().await;
-        client_runtime.receive_admission(&client_runtime.saved_admission_invitation().await?, !authorization_only)
+        client_runtime
+            .receive_admission(
+                &client_runtime.saved_admission_invitation().await?,
+                !authorization_only,
+            )
             .await
     }
-
 }
 
 impl NativeClientRuntime {
     async fn saved_admission_invitation(&self) -> Result<ClientInvitation, ClientError> {
         let node = self.node.lock().await;
-        crate::client_contact::load_invitation(&node)?.ok_or_else(|| "no saved admission invitation".into())
+        crate::client_contact::load_invitation(&node)?
+            .ok_or_else(|| "no saved admission invitation".into())
     }
 
     pub(crate) async fn select_precode(
@@ -1623,9 +1876,16 @@ impl NativeClientRuntime {
         Ok(())
     }
 
-    fn save_selected_invitation(node: &NativeNetwork, invitation: &ClientInvitation) -> Result<(), ClientError> {
+    fn save_selected_invitation(
+        node: &NativeNetwork,
+        invitation: &ClientInvitation,
+    ) -> Result<(), ClientError> {
         let saved = crate::client_contact::load_invitation(node)?;
-        if saved.as_ref().map(ClientInvitation::encode).transpose()?.as_deref()
+        if saved
+            .as_ref()
+            .map(ClientInvitation::encode)
+            .transpose()?
+            .as_deref()
             != Some(invitation.encode()?.as_slice())
         {
             let attempt_changed = saved
@@ -1650,7 +1910,11 @@ impl NativeClientRuntime {
         if let Some(code) = &code {
             let mut node = self.node.lock().await;
             Self::select_precode(&mut node, code, invitation, None).await?;
-            self.services.lock().await.refresh_access(&node, &self.files).await?;
+            self.services
+                .lock()
+                .await
+                .refresh_access(&node, &self.files)
+                .await?;
         } else {
             let node = self.node.lock().await;
             if node.membership_ended() {
@@ -1686,18 +1950,25 @@ impl NativeClientRuntime {
             if let ManualExchange::Materials(delivery) = exchange {
                 if save {
                     let result = node.complete_manual_admission(delivery).await;
-                    self.services.lock().await.refresh_access(&node, &self.files).await?;
+                    self.services
+                        .lock()
+                        .await
+                        .refresh_access(&node, &self.files)
+                        .await?;
                     return Ok(result?);
                 }
             }
-            self.services.lock().await.refresh_access(&node, &self.files).await?;
+            self.services
+                .lock()
+                .await
+                .refresh_access(&node, &self.files)
+                .await?;
             Ok(node.admission_stage())
         }
         .await;
         connection.close(0u32.into(), b"client admission ended");
         result
     }
-
 }
 
 impl NativeClient {
@@ -1707,13 +1978,17 @@ impl NativeClient {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         let queued = tokio::time::Instant::now();
-        let contact = client_runtime.resources.dial_service(address, MemberService::Ping).await?;
+        let contact = client_runtime
+            .resources
+            .dial_service(address, MemberService::Ping)
+            .await?;
         let result = async {
             let (sent, received) = native_member_links::exchange_ping(&contact, |_| {}).await?;
             Ok::<_, ClientError>(json!({"reply": "PONG", "transport": contact.status(),
                 "timing": {"queue_ms": (sent - queued).as_secs_f64() * 1000.0,
                     "response_ms": (received - sent).as_secs_f64() * 1000.0}}))
-        }.await;
+        }
+        .await;
         contact.end_legacy(b"client ping ended");
         result
     }
@@ -1745,19 +2020,35 @@ impl NativeClient {
     /// Inspect the real selected connection in an owned transport fixture.
     #[cfg(feature = "nat-lab-test-hooks")]
     #[doc(hidden)]
-    pub async fn test_member_connection(&self, peer: iroh::EndpointId) -> Result<iroh::endpoint::MemberConnection, ClientError> {
+    pub async fn test_member_connection(
+        &self,
+        peer: iroh::EndpointId,
+    ) -> Result<iroh::endpoint::MemberConnection, ClientError> {
         let client_runtime = self.runtime();
-        let (fusion, _) = client_runtime.resources.member_fusion.as_ref().ok_or("member owner absent")?;
-        fusion.reuse_until(peer, tokio::time::Instant::now() + Duration::from_secs(1)).await?
+        let (fusion, _) = client_runtime
+            .resources
+            .member_fusion
+            .as_ref()
+            .ok_or("member owner absent")?;
+        fusion
+            .reuse_until(peer, tokio::time::Instant::now() + Duration::from_secs(1))
+            .await?
             .ok_or_else(|| "member connection absent".into())
     }
 
     /// Supply a candidate to an existing path fixture without opening a new business.
     #[cfg(feature = "nat-lab-test-hooks")]
     #[doc(hidden)]
-    pub async fn test_learn_member_ip_candidates(&self, address: EndpointAddr) -> Result<(), ClientError> {
+    pub async fn test_learn_member_ip_candidates(
+        &self,
+        address: EndpointAddr,
+    ) -> Result<(), ClientError> {
         let runtime = self.runtime();
-        let (fusion, _) = runtime.resources.member_fusion.as_ref().ok_or("member owner absent")?;
+        let (fusion, _) = runtime
+            .resources
+            .member_fusion
+            .as_ref()
+            .ok_or("member owner absent")?;
         fusion.learn_ip_candidates(address).await;
         Ok(())
     }
@@ -1766,9 +2057,12 @@ impl NativeClient {
     #[doc(hidden)]
     pub fn test_member_dial_pending(&self, peer: iroh::EndpointId) -> bool {
         let client_runtime = self.runtime();
-        client_runtime.resources.member_fusion.as_ref().is_some_and(|(owner, _)| owner.test_member_dial_pending(peer))
+        client_runtime
+            .resources
+            .member_fusion
+            .as_ref()
+            .is_some_and(|(owner, _)| owner.test_member_dial_pending(peer))
     }
-
 }
 
 impl NativeClientRuntime {
@@ -1810,9 +2104,14 @@ impl NativeClientRuntime {
         self.clipboard.close().await;
         self.files.close().await;
         let service_stop = {
-            let _writer = crate::native_services::NativeServices::lock_policy_writer(&self.services).await;
+            let _writer =
+                crate::native_services::NativeServices::lock_policy_writer(&self.services).await;
             let node = self.node.lock().await;
-            self.services.lock().await.declare_files(&node, &self.files, false).await
+            self.services
+                .lock()
+                .await
+                .declare_files(&node, &self.files, false)
+                .await
         };
         let contacts_stop = if let Some(contacts) = &self.resources.member_contacts {
             contacts.refresh_async().await
@@ -1894,7 +2193,14 @@ impl NativeClient {
     ) -> Result<(), ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
-        if invitation.material_bytes()? != client_runtime.node.lock().await.manual_invitation()?.encode() {
+        if invitation.material_bytes()?
+            != client_runtime
+                .node
+                .lock()
+                .await
+                .manual_invitation()?
+                .encode()
+        {
             return Err("invitation belongs to another network or contact".into());
         }
         let connection = client_runtime
@@ -1986,7 +2292,10 @@ impl NativeClient {
     /// Callers writing the file in another process (e.g. Medium-IL Windows User
     /// Companion) must call [`Self::mark_recovery_exported`] only after durable
     /// local write succeeds.
-    pub async fn render_recovery_card(&self, password: Option<&str>) -> Result<String, ClientError> {
+    pub async fn render_recovery_card(
+        &self,
+        password: Option<&str>,
+    ) -> Result<String, ClientError> {
         Ok(self.recovery_card_for_render().await?.export(password)?)
     }
 
@@ -1995,7 +2304,10 @@ impl NativeClient {
         &self,
         confirmation: crate::recovery_card::PlaintextPaperConfirmation,
     ) -> Result<zeroize::Zeroizing<String>, ClientError> {
-        Ok(self.recovery_card_for_render().await?.export_paper(confirmation))
+        Ok(self
+            .recovery_card_for_render()
+            .await?
+            .export_paper(confirmation))
     }
 
     async fn recovery_card_for_render(
@@ -2060,12 +2372,16 @@ async fn sync_member_management(
         let peers = gate.member_contact_peers();
         if peers.is_empty() {
             let _ = crate::native_device_management::deliver_departure(
-                &members.node, &resources, &mut last,
-            ).await;
+                &members.node,
+                &resources,
+                &mut last,
+            )
+            .await;
             continue;
         }
         check_removal.retain(|peer| peers.contains(peer));
-        let peers = peers.into_iter()
+        let peers = peers
+            .into_iter()
             .filter(|peer| resources.contact_ready(*peer, ContactClass::Background));
         let Some(peer) = next_member_sync_peer(peers, last) else {
             continue;
@@ -2073,9 +2389,15 @@ async fn sync_member_management(
         last = Some(peer);
         if check_removal.remove(&peer) {
             let _ = crate::native_device_management::receive_removal_notice(
-                members.node.clone(), members.policies.clone(), members.files.clone(), &resources,
-                iroh::EndpointAddr::new(peer), ContactClass::Background, &removal_commits,
-            ).await;
+                members.node.clone(),
+                members.policies.clone(),
+                members.files.clone(),
+                &resources,
+                iroh::EndpointAddr::new(peer),
+                ContactClass::Background,
+                &removal_commits,
+            )
+            .await;
             continue;
         }
         let deadline = resources.contact_deadline();
@@ -2271,7 +2593,8 @@ mod tests {
         std::fs::write(
             path.join(crate::native_network::DEVICE_NAMES),
             serde_json::to_vec(&legacy).unwrap(),
-        ).unwrap();
+        )
+        .unwrap();
         node.close().await;
 
         let mut node = NativeNetwork::open(&path).await.unwrap();
@@ -2279,7 +2602,8 @@ mod tests {
         node.refresh_system_device_name(Some("LAPTOP")).unwrap();
         assert_eq!(node.device_naming.names.name(id), Some("LAPTOP"));
         let advertised = node.device_naming.names.clone();
-        node.set_device_alias(&DeviceAlias::new("LAPTOP").unwrap()).unwrap();
+        node.set_device_alias(&DeviceAlias::new("LAPTOP").unwrap())
+            .unwrap();
         assert_eq!(node.device_naming.names, advertised);
         node.close().await;
 
@@ -2296,7 +2620,8 @@ mod tests {
         assert!(!node.device_naming.has_alias());
         node.refresh_system_device_name(None).unwrap();
         assert_eq!(node.device_naming.names.name(id), Some("LAPTOP-NEW"));
-        node.refresh_system_device_name(Some("LAPTOP-FINAL")).unwrap();
+        node.refresh_system_device_name(Some("LAPTOP-FINAL"))
+            .unwrap();
         assert_eq!(node.device_naming.names.name(id), Some("LAPTOP-FINAL"));
         node.close().await;
     }
@@ -2310,33 +2635,72 @@ mod tests {
             ..Default::default()
         };
         let provider = NativeClient::create_with_resources(
-            work.path().join("provider"), Ipv4Addr::LOCALHOST, resources.clone(),
-        ).await.unwrap();
-        provider.export_recovery_card(Some("test-passphrase")).await.unwrap();
+            work.path().join("provider"),
+            Ipv4Addr::LOCALHOST,
+            resources.clone(),
+        )
+        .await
+        .unwrap();
+        provider
+            .export_recovery_card(Some("test-passphrase"))
+            .await
+            .unwrap();
         provider.acknowledge_recovery_saved().await.unwrap();
         let invitation = provider.invitation().await.unwrap();
         let path = work.path().join("applicant");
         let applicant = NativeClient::join_configured(
-            &path, &invitation, Ipv4Addr::LOCALHOST, resources,
+            &path,
+            &invitation,
+            Ipv4Addr::LOCALHOST,
+            resources,
             Some(&DeviceAlias::new("Laptop before approval").unwrap()),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         let id = applicant.status().await.node.node_id;
         assert_ne!(id, provider.status().await.node.node_id);
-        assert_eq!(applicant.request_admission(&invitation).await.unwrap(), AdmissionStage::AwaitingApproval);
+        assert_eq!(
+            applicant.request_admission(&invitation).await.unwrap(),
+            AdmissionStage::AwaitingApproval
+        );
         let requests = provider.requests_with_display_names().await.unwrap();
-        let [(request, name)] = requests.as_slice() else { panic!("expected one pending request") };
+        let [(request, name)] = requests.as_slice() else {
+            panic!("expected one pending request")
+        };
         assert_eq!(request.applicant, id);
         assert_eq!(name.as_deref(), Some("Laptop before approval"));
 
-        applicant.set_device_display_name("Laptop renamed").await.unwrap();
+        applicant
+            .set_device_display_name("Laptop renamed")
+            .await
+            .unwrap();
         applicant.close().await.unwrap();
-        let applicant = NativeClient::open(&path, Ipv4Addr::LOCALHOST).await.unwrap();
+        let applicant = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
         assert!(applicant.status().await.has_device_alias);
-        assert_eq!(applicant.request_admission(&invitation).await.unwrap(), AdmissionStage::AwaitingApproval);
-        assert_eq!(provider.requests_with_display_names().await.unwrap(), vec![(request.clone(), Some("Laptop renamed".into()))]);
+        assert_eq!(
+            applicant.request_admission(&invitation).await.unwrap(),
+            AdmissionStage::AwaitingApproval
+        );
+        assert_eq!(
+            provider.requests_with_display_names().await.unwrap(),
+            vec![(request.clone(), Some("Laptop renamed".into()))]
+        );
         provider.approve(request).await.unwrap();
-        assert_eq!(applicant.request_admission(&invitation).await.unwrap(), AdmissionStage::Complete);
-        assert_eq!(provider.status().await.member_display_names.get(&id).map(String::as_str), Some("Laptop renamed"));
+        assert_eq!(
+            applicant.request_admission(&invitation).await.unwrap(),
+            AdmissionStage::Complete
+        );
+        assert_eq!(
+            provider
+                .status()
+                .await
+                .member_display_names
+                .get(&id)
+                .map(String::as_str),
+            Some("Laptop renamed")
+        );
         applicant.close().await.unwrap();
         provider.close().await.unwrap();
     }
@@ -2352,11 +2716,17 @@ mod tests {
         let provider = NativeClient::create_with_resources(&path, Ipv4Addr::LOCALHOST, resources)
             .await
             .unwrap();
-        provider.export_recovery_card(Some("test-passphrase")).await.unwrap();
+        provider
+            .export_recovery_card(Some("test-passphrase"))
+            .await
+            .unwrap();
         provider.acknowledge_recovery_saved().await.unwrap();
         let applicant = p2panda_core::SigningKey::generate().verifying_key();
         let attempts: Vec<_> = (0..130)
-            .map(|number| AdmissionRequest { applicant, request_id: u128::to_be_bytes(number) })
+            .map(|number| AdmissionRequest {
+                applicant,
+                request_id: u128::to_be_bytes(number),
+            })
             .collect();
         // The fixture populates the provider's authenticated-receipt ledger.
         // The browser suite also exercises actual provider/applicant exchanges.
@@ -2366,18 +2736,29 @@ mod tests {
             for request in &attempts {
                 node.store.record_admission_request(request).await.unwrap();
             }
-            node.store.record_admission_request(&attempts[0]).await.unwrap();
+            node.store
+                .record_admission_request(&attempts[0])
+                .await
+                .unwrap();
         }
         provider.close().await.unwrap();
-        let provider = NativeClient::open(&path, Ipv4Addr::LOCALHOST).await.unwrap();
+        let provider = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
         let history = provider.admission_history().await.unwrap();
         assert_eq!(history.len(), 128);
-        assert_eq!(history.first().unwrap().request_id, attempts[129].request_id);
+        assert_eq!(
+            history.first().unwrap().request_id,
+            attempts[129].request_id
+        );
         assert_eq!(history.last().unwrap().request_id, attempts[2].request_id);
         assert_eq!(provider.requests().await.unwrap(), attempts);
         provider.reject(&attempts[0]).await.unwrap();
         assert!(provider.approve(&attempts[0]).await.is_err());
-        assert_eq!(provider.approve(&attempts[1]).await.unwrap(), AdmissionStage::Approved);
+        assert_eq!(
+            provider.approve(&attempts[1]).await.unwrap(),
+            AdmissionStage::Approved
+        );
         assert_eq!(provider.requests().await.unwrap(), attempts[2..]);
         // Rejection is scoped to the applicant as well as the request id.
         let other = AdmissionRequest {
@@ -2390,7 +2771,9 @@ mod tests {
             node.store.record_admission_request(&other).await.unwrap();
         }
         provider.close().await.unwrap();
-        let provider = NativeClient::open(&path, Ipv4Addr::LOCALHOST).await.unwrap();
+        let provider = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
         let expected: Vec<_> = attempts.into_iter().skip(2).chain([other]).collect();
         assert_eq!(
             provider.state_snapshot().await.unwrap().pending_admissions,
@@ -2494,7 +2877,8 @@ mod tests {
         for (side, client) in clients.iter().enumerate() {
             let connection = timeout(Duration::from_secs(12), async {
                 loop {
-                    if let Ok(connection) = client.test_member_connection(peer_ids[1 - side]).await {
+                    if let Ok(connection) = client.test_member_connection(peer_ids[1 - side]).await
+                    {
                         break connection;
                     }
                     sleep(Duration::from_millis(20)).await;
@@ -2516,7 +2900,8 @@ mod tests {
         let addresses: Vec<_> = clients
             .iter()
             .map(|client| {
-                let bound = client.runtime()
+                let bound = client
+                    .runtime()
                     .resources
                     .endpoint()
                     .bound_sockets()
@@ -2527,7 +2912,8 @@ mod tests {
             })
             .collect();
         for (side, client) in clients.iter().enumerate() {
-            client.runtime()
+            client
+                .runtime()
                 .resources
                 .member_fusion
                 .as_ref()
@@ -2607,7 +2993,8 @@ mod tests {
         let consumer = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
             .await
             .unwrap();
-        let bound = provider.runtime()
+        let bound = provider
+            .runtime()
             .resources
             .endpoint()
             .bound_sockets()
@@ -2683,8 +3070,10 @@ mod relay_performance_tests;
 impl NativeClient {
     #[doc(hidden)]
     pub fn test_member_relay_counts(&self) -> Option<(u64, u64, u64)> {
-        self.runtime().resources.member_relay.as_ref().map(|relay| relay.test_counts())
+        self.runtime()
+            .resources
+            .member_relay
+            .as_ref()
+            .map(|relay| relay.test_counts())
     }
-
-
 }

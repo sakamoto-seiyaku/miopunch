@@ -185,6 +185,10 @@ impl LaunchConfig {
         self.profile.as_ref().map(|profile| profile.name.as_str())
     }
 
+    pub fn is_share_activation(&self) -> bool {
+        self.host_only || !self.share_paths.is_empty()
+    }
+
     /// Resolves the Windows Host service configuration from this launch config.
     #[cfg(feature = "host-runtime")]
     pub fn to_service_config(
@@ -195,6 +199,20 @@ impl LaunchConfig {
             self.profile.as_ref().map(|profile| profile.path.clone()),
         )
     }
+}
+
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
+pub fn file_action_error(error: &str) -> String {
+    let message = if error.contains("NO_INTERACTIVE_COMPANION") {
+        "文件传输尚未就绪。请在当前 Windows 登录会话中打开 MioCube，然后重试。"
+    } else if error.contains("FILE_DATA_STORAGE_UNAVAILABLE")
+        || error.contains("用户端文件数据面将在后续版本提供")
+    {
+        "当前后台服务尚不支持此文件操作。"
+    } else {
+        error
+    };
+    crate::sanitize_diagnostic_text(message)
 }
 
 pub fn validate_data_dir(path: &Path) -> Result<String, String> {

@@ -20,12 +20,125 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const COMMAND_BUDGET: Duration = Duration::from_secs(5);
+const CANCEL_DETACH_BUDGET: Duration = Duration::from_secs(1);
+const KILL_BUDGET: Duration = Duration::from_secs(1);
 const MAX_CONTROL_LINE: usize = 128 * 1024;
 const MAX_CLOSE_DRAIN: u64 = 2 * 1024 * 1024;
 // tmux 3.3a's command parser overflows its yacc stack with one argument
 // per byte of a valid 16 KiB record. Keep each command's argument count
 // small while preserving byte order and the public record size.
 const INPUT_COMMAND_BYTES: usize = 1024;
+
+// Report the guest identity before exec, without mixing it with tmux records.
+// The start time distinguishes this process from a reused PID.
+#[cfg(windows)]
+const WSL_ATTACH: &str = r#"
+set -eu
+report_identity() {
+    IFS= read -r stat < "/proc/$$/stat"
+    set -- ${stat##*) }
+    printf 'mio-tmux-client %s %s\n' "$$" "${20}"
+}
+report_identity
+exec /usr/bin/tmux "$@"
+"#;
+
+#[cfg(windows)]
+const WSL_SETTLE: &str = r#"
+import os
+import select
+import signal
+import sys
+
+pid, start = map(int, sys.argv[1:])
+try:
+    fd = os.pidfd_open(pid)
+except ProcessLookupError:
+    sys.exit(0)
+
+# Open the pidfd before checking the start time, so neither signal can
+# hit a different process even if the numeric PID is subsequently reused.
+try:
+    with open(f"/proc/{pid}/stat", "rb") as stat:
+        fields = stat.read().rsplit(b") ", 1)[1].split()
+except FileNotFoundError:
+    sys.exit(0)
+if int(fields[19]) != start:
+    sys.exit(0)
+
+poll = select.poll()
+poll.register(fd, select.POLLIN)
+for sig, wait_ms in ((signal.SIGTERM, 100), (signal.SIGKILL, 500)):
+    try:
+        signal.pidfd_send_signal(fd, sig)
+    except ProcessLookupError:
+        sys.exit(0)
+    if any(events & select.POLLIN for _, events in poll.poll(wait_ms)):
+        sys.exit(0)
+sys.exit(1)
+"#;
+
+#[cfg(windows)]
+struct GuestClient {
+    pid: u32,
+    start: u64,
+}
+
+#[cfg(windows)]
+impl GuestClient {
+    async fn read(output: &mut BufReader<ChildStdout>) -> Result<Self, ClientError> {
+        let mut line = Vec::new();
+        output.take(64).read_until(b'\n', &mut line).await?;
+        let identity = line
+            .strip_prefix(b"mio-tmux-client ")
+            .and_then(|line| line.strip_suffix(b"\n"))
+            .ok_or("missing WSL terminal client identity")?;
+        let (pid, start) = std::str::from_utf8(identity)?
+            .split_once(' ')
+            .ok_or("invalid WSL terminal client identity")?;
+        let pid = pid.parse::<u32>()?;
+        if !(2..=i32::MAX as u32).contains(&pid) {
+            return Err("invalid WSL terminal client PID".into());
+        }
+        Ok(Self {
+            pid,
+            start: start.parse()?,
+        })
+    }
+
+    async fn settle(&self, backend: &Tmux) -> Result<(), ClientError> {
+        // The emergency path needs guest pidfd support. Without it, leave
+        // ownership unresolved rather than signal a possibly reused PID.
+        let mut command = backend.command("/usr/bin/python3")?;
+        command.args([
+            "-I",
+            "-S",
+            "-c",
+            WSL_SETTLE,
+            &self.pid.to_string(),
+            &self.start.to_string(),
+        ]);
+        if !Tmux::output(command, &CancellationToken::new()).await?.0 {
+            return Err("WSL terminal guest settlement unproven".into());
+        }
+        Ok(())
+    }
+}
+
+// Use the shorter budget if cancellation arrives after the operation starts.
+async fn detach_budget<T>(
+    cancel: &CancellationToken,
+    operation: impl std::future::Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    tokio::pin!(operation);
+    tokio::time::timeout(COMMAND_BUDGET, async {
+        tokio::select! { biased;
+            _ = cancel.cancelled() => tokio::time::timeout(CANCEL_DETACH_BUDGET, &mut operation).await,
+            result = &mut operation => Ok(result),
+        }
+    })
+    .await?
+}
 
 pub(crate) struct Tmux {
     pub configuration: TerminalProvider,
@@ -352,7 +465,10 @@ test -x /bin/bash
     ) -> Result<ControlClient, ClientError> {
         terminal::validate_workspace(workspace)?;
         terminal::validate_size(columns, rows)?;
-        let _operation = self.operations.lock().await;
+        let _operation = tokio::select! { biased;
+            _ = cancel.cancelled() => return Err("terminal attachment cancelled".into()),
+            lock = self.operations.lock() => lock,
+        };
         if !self
             .list_unlocked(cancel)
             .await?
@@ -364,6 +480,22 @@ test -x /bin/bash
         if cancel.is_cancelled() {
             return Err("terminal attachment cancelled".into());
         }
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = self.command("/bin/sh")?;
+            command.args([
+                "-c",
+                WSL_ATTACH,
+                "miopunch-terminal-attach",
+                "-N", // The supervised process must never become a server.
+                "-S",
+                &self.socket(),
+                "-f",
+                &format!("{}/tmux.conf", self.configuration.directory),
+            ]);
+            command
+        };
+        #[cfg(not(windows))]
         let mut command = self.tmux()?;
         command
             .arg("-C")
@@ -378,13 +510,34 @@ test -x /bin/bash
             input: Some(input),
             output: Some(BufReader::new(output)),
             workspace: workspace.to_owned(),
-            outcome: None,
             backend: Arc::downgrade(self),
             settled: false,
+            #[cfg(windows)]
+            guest: None,
         };
         self.live_clients.fetch_add(1, Ordering::AcqRel);
-        if let Err(primary) = client.write(&TerminalInput::Resize { columns, rows }).await {
-            let _ = client.close().await;
+        let resize = TerminalInput::Resize { columns, rows };
+        let ready = detach_budget(cancel, async {
+            // Even when revoked during startup, read the identity so close
+            // can settle the guest rather than just killing the WSL launcher.
+            #[cfg(windows)]
+            {
+                let output = client
+                    .output
+                    .as_mut()
+                    .ok_or("terminal stdout unavailable")?;
+                client.guest = Some(GuestClient::read(output).await?);
+            }
+            let input = client.input.as_mut().ok_or("terminal stdin unavailable")?;
+            tokio::select! { biased;
+                _ = cancel.cancelled() => Err("terminal attachment cancelled".into()),
+                result = ControlClient::write_input(input, workspace, &resize) => result,
+            }
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
+        if let Err(primary) = ready {
+            let _ = client.close(cancel).await;
             return Err(primary);
         }
         Ok(client)
@@ -396,9 +549,10 @@ pub(crate) struct ControlClient {
     pub input: Option<ChildStdin>,
     pub output: Option<BufReader<ChildStdout>>,
     workspace: String,
-    outcome: Option<Result<(), String>>,
     backend: Weak<Tmux>,
     settled: bool,
+    #[cfg(windows)]
+    guest: Option<GuestClient>,
 }
 impl ControlClient {
     fn settled(&mut self) {
@@ -409,7 +563,7 @@ impl ControlClient {
             }
         }
     }
-    pub fn encode(workspace: &str, input: &TerminalInput) -> Result<Vec<u8>, ClientError> {
+    fn encode(workspace: &str, input: &TerminalInput) -> Result<Vec<u8>, ClientError> {
         input.validate()?;
         let command = match input {
             TerminalInput::Bytes { data } if data.is_empty() => return Ok(Vec::new()),
@@ -418,7 +572,8 @@ impl ControlClient {
                 .map(|chunk| {
                     format!(
                         "send-keys -t {workspace}:0.0 -H {}\n",
-                        chunk.iter()
+                        chunk
+                            .iter()
                             .map(|byte| format!("{byte:02x}"))
                             .collect::<Vec<_>>()
                             .join(" ")
@@ -432,28 +587,22 @@ impl ControlClient {
         };
         Ok(command.into_bytes())
     }
-    async fn write(&mut self, input: &TerminalInput) -> Result<(), ClientError> {
-        let bytes = Self::encode(&self.workspace, input)?;
-        tokio::time::timeout(
-            COMMAND_BUDGET,
-            self.input
-                .as_mut()
-                .ok_or("terminal input closed")?
-                .write_all(&bytes),
-        )
-        .await??;
+    pub async fn write_input(
+        pipe: &mut ChildStdin,
+        workspace: &str,
+        input: &TerminalInput,
+    ) -> Result<(), ClientError> {
+        let bytes = Self::encode(workspace, input)?;
+        tokio::time::timeout(COMMAND_BUDGET, pipe.write_all(&bytes)).await??;
         Ok(())
     }
-    pub async fn close(&mut self) -> Result<(), ClientError> {
-        if let Some(outcome) = &self.outcome {
-            return outcome.clone().map_err(Into::into);
-        }
+    pub async fn close(mut self, cancel: &CancellationToken) -> Result<(), ClientError> {
         // The budget includes writing detach, even when the PTY/control pipe
         // is under legitimate backpressure. Kill only this own client, never
         // its retained tmux session/server.
         let input = self.input.take();
         let output = self.output.take();
-        let protocol = tokio::time::timeout(COMMAND_BUDGET, async {
+        let protocol = detach_budget(cancel, async {
             let detaching = async {
                 if let Some(mut input) = input {
                     if let Err(error) = input.write_all(b"detach-client\n").await {
@@ -486,35 +635,40 @@ impl ControlClient {
             Ok::<_, std::io::Error>(status)
         })
         .await;
-        let outcome: Result<(), ClientError> = match protocol {
-            Ok(Ok(status)) if status.success() => {
+        match protocol {
+            Ok(Ok(status)) if status.success() && self.has_client_identity() => {
                 self.settled();
                 Ok(())
             }
             _ => {
-                #[cfg(windows)]
-                if let Some(backend) = self.backend.upgrade() {
-                    backend.cleanup_unknown.store(true, Ordering::Release);
-                }
-                self.input.take();
-                self.output.take();
-                let _ = self.child.start_kill();
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(1), self.child.wait()).await,
-                    Ok(Ok(_))
-                ) {
-                    if let Some(backend) = self.backend.upgrade() {
-                        backend.cleanup_unknown.store(true, Ordering::Release);
-                    }
-                    self.outcome = Some(Err("terminal attachment process did not settle".into()));
-                    return Err("terminal attachment process did not settle".into());
-                }
+                tokio::time::timeout(KILL_BUDGET, self.kill_and_wait()).await??;
                 self.settled();
                 Err("terminal attachment process failed or detach exceeded deadline".into())
             }
-        };
-        self.outcome = Some(outcome.as_ref().map(|_| ()).map_err(ToString::to_string));
-        outcome
+        }
+    }
+    fn has_client_identity(&self) -> bool {
+        #[cfg(windows)]
+        return self.guest.is_some();
+        #[cfg(not(windows))]
+        true
+    }
+
+    async fn kill_and_wait(&mut self) -> Result<(), ClientError> {
+        #[cfg(windows)]
+        {
+            let backend = self.backend.upgrade().ok_or("terminal provider ended")?;
+            let guest = self
+                .guest
+                .as_ref()
+                .ok_or("WSL terminal guest identity unproven")?;
+            guest.settle(&backend).await?;
+            self.settled();
+        }
+        // On WSL this reaps only the launcher, after confirming guest exit.
+        let _ = self.child.start_kill();
+        self.child.wait().await?;
+        Ok(())
     }
     pub fn workspace(&self) -> &str {
         &self.workspace
@@ -524,9 +678,13 @@ impl ControlClient {
 impl Drop for ControlClient {
     fn drop(&mut self) {
         if !self.settled {
+            #[cfg(not(windows))]
             if matches!(self.child.try_wait(), Ok(Some(_))) {
                 self.settled();
-            } else if let Some(backend) = self.backend.upgrade() {
+                return;
+            }
+            if let Some(backend) = self.backend.upgrade() {
+                // Keep unresolved attachment owners charged.
                 backend.cleanup_unknown.store(true, Ordering::Release);
             }
         }

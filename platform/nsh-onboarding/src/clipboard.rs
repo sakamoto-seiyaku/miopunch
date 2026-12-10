@@ -71,6 +71,18 @@ pub(crate) fn format_paste_rate(bytes_per_sec: u64) -> String {
 }
 
 impl Panel {
+    fn clipboard_available(&self) -> bool {
+        self.status.capability.read && self.status.capability.write
+    }
+
+    fn unavailable_label(&self) -> &'static str {
+        if self.status.capability.backend == "windows-service-companion" {
+            "交互会话剪贴板不可用"
+        } else {
+            "当前系统无法接力剪贴板"
+        }
+    }
+
     fn peer_allowed(&self, peer: &str) -> bool {
         self.peers
             .iter()
@@ -88,7 +100,7 @@ impl Panel {
     }
 
     fn current_formats(&self) -> String {
-        if self.status.enabled {
+        if self.status.enabled && self.clipboard_available() {
             format_list(&self.status.current_formats)
         } else {
             "无".into()
@@ -96,8 +108,8 @@ impl Panel {
     }
 
     pub(crate) fn diagnostic(&self) -> ServiceDiagnostic {
-        let status = if !self.status.capability.read || !self.status.capability.write {
-            "不支持".into()
+        let status = if !self.clipboard_available() {
+            self.unavailable_label().into()
         } else {
             let base = format!(
                 "{}(公{}/收{}/装{}/供{}/呈{}/败{}) · 格式：{}",
@@ -165,7 +177,7 @@ pub(crate) fn panel(ui: Ui) -> AnyElement {
             state
                 .clipboard
                 .as_ref()
-                .is_some_and(|panel| panel.status.capability.read && panel.status.capability.write)
+                .is_some_and(Panel::clipboard_available)
         })
     });
     let enabled = computed(move || {
@@ -209,14 +221,14 @@ pub(crate) fn panel(ui: Ui) -> AnyElement {
                 text(move || {
                     ui.state.with(|state| match &state.clipboard {
                         None => "剪贴板状态暂不可用。",
-                        Some(_) => "当前系统无法接力剪贴板。",
+                        Some(panel) => panel.unavailable_label(),
                     })
                 })
                 .into_element()
             },
         ))
         .child(when(
-            move || available.get(),
+            move || available.get() || enabled.get(),
             move || {
                 view()
                     .gap_3()

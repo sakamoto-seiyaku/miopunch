@@ -143,9 +143,10 @@ impl ServiceConfig {
         match role {
             PipeRole::Agent => self.agent_pipe_name(),
             PipeRole::Cli => self.cli_pipe_name(),
-            PipeRole::UserCompanion | PipeRole::UserViewer | PipeRole::UserCollab => {
-                self.user_pipe_name()
-            }
+            PipeRole::UserCompanion
+            | PipeRole::UserViewer
+            | PipeRole::UserCollab
+            | PipeRole::UserFileData => self.user_pipe_name(),
         }
     }
 

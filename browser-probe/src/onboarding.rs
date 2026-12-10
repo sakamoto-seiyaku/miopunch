@@ -66,7 +66,7 @@ impl SavedNode {
                 "changing an ordinary request requires a fresh explicit attempt",
             ));
         }
-        self.set_invitation(full, material, precode);
+        self.set_invitation(full, material, precode.as_deref());
         self.verify()?;
         Ok(())
     }
@@ -75,7 +75,7 @@ impl SavedNode {
         &mut self,
         full: ClientInvitation,
         material: [u8; 96],
-        precode: Option<[u8; 128]>,
+        precode: Option<&[u8; 128]>,
     ) {
         let old_request = self.admission_request_id();
         self.invitation = Some(material.to_vec());
@@ -427,7 +427,7 @@ impl BrowserNetwork {
         next.secret = None;
         next.request = rand::random();
         next.manual_rejected = false;
-        next.set_invitation(invitation, material, precode);
+        next.set_invitation(invitation, material, precode.as_deref());
         next.reset_admission_progress();
         self.delivery = None;
         self.commit(next).await

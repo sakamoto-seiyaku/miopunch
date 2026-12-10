@@ -1,0 +1,1473 @@
+//! Transport-independent native LocalAPI. A listener authenticates each control
+//! record after it arrives. No request supplies an identity or access tier.
+
+use std::{
+    collections::VecDeque,
+    future::Future,
+    io,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use miocube_types::{DigestId, NetworkId, NodeId, VerifyingKeyId, host_ipc::*};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::RwLock,
+};
+use tokio_util::{
+    sync::CancellationToken,
+    task::{TaskTracker, task_tracker::TaskTrackerToken},
+};
+use zeroize::Zeroizing;
+
+pub use iroh::EndpointAddr as NodeAddress;
+
+use crate::{
+    native_client::{ClientError, ClientStatus, NativeClient},
+    native_pairing::NativePairing,
+    windows_service::{
+        ConnectionLeaseGuard, FrameKind, FrameReader, IpcError, LeaseRegistry, MAX_FRAME_BYTES,
+        ServiceConfig, WRITE_TIMEOUT, ipc::write_json_frame_with_timeout,
+    },
+};
+
+mod commands;
+mod secrets;
+mod streams;
+#[cfg(test)]
+mod tests;
+
+use LocalApiAccessTier::{Admin, Operator, ReadOnly};
+use LocalApiErrorCode as Code;
+use LocalApiRequest as Request;
+use LocalApiResponse as Response;
+use LocalApiStage as Stage;
+
+const BIND: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
+const OPERATOR_SETTINGS: &str = "localapi-operator.json";
+
+#[derive(Clone, Debug)]
+pub struct LocalApiConnectionContext {
+    pub tier: LocalApiAccessTier,
+    pub caller_id: String,
+    pub transport_label: String,
+}
+
+pub type LocalApiHostFuture<'a> = Pin<Box<dyn Future<Output = LocalApiResponse> + Send + 'a>>;
+
+/// A handle to one runtime generation. The host cancels it
+/// before retirement so streams and background work stop using that client.
+#[derive(Clone)]
+pub struct LocalApiLiveClient {
+    pub client: Arc<NativeClient>,
+    pub cancel: CancellationToken,
+}
+
+pub enum LocalApiHostNode {
+    Inactive(LocalApiStage),
+    Running(LocalApiLiveClient),
+}
+
+pub enum LocalApiFileOperation<'a> {
+    List,
+    Approve(&'a str),
+    Reject(&'a str),
+    Cancel(&'a str),
+    Resume(&'a str),
+    // Available to the host's companion transport; LocalAPI has no cleanup opcode.
+    CleanupPartial(&'a str),
+}
+
+/// Host-owned operations, called only after LocalAPI authorization. A hosted
+/// server never opens or retires a client on its own.
+pub trait LocalApiHostHooks: Send + Sync {
+    fn node(&self) -> LocalApiHostNode;
+    fn lifecycle(self: Arc<Self>, request: &LocalApiRequest) -> LocalApiHostFuture<'_>;
+    fn set_service(
+        &self,
+        service: crate::service_policy::Service,
+        enabled: bool,
+    ) -> LocalApiHostFuture<'_>;
+    fn files<'a>(&'a self, operation: LocalApiFileOperation<'a>) -> LocalApiHostFuture<'a>;
+
+    /// Start a transfer from a verified file in the service's private data
+    /// directory. Return the native task ID so LocalAPI can track completion.
+    fn send_cli_staged_file<'a>(
+        &'a self,
+        _target: NodeAddress,
+        _relative_name: &'a str,
+        _staged_path: &'a Path,
+    ) -> Option<Pin<Box<dyn Future<Output = Result<String, LocalApiError>> + Send + 'a>>> {
+        None
+    }
+
+    /// Stage only the requested receipt to the existing `dest` in private host storage.
+    /// The hook owns the companion exchange, including cancellation of its writes.
+    fn stage_cli_receive_file<'a>(
+        &'a self,
+        _task_id: &'a str,
+        _receipt: &'a miocube_types::files::FileReceipt,
+        _dest: &'a Path,
+        _cancel: CancellationToken,
+    ) -> Option<Pin<Box<dyn Future<Output = Result<(), LocalApiError>> + Send + 'a>>> {
+        None
+    }
+}
+
+#[cfg(unix)]
+pub(crate) trait OperatorTransportPolicy: Send + Sync {
+    fn validate_operator(&self, operator: Option<u32>) -> Result<(), String>;
+    fn update_permissions(&self, operator: Option<u32>) -> Result<(), String>;
+}
+
+/// Shared state for all connections to a single native host.
+#[derive(Clone)]
+pub struct LocalApiServer {
+    data_dir: PathBuf,
+    node_dir_override: Option<PathBuf>,
+    host_mode: LocalApiHostMode,
+    host_hooks: Option<Arc<dyn LocalApiHostHooks>>,
+    #[cfg(unix)]
+    operator_transport: Option<Arc<dyn OperatorTransportPolicy>>,
+    leases: LeaseRegistry,
+    state: Arc<RwLock<State>>,
+    transition: Arc<AtomicBool>,
+    serve_update: Arc<AtomicBool>,
+    log: Arc<Mutex<VecDeque<String>>>,
+    lifecycle: Arc<Lifecycle>,
+}
+
+struct State {
+    node: Node,
+    operator: Option<String>,
+    operator_is_configured: bool,
+    operator_epoch: CancellationToken,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Node::Running(active) = &self.node {
+            active.cancel.cancel();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Lifecycle {
+    registration: Mutex<()>,
+    stop: CancellationToken,
+    tasks: TaskTracker,
+    retirement: tokio::sync::Mutex<()>,
+}
+
+impl Lifecycle {
+    fn register(&self) -> ApiResult<std::sync::MutexGuard<'_, ()>> {
+        let registration = self.registration.lock().unwrap();
+        if self.stop.is_cancelled() {
+            return Err(error(Code::Cancelled, "the daemon is shutting down"));
+        }
+        Ok(registration)
+    }
+
+    fn reserve_cleanup(&self) -> ApiResult<TaskTrackerToken> {
+        let _registration = self.register()?;
+        Ok(self.tasks.token())
+    }
+
+    fn spawn<F>(&self, work: F) -> ApiResult<tokio::task::JoinHandle<F::Output>>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let _registration = self.register()?;
+        Ok(self.tasks.spawn(work))
+    }
+
+    fn close(&self) {
+        let _registration = self.registration.lock().unwrap();
+        self.stop.cancel();
+        self.tasks.close();
+    }
+}
+
+enum Node {
+    Unconfigured,
+    Starting,
+    Pairing(NativePairing),
+    Running(Active),
+    Down(Option<Identity>),
+}
+
+use LocalApiLiveClient as Active;
+
+#[derive(Clone)]
+struct Identity {
+    node_id: NodeId,
+    network_id: NetworkId,
+    alias: Option<String>,
+}
+
+impl From<&ClientStatus> for Identity {
+    fn from(status: &ClientStatus) -> Self {
+        Self {
+            node_id: NodeId::from_bytes(*status.node.node_id.as_bytes()),
+            network_id: network_id(status.node.anchor),
+            alias: status.display_name.clone(),
+        }
+    }
+}
+
+fn network_id(anchor: crate::management_auth::NetworkAnchor) -> NetworkId {
+    NetworkId {
+        root: VerifyingKeyId::from_bytes(*anchor.root.as_bytes()),
+        genesis: DigestId::from_bytes(*anchor.genesis.as_bytes()),
+    }
+}
+
+struct Exclusive(Arc<AtomicBool>);
+
+impl Exclusive {
+    fn begin(flag: &Arc<AtomicBool>) -> ApiResult<Self> {
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| error(Code::Busy, "another LocalAPI update is in progress"))?;
+        Ok(Self(flag.clone()))
+    }
+}
+
+impl Drop for Exclusive {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) type ApiResult<T = Response> = Result<T, Failure>;
+
+#[derive(Debug)]
+pub struct LocalApiError(Code, String);
+
+pub(crate) use LocalApiError as Failure;
+
+impl LocalApiError {
+    pub fn new(code: LocalApiErrorCode, message: impl Into<String>) -> Self {
+        Self(code, message.into())
+    }
+}
+
+impl From<Failure> for Response {
+    fn from(Failure(code, message): Failure) -> Self {
+        Self::Error { code, message }
+    }
+}
+
+pub(crate) fn error(code: Code, message: impl Into<String>) -> Failure {
+    LocalApiError::new(code, message)
+}
+
+fn invalid(message: &'static str) -> Failure {
+    error(Code::InvalidArgument, message)
+}
+
+pub(crate) fn failed(message: &'static str) -> impl FnOnce(ClientError) -> Failure {
+    // SDK errors can include capability text, paths, or remote-supplied data.
+    // Return the failed operation, not an unreviewed SDK error chain.
+    move |_| error(Code::Internal, message)
+}
+
+fn authorize(tier: LocalApiAccessTier, req: &Request) -> ApiResult<()> {
+    let required = match req {
+        Request::Ping { .. }
+        | Request::Status
+        | Request::Peers
+        | Request::PeerPing { .. }
+        | Request::Netcheck
+        | Request::Links {
+            throughput: false, ..
+        }
+        | Request::ListRequests
+        | Request::AclGet
+        | Request::ServeList
+        | Request::ForwardList
+        | Request::FilesList
+        | Request::ExportRedactedLog { .. } => ReadOnly,
+
+        Request::Up
+        | Request::Down
+        | Request::PairCancel
+        | Request::SetConfig {
+            operator: None,
+            clear_operator: false,
+            ..
+        }
+        | Request::InviteOneTime
+        | Request::InvitePrecode { .. }
+        | Request::InviteGuest { .. }
+        | Request::ApproveRequest { .. }
+        | Request::RejectRequest { .. }
+        | Request::AclSetService { .. }
+        | Request::AclSetPeerRule { .. }
+        | Request::ServeAdd { .. }
+        | Request::ServeRemove { .. }
+        | Request::ForwardAddBg { .. }
+        | Request::ForwardRemove { .. }
+        | Request::FileApprove { .. }
+        | Request::FileReject { .. }
+        | Request::FileCancel { .. }
+        | Request::FileResume { .. }
+        | Request::OpenStream { .. }
+        | Request::StreamResize { .. }
+        | Request::StreamClose { .. } => Operator,
+
+        Request::Init { .. }
+        | Request::AcknowledgeRecoverySaved
+        | Request::PairStart { .. }
+        | Request::Join { .. }
+        | Request::SetConfig { .. }
+        | Request::BackupExport { .. }
+        | Request::BackupImport { .. }
+        | Request::RecoveryCardExport { .. }
+        | Request::RecoveryCardExportPaper { .. }
+        | Request::RecoveryCardVerify { .. }
+        | Request::LeaveNetwork { .. }
+        | Request::ReapplyAfterRemoval
+        | Request::AdminAction { .. }
+        | Request::Links {
+            throughput: true, ..
+        } => Admin,
+    };
+    if tier == Admin || required == ReadOnly || tier == Operator && required == Operator {
+        Ok(())
+    } else {
+        Err(error(
+            Code::PermissionDenied,
+            "this operation is not permitted for the authenticated caller",
+        ))
+    }
+}
+
+impl LocalApiServer {
+    pub fn new_unconfigured(
+        data_dir: PathBuf,
+        host_mode: LocalApiHostMode,
+        operator: Option<String>,
+        leases: LeaseRegistry,
+    ) -> Self {
+        Self::new(data_dir, host_mode, operator, leases, Node::Unconfigured)
+    }
+
+    pub fn new_with_client(
+        client: Arc<NativeClient>,
+        data_dir: PathBuf,
+        host_mode: LocalApiHostMode,
+        operator: Option<String>,
+        leases: LeaseRegistry,
+    ) -> Self {
+        let mut server = Self::new_unconfigured(data_dir, host_mode, operator, leases);
+        let active = server.generation(client);
+        Arc::get_mut(&mut server.state)
+            .expect("new server")
+            .get_mut()
+            .node = Node::Running(active);
+        server
+    }
+
+    fn new(
+        data_dir: PathBuf,
+        host_mode: LocalApiHostMode,
+        operator: Option<String>,
+        leases: LeaseRegistry,
+        node: Node,
+    ) -> Self {
+        let (operator, operator_is_configured) = match Self::load_operator(&data_dir) {
+            Ok(Some(persisted)) => (persisted, true),
+            Ok(None) => {
+                let configured = operator.is_some();
+                (operator, configured)
+            }
+            Err(_) => (None, true), // Fail closed on an unreadable stored policy.
+        };
+        Self {
+            data_dir,
+            node_dir_override: None,
+            host_mode,
+            host_hooks: None,
+            #[cfg(unix)]
+            operator_transport: None,
+            leases,
+            state: Arc::new(RwLock::new(State {
+                node,
+                operator,
+                operator_is_configured,
+                operator_epoch: CancellationToken::new(),
+            })),
+            transition: Arc::default(),
+            serve_update: Arc::default(),
+            log: Arc::default(),
+            lifecycle: Arc::default(),
+        }
+    }
+
+    pub fn with_host_hooks(mut self, hooks: Arc<dyn LocalApiHostHooks>) -> Self {
+        self.host_hooks = Some(hooks);
+        self
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn with_unix_transport(
+        mut self,
+        node_dir: PathBuf,
+        operator_transport: impl OperatorTransportPolicy + 'static,
+    ) -> Self {
+        self.node_dir_override = Some(node_dir);
+        self.operator_transport = Some(Arc::new(operator_transport));
+        self
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn unix_operator(&self) -> (Option<u32>, CancellationToken) {
+        let state = self.state.read().await;
+        (
+            operator_uid(state.operator.as_deref()),
+            state.operator_epoch.clone(),
+        )
+    }
+
+    /// The listener can use this in its authentication callback to classify a
+    /// caller against the current policy. Outer None means no persisted policy;
+    /// Some(None) means an administrator explicitly cleared the operator.
+    pub fn load_operator(data_dir: &Path) -> io::Result<Option<Option<String>>> {
+        match std::fs::read(data_dir.join(OPERATOR_SETTINGS)) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(io::Error::other),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn node_dir(&self) -> PathBuf {
+        self.node_dir_override
+            .clone()
+            .unwrap_or_else(|| ServiceConfig::canonical_node_dir(&self.data_dir))
+    }
+
+    async fn effective_tier(&self, context: &LocalApiConnectionContext) -> LocalApiAccessTier {
+        if context.tier != Operator {
+            return context.tier;
+        }
+        let state = self.state.read().await;
+        // An older listener may cache its initial classification. The engine
+        // can revoke that grant, but must never promote a listener's ReadOnly
+        // result: the listener owns session/console and kernel-identity checks.
+        let caller = context
+            .caller_id
+            .strip_prefix("uid:")
+            .and_then(|id| id.split(':').next())
+            .unwrap_or(&context.caller_id);
+        if state.operator_is_configured
+            && !state
+                .operator
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(caller))
+        {
+            ReadOnly
+        } else {
+            Operator
+        }
+    }
+
+    async fn active(&self) -> ApiResult<Active> {
+        if let Some(hooks) = &self.host_hooks {
+            return match hooks.node() {
+                LocalApiHostNode::Running(active) => Ok(active),
+                LocalApiHostNode::Inactive(Stage::Down) => Err(error(
+                    Code::NotRunning,
+                    "the node is down; run Up to resume it",
+                )),
+                LocalApiHostNode::Inactive(Stage::Starting) => {
+                    Err(error(Code::Busy, "the node is changing state"))
+                }
+                LocalApiHostNode::Inactive(_) => {
+                    Err(error(Code::Unconfigured, "the node is not configured"))
+                }
+            };
+        }
+        match &self.state.read().await.node {
+            Node::Running(active) => Ok(active.clone()),
+            Node::Unconfigured | Node::Pairing(_) => {
+                Err(error(Code::Unconfigured, "the node is not configured"))
+            }
+            Node::Starting => Err(error(Code::Busy, "the node is changing state")),
+            Node::Down(_) => Err(error(
+                Code::NotRunning,
+                "the node is down; run Up to resume it",
+            )),
+        }
+    }
+
+    async fn status(&self, tier: LocalApiAccessTier) -> Response {
+        let state = self.state.read().await;
+        let mut snapshot = LocalApiStatusDto {
+            stage: Stage::Unconfigured,
+            node_id: None,
+            network_id: None,
+            host_mode: self.host_mode,
+            access_tier: tier,
+            operator: state.operator.clone(),
+            alias: None,
+            active_services: Vec::new(),
+            pending_actions: Vec::new(),
+        };
+        let active = if let Some(hooks) = &self.host_hooks {
+            match hooks.node() {
+                LocalApiHostNode::Running(active) => Some(active),
+                LocalApiHostNode::Inactive(stage) => {
+                    snapshot.stage = stage;
+                    None
+                }
+            }
+        } else {
+            match &state.node {
+                Node::Unconfigured => None,
+                Node::Starting => {
+                    snapshot.stage = Stage::Starting;
+                    None
+                }
+                Node::Pairing(_) => {
+                    snapshot.stage = Stage::Pairing;
+                    None
+                }
+                Node::Down(identity) => {
+                    snapshot.stage = Stage::Down;
+                    if let Some(identity) = identity {
+                        set_identity(&mut snapshot, identity.clone());
+                    }
+                    None
+                }
+                Node::Running(active) => Some(active.clone()),
+            }
+        };
+        drop(state);
+        if let Some(active) = active {
+            use crate::manual_admission::AdmissionStage;
+            let status = active.client.status().await;
+            set_identity(&mut snapshot, Identity::from(&status));
+            snapshot.stage = if active.cancel.is_cancelled() {
+                Stage::Down
+            } else if status.membership_ended {
+                snapshot
+                    .pending_actions
+                    .push(LocalApiPendingAction::ReapplyAfterRemoval);
+                Stage::Removed
+            } else if status.manual_rejected {
+                Stage::Rejected
+            } else if !status.replacement_ready {
+                Stage::RecoveryRequired
+            } else if active
+                .client
+                .guest_status()
+                .await
+                .is_ok_and(|guest| guest.is_some_and(|guest| guest["stage"] == "GuestActive"))
+            {
+                snapshot.active_services = commands::active_services(&active.client).await;
+                Stage::Running
+            } else {
+                match status.admission {
+                    AdmissionStage::Complete => {
+                        if !status.recovery_saved {
+                            snapshot
+                                .pending_actions
+                                .push(LocalApiPendingAction::RecoveryCardExport);
+                        }
+                        snapshot.active_services = commands::active_services(&active.client).await;
+                        Stage::Running
+                    }
+                    AdmissionStage::AwaitingApproval => {
+                        snapshot
+                            .pending_actions
+                            .push(LocalApiPendingAction::AdmissionApproval);
+                        Stage::WaitingApproval
+                    }
+                    AdmissionStage::Approved | AdmissionStage::PendingMaterials => Stage::Joining,
+                }
+            };
+        }
+        Response::Status { snapshot }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn new_down(
+        data_dir: PathBuf,
+        operator: Option<String>,
+        leases: LeaseRegistry,
+    ) -> Self {
+        Self::new(
+            data_dir,
+            LocalApiHostMode::UnixDaemon,
+            operator,
+            leases,
+            Node::Down(None),
+        )
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn start_saved_generation(&self) {
+        if let Ok(active) = self.active().await {
+            self.start_generation(active);
+        }
+    }
+
+    fn generation(&self, client: Arc<NativeClient>) -> Active {
+        Active {
+            client,
+            cancel: self.lifecycle.stop.child_token(),
+        }
+    }
+
+    async fn publish_client(&self, client: NativeClient) {
+        let active = self.generation(Arc::new(client));
+        self.state.write().await.node = Node::Running(active.clone());
+        self.start_generation(active);
+    }
+
+    fn start_generation(&self, active: Active) {
+        let _ = self.lifecycle.spawn(generation_work(active));
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn stop_accepting_lifecycle_work(&self) {
+        self.lifecycle.close();
+    }
+
+    /// Stop new lifecycle work and drain in-flight disk and SDK mutations.
+    /// Dropping one of these futures could strand a half-published generation.
+    pub async fn shutdown(&self) {
+        self.lifecycle.close();
+        self.lifecycle.tasks.wait().await;
+        let _retirement = self.lifecycle.retirement.lock().await;
+        if self.host_hooks.is_none() {
+            let _ = self.down().await;
+        }
+    }
+
+    async fn dispatch_tracked(
+        &self,
+        tier: LocalApiAccessTier,
+        request: Request,
+        operator_epoch: Option<CancellationToken>,
+    ) -> ApiResult {
+        authorize(tier, &request)?;
+        let tracked = matches!(request, Request::SetConfig { .. })
+            || self.host_hooks.is_none()
+                && matches!(
+                    request,
+                    Request::Init { .. }
+                        | Request::Join { .. }
+                        | Request::Up
+                        | Request::Down
+                        | Request::PairStart { .. }
+                        | Request::PairCancel
+                        | Request::BackupImport { .. }
+                        | Request::AcknowledgeRecoverySaved
+                        | Request::LeaveNetwork { .. }
+                        | Request::ReapplyAfterRemoval
+                        | Request::AdminAction {
+                            action: LocalApiAdminAction::ReplacementImport { .. }
+                                | LocalApiAdminAction::ReplacementExport { .. },
+                        }
+                );
+        if !tracked {
+            return self.dispatch(tier, &request, 0, None).await;
+        }
+        let server = self.clone();
+        let task = self.lifecycle.spawn(async move {
+            if server.lifecycle.stop.is_cancelled() {
+                return Err(error(Code::Cancelled, "the daemon is shutting down"));
+            }
+            if operator_epoch.is_some_and(|epoch| epoch.is_cancelled()) {
+                return Err(error(Code::PermissionDenied, "operator changed"));
+            }
+            server.dispatch(tier, &request, 0, None).await
+        })?;
+        task.await
+            .map_err(|_| error(Code::Internal, "LocalAPI lifecycle worker stopped"))?
+    }
+
+    async fn initialize(&self, request: &Request) -> ApiResult {
+        let initialization = LocalApiInitialization::parse(request)?;
+        {
+            let mut state = self.state.write().await;
+            if !matches!(state.node, Node::Unconfigured) {
+                return Err(error(
+                    Code::Conflict,
+                    "the node already exists or is pairing",
+                ));
+            }
+            state.node = Node::Starting;
+        }
+        let dir = self.node_dir();
+        match initialization.open(&dir).await {
+            Ok(client) => {
+                self.publish_client(client).await;
+                Ok(Response::Ok)
+            }
+            Err(_) => {
+                self.restore_idle(&dir).await;
+                Err(error(Code::Internal, "could not initialize the node"))
+            }
+        }
+    }
+
+    async fn restore_idle(&self, dir: &Path) {
+        self.state.write().await.node = if dir.exists() {
+            Node::Down(None)
+        } else {
+            Node::Unconfigured
+        };
+    }
+
+    async fn up(&self) -> ApiResult {
+        let previous = {
+            let mut state = self.state.write().await;
+            match &state.node {
+                Node::Running(_) => return Ok(Response::Ok),
+                Node::Down(_) | Node::Unconfigured if self.node_dir().exists() => {}
+                Node::Down(_) | Node::Unconfigured => {
+                    return Err(error(Code::Unconfigured, "initialize or join a node first"));
+                }
+                _ => return Err(error(Code::Conflict, "finish or cancel pairing first")),
+            }
+            std::mem::replace(&mut state.node, Node::Starting)
+        };
+        match NativeClient::open(self.node_dir(), BIND).await {
+            Ok(client) => {
+                self.publish_client(client).await;
+                Ok(Response::Ok)
+            }
+            Err(_) => {
+                self.state.write().await.node = previous;
+                Err(error(Code::Internal, "could not reopen the saved node"))
+            }
+        }
+    }
+
+    async fn take_running(&self) -> ApiResult<Active> {
+        let mut state = self.state.write().await;
+        let Node::Running(_) = state.node else {
+            return Err(error(Code::NotRunning, "the node is not running"));
+        };
+        let Node::Running(active) = std::mem::replace(&mut state.node, Node::Starting) else {
+            unreachable!()
+        };
+        active.cancel.cancel();
+        Ok(active)
+    }
+
+    async fn down(&self) -> ApiResult {
+        if matches!(self.state.read().await.node, Node::Down(_)) {
+            return Ok(Response::Ok);
+        }
+        if matches!(self.state.read().await.node, Node::Pairing(_)) {
+            return self.pair_cancel().await;
+        }
+        let active = self.take_running().await?;
+        let identity = Identity::from(&active.client.status().await);
+        // Pre-opened hosts can retain an Arc. Stop the underlying runtime, not
+        // just our reference. Retiring does not rewrite provider preferences.
+        let retired = retire(&active.client).await;
+        self.state.write().await.node = Node::Down(Some(identity));
+        retired.map_err(failed("could not completely stop the node"))?;
+        Ok(Response::Ok)
+    }
+
+    async fn pair_start(&self, alias: &Option<String>) -> ApiResult {
+        let alias = commands::alias(alias)?;
+        {
+            let mut state = self.state.write().await;
+            match &state.node {
+                Node::Pairing(pairing) => return pairing_code(pairing),
+                Node::Unconfigured => state.node = Node::Starting,
+                _ => {
+                    return Err(error(
+                        Code::Conflict,
+                        "pairing requires an unconfigured node",
+                    ));
+                }
+            }
+        }
+        let dir = self.node_dir();
+        match NativePairing::start_named(&dir, BIND, Default::default(), alias).await {
+            Ok(pairing) => {
+                let result = pairing_code(&pairing);
+                self.state.write().await.node = Node::Pairing(pairing);
+                self.watch_pairing(dir);
+                result
+            }
+            Err(_) => {
+                self.restore_idle(&dir).await;
+                Err(error(Code::Internal, "could not start pairing"))
+            }
+        }
+    }
+
+    fn watch_pairing(&self, dir: PathBuf) {
+        let lifecycle = self.lifecycle.clone();
+        let stop = lifecycle.stop.clone();
+        let generation_tasks = lifecycle.clone();
+        let state = Arc::downgrade(&self.state);
+        let transition = self.transition.clone();
+        // Shutdown closes registration under the same lock. If it wins the race,
+        // it will close the stored pairing itself.
+        let _ = lifecycle.spawn(async move {
+            loop {
+                // NativePairing exposes a receipt query, not a notification.
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => {},
+                }
+                let Some(state) = state.upgrade() else { break };
+                let Ok(_exclusive) = Exclusive::begin(&transition) else {
+                    continue;
+                };
+                let ready = {
+                    let state = state.read().await;
+                    let Node::Pairing(pairing) = &state.node else {
+                        break;
+                    };
+                    pairing.received().await
+                };
+                if !ready || stop.is_cancelled() {
+                    continue;
+                }
+                let pairing = {
+                    let mut state = state.write().await;
+                    let Node::Pairing(pairing) = std::mem::replace(&mut state.node, Node::Starting)
+                    else {
+                        unreachable!()
+                    };
+                    pairing
+                };
+                let node = match pairing.join(BIND).await {
+                    Ok(client) => {
+                        let active = Active {
+                            client: Arc::new(client),
+                            cancel: stop.child_token(),
+                        };
+                        Node::Running(active)
+                    }
+                    Err(_) if dir.exists() => Node::Down(None),
+                    Err(_) => Node::Unconfigured,
+                };
+                let active = match &node {
+                    Node::Running(active) => Some(active.clone()),
+                    _ => None,
+                };
+                state.write().await.node = node;
+                if let Some(active) = active {
+                    let _ = generation_tasks.spawn(generation_work(active));
+                }
+                break;
+            }
+        });
+    }
+
+    async fn pair_cancel(&self) -> ApiResult {
+        let pairing = {
+            let mut state = self.state.write().await;
+            if !matches!(state.node, Node::Pairing(_)) {
+                return Ok(Response::Ok);
+            }
+            let Node::Pairing(pairing) = std::mem::replace(&mut state.node, Node::Starting) else {
+                unreachable!()
+            };
+            pairing
+        };
+        let stopped = pairing.close().await;
+        self.restore_idle(&self.node_dir()).await;
+        stopped.map_err(failed("could not stop pairing"))?;
+        Ok(Response::Ok)
+    }
+
+    async fn set_config(
+        &self,
+        alias: &Option<String>,
+        operator: &Option<String>,
+        clear: bool,
+    ) -> ApiResult {
+        if clear && operator.is_some() {
+            return Err(invalid("operator cannot be set and cleared together"));
+        }
+        let operator_update = operator.as_deref().map(parse_operator).transpose()?;
+        #[cfg(unix)]
+        if let Some(transport) = &self.operator_transport
+            && (clear || operator_update.is_some())
+        {
+            transport
+                .validate_operator(operator_uid(operator_update.as_deref()))
+                .map_err(|message| error(Code::InvalidArgument, message))?;
+        }
+        if let Some(alias) = alias {
+            crate::native_client::DeviceAlias::new(alias)
+                .map_err(|_| invalid("invalid device alias"))?;
+            let active = self.active().await?;
+            let alias = alias.clone();
+            let handle = tokio::runtime::Handle::current();
+            // The lifecycle task retains the transition guard until the write
+            // settles, even when the requesting connection goes away.
+            tokio::task::spawn_blocking(move || {
+                handle.block_on(active.client.set_device_display_name(&alias))
+            })
+            .await
+            .map_err(|_| error(Code::Internal, "device alias worker stopped"))?
+            .map_err(failed("could not save the device alias"))?;
+        }
+        if clear || operator_update.is_some() {
+            let dir = self.data_dir.clone();
+            let saved = operator_update.clone();
+            tokio::task::spawn_blocking(move || -> io::Result<()> {
+                std::fs::create_dir_all(&dir)?;
+                let encoded = serde_json::to_vec(&saved).map_err(io::Error::other)?;
+                crate::native_files::write_private_atomic(&dir.join(OPERATOR_SETTINGS), &encoded)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| error(Code::Internal, "could not save the LocalAPI operator"))?;
+            let mut state = self.state.write().await;
+            state.operator_epoch.cancel();
+            state.operator_epoch = CancellationToken::new();
+            state.operator = operator_update;
+            state.operator_is_configured = true;
+            #[cfg(unix)]
+            if let Some(transport) = &self.operator_transport {
+                transport
+                    .update_permissions(operator_uid(state.operator.as_deref()))
+                    .map_err(|_| {
+                        error(
+                            Code::Internal,
+                            "operator saved, but socket permissions could not be updated",
+                        )
+                    })?;
+            }
+        }
+        Ok(Response::Ok)
+    }
+
+    pub async fn handle_request(
+        &self,
+        context: &LocalApiConnectionContext,
+        request: LocalApiRequest,
+    ) -> LocalApiResponse {
+        let tier = self.effective_tier(context).await;
+        let operation = format!("{request:?}");
+        let result = self
+            .dispatch_tracked(tier, request, None)
+            .await
+            .unwrap_or_else(Response::from);
+        self.log_request(tier, &operation, &result);
+        result
+    }
+
+    /// Dedicated transport entry point. The host supplies verified context via
+    /// `authenticate`, called after each request is read and before it runs.
+    pub async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        &self,
+        stream: S,
+        authenticate: impl FnMut(&S) -> Result<LocalApiConnectionContext, IpcError> + Send,
+        shutdown: CancellationToken,
+    ) -> Result<(), IpcError> {
+        self.serve_authenticated_stream(stream, authenticate, shutdown, None)
+            .await
+    }
+
+    pub(crate) async fn serve_authenticated_stream<
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    >(
+        &self,
+        mut stream: S,
+        mut authenticate: impl FnMut(&S) -> Result<LocalApiConnectionContext, IpcError> + Send,
+        shutdown: CancellationToken,
+        idle_operator_epoch: Option<CancellationToken>,
+    ) -> Result<(), IpcError> {
+        let revoked = async {
+            match &idle_operator_epoch {
+                Some(epoch) => epoch.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(revoked);
+        let mut reader = FrameReader::new();
+        loop {
+            let (kind, payload) = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return Ok(()),
+                _ = &mut revoked => return Ok(()),
+                frame = reader.read_zeroizing_frame_with_limit(&mut stream, MAX_FRAME_BYTES) => {
+                    let Some(frame) = connected_frame(frame)? else { return Ok(()) };
+                    frame
+                }
+            };
+            if kind != FrameKind::ControlJson {
+                return Err(protocol("expected a LocalAPI control request"));
+            }
+            let operator_epoch = self.state.read().await.operator_epoch.clone();
+            let context = authenticate(&stream)?;
+            let LocalApiEnvelope {
+                request_id,
+                request,
+            } = decode_envelope(&payload)?;
+            drop(payload);
+            let tier = self.effective_tier(&context).await;
+            if tier == Operator && operator_epoch.is_cancelled() {
+                respond(
+                    &mut stream,
+                    request_id,
+                    error(
+                        Code::PermissionDenied,
+                        "operator changed; retry with current credentials",
+                    )
+                    .into(),
+                )
+                .await?;
+                continue;
+            }
+            if let Request::OpenStream { stream: spec } = &request
+                && authorize(tier, &request).is_ok()
+            {
+                return self
+                    .serve_dedicated(
+                        &mut stream,
+                        &mut reader,
+                        &mut authenticate,
+                        context,
+                        tier,
+                        &shutdown,
+                        request_id,
+                        spec,
+                        idle_operator_epoch.clone().unwrap_or(operator_epoch),
+                        ConnectionLeaseGuard::allocate(self.leases.clone()),
+                    )
+                    .await;
+            }
+            if matches!(request, Request::ForwardAddBg { .. }) && authorize(tier, &request).is_ok()
+            {
+                let prepared = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return Ok(()),
+                    _ = &mut revoked => return Ok(()),
+                    result = self.prepare_background_forward(&request) => result,
+                };
+                let (result, mut rollback) = match prepared {
+                    Ok((result, guard)) => (result, Some(guard)),
+                    Err(err) => (err.into(), None),
+                };
+                self.log_request(tier, "ForwardAddBg", &result);
+                let written = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => None,
+                    _ = &mut revoked => None,
+                    result = respond(&mut stream, request_id, result) => Some(result),
+                };
+                if let Some(guard) = &mut rollback {
+                    if written.as_ref().is_some_and(Result::is_ok) {
+                        guard.disarm();
+                    } else {
+                        guard.stop(false).await;
+                    }
+                }
+                let Some(written) = written else {
+                    return Ok(());
+                };
+                written?;
+                continue;
+            }
+
+            let operation_name = format!("{request:?}");
+            let result = if matches!(
+                request,
+                Request::PeerPing { .. }
+                    | Request::Links {
+                        throughput: true,
+                        ..
+                    }
+            ) {
+                let (events, mut pending) = tokio::sync::mpsc::channel(16);
+                let operation = self.dispatch(tier, &request, request_id, Some(&events));
+                tokio::pin!(operation);
+                let result = loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return Ok(()),
+                        _ = &mut revoked => return Ok(()),
+                        Some(event) = pending.recv() => send_event(&mut stream, event).await?,
+                        result = &mut operation => break result,
+                    }
+                };
+                while let Ok(event) = pending.try_recv() {
+                    send_event(&mut stream, event).await?;
+                }
+                result
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return Ok(()),
+                    _ = &mut revoked => return Ok(()),
+                    result = self.dispatch_tracked(
+                        tier,
+                        request,
+                        (tier == Operator).then(|| idle_operator_epoch.clone().unwrap_or(operator_epoch)),
+                    ) => result,
+                }
+            }
+            .unwrap_or_else(Response::from);
+            self.log_request(tier, &operation_name, &result);
+            respond(&mut stream, request_id, result).await?;
+        }
+    }
+    fn log_request(&self, tier: LocalApiAccessTier, operation: &str, response: &Response) {
+        if operation == "ExportRedactedLog" {
+            return;
+        }
+        let outcome = match response {
+            Response::Error { code, .. } => format!("{code:?}"),
+            _ => "ok".to_owned(),
+        };
+        // LocalApiRequest::Debug exposes only its static operation name.
+        let line = format!("{tier:?} {operation} {outcome}\n");
+        let mut log = self
+            .log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if log.len() == 128 {
+            log.pop_front();
+        }
+        log.push_back(line);
+    }
+}
+
+pub(crate) async fn retire(client: &NativeClient) -> Result<(), ClientError> {
+    let migration = client.migration.stop().await;
+    let runtime = client.runtime();
+    let retired = runtime.retire_for_migration().await;
+    runtime.resources.endpoint().close().await;
+    let pool = runtime.node.lock().await.store.pool.clone();
+    crate::sqlite_shutdown::close(&pool).await;
+    migration.and(retired)
+}
+
+#[cfg(unix)]
+fn operator_uid(value: Option<&str>) -> Option<u32> {
+    value.and_then(|uid| uid.parse().ok())
+}
+
+fn parse_operator(value: &str) -> ApiResult<String> {
+    #[cfg(windows)]
+    {
+        let invalid_sid = || invalid("operator must be a Windows SID");
+        let fields = value
+            .strip_prefix("S-")
+            .or_else(|| value.strip_prefix("s-"))
+            .ok_or_else(invalid_sid)?;
+        let mut fields = fields.split('-');
+        if fields.next() != Some("1") {
+            return Err(invalid_sid());
+        }
+        let authority = fields.next().ok_or_else(invalid_sid)?;
+        let authority = if let Some(hex) = authority
+            .strip_prefix("0x")
+            .or_else(|| authority.strip_prefix("0X"))
+        {
+            u64::from_str_radix(hex, 16)
+        } else {
+            authority.parse::<u64>()
+        }
+        .map_err(|_| invalid_sid())?;
+        if authority >= 1u64 << 48 {
+            return Err(invalid_sid());
+        }
+        let mut sid = if authority > u64::from(u32::MAX) {
+            format!("S-1-0x{authority:012x}")
+        } else {
+            format!("S-1-{authority}")
+        };
+        let mut count = 0;
+        for field in fields {
+            if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) || count == 15 {
+                return Err(invalid_sid());
+            }
+            let sub = field.parse::<u32>().map_err(|_| invalid_sid())?;
+            use std::fmt::Write as _;
+            write!(sid, "-{sub}").expect("write to string");
+            count += 1;
+        }
+        if count == 0 {
+            return Err(invalid_sid());
+        }
+        Ok(sid)
+    }
+    #[cfg(not(windows))]
+    {
+        value
+            .parse::<u32>()
+            .map(|uid| uid.to_string())
+            .map_err(|_| invalid("operator must be a numeric UID"))
+    }
+}
+
+fn set_identity(snapshot: &mut LocalApiStatusDto, identity: Identity) {
+    snapshot.node_id = Some(identity.node_id);
+    snapshot.network_id = Some(identity.network_id);
+    snapshot.alias = identity.alias;
+}
+
+pub(crate) struct LocalApiInitialization {
+    alias: Option<crate::native_client::DeviceAlias>,
+    pub(crate) invitation: Option<crate::native_client::ClientInvitation>,
+    guest: Option<crate::service_policy::GuestInvitation>,
+}
+
+impl LocalApiInitialization {
+    pub(crate) fn parse(request: &Request) -> ApiResult<Self> {
+        let (alias, invitation, guest) = match request {
+            Request::Init { alias } => (commands::alias(alias)?, None, None),
+            Request::Join {
+                alias,
+                credential,
+                precode,
+            } => {
+                let credential = credential.as_str().trim().as_bytes();
+                let guest = if !precode {
+                    crate::service_policy::GuestInvitation::decode(credential).ok()
+                } else {
+                    None
+                };
+                let invitation = if guest.is_none() {
+                    use crate::native_client::NativeInvitationExt as _;
+                    let invitation = crate::client_invitation::ClientInvitation::decode(credential)
+                        .map_err(|_| invalid("invalid invitation"))?;
+                    if invitation
+                        .code()
+                        .map_err(|_| invalid("invalid precode"))?
+                        .is_none()
+                        && *precode
+                    {
+                        return Err(invalid("invitation does not match the selected join mode"));
+                    }
+                    Some(invitation)
+                } else {
+                    None
+                };
+                let alias = commands::alias(alias)?;
+                if guest.is_some() && alias.is_some() {
+                    return Err(invalid(
+                        "the native guest join does not accept a device alias",
+                    ));
+                }
+                (alias, invitation, guest)
+            }
+            _ => unreachable!("only Init or Join initializes a node"),
+        };
+        Ok(Self {
+            alias,
+            invitation,
+            guest,
+        })
+    }
+
+    pub(crate) async fn open(&self, dir: &Path) -> Result<NativeClient, ClientError> {
+        if let Some(invitation) = &self.invitation {
+            NativeClient::join_named(dir, invitation, BIND, self.alias.as_ref()).await
+        } else if let Some(guest) = &self.guest {
+            NativeClient::join_guest(dir, guest, BIND).await
+        } else {
+            NativeClient::create_named(dir, BIND, self.alias.as_ref()).await
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use commands::leave_network;
+
+fn pairing_code(pairing: &NativePairing) -> ApiResult {
+    let code = pairing
+        .information()
+        .text()
+        .map_err(|_| error(Code::Internal, "could not encode pairing information"))?;
+    Ok(Response::PairingStarted {
+        pairing_text: code.into(),
+    })
+}
+
+#[cfg(windows)]
+pub(crate) async fn start_node_work(active: LocalApiLiveClient) {
+    generation_work(active).await;
+}
+
+async fn generation_work(active: Active) {
+    if active.cancel.is_cancelled() {
+        return;
+    }
+    if !active.client.status().await.replacement_ready {
+        secrets::qualify_restored(active).await;
+    } else {
+        drive_admission(active).await;
+    }
+}
+
+async fn drive_admission(active: Active) {
+    // The host can stay up through an approval round. Retrying waits between
+    // attempts and stops at terminal admission state or runtime retirement.
+    let client = Arc::downgrade(&active.client);
+    let cancel = active.cancel;
+    loop {
+        {
+            let Some(client) = client.upgrade() else {
+                break;
+            };
+            let status = client.status().await;
+            if let Ok(Some(guest)) = client.guest_status().await {
+                if guest["stage"] != "GuestPending" {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    result = client.redeem_guest() => if result.is_ok() { break; },
+                }
+            } else if status.admission_attempt.is_none()
+                || status.manual_rejected
+                || status.membership_ended
+                || status.admission == crate::manual_admission::AdmissionStage::Complete
+            {
+                break;
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = client.continue_admission(false) => {},
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {},
+        }
+    }
+}
+
+fn protocol(message: &str) -> IpcError {
+    IpcError::ProtocolViolation(message.to_owned())
+}
+
+fn decode_envelope(payload: &Zeroizing<Vec<u8>>) -> Result<LocalApiEnvelope, IpcError> {
+    // Decode directly from the wiping frame into the typed, wiping secrets.
+    serde_json::from_slice(payload).map_err(|_| protocol("invalid LocalAPI request"))
+}
+
+fn is_clean_eof(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::UnexpectedEof && err.to_string() == "IPC stream closed cleanly"
+}
+
+fn connected_frame<T>(frame: Result<T, IpcError>) -> Result<Option<T>, IpcError> {
+    match frame {
+        Ok(frame) => Ok(Some(frame)),
+        Err(IpcError::Io(err))
+            if matches!(
+                err.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+            ) || is_clean_eof(&err) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn respond<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    request_id: u64,
+    result: Response,
+) -> Result<(), IpcError> {
+    let message = LocalApiServerMessage::Response { request_id, result };
+    match write_json_frame_with_timeout(stream, &message, WRITE_TIMEOUT).await {
+        Err(IpcError::FrameTooLarge { .. }) => {
+            write_json_frame_with_timeout(
+                stream,
+                &LocalApiServerMessage::Response {
+                    request_id,
+                    result: error(
+                        Code::InvalidArgument,
+                        "response exceeds the LocalAPI frame limit",
+                    )
+                    .into(),
+                },
+                WRITE_TIMEOUT,
+            )
+            .await
+        }
+        result => result,
+    }
+}
+
+async fn send_event<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    event: LocalApiEvent,
+) -> Result<(), IpcError> {
+    write_json_frame_with_timeout(
+        stream,
+        &LocalApiServerMessage::Event { event },
+        WRITE_TIMEOUT,
+    )
+    .await
+}
+
+/// Exchanges one control request and its response on an already-connected
+/// stream. Request IDs only need to be unique among in-flight requests; this
+/// helper is sequential and does not deliver unsolicited events. After a
+/// transport error or cancellation, discard the connection.
+pub async fn connect_and_call<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    req: LocalApiRequest,
+) -> Result<LocalApiResponse, IpcError> {
+    const REQUEST_ID: u64 = 1;
+    let envelope = LocalApiEnvelope {
+        request_id: REQUEST_ID,
+        request: req,
+    };
+    write_json_frame_with_timeout(stream, &envelope, WRITE_TIMEOUT).await?;
+    drop(envelope);
+
+    let mut reader = FrameReader::new();
+    loop {
+        let (kind, payload) = reader
+            .read_zeroizing_frame_with_limit(stream, MAX_FRAME_BYTES)
+            .await?;
+        if kind != FrameKind::ControlJson {
+            return Err(IpcError::ProtocolViolation(
+                "expected a LocalAPI JSON response".to_owned(),
+            ));
+        }
+        match serde_json::from_slice::<LocalApiServerMessage>(&payload)
+            .map_err(|_| protocol("invalid LocalAPI response"))?
+        {
+            LocalApiServerMessage::Response { request_id, result } => {
+                if request_id != REQUEST_ID {
+                    return Err(IpcError::ProtocolViolation(
+                        "LocalAPI response request ID does not match".to_owned(),
+                    ));
+                }
+                return Ok(result);
+            }
+            LocalApiServerMessage::Event { .. } => {}
+        }
+    }
+}

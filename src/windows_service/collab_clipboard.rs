@@ -15,7 +15,7 @@ use std::{
     future::Future,
     path::Path,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -52,6 +52,25 @@ const MAX_PINNED_COMPANION_SELECTIONS: usize = 8;
 const STREAM_CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const UNAVAILABLE_REASON: &str = "no active user companion clipboard session";
+const COMPANION_FORMATS: &[Format] = &[
+    Format::PlainUtf8,
+    Format::HtmlFragment,
+    Format::ImagePng,
+    Format::FileSelection,
+];
+// ClipboardClearRetired is a local cleanup hint. This extension names the
+// service entries that must first be retired in the companion.
+const RETIRE_ENTRIES: &str = "clipboard_retire_entries";
+
+fn retire_companion_entries(conn: &CollabConn, entry_ids: Vec<u64>) {
+    if !entry_ids.is_empty() {
+        let _ = conn.send_control_reliable(CollabControl::Extension {
+            req_id: None,
+            kind: RETIRE_ENTRIES.into(),
+            payload_json: serde_json::to_string(&entry_ids).expect("serializable clipboard IDs"),
+        });
+    }
+}
 
 fn format_payload_limit(format: Format) -> usize {
     match format {
@@ -148,12 +167,12 @@ struct ActiveServiceLease {
 
 struct ServiceClipboardState {
     attached_bridge_id: Option<u64>,
+    has_snapshot: bool,
+    closed: bool,
     observed: Snapshot,
     remote_entries: HashMap<u64, ServiceRemoteEntry>,
     remote_entry_order: VecDeque<u64>,
     active_leases: HashMap<u64, ActiveServiceLease>,
-    next_entry_id: u64,
-    next_lease_id: u64,
     on_detach: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -161,6 +180,8 @@ impl ServiceClipboardState {
     fn new() -> Self {
         Self {
             attached_bridge_id: None,
+            has_snapshot: false,
+            closed: false,
             observed: Snapshot {
                 revision: HostRevision(0),
                 formats: Vec::new(),
@@ -169,8 +190,6 @@ impl ServiceClipboardState {
             remote_entries: HashMap::new(),
             remote_entry_order: VecDeque::new(),
             active_leases: HashMap::new(),
-            next_entry_id: 1,
-            next_lease_id: 1,
             on_detach: None,
         }
     }
@@ -184,6 +203,34 @@ pub(crate) struct ServiceClipboardHost {
     rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
     snapshot_tx: watch::Sender<Snapshot>,
     state: Mutex<ServiceClipboardState>,
+}
+
+struct PendingServiceInstall<'a> {
+    host: &'a ServiceClipboardHost,
+    conn: &'a CollabConn,
+    entry_id: u64,
+    committed: bool,
+}
+
+impl Drop for PendingServiceInstall<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        {
+            let mut state = self.host.state.lock().unwrap();
+            if state.attached_bridge_id == Some(self.conn.bridge_id()) {
+                state.remote_entry_order.retain(|id| *id != self.entry_id);
+                if let Some(removed) = state.remote_entries.remove(&self.entry_id) {
+                    removed.entry.retire();
+                }
+            }
+        }
+        // The RPC may already be on the wire when NativeClipboard cancels
+        // this future. Retire after that send even if a concurrent clear
+        // already removed the local entry.
+        retire_companion_entries(self.conn, vec![self.entry_id]);
+    }
 }
 
 impl ServiceClipboardHost {
@@ -214,11 +261,15 @@ impl ServiceClipboardHost {
         self.state.lock().unwrap().on_detach = Some(callback);
     }
 
+    pub(crate) fn is_attached(&self) -> bool {
+        self.active_conn().is_ok()
+    }
+
     fn active_conn(&self) -> Result<(u64, Arc<CollabConn>), ClipboardError> {
         let attachment = self.hub.active().ok_or(ClipboardError::Unavailable)?;
         let conn = attachment.conn;
-        let attached = self.state.lock().unwrap().attached_bridge_id;
-        if attached != Some(conn.bridge_id()) || !conn.is_open() {
+        let state = self.state.lock().unwrap();
+        if state.attached_bridge_id != Some(conn.bridge_id()) || !conn.is_open() {
             return Err(ClipboardError::Unavailable);
         }
         Ok((conn.bridge_id(), conn))
@@ -228,38 +279,86 @@ impl ServiceClipboardHost {
         &self,
         expected_bridge_id: Option<u64>,
     ) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let connection = expected_bridge_id
+            .is_none()
+            .then(|| self.hub.active())
+            .flatten();
         let mut state = self.state.lock().unwrap();
         if let Some(expected) = expected_bridge_id
             && state.attached_bridge_id != Some(expected)
         {
             return None;
         }
-        state.attached_bridge_id = None;
+        if expected_bridge_id.is_none() {
+            state.closed = true;
+        }
+        let bridge_id = state.attached_bridge_id.take();
+        state.has_snapshot = false;
         state.observed = Snapshot {
             revision: HostRevision(0),
             formats: Vec::new(),
             owned: false,
         };
-        let entries: Vec<ServiceRemoteEntry> =
-            state.remote_entries.drain().map(|(_, v)| v).collect();
+        let entries: Vec<_> = state.remote_entries.drain().collect();
         state.remote_entry_order.clear();
         let leases: Vec<ActiveServiceLease> = state.active_leases.drain().map(|(_, v)| v).collect();
         let on_detach = state.on_detach.clone();
+        self.snapshot_tx.send_replace(state.observed.clone());
         drop(state);
 
+        if let Some(attachment) = connection
+            && Some(attachment.bridge_id) == bridge_id
+        {
+            retire_companion_entries(
+                &attachment.conn,
+                entries.iter().map(|(entry_id, _)| *entry_id).collect(),
+            );
+        }
         for lease in leases {
             lease.lease.aborted.cancel();
         }
-        for remote in entries {
+        for (_, remote) in entries {
             remote.entry.retire();
         }
-        let _ = self.snapshot_tx.send_replace(Snapshot {
-            revision: HostRevision(0),
-            formats: Vec::new(),
-            owned: false,
-        });
         self.wake.notify_one();
         on_detach
+    }
+
+    fn remove_paste_lease(&self, bridge_id: u64, lease_id: u64) -> Option<ActiveServiceLease> {
+        let mut state = self.state.lock().unwrap();
+        if state.attached_bridge_id == Some(bridge_id) {
+            state.active_leases.remove(&lease_id)
+        } else {
+            None
+        }
+    }
+
+    fn watch_paste_lease(
+        self: &Arc<Self>,
+        conn: &Arc<CollabConn>,
+        lease_id: u64,
+        lease: PasteLease,
+        retired: CancellationToken,
+        deadline: tokio::time::Instant,
+    ) {
+        let host = Arc::downgrade(self);
+        let connection = conn.cancel_token().clone();
+        let bridge_id = conn.bridge_id();
+        tokio::spawn(async move {
+            let abort = tokio::select! {
+                biased;
+                _ = lease.ended.cancelled() => false,
+                _ = retired.cancelled() => true,
+                _ = connection.cancelled() => true,
+                _ = tokio::time::sleep_until(deadline) => true,
+            };
+            if let Some(host) = host.upgrade()
+                && let Some(active) = host.remove_paste_lease(bridge_id, lease_id)
+                && abort
+            {
+                active.lease.aborted.cancel();
+            }
+        });
     }
 
     async fn fetch_or_get_manifest(
@@ -300,7 +399,10 @@ impl ServiceClipboardHost {
 
 impl ClipboardHost for ServiceClipboardHost {
     fn is_available(&self) -> bool {
-        self.active_conn().is_ok()
+        self.active_conn().is_ok_and(|(bridge_id, _)| {
+            let state = self.state.lock().unwrap();
+            state.attached_bridge_id == Some(bridge_id) && state.has_snapshot
+        })
     }
 
     fn unavailable_reason(&self) -> Option<&'static str> {
@@ -313,15 +415,7 @@ impl ClipboardHost for ServiceClipboardHost {
 
     fn capability(&self) -> ClipboardCapability {
         if self.is_available() {
-            ClipboardCapability::with_formats(
-                "windows-service-companion",
-                &[
-                    Format::PlainUtf8,
-                    Format::HtmlFragment,
-                    Format::ImagePng,
-                    Format::FileSelection,
-                ],
-            )
+            ClipboardCapability::with_formats("windows-service-companion", COMPANION_FORMATS)
         } else {
             ClipboardCapability::unavailable("windows-service-companion", UNAVAILABLE_REASON)
         }
@@ -336,10 +430,13 @@ impl ClipboardHost for ServiceClipboardHost {
     }
 
     fn formats(&self) -> Vec<Format> {
-        if !self.is_available() {
-            return Vec::new();
+        // A snapshot reports clipboard contents, not backend support.
+        // An empty clipboard is still ready to receive remote formats.
+        if self.is_available() {
+            COMPANION_FORMATS.to_vec()
+        } else {
+            Vec::new()
         }
-        self.state.lock().unwrap().observed.formats.clone()
     }
 
     fn read_if_current(&self, request: SourceRead) -> ClipboardFuture<'_, Vec<u8>> {
@@ -444,18 +541,19 @@ impl ClipboardHost for ServiceClipboardHost {
     ) -> ClipboardFuture<'_, ()> {
         Box::pin(async move {
             let (bridge_id, conn) = self.active_conn()?;
-            let entry_id = {
+            let (entry_id, evicted) = {
                 let mut state = self.state.lock().unwrap();
                 if state.attached_bridge_id != Some(bridge_id) {
                     return Err(ClipboardError::Unavailable);
                 }
-                let id = state.next_entry_id;
-                state.next_entry_id = state.next_entry_id.wrapping_add(1).max(1);
+                let id = conn.next_clipboard_id();
+                let mut evicted_ids = Vec::new();
                 while state.remote_entry_order.len() >= MAX_RETAINED_SERVICE_ENTRIES {
                     if let Some(oldest) = state.remote_entry_order.pop_front()
                         && let Some(evicted) = state.remote_entries.remove(&oldest)
                     {
                         evicted.entry.retire();
+                        evicted_ids.push(oldest);
                     }
                 }
                 state.remote_entries.insert(
@@ -466,8 +564,15 @@ impl ClipboardHost for ServiceClipboardHost {
                     },
                 );
                 state.remote_entry_order.push_back(id);
-                id
+                (id, evicted_ids)
             };
+            let mut pending = PendingServiceInstall {
+                host: self,
+                conn: &conn,
+                entry_id,
+                committed: false,
+            };
+            retire_companion_entries(&conn, evicted);
             let reply = conn
                 .call(
                     move |req_id| CollabControl::ClipboardInstallDelayedRequest {
@@ -481,50 +586,46 @@ impl ClipboardHost for ServiceClipboardHost {
                 )
                 .await;
             match reply {
-                Ok(CollabControl::ClipboardInstallDelayedResponse { result: Ok(()), .. }) => Ok(()),
+                Ok(CollabControl::ClipboardInstallDelayedResponse { result: Ok(()), .. }) => {
+                    let state = self.state.lock().unwrap();
+                    if state.attached_bridge_id == Some(bridge_id)
+                        && state.remote_entries.contains_key(&entry_id)
+                    {
+                        pending.committed = true;
+                        Ok(())
+                    } else {
+                        Err(ClipboardError::Gone)
+                    }
+                }
                 Ok(CollabControl::ClipboardInstallDelayedResponse {
                     result: Err(err), ..
-                }) => {
-                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.remote_entry_order.retain(|id| *id != entry_id);
-                    if let Some(removed) = state.remote_entries.remove(&entry_id) {
-                        removed.entry.retire();
-                    }
-                    Err(err)
-                }
-                Ok(_) => {
-                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.remote_entry_order.retain(|id| *id != entry_id);
-                    if let Some(removed) = state.remote_entries.remove(&entry_id) {
-                        removed.entry.retire();
-                    }
-                    Err(ClipboardError::Protocol)
-                }
-                Err(err) => {
-                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.remote_entry_order.retain(|id| *id != entry_id);
-                    if let Some(removed) = state.remote_entries.remove(&entry_id) {
-                        removed.entry.retire();
-                    }
-                    Err(ipc_err_to_clipboard(err))
-                }
+                }) => Err(err),
+                Ok(_) => Err(ClipboardError::Protocol),
+                Err(err) => Err(ipc_err_to_clipboard(err)),
             }
         })
     }
 
     fn clear_retired(&self) {
+        let connection = self.active_conn().ok();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .remote_entries
-            .retain(|_, item| !item.entry.retired().is_cancelled());
+        let mut retired = Vec::new();
+        state.remote_entries.retain(|&id, item| {
+            let live = !item.entry.retired().is_cancelled();
+            if !live {
+                retired.push(id);
+            }
+            live
+        });
         let mut order = std::mem::take(&mut state.remote_entry_order);
         order.retain(|id| state.remote_entries.contains_key(id));
         state.remote_entry_order = order;
-        state.active_leases.retain(|_, active| {
-            !active.lease.ended.is_cancelled() && !active.entry.retired().is_cancelled()
-        });
+        let bridge_id = state.attached_bridge_id;
         drop(state);
-        if let Ok((_bridge_id, conn)) = self.active_conn() {
+        if let Some((id, conn)) = connection
+            && Some(id) == bridge_id
+        {
+            retire_companion_entries(&conn, retired);
             let _ = conn.send_control_reliable(CollabControl::ClipboardClearRetired);
         }
     }
@@ -532,6 +633,7 @@ impl ClipboardHost for ServiceClipboardHost {
     fn close(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
             self.clear_session_state(None);
+            self.hub.unregister_handler(self);
         })
     }
 }
@@ -543,18 +645,38 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
 
     fn on_attach(&self, attachment: &CollabAttachment) {
         let mut state = self.state.lock().unwrap();
+        if state.closed
+            || !attachment
+                .conn
+                .capabilities()
+                .iter()
+                .any(|cap| cap == CAP_CLIPBOARD_V1)
+        {
+            return;
+        }
         state.attached_bridge_id = Some(attachment.bridge_id);
-        state.observed = Snapshot {
-            revision: HostRevision(0),
-            formats: Vec::new(),
-            owned: false,
-        };
+        if let Some(CollabControl::ClipboardSnapshot {
+            revision,
+            formats,
+            owned,
+        }) = self.hub.clipboard_snapshot(attachment.bridge_id)
+        {
+            state.has_snapshot = true;
+            state.observed = Snapshot {
+                revision: HostRevision(revision),
+                formats,
+                owned,
+            };
+        } else {
+            state.has_snapshot = false;
+            state.observed = Snapshot {
+                revision: HostRevision(0),
+                formats: Vec::new(),
+                owned: false,
+            };
+        }
+        self.snapshot_tx.send_replace(state.observed.clone());
         drop(state);
-        let _ = self.snapshot_tx.send_replace(Snapshot {
-            revision: HostRevision(0),
-            formats: Vec::new(),
-            owned: false,
-        });
         self.wake.notify_one();
     }
 
@@ -570,6 +692,9 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
         conn: &Arc<CollabConn>,
         message: &CollabControl,
     ) -> bool {
+        if self.state.lock().unwrap().closed {
+            return false;
+        }
         match message {
             CollabControl::ClipboardSnapshot {
                 revision,
@@ -586,8 +711,9 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                     return true;
                 }
                 state.observed = snapshot.clone();
+                state.has_snapshot = true;
+                self.snapshot_tx.send_replace(snapshot);
                 drop(state);
-                let _ = self.snapshot_tx.send_replace(snapshot);
                 self.wake.notify_one();
                 true
             }
@@ -792,25 +918,33 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                         res = reply_rx => res.unwrap_or(Err(ClipboardError::Gone)),
                     };
                     let result = match res {
-                        Ok(()) => {
+                        Ok(()) if !lease.ended.is_cancelled() => {
                             let mut state = this.state.lock().unwrap();
                             if state.attached_bridge_id != Some(bridge_id) {
                                 lease.aborted.cancel();
                                 Err(ClipboardError::Unavailable)
                             } else {
-                                let lease_id = state.next_lease_id;
-                                state.next_lease_id = state.next_lease_id.wrapping_add(1).max(1);
+                                let lease_id = conn.next_clipboard_id();
                                 state.active_leases.insert(
                                     lease_id,
                                     ActiveServiceLease {
                                         entry_id,
-                                        entry,
-                                        lease,
+                                        entry: entry.clone(),
+                                        lease: lease.clone(),
                                     },
+                                );
+                                drop(state);
+                                this.watch_paste_lease(
+                                    &conn,
+                                    lease_id,
+                                    lease,
+                                    entry.retired(),
+                                    tokio::time::Instant::now() + PASTE_TIMEOUT,
                                 );
                                 Ok(lease_id)
                             }
                         }
+                        Ok(()) => Err(ClipboardError::Gone),
                         Err(err) => {
                             lease.aborted.cancel();
                             Err(err)
@@ -1016,14 +1150,7 @@ impl CollabSubsystemHandler for ServiceClipboardHost {
                 true
             }
             CollabControl::ClipboardPasteLeaseRelease { lease_id } => {
-                let removed = {
-                    let mut state = self.state.lock().unwrap();
-                    if state.attached_bridge_id == Some(bridge_id) {
-                        state.active_leases.remove(lease_id)
-                    } else {
-                        None
-                    }
-                };
+                let removed = self.remove_paste_lease(bridge_id, *lease_id);
                 if let Some(active) = removed {
                     active.lease.ended.cancel();
                 }
@@ -1633,16 +1760,20 @@ fn prune_retired_companion_leases(leases: &Mutex<HashMap<u64, TrackedCompanionLe
 fn spawn_companion_lease_cleanup(
     leases: Arc<Mutex<HashMap<u64, TrackedCompanionLease>>>,
     lease_id: u64,
-    ended: CancellationToken,
+    lease: PasteLease,
     entry_retired: CancellationToken,
     backend_cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
-        tokio::select! {
+        let abort = tokio::select! {
             biased;
-            _ = ended.cancelled() => {}
-            _ = entry_retired.cancelled() => {}
-            _ = backend_cancel.cancelled() => {}
+            _ = lease.ended.cancelled() => false,
+            _ = entry_retired.cancelled() => true,
+            _ = backend_cancel.cancelled() => true,
+            _ = tokio::time::sleep(PASTE_TIMEOUT) => true,
+        };
+        if abort {
+            lease.aborted.cancel();
         }
         let removed = leases
             .lock()
@@ -1666,14 +1797,18 @@ pub(crate) trait CompanionClipboardBackend: Send + Sync {
     ) -> ClipboardFuture<'_, Arc<dyn PinnedFileSelection>>;
 
     fn install_remote_delayed(
-        &self,
+        self: Arc<Self>,
         entry_id: u64,
         expected_revision: HostRevision,
         formats: Vec<Format>,
         bridge: Arc<CompanionRemoteClipboardBridge>,
-    ) -> ClipboardFuture<'_, ()>;
+    ) -> ClipboardFuture<'static, ()>;
 
     fn clear_retired(&self);
+
+    fn retire_remote_entries(&self, _entry_ids: &[u64]) {
+        self.clear_retired();
+    }
 }
 
 /// Adapter connecting a local [`LocalClipboardHost`] (`RelayHost`, e.g. Win32
@@ -1683,6 +1818,7 @@ pub(crate) struct RelayHostCompanionBackend {
     host: Arc<dyn ClipboardHost>,
     permit: Arc<PeerPermit>,
     leases: Arc<Mutex<HashMap<u64, TrackedCompanionLease>>>,
+    entries: Mutex<HashMap<u64, Weak<DelayedEntry>>>,
     bridge: Arc<Mutex<Option<Arc<CompanionRemoteClipboardBridge>>>>,
     cancel: CancellationToken,
 }
@@ -1791,7 +1927,7 @@ impl RelayHostCompanionBackend {
                                     }
                                     let lease_id = remote_lease.lease_id();
                                     lease.set_id(lease_id.to_string());
-                                    entry.set_paste(lease);
+                                    entry.set_paste(lease.clone());
                                     leases_map.lock().unwrap_or_else(|e| e.into_inner()).insert(
                                         lease_id,
                                         TrackedCompanionLease {
@@ -1803,7 +1939,7 @@ impl RelayHostCompanionBackend {
                                     spawn_companion_lease_cleanup(
                                         leases_map,
                                         lease_id,
-                                        ended,
+                                        lease,
                                         entry_retired,
                                         cleanup_cancel,
                                     );
@@ -1889,10 +2025,6 @@ impl RelayHostCompanionBackend {
                     }
                 }
             }
-            task_leases
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
         });
 
         Ok((
@@ -1900,17 +2032,24 @@ impl RelayHostCompanionBackend {
                 host,
                 permit: Arc::new(PeerPermit::companion_local()),
                 leases,
+                entries: Mutex::new(HashMap::new()),
                 bridge,
                 cancel,
             }),
             changes,
         ))
     }
+
+    pub(crate) fn shutdown(&self) {
+        self.cancel.cancel();
+        self.permit.revoke();
+        self.host.clear_retired();
+    }
 }
 
 impl Drop for RelayHostCompanionBackend {
     fn drop(&mut self) {
-        self.cancel.cancel();
+        self.shutdown();
     }
 }
 
@@ -1940,34 +2079,55 @@ impl CompanionClipboardBackend for RelayHostCompanionBackend {
     }
 
     fn install_remote_delayed(
-        &self,
+        self: Arc<Self>,
         entry_id: u64,
         expected_revision: HostRevision,
         formats: Vec<Format>,
         bridge: Arc<CompanionRemoteClipboardBridge>,
-    ) -> ClipboardFuture<'_, ()> {
-        Box::pin(async move {
-            *self.bridge.lock().unwrap_or_else(|e| e.into_inner()) = Some(bridge);
-            let entry = Arc::new(DelayedEntry::new(
-                EntryRef {
-                    source: self.permit.peer,
-                    version: EntryVersion {
-                        instance: 1,
-                        generation: entry_id,
-                    },
+    ) -> ClipboardFuture<'static, ()> {
+        *self.bridge.lock().unwrap_or_else(|e| e.into_inner()) = Some(bridge);
+        let entry = Arc::new(DelayedEntry::new(
+            EntryRef {
+                source: self.permit.peer,
+                version: EntryVersion {
+                    instance: 1,
+                    generation: entry_id,
                 },
-                Instant::now() + PASTE_TIMEOUT,
-                self.permit.clone(),
-            ));
-            self.host
+            },
+            Instant::now() + PASTE_TIMEOUT,
+            self.permit.clone(),
+        ));
+        {
+            let mut entries = self.entries.lock().unwrap();
+            entries.retain(|_, entry| entry.strong_count() != 0);
+            entries.insert(entry_id, Arc::downgrade(&entry));
+        }
+        Box::pin(async move {
+            let result = self
+                .host
                 .install_delayed(entry, expected_revision, formats)
-                .await
+                .await;
+            if result.is_err() {
+                self.entries.lock().unwrap().remove(&entry_id);
+            }
+            result
         })
     }
 
     fn clear_retired(&self) {
         self.host.clear_retired();
         prune_retired_companion_leases(&self.leases);
+    }
+
+    fn retire_remote_entries(&self, entry_ids: &[u64]) {
+        let mut entries = self.entries.lock().unwrap();
+        for id in entry_ids {
+            if let Some(entry) = entries.remove(id).and_then(|entry| entry.upgrade()) {
+                entry.retire();
+            }
+        }
+        drop(entries);
+        self.clear_retired();
     }
 }
 
@@ -2106,6 +2266,9 @@ impl CompanionClipboardRunner {
                         let manifest = pinned.manifest().await?;
                         let selection_id = {
                             let mut state = this.pinned.lock().unwrap();
+                            if !this.conn.is_open() {
+                                return Err(ClipboardError::Unavailable);
+                            }
                             let id = state.next_selection_id;
                             state.next_selection_id =
                                 state.next_selection_id.wrapping_add(1).max(1);
@@ -2246,19 +2409,18 @@ impl CompanionClipboardRunner {
                 formats,
                 file_manifest: _,
             } => {
-                let this = self.clone();
+                // Register the entry in inbox order. Retirement must find it
+                // even if the install task has not been polled yet.
+                let install = self.backend.clone().install_remote_delayed(
+                    entry_id,
+                    HostRevision(expected_revision),
+                    formats,
+                    self.bridge.clone(),
+                );
+                let conn = self.conn.clone();
                 tokio::spawn(async move {
-                    let result = this
-                        .backend
-                        .install_remote_delayed(
-                            entry_id,
-                            HostRevision(expected_revision),
-                            formats,
-                            this.bridge.clone(),
-                        )
-                        .await;
-                    let _ = this
-                        .conn
+                    let result = install.await;
+                    let _ = conn
                         .send_control(CollabControl::ClipboardInstallDelayedResponse {
                             req_id,
                             result,
@@ -2269,6 +2431,19 @@ impl CompanionClipboardRunner {
             }
             CollabControl::ClipboardClearRetired => {
                 self.backend.clear_retired();
+                true
+            }
+            CollabControl::Extension {
+                req_id: None,
+                kind,
+                payload_json,
+            } if kind == RETIRE_ENTRIES => {
+                match serde_json::from_str::<Vec<u64>>(&payload_json) {
+                    Ok(ids) if ids.len() <= MAX_RETAINED_SERVICE_ENTRIES => {
+                        self.backend.retire_remote_entries(&ids);
+                    }
+                    _ => self.conn.close("invalid_clipboard_retirement"),
+                }
                 true
             }
             _ => false,
@@ -2412,7 +2587,8 @@ mod vfile_integrity_tests {
         let live_retired = CancellationToken::new();
         let ended_token = CancellationToken::new();
         let ended_retired = CancellationToken::new();
-        let auto_ended = CancellationToken::new();
+        let auto_lease = PasteLease::new();
+        let auto_ended = auto_lease.ended.clone();
         let auto_retired = CancellationToken::new();
 
         {
@@ -2454,7 +2630,7 @@ mod vfile_integrity_tests {
         spawn_companion_lease_cleanup(
             leases.clone(),
             30,
-            auto_ended.clone(),
+            auto_lease,
             auto_retired.clone(),
             cancel.clone(),
         );
@@ -2490,6 +2666,72 @@ mod vfile_integrity_tests {
         }
         assert_eq!(leases.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
 
+        let (render_tx, _render_rx) = mpsc::channel(1);
+        let (host, _) = ServiceClipboardHost::new(
+            hub.clone(),
+            render_tx,
+            Arc::new(Notify::new()),
+            Arc::new(|_| {}),
+        );
+        hub.register_handler(host.clone());
+        let conn = hub.active().unwrap().conn;
+        let entry = Arc::new(DelayedEntry::new(
+            EntryRef {
+                source: PeerPermit::companion_local().peer,
+                version: EntryVersion {
+                    instance: 1,
+                    generation: 1,
+                },
+            },
+            Instant::now() + PASTE_TIMEOUT,
+            Arc::new(PeerPermit::companion_local()),
+        ));
+        let live = PasteLease::new();
+        let released = PasteLease::new();
+        let expired = PasteLease::new();
+        {
+            let mut state = host.state.lock().unwrap();
+            for (id, lease) in [(1, &live), (2, &released), (3, &expired)] {
+                state.active_leases.insert(
+                    id,
+                    ActiveServiceLease {
+                        entry_id: 1,
+                        entry: entry.clone(),
+                        lease: lease.clone(),
+                    },
+                );
+            }
+        }
+        assert!(host.clone().handle_message(
+            conn.bridge_id(),
+            &conn,
+            &CollabControl::ClipboardPasteLeaseRelease { lease_id: 2 },
+        ));
+        host.watch_paste_lease(
+            &conn,
+            3,
+            expired.clone(),
+            entry.retired(),
+            tokio::time::Instant::now(),
+        );
+        tokio::time::timeout(Duration::from_secs(2), expired.aborted.cancelled())
+            .await
+            .expect("expiry aborts the specific lease");
+        assert!(released.ended.is_cancelled());
+        assert!(!released.aborted.is_cancelled());
+        assert!(!live.ended.is_cancelled());
+        let ids: Vec<_> = host
+            .state
+            .lock()
+            .unwrap()
+            .active_leases
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(ids, [1]);
+
+        host.close().await;
+        assert!(live.aborted.is_cancelled());
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }

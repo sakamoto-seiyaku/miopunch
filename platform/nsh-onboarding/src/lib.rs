@@ -559,6 +559,7 @@ impl Ui {
         match stage {
             Stage::Starting => text("正在打开节点…").into_element(),
             Stage::Unavailable => text("无法打开节点。").into_element(),
+            Stage::Down => text("节点已停止。请运行 miocube up 重新上线。").into_element(),
             Stage::New => view()
                 .gap_3()
                 .child(
@@ -606,6 +607,7 @@ impl Ui {
                 .into_element(),
             Stage::Ready => self.ready(),
             Stage::Removed => text("本机已被移出网络。").into_element(),
+            Stage::GuestEnded => text("来宾访问已结束。").into_element(),
         }
     }
 

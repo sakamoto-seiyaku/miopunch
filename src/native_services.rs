@@ -668,6 +668,13 @@ pub(crate) async fn serve_guest(
 }
 
 impl crate::native_client::NativeClient {
+    /// Stop this host's runtime and release its store without changing saved
+    /// service settings. The owning host must unpublish the client first and
+    /// open a new client to resume the node.
+    pub async fn retire_runtime(&self) -> Result<(), ClientError> {
+        crate::local_api::retire(self).await
+    }
+
     pub async fn join_guest(
         path: impl AsRef<std::path::Path>,
         invitation: &GuestInvitation,
@@ -881,9 +888,9 @@ impl crate::native_client::NativeClient {
                 .ok_or("guest exit record missing")?
         };
         let mut delivered = Vec::new();
-        let mut targets = vec![invitation.issuer.clone()];
+        let mut targets = vec![&invitation.issuer];
         if invitation.provider.id != invitation.issuer.id {
-            targets.push(invitation.provider);
+            targets.push(&invitation.provider);
         }
         for address in targets {
             let result = async {

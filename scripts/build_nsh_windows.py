@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build or check MioCube-Onboarding.exe (x86_64-pc-windows-gnu) on the host via MinGW + lld."""
+"""Build or check MioCube-Onboarding.exe and miocube.exe via host MinGW + lld."""
 import argparse
 from contextlib import ExitStack
 import json
@@ -11,6 +11,7 @@ import sys
 import time
 
 from cargo_cache import (
+    ARTIFACTS,
     DEFAULT_KEEP_VERSIONS,
     GIB,
     ROOT,
@@ -24,9 +25,10 @@ from cargo_cache import (
     ensure_worktree_allowed,
     summarize_failure_tail,
 )
-from pin_artifact import create_artifact_directory, sha256
+from pin_artifact import create_artifact_directory, pin_artifact, sha256
 
 DEFAULT_JOBS = max(1, min(os.cpu_count() or 4, 6))
+WINDOWS_TARGET = "x86_64-pc-windows-gnu"
 
 
 def require_mingw_tools() -> None:
@@ -52,8 +54,8 @@ def main() -> int:
                         help="also build/check platform/windows-share-shell (miocube_share_shell.dll)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_const", const="check", dest="mode", help="fast type/resource check without PE linking")
-    mode.add_argument("--debug", action="store_const", const="debug", dest="mode", help="build debug MioCube-Onboarding.exe (default)")
-    mode.add_argument("--release", action="store_const", const="release", dest="mode", help="build release MioCube-Onboarding.exe")
+    mode.add_argument("--debug", action="store_const", const="debug", dest="mode", help="build both debug executables (default)")
+    mode.add_argument("--release", action="store_const", const="release", dest="mode", help="build both release executables")
     parser.set_defaults(mode="debug")
     args = parser.parse_args()
 
@@ -83,27 +85,60 @@ def run_phase(name, cargo_args, target, output, env, receipt):
     return proc.returncode
 
 
+def media_runtime_files():
+    # The media builder imports require_mingw_tools from this module.
+    from build_windows_media_backend import DEFAULT_RUNTIME_DIR, FFMPEG_DLLS
+
+    required = ("miocube_ffmpeg_bridge.dll", *FFMPEG_DLLS)
+    missing = [name for name in required if not (DEFAULT_RUNTIME_DIR / name).is_file()]
+    if missing:
+        raise RuntimeError(
+            f"missing prebuilt media runtime files in {DEFAULT_RUNTIME_DIR}: {', '.join(missing)}; "
+            "run scripts/build_windows_media_backend.py first"
+        )
+    return [
+        (source, source.relative_to(DEFAULT_RUNTIME_DIR))
+        for source in sorted(DEFAULT_RUNTIME_DIR.rglob("*"))
+        if source.is_file()
+    ]
+
+
+def pin_nsh_bundle(mode, exe, cli, shell_dll, runtime):
+    """Pin one deployable layout under the shared build lease."""
+    bundle = ARTIFACTS / "runs" / f"win-nsh-{mode}-{time.time_ns()}-{os.getpid()}"
+    with ExitStack() as active:
+        create_artifact_directory(bundle, active)
+        try:
+            for binary in (exe, cli, shell_dll):
+                if binary is not None:
+                    pin_artifact(binary, bundle / binary.name)
+            for source, relative in runtime:
+                pin_artifact(source, bundle / "media-runtime" / relative)
+        except (OSError, RuntimeError, ValueError):
+            shutil.rmtree(bundle)
+            raise
+    return bundle
+
+
 def build(args, target, output):
     max_cache = None if args.max_cache_gib is None else int(args.max_cache_gib * GIB)
     subcommand = "check" if args.mode == "check" else "build"
     profile_dir = "release" if args.mode == "release" else "debug"
-    cargo_args = [
-        subcommand,
-        "--locked",
-        "--offline",
-        "--manifest-path",
-        str(ROOT / "platform/nsh-onboarding/Cargo.toml"),
-        "--target",
-        "x86_64-pc-windows-gnu",
-        "--bin",
-        "MioCube-Onboarding",
-        "--jobs",
-        str(args.jobs),
+    common_args = [
+        subcommand, "--locked", "--offline",
+        "--target", WINDOWS_TARGET, "--jobs", str(args.jobs),
     ]
     if args.mode == "release":
-        cargo_args.append("--release")
+        common_args.append("--release")
+    cargo_args = common_args + [
+        "--manifest-path", str(ROOT / "platform/nsh-onboarding/Cargo.toml"),
+        "--bin", "MioCube-Onboarding",
+    ]
+    cli_args = common_args + ["-p", "miocube-cli", "--bin", "miocube"]
 
-    exe = target / "x86_64-pc-windows-gnu" / profile_dir / "MioCube-Onboarding.exe"
+    exe = target / WINDOWS_TARGET / profile_dir / "MioCube-Onboarding.exe"
+    cli = exe.with_name("miocube.exe")
+    shell_dll = None
     receipt = {
         "exit": 1,
         "mode": args.mode,
@@ -112,6 +147,8 @@ def build(args, target, output):
         "binaryBytes": None,
         "binarySha256": None,
         "shareShellDll": None,
+        "bundle": None,
+        "cliBinary": None,
         "phases": {},
         "receipt": str(output / "receipt.json"),
     }
@@ -121,26 +158,34 @@ def build(args, target, output):
         env = build_environment(target)
         with cache_lease(target, max_cache=max_cache) as before:
             receipt["diskBefore"] = before
+            runtime = media_runtime_files() if subcommand == "build" else ()
             code = run_phase("cargo", cargo_args, target, output, env, receipt)
             if code == 0 and subcommand == "build":
                 receipt["binaryBytes"] = exe.stat().st_size
                 receipt["binarySha256"] = sha256(exe)
-                bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, protected_paths=[exe])
+            if code == 0:
+                last_phase = "cli"
+                code = run_phase(last_phase, cli_args, target, output, env, receipt)
+                if code == 0 and subcommand == "build":
+                    bound_profile_executables(
+                        target, keep_versions=DEFAULT_KEEP_VERSIONS, protected_paths=[exe, cli],
+                    )
             if code == 0 and args.with_share_shell:
                 last_phase = "share-shell"
-                shell_args = [
-                    subcommand, "--locked", "--offline",
+                shell_args = common_args + [
                     "--manifest-path", str(ROOT / "platform/windows-share-shell/Cargo.toml"),
-                    "--target", "x86_64-pc-windows-gnu", "--jobs", str(args.jobs),
                 ]
-                if args.mode == "release":
-                    shell_args.append("--release")
                 code = run_phase(last_phase, shell_args, target, output, env, receipt)
                 if code == 0 and subcommand == "build":
-                    dll = exe.with_name("miocube_share_shell.dll")
-                    if not dll.is_file():
-                        raise RuntimeError(f"expected Share Shell output missing: {dll}")
-                    receipt["shareShellDll"] = str(dll)
+                    shell_dll = exe.with_name("miocube_share_shell.dll")
+            if code == 0 and subcommand == "build":
+                last_phase = "bundle"
+                bundle = pin_nsh_bundle(args.mode, exe, cli, shell_dll, runtime)
+                receipt["bundle"] = str(bundle)
+                receipt["binary"] = str(bundle / exe.name)
+                receipt["cliBinary"] = str(bundle / cli.name)
+                if shell_dll is not None:
+                    receipt["shareShellDll"] = str(bundle / shell_dll.name)
             receipt["diskAfter"] = disk_state(target)
         receipt["exit"] = code
     except (OSError, RuntimeError, subprocess.SubprocessError, KeyError, ValueError) as error:

@@ -501,6 +501,7 @@ impl FileShare {
                 super::journal::Source {
                     address: address.clone(),
                     path: Some(super::journal::StoredPath(file.path)),
+                    blake3: None,
                 },
                 &task,
                 source,

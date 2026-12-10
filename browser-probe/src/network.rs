@@ -545,12 +545,10 @@ impl SavedNode {
         }
         if let Some(full) = &self.complete_invitation {
             full.encode().map_err(error)?;
+            let precode = full.precode_bytes().map_err(error)?;
             if self.invitation.as_deref() != Some(full.material_bytes().map_err(error)?.as_slice())
-                || full
-                    .precode_bytes()
-                    .map_err(error)?
-                    .map(|bytes| bytes[96..].try_into().unwrap())
-                    != self.precode
+                || precode.as_deref().map(|bytes| &bytes[96..])
+                    != self.precode.as_ref().map(|token| token.as_slice())
             {
                 return Err(rejected());
             }
@@ -1777,7 +1775,7 @@ impl BrowserNetwork {
             full.precode_bytes()
                 .ok()
                 .flatten()
-                .as_ref()
+                .as_deref()
                 .map(|code| code.as_slice())
                 != Some(bytes.as_slice())
         }) {

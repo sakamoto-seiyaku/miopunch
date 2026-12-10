@@ -10,6 +10,7 @@
 
 use std::{io, time::Duration};
 
+use miocube_types::host_ipc::LocalApiAccessTier;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
@@ -155,6 +156,9 @@ pub enum PipeRole {
     UserCollab,
     /// Separate console CLI endpoint; never served by the companion or agent protocol.
     Cli,
+    /// Active console User companion dedicated File Data Plane (Conn #4).
+    /// Requires a matching active UserCompanion Conn #1.
+    UserFileData,
 }
 
 impl PipeRole {
@@ -163,7 +167,9 @@ impl PipeRole {
         match self {
             Self::Agent => AGENT_PIPE_SDDL,
             Self::Cli => CLI_PIPE_SDDL,
-            Self::UserCompanion | Self::UserViewer | Self::UserCollab => USER_COMPANION_PIPE_SDDL,
+            Self::UserCompanion | Self::UserViewer | Self::UserCollab | Self::UserFileData => {
+                USER_COMPANION_PIPE_SDDL
+            }
         }
     }
 }
@@ -177,6 +183,16 @@ pub enum CliPrivilegeTier {
     AuthorizedOperator,
     /// Other authenticated local clients: status and diagnostics only.
     ReadOnlyUser,
+}
+
+impl From<CliPrivilegeTier> for LocalApiAccessTier {
+    fn from(tier: CliPrivilegeTier) -> Self {
+        match tier {
+            CliPrivilegeTier::Admin => Self::Admin,
+            CliPrivilegeTier::AuthorizedOperator => Self::Operator,
+            CliPrivilegeTier::ReadOnlyUser => Self::ReadOnly,
+        }
+    }
 }
 
 /// Classifies kernel-derived token facts. `is_console_logon` requires the token
@@ -214,6 +230,8 @@ pub enum BinaryChannelKind {
     DesktopInputEvent = 4,
     FileChunk = 5,
     ClipboardChunk = 6,
+    /// Raw bytes on a dedicated LocalAPI stream connection.
+    LocalApiStream = 7,
 }
 
 impl TryFrom<u8> for BinaryChannelKind {
@@ -227,6 +245,7 @@ impl TryFrom<u8> for BinaryChannelKind {
             4 => Ok(Self::DesktopInputEvent),
             5 => Ok(Self::FileChunk),
             6 => Ok(Self::ClipboardChunk),
+            7 => Ok(Self::LocalApiStream),
             other => Err(IpcError::UnknownBinaryChannel(other)),
         }
     }
@@ -444,6 +463,13 @@ pub enum ControlMessage {
     CollabMessage {
         message: super::collab_proto::CollabControl,
     },
+    /// Bidirectional Conn #4 file data control. RPC replies echo the
+    /// request ID; unsolicited messages omit it.
+    FileDataMessage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        message: super::collab_proto::FileDataControl,
+    },
     Shutdown {
         reason: Option<String>,
     },
@@ -492,6 +518,8 @@ pub enum IpcError {
     Json(#[from] serde_json::Error),
     #[error("IPC client rejected: {0}")]
     UnauthorizedClient(String),
+    #[error("{}", super::collab_files::ERR_NO_INTERACTIVE_COMPANION)]
+    NoInteractiveCompanion,
     #[error("IPC operation timed out: {0}")]
     Timeout(&'static str),
     #[error("IPC protocol violation: {0}")]
@@ -517,7 +545,10 @@ pub fn check_pipe_client_session(
                 "Cli requires token-based authorization on its dedicated pipe".to_owned(),
             ));
         }
-        PipeRole::UserCompanion | PipeRole::UserViewer | PipeRole::UserCollab => {
+        PipeRole::UserCompanion
+        | PipeRole::UserViewer
+        | PipeRole::UserCollab
+        | PipeRole::UserFileData => {
             let Some(active) = active_console_session else {
                 return Err(IpcError::UnauthorizedClient(format!(
                     "rejecting {role:?} pid={client_pid} session={client_session_id}: no active console session"
@@ -652,7 +683,8 @@ impl FrameReader {
     where
         R: AsyncRead + Unpin,
     {
-        self.read_raw_frame_with_limit(reader, MAX_FRAME_BYTES).await
+        self.read_raw_frame_with_limit(reader, MAX_FRAME_BYTES)
+            .await
     }
 
     /// Reads a typed [`IpcFrame`] enforcing `max_frame_bytes` before reserving
@@ -766,10 +798,7 @@ fn decode_frame_header(
     let len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
     let limit = max_frame_bytes.min(MAX_FRAME_BYTES);
     if len > limit {
-        return Err(IpcError::FrameTooLarge {
-            size: len,
-            limit,
-        });
+        return Err(IpcError::FrameTooLarge { size: len, limit });
     }
     Ok((kind, len))
 }
@@ -960,8 +989,8 @@ where
 }
 
 /// Performs the hardened server-side `Hello` -> `Welcome` handshake on the
-/// User Companion Named Pipe, accepting either `PipeRole::UserCompanion`
-/// (Conn #1 Control RPC) or `PipeRole::UserViewer` (Conn #2 Viewer Media).
+/// User Companion Named Pipe. Dedicated roles must match the kernel-verified
+/// PID and console session of the active Conn #1 companion.
 ///
 /// For `PipeRole::UserCompanion`, acquires the single-per-session
 /// `LeaseKind::UserCompanion` lease **before** sending `Welcome` so a duplicate
@@ -995,12 +1024,13 @@ where
         handshake_timeout,
         write_timeout,
         verify_active_session,
-        |_| Ok(()),
+        |_, _| Ok(None),
+        |_, _| Ok(()),
     )
     .await
 }
 
-pub(crate) async fn complete_user_server_handshake_with_registration<S, F, G>(
+pub(crate) async fn complete_user_server_handshake_with_registration<S, F, G, A>(
     stream: &mut S,
     reader: &mut FrameReader,
     client: ValidatedPipeClient,
@@ -1011,12 +1041,14 @@ pub(crate) async fn complete_user_server_handshake_with_registration<S, F, G>(
     handshake_timeout: Duration,
     write_timeout: Duration,
     mut verify_active_session: F,
+    mut authenticate: A,
     mut register: G,
 ) -> Result<Option<(PipeRole, ConnectionLeaseGuard)>, IpcError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnMut() -> Option<u32>,
-    G: FnMut(PipeRole) -> Result<(), IpcError>,
+    A: FnMut(&S, PipeRole) -> Result<Option<String>, IpcError>,
+    G: FnMut(PipeRole, Option<String>) -> Result<(), IpcError>,
 {
     let first_frame = tokio::select! {
         _ = shutdown.cancelled() => return Ok(None),
@@ -1041,11 +1073,13 @@ where
         }) => {
             if !matches!(
                 role,
-                PipeRole::UserCompanion | PipeRole::UserViewer | PipeRole::UserCollab
+                PipeRole::UserCompanion
+                    | PipeRole::UserViewer
+                    | PipeRole::UserCollab
+                    | PipeRole::UserFileData
             ) {
                 let reason = format!(
-                    "Hello role mismatch on user pipe: expected UserCompanion, UserViewer, or UserCollab, got {:?}",
-                    role
+                    "Hello role mismatch on user pipe: expected UserCompanion, UserViewer, UserCollab, or UserFileData, got {role:?}"
                 );
                 let _ = write_control_with_timeout(
                     stream,
@@ -1090,6 +1124,20 @@ where
     let live_session = verify_active_session();
     check_pipe_client_session(role, client.pid, client.session_id, live_session)?;
 
+    let sid = match authenticate(stream, role) {
+        Ok(sid) => sid,
+        Err(error) => {
+            let _ = write_control_with_timeout(
+                stream,
+                &ControlMessage::Shutdown {
+                    reason: Some(error.to_string()),
+                },
+                write_timeout,
+            )
+            .await;
+            return Err(error);
+        }
+    };
     let lease_guard = ConnectionLeaseGuard::allocate(leases.clone());
     if role == PipeRole::UserCompanion {
         let companion_lease = LeaseKind::UserCompanion {
@@ -1113,7 +1161,10 @@ where
             .await;
             return Err(IpcError::UnauthorizedClient(reason));
         }
-    } else if matches!(role, PipeRole::UserViewer | PipeRole::UserCollab) {
+    } else if matches!(
+        role,
+        PipeRole::UserViewer | PipeRole::UserCollab | PipeRole::UserFileData
+    ) {
         match leases.active_user_companion() {
             Some((owner_pid, owner_session))
                 if owner_pid == client.pid && owner_session == client.session_id => {}
@@ -1147,7 +1198,7 @@ where
         }
     }
 
-    if let Err(err) = register(role) {
+    if let Err(err) = register(role, sid) {
         let _ = write_control_with_timeout(
             stream,
             &ControlMessage::Shutdown {
@@ -1330,6 +1381,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnMut() -> Option<u32>,
 {
+    if cfg.role == PipeRole::UserFileData {
+        return Err(IpcError::ProtocolViolation(
+            "UserFileData requires the dedicated companion connection dispatcher".to_owned(),
+        ));
+    }
+
     let mut reader = FrameReader::new();
     let guard = ConnectionLeaseGuard::allocate(cfg.leases);
 
@@ -1542,6 +1599,13 @@ where
                                 .to_owned(),
                         ),
                     }),
+                    LeaseKind::UserFileData { .. } | LeaseKind::LocalApiStream { .. } => {
+                        Some(ControlMessage::LeaseAck {
+                            lease,
+                            acquired: false,
+                            message: Some("lease is owned by a dedicated connection".to_owned()),
+                        })
+                    }
                 }
             }
             (PipeRole::UserCompanion, ControlMessage::ReleaseLease { lease }) => {
@@ -1583,6 +1647,13 @@ where
                                 .to_owned(),
                         ),
                     }),
+                    LeaseKind::UserFileData { .. } | LeaseKind::LocalApiStream { .. } => {
+                        Some(ControlMessage::LeaseAck {
+                            lease,
+                            acquired: false,
+                            message: Some("lease is owned by a dedicated connection".to_owned()),
+                        })
+                    }
                 }
             }
             (
@@ -1679,6 +1750,7 @@ mod win_pipe {
                 CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
                 FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_SHARE_MODE,
                 FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+                SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
             },
             System::{
                 Pipes::{
@@ -1828,6 +1900,37 @@ mod win_pipe {
         }
     }
 
+    /// Reads the token of the client that wrote Hello; it never trusts Hello's identity.
+    pub(crate) fn authenticate_companion_sid(
+        pipe: &NamedPipeServer,
+        client: ValidatedPipeClient,
+    ) -> Result<String, IpcError> {
+        let handle = client_token(pipe)?;
+        let token = HANDLE(handle.as_raw_handle());
+        // SAFETY: TokenSessionId writes a u32.
+        let token_session: u32 = unsafe { fixed_token_info(token, TokenSessionId) }?;
+        // SAFETY: the session query takes no parameters.
+        let active = normalize_console_session(unsafe { WTSGetActiveConsoleSessionId() });
+        if active != Some(client.session_id) || token_session != client.session_id {
+            return Err(IpcError::UnauthorizedClient(
+                "not the active console token session".into(),
+            ));
+        }
+        let sid = token_user_sid(token)?;
+        let mut console = HANDLE::default();
+        // SAFETY: WTSQueryUserToken writes an owned handle on success.
+        unsafe { WTSQueryUserToken(client.session_id, &mut console) }.map_err(win32_io_error)?;
+        let console = unsafe { OwnedHandle::from_raw_handle(console.0) };
+        if sid != token_user_sid(HANDLE(console.as_raw_handle()))?
+            || normalize_console_session(unsafe { WTSGetActiveConsoleSessionId() }) != active
+        {
+            return Err(IpcError::UnauthorizedClient(
+                "not the active console user SID".into(),
+            ));
+        }
+        Ok(sid)
+    }
+
     fn token_has_group(token: HANDLE, group: WELL_KNOWN_SID_TYPE) -> io::Result<bool> {
         let mut storage = [0u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()];
         let mut bytes = SECURITY_MAX_SID_SIZE;
@@ -1971,6 +2074,8 @@ mod win_pipe {
     /// explicit client-only access rights (`FILE_GENERIC_READ | FILE_WRITE_DATA |
     /// FILE_WRITE_ATTRIBUTES`, never `GENERIC_WRITE`) so interactive companions
     /// match the hardened `0x0012019b` DACL without requesting `FILE_CREATE_PIPE_INSTANCE`.
+    /// The raw open preserves that access mask and sets the same identification
+    /// QoS as Tokio's `ClientOptions::security_qos_flags`.
     pub fn open_named_pipe_client(pipe_name: &str) -> io::Result<NamedPipeClient> {
         let wide_name = encode_wide(pipe_name);
         let desired_access = (FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES).0;
@@ -1983,7 +2088,7 @@ mod win_pipe {
                 FILE_SHARE_MODE(0),
                 None,
                 OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                 None,
             )
         }
@@ -2006,8 +2111,7 @@ mod win_pipe {
             match open_named_pipe_client(pipe_name) {
                 Ok(client) => return Ok(client),
                 Err(err) => {
-                    let retryable =
-                        super::is_retryable_named_pipe_connect_code(err.raw_os_error());
+                    let retryable = super::is_retryable_named_pipe_connect_code(err.raw_os_error());
                     if !retryable || Instant::now() >= deadline {
                         return Err(err);
                     }
@@ -2122,6 +2226,9 @@ mod win_pipe {
 }
 
 #[cfg(windows)]
+pub(crate) use win_pipe::authenticate_companion_sid;
+
+#[cfg(windows)]
 pub use win_pipe::{
     HardenedPipeListener, connect_authenticated_service_pipe_with_retry,
     connect_named_pipe_with_retry, create_hardened_named_pipe_server, open_named_pipe_client,
@@ -2160,7 +2267,8 @@ mod tests {
                 HANDSHAKE_TIMEOUT,
                 WRITE_TIMEOUT,
                 || Some(1),
-                |role| {
+                |_, _| Ok(None),
+                |role, _| {
                     assert_eq!(role, PipeRole::UserCompanion);
                     registration.store(true, Ordering::SeqCst);
                     Ok(())
@@ -2270,6 +2378,59 @@ mod tests {
             check_pipe_client_session(PipeRole::Cli, 123, 1, Some(1)),
             Err(IpcError::UnauthorizedClient(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn file_data_hello_requires_the_active_console_companion() {
+        let role = PipeRole::UserFileData;
+        assert_eq!(role.sddl(), USER_COMPANION_PIPE_SDDL);
+        assert_eq!(serde_json::to_value(role).unwrap(), "user_file_data");
+
+        let leases = LeaseRegistry::new();
+        let companion = ConnectionLeaseGuard::allocate(leases.clone());
+        companion
+            .try_acquire(LeaseKind::UserCompanion {
+                pid: 1234,
+                session_id: 1,
+            })
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        let session_cancel = CancellationToken::new();
+
+        for (pid, session_id, authorized) in [(1234, 1, true), (1235, 1, false), (1234, 2, false)] {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            // All clients claim to be the companion; only the kernel identity counts.
+            write_control(
+                &mut client,
+                &ControlMessage::Hello {
+                    role,
+                    pid: 1234,
+                    session_id: 1,
+                    protocol_version: IPC_VERSION,
+                },
+            )
+            .await
+            .unwrap();
+            let result = complete_user_server_handshake(
+                &mut server,
+                &mut FrameReader::new(),
+                ValidatedPipeClient { pid, session_id },
+                "MioCubeHostService",
+                &leases,
+                &shutdown,
+                &session_cancel,
+                HANDSHAKE_TIMEOUT,
+                WRITE_TIMEOUT,
+                || Some(1),
+            )
+            .await;
+
+            if authorized {
+                assert!(matches!(result, Ok(Some((PipeRole::UserFileData, _)))));
+            } else {
+                assert!(matches!(result, Err(IpcError::UnauthorizedClient(_))));
+            }
+        }
     }
 
     #[test]
@@ -2890,7 +3051,8 @@ mod tests {
             HANDSHAKE_TIMEOUT,
             WRITE_TIMEOUT,
             || Some(1),
-            |_| Ok(()),
+            |_, _| Ok(None),
+            |_, _| Ok(()),
         )
         .await
         .err()
@@ -2934,7 +3096,8 @@ mod tests {
                 HANDSHAKE_TIMEOUT,
                 WRITE_TIMEOUT,
                 || Some(1),
-                |role| {
+                |_, _| Ok(None),
+                |role, _| {
                     assert_eq!(role, PipeRole::UserViewer);
                     Err(IpcError::UnauthorizedClient(
                         "too many concurrent viewer proxy sessions".to_owned(),

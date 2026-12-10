@@ -53,6 +53,8 @@ class WindowsTarget:
     name: str
     transport: str  # "wsl" or "ssh"
     ssh_host: str | None = None
+    companion_pid: int | None = None
+    service_pid: int | None = None
 
 
 @dataclass(frozen=True)
@@ -112,17 +114,18 @@ def resolve_bindings(
         host_map = entry.get("hosts") if isinstance(entry, dict) else None
         if not isinstance(host_map, dict) or not host_map:
             raise ValueError(f"pair {pair!r} has no hosts defined in {pairs_file}")
-        bindings = []
+        bindings = {}
         for host_name, cfg in host_map.items():
             cfg = cfg if isinstance(cfg, dict) else {}
-            bindings.append(
-                HostBinding(
-                    target=resolve_target(host_name),
-                    data_dir=data_dir if data_dir is not None else cfg.get("dataDir"),
-                    install_dir=install_dir if install_dir is not None else cfg.get("installDir"),
-                )
+            target = resolve_target(host_name)
+            binding = HostBinding(
+                target=target,
+                data_dir=data_dir if data_dir is not None else cfg.get("dataDir"),
+                install_dir=install_dir if install_dir is not None else cfg.get("installDir"),
             )
-        return bindings
+            if bindings.setdefault(target.name, binding) != binding:
+                raise ValueError(f"pair {pair!r} has conflicting settings for host {target.name!r}")
+        return list(bindings.values())
     targets = parse_targets(hosts or "main,laptop")
     return [HostBinding(target=t, data_dir=data_dir, install_dir=install_dir) for t in targets]
 
@@ -148,21 +151,17 @@ def prepare_deploy_binary(binary: Path, *, strip: bool, stage_dir: Path) -> tupl
 
 
 def resolve_target(name: str) -> WindowsTarget:
-    normalized = name.strip()
-    if normalized.lower() in ("main", "local", "wsl"):
+    normalized = name.strip().lower()
+    if normalized in ("main", "local", "wsl"):
         return WindowsTarget(name="main", transport="wsl", ssh_host=None)
     return WindowsTarget(name=normalized, transport="ssh", ssh_host=normalized)
 
 
 def parse_targets(raw: str) -> list[WindowsTarget]:
-    seen = []
-    for part in raw.split(","):
-        part = part.strip()
-        if part and part not in [t.name for t in seen]:
-            seen.append(resolve_target(part))
-    if not seen:
+    targets = dict.fromkeys(resolve_target(part) for part in raw.split(",") if part.strip())
+    if not targets:
         raise ValueError("at least one host is required")
-    return seen
+    return list(targets)
 
 
 def sha256_file(path: Path) -> str:
@@ -505,6 +504,7 @@ def _run_powershell_oneshot(
     *,
     sta: bool = False,
     timeout: int = 120,
+    attempts: int = 3,
 ) -> subprocess.CompletedProcess[str]:
     # Feed UTF-8 script as pure-ASCII Base64 on stdin so cmd.exe's 8191-char
     # command-line limit and Windows OEM stdin codepage can never break execution.
@@ -515,7 +515,6 @@ def _run_powershell_oneshot(
         ps_args.append("-Sta")
     ps_args.extend(["-EncodedCommand", encoded_runner])
     cmd = _build_ps_command(target, ps_args)
-    attempts = 3
     proc: subprocess.CompletedProcess[str] | None = None
     for attempt in range(attempts):
         try:
@@ -604,6 +603,10 @@ def run_powershell(
 
 def run_powershell_json(target: WindowsTarget, script: str, *, sta: bool = False, timeout: int = 120) -> dict:
     proc = run_powershell(target, script, sta=sta, timeout=timeout)
+    return _parse_powershell_json(target, proc)
+
+
+def _parse_powershell_json(target: WindowsTarget, proc: subprocess.CompletedProcess[str]) -> dict:
     if proc.returncode != 0:
         raise RuntimeError(
             f"[{target.name}] PowerShell exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()}"
@@ -806,9 +809,18 @@ $zipPath = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-stage-' + [guid]::NewGuid
         bundle_sha = sha256_file(bundle)
         remote_zip = prep["zipPath"].replace("\\", "/")
         scp_cmd = ["rtk", "proxy", "scp", *SSH_OPTIONS, *ssh_control_options(), str(bundle), f"{target.ssh_host}:{remote_zip}"]
-        scp = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=600)
-        if scp.returncode != 0:
-            raise RuntimeError(f"[{target.name}] scp failed: {scp.stderr.strip()}")
+        try:
+            scp = subprocess.run(scp_cmd, capture_output=True, text=True, timeout=600)
+            if scp.returncode != 0:
+                raise RuntimeError(f"[{target.name}] scp failed: {scp.stderr.strip()}")
+        except Exception:
+            # scp can leave a partial upload; this path belongs only to this call.
+            run_powershell_json(
+                target,
+                f"Remove-Item -LiteralPath {ps_quote(prep['zipPath'])} -Force -ErrorAction SilentlyContinue; @{{ removed = $true }} | ConvertTo-Json -Compress",
+                timeout=30,
+            )
+            raise
         unpack = run_powershell_json(
             target,
             f"""
@@ -839,8 +851,361 @@ try {{
         return unpack
 
 
-def build_session1_launch_ps(exe_expr: str, args_str: str, workdir_expr: str) -> str:
+SERVICE_NAME = "MioCubeHostService"
+
+_SERVICE_LOOKUP_PS = rf"""
+function Get-MioService {{
+    Get-CimInstance Win32_Service -Filter "Name='{SERVICE_NAME}'" -ErrorAction Stop
+}}
+
+function Assert-MioServicePath($service) {{
+    if (-not $service) {{ return }}
+    $command = $service.PathName.Trim()
+    if ($command -match '^"([^"]+)"(?:\s|$)') {{
+        $registered = $Matches[1]
+    }} elseif ($command -match '^(.*?\\MioCube-Onboarding\.exe)(?:\s|$)') {{
+        $registered = $Matches[1]
+    }} else {{
+        throw 'cannot identify the registered MioCube service executable'
+    }}
+    if ($registered -notmatch '^(?:[A-Za-z]:\\|\\\\)' -or
+        -not [IO.Path]::GetFullPath($registered).Equals($exe, [StringComparison]::OrdinalIgnoreCase)) {{
+        throw 'installed service executable does not match the requested directory'
+    }}
+}}
+
+function Invoke-MioServiceRegistration([string]$flag) {{
+    $p = Start-Process -FilePath $exe -ArgumentList $flag -Wait -PassThru
+    if ($p.ExitCode -ne 0) {{ throw "$flag failed with exit $($p.ExitCode)" }}
+}}
+"""
+
+_SERVICE_STATUS_PS = r"""
+function Get-MioServiceStatus {
+    $registered = Get-MioService
+    $state = if ($registered) { $registered.State } else { 'NotInstalled' }
+    $status = $null
+    if ($state -eq 'Running') {
+        Assert-MioServicePath $registered
+        if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) { throw "missing $cli" }
+        $oldExit = $global:LASTEXITCODE
+        try {
+            $raw = & $cli status --json
+            $code = $global:LASTEXITCODE
+        } finally { $global:LASTEXITCODE = $oldExit }
+        $status = $raw | Out-String | ConvertFrom-Json
+        $snapshot = $status.snapshot
+        if ($status.status -ne 'status' -or $snapshot.host_mode -ne 'windows_service' -or
+            -not (($code -eq 0 -and $snapshot.stage -and $snapshot.stage -ne 'unconfigured') -or
+                  ($code -eq 3 -and $snapshot.stage -eq 'unconfigured'))) {
+            throw "miocube status --json returned no valid service snapshot (exit $code)"
+        }
+    }
+    [ordered]@{ service = $state; status = $status }
+}
+"""
+
+
+def _service_prefix_ps(install_dir: str | None) -> str:
+    directory = ps_quote(install_dir) if install_dir else "(Join-Path $env:ProgramFiles 'MioCube')"
+    return rf"""
+$ErrorActionPreference = 'Stop'
+$installDir = [IO.Path]::GetFullPath({directory})
+$exe = Join-Path $installDir 'MioCube-Onboarding.exe'
+$cli = Join-Path $installDir 'miocube.exe'
+""" + _SERVICE_LOOKUP_PS
+
+
+def build_service_control_ps(action: str, install_dir: str | None) -> str:
+    """Build service commands for an elevated Windows operations session."""
+    prefix = _service_prefix_ps(install_dir)
+    if action in ("install-service", "uninstall-service"):
+        return prefix + f"""
+$service = Get-MioService
+Assert-MioServicePath $service
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {{ throw "missing $exe" }}
+Invoke-MioServiceRegistration '--{action}'
+[ordered]@{{ action = '{action}'; exitCode = 0 }} | ConvertTo-Json -Compress
+"""
+    if action != "service-status":
+        raise ValueError(f"unknown service action: {action}")
+    return prefix + _SERVICE_STATUS_PS + "Get-MioServiceStatus | ConvertTo-Json -Compress -Depth 20\n"
+
+
+def run_service_powershell_json(target: WindowsTarget, script: str, *, timeout: int = 120) -> dict:
+    # Never use the medium-integrity UI bridge or replay a machine-state mutation.
+    proc = _run_powershell_oneshot(target, script, timeout=timeout, attempts=1)
+    return _parse_powershell_json(target, proc)
+
+
+def service_control_host(target: WindowsTarget, action: str, install_dir: str | None) -> dict:
+    return run_service_powershell_json(target, build_service_control_ps(action, install_dir))
+
+
+def service_bundle_files(bundle_dir: Path) -> list[Path]:
+    binary = bundle_dir / "MioCube-Onboarding.exe"
+    if not binary.is_file():
+        raise FileNotFoundError(f"missing service binary: {binary}")
+    cli = bundle_dir / "miocube.exe"
+    if not cli.is_file():
+        raise FileNotFoundError(f"missing miocube.exe required for service readiness verification: {cli}")
+    files = [binary, cli]
+    media = bundle_dir / "media-runtime"
+    if media.is_dir():
+        files.extend(sorted(item for item in media.iterdir() if item.is_file()))
+    return files
+
+
+_COLD_INSTALL_PS = r"""
+$stateDir = Join-Path $env:ProgramData 'MioCube'
+function Assert-ColdFixture($service) {
+    if ($service -or (Test-Path -LiteralPath $stateDir)) {
+        throw 'cold-install requires an unregistered service and no existing MioCube machine state'
+    }
+}
+
+function Save-InstallRegistry {
+    foreach ($entry in @(
+        @{ key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'; name = 'SoftwareSASGeneration' },
+        @{ key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'; name = 'MioCube' }
+    )) {
+        $key = Get-Item -LiteralPath $entry.key
+        if ($key.GetValueNames() -contains $entry.name) {
+            $entry.kind = [string]$key.GetValueKind($entry.name)
+            $entry.value = $key.GetValue($entry.name, $null, 'DoNotExpandEnvironmentNames')
+        }
+        $entry
+    }
+}
+"""
+
+
+_SERVICE_ROLLBACK_PS = rf"""
+function Stop-MioService {{
+    $registered = Get-MioService
+    if (-not $registered) {{ return }}
+    Assert-MioServicePath $registered
+    $current = Get-Service -Name '{SERVICE_NAME}' -ErrorAction Stop
+    if ($current.Status -ne 'Stopped') {{
+        Stop-Service -InputObject $current -ErrorAction Stop
+        $current.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    }}
+    $true
+}}
+
+function Restore-MioDeploy($journal) {{
+    if ($journal.hadService -or $journal.registrationAttempted) {{
+        if ((Stop-MioService) -and -not $journal.hadService) {{
+            Invoke-MioServiceRegistration '--uninstall-service'
+        }}
+    }}
+    foreach ($item in $journal.changed) {{
+        if ($item.existed) {{ Copy-Item -LiteralPath $item.saved -Destination $item.dest -Force }}
+        elseif (Test-Path -LiteralPath $item.dest) {{ Remove-Item -LiteralPath $item.dest -Force }}
+    }}
+    if ($journal.registry) {{
+        # Assert-ColdFixture proved this machine state did not exist before install.
+        if (Test-Path -LiteralPath $stateDir) {{ Remove-Item -LiteralPath $stateDir -Recurse -Force }}
+        foreach ($entry in $journal.registry) {{
+            $key = Get-Item -LiteralPath $entry.key
+            if ($entry.kind) {{ $key.SetValue($entry.name, $entry.value, $entry.kind) }}
+            else {{ $key.DeleteValue($entry.name, $false) }}
+        }}
+    }}
+    if ($journal.wasRunning) {{
+        Start-Service -Name '{SERVICE_NAME}'
+        (Get-Service -Name '{SERVICE_NAME}').WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+    }}
+    foreach ($dir in $journal.createdDirs) {{
+        if ((Test-Path -LiteralPath $dir) -and -not (Get-ChildItem -LiteralPath $dir -Force)) {{
+            [IO.Directory]::Delete($dir)
+        }}
+    }}
+}}
+"""
+
+
+def preflight_cold_service_host(target: WindowsTarget, install_dir: str | None) -> None:
+    run_service_powershell_json(
+        target, _service_prefix_ps(install_dir) + _COLD_INSTALL_PS +
+        "Assert-ColdFixture (Get-MioService)\n@{ cold = $true } | ConvertTo-Json -Compress\n",
+    )
+
+
+def finish_cold_service_host(
+    target: WindowsTarget, install_dir: str | None, cold_run: str, *, rollback: bool,
+) -> None:
+    restore = """
+if (-not (Test-Path -LiteralPath $journalFile -PathType Leaf)) {
+    # No completed deployment owned by this run; an incomplete or failed
+    # rollback may still have its backup on disk.
+    @{ finished = $false } | ConvertTo-Json -Compress
+    return
+}
+try {
+    $journal = Import-Clixml -LiteralPath $journalFile
+    Restore-MioDeploy $journal
+}
+catch { throw "cold-install rollback failed: $_; backup retained at $work" }
+""" if rollback else "if (-not (Test-Path -LiteralPath $journalFile -PathType Leaf)) { throw 'cold-install journal not found' }\n"
+    remove_install_dir = """
+if ($journal.removeInstallDir -and -not (Get-ChildItem -LiteralPath $installDir -Force)) {
+    [IO.Directory]::Delete($installDir)
+}
+""" if rollback else ""
+    run_service_powershell_json(
+        target, _service_prefix_ps(install_dir) + _COLD_INSTALL_PS + _SERVICE_ROLLBACK_PS +
+        f"\n$work = Join-Path $installDir {ps_quote('.deploy-' + cold_run)}\n" +
+        "$journalFile = Join-Path $work 'journal.xml'\n" +
+        restore +
+        "Remove-Item -LiteralPath $work -Recurse -Force\n" + remove_install_dir +
+        "@{ finished = $true } | ConvertTo-Json -Compress\n",
+    )
+
+
+def build_deploy_service_ps(
+    install_dir: str | None, remote_zip: str, bundle_sha: str, work_name: str, *, cold: bool,
+) -> str:
+    return _service_prefix_ps(install_dir) + _SERVICE_STATUS_PS + _COLD_INSTALL_PS + _SERVICE_ROLLBACK_PS + rf"""
+$programFiles = [IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\') + '\'
+if (-not $exe.StartsWith($programFiles, [StringComparison]::OrdinalIgnoreCase) -or
+    $exe -eq (Join-Path $env:ProgramFiles 'MioCube-Onboarding.exe')) {{ throw 'service install directory must be under Program Files' }}
+$zip = {ps_quote(remote_zip)}
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne {ps_quote(bundle_sha)}) {{ throw 'service bundle transfer integrity check failed' }}
+$service = Get-MioService
+Assert-MioServicePath $service
+$cold = {'$true' if cold else '$false'}
+if ($cold) {{ Assert-ColdFixture $service }}
+$work = Join-Path $installDir {ps_quote(work_name)}
+$staged = Join-Path $work 'staged'
+$backup = Join-Path $work 'backup'
+$journal = @{{
+    hadService = [bool]$service
+    registrationAttempted = $false
+    wasRunning = $service -and $service.State -ne 'Stopped'
+    changed = New-Object System.Collections.ArrayList
+    createdDirs = New-Object System.Collections.ArrayList
+    removeInstallDir = -not (Test-Path -LiteralPath $installDir)
+    registry = $null
+}}
+[IO.Directory]::CreateDirectory($installDir) | Out-Null
+if (Test-Path -LiteralPath $work) {{ throw "deployment work directory already exists: $work" }}
+[IO.Directory]::CreateDirectory($work) | Out-Null
+$keepWork = $false
+$verification = $null
+try {{
+    [IO.Directory]::CreateDirectory($backup) | Out-Null
+    Expand-Archive -LiteralPath $zip -DestinationPath $staged
+    try {{
+        if ($journal.wasRunning) {{ Stop-MioService | Out-Null }}
+        foreach ($file in Get-ChildItem -LiteralPath $staged -Recurse -File) {{
+            $relative = $file.FullName.Substring($staged.Length).TrimStart('\')
+            $dest = Join-Path $installDir $relative
+            $saved = Join-Path $backup $relative
+            $existed = Test-Path -LiteralPath $dest -PathType Leaf
+            if ($existed) {{
+                [IO.Directory]::CreateDirectory((Split-Path -Parent $saved)) | Out-Null
+                Copy-Item -LiteralPath $dest -Destination $saved -Force
+            }}
+            $null = $journal.changed.Add(@{{ dest = $dest; saved = $saved; existed = $existed }})
+            $parent = Split-Path -Parent $dest
+            if (-not (Test-Path -LiteralPath $parent)) {{
+                $null = $journal.createdDirs.Add($parent)
+                [IO.Directory]::CreateDirectory($parent) | Out-Null
+            }}
+            Copy-Item -LiteralPath $file.FullName -Destination $dest -Force
+        }}
+        if (-not $service) {{
+            if ($cold) {{ $journal.registry = @(Save-InstallRegistry) }}
+            $journal.registrationAttempted = $true
+            Invoke-MioServiceRegistration '--install-service'
+        }}
+        Start-Service -Name '{SERVICE_NAME}'
+        (Get-Service -Name '{SERVICE_NAME}').WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+        $verification = Get-MioServiceStatus
+        if ($verification.service -ne 'Running') {{ throw 'SCM service stopped before readiness verification' }}
+        if ($cold) {{
+            $pendingJournal = Join-Path $work 'journal.xml.new'
+            Export-Clixml -InputObject $journal -LiteralPath $pendingJournal -Depth 8
+            [IO.File]::Move($pendingJournal, (Join-Path $work 'journal.xml'))
+            $keepWork = $true
+        }}
+    }} catch {{
+        $failure = $_
+        try {{
+            Restore-MioDeploy $journal
+        }} catch {{
+            $keepWork = $true
+            throw "deployment failed: $failure; rollback failed: $_; backup retained at $work"
+        }}
+        throw $failure
+    }}
+}} finally {{
+    if (-not $keepWork) {{
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        if (-not $verification -and $journal.removeInstallDir -and -not (Get-ChildItem -LiteralPath $installDir -Force)) {{
+            [IO.Directory]::Delete($installDir)
+        }}
+    }}
+}}
+[ordered]@{{ installDir = $installDir; service = 'Running'; verification = $verification }} | ConvertTo-Json -Compress -Depth 20
+"""
+
+
+def deploy_service_host(
+    target: WindowsTarget, bundle_dir: Path, install_dir: str | None, *, cold_run: str | None = None,
+) -> dict:
+    files = service_bundle_files(bundle_dir)
+    prep = run_service_powershell_json(target, """
+$zip = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-stage-' + [guid]::NewGuid().ToString('N') + '.zip')
+[ordered]@{ zipPath = $zip } | ConvertTo-Json -Compress
+""")
+    remote_zip = prep["zipPath"]
+    failure = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="miocube-service-stage-") as temp:
+            archive = Path(temp) / "bundle.zip"
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for item in files:
+                    zf.write(item, arcname=item.relative_to(bundle_dir).as_posix())
+            if target.transport == "wsl":
+                shutil.copyfile(archive, windows_to_wsl_path(remote_zip))
+            else:
+                assert target.ssh_host is not None
+                command = ["rtk", "proxy", "scp", *SSH_OPTIONS, *ssh_control_options(), str(archive),
+                           f"{target.ssh_host}:{remote_zip.replace(chr(92), '/')}"]
+                result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+                if result.returncode:
+                    raise RuntimeError(f"[{target.name}] scp failed: {result.stderr.strip()}")
+            script = build_deploy_service_ps(
+                install_dir, remote_zip, sha256_file(archive), ".deploy-" + (cold_run or uuid.uuid4().hex),
+                cold=cold_run is not None,
+            )
+            deployed = run_service_powershell_json(target, script, timeout=240)
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        try:
+            run_service_powershell_json(
+                target,
+                f"Remove-Item -LiteralPath {ps_quote(remote_zip)} -Force -ErrorAction SilentlyContinue; "
+                "@{ removed = $true } | ConvertTo-Json -Compress",
+                timeout=30,
+            )
+        except Exception as error:
+            if failure is None:
+                # The verified install has already completed. Return its receipt,
+                # including any cold rollback journal, even if zip cleanup failed.
+                deployed["uploadCleanupError"] = f"{remote_zip}: {error}"
+            else:
+                failure.add_note(f"[{target.name}] service upload cleanup: {error}")
+    return deployed
+
+
+def build_session1_launch_ps(exe_expr: str, args_str: str, workdir_expr: str, *, session_id: int | None = None) -> str:
     task_name = "miocube-s1-" + uuid.uuid4().hex[:12]
+    launch = "$registered.Run($null)" if session_id is None else f"$registered.RunEx($null, 4, {session_id}, $null)"
     return f"""
 $exePath = {exe_expr}
 if (-not (Test-Path -LiteralPath $exePath)) {{ throw "missing executable: $exePath" }}
@@ -864,7 +1229,7 @@ $action.WorkingDirectory = $workDir
 $taskName = {ps_quote(task_name)}
 $registered = $folder.RegisterTaskDefinition($taskName, $def, 2, $null, $null, 3, $null)
 try {{
-    $null = $registered.Run($null)
+    $null = {launch}
     Start-Sleep -Milliseconds 1500
 }} finally {{
     try {{ $folder.DeleteTask($taskName, 0) }} catch {{}}
@@ -1200,20 +1565,21 @@ $wrapPs1 = $stem + '.wrap.ps1'
 $outFile = $stem + '.stdout.txt'
 $errFile = $stem + '.stderr.txt'
 $codeFile = $stem + '.exit.txt'
-$userPs1Lit = $userPs1.Replace("'", "''")
-$outFileLit = $outFile.Replace("'", "''")
-$errFileLit = $errFile.Replace("'", "''")
-$codeFileLit = $codeFile.Replace("'", "''")
+$stem64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($stem))
 [IO.File]::WriteAllBytes($userPs1, [Convert]::FromBase64String({ps_quote(payload_b64)}))
 $wrapBody = @"
 `$ErrorActionPreference = 'Stop'
+`$stem = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('$stem64'))
+`$out = `$stem + '.stdout.txt'
+`$err = `$stem + '.stderr.txt'
+`$code = `$stem + '.exit.txt'
 try {{
-    & '$userPs1Lit' > '$outFileLit' 2> '$errFileLit'
+    & (`$stem + '.user.ps1') > `$out 2> `$err
     `$ec = if (`$null -ne `$LASTEXITCODE) {{ `$LASTEXITCODE }} else {{ 0 }}
-    Set-Content -LiteralPath '$codeFileLit' -Value `$ec -Encoding ASCII
+    Set-Content -LiteralPath `$code -Value `$ec -Encoding ASCII
 }} catch {{
-    Add-Content -LiteralPath '$errFileLit' -Value (`$_ | Out-String) -Encoding UTF8
-    Set-Content -LiteralPath '$codeFileLit' -Value 1 -Encoding ASCII
+    Add-Content -LiteralPath `$err -Value (`$_ | Out-String) -Encoding UTF8
+    Set-Content -LiteralPath `$code -Value 1 -Encoding ASCII
 }}
 "@
 [IO.File]::WriteAllText($wrapPs1, $wrapBody, (New-Object System.Text.UTF8Encoding($true)))
@@ -1614,6 +1980,7 @@ class _SshSession1Bridge:
             # Resolve %LOCALAPPDATA%\Temp paths on target, stage worker script, and launch once in Session 1.
             placeholder_port = f"__MIOCUBE_PORT_FILE_{run_id}__"
             worker_template = build_ssh_session1_tcp_worker_ps(placeholder_port, auth_token)
+            placeholder_b64 = base64.b64encode(placeholder_port.encode("utf-8")).decode("ascii")
             worker_b64 = base64.b64encode(worker_template.encode("utf-8")).decode("ascii")
             task_name = "miocube-s1tcp-" + run_id[:10]
             boot_ps = f"""
@@ -1622,7 +1989,7 @@ $workerPath = $stem + '.ps1'
 $portFile = $stem + '.port'
 Remove-Item -LiteralPath $portFile -Force -ErrorAction SilentlyContinue
 $body = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String({ps_quote(worker_b64)}))
-$body = $body.Replace({ps_quote(placeholder_port)}, $portFile.Replace("'", "''"))
+$body = $body.Replace('{placeholder_b64}', [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($portFile)))
 [IO.File]::WriteAllText($workerPath, $body, (New-Object System.Text.UTF8Encoding($true)))
 $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()
@@ -1836,6 +2203,10 @@ def exec_ps_on_host(
     timeout: int,
     use_bridge: bool = True,
 ) -> dict:
+    if session1 and target.companion_pid is not None:
+        body = f"$MioCubeCompanionPid = {int(target.companion_pid)}\n" + body
+        if target.service_pid is not None:
+            body = f"$MioCubeServicePid = {int(target.service_pid)}\n" + body
     # Stage with UTF-8 BOM (`utf-8-sig`) so Windows PowerShell 5.1 preserves CJK literals.
     payload_b64 = base64.b64encode(body.encode("utf-8-sig")).decode("ascii")
     if not session1:
@@ -1910,11 +2281,23 @@ public static class MioWin32Ui {
 }
 
 function Get-MioCubeMainWindow([string]$windowContains = $null) {
-    $procs = @(Get-Process -Name 'MioCube-Onboarding' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Sort-Object StartTime -Descending)
-    if ($procs.Count -eq 0) {
-        throw 'no running MioCube-Onboarding window found in Session 1'
+    if ($null -ne $MioCubeCompanionPid) {
+        if ($null -ne $MioCubeServicePid) {
+            $service = Get-Process -Id $MioCubeServicePid -ErrorAction Stop
+            if ($service.SessionId -ne 0 -or $service.ProcessName -ne 'MioCube-Onboarding') {
+                throw "validated service PID $MioCubeServicePid is not in Session 0"
+            }
+        }
+        $p = Get-Process -Id $MioCubeCompanionPid -ErrorAction Stop
+        if ($p.SessionId -ne 1 -or $p.ProcessName -ne 'MioCube-Onboarding' -or $p.MainWindowHandle -eq 0) {
+            throw "validated companion PID $MioCubeCompanionPid has no Session 1 MioCube window"
+        }
+    } else {
+        $p = Get-Process -Name 'MioCube-Onboarding' -ErrorAction SilentlyContinue |
+            Where-Object { $_.SessionId -eq 1 -and $_.MainWindowHandle -ne 0 } |
+            Sort-Object StartTime -Descending | Select-Object -First 1
+        if (-not $p) { throw 'no running MioCube-Onboarding window found in Session 1' }
     }
-    $p = $procs[0]
     $cond = New-Object System.Windows.Automation.PropertyCondition(
         [System.Windows.Automation.AutomationElement]::ProcessIdProperty,
         [int]$p.Id
@@ -2291,6 +2674,13 @@ def main(argv: list[str] | None = None) -> int:
     deploy.add_argument("--start", action="store_true", help="launch into Console Session 1 immediately after deploy")
     deploy.add_argument("--data-dir", help="override --data-dir passed when --start is set")
 
+    for action in ("install-service", "uninstall-service", "service-status"):
+        command = sub.add_parser(action, help=f"{action} on Windows hosts (requires elevated session for install/uninstall)")
+        add_target_args(command)
+    service_deploy = sub.add_parser("deploy-service", help="install or update a Windows service from a bundle")
+    add_target_args(service_deploy)
+    service_deploy.add_argument("--bundle-dir", type=Path, required=True, help="directory containing service executable and optional miocube.exe and media-runtime")
+
     start = sub.add_parser("start", help="launch MioCube-Onboarding.exe into interactive Console Session 1")
     add_target_args(start)
     start.add_argument("--data-dir", help="Windows profile directory override passed to --data-dir")
@@ -2354,7 +2744,8 @@ def main(argv: list[str] | None = None) -> int:
             host_map = {}
             for raw in args.host_spec:
                 h, cfg = parse_host_spec(raw, default_install_dir=args.install_dir)
-                host_map[h] = cfg
+                if host_map.setdefault(h, cfg) != cfg:
+                    parser.error(f"conflicting settings for host {h!r}")
             pairs[args.name] = {"hosts": host_map}
             save_pairs(pairs, args.pairs_file)
             print(json.dumps({args.name: pairs[args.name]}, indent=2, ensure_ascii=False))
@@ -2404,7 +2795,16 @@ def main(argv: list[str] | None = None) -> int:
         install_dir=getattr(args, "install_dir", None),
         pairs_file=args.pairs_file,
     )
-    if args.action == "status":
+    if args.action in ("install-service", "uninstall-service", "service-status", "deploy-service"):
+        # Pair install directories normally point to user-mode deployments; service
+        # operations use the explicit override or protected Program Files default.
+        with ThreadPoolExecutor(max_workers=len(bindings)) as pool:
+            if args.action == "deploy-service":
+                futures = {b.target.name: pool.submit(deploy_service_host, b.target, args.bundle_dir, args.install_dir) for b in bindings}
+            else:
+                futures = {b.target.name: pool.submit(service_control_host, b.target, args.action, args.install_dir) for b in bindings}
+            report = {name: future.result() for name, future in futures.items()}
+    elif args.action == "status":
         with ThreadPoolExecutor(max_workers=len(bindings)) as pool:
             futures = {
                 b.target.name: pool.submit(run_powershell_json, b.target, build_status_ps(b.install_dir), timeout=45)

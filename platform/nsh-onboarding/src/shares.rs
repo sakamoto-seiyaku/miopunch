@@ -38,7 +38,9 @@ use crate::diagnostics;
 use crate::{
     Ui, control,
     diagnostics::{DiagnosticError, ServiceDiagnostic, ServiceSlot, sanitize_diagnostic_text},
-    file_picker, peer_label, shell_path,
+    file_picker,
+    launch::file_action_error,
+    peer_label, shell_path,
 };
 
 #[cfg(any(test, feature = "host-runtime"))]
@@ -364,7 +366,7 @@ impl RateTracker {
             receiving: inventory.receiving,
             receive_folder: inventory
                 .receive_folder
-                .map(|result| result.map_err(|error| sanitize_diagnostic_text(&error))),
+                .map(|result| result.map_err(|error| file_action_error(&error))),
             shares: inventory.shares,
             tasks: inventory.tasks,
             task_rates,
@@ -411,10 +413,10 @@ pub(crate) fn panel(ui: Ui) -> AnyElement {
         .child(files_diagnostics(ui))
         .child(dynamic(move || {
             folder.with(|folder| {
-                folder
-                    .clone()
-                    .map(|folder| receive_destination(folder, send))
-                    .unwrap_or_default()
+                folder.clone().map_or_else(
+                    || vec![text("接收目录尚未就绪。").into_element()],
+                    |folder| receive_destination(folder, send),
+                )
             })
         }))
         .child(file_picker::button(
@@ -561,7 +563,7 @@ fn receive_destination(
             };
             (format!("{label} · {}", shell_path(&path).display()), chosen)
         }
-        Err(error) => (format!("无法读取接收目录，请选择文件夹。{error}"), true),
+        Err(error) => (format!("无法读取接收目录：{error}"), true),
     };
     let mut elements = vec![text(location).into_element()];
     if chosen {
@@ -1051,7 +1053,7 @@ fn format_open_saved_error(open_parent: bool, error: &str) -> String {
     } else {
         "文件"
     };
-    format!("无法打开{label}：{}", sanitize_diagnostic_text(error))
+    format!("无法打开{label}：{}", file_action_error(error))
 }
 
 fn open_saved_path(ui: Ui, task: String, open_parent: bool) {

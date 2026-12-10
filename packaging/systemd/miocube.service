@@ -1,0 +1,23 @@
+[Unit]
+Description=MioCube local daemon
+After=network.target
+
+[Service]
+# HostLease uses a sibling lock file; prepare it before sandboxing the daemon.
+ExecStartPre=+/usr/bin/touch /var/lib/miocube.host-lock
+ExecStart=/usr/local/bin/miocube daemon --data-dir /var/lib/miocube --socket /run/miocube/localapi.sock
+StateDirectory=miocube
+StateDirectoryMode=0700
+RuntimeDirectory=miocube
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+ReadWritePaths=-/var/lib/miocube.host-lock
+
+[Install]
+WantedBy=multi-user.target

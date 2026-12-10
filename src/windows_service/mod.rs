@@ -15,6 +15,7 @@ pub mod collab_bridge;
 pub mod collab_clipboard;
 #[cfg(any(windows, test))]
 pub mod collab_drag;
+pub mod collab_files;
 pub mod collab_proto;
 #[cfg(test)]
 mod collab_tests;
@@ -40,12 +41,18 @@ pub use collab_clipboard::{
 };
 #[cfg(any(windows, test))]
 pub use collab_drag::FILE_DRAG_UNAVAILABLE_ERROR;
+pub use collab_files::{
+    ERR_NO_INTERACTIVE_COMPANION, CompanionFileDataClient, CompanionFileStorageBackend,
+    FileDataReader, FileDataReceiveStream, FileDataSendStream, FileDataWriter, FileStorageCall,
+    LocalFsFileStorageBackend, ServiceFileDataHub,
+};
 pub use collab_proto::{
     CAP_CLIPBOARD_V1, CAP_FILE_DRAG_V1, CAP_FILE_TRANSFER_V1, COLLAB_CHUNK_HEADER_LEN,
     COLLAB_CHUNK_MAX_PAYLOAD, COLLAB_INBOX_QUEUE_CAP, COLLAB_INLINE_CLIPBOARD_LIMIT,
     COLLAB_MAX_INFLIGHT_RPCS, COLLAB_OUTBOUND_QUEUE_CAP, COLLAB_REPLENISH_THRESHOLD,
     COLLAB_WINDOW_CHUNKS, ClipboardChunkSubkind, ClipboardPayloadRef, CollabChunkHeader,
     CollabControl, CollabDragEntry, CollabDragFile, CollabDragSelection, FileChunkSubkind,
+    FileDataControl, FileDataOfferEntry, FileDataStreamOpened,
 };
 pub(crate) use agent_bridge::{
     AgentDesktopHost, AgentDesktopStreamHost, ServiceSasDispatcher, run_companion_pid_sync,

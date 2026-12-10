@@ -141,7 +141,7 @@ impl SavedNode {
         let precode = node
             .complete_invitation
             .as_ref()
-            .map(|i| i.precode_bytes())
+            .map(crate::client_invitation::ClientInvitation::precode_bytes)
             .transpose()
             .map_err(error)?
             .flatten()
