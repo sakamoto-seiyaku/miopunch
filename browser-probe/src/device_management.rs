@@ -234,9 +234,10 @@ impl BrowserNetwork {
         &mut self,
         operation: String,
         card: String,
-        password: Option<String>,
+        passphrase: Option<String>,
+        paper_confirmed: Option<bool>,
     ) -> Result<String, JsValue> {
-        let card = RecoveryCard::import(&card, password.as_deref()).map_err(error)?;
+        let card = onboarding::import_recovery_card(&card, passphrase.as_deref(), paper_confirmed)?;
         self.confirm_operation(operation.parse().map_err(error)?, Some(&card))
             .await
     }

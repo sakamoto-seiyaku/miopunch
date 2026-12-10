@@ -94,7 +94,7 @@ async fn prepare(relay: Option<&iroh::RelayUrl>) -> Members {
     let c = NativeClient::create_with_resources(root.join("c"), LOCAL, config.clone())
         .await
         .unwrap();
-    c.export_recovery_card_to(root.join("card"), None)
+    c.export_recovery_card_to(root.join("card"), Some("test-passphrase"))
         .await
         .unwrap();
     c.acknowledge_recovery_saved().await.unwrap();

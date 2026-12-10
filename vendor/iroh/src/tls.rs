@@ -23,6 +23,7 @@ pub use iroh_relay::tls::CaRootsConfig;
 pub use iroh_relay::tls::CaTlsConfig;
 #[cfg(with_crypto_provider)]
 pub use iroh_relay::tls::default_provider;
+pub use rustls::crypto::CryptoProvider;
 
 /// Maximum amount of TLS tickets we will cache (by default) for 0-RTT connection
 /// establishment.
@@ -49,6 +50,7 @@ pub(crate) struct TlsConfig {
     client_verifier: Arc<verifier::ClientCertificateVerifier>,
     session_store: Arc<dyn rustls::client::ClientSessionStore>,
     crypto_provider: Arc<rustls::crypto::CryptoProvider>,
+    pub(crate) enforce_256bit_traffic: bool,
 }
 
 impl TlsConfig {
@@ -66,6 +68,7 @@ impl TlsConfig {
             )),
             crypto_provider,
             secret_key,
+            enforce_256bit_traffic: false,
         }
     }
 
@@ -107,8 +110,8 @@ impl TlsConfig {
             crypto.key_log = Arc::new(rustls::KeyLogFile::new());
         }
 
-        let quic = QuicClientConfig::try_from(crypto)?;
-        Ok(quic)
+        Ok(QuicClientConfig::try_from(crypto)?
+            .with_enforce_256bit_traffic(self.enforce_256bit_traffic))
     }
 
     /// Create a TLS server configuration.
@@ -133,11 +136,14 @@ impl TlsConfig {
             .with_protocol_versions(verifier::PROTOCOL_VERSIONS)?
             .with_client_cert_verifier(self.client_verifier.clone())
             .with_cert_resolver(self.cert_resolver.clone());
-        if self
-            .crypto_provider
-            .cipher_suites
-            .first()
-            .is_some_and(|s| s.suite() == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256)
+        // A strict provider puts the 256-bit traffic suites before the QUIC Initial
+        // suite. Honor that ordering even if the client lists AES-128 first.
+        if self.enforce_256bit_traffic
+            || self
+                .crypto_provider
+                .cipher_suites
+                .first()
+                .is_some_and(|s| s.suite() == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256)
         {
             crypto.ignore_client_order = true;
         }
@@ -146,11 +152,11 @@ impl TlsConfig {
             crypto.key_log = Arc::new(rustls::KeyLogFile::new());
         }
 
-        // must be u32::MAX or 0 (the default). Any other value panics with QUIC
+        // QUIC requires u32::MAX or 0 (the default).
         // This is specified in RFC 9001: https://www.rfc-editor.org/rfc/rfc9001#section-4.6.1
         crypto.max_early_data_size = if early_data { u32::MAX } else { 0 };
-        let quic = QuicServerConfig::try_from(crypto)?;
-        Ok(quic)
+        Ok(QuicServerConfig::try_from(crypto)?
+            .with_enforce_256bit_traffic(self.enforce_256bit_traffic))
     }
 }
 
@@ -158,9 +164,7 @@ impl TlsConfig {
 #[n0_error::stack_error(derive, add_meta, from_sources)]
 #[non_exhaustive]
 pub enum TlsConfigError {
-    #[error(
-        "The configured crypto provider is missing support for TLS13_AES_128_GCM_SHA256, which is required for QUIC initial packets."
-    )]
+    #[error(transparent)]
     CryptoProviderNoInitialCipherSuite {
         #[error(std_err)]
         source: noq::crypto::rustls::NoInitialCipherSuite,

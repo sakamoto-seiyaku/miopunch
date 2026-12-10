@@ -152,7 +152,8 @@ async fn original_relay_stream_migrates_to_existing_tcp() {
     let pair = Pair::new([false; 2], None, None).await;
     let connections = &pair.connections;
     let ids = connections.each_ref().map(MemberConnection::stable_id);
-    let addresses = pair.sockets.map(TcpTransport::address);
+    let listeners = pair.sockets.map(TcpTransport::address);
+    let dialed = TransportAddr::Custom(listeners[1].clone());
     assert!(
         pair.traffic
             .iter()
@@ -164,7 +165,7 @@ async fn original_relay_stream_migrates_to_existing_tcp() {
         // on both endpoints, and UDP is disabled on both of them.
         let mut stream = OriginalStream::open(&connections[1], &connections[0], 0).await;
         let mut next = 1;
-        let paths = loop {
+        let (path_id, before) = loop {
             stream.round_trip(next).await;
             next += 1;
             let paths = std::array::from_fn::<_, 2, _>(|side| {
@@ -172,18 +173,23 @@ async fn original_relay_stream_migrates_to_existing_tcp() {
                     .paths()
                     .iter()
                     .find(|path| {
+                        // The acceptor sees the dialer's connected source port,
+                        // not its listening port. Both halves share the PathId.
                         path.is_selected()
-                            && path.remote_addr() == &TransportAddr::Custom(addresses[1 - side].clone())
-                            && path.local_addr() == &LocalTransportAddr::Custom(Some(addresses[side].clone()))
+                            && matches!(path.remote_addr(), TransportAddr::Custom(addr) if addr.id() == DATA_TRANSPORT_ID)
+                            && (side != 0 || path.remote_addr() == &dialed)
+                            && path.local_addr() == &LocalTransportAddr::Custom(Some(listeners[side].clone()))
                             && path
                                 .stats()
                                 .acknowledgment
                                 .is_some_and(|ack| ack.sent_at >= start.into_std())
                     })
-                    .map(|path| (path.id(), path.stats().udp_rx.bytes))
+                    .map(|path| (path.id(), path.stats().frame_rx.stream))
             });
-            if let [Some(client), Some(server)] = paths {
-                break [client, server];
+            if let [Some((id, client)), Some((peer_id, server))] = paths
+                && id == peer_id
+            {
+                break (id, [client, server]);
             }
             time::sleep(Duration::from_millis(20)).await;
         };
@@ -192,14 +198,14 @@ async fn original_relay_stream_migrates_to_existing_tcp() {
             stream.round_trip(sequence).await;
         }
         pair.assert_original(ids);
-        for (side, (id, before)) in paths.into_iter().enumerate() {
+        for (side, before) in before.into_iter().enumerate() {
             let paths = connections[side].paths();
-            let path = paths.iter().find(|path| path.id() == id).unwrap();
-            assert!(path.is_selected() && path.stats().udp_rx.bytes > before);
+            let path = paths.get(path_id).unwrap();
+            assert!(path.is_selected() && path.stats().frame_rx.stream > before);
             assert!(pair.traffic[side].received_bytes.load(Relaxed) > tcp_before[side]);
             eprintln!(
-                "MIO152 migrated side={side} stable={} stream={} local={} remote={} path={id} ack_ms={} received_tcp_bytes={}",
-                ids[side], stream.stream_id, pair.sockets[side], pair.sockets[1 - side],
+                "MIO152 migrated side={side} stable={} stream={} local={} remote={} path={path_id} ack_ms={} received_tcp_bytes={}",
+                ids[side], stream.stream_id, pair.sockets[side], path.remote_addr(),
                 path.stats().acknowledgment.unwrap().received_at.duration_since(start.into_std()).as_millis(),
                 pair.traffic[side].received_bytes.load(Relaxed),
             );

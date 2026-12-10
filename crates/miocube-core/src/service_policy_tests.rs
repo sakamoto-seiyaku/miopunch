@@ -6,7 +6,9 @@ mod policy_tests {
     use crate::file_transfer::{FileError, FileOffer, FileTasks};
     use crate::{
         management_auth::{ManagementAuth, ManagementExtension, NetworkAnchor},
-        service_policy::{Service, ServiceAction, ServiceLedger, ServiceRule},
+        service_policy::{
+            Service, ServiceAccess, ServiceAction, ServiceDeniedReason, ServiceLedger, ServiceRule,
+        },
     };
     use p2panda_auth::{
         Access, GroupsExtensionArgs,
@@ -266,7 +268,25 @@ mod policy_tests {
             *ledger = ledger.merge(self.anchor, &self.auth, &[bytes]).unwrap();
             id
         }
+        fn enable_guest_sharing(&self, ledger: &mut ServiceLedger) {
+            let provider = self.provider.verifying_key();
+            let current = ledger.rule(provider, Service::Files);
+            self.append(
+                ledger,
+                &self.provider,
+                ServiceAction::SetRule {
+                    provider,
+                    service: Service::Files,
+                    previous: current.revision,
+                    rule: ServiceRule {
+                        guests: true,
+                        ..current.rule
+                    },
+                },
+            );
+        }
         fn invite(&self, ledger: &mut ServiceLedger, guest: &SigningKey) -> (Hash, [u8; 32]) {
+            self.enable_guest_sharing(ledger);
             let token = *SigningKey::generate().as_bytes();
             let id = self.append(
                 ledger,
@@ -297,9 +317,137 @@ mod policy_tests {
     }
 
     #[test]
+    fn every_service_requires_an_enabled_provider_and_a_device_grant() {
+        let n = Network::new();
+        let provider = n.provider.verifying_key();
+        let caller = n.caller.verifying_key();
+        let guest = SigningKey::generate().verifying_key();
+        let mut access = ServiceAccess {
+            local: provider,
+            auth: n.auth.clone(),
+            ledger: ServiceLedger::default(),
+        };
+        for service in [
+            Service::Files,
+            Service::Clipboard,
+            Service::TcpForward,
+            Service::UdpForward,
+            Service::Web,
+            Service::Terminal,
+            Service::DesktopInput,
+            Service::DesktopStream,
+        ] {
+            let policy = access.ledger.rule(provider, service);
+            assert!(policy.revision.is_none() && !policy.rule.members && !policy.rule.guests);
+            assert!(access.ledger.declaration(provider, service).is_none());
+            for peer in [caller, guest, n.admin.verifying_key()] {
+                assert_eq!(
+                    access.check_service_access(service, peer, false),
+                    Err(ServiceDeniedReason::Disabled)
+                );
+                assert_eq!(
+                    access.check_service_access(service, peer, true),
+                    Err(ServiceDeniedReason::PeerNotAuthorized)
+                );
+            }
+            // Legacy all-member policies must not silently grant an unlisted
+            // device; the scope bit for invitations is not a guest grant either.
+            let revision = n.append(
+                &mut access.ledger,
+                &n.provider,
+                ServiceAction::SetRule {
+                    provider,
+                    service,
+                    previous: None,
+                    rule: ServiceRule {
+                        members: true,
+                        guests: true,
+                        allowed: BTreeSet::from([caller]),
+                        ..Default::default()
+                    },
+                },
+            );
+            let policy = access.ledger.rule(provider, service);
+            assert_eq!(policy.revision, Some(revision));
+            assert!(!policy.rule.members);
+            assert_eq!(access.check_service_access(service, caller, true), Ok(()));
+            assert_eq!(
+                access.check_service_access(service, caller, false),
+                Err(ServiceDeniedReason::Disabled)
+            );
+            for peer in [guest, n.admin.verifying_key()] {
+                assert_eq!(
+                    access.check_service_access(service, peer, true),
+                    Err(ServiceDeniedReason::PeerNotAuthorized)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_guest_needs_opt_in_and_a_signed_binding_and_cannot_reuse_it_as_a_member() {
+        let mut n = Network::new();
+        let provider = n.provider.verifying_key();
+        let guest = SigningKey::generate().verifying_key();
+        let token = [42; 32];
+        let mut ledger = ServiceLedger::default();
+        let invitation = n.append(
+            &mut ledger,
+            &n.provider,
+            ServiceAction::InviteGuest {
+                provider,
+                service: Service::Files,
+                token_hash: Hash::digest(token),
+                created: 100,
+                expires: 200,
+            },
+        );
+        assert!(ledger.redeem(invitation, &token, guest, &n.auth, 150).is_err());
+        n.enable_guest_sharing(&mut ledger);
+        assert!(ledger.redeem(invitation, &token, guest, &n.auth, 150).unwrap());
+        assert!(!ledger.allows(provider, Service::Files, guest, &n.auth, 150));
+        n.append(
+            &mut ledger,
+            &n.provider,
+            ServiceAction::BindGuest { invitation, guest },
+        );
+        assert!(ledger.allows(provider, Service::Files, guest, &n.auth, 150));
+        n.management(
+            false,
+            GroupAction::Add {
+                member: GroupMember::Individual(guest),
+                access: Access::read(),
+            },
+        );
+        assert!(!ledger.allows(provider, Service::Files, guest, &n.auth, 150));
+        n.management(
+            false,
+            GroupAction::Remove {
+                member: GroupMember::Individual(guest),
+            },
+        );
+        assert!(n.auth.known_removed(guest));
+        assert!(!ledger.allows(provider, Service::Files, guest, &n.auth, 150));
+        assert!(ledger.redeem(invitation, &token, guest, &n.auth, 150).is_err());
+    }
+
+    #[test]
     fn administrator_and_provider_edit_one_effective_rule_and_other_members_cannot() {
         let n = Network::new();
         let mut ledger = ServiceLedger::default();
+        let previous = n.append(
+            &mut ledger,
+            &n.provider,
+            ServiceAction::SetRule {
+                provider: n.provider.verifying_key(),
+                service: Service::Files,
+                previous: None,
+                rule: ServiceRule {
+                    allowed: BTreeSet::from([n.caller.verifying_key()]),
+                    ..Default::default()
+                },
+            },
+        );
         let deny = ServiceRule {
             denied: BTreeSet::from([n.caller.verifying_key()]),
             ..Default::default()
@@ -307,7 +455,7 @@ mod policy_tests {
         let action = ServiceAction::SetRule {
             provider: n.provider.verifying_key(),
             service: Service::Files,
-            previous: None,
+            previous: Some(previous),
             rule: deny.clone(),
         };
         assert!(
@@ -341,7 +489,10 @@ mod policy_tests {
                 provider: n.provider.verifying_key(),
                 service: Service::Files,
                 previous: Some(revision),
-                rule: Default::default(),
+                rule: ServiceRule {
+                    allowed: BTreeSet::from([n.caller.verifying_key()]),
+                    ..Default::default()
+                },
             },
         );
         assert!(ledger.allows(
@@ -362,7 +513,7 @@ mod policy_tests {
             service: Service::Files,
             previous: None,
             rule: ServiceRule {
-                members: false,
+                allowed: BTreeSet::from([n.caller.verifying_key()]),
                 ..Default::default()
             },
         };
@@ -373,7 +524,7 @@ mod policy_tests {
         assert!(ledger.merge(n.anchor, &n.auth, &[changed]).is_err());
         let other = Network::new();
         assert!(ledger.merge(other.anchor, &other.auth, &[record]).is_err());
-        assert!(ledger.allows(
+        assert!(!ledger.allows(
             n.provider.verifying_key(),
             Service::Files,
             n.caller.verifying_key(),
@@ -465,9 +616,10 @@ mod policy_tests {
         let restrict = ServiceAction::SetRule {
             provider: n.provider.verifying_key(),
             service: Service::Files,
-            previous: None,
+            previous: ledger.rule(n.provider.verifying_key(), Service::Files).revision,
             rule: ServiceRule {
-                guests: false,
+                guests: true,
+                denied: BTreeSet::from([guest.verifying_key()]),
                 ..Default::default()
             },
         };
@@ -484,6 +636,19 @@ mod policy_tests {
             &n.auth,
             150
         ));
+        let provider = n.provider.verifying_key();
+        let previous = ledger.rule(provider, Service::Files).revision;
+        n.append(
+            &mut ledger,
+            &n.provider,
+            ServiceAction::SetRule {
+                provider,
+                service: Service::Files,
+                previous,
+                rule: ServiceRule::default(),
+            },
+        );
+        assert!(!ledger.guest_access(provider, Service::Files, guest.verifying_key(), &n.auth, 150));
     }
 
     #[test]
@@ -499,16 +664,7 @@ mod policy_tests {
                 .is_err()
         );
         let exit_id = n.append(&mut ledger, &guest, exit);
-        n.append(
-            &mut ledger,
-            &n.provider,
-            ServiceAction::SetRule {
-                provider: n.provider.verifying_key(),
-                service: Service::Files,
-                previous: None,
-                rule: Default::default(),
-            },
-        );
+        n.enable_guest_sharing(&mut ledger);
         let reopened = ServiceLedger::replay(n.anchor, &n.auth, ledger.records()).unwrap();
         assert_eq!(
             Hash::digest(reopened.guest_end_record(invitation).unwrap()),
@@ -580,7 +736,10 @@ mod policy_tests {
                     provider: n.provider.verifying_key(),
                     service: Service::Files,
                     previous: None,
-                    rule: Default::default(),
+                    rule: ServiceRule {
+                        allowed: BTreeSet::from([n.caller.verifying_key()]),
+                        ..Default::default()
+                    },
                 },
             )
             .unwrap();
@@ -712,6 +871,7 @@ mod policy_tests {
                 .author(n.anchor, &n.auth, &n.caller, action.clone())
                 .is_err()
         );
+        n.enable_guest_sharing(&mut ledger);
         let invitation = n.append(&mut ledger, &n.provider, action);
         assert!(
             ledger
@@ -768,7 +928,10 @@ mod policy_tests {
                 provider: n.provider.verifying_key(),
                 service: Service::Files,
                 previous: Some(restricted),
-                rule: Default::default(),
+                rule: ServiceRule {
+                    allowed: BTreeSet::from([n.caller.verifying_key()]),
+                    ..Default::default()
+                },
             },
         );
         if let Ok(record) = stale {
@@ -820,7 +983,10 @@ mod policy_tests {
                     provider: n.provider.verifying_key(),
                     service: Service::Files,
                     previous: Some(restricted),
-                    rule: Default::default(),
+                    rule: ServiceRule {
+                    allowed: BTreeSet::from([n.caller.verifying_key()]),
+                    ..Default::default()
+                },
                 },
             )
             .unwrap();
@@ -849,7 +1015,10 @@ mod policy_tests {
                 provider: n.provider.verifying_key(),
                 service: Service::Files,
                 previous: None,
-                rule: Default::default(),
+                rule: ServiceRule {
+                    allowed: BTreeSet::from([n.caller.verifying_key()]),
+                    ..Default::default()
+                },
             },
         );
         n.management(
@@ -933,7 +1102,10 @@ mod policy_tests {
                     provider: n.provider.verifying_key(),
                     service: Service::Files,
                     previous: Some(restricted),
-                    rule: Default::default(),
+                    rule: ServiceRule {
+                    allowed: BTreeSet::from([n.caller.verifying_key()]),
+                    ..Default::default()
+                },
                 },
             )
             .unwrap();
@@ -945,7 +1117,10 @@ mod policy_tests {
                 provider: n.provider.verifying_key(),
                 service: Service::Files,
                 previous: Some(restricted),
-                rule: Default::default(),
+                rule: ServiceRule {
+                    allowed: BTreeSet::from([n.caller.verifying_key()]),
+                    ..Default::default()
+                },
             },
         );
         assert!(ledger.allows(
@@ -976,6 +1151,7 @@ mod policy_tests {
                 access: Access::manage(),
             },
         );
+        n.enable_guest_sharing(&mut ledger);
         let token = *SigningKey::generate().as_bytes();
         let invitation = n.append(
             &mut ledger,
@@ -1216,13 +1392,14 @@ mod policy_tests {
         );
 
         let mut next = replayed;
+        let previous = next.rule(n.provider.verifying_key(), Service::Files).revision;
         n.append(
             &mut next,
             &n.provider,
             ServiceAction::SetRule {
                 provider: n.provider.verifying_key(),
                 service: Service::Files,
-                previous: None,
+                previous,
                 rule: ServiceRule {
                     members: false,
                     guests: false,
@@ -1230,7 +1407,7 @@ mod policy_tests {
                 },
             },
         );
-        assert!(!next.rule(n.provider.verifying_key(), Service::Files).rule.members);
+        assert!(!next.rule(n.provider.verifying_key(), Service::Files).rule.guests);
     }
 
     #[test]
@@ -1314,7 +1491,7 @@ mod policy_tests {
         let removed_provider = SigningKey::generate();
         let guest = SigningKey::generate();
 
-        // Start with a shared active declaration, open ACL, and live bound guest.
+        // Start with a shared active declaration, per-device ACL, and live bound guest.
         let mut base = ServiceLedger::default();
         n.append(
             &mut base,
@@ -1335,7 +1512,7 @@ mod policy_tests {
                 service: Service::Files,
                 previous: None,
                 rule: ServiceRule {
-                    members: true,
+                    allowed: BTreeSet::from([caller]),
                     guests: true,
                     ..Default::default()
                 },
@@ -1482,7 +1659,7 @@ mod policy_tests {
             !ledger
                 .rule(provider, Service::Files)
                 .rule
-                .members
+                .allows_member(caller)
         );
         assert!(
             ledger
@@ -1509,6 +1686,8 @@ mod policy_tests {
         let mut base = ServiceLedger::default();
         let (invitation, _) = n.invite(&mut base, &guest);
 
+        let previous = base.rule(provider, Service::Files).revision;
+
         // Before demotion, admin authors a rule update and a guest revocation.
         let stale_rule = base
             .author(
@@ -1518,9 +1697,9 @@ mod policy_tests {
                 ServiceAction::SetRule {
                     provider,
                     service: Service::Files,
-                    previous: None,
+                    previous,
                     rule: ServiceRule {
-                        members: true,
+                        allowed: BTreeSet::from([n.caller.verifying_key()]),
                         guests: true,
                         ..Default::default()
                     },
@@ -1545,7 +1724,7 @@ mod policy_tests {
             },
         );
 
-        // Provider authors a competing valid tightening rule (previous: None) and
+        // Provider authors a competing valid tightening rule and
         // a valid guest revocation after admin's demotion.
         let valid_rule = base
             .author(
@@ -1555,7 +1734,7 @@ mod policy_tests {
                 ServiceAction::SetRule {
                     provider,
                     service: Service::Files,
-                    previous: None,
+                    previous,
                     rule: ServiceRule {
                         members: false,
                         guests: false,
@@ -1590,7 +1769,7 @@ mod policy_tests {
             converged.rule(provider, Service::Files).revision,
             Some(Hash::digest(&valid_rule))
         );
-        assert!(!converged.rule(provider, Service::Files).rule.members);
+        assert!(!converged.rule(provider, Service::Files).rule.guests);
         assert_eq!(
             Hash::digest(converged.guest_end_record(invitation).unwrap()),
             Hash::digest(&valid_end)
@@ -1701,6 +1880,18 @@ mod guest_projection_tests {
             id
         }
         fn grant(&mut self, provider: VerifyingKey, service: Service, expires: u64) -> Hash {
+            let current = self.ledger.rule(provider, service);
+            if !current.rule.guests {
+                self.append(ServiceAction::SetRule {
+                    provider,
+                    service,
+                    previous: current.revision,
+                    rule: ServiceRule {
+                        guests: true,
+                        ..current.rule
+                    },
+                });
+            }
             let token = *SigningKey::generate().as_bytes();
             let id = self.append(ServiceAction::InviteGuest {
                 provider,
@@ -1810,12 +2001,13 @@ mod guest_projection_tests {
         let deadline = fixture.observed + 120;
         fixture.grant(provider, Service::Clipboard, deadline);
         fixture.grant(provider, Service::Files, deadline);
-        let mut rule = ServiceRule::default();
+        let current = fixture.ledger.rule(provider, Service::Clipboard);
+        let mut rule = current.rule;
         rule.denied.insert(fixture.guest.verifying_key());
         fixture.append(ServiceAction::SetRule {
             provider,
             service: Service::Clipboard,
-            previous: None,
+            previous: current.revision,
             rule,
         });
         fixture.expect_both_roles(Service::Clipboard, None);

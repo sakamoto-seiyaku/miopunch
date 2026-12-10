@@ -152,6 +152,62 @@ pub(super) fn find_press_node(items: &[MountItem], label: &str) -> u32 {
 }
 
 #[test]
+fn recovery_export_requires_a_masked_passphrase() {
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    static ACTIONS: Mutex<Option<UnboundedReceiver<Action>>> = Mutex::new(None);
+
+    #[component]
+    fn RecoveryScreen() -> impl IntoElement {
+        let worker = WORKER.get_or_init(|| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *ACTIONS.lock().unwrap() = Some(receiver);
+            Worker {
+                sender,
+                state: Arc::new(Mutex::new(Snapshot::default())),
+                #[cfg(all(windows, feature = "host-runtime"))]
+                active_client: Default::default(),
+            }
+        });
+        let ui = Ui {
+            worker,
+            owner: Owner::current(),
+            state: signal(Snapshot::default()),
+            draft: signal(String::new()),
+            initial_alias: signal(String::new()),
+            alias_edit: signal(None),
+            message: signal(String::new()),
+            tab: signal(Tab::Devices),
+            confirmation: signal(None),
+            desktop_input: desktop_input::Panel::new(),
+            desktop_stream: desktop_stream::Panel::new(),
+            links: links::Panel::new(),
+            #[cfg(target_os = "android")]
+            recovery_exported: signal(false),
+        };
+        view()
+            .child(ui.recovery())
+            .child(text(move || ui.message.get()))
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
+    core.mount_root(&element::Root::of::<RecoveryScreen>());
+    let mounted = core.commit().expect("recovery panel mounted");
+    assert!(mounted.items.iter().any(|item| matches!(
+        item, MountItem::Input { config, .. } if config.secure
+    )));
+    let export = find_press_node(&mounted.items, "导出恢复卡");
+    assert!(core.component_event(export, EventKind::Press, &EventPayload::None));
+    let blocked = core.commit().expect("validation message");
+    assert!(blocked.items.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == node::RECOVERY_PASSPHRASE_REQUIRED
+    )));
+    assert!(matches!(
+        ACTIONS.lock().unwrap().as_mut().unwrap().try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[test]
 fn ready_screen_keeps_unchanged_controls_during_refresh() {
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
@@ -2631,9 +2687,11 @@ fn external_share_timeout_preserves_existing_user_draft() {
     std::fs::write(&external_file, b"explorer").unwrap();
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let mut controller = shares::Controller::default();
+    let mut controller = node::backend::FileController::default();
     let user_selection = rt
-        .block_on(shares::Controller::open_external_selection(vec![user_file]))
+        .block_on(node::backend::FileController::open_external_selection(
+            vec![user_file],
+        ))
         .unwrap();
     controller.set_selection(user_selection);
     assert_eq!(
@@ -2644,9 +2702,9 @@ fn external_share_timeout_preserves_existing_user_draft() {
     // Simulate caller timing out (dropping receiver) before commit_external_selection runs.
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     drop(done_rx);
-    let external_selection = rt.block_on(shares::Controller::open_external_selection(vec![
-        external_file.clone(),
-    ]));
+    let external_selection = rt.block_on(node::backend::FileController::open_external_selection(
+        vec![external_file.clone()],
+    ));
     assert!(
         controller
             .commit_external_selection(external_selection, done_tx)
@@ -2660,9 +2718,9 @@ fn external_share_timeout_preserves_existing_user_draft() {
 
     // When receiver is still waiting, commit succeeds and updates selection.
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let external_selection = rt.block_on(shares::Controller::open_external_selection(vec![
-        external_file,
-    ]));
+    let external_selection = rt.block_on(node::backend::FileController::open_external_selection(
+        vec![external_file],
+    ));
     controller
         .commit_external_selection(external_selection, done_tx)
         .unwrap();
@@ -3500,10 +3558,10 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
         texts.iter().any(|t| t.contains("[独立模式]")),
         "expected diagnostics strip [独立模式] badge, got {texts:?}"
     );
+    assert!(!find_all_press_nodes(&mounted.items, "打开本次日志").is_empty());
 
-    // 2. ServiceAttached mode renders 服务模式 badge, resolves active service log path,
-    // and keeps copied diagnostics summary sanitized (no secret URI or raw full path).
-    let service_log = PathBuf::from(r"C:\ProgramData\MioCube\logs\link-2026-12-08-service.log");
+    // 2. The companion offers a redacted export instead of opening the machine log.
+    // The copied summary still includes the log name without exposing its full path.
     let mut service = Snapshot {
         stage: Stage::Ready,
         runtime_mode: node::RuntimeMode::ServiceAttached {
@@ -3515,8 +3573,12 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
         code: "miopunch://invite/SECRET_MUST_NOT_LEAK_SERVICE".into(),
         ..Default::default()
     };
-    service.links = links::Snapshot::from_test_parts(None, Some(service_log.clone()));
-    assert_eq!(service.links.log_path(), Some(service_log.clone()));
+    service.links.set_log_status(
+        Some(links::LogAccess::Redacted(
+            "link-2026-12-08-service.log".into(),
+        )),
+        None,
+    );
 
     *TEST_SNAPSHOT.lock().unwrap() = Some(service.clone());
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(720.0), Points(960.0)));
@@ -3545,9 +3607,10 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
         "expected service runtime line in diagnostics strip, got {texts:?}"
     );
     assert!(
-        !find_all_press_nodes(&mounted.items, "打开本次日志").is_empty(),
-        "open active log button must be visible when service log path is present"
+        !find_all_press_nodes(&mounted.items, "导出脱敏日志").is_empty(),
+        "the companion must offer redacted log export"
     );
+    assert!(find_all_press_nodes(&mounted.items, "打开本次日志").is_empty());
 
     let summary = diagnostics::Summary::from_snapshot(&service);
     assert_eq!(summary.mode_badge, "服务模式");
@@ -3682,9 +3745,18 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use miopunch_native_probe::recovery_card::RecoveryCard;
+
+    const PASSPHRASE: &str = "test recovery card passphrase";
+    const REDACTED_LOG: &str = "link ready\n[redacted]\n";
+
     struct StubBackend {
         host_enabled: AtomicBool,
         host_mute_enabled: AtomicBool,
+        card: RecoveryCard,
+        return_plaintext: AtomicBool,
+        mark_exported: AtomicBool,
+        card_path: PathBuf,
     }
 
     impl UserControlBackend for StubBackend {
@@ -3744,9 +3816,31 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
                         self.host_mute_enabled.store(enabled, Ordering::Release);
                         UserControlResponse::Ok
                     }
-                    UserControlRequest::ExportRecoveryCard => UserControlResponse::RecoveryCard {
-                        card_text: "RECOVERY-CARD-FROM-SERVICE".to_owned(),
-                    },
+                    UserControlRequest::ExportRecoveryCard { passphrase } => {
+                        assert_eq!(passphrase, PASSPHRASE);
+                        let card_text = if self.return_plaintext.load(Ordering::Acquire) {
+                            self.card.export_paper(
+                                miopunch_native_probe::recovery_card::PlaintextPaperConfirmation::Confirmed,
+                            ).to_string()
+                        } else {
+                            self.card.export_encrypted(&passphrase).unwrap()
+                        };
+                        UserControlResponse::RecoveryCard { card_text }
+                    }
+                    UserControlRequest::MarkRecoveryExported => {
+                        assert!(
+                            self.card_path.is_file(),
+                            "mark must follow a successful write"
+                        );
+                        self.mark_exported.store(true, Ordering::Release);
+                        UserControlResponse::Ok
+                    }
+                    UserControlRequest::ExportRedactedServiceLog { max_bytes } => {
+                        assert_eq!(max_bytes, Some(256 * 1024));
+                        UserControlResponse::RedactedLog {
+                            text: REDACTED_LOG.into(),
+                        }
+                    }
                     _ => UserControlResponse::Ok,
                 }
             })
@@ -3804,9 +3898,18 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         .expect("valid test service config");
     let leases = LeaseRegistry::new();
     let agent_hub = AgentBridgeHub::new(Arc::new(NoopSas));
+    let temp_dir =
+        std::env::temp_dir().join(format!("miocube-nsh-service-test-{}", std::process::id()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let card_path = temp_dir.join("recovery-card-service.txt");
+    let _ = std::fs::remove_file(&card_path);
     let backend = Arc::new(StubBackend {
         host_enabled: AtomicBool::new(false),
         host_mute_enabled: AtomicBool::new(false),
+        card: RecoveryCard::new([7; 32], links::tests::test_network(0).genesis),
+        return_plaintext: AtomicBool::new(false),
+        mark_exported: AtomicBool::new(false),
+        card_path: card_path.clone(),
     });
     let hub = UserBridgeHub::new(
         config,
@@ -3824,8 +3927,6 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         .block_on(hub.connect_control_duplex(5101, 1, service_shutdown.clone()))
         .expect("connect companion #1");
 
-    let temp_dir =
-        std::env::temp_dir().join(format!("miocube-nsh-service-test-{}", std::process::id()));
     let worker_1 = Worker::start_with_service_control_for_test(
         temp_dir.clone(),
         "MioCubeServiceTest".into(),
@@ -3845,7 +3946,10 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
                 }
             )
         {
-            assert_eq!(snap.links.log_path(), Some(service_log.clone()));
+            assert!(matches!(
+                snap.links.log_access(),
+                Some(links::LogAccess::Redacted(name)) if name == "link-2026-12-08-reattach.log"
+            ));
             assert_eq!(snap.display_name.as_deref(), Some("Service PC"));
             assert!(
                 snap.devices
@@ -3880,26 +3984,60 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    // Export recovery card in ServiceAttached mode: Session 0 returns card text and
-    // Medium-IL companion writes the file locally.
-    let card_path = temp_dir.join("recovery-card-service.txt");
-    let _ = std::fs::remove_file(&card_path);
+    // The worker must reject empty input before requesting ciphertext, and must
+    // only mark a successful write. The fake host uses the real encrypted format.
+    let export = |path, passphrase: &str| {
+        let (receipt, result) = tokio::sync::oneshot::channel();
+        worker_1
+            .sender
+            .send(Action::ExportRecovery {
+                path,
+                passphrase: passphrase.into(),
+                receipt: Some(receipt),
+            })
+            .expect("send ExportRecovery");
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(15), result).await })
+            .expect("recovery export timeout")
+            .expect("recovery export receipt")
+    };
+    assert_eq!(
+        export(card_path.clone(), ""),
+        Err(node::RECOVERY_PASSPHRASE_REQUIRED.into())
+    );
+    assert!(!card_path.exists());
+
+    backend.return_plaintext.store(true, Ordering::Release);
+    assert!(export(card_path.clone(), PASSPHRASE).is_err());
+    assert!(!card_path.exists());
+    assert!(!backend.mark_exported.load(Ordering::Acquire));
+    backend.return_plaintext.store(false, Ordering::Release);
+
+    assert!(export(temp_dir.clone(), PASSPHRASE).is_err());
+    assert!(!backend.mark_exported.load(Ordering::Acquire));
+
+    export(card_path.clone(), PASSPHRASE).unwrap();
+    assert!(backend.mark_exported.load(Ordering::Acquire));
+    let text = std::fs::read_to_string(&card_path).unwrap();
+    assert!(RecoveryCard::import(&text, None).is_err());
+    let card = RecoveryCard::import_encrypted(&text, PASSPHRASE).unwrap();
+    assert_eq!(card.anchor(), backend.card.anchor());
+
+    // Only the service can read the machine log. The companion writes the IPC
+    // response to a user path; the advertised machine log need not exist here.
+    let log_path = temp_dir.join("redacted.log");
+    let (receipt, result) = tokio::sync::oneshot::channel();
     worker_1
         .sender
-        .send(Action::ExportRecovery(card_path.clone(), None))
-        .expect("send ExportRecovery");
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        if let Ok(text) = std::fs::read_to_string(&card_path) {
-            assert_eq!(text, "RECOVERY-CARD-FROM-SERVICE");
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for companion local recovery card write"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        .send(Action::ExportDiagnosticLog {
+            path: log_path.clone(),
+            receipt,
+        })
+        .expect("send log export");
+    rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), result).await })
+        .expect("log export timeout")
+        .expect("log export receipt")
+        .expect("write redacted log");
+    assert_eq!(std::fs::read_to_string(log_path).unwrap(), REDACTED_LOG);
 
     // Toggle host auto-mute via Companion UI #1: must propagate to Session 0 and NOT write
     // `host_mute_enabled` into per-user `%APPDATA%` ViewerPrefsStore.
@@ -3959,7 +4097,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         .block_on(hub.connect_control_duplex(5102, 1, service_shutdown.clone()))
         .expect("re-attach companion #2");
     let worker_2 = Worker::start_with_service_control_for_test(
-        temp_dir,
+        temp_dir.clone(),
         "MioCubeServiceTest".into(),
         control_2,
     );
@@ -3968,7 +4106,10 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     loop {
         let snap = worker_2.state.lock().unwrap().clone();
         if snap.stage == Stage::Ready && snap.desktop_stream.host_enabled() {
-            assert_eq!(snap.links.log_path(), Some(service_log.clone()));
+            assert!(matches!(
+                snap.links.log_access(),
+                Some(links::LogAccess::Redacted(name)) if name == "link-2026-12-08-reattach.log"
+            ));
             assert_eq!(leases.active_user_companion(), Some((5102, 1)));
             break;
         }
@@ -3990,6 +4131,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     service_shutdown.cancel();
     let _ =
         rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), server_task_2).await });
+    let _ = std::fs::remove_dir_all(temp_dir);
 }
 
 #[test]
@@ -4296,7 +4438,10 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         let snap = worker.state.lock().unwrap().clone();
-        if diagnostics::Summary::from_snapshot(&snap).last_error.is_none() {
+        if diagnostics::Summary::from_snapshot(&snap)
+            .last_error
+            .is_none()
+        {
             break;
         }
         assert!(

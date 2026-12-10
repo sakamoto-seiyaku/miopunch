@@ -39,6 +39,7 @@ impl From<Side> for rustls::Side {
 /// A rustls TLS session
 pub struct TlsSession {
     version: Version,
+    enforce_256bit_traffic: bool,
     got_handshake_data: bool,
     next_secrets: Option<Secrets>,
     inner: Connection,
@@ -46,6 +47,17 @@ pub struct TlsSession {
 }
 
 impl TlsSession {
+    fn traffic_cipher_rejected(&self) -> bool {
+        self.enforce_256bit_traffic
+            && self.inner.negotiated_cipher_suite().is_some_and(|suite| {
+                !matches!(
+                    suite.suite(),
+                    CipherSuite::TLS13_AES_256_GCM_SHA384
+                        | CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                )
+            })
+    }
+
     fn side(&self) -> Side {
         match self.inner {
             Connection::Client(_) => Side::Client,
@@ -73,6 +85,7 @@ impl crypto::Session for TlsSession {
                 .inner
                 .negotiated_key_exchange_group()
                 .map(|kx| kx.name()),
+            negotiated_cipher_suite: self.inner.negotiated_cipher_suite().map(|cs| cs.suite()),
         }))
     }
 
@@ -88,6 +101,10 @@ impl crypto::Session for TlsSession {
     }
 
     fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn crypto::PacketKey>)> {
+        // Before ServerHello, rustls uses the ticket's suite to derive client 0-RTT keys.
+        if self.traffic_cipher_rejected() {
+            return None;
+        }
         let keys = self.inner.zero_rtt_keys()?;
         Some((Box::new(keys.header), Box::new(keys.packet)))
     }
@@ -104,6 +121,8 @@ impl crypto::Session for TlsSession {
     }
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+        // Session::read_handshake does not receive the packet number space.
+        #[allow(deprecated)]
         self.inner.read_hs(buf).map_err(|e| {
             if let Some(alert) = self.inner.alert() {
                 TransportError {
@@ -116,6 +135,18 @@ impl crypto::Session for TlsSession {
                 TransportError::PROTOCOL_VIOLATION(format!("TLS error: {e}"))
             }
         })?;
+        // rustls selects the suite while processing ClientHello (server) or
+        // ServerHello/HelloRetryRequest (client), before noq can install traffic keys.
+        if self.traffic_cipher_rejected() {
+            return Err(TransportError {
+                code: TransportErrorCode::crypto(
+                    rustls::AlertDescription::InsufficientSecurity.into(),
+                ),
+                frame: crate::frame::MaybeFrame::None,
+                reason: "256-bit TLS 1.3 traffic cipher suite required".into(),
+                crypto: None,
+            });
+        }
         if !self.got_handshake_data {
             // Hack around the lack of an explicit signal from rustls to reflect ClientHello being
             // ready on incoming connections, or ALPN negotiation completing on outgoing
@@ -143,6 +174,11 @@ impl crypto::Session for TlsSession {
     }
 
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
+        // write_hs only drains already-queued handshake messages and secrets.
+        // Let none of them reach the transport after the suite has been rejected.
+        if self.traffic_cipher_rejected() {
+            return None;
+        }
         let keys = match self.inner.write_hs(buf)? {
             KeyChange::Handshake { keys } => keys,
             KeyChange::OneRtt { keys, next } => {
@@ -275,6 +311,8 @@ pub struct HandshakeData {
     ///
     /// `None` until the handshake has completed.
     pub negotiated_key_exchange_group: Option<rustls::NamedGroup>,
+    /// The TLS cipher suite selected for QUIC traffic, if known.
+    pub negotiated_cipher_suite: Option<CipherSuite>,
 }
 
 /// A QUIC-compatible TLS client configuration
@@ -300,6 +338,7 @@ pub struct HandshakeData {
 pub struct QuicClientConfig {
     pub(crate) inner: Arc<rustls::ClientConfig>,
     initial: Suite,
+    enforce_256bit_traffic: bool,
 }
 
 impl QuicClientConfig {
@@ -323,6 +362,7 @@ impl QuicClientConfig {
             initial: initial_suite_from_provider(inner.crypto_provider())
                 .expect("no initial cipher suite found"),
             inner: Arc::new(inner),
+            enforce_256bit_traffic: false,
         })
     }
 
@@ -338,20 +378,31 @@ impl QuicClientConfig {
             initial: initial_suite_from_provider(inner.crypto_provider())
                 .expect("no initial cipher suite found"),
             inner: Arc::new(inner),
+            enforce_256bit_traffic: false,
         }
     }
 
     /// Initialize a QUIC-compatible TLS client configuration with a separate initial cipher suite
     ///
-    /// This is useful if you want to avoid the initial cipher suite for traffic encryption.
+    /// The rustls config's provider must also contain a QUIC-compatible AES-128-GCM suite.
     pub fn with_initial(
         inner: Arc<rustls::ClientConfig>,
         initial: Suite,
     ) -> Result<Self, NoInitialCipherSuite> {
-        match initial.suite.common.suite {
-            CipherSuite::TLS13_AES_128_GCM_SHA256 => Ok(Self { inner, initial }),
-            _ => Err(NoInitialCipherSuite { specific: true }),
+        if initial.suite.common.suite != CipherSuite::TLS13_AES_128_GCM_SHA256 {
+            return Err(NoInitialCipherSuite(None));
         }
+        let mut config = Self::try_from(inner)?;
+        config.initial = initial;
+        Ok(config)
+    }
+
+    /// Require AES-256-GCM or ChaCha20-Poly1305 for handshake and application traffic.
+    ///
+    /// This is disabled by default and does not change Initial packet protection.
+    pub fn with_enforce_256bit_traffic(mut self, enforce: bool) -> Self {
+        self.enforce_256bit_traffic = enforce;
+        self
     }
 
     /// Updates the set of ALPN protocols configured in the client config.
@@ -385,6 +436,7 @@ impl crypto::ClientConfig for QuicClientConfig {
         let version = interpret_version(version)?;
         Ok(Box::new(TlsSession {
             version,
+            enforce_256bit_traffic: self.enforce_256bit_traffic,
             got_handshake_data: false,
             next_secrets: None,
             inner: Connection::Client(
@@ -415,37 +467,52 @@ impl TryFrom<Arc<rustls::ClientConfig>> for QuicClientConfig {
     type Error = NoInitialCipherSuite;
 
     fn try_from(inner: Arc<rustls::ClientConfig>) -> Result<Self, Self::Error> {
+        let initial = inner
+            .check_quic()
+            .map_err(|err| NoInitialCipherSuite(Some(err)))?;
+        check_fragment_size(inner.max_fragment_size)?;
         Ok(Self {
-            initial: initial_suite_from_provider(inner.crypto_provider())
-                .ok_or(NoInitialCipherSuite { specific: false })?,
+            initial,
             inner,
+            enforce_256bit_traffic: false,
         })
     }
 }
 
-/// The initial cipher suite (AES-128-GCM-SHA256) is not available
+/// The rustls configuration cannot be used for QUIC.
 ///
-/// When the cipher suite is supplied `with_initial()`, it must be
-/// [`CipherSuite::TLS13_AES_128_GCM_SHA256`]. When the cipher suite is derived from a config's
-/// [`CryptoProvider`][provider], that provider must reference a cipher suite with the same ID.
+/// When the cipher suite is supplied to `with_initial()`, it must be
+/// [`CipherSuite::TLS13_AES_128_GCM_SHA256`]. The config's [`CryptoProvider`][provider] must
+/// always contain a QUIC-compatible cipher suite with that ID. The configuration
+/// must also meet rustls's other QUIC requirements.
 ///
 /// [provider]: rustls::crypto::CryptoProvider
 #[derive(Clone, Debug)]
-pub struct NoInitialCipherSuite {
-    /// Whether the initial cipher suite was supplied by the caller
-    specific: bool,
-}
+pub struct NoInitialCipherSuite(Option<Error>);
 
 impl core::fmt::Display for NoInitialCipherSuite {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self.specific {
-            true => "invalid cipher suite specified",
-            false => "no initial cipher suite found",
-        })
+        match &self.0 {
+            Some(err) => core::fmt::Display::fmt(err, f),
+            None => f.write_str("invalid cipher suite specified"),
+        }
     }
 }
 
-impl core::error::Error for NoInitialCipherSuite {}
+impl core::error::Error for NoInitialCipherSuite {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        self.0.as_ref().map(|err| err as _)
+    }
+}
+
+fn check_fragment_size(size: Option<usize>) -> Result<(), NoInitialCipherSuite> {
+    // rustls also validates its TLS record fragment size in QUIC constructors,
+    // separately from the configuration-level QUIC checks.
+    if size.is_some_and(|size| !(32..=16_389).contains(&size)) {
+        return Err(NoInitialCipherSuite(Some(Error::BadMaxFragmentSize)));
+    }
+    Ok(())
+}
 
 /// A QUIC-compatible TLS server configuration
 ///
@@ -463,6 +530,7 @@ impl core::error::Error for NoInitialCipherSuite {}
 pub struct QuicServerConfig {
     inner: Arc<rustls::ServerConfig>,
     initial: Suite,
+    enforce_256bit_traffic: bool,
 }
 
 impl QuicServerConfig {
@@ -477,20 +545,31 @@ impl QuicServerConfig {
             initial: initial_suite_from_provider(inner.crypto_provider())
                 .expect("no initial cipher suite found"),
             inner: Arc::new(inner),
+            enforce_256bit_traffic: false,
         })
     }
 
-    /// Initialize a QUIC-compatible TLS client configuration with a separate initial cipher suite
+    /// Initialize a QUIC-compatible TLS server configuration with a separate initial cipher suite
     ///
-    /// This is useful if you want to avoid the initial cipher suite for traffic encryption.
+    /// The rustls config's provider must also contain a QUIC-compatible AES-128-GCM suite.
     pub fn with_initial(
         inner: Arc<rustls::ServerConfig>,
         initial: Suite,
     ) -> Result<Self, NoInitialCipherSuite> {
-        match initial.suite.common.suite {
-            CipherSuite::TLS13_AES_128_GCM_SHA256 => Ok(Self { inner, initial }),
-            _ => Err(NoInitialCipherSuite { specific: true }),
+        if initial.suite.common.suite != CipherSuite::TLS13_AES_128_GCM_SHA256 {
+            return Err(NoInitialCipherSuite(None));
         }
+        let mut config = Self::try_from(inner)?;
+        config.initial = initial;
+        Ok(config)
+    }
+
+    /// Require AES-256-GCM or ChaCha20-Poly1305 for handshake and application traffic.
+    ///
+    /// This is disabled by default and does not change Initial packet protection.
+    pub fn with_enforce_256bit_traffic(mut self, enforce: bool) -> Self {
+        self.enforce_256bit_traffic = enforce;
+        self
     }
 
     /// Updates the set of ALPN protocols configured in the server config.
@@ -532,10 +611,14 @@ impl TryFrom<Arc<rustls::ServerConfig>> for QuicServerConfig {
     type Error = NoInitialCipherSuite;
 
     fn try_from(inner: Arc<rustls::ServerConfig>) -> Result<Self, Self::Error> {
+        let initial = inner
+            .quic_initial_suite()
+            .map_err(|err| NoInitialCipherSuite(Some(err)))?;
+        check_fragment_size(inner.max_fragment_size)?;
         Ok(Self {
-            initial: initial_suite_from_provider(inner.crypto_provider())
-                .ok_or(NoInitialCipherSuite { specific: false })?,
+            initial,
             inner,
+            enforce_256bit_traffic: false,
         })
     }
 }
@@ -550,11 +633,12 @@ impl crypto::ServerConfig for QuicServerConfig {
         let version = interpret_version(version).unwrap();
         Box::new(TlsSession {
             version,
+            enforce_256bit_traffic: self.enforce_256bit_traffic,
             got_handshake_data: false,
             next_secrets: None,
             inner: Connection::Server(
                 rustls::quic::ServerConnection::new(self.inner.clone(), version, to_vec(params))
-                    .unwrap(),
+                    .expect("validated QUIC server config"),
             ),
             suite: self.initial,
         })
@@ -592,6 +676,81 @@ impl crypto::ServerConfig for QuicServerConfig {
     }
 }
 
+#[cfg(all(test, any(feature = "aws-lc-rs", feature = "ring")))]
+mod tests {
+    use super::*;
+
+    fn client_config(versions: &[&'static rustls::SupportedProtocolVersion]) -> rustls::ClientConfig {
+        rustls::ClientConfig::builder_with_provider(configured_provider())
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth()
+    }
+
+    fn server_config(versions: &[&'static rustls::SupportedProtocolVersion]) -> rustls::ServerConfig {
+        rustls::ServerConfig::builder_with_provider(configured_provider())
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()))
+    }
+
+    #[test]
+    fn quic_configs_reject_tls12_only_when_available() {
+        let Some(tls12) = rustls::ALL_VERSIONS
+            .iter()
+            .find(|version| version.version == rustls::ProtocolVersion::TLSv1_2)
+        else {
+            // A TLS-1.2-only config cannot be built without rustls's tls12 feature.
+            return;
+        };
+        let versions = &[*tls12];
+        let client_error = QuicClientConfig::try_from(client_config(versions))
+            .err()
+            .expect("reject TLS 1.2-only client");
+        let server_error = QuicServerConfig::try_from(server_config(versions))
+            .err()
+            .expect("reject TLS 1.2-only server");
+        for error in [client_error, server_error] {
+            assert!(error.to_string().contains("TLS 1.3 support is required"));
+        }
+    }
+
+    #[test]
+    fn quic_server_rejects_an_invalid_early_data_limit() {
+        let mut server = server_config(&[&rustls::version::TLS13]);
+        server.max_early_data_size = 1;
+        let error = QuicServerConfig::try_from(server.clone())
+            .err()
+            .expect("reject invalid QUIC early data size");
+        assert!(error.to_string().contains("max early data"));
+
+        for size in [0, u32::MAX] {
+            server.max_early_data_size = size;
+            assert!(QuicServerConfig::try_from(server.clone()).is_ok());
+        }
+    }
+
+    #[test]
+    fn quic_configs_reject_an_invalid_fragment_size() {
+        let versions = &[&rustls::version::TLS13];
+        let mut client = client_config(versions);
+        let mut server = server_config(versions);
+        client.max_fragment_size = Some(31);
+        server.max_fragment_size = Some(31);
+        assert!(matches!(
+            QuicClientConfig::try_from(client),
+            Err(NoInitialCipherSuite(Some(Error::BadMaxFragmentSize)))
+        ));
+        assert!(matches!(
+            QuicServerConfig::try_from(server),
+            Err(NoInitialCipherSuite(Some(Error::BadMaxFragmentSize)))
+        ));
+    }
+}
+
+#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
 pub(crate) fn initial_suite_from_provider(
     provider: &Arc<rustls::crypto::CryptoProvider>,
 ) -> Option<Suite> {
@@ -599,10 +758,9 @@ pub(crate) fn initial_suite_from_provider(
         .cipher_suites
         .iter()
         .find_map(|cs| match (cs.suite(), cs.tls13()) {
-            (CipherSuite::TLS13_AES_128_GCM_SHA256, Some(suite)) => Some(suite.quic_suite()),
+            (CipherSuite::TLS13_AES_128_GCM_SHA256, Some(suite)) => suite.quic_suite(),
             _ => None,
         })
-        .flatten()
 }
 
 #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]

@@ -1161,6 +1161,29 @@ mod projection_tests {
             &node.directory,
             None,
         ).unwrap());
+        let local = node.node_key.verifying_key();
+        let initial = services.access_shared(&node).unwrap();
+        assert!(initial.member(peer));
+        assert!(
+            !initial.can_receive(peer),
+            "membership alone cannot grant file access"
+        );
+        let granted = services
+            .apply(
+                &node,
+                &files,
+                ServiceAction::SetRule {
+                    provider: local,
+                    service: Service::Files,
+                    previous: None,
+                    rule: ServiceRule {
+                        allowed: [peer].into(),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
         let warm = services.access_shared(&node).unwrap();
         assert!(warm.can_receive(peer));
 
@@ -1197,9 +1220,10 @@ mod projection_tests {
                 ServiceAction::SetRule {
                     provider: warm.local,
                     service: Service::Files,
-                    previous: None,
+                    previous: Some(granted),
                     rule: ServiceRule {
-                        members: false,
+                        allowed: [peer].into(),
+                        denied: [peer].into(),
                         ..Default::default()
                     },
                 },

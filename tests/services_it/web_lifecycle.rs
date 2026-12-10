@@ -1,6 +1,6 @@
 //! Public SDK Web cancellation, close, drop and saved-identity reopen.
 //! Targets, state, bytes and local relay are created solely for this Web test.
-use crate::common::spawn_local_relay_config;
+use crate::common::{grant_member_service, spawn_local_relay_config};
 use miopunch_native_probe::{
     manual_admission::AdmissionStage,
     native_client::{ClientError, NativeClient},
@@ -221,7 +221,7 @@ impl Pair {
         let result = async {
             let provider = pair.provider.as_ref().unwrap();
             provider
-                .export_recovery_card_to(root.join("card"), None)
+                .export_recovery_card_to(root.join("card"), Some("test-passphrase"))
                 .await?;
             provider.acknowledge_recovery_saved().await?;
             let invitation = provider
@@ -301,8 +301,9 @@ async fn owned_web_future_cancel_close_drop_and_reopen_are_bounded() {
         let mut received = Vec::new(); direct.read_to_end(&mut received).await?;
         if !received.ends_with(BODY) { return Err("direct target literal mismatch".into()); }
         let provider = pair.provider.as_ref().unwrap();
-        provider.enable_web(vec![target.url.clone()], vec![]).await?;
         let consumer = pair.consumer.as_ref().unwrap();
+        grant_member_service(provider, service_policy::Service::Web, [consumer.status().await.node.node_id]).await?;
+        provider.enable_web(vec![target.url.clone()], vec![]).await?;
         if consumer.request_web(provider.address(), request(target.url.clone())).await?.body != BODY { return Err("public SDK literal mismatch".into()); }
         let mut pending = Box::pin(consumer.request_web(provider.address(), request(target.url.clone()+"pending")));
         tokio::select! {
@@ -367,6 +368,7 @@ async fn owned_web_socket_explicit_close_covers_outgoing_enqueue() {
     let result = async {
         let provider = pair.provider.as_ref().unwrap();
         let consumer = pair.consumer.as_ref().unwrap();
+        grant_member_service(provider, service_policy::Service::Web, [consumer.status().await.node.node_id]).await?;
         provider.enable_web(vec![target.clone()], vec![]).await?;
         let socket = consumer.open_web_socket(provider.address(), target.replacen("http", "ws", 1)+"socket?pressure=1", vec![]).await?;
         let id = socket["id"].as_str().ok_or("missing public socket ID")?;

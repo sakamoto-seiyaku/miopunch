@@ -10,6 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use miocube_types::host_ipc::{
+    HostControl, UserControlEnvelope, UserControlRequest, UserControlResponse,
+    UserControlServerMessage,
+};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -48,7 +52,7 @@ use crate::{
         config::ServiceConfig,
         ipc::{
             ControlMessage, FrameReader, IPC_VERSION, IpcFrame, PipeRole, ValidatedPipeClient,
-            write_control_with_timeout,
+            write_control_with_timeout, write_json_frame_with_timeout,
         },
         leases::LeaseRegistry,
         user_bridge::{UserBridgeHub, UserControlClient},
@@ -58,6 +62,120 @@ use crate::{
 // ============================================================================
 // Helpers
 // ============================================================================
+
+#[tokio::test]
+async fn recovery_export_upgrade_rejects_legacy_on_live_conn1_and_exports_encrypted() {
+    let temp = tempfile::tempdir().unwrap();
+    let config =
+        ServiceConfig::new(Some("MioCubeExportTest".into()), Some(temp.path().into())).unwrap();
+    let agent = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+        (CtrlAltDelOutcome::Unavailable, None)
+    })));
+    let shutdown = CancellationToken::new();
+    let hub = UserBridgeHub::with_service_node_host(
+        config,
+        agent,
+        LeaseRegistry::new(),
+        None,
+        Arc::new(Mutex::new(None)),
+        shutdown.clone(),
+    );
+    let (control, server) = hub.connect_control_duplex(4242, 1, shutdown.clone()).await.unwrap();
+    assert!(control.supports_encrypted_recovery_export());
+    let legacy = control
+        .call(UserControlRequest::LegacyExportRecoveryCard {
+            passphrase: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(legacy, UserControlResponse::Error { message }
+        if message.starts_with("upgrade_required:")));
+    assert!(matches!(
+        control.call(UserControlRequest::Ping { seq: 42 }).await.unwrap(),
+        UserControlResponse::Pong { seq: 42 },
+    ));
+
+    let created = control
+        .call(UserControlRequest::CreateTeam { alias: None })
+        .await
+        .unwrap();
+    assert!(matches!(created, UserControlResponse::Ok), "{created:?}");
+    let passphrase = r#"test "quoted" recovery passphrase \"#;
+    let result = control
+        .call(UserControlRequest::ExportRecoveryCard {
+            passphrase: passphrase.to_owned().into(),
+        })
+        .await
+        .unwrap();
+    let UserControlResponse::RecoveryCard { card_text } = result else {
+        panic!("expected encrypted recovery card, got {result:?}");
+    };
+    assert!(crate::recovery_card::RecoveryCard::import_encrypted(&card_text, passphrase).is_ok());
+    assert!(matches!(
+        control.call(UserControlRequest::AcknowledgeRecoverySaved).await.unwrap(),
+        UserControlResponse::Error { .. },
+    ));
+
+    control.disconnect();
+    shutdown.cancel();
+    server.await.unwrap().unwrap();
+    hub.service_node_host().unwrap().shutdown().await;
+}
+
+#[tokio::test]
+async fn old_service_welcome_never_receives_an_encrypted_export_request() {
+    let (mut service, client) = tokio::io::duplex(8192);
+    let server = tokio::spawn(async move {
+        let mut reader = FrameReader::new();
+        assert!(matches!(
+            reader.read_control(&mut service).await.unwrap(),
+            ControlMessage::Hello { role: PipeRole::UserCompanion, .. },
+        ));
+        let deadline = Duration::from_secs(2);
+        write_control_with_timeout(
+            &mut service,
+            &ControlMessage::Welcome {
+                service_name: "OldService".into(),
+                service_pid: std::process::id(),
+                active_console_session: Some(1),
+                protocol_version: IPC_VERSION,
+            },
+            deadline,
+        )
+        .await
+        .unwrap();
+        let (_, payload) = reader.read_raw_frame(&mut service).await.unwrap();
+        let request: UserControlEnvelope = serde_json::from_slice(&payload).unwrap();
+        assert!(matches!(request.request, UserControlRequest::Ping { seq: 9 }));
+        write_json_frame_with_timeout(
+            &mut service,
+            &UserControlServerMessage::Response {
+                request_id: request.request_id,
+                result: UserControlResponse::Pong { seq: 9 },
+            },
+            deadline,
+        )
+        .await
+        .unwrap();
+        // Keep the old service's pipe alive through the client's response read.
+        let _ = reader.read_raw_frame(&mut service).await;
+    });
+    let control = UserControlClient::connect_stream(client, 4242, 1).await.unwrap();
+    assert!(!control.supports_encrypted_recovery_export());
+    let error = control
+        .call(UserControlRequest::ExportRecoveryCard {
+            passphrase: "must not reach the old service".to_owned().into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("upgrade_required"));
+    assert!(matches!(
+        control.call(UserControlRequest::Ping { seq: 9 }).await.unwrap(),
+        UserControlResponse::Pong { seq: 9 },
+    ));
+    control.disconnect();
+    server.await.unwrap();
+}
 
 async fn connect_collab_pair(
     hub: Arc<CollabHub>,
@@ -1129,6 +1247,7 @@ async fn conn3_requires_matching_conn1_and_tears_down_within_2s_with_reattach() 
     let config = ServiceConfig {
         service_name: "MioCubeCollabTest".into(),
         data_dir: tmp_dir.clone(),
+        operator_sid: None,
     };
     let agent_hub = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
         (CtrlAltDelOutcome::Unavailable, None)

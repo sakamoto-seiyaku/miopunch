@@ -16,6 +16,7 @@ pub mod file_transfer;
 pub mod forwarding;
 pub mod web;
 pub mod terminal;
+pub mod encrypted_envelope;
 pub mod node_backup;
 pub mod node_control_backup;
 pub mod service_policy;

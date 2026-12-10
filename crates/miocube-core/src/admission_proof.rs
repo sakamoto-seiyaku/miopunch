@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::time::timeout;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-Channel-Binding";
 const BINDING_NAME: &str = "tls-exporter";
@@ -36,6 +37,7 @@ struct AttemptedConnection {
     connection: WeakControlConnection,
 }
 
+#[derive(ZeroizeOnDrop)]
 struct FixedBinding([u8; 32]);
 impl ChannelBindingCallback for FixedBinding {
     fn get_cb_data(&self, name: &str) -> Option<&[u8]> {
@@ -75,7 +77,7 @@ impl AdmissionScope {
 }
 
 /// A generated, high-entropy network admission secret. Callers must keep saved bytes private.
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct AdmissionSecret([u8; 32]);
 
 impl std::fmt::Debug for AdmissionSecret {
@@ -95,8 +97,10 @@ impl AdmissionSecret {
         &self.0
     }
 
-    fn scram_password(&self) -> String {
-        hex::encode(self.0)
+    fn scram_password(&self) -> Zeroizing<[u8; 64]> {
+        let mut password = Zeroizing::new([0; 64]);
+        hex::encode_to_slice(&self.0, &mut *password).expect("fixed SCRAM password length");
+        password
     }
 
     /// A non-reversible local tag for checking the credential generation used
@@ -216,7 +220,7 @@ impl ProofFailure {
 
 struct ClientCredentials {
     auth_id: String,
-    password: String,
+    password: Zeroizing<[u8; 64]>,
 }
 
 impl SessionCallback for ClientCredentials {
@@ -228,7 +232,7 @@ impl SessionCallback for ClientCredentials {
     ) -> Result<(), SessionError> {
         request
             .satisfy::<AuthId>(&self.auth_id)?
-            .satisfy::<Password>(self.password.as_bytes())?
+            .satisfy::<Password>(&self.password[..])?
             .satisfy::<OverrideCBType>(BINDING_NAME)?;
         Ok(())
     }
@@ -238,7 +242,9 @@ impl SessionCallback for ClientCredentials {
     }
 }
 
+#[derive(ZeroizeOnDrop)]
 struct ServerCredentials {
+    #[zeroize(skip)]
     auth_id: String,
     salt: [u8; 32],
     stored_key: [u8; 32],
@@ -255,17 +261,22 @@ impl ServerCredentials {
         let salt: [u8; 32] = rand::random();
         let mut salted = sha2::digest::Output::<Sha256>::default();
         tools::hash_password::<Sha256>(
-            secret.scram_password().as_bytes(),
+            &secret.scram_password()[..],
             ITERATIONS,
             &salt,
             &mut salted,
         );
-        let (client_key, server_key) = tools::derive_keys::<Sha256>(&salted);
+        let (mut client_key, mut server_key) = tools::derive_keys::<Sha256>(&salted);
+        salted.as_mut_slice().zeroize();
+        let stored_key = Sha256::digest(client_key.as_slice()).into();
+        let server_key_bytes = server_key.as_slice().try_into().expect("SHA-256 key length");
+        client_key.as_mut_slice().zeroize();
+        server_key.as_mut_slice().zeroize();
         Self {
             auth_id: scope.auth_id(),
             salt,
-            stored_key: Sha256::digest(client_key).into(),
-            server_key: server_key.into(),
+            stored_key,
+            server_key: server_key_bytes,
         }
     }
 }

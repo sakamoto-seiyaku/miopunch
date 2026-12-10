@@ -436,7 +436,7 @@ mod tests {
         )
         .await
         .unwrap();
-        hub.export_recovery_card_to(directory.path().join("card"), None)
+        hub.export_recovery_card_to(directory.path().join("card"), Some("test-passphrase"))
             .await
             .unwrap();
         hub.acknowledge_recovery_saved().await.unwrap();

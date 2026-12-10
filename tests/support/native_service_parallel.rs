@@ -49,8 +49,12 @@ async fn udp_first_reply_keeps_the_started_tcp_round() {
         .unwrap();
     let sink = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let target = sink.local_addr().unwrap();
-    provider
-        .enable_forwarding(Protocol::Tcp, vec![target])
+    crate::common::grant_member_forward(
+        &provider,
+        Protocol::Tcp,
+        target,
+        consumer.status().await.node.node_id,
+    )
         .await
         .unwrap();
     let mut contact = provider.invitation().await.unwrap().address().clone();
@@ -475,8 +479,12 @@ pub(super) async fn lab_first_reply(
     } else {
         let sink = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let target = sink.local_addr().unwrap();
-        client
-            .enable_forwarding(Protocol::Tcp, vec![target])
+        crate::common::grant_member_forward(
+            client,
+            Protocol::Tcp,
+            target,
+            super::native_service_nat::lab_member_id(root, "consumer"),
+        )
             .await
             .unwrap();
         let mut contact = client.invitation().await.unwrap().address().clone();

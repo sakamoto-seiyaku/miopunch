@@ -447,12 +447,11 @@ impl NativeWeb {
                 certificates.add(cert)?;
             }
         }
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(certificates)
-        .with_no_client_auth();
+        let tls =
+            rustls::ClientConfig::builder_with_provider(crate::endpoint_crypto::tls256_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_root_certificates(certificates)
+                .with_no_client_auth();
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

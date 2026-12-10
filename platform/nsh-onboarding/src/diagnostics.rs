@@ -2,16 +2,16 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nsh_base::theme;
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
+#[cfg(any(test, all(windows, feature = "host-runtime")))]
 use nsh_core::element::when;
 use nsh_core::{
     element::{self, AnyElement},
     prelude::*,
 };
 
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
-use crate::shell_path;
 use crate::{Ui, control, node};
+#[cfg(any(test, all(windows, feature = "host-runtime")))]
+use crate::{links::LogAccess, shell_path};
 
 #[cfg(any(test, feature = "host-runtime"))]
 static NEXT_ERROR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -147,7 +147,8 @@ impl Summary {
         #[cfg(any(windows, test, not(feature = "host-runtime")))]
         let links = state.links.diagnostic(&state.devices);
         #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
-        let links = LinkDiagnostic::fallback(state.devices.iter().filter(|device| !device.own).count());
+        let links =
+            LinkDiagnostic::fallback(state.devices.iter().filter(|device| !device.own).count());
 
         let mut services = Vec::new();
         let mut errors: Vec<DiagnosticError> = Vec::new();
@@ -288,7 +289,10 @@ pub fn sanitize_diagnostic_text(raw: &str) -> String {
         }
 
         let trimmed = token.trim_matches(|ch: char| {
-            matches!(ch, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}')
+            matches!(
+                ch,
+                '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}'
+            )
         });
         if looks_like_local_path(trimmed) {
             out.push("[本地路径]".to_owned());
@@ -297,7 +301,9 @@ pub fn sanitize_diagnostic_text(raw: &str) -> String {
         }
 
         // Inline `key=value` or `key:value` where `value` is non-empty.
-        if let Some((redacted, consume_next)) = try_redact_inline_pair(token, parts.get(index + 1).copied()) {
+        if let Some((redacted, consume_next)) =
+            try_redact_inline_pair(token, parts.get(index + 1).copied())
+        {
             out.push(redacted);
             index += if consume_next { 2 } else { 1 };
             continue;
@@ -320,9 +326,7 @@ pub fn sanitize_diagnostic_text(raw: &str) -> String {
         }
 
         // Space-separated `key = value` / `key : value`.
-        if is_secret_key(token)
-            && index + 2 < parts.len()
-            && matches!(parts[index + 1], "=" | ":")
+        if is_secret_key(token) && index + 2 < parts.len() && matches!(parts[index + 1], "=" | ":")
         {
             let sep = parts[index + 1];
             if is_auth_scheme(parts[index + 2]) && index + 3 < parts.len() {
@@ -539,9 +543,7 @@ fn scan_windows_path_span(rest: &str) -> usize {
         }
         let next_word = &rest[word_start..word_end];
         // Stop before another path root or key=value / URL token.
-        if starts_new_path_token(next_word)
-            || next_word.contains("://")
-            || next_word.contains('=')
+        if starts_new_path_token(next_word) || next_word.contains("://") || next_word.contains('=')
         {
             break;
         }
@@ -558,7 +560,10 @@ fn scan_windows_path_span(rest: &str) -> usize {
         let mut found_continuation = false;
         for _ in 0..4 {
             let rem = &rest[probe..];
-            let sp = rem.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+            let sp = rem
+                .bytes()
+                .take_while(|b| *b == b' ' || *b == b'\t')
+                .count();
             if sp == 0 {
                 break;
             }
@@ -658,6 +663,7 @@ fn is_secret_key(key: &str) -> bool {
         "secret",
         "token",
         "password",
+        "passphrase",
         "passwd",
         "credential",
         "private_key",
@@ -676,7 +682,9 @@ fn is_secret_key(key: &str) -> bool {
         "恢复卡",
         "口令",
     ];
-    SENSITIVE_KEYS.iter().any(|needle| normalized.contains(needle))
+    SENSITIVE_KEYS
+        .iter()
+        .any(|needle| normalized.contains(needle))
 }
 
 fn is_opaque_secret_blob(value: &str) -> bool {
@@ -707,28 +715,42 @@ pub(crate) fn strip(ui: Ui) -> AnyElement {
             ui.message.set("已复制诊断摘要（不含敏感信息）。".into());
         }));
 
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(test, all(windows, feature = "host-runtime")))]
     {
-        let has_log = computed(move || ui.state.with(|state| state.links.has_log()));
         header = header.child(when(
-            move || has_log.get(),
+            move || ui.state.with(|state| state.links.log_access().is_some()),
             move || {
-                control("打开本次日志", move || {
-                    let Some(path) = ui.state.with_untracked(|state| state.links.log_path()) else {
-                        return;
-                    };
-                    let path = shell_path(&path);
-                    ui.owner.run(|| {
-                        spawn(async move {
-                            if let Err(error) = element::open_path(path).await {
-                                ui.message.set(format!(
-                                    "无法打开本次日志 · {}",
-                                    sanitize_diagnostic_text(&error.to_string())
-                                ));
-                            }
-                        });
-                    });
-                })
+                control(
+                    move || {
+                        ui.state.with(|state| match state.links.log_access() {
+                            Some(LogAccess::Redacted(_)) => "导出脱敏日志",
+                            _ => "打开本次日志",
+                        })
+                    },
+                    move || match ui
+                        .state
+                        .with_untracked(|state| state.links.log_access().cloned())
+                    {
+                        Some(LogAccess::Local(path)) => {
+                            let path = shell_path(&path);
+                            ui.owner.run(|| {
+                                spawn(async move {
+                                    if let Err(error) = element::open_path(path).await {
+                                        ui.message.set(format!(
+                                            "无法打开本次日志 · {}",
+                                            sanitize_diagnostic_text(&error.to_string())
+                                        ));
+                                    }
+                                })
+                            });
+                        }
+                        Some(LogAccess::Redacted(_)) => {
+                            #[cfg(feature = "host-runtime")]
+                            export_redacted_log(ui);
+                        }
+                        None => {}
+                    },
+                )
             },
         ));
     }
@@ -739,11 +761,44 @@ pub(crate) fn strip(ui: Ui) -> AnyElement {
         .rounded(px(8.0))
         .bg(move || theme().muted)
         .child(header)
-        .child(text(move || summary.with(|summary| summary.mode_line().to_owned())))
-        .child(text(move || summary.with(|summary| summary.link_line().to_owned())))
+        .child(text(move || {
+            summary.with(|summary| summary.mode_line().to_owned())
+        }))
+        .child(text(move || {
+            summary.with(|summary| summary.link_line().to_owned())
+        }))
         .child(text(move || summary.with(Summary::services_line)))
         .child(text(move || summary.with(Summary::error_line)))
         .into_element()
+}
+
+#[cfg(all(feature = "host-runtime", any(windows, test)))]
+fn export_redacted_log(ui: Ui) {
+    ui.owner.run(|| {
+        spawn(async move {
+            let dialog = nsh_core::file_dialog::SaveDialog::new()
+                .title("导出脱敏日志")
+                .file_name("MioCube-脱敏日志.txt");
+            let path = match element::pick_save_path(dialog).await {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(_) => {
+                    ui.message.set("无法打开保存窗口。".into());
+                    return;
+                }
+            };
+            let (receipt, result) = tokio::sync::oneshot::channel();
+            ui.send(node::Action::ExportDiagnosticLog { path, receipt });
+            let message = match result.await {
+                Ok(Ok(())) => "脱敏日志已写入你选的位置。".into(),
+                Ok(Err(error)) => {
+                    format!("无法导出脱敏日志 · {}", sanitize_diagnostic_text(&error))
+                }
+                Err(_) => "后台节点未响应日志导出。".into(),
+            };
+            ui.message.set(message);
+        });
+    });
 }
 
 #[cfg(test)]
@@ -789,9 +844,8 @@ mod tests {
     fn summary_excludes_invitation_code_and_redacts_last_error() {
         let mut snapshot = node::Snapshot::default();
         snapshot.code = "miopunch://invite/SUPER_SECRET_INVITE_CODE".into();
-        snapshot.last_error = record_error(
-            "failed using miocube-onboarding://invite/DO_NOT_LEAK secret = topsecret",
-        );
+        snapshot.last_error =
+            record_error("failed using miocube-onboarding://invite/DO_NOT_LEAK secret = topsecret");
         let summary = Summary::from_snapshot(&snapshot);
         let text = summary.to_clipboard_text();
         assert!(!text.contains("SUPER_SECRET_INVITE_CODE"));
@@ -881,7 +935,7 @@ mod tests {
         let mut snapshot = node::Snapshot::default();
         snapshot
             .links
-            .set_service_log_status(None, Some("服务日志初始化失败".into()));
+            .set_log_status(None, Some("服务日志初始化失败".into()));
         let first_seq = snapshot
             .links
             .diagnostic(&snapshot.devices)
@@ -902,7 +956,7 @@ mod tests {
         // Repeated identical log error must keep its original seq.
         snapshot
             .links
-            .set_service_log_status(None, Some("服务日志初始化失败".into()));
+            .set_log_status(None, Some("服务日志初始化失败".into()));
         assert_eq!(
             snapshot
                 .links
@@ -917,7 +971,7 @@ mod tests {
         );
 
         // Clearing both path and log error clears the stale log diagnostic.
-        snapshot.links.set_service_log_status(None, None);
+        snapshot.links.set_log_status(None, None);
         assert!(
             snapshot
                 .links
@@ -933,13 +987,13 @@ mod tests {
         // A new log error gets a higher seq, and an active log path clears it.
         snapshot
             .links
-            .set_service_log_status(None, Some("服务日志磁盘已满".into()));
+            .set_log_status(None, Some("服务日志磁盘已满".into()));
         assert_eq!(
             Summary::from_snapshot(&snapshot).last_error.as_deref(),
             Some("服务日志磁盘已满")
         );
-        snapshot.links.set_service_log_status(
-            Some(std::path::PathBuf::from("/var/log/miocube.log")),
+        snapshot.links.set_log_status(
+            Some(LogAccess::Redacted("miocube.log".into())),
             Some("服务日志磁盘已满".into()),
         );
         assert!(

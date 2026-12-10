@@ -18,7 +18,8 @@ use p2panda_auth::group::{
 use p2panda_auth::traits::Resolver as _;
 use p2panda_auth::{Access, GroupsExtensionArgs, GroupsOperation};
 use p2panda_core::{
-    Body, Hash, Header, HeaderError, Operation, OperationError, VerifyingKey, validate_operation,
+    Body, Hash, Header, HeaderError, Operation, OperationError, SigningKey, VerifyingKey,
+    validate_operation,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -35,6 +36,33 @@ type CheckedCrdtError = CheckedGroupCrdtError<VerifyingKey, Hash, GroupsOperatio
 pub struct NetworkAnchor {
     pub root: VerifyingKey,
     pub genesis: Hash,
+}
+
+/// In-memory, single-use signing consent for one exact operation. Peers still
+/// require the resulting root signature.
+pub struct GenesisConfirmation {
+    network: NetworkAnchor,
+    operation: Hash,
+    author: SigningKey,
+}
+
+impl GenesisConfirmation {
+    pub fn new(network: NetworkAnchor, operation: Hash, author: SigningKey) -> Option<Self> {
+        (author.verifying_key() == network.root).then_some(Self {
+            network,
+            operation,
+            author,
+        })
+    }
+
+    pub fn matches(&self, network: NetworkAnchor, operation: Hash) -> bool {
+        self.network == network && self.operation == operation
+    }
+
+    /// Even a mismatched attempt spends the confirmation.
+    pub fn consume(self, network: NetworkAnchor, operation: Hash) -> Option<SigningKey> {
+        self.matches(network, operation).then_some(self.author)
+    }
 }
 
 impl From<NetworkAnchor> for miocube_types::NetworkId {

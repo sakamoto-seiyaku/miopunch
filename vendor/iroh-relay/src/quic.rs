@@ -40,11 +40,22 @@ pub const QUIC_ADDR_DISC_CLOSE_CODE: VarInt = VarInt::from_u32(1);
 pub const QUIC_ADDR_DISC_CLOSE_REASON: &[u8] = b"finished";
 
 #[cfg(feature = "server")]
+#[doc(hidden)]
+pub use server::relay_tls256_builder;
+
+#[cfg(feature = "server")]
 pub(crate) mod server {
+    use std::sync::OnceLock;
+
     use n0_error::e;
     use noq::{
         ApplicationClose, ConnectionError,
         crypto::rustls::{NoInitialCipherSuite, QuicServerConfig},
+    };
+    use rustls::{
+        ConfigBuilder, ServerConfig,
+        crypto::{CryptoProvider, ring},
+        server::WantsServerCert,
     };
     use tokio::task::JoinSet;
     use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -52,6 +63,55 @@ pub(crate) mod server {
 
     use super::*;
     use crate::server::Metrics;
+
+    fn relay_https_provider() -> &'static Arc<CryptoProvider> {
+        static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+        PROVIDER.get_or_init(|| {
+            let mut provider = ring::default_provider();
+            provider.cipher_suites = vec![
+                ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            ];
+            Arc::new(provider)
+        })
+    }
+
+    /// Builds the relay binary's HTTPS configuration with 256-bit TLS 1.3 suites.
+    ///
+    /// QAD shares the resulting config's certificate resolver. It uses its own
+    /// TLS config without client certificate authentication and with a separate
+    /// provider that also supports QUIC Initial packets.
+    pub fn relay_tls256_builder() -> ConfigBuilder<ServerConfig, WantsServerCert> {
+        ServerConfig::builder_with_provider(relay_https_provider().clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("relay provider supports TLS 1.3")
+            .with_no_client_auth()
+    }
+
+    fn qad_server_config(mut tls: ServerConfig) -> Result<QuicServerConfig, NoInitialCipherSuite> {
+        // Only configs from the relay binary's builder opt in. In particular,
+        // do not rebuild library callers' configs or change their client auth.
+        let strict = Arc::ptr_eq(tls.crypto_provider(), relay_https_provider());
+        if strict {
+            let mut provider = (**tls.crypto_provider()).clone();
+            // Keep both traffic suites ahead of the Initial suite. HTTPS and
+            // QAD share the resolver (including ACME renewal), not TLS sessions.
+            provider
+                .cipher_suites
+                .push(ring::cipher_suite::TLS13_AES_128_GCM_SHA256);
+            let mut qad = ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("relay QAD provider supports TLS 1.3")
+                .with_no_client_auth()
+                .with_cert_resolver(tls.cert_resolver);
+            qad.max_early_data_size = tls.max_early_data_size;
+            qad.max_fragment_size = tls.max_fragment_size;
+            qad.ignore_client_order = true;
+            tls = qad;
+        }
+        tls.alpn_protocols = vec![ALPN_QUIC_ADDR_DISC.to_vec()];
+        Ok(QuicServerConfig::try_from(tls)?.with_enforce_256bit_traffic(strict))
+    }
 
     pub(crate) struct QuicServer {
         bind_addr: SocketAddr,
@@ -112,9 +172,7 @@ pub(crate) mod server {
         /// for QUIC connections for address discovery
         ///
         /// # Errors
-        /// If the given `quic_config` contains a [`rustls::ServerConfig`] that cannot
-        /// be converted to a [`QuicServerConfig`], usually because it does not support
-        /// TLS 1.3, a [`NoInitialCipherSuite`] will occur.
+        /// Returns [`NoInitialCipherSuite`] if the rustls config is incompatible with QUIC.
         ///
         /// # Panics
         /// If there is a panic during a connection, it will be propagated
@@ -122,12 +180,11 @@ pub(crate) mod server {
         ///  warning.
         pub(crate) fn spawn(
             bind_addr: SocketAddr,
-            mut server_config: rustls::ServerConfig,
+            server_config: rustls::ServerConfig,
             congestion_control: super::CongestionControl,
             metrics: Arc<Metrics>,
         ) -> Result<Self, QuicSpawnError> {
-            server_config.alpn_protocols = vec![crate::quic::ALPN_QUIC_ADDR_DISC.to_vec()];
-            let server_config = QuicServerConfig::try_from(server_config)?;
+            let server_config = qad_server_config(server_config)?;
             let mut server_config = noq::ServerConfig::with_crypto(Arc::new(server_config));
             let transport_config =
                 Arc::get_mut(&mut server_config.transport).expect("not used yet");
@@ -298,6 +355,10 @@ pub struct QuicClient {
 impl QuicClient {
     /// Create a new QuicClient to handle the client side of QUIC
     /// address discovery.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the rustls config is incompatible with QUIC.
     pub fn new(ep: noq::Endpoint, client_config: rustls::ClientConfig) -> Self {
         Self::new_with_congestion_controller(
             ep,
@@ -307,28 +368,28 @@ impl QuicClient {
     }
 
     /// Creates an address discovery client using the endpoint's congestion controller factory.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the rustls config is incompatible with QUIC.
     pub fn new_with_congestion_controller(
         ep: noq::Endpoint,
         client_config: rustls::ClientConfig,
         congestion_controller: Arc<dyn ControllerFactory + Send + Sync>,
     ) -> Self {
-        Self {
-            ep,
-            client_config: Self::qad_config(client_config, congestion_controller),
-        }
+        let client_config =
+            QuicClientConfig::try_from(client_config).expect("invalid QUIC client config");
+        Self::new_with_quic_config(ep, client_config, congestion_controller)
     }
 
-    fn qad_config(
-        mut client_config: rustls::ClientConfig,
+    /// Creates an address discovery client with a preconfigured QUIC TLS policy.
+    pub fn new_with_quic_config(
+        ep: noq::Endpoint,
+        mut client_config: QuicClientConfig,
         congestion_controller: Arc<dyn ControllerFactory + Send + Sync>,
-    ) -> noq::ClientConfig {
-        // add QAD alpn
-        client_config.alpn_protocols = vec![ALPN_QUIC_ADDR_DISC.into()];
-        // go from rustls client config to rustls QUIC specific client config to
-        // a noq client config
-        let mut client_config = noq::ClientConfig::new(Arc::new(
-            QuicClientConfig::try_from(client_config).expect("known ciphersuite"),
-        ));
+    ) -> Self {
+        client_config.set_alpn_protocols(vec![ALPN_QUIC_ADDR_DISC.into()]);
+        let mut client_config = noq::ClientConfig::new(Arc::new(client_config));
 
         // Apply the same standard CRYPTO reassembly behavior to every QAD server.
         client_config.initial_sni_fragmentation(true);
@@ -359,7 +420,7 @@ impl QuicClient {
         ));
         client_config.transport_config(Arc::new(transport));
 
-        client_config
+        Self { ep, client_config }
     }
 
     /// Client side of QUIC address discovery.
@@ -461,6 +522,92 @@ mod tests {
     use webpki_types::PrivatePkcs8KeyDer;
 
     use super::*;
+
+    #[tokio::test]
+    async fn relay_qad_prefers_256bit_traffic_and_rejects_aes128_only() -> Result {
+        use n0_future::StreamExt as _;
+        use noq::{ConnectionError, TransportErrorCode, crypto::rustls::HandshakeData};
+        use rustls::{AlertDescription, CipherSuite, crypto::ring};
+
+        use crate::server::{CertConfig, QuicConfig, RelayConfig, Server, ServerConfig, TlsConfig};
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let tls = relay_tls256_builder()
+            .with_single_cert(vec![cert_der.clone()], key.into())
+            .unwrap();
+        let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let mut relay = RelayConfig::new(bind_addr);
+        relay.tls = Some(TlsConfig::new(
+            bind_addr,
+            CertConfig::Manual { server_config: tls },
+        ));
+        let mut config = ServerConfig::default();
+        config.relay = Some(relay);
+        config.quic = Some(QuicConfig::new(bind_addr));
+        let server = Server::spawn(config).await?;
+        let qad_addr = server.quic_addr().unwrap();
+        let endpoint = noq::Endpoint::client(bind_addr).std_context("bind QAD client")?;
+        let roots = crate::tls::CaTlsConfig::custom_roots([cert_der]);
+        let mut provider = ring::default_provider();
+        provider.cipher_suites = vec![
+            ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+            ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        ];
+        let tls = roots.client_config(Arc::new(provider.clone())).unwrap();
+        let client = QuicClient::new(endpoint.clone(), tls);
+        let conn = time::timeout(
+            Duration::from_secs(5),
+            client.create_conn(qad_addr, "localhost"),
+        )
+        .await
+        .expect("QAD handshake timed out")?;
+        let handshake = conn
+            .handshake_data()
+            .unwrap()
+            .downcast::<HandshakeData>()
+            .unwrap();
+        assert_eq!(
+            handshake.negotiated_cipher_suite,
+            Some(CipherSuite::TLS13_AES_256_GCM_SHA384)
+        );
+        let observed = time::timeout(Duration::from_secs(5), async {
+            conn.observed_external_addr().next().await
+        })
+        .await
+        .expect("QAD report timed out");
+        assert_eq!(observed, Some(endpoint.local_addr().unwrap()));
+        conn.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
+
+        provider
+            .cipher_suites
+            .retain(|suite| suite.suite() == CipherSuite::TLS13_AES_128_GCM_SHA256);
+        let tls = roots.client_config(Arc::new(provider)).unwrap();
+        let client = QuicClient::new(endpoint.clone(), tls);
+        let error = time::timeout(
+            Duration::from_secs(5),
+            client.create_conn(qad_addr, "localhost"),
+        )
+        .await
+        .expect("AES-128-only client was not rejected promptly")
+        .expect_err("QAD accepted AES-128 traffic");
+        let Error::Connection {
+            source: ConnectionError::ConnectionClosed(close),
+            ..
+        } = error
+        else {
+            panic!("expected QUIC close, got {error:?}");
+        };
+        assert_eq!(
+            close.error_code,
+            TransportErrorCode::crypto(AlertDescription::InsufficientSecurity.into())
+        );
+        endpoint.wait_idle().await;
+        server.shutdown().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     #[traced_test]

@@ -33,7 +33,11 @@ impl PreparedNode {
                     "source retired after node replacement; use a separate device identity",
                 ));
             }
-            let saved: SavedNode = serde_json::from_str(&raw).map_err(|_| {
+            let mut stored: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+                error("browser materials corrupt; restore backup or explicitly clear and rejoin")
+            })?;
+            crate::config_contract::retire_saved_channel_fields(&mut stored);
+            let saved: SavedNode = serde_json::from_value(stored).map_err(|_| {
                 error("browser materials corrupt; restore backup or explicitly clear and rejoin")
             })?;
             saved.check_snapshot_size(raw.len())?;
@@ -82,6 +86,17 @@ impl PreparedNode {
         if let Some(relays) = input.relays {
             configuration.relays = relays;
             configuration.relay_replacement = true;
+        } else if !configuration.relay_replacement
+            && let Some(invitation) = &saved.complete_invitation
+        {
+            // Previous releases also persisted address-only relay hints in
+            // this inherited list. Rebuild grants from typed descriptors.
+            configuration.relays = Configuration::default().relays;
+            for relay in &invitation.bootstrap().relays {
+                if !configuration.relays.contains(relay) {
+                    configuration.relays.push(relay.clone());
+                }
+            }
         }
         if let Some(disabled) = input.disabled {
             configuration.disabled = disabled;
@@ -99,6 +114,9 @@ impl PreparedNode {
         }
         if let Some(maintenance) = input.maintenance {
             configuration.maintenance = maintenance;
+        }
+        if let Some(permissions) = &input.resource_permissions {
+            configuration.resource_permissions = permissions.clone();
         }
         let pairing_receiver = matches!(startup, Startup::Pairing);
         let reopening_application =
@@ -133,13 +151,22 @@ impl PreparedNode {
             }
             Startup::Existing | Startup::Pairing => {}
         }
+        if let Some(policy) = input.business_channel {
+            configuration.business_channel = policy;
+        }
         if let Some(name) = input.host_device_name {
             saved
                 .device_naming
                 .names
                 .seed_local(&SigningKey::from_bytes(&saved.key), &name);
         }
+        if let Some(permissions) = input.resource_permissions {
+            configuration.resource_permissions = permissions;
+        }
+        configuration.resource_permissions.validate().map_err(error)?;
         configuration.maintenance.validate().map_err(error)?;
+        crate::business_channel::ChannelContext::new(configuration.business_channel.clone())
+            .map_err(error)?;
         #[cfg(feature = "rtc-probe")]
         if let Some(profile) = input.rtc_ice {
             configuration.rtc_ice = Some(profile);

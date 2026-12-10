@@ -3140,7 +3140,7 @@ mod tests {
         .await
         .unwrap();
         source
-            .export_recovery_card_to(root.path().join("card"), None)
+            .export_recovery_card_to(root.path().join("card"), Some("test-passphrase"))
             .await
             .unwrap();
         source.acknowledge_recovery_saved().await.unwrap();
@@ -3161,16 +3161,14 @@ mod tests {
             AdmissionStage::Complete
         );
 
+        grant_service(&source, &target, Service::Clipboard).await;
+        grant_service(&target, &source, Service::Clipboard).await;
         let source_host = enable_with_test_host(&source).await;
         let target_host = enable_with_test_host(&target).await;
 
-        // Wait until both nodes know each other's clipboard declaration.
-        wait_until(Duration::from_secs(10), || async {
-            let s = source.service_status().await.ok();
-            let t = target.service_status().await.ok();
-            s.is_some() && t.is_some()
-        })
-        .await;
+        // Both directions need the peer's signed grant and declaration.
+        source.sync_services(target.address()).await.unwrap();
+        target.sync_services(source.address()).await.unwrap();
 
         PairedClipboard {
             _root: root,
@@ -3199,6 +3197,21 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         panic!("timed out waiting for clipboard test condition after {limit:?}");
+    }
+
+    async fn grant_service(source: &NativeClient, peer: &NativeClient, service: Service) {
+        source
+            .set_service_rule(
+                source.status().await.node.node_id,
+                service,
+                None,
+                service_policy::ServiceRule {
+                    allowed: [peer.status().await.node.node_id].into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
     }
 
     async fn deny_service_for_target(
@@ -3414,6 +3427,7 @@ mod tests {
     async fn clipboard_files_revocation_interrupts_queued_bytes_without_granting_new_reads() {
         let pair = start_pair().await;
         let inbox = tempfile::tempdir().unwrap();
+        grant_service(&pair.source, &pair.target, Service::Files).await;
         pair.source
             .enable_files(inbox.path().to_owned())
             .await
@@ -3505,6 +3519,7 @@ mod tests {
     async fn clipboard_synced_disables_fence_completed_reads_and_clear_materialized_entries() {
         let pair = start_pair().await;
         let inbox = tempfile::tempdir().unwrap();
+        grant_service(&pair.source, &pair.target, Service::Files).await;
         pair.source
             .enable_files(inbox.path().to_owned())
             .await
@@ -3632,7 +3647,13 @@ mod tests {
         assert_eq!(read_status(&pair.source).await.body_bytes, 0);
         assert_eq!(read_status(&pair.target).await.body_bytes, 0);
 
-        // Attempting to stream file bytes while Source has Files disabled fails immediately.
+        // Isolate the service switch from the ACL: a granted peer still cannot
+        // stream file bytes while the source's Files service is disabled.
+        grant_service(&pair.source, &pair.target, Service::Files).await;
+        pair.target
+            .sync_services(pair.source.address())
+            .await
+            .unwrap();
         let disabled_err = read_file_stream(
             &pair.target_host,
             file_entry.clone(),
@@ -3857,6 +3878,7 @@ mod tests {
     async fn paste_lease_renews_sliding_ttl_and_stops_immediately_on_revoke() {
         let pair = start_pair().await;
         let inbox = tempfile::tempdir().unwrap();
+        grant_service(&pair.source, &pair.target, Service::Files).await;
         pair.source
             .enable_files(inbox.path().to_path_buf())
             .await
@@ -3974,11 +3996,13 @@ mod tests {
     async fn clipboard_file_channel_recovers_across_carrier_drop_and_reports_live_rate() {
         let pair = start_pair().await;
         let inbox = tempfile::tempdir().unwrap();
+        grant_service(&pair.source, &pair.target, Service::Files).await;
         pair.source
             .enable_files(inbox.path().to_path_buf())
             .await
             .unwrap();
         let target_inbox = tempfile::tempdir().unwrap();
+        grant_service(&pair.target, &pair.source, Service::Files).await;
         pair.target
             .enable_files(target_inbox.path().to_path_buf())
             .await
@@ -4112,11 +4136,13 @@ mod tests {
     async fn clipboard_file_channel_recovery_expiry_errors_cleanly_without_polluting_files() {
         let pair = start_pair().await;
         let inbox = tempfile::tempdir().unwrap();
+        grant_service(&pair.source, &pair.target, Service::Files).await;
         pair.source
             .enable_files(inbox.path().to_path_buf())
             .await
             .unwrap();
         let target_inbox = tempfile::tempdir().unwrap();
+        grant_service(&pair.target, &pair.source, Service::Files).await;
         pair.target
             .enable_files(target_inbox.path().to_path_buf())
             .await
@@ -4231,11 +4257,13 @@ mod tests {
         for revoked_service in [Service::Files, Service::Clipboard] {
             let pair = start_pair().await;
             let inbox = tempfile::tempdir().unwrap();
+            grant_service(&pair.source, &pair.target, Service::Files).await;
             pair.source
                 .enable_files(inbox.path().to_path_buf())
                 .await
                 .unwrap();
             let target_inbox = tempfile::tempdir().unwrap();
+            grant_service(&pair.target, &pair.source, Service::Files).await;
             pair.target
                 .enable_files(target_inbox.path().to_path_buf())
                 .await
@@ -4370,6 +4398,7 @@ mod tests {
     async fn expired_unpruned_paste_lease_cannot_be_resurrected_by_new_channel() {
         let pair = start_pair().await;
         let inbox = tempfile::tempdir().unwrap();
+        grant_service(&pair.source, &pair.target, Service::Files).await;
         pair.source
             .enable_files(inbox.path().to_path_buf())
             .await
@@ -4454,6 +4483,7 @@ mod tests {
     async fn begin_paste_reply_failure_rolls_back_lease_slot() {
         let pair = start_pair().await;
         let inbox = tempfile::tempdir().unwrap();
+        grant_service(&pair.source, &pair.target, Service::Files).await;
         pair.source
             .enable_files(inbox.path().to_path_buf())
             .await
@@ -4550,6 +4580,7 @@ mod tests {
     async fn check_selection_denied_retires_installed_file_entry() {
         let pair = start_pair().await;
         let inbox = tempfile::tempdir().unwrap();
+        grant_service(&pair.source, &pair.target, Service::Files).await;
         pair.source
             .enable_files(inbox.path().to_path_buf())
             .await
@@ -4761,11 +4792,13 @@ mod tests {
     async fn begin_paste_and_stream_file_denied_retire_installed_file_entry() {
         let pair = start_pair().await;
         let source_inbox = tempfile::tempdir().unwrap();
+        grant_service(&pair.source, &pair.target, Service::Files).await;
         pair.source
             .enable_files(source_inbox.path().to_path_buf())
             .await
             .unwrap();
         let target_inbox = tempfile::tempdir().unwrap();
+        grant_service(&pair.target, &pair.source, Service::Files).await;
         pair.target
             .enable_files(target_inbox.path().to_path_buf())
             .await

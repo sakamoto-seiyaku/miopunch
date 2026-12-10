@@ -12,15 +12,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    fs::{File, OpenOptions},
     future::Future,
-    io::{Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::Path,
     pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -34,6 +29,7 @@ use crate::{
         HostRevision, MAX_FILE_MANIFEST_BYTES, MAX_HTML_BYTES, MAX_PNG_BYTES, MAX_TEXT_BYTES,
         OPERATION_TIMEOUT, PASTE_TIMEOUT,
     },
+    spool_file::SpoolFile,
     system_clipboard::{
         ClipboardFuture, ClipboardHost, ClipboardLocalFileStream, DelayedEntry, FileChunk,
         LocalClipboardHost, PasteLease, PeerPermit, PinnedFileSelection, RenderRequest, Snapshot,
@@ -56,8 +52,6 @@ const MAX_PINNED_COMPANION_SELECTIONS: usize = 8;
 const STREAM_CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const UNAVAILABLE_REASON: &str = "no active user companion clipboard session";
-
-static SPOOL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn format_payload_limit(format: Format) -> usize {
     match format {
@@ -1151,64 +1145,6 @@ impl ClipboardLocalFileStream for ServiceClipboardLocalFileStream {
 // Companion-side: ClipboardFileReader (zero-spool sequential + lazy %TEMP% spool)
 // ============================================================================
 
-struct SpoolFile {
-    file: Option<File>,
-    path: PathBuf,
-    written_len: u64,
-}
-
-impl SpoolFile {
-    fn create_temp() -> Result<Self, ClipboardError> {
-        let dir = std::env::temp_dir();
-        let pid = std::process::id();
-        for _ in 0..32 {
-            let seq = SPOOL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("miocube-clip-vfile-{pid}-{seq}.tmp"));
-            match OpenOptions::new()
-                .create_new(true)
-                .read(true)
-                .write(true)
-                .open(&path)
-            {
-                Ok(file) => {
-                    return Ok(Self {
-                        file: Some(file),
-                        path,
-                        written_len: 0,
-                    });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return Err(ClipboardError::Write),
-            }
-        }
-        Err(ClipboardError::Write)
-    }
-
-    fn append(&mut self, bytes: &[u8]) -> Result<(), ClipboardError> {
-        let file = self.file.as_mut().ok_or(ClipboardError::Write)?;
-        file.seek(SeekFrom::Start(self.written_len))
-            .map_err(|_| ClipboardError::Write)?;
-        file.write_all(bytes).map_err(|_| ClipboardError::Write)?;
-        self.written_len = self.written_len.saturating_add(bytes.len() as u64);
-        Ok(())
-    }
-
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, ClipboardError> {
-        let file = self.file.as_mut().ok_or(ClipboardError::Read)?;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|_| ClipboardError::Read)?;
-        file.read(buf).map_err(|_| ClipboardError::Read)
-    }
-}
-
-impl Drop for SpoolFile {
-    fn drop(&mut self) {
-        // Close handle before unlink (required on Windows).
-        let _ = self.file.take();
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
 /// Companion-side virtual file reader over Conn #3 (`ClipboardChunk`).
 ///
 /// - Sequential reads stream directly over Conn #3 with **zero `%TEMP%` spool**.
@@ -1255,7 +1191,7 @@ impl ClipboardFileReader {
 
     /// Returns `Some(path)` only if a backward seek triggered lazy `%TEMP%` spooling.
     pub fn spooled_path(&self) -> Option<&Path> {
-        self.spool.as_ref().map(|s| s.path.as_path())
+        self.spool.as_ref().and_then(SpoolFile::path)
     }
 
     pub async fn seek(&mut self, pos: u64) -> Result<u64, ClipboardError> {
@@ -1293,7 +1229,7 @@ impl ClipboardFileReader {
         if size != self.size {
             return Err(ClipboardError::Protocol);
         }
-        let spool = SpoolFile::create_temp()?;
+        let spool = SpoolFile::create_temp().map_err(|_| ClipboardError::Write)?;
         self.buffered.clear();
         self.spool = Some(spool);
         self.stream = Some(stream);
@@ -1301,9 +1237,10 @@ impl ClipboardFileReader {
         Ok(pos)
     }
 
-    /// Reads the next bytes, reporting `UnexpectedEof` for a truncated stream
-    /// and `InvalidData` for a noncontiguous or out-of-range chunk. After the
-    /// advertised bytes have been read, the next read confirms stream termination.
+    /// Reads the next bytes, reporting `UnexpectedEof` for a truncated stream,
+    /// `InvalidData` for a noncontiguous or out-of-range chunk, and `FileTooLarge`
+    /// when a rewind exceeds the spool budget. After the advertised bytes have
+    /// been read, the next read confirms stream termination.
     pub async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -1315,7 +1252,7 @@ impl ClipboardFileReader {
             if self
                 .spool
                 .as_ref()
-                .is_some_and(|spool| spool.written_len < self.size)
+                .is_some_and(|spool| spool.written_len() < self.size)
             {
                 return Ok(0);
             }
@@ -1341,7 +1278,7 @@ impl ClipboardFileReader {
         let max_want = (self.size - self.cursor).min(buf.len() as u64) as usize;
         if let Some(spool) = self.spool.as_mut() {
             let need_end = self.cursor + max_want as u64;
-            while spool.written_len < need_end {
+            while spool.written_len() < need_end {
                 let stream = self.stream.as_mut().ok_or_else(unexpected_vfile_eof)?;
                 match tokio::time::timeout(STREAM_CHUNK_READ_TIMEOUT, stream.next_chunk())
                     .await
@@ -1352,10 +1289,18 @@ impl ClipboardFileReader {
                         validate_vfile_chunk(
                             packet.offset_or_seq,
                             packet.payload.len(),
-                            spool.written_len,
+                            spool.written_len(),
                             self.size,
                         )?;
-                        spool.append(&packet.payload).map_err(clipboard_io_error)?;
+                        if let Err(error) = spool.append(&packet.payload) {
+                            drop(self.spool.take());
+                            self.stream = None;
+                            return Err(if error.kind() == std::io::ErrorKind::FileTooLarge {
+                                error
+                            } else {
+                                clipboard_io_error(ClipboardError::Write)
+                            });
+                        }
                     }
                     None => {
                         self.stream = None;
@@ -1365,7 +1310,7 @@ impl ClipboardFileReader {
             }
             let n = spool
                 .read_at(self.cursor, &mut buf[..max_want])
-                .map_err(clipboard_io_error)?;
+                .map_err(|_| clipboard_io_error(ClipboardError::Read))?;
             if n == 0 {
                 return Err(unexpected_vfile_eof());
             }
@@ -1457,6 +1402,7 @@ fn vfile_io_to_clipboard(error: std::io::Error) -> ClipboardError {
     match error.kind() {
         std::io::ErrorKind::UnexpectedEof => ClipboardError::SourceUnavailable,
         std::io::ErrorKind::InvalidData => ClipboardError::Protocol,
+        std::io::ErrorKind::FileTooLarge => ClipboardError::Write,
         _ => ClipboardError::Read,
     }
 }

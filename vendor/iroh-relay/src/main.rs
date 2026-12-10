@@ -18,7 +18,7 @@ use iroh_relay::{
         DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, DEFAULT_METRICS_PORT, DEFAULT_RELAY_QUIC_PORT,
     },
     http::ProtocolVersion,
-    quic::CongestionControl,
+    quic::{CongestionControl, relay_tls256_builder},
     server::{
         self as relay, Access, AccessControl, AcmeConfig, ClientRateLimit, ClientRequest,
         DEFAULT_CERT_RELOAD_INTERVAL, QuicConfig, reloading_resolver,
@@ -733,12 +733,7 @@ async fn main() -> Result<()> {
 }
 
 async fn load_cert_config(tls: &TlsConfig) -> Result<relay::CertConfig> {
-    let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("protocols supported by ring")
-    .with_no_client_auth();
+    let server_config = relay_tls256_builder();
     let cert_config = match tls.cert_mode {
         CertMode::Manual => {
             let cert_path = tls.cert_path();
@@ -810,27 +805,25 @@ async fn build_relay_config(cfg: Config) -> Result<relay::ServerConfig> {
     let (tls_config, quic_config) = if let Some(cfg_tls) = &cfg.tls {
         let cert = load_cert_config(cfg_tls).await?;
 
-        // Use the server config from the relay::TlsConfig
+        // When HTTPS is enabled, QAD inherits its certificate resolver and
+        // adds the QUIC Initial cipher without changing the HTTPS provider.
         let quic_config = cfg.enable_quic_addr_discovery.then(|| {
             let mut quic_config = QuicConfig::new(cfg_tls.quic_bind_addr(&cfg));
             quic_config.congestion_control = cfg.congestion_control;
             quic_config
         });
 
-        if cfg_tls.dangerous_http_only {
-            // When `dangerous_http_only` is set through the --dev argument,
-            // we disable HTTPS by setting `RelayConfig::tls` to `None`.
-            // We still enable the QUIC server, and thus pass the TLS config
-            // from the loaded TLS config only to the QUIC server.
+        if cfg_tls.dangerous_http_only || !cfg.enable_relay {
+            // Without HTTPS, QAD needs the certificate config directly.
             let quic_config = match quic_config {
                 None => None,
                 Some(mut quic_config) => {
                     quic_config.server_config = match cert {
                         relay::CertConfig::Manual { server_config } => Some(server_config),
                         relay::CertConfig::LetsEncrypt { .. } => {
-                            bail_any!("--dev is incompatible with cert_mode LetsEncrypt")
+                            bail_any!("cert_mode LetsEncrypt requires the HTTPS relay")
                         }
-                        _ => bail_any!("--dev is incompatible with this cert_mode"),
+                        _ => bail_any!("this cert_mode requires the HTTPS relay"),
                     };
                     Some(quic_config)
                 }
@@ -923,6 +916,43 @@ mod tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::*;
+
+    #[tokio::test]
+    async fn relay_https_uses_only_256bit_tls13_suites() -> Result {
+        let config = Config::from_str(
+            r#"
+            enable_quic_addr_discovery = true
+            [tls]
+            cert_mode = "LetsEncrypt"
+            hostname = ["relay.example.com"]
+            contact = "admin@example.com"
+            "#,
+        )?;
+        let config = build_relay_config(config).await?;
+        let tls = config.relay.unwrap().tls.unwrap();
+        let relay::CertConfig::LetsEncrypt {
+            server_config_builder,
+            ..
+        } = tls.cert
+        else {
+            panic!("expected ACME certificate config");
+        };
+        let suites: Vec<_> = server_config_builder
+            .crypto_provider()
+            .cipher_suites
+            .iter()
+            .map(|suite| suite.suite())
+            .collect();
+        assert_eq!(
+            suites,
+            [
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+                rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+            ]
+        );
+        assert!(config.quic.unwrap().server_config.is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_rate_limit_config() -> Result {

@@ -289,8 +289,13 @@ async fn concurrent_admin_demotion_corrects_member_removal_in_both_wire_orders_a
     let target = t.status().node_id;
     let b_id = b.status().node_id;
     let mut root_session = c.begin_management_session();
-    c.elevate_genesis(&mut root_session, credential(&cp), Duration::from_secs(60))
-        .unwrap();
+    c.confirm_genesis_action(
+        &mut root_session,
+        credential(&cp),
+        ManagementAction::AppointAdministrator(b_id),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     c.manage(
         &mut root_session,
         ManagementAction::AppointAdministrator(b_id),
@@ -316,6 +321,13 @@ async fn concurrent_admin_demotion_corrects_member_removal_in_both_wire_orders_a
     assert_eq!(removed.effective_access, None);
     // C has not received B's removal: its demotion is genuinely concurrent,
     // with signed dependencies taken from each node's own verified view.
+    c.confirm_genesis_action(
+        &mut root_session,
+        credential(&cp),
+        ManagementAction::DemoteAdministrator(b_id),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     let demoted = c
         .manage(
             &mut root_session,
@@ -370,7 +382,7 @@ async fn concurrent_admin_demotion_corrects_member_removal_in_both_wire_orders_a
 }
 
 #[tokio::test]
-async fn offline_retains_roles_but_self_departure_closes_flows_and_admin_requires_elevation() {
+async fn offline_retains_roles_but_admin_self_departure_requires_confirmation_and_closes_flows() {
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("admin");
     let tp = dir.path().join("member");
@@ -413,16 +425,26 @@ async fn offline_retains_roles_but_self_departure_closes_flows_and_admin_require
             .await,
         Err(ManagementError::ElevationRequired)
     ));
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_millis(20))
-        .unwrap();
+    c.confirm_genesis_action(
+        &mut session,
+        credential(&cp),
+        ManagementAction::RemoveMember(c_id),
+        Duration::from_millis(20),
+    )
+    .unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(matches!(
         c.manage(&mut session, ManagementAction::RemoveMember(c_id))
             .await,
         Err(ManagementError::ElevationRequired)
     ));
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
-        .unwrap();
+    c.confirm_genesis_action(
+        &mut session,
+        credential(&cp),
+        ManagementAction::RemoveMember(c_id),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     assert_eq!(
         c.manage(&mut session, ManagementAction::RemoveMember(c_id))
             .await
@@ -452,8 +474,13 @@ async fn a_departed_creator_can_prepare_durable_rejoin_without_losing_recovery_m
     let saved_root = std::fs::read(cp.join("genesis.credential")).unwrap();
     assert!(c.begin_rejoin(invitation).await.is_err());
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
-        .unwrap();
+    c.confirm_genesis_action(
+        &mut session,
+        credential(&cp),
+        ManagementAction::RemoveMember(before.node_id),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     c.manage(&mut session, ManagementAction::RemoveMember(before.node_id))
         .await
         .unwrap();

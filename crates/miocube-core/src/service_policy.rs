@@ -167,12 +167,14 @@ impl Service {
     }
 }
 
-/// One effective rule, edited through either authorized entry point. A guest
-/// still needs its own live invitation; `guests` alone never grants access.
+/// One effective rule, edited through either authorized entry point.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceRule {
+    /// Retained in signed history and on the wire. Never grants access.
     pub members: bool,
+    /// Permits scoped invitations. A signed binding to the guest's device
+    /// is still required; this bit alone never grants access.
     pub guests: bool,
     #[serde(default)]
     pub allowed: BTreeSet<VerifyingKey>,
@@ -180,14 +182,14 @@ pub struct ServiceRule {
 }
 impl ServiceRule {
     pub fn allows_member(&self, peer: VerifyingKey) -> bool {
-        !self.denied.contains(&peer) && (self.members || self.allowed.contains(&peer))
+        self.allowed.contains(&peer) && !self.denied.contains(&peer)
     }
 }
 impl Default for ServiceRule {
     fn default() -> Self {
         Self {
-            members: true,
-            guests: true,
+            members: false,
+            guests: false,
             allowed: BTreeSet::new(),
             denied: BTreeSet::new(),
         }
@@ -303,6 +305,15 @@ pub struct ServiceAccess {
     pub auth: ManagementAuth,
     pub ledger: ServiceLedger,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ServiceDeniedReason {
+    #[error("local service is disabled")]
+    Disabled,
+    #[error("device is not authorized for this service")]
+    PeerNotAuthorized,
+}
+
 impl ServiceAccess {
     /// A member pair or a current guest grant can contact the service in either
     /// direction. Opening a local target still requires the provider's ACL.
@@ -320,6 +331,21 @@ impl ServiceAccess {
             self.ledger
                 .guest_access(peer, service, self.local, &self.auth, now())
         }
+    }
+    /// Check the provider's runtime switch separately from its signed ACL.
+    pub fn check_service_access(
+        &self,
+        service: Service,
+        peer: VerifyingKey,
+        enabled: bool,
+    ) -> Result<(), ServiceDeniedReason> {
+        if !enabled {
+            return Err(ServiceDeniedReason::Disabled);
+        }
+        if !self.permits_service(service, peer) {
+            return Err(ServiceDeniedReason::PeerNotAuthorized);
+        }
+        Ok(())
     }
     pub fn declaration_change(
         &self,
@@ -421,12 +447,7 @@ impl ServiceAccess {
             None => invitation.details()?,
         };
         let active = entry.is_some_and(|entry| {
-            let rule = self
-                .ledger
-                .rule(entry.status.provider, entry.status.service)
-                .rule;
             entry.status.guest == Some(self.local)
-                && !rule.denied.contains(&self.local)
                 && self.ledger.invitation_live(entry, &self.auth, current)
         });
         let stage = if active {
@@ -473,7 +494,6 @@ impl ServiceAccess {
             guest.service == Service::Files
                 && (self.local == guest.provider && peer == node
                     || self.local == node && peer == guest.provider)
-                && !self.ledger.rule(guest.provider, Service::Files).rule.denied.contains(&node)
                 && self.ledger.invitation_live(entry, &self.auth, now())
         })
     }
@@ -490,12 +510,6 @@ impl ServiceAccess {
                 // The deadline must come from this exact live scoped record,
                 // not another invitation which happens to authorize its peer.
                 if guest.service != service
-                    || self
-                        .ledger
-                        .rule(guest.provider, service)
-                        .rule
-                        .denied
-                        .contains(&id)
                     || !self.ledger.invitation_live(entry, &self.auth, current)
                 {
                     return None;
@@ -569,11 +583,15 @@ impl ServiceLedger {
         &self.records
     }
     pub fn rule(&self, provider: VerifyingKey, service: Service) -> RuleStatus {
-        let (revision, rule) = self
+        let (revision, mut rule) = self
             .rules
             .get(&(provider, service))
             .map(|(id, rule)| (Some(*id), rule.clone()))
             .unwrap_or_default();
+        // Report the effective policy without rewriting signed history.
+        // Editors which used this bit to decide whether to add a device
+        // must now always make the device grant explicit.
+        rule.members = false;
         RuleStatus {
             provider,
             service,
@@ -1006,8 +1024,14 @@ impl ServiceLedger {
         let entry = self.guests.get(&invitation).ok_or(PolicyError::Rejected)?;
         if entry.token_hash != Hash::digest(token)
             || !self.invitation_live(entry, auth, now)
-            || entry.status.guest.is_some_and(|id| id != guest)
-            || auth.nodes().iter().any(|(id, _)| *id == guest)
+            || match entry.status.guest {
+                Some(bound) => bound != guest,
+                None => {
+                    self.rule(entry.status.provider, entry.status.service).rule.denied.contains(&guest)
+                        || auth.nodes().iter().any(|(id, _)| *id == guest)
+                        || auth.known_removed(guest)
+                }
+            }
         {
             return Err(PolicyError::Rejected);
         }
@@ -1016,6 +1040,7 @@ impl ServiceLedger {
     fn invitation_live(&self, entry: &Guest, auth: &ManagementAuth, now: u64) -> bool {
         let s = &entry.status;
         let nodes = auth.nodes();
+        let rule = self.rule(s.provider, s.service).rule;
         // Losing the issuing role or membership invalidates its old invitations.
         let issuer_live = if s.issuer == s.provider {
             auth.membership_authorization_valid(entry.authority, s.issuer)
@@ -1026,7 +1051,13 @@ impl ServiceLedger {
             && now < s.expires
             && issuer_live
             && nodes.iter().any(|(id, _)| *id == s.provider)
-            && self.rule(s.provider, s.service).rule.guests
+            && rule.guests
+            && s.guest.is_none_or(|guest| {
+                // Removing a member cannot bring an old guest grant back to life.
+                !rule.denied.contains(&guest)
+                    && !nodes.iter().any(|(id, _)| *id == guest)
+                    && !auth.known_removed(guest)
+            })
     }
     pub fn guest_access(
         &self,
@@ -1036,14 +1067,12 @@ impl ServiceLedger {
         auth: &ManagementAuth,
         now: u64,
     ) -> bool {
-        let rule = self.rule(provider, service).rule;
-        !rule.denied.contains(&guest)
-            && self.guests.values().any(|entry| {
-                entry.status.provider == provider
-                    && entry.status.service == service
-                    && entry.status.guest == Some(guest)
-                    && self.invitation_live(entry, auth, now)
-            })
+        self.guests.values().any(|entry| {
+            entry.status.provider == provider
+                && entry.status.service == service
+                && entry.status.guest == Some(guest)
+                && self.invitation_live(entry, auth, now)
+        })
     }
     pub fn allows(
         &self,
@@ -1053,10 +1082,15 @@ impl ServiceLedger {
         auth: &ManagementAuth,
         now: u64,
     ) -> bool {
-        let rule = self.rule(provider, service).rule;
-        auth.nodes().iter().any(|(id, _)| *id == provider)
-            && (rule.allows_member(peer) && auth.nodes().iter().any(|(id, _)| *id == peer)
-                || self.guest_access(provider, service, peer, auth, now))
+        let nodes = auth.nodes();
+        if !nodes.iter().any(|(id, _)| *id == provider) {
+            return false;
+        }
+        if nodes.iter().any(|(id, _)| *id == peer) {
+            self.rule(provider, service).rule.allows_member(peer)
+        } else {
+            self.guest_access(provider, service, peer, auth, now)
+        }
     }
 }
 
@@ -1129,6 +1163,23 @@ mod tests {
         let created = now().saturating_sub(10);
         let expires = now().saturating_add(3600);
         let mut ledger = ServiceLedger::default();
+        let rule = ledger
+            .author(
+                anchor,
+                &auth,
+                &provider,
+                ServiceAction::SetRule {
+                    provider: provider.verifying_key(),
+                    service: Service::Files,
+                    previous: None,
+                    rule: ServiceRule {
+                        guests: true,
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        ledger = ledger.merge(anchor, &auth, &[rule]).unwrap();
 
         let token_a = [1u8; 32];
         let token_b = [2u8; 32];

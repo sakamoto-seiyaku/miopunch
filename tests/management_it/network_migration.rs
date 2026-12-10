@@ -41,7 +41,9 @@ async fn clearing_an_alias_while_migration_is_pending_survives_the_switch() {
     .await
     .unwrap();
     for node in [&mover, &destination] {
-        node.export_recovery_card(None).await.unwrap();
+        node.export_recovery_card(Some("test-passphrase"))
+            .await
+            .unwrap();
         node.acknowledge_recovery_saved().await.unwrap();
     }
 
@@ -123,11 +125,17 @@ async fn rejected_client_migration_releases_retry_and_replacement_after_reopen()
         ("destination.card", &destination),
         ("other.card", &other),
     ] {
-        node.export_recovery_card_to(dir.path().join(name), None)
+        node.export_recovery_card_to(dir.path().join(name), Some("test-passphrase"))
             .await
             .unwrap();
         node.acknowledge_recovery_saved().await.unwrap();
     }
+    let card = miopunch_native_probe::recovery_card::RecoveryCard::import_encrypted(
+        &std::fs::read_to_string(dir.path().join("source.card")).unwrap(),
+        "test-passphrase",
+    )
+    .unwrap();
+    assert_eq!(card.anchor(), mover.status().await.node.anchor);
     let invitation = destination.invitation().await.unwrap();
     let other_invitation = other.invitation().await.unwrap();
     let mut previous = None;
@@ -251,7 +259,10 @@ async fn rejected_client_migration_releases_retry_and_replacement_after_reopen()
         .await
         .unwrap();
     let backup = dir.path().join("replacement.json");
-    mover.prepare_node_replacement(&backup).await.unwrap();
+    mover
+        .prepare_node_replacement(&backup, "test-passphrase")
+        .await
+        .unwrap();
     assert!(backup.is_file());
     destination.close().await.unwrap();
     other.close().await.unwrap();
@@ -331,9 +342,6 @@ async fn source_works_until_saved_target_member_data_then_switch_and_exit() {
     let old_client = old_client.unwrap();
     let old_server = old_server.unwrap();
     let mut session = migration.begin_source_management_session();
-    migration
-        .elevate_source(&mut session, credential(&p), Duration::from_secs(60))
-        .unwrap();
     migration.switch(&mut session).await.unwrap();
     assert_eq!(migration.phase(), MigrationPhase::Switched);
     tokio::time::timeout(Duration::from_secs(3), old_client.closed())
@@ -346,6 +354,9 @@ async fn source_works_until_saved_target_member_data_then_switch_and_exit() {
     source_endpoint.close().await;
     peer_endpoint.close().await;
     assert_eq!(migration.active().status().anchor, target.status().anchor);
+    migration
+        .confirm_source_exit(&mut session, credential(&p), Duration::from_secs(60))
+        .unwrap();
     migration.finish_source_exit(&mut session).await.unwrap();
     assert_eq!(migration.phase(), MigrationPhase::SourceExited);
     assert_eq!(migration.active().status().node_id, old.node_id);
@@ -494,9 +505,6 @@ async fn signaling_only_target_cannot_switch_and_formal_exit_cannot_roll_back() 
     );
     assert!(r.is_err());
     let mut session = migration.begin_source_management_session();
-    migration
-        .elevate_source(&mut session, credential(&p), Duration::from_secs(60))
-        .unwrap();
     assert!(migration.switch(&mut session).await.is_err());
     assert_eq!(migration.active().status(), old);
     assert_eq!(migration.phase(), MigrationPhase::MaterialsSaved);
@@ -515,6 +523,9 @@ async fn signaling_only_target_cannot_switch_and_formal_exit_cannot_roll_back() 
     r.unwrap();
     s.unwrap();
     migration.switch(&mut session).await.unwrap();
+    migration
+        .confirm_source_exit(&mut session, credential(&p), Duration::from_secs(60))
+        .unwrap();
     migration.finish_source_exit(&mut session).await.unwrap();
     migration.close().await;
     // Roll back only progress, retaining the signed durable departure. Never
@@ -529,8 +540,9 @@ async fn signaling_only_target_cannot_switch_and_formal_exit_cannot_roll_back() 
 
 #[tokio::test]
 async fn same_key_histories_and_permissions_remain_independent() {
-    use miopunch_native_probe::daily_management::ManagementAction;
+    use miopunch_native_probe::daily_management::{ManagementAction, ManagementError};
     use miopunch_native_probe::management_auth::ManagementExtension;
+    use miopunch_native_probe::network_migration::MigrationError;
     use p2panda_auth::Access;
     use p2panda_core::{Header, SigningKey};
     let dir = tempfile::tempdir().unwrap();
@@ -576,7 +588,12 @@ async fn same_key_histories_and_permissions_remain_independent() {
     // Explicit destination genesis action, independent of the source role.
     let mut ts = target.begin_management_session();
     target
-        .elevate_genesis(&mut ts, credential(&tp), Duration::from_secs(60))
+        .confirm_genesis_action(
+            &mut ts,
+            credential(&tp),
+            ManagementAction::AppointAdministrator(id),
+            Duration::from_secs(60),
+        )
         .unwrap();
     target
         .manage(&mut ts, ManagementAction::AppointAdministrator(id))
@@ -591,14 +608,42 @@ async fn same_key_histories_and_permissions_remain_independent() {
     r.unwrap();
     s.unwrap();
     let mut ss = m.begin_source_management_session();
-    assert!(
-        m.switch(&mut ss).await.is_err(),
-        "old admin cannot bypass elevation"
-    );
-    m.elevate_source(&mut ss, credential(&p), Duration::from_secs(60))
-        .unwrap();
     m.switch(&mut ss).await.unwrap();
+    assert_eq!(m.phase(), MigrationPhase::Switched);
+    assert_eq!(m.active().status().anchor, target.status().anchor);
+    assert!(
+        matches!(
+            m.finish_source_exit(&mut ss).await,
+            Err(MigrationError::Management(
+                ManagementError::ElevationRequired
+            ))
+        ),
+        "switching the destination does not authorize an old administrator's departure"
+    );
+    assert_eq!(m.phase(), MigrationPhase::Switched);
+    assert!(m.source_status().members.contains(&(id, Access::manage())));
+    assert!(
+        matches!(
+            m.confirm_source_exit(&mut ss, credential(&tp), Duration::from_secs(60)),
+            Err(MigrationError::Management(
+                ManagementError::InvalidCredential
+            ))
+        ),
+        "destination genesis cannot authorize source departure"
+    );
+    m.confirm_source_exit(&mut ss, credential(&p), Duration::from_secs(60))
+        .unwrap();
     m.finish_source_exit(&mut ss).await.unwrap();
+    assert_eq!(m.phase(), MigrationPhase::SourceExited);
+    assert!(
+        !m.source_status()
+            .members
+            .iter()
+            .any(|(member, _)| *member == id)
+    );
+    let source_count = m.source_status().applied_count;
+    m.finish_source_exit(&mut ss).await.unwrap();
+    assert_eq!(m.source_status().applied_count, source_count);
     let mut session = m.active().begin_management_session();
     let target_record = m
         .active_mut()
@@ -723,11 +768,17 @@ async fn migration_crash_worker() {
         m.validate_target(addr).await.unwrap();
     } else {
         let mut session = m.begin_source_management_session();
-        m.elevate_source(&mut session, credential(&path), Duration::from_secs(60))
-            .unwrap();
         if mode == "switch" {
             m.switch(&mut session).await.unwrap();
         } else {
+            let source = m.source_status();
+            if source
+                .members
+                .contains(&(source.node_id, p2panda_auth::Access::manage()))
+            {
+                m.confirm_source_exit(&mut session, credential(&path), Duration::from_secs(60))
+                    .unwrap();
+            }
             m.finish_source_exit(&mut session).await.unwrap();
         }
     }
@@ -959,11 +1010,24 @@ async fn offline_device_confirms_itself_with_fresh_invitation_and_ordinary_exit(
 
 #[tokio::test]
 async fn explicit_cancel_leaves_target_without_changing_source() {
+    cancel_prepared_migration(false).await;
+}
+
+#[tokio::test]
+async fn cancelling_after_target_promotion_requires_target_genesis_only_once() {
+    cancel_prepared_migration(true).await;
+}
+
+async fn cancel_prepared_migration(promoted: bool) {
+    use miopunch_native_probe::daily_management::{ManagementAction, ManagementError};
+    use miopunch_native_probe::network_migration::MigrationError;
+
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("source");
     let source = create_local_node(&p).await;
     let original = source.status();
-    let mut target = create_local_node(dir.path().join("target")).await;
+    let tp = dir.path().join("target");
+    let mut target = create_local_node(&tp).await;
     let code = target.issue_precode(expiry(), Some(1)).await.unwrap();
     let te = server(&target).await;
     let mut m = NetworkMigration::prepare(source, code.invitation())
@@ -987,7 +1051,51 @@ async fn explicit_cancel_leaves_target_without_changing_source() {
     });
     r.unwrap();
     s.unwrap();
-    m.cancel_preparation(None).await.unwrap();
+    if promoted {
+        let appoint = ManagementAction::AppointAdministrator(original.node_id);
+        let mut session = target.begin_management_session();
+        target
+            .confirm_genesis_action(
+                &mut session,
+                credential(&tp),
+                appoint,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        target.manage(&mut session, appoint).await.unwrap();
+        let (r, s) = tokio::join!(m.validate_target(address(&te)), async {
+            let c = te.accept().await.unwrap().await.unwrap();
+            let result = target.serve_replica(&c).await;
+            c.closed().await;
+            result
+        });
+        r.unwrap();
+        s.unwrap();
+
+        let before = m.target_status();
+        assert!(
+            before
+                .members
+                .contains(&(original.node_id, p2panda_auth::Access::manage()))
+        );
+        assert!(matches!(
+            m.cancel_preparation(None).await,
+            Err(MigrationError::Management(
+                ManagementError::ElevationRequired
+            ))
+        ));
+        assert!(matches!(
+            m.cancel_preparation(Some(credential(&p))).await,
+            Err(MigrationError::Management(
+                ManagementError::InvalidCredential
+            ))
+        ));
+        assert_eq!(m.phase(), MigrationPhase::Validated);
+        assert_eq!(m.target_status(), before);
+        m.cancel_preparation(Some(credential(&tp))).await.unwrap();
+    } else {
+        m.cancel_preparation(None).await.unwrap();
+    }
     assert_eq!(m.phase(), MigrationPhase::Cancelled);
     assert_eq!(m.active().status(), original);
     for record in m.cancelled_target_history().await.unwrap() {

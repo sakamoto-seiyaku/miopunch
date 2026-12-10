@@ -9,11 +9,6 @@ use crate::{
     peer_label,
 };
 use miocube_types::clipboard::{ClipboardStatus, Format};
-#[cfg(feature = "host-runtime")]
-use miopunch_native_probe::{
-    native_client::{ClientError, NativeClient},
-    service_policy::{RuleStatus, Service},
-};
 use nsh_core::prelude::*;
 
 #[derive(Clone, PartialEq)]
@@ -21,20 +16,6 @@ pub struct Panel {
     status: ClipboardStatus,
     peers: Vec<(String, bool)>,
     last_error: Option<DiagnosticError>,
-}
-
-#[cfg(feature = "host-runtime")]
-async fn policy(client: &NativeClient) -> Result<RuleStatus, ClientError> {
-    let status = client.service_status().await?;
-    let service = status["services"]
-        .as_array()
-        .and_then(|services| {
-            services
-                .iter()
-                .find(|entry| entry["service"] == "clipboard")
-        })
-        .ok_or("找不到本机的剪贴板权限")?;
-    Ok(serde_json::from_value(service["policy"].clone())?)
 }
 
 fn format_label(format: Format) -> &'static str {
@@ -168,55 +149,13 @@ impl Panel {
     }
 
     #[cfg(feature = "host-runtime")]
-    pub async fn read(
-        client: &NativeClient,
-        devices: &[crate::node::Device],
-    ) -> Result<Self, ClientError> {
-        let status: ClipboardStatus = serde_json::from_value(client.clipboard_status().await?)?;
-        let mut peers = Vec::new();
-        if status.capability.read && status.capability.write {
-            let policy = policy(client).await?;
-            for device in devices.iter().filter(|device| !device.own) {
-                let key = device.id.parse()?;
-                peers.push((device.id.clone(), policy.rule.allows_member(key)));
-            }
-        }
-        let last_error = diagnostics::sync_error(None, status.last_error.clone());
-        Ok(Self {
-            status,
-            peers,
+    pub(crate) fn from_snapshot(snapshot: crate::node::backend::ClipboardSnapshot) -> Self {
+        let last_error = diagnostics::sync_error(None, snapshot.status.last_error.clone());
+        Self {
+            status: snapshot.status,
+            peers: snapshot.peers,
             last_error,
-        })
-    }
-
-    #[cfg(feature = "host-runtime")]
-    pub(crate) fn from_service_snapshot(
-        snapshot: &miocube_types::host_ipc::ServiceClipboardSnapshot,
-        devices: &[crate::node::Device],
-    ) -> Result<Self, ClientError> {
-        let status: ClipboardStatus = serde_json::from_value(snapshot.clipboard_status.clone())?;
-        let mut peers = Vec::new();
-        if status.capability.read && status.capability.write {
-            let service = snapshot.service_status["services"]
-                .as_array()
-                .and_then(|services| {
-                    services
-                        .iter()
-                        .find(|entry| entry["service"] == "clipboard")
-                })
-                .ok_or("找不到本机的剪贴板权限")?;
-            let policy: RuleStatus = serde_json::from_value(service["policy"].clone())?;
-            for device in devices.iter().filter(|device| !device.own) {
-                let key = device.id.parse()?;
-                peers.push((device.id.clone(), policy.rule.allows_member(key)));
-            }
         }
-        let last_error = diagnostics::sync_error(None, status.last_error.clone());
-        Ok(Self {
-            status,
-            peers,
-            last_error,
-        })
     }
 }
 
@@ -412,31 +351,4 @@ pub(crate) fn panel(ui: Ui) -> AnyElement {
             },
         ))
         .into_element()
-}
-
-#[cfg(feature = "host-runtime")]
-pub async fn set_access(
-    client: &NativeClient,
-    peer: &str,
-    allowed: bool,
-) -> Result<(), ClientError> {
-    let mut policy = policy(client).await?;
-    let peer = peer.parse()?;
-    if allowed {
-        policy.rule.denied.remove(&peer);
-        if !policy.rule.members {
-            policy.rule.allowed.insert(peer);
-        }
-    } else {
-        policy.rule.denied.insert(peer);
-    }
-    client
-        .set_service_rule(
-            policy.provider,
-            Service::Clipboard,
-            policy.revision,
-            policy.rule,
-        )
-        .await?;
-    Ok(())
 }

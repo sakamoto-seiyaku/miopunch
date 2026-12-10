@@ -1,6 +1,7 @@
 //! Shared trusted host operations; lifecycle ownership stays with the caller.
 use crate::{
     admission_rotation::RotationProgress,
+    forwarding::{Protocol, ServeRule, ServeWhitelist},
     manual_admission::AdmissionRequest,
     native_client::{
         ClientError, ClientInvitation, ClientStateSnapshot, ClientStatus, NativeClient,
@@ -9,7 +10,11 @@ use crate::{
 use miocube_types::{DigestId, EndpointAddress, NodeId, VerifyingKeyId};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs::OpenOptions, io::Write};
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Read, Write},
+};
+use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
 pub struct Request {
@@ -149,6 +154,8 @@ pub enum Command {
     ForwardEnable {
         protocol: crate::forwarding::Protocol,
         targets: Vec<std::net::SocketAddr>,
+        #[serde(default)]
+        allowed_peers: Vec<VerifyingKeyId>,
     },
     ForwardDisable {
         protocol: crate::forwarding::Protocol,
@@ -171,6 +178,7 @@ pub enum Command {
     ClipboardStatus,
     ReplacementPrepare {
         path: String,
+        password_path: String,
     },
     ReplacementStatus,
     ReplacementComplete {
@@ -468,7 +476,95 @@ fn rotation_progress_json(progress: RotationProgress) -> Value {
     progress.public_json()
 }
 
-fn read_optional_recovery_card(
+const MAX_PASSPHRASE_BYTES: usize = 4096;
+
+/// Read a passphrase from a local file, stripping only trailing CR/LF.
+pub fn read_password_file(path: &str) -> Result<Zeroizing<String>, ClientError> {
+    const FILE_LIMIT: usize = MAX_PASSPHRASE_BYTES + 2;
+    let not_regular =
+        || io::Error::new(io::ErrorKind::InvalidInput, "password file must be a regular file");
+    let too_large = || io::Error::new(io::ErrorKind::InvalidData, "password file is too large");
+    let is_regular = |metadata: &fs::Metadata| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return false;
+            }
+        }
+        metadata.is_file()
+    };
+
+    if !is_regular(&fs::symlink_metadata(path)?) {
+        return Err(not_regular().into());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // The path can change between the metadata check and open.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use rustix::fs::OFlags;
+        options.custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !is_regular(&metadata) {
+        return Err(not_regular().into());
+    }
+    if metadata.len() > FILE_LIMIT as u64 {
+        return Err(too_large().into());
+    }
+
+    // At most one extra byte is needed to detect growth after the size check.
+    let mut bytes = Zeroizing::new([0; FILE_LIMIT + 1]);
+    let mut length = 0;
+    while length < bytes.len() {
+        match file.read(&mut bytes[length..]) {
+            Ok(0) => break,
+            Ok(count) => length += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if length > FILE_LIMIT {
+        return Err(too_large().into());
+    }
+    let passphrase = std::str::from_utf8(&bytes[..length])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "password file must be UTF-8"))?
+        .trim_end_matches(['\r', '\n']);
+    if passphrase.len() > MAX_PASSPHRASE_BYTES {
+        return Err(too_large().into());
+    }
+    crate::encrypted_envelope::validate_passphrase(passphrase)?;
+    Ok(Zeroizing::new(passphrase.to_owned()))
+}
+
+/// Read and validate an encrypted file card without exposing its credential.
+pub fn read_recovery_card(
+    path: &str,
+    password_path: Option<&str>,
+) -> Result<crate::recovery_card::RecoveryCard, ClientError> {
+    let passphrase = read_password_file(password_path.ok_or("password file required")?)?;
+    let text = Zeroizing::new(std::fs::read_to_string(path)?);
+    Ok(crate::recovery_card::RecoveryCard::import(&text, Some(&passphrase))?)
+}
+
+async fn load_recovery_card(
+    path: String,
+    password_path: Option<String>,
+) -> Result<crate::recovery_card::RecoveryCard, ClientError> {
+    tokio::task::spawn_blocking(move || read_recovery_card(&path, password_path.as_deref())).await?
+}
+
+async fn read_optional_recovery_card(
     card_path: Option<String>,
     password_path: Option<String>,
 ) -> Result<Option<crate::recovery_card::RecoveryCard>, ClientError> {
@@ -478,11 +574,48 @@ fn read_optional_recovery_card(
         }
         return Ok(None);
     };
-    let password = password_path.map(std::fs::read_to_string).transpose()?;
-    Ok(Some(crate::recovery_card::RecoveryCard::import(
-        &std::fs::read_to_string(path)?,
-        password.as_deref(),
-    )?))
+    Ok(Some(load_recovery_card(path, password_path).await?))
+}
+
+async fn enable_forwarding(
+    client: &NativeClient,
+    protocol: Protocol,
+    targets: Vec<std::net::SocketAddr>,
+    allowed_peers: Vec<VerifyingKeyId>,
+) -> Result<Value, ClientError> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    if targets.is_empty() || targets.len() > 32 {
+        return Err("invalid forwarding targets".into());
+    }
+    let peers = allowed_peers
+        .into_iter()
+        .map(crate::protocol_types::verifying_key)
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let current = client.serve_whitelist();
+    let serve_protocol = protocol.into();
+    let (active, mut rules): (Vec<_>, Vec<_>) = current
+        .rules()
+        .iter()
+        .cloned()
+        .partition(|rule| rule.protocol == serve_protocol);
+    let mut active: BTreeMap<_, _> = active.into_iter().map(|rule| (rule.target, rule)).collect();
+    for target in targets.into_iter().collect::<BTreeSet<_>>() {
+        let mut rule = active.remove(&target).unwrap_or_else(|| {
+            ServeRule::new(
+                format!("{protocol:?}/{target}"),
+                target.to_string(),
+                target,
+                serve_protocol,
+            )
+        });
+        rule.enabled = true;
+        rule.allowed_peers.clone_from(&peers);
+        rules.push(rule);
+    }
+    client
+        .set_serve_whitelist(ServeWhitelist::try_from(rules)?)
+        .await
 }
 
 fn admission_request_json(request: &AdmissionRequest, name: Option<&str>) -> Value {
@@ -757,9 +890,11 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
                     .await?,
             )?)
         }
-        Command::ForwardEnable { protocol, targets } => {
-            client.enable_forwarding(protocol, targets).await
-        }
+        Command::ForwardEnable {
+            protocol,
+            targets,
+            allowed_peers,
+        } => enable_forwarding(client, protocol, targets, allowed_peers).await,
         Command::ForwardDisable { protocol } => client.disable_forwarding(protocol).await,
         Command::ForwardStart {
             address,
@@ -814,7 +949,7 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             card_path,
             password_path,
         } => {
-            let card = read_optional_recovery_card(card_path, password_path)?;
+            let card = read_optional_recovery_card(card_path, password_path).await?;
             Ok(rotation_progress_json(
                 client.begin_admission_rotation(card.as_ref()).await?,
             ))
@@ -826,7 +961,7 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
         } => {
             let mut id = [0; 16];
             hex::decode_to_slice(rotation, &mut id)?;
-            let card = read_optional_recovery_card(card_path, password_path)?;
+            let card = read_optional_recovery_card(card_path, password_path).await?;
             Ok(rotation_progress_json(
                 client.confirm_admission_rotation(id, card.as_ref()).await?,
             ))
@@ -873,7 +1008,7 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             card_path,
             password_path,
         } => {
-            if let Some(card) = read_optional_recovery_card(card_path, password_path)? {
+            if let Some(card) = read_optional_recovery_card(card_path, password_path).await? {
                 client
                     .confirm_device_operation_offline(digest(operation), &card)
                     .await
@@ -898,9 +1033,11 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             path,
             password_path,
         } => {
-            let password = password_path.map(std::fs::read_to_string).transpose()?;
+            let password_path = password_path.ok_or("password file required")?;
+            let password =
+                tokio::task::spawn_blocking(move || read_password_file(&password_path)).await??;
             client
-                .export_recovery_card_to(&path, password.as_deref())
+                .export_recovery_card_to(&path, Some(&password))
                 .await?;
             Ok(json!({"saved":true}))
         }
@@ -912,11 +1049,7 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             path,
             password_path,
         } => {
-            let password = password_path.map(std::fs::read_to_string).transpose()?;
-            let card = crate::recovery_card::RecoveryCard::import(
-                &std::fs::read_to_string(path)?,
-                password.as_deref(),
-            )?;
+            let card = load_recovery_card(path, password_path).await?;
             Ok(
                 json!({"network":card.anchor().root.to_string(),"genesis":card.anchor().genesis.to_string()}),
             )
@@ -935,7 +1068,7 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             card_path,
             password_path,
         } => {
-            let card = read_optional_recovery_card(card_path, password_path)?;
+            let card = read_optional_recovery_card(card_path, password_path).await?;
             Ok(client
                 .confirm_migration_source_exit(card.as_ref())
                 .await?
@@ -1187,5 +1320,59 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             Ok(json!({"armed":true}))
         }
         Command::Stop => Err("stop must be completed by the node owner".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_file_rejects_oversize_even_with_trailing_newlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("password");
+        let mut bytes = vec![b'x'; MAX_PASSPHRASE_BYTES];
+        bytes.extend_from_slice(b"\r\n");
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            read_password_file(path.to_str().unwrap()).unwrap().len(),
+            MAX_PASSPHRASE_BYTES
+        );
+        bytes.push(b'\n');
+        fs::write(&path, &bytes).unwrap();
+        let error = read_password_file(path.to_str().unwrap()).unwrap_err();
+        assert_eq!(error.to_string(), "password file is too large");
+
+        bytes.fill(b'x');
+        fs::write(&path, &bytes[..MAX_PASSPHRASE_BYTES + 1]).unwrap();
+        let error = read_password_file(path.to_str().unwrap()).unwrap_err();
+        assert_eq!(error.to_string(), "password file is too large");
+    }
+
+    #[test]
+    fn password_file_rejects_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = read_password_file(dir.path().to_str().unwrap()).unwrap_err();
+        assert_eq!(error.to_string(), "password file must be a regular file");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn password_file_rejects_fifo_without_waiting_for_a_writer() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("password");
+        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
+        let (send, receive) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = send.send(read_password_file(fifo.to_str().unwrap()));
+        });
+        let error = receive
+            .recv_timeout(Duration::from_secs(2))
+            .expect("password reader waited for a FIFO writer")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "password file must be a regular file");
     }
 }

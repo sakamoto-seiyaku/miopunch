@@ -17,6 +17,7 @@ mod native_service_tcp_nat;
 #[allow(dead_code)]
 mod relay_contact_broker;
 
+use crate::common::{grant_member_forward, grant_member_service};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
@@ -87,7 +88,7 @@ impl Pair {
         .await
         .unwrap();
         provider
-            .export_recovery_card_to(root.path().join("card"), None)
+            .export_recovery_card_to(root.path().join("card"), Some("test-passphrase"))
             .await
             .unwrap();
         provider.acknowledge_recovery_saved().await.unwrap();
@@ -210,6 +211,13 @@ async fn public_native_file_and_ping_share_the_admitted_member_connection() {
         target,
     } = pair;
     let inbox = root.path().join("inbox");
+    grant_member_service(
+        &provider,
+        Service::Files,
+        [consumer.status().await.node.node_id],
+    )
+    .await
+    .unwrap();
     provider.enable_files(&inbox).await.unwrap();
     consumer.sync_services(target.clone()).await.unwrap();
     let source = root.path().join("member-file.bin");
@@ -353,12 +361,11 @@ async fn ordinary_service_close_and_revocation_are_scoped_until_membership_ends(
     let udp_target = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let tcp_address = tcp_target.local_addr().unwrap();
     let udp_address = udp_target.local_addr().unwrap();
-    provider
-        .enable_forwarding(Protocol::Tcp, vec![tcp_address])
+    let peer = consumer.status().await.node.node_id;
+    grant_member_forward(provider, Protocol::Tcp, tcp_address, peer)
         .await
         .unwrap();
-    provider
-        .enable_forwarding(Protocol::Udp, vec![udp_address])
+    let udp_rule = grant_member_forward(provider, Protocol::Udp, udp_address, peer)
         .await
         .unwrap();
     consumer.sync_services(target.clone()).await.unwrap();
@@ -421,7 +428,7 @@ async fn ordinary_service_close_and_revocation_are_scoped_until_membership_ends(
         .set_service_rule(
             provider_id,
             Service::UdpForward,
-            None,
+            Some(udp_rule),
             ServiceRule {
                 members: false,
                 ..Default::default()
@@ -463,7 +470,6 @@ async fn ordinary_service_close_and_revocation_are_scoped_until_membership_ends(
         assert_eq!(current["stream"], before["stream"]);
     }
 
-    let peer = consumer.status().await.node.node_id;
     let proposal = provider
         .propose_device_operation(DeviceAction::RemoveMember, peer)
         .await
@@ -630,10 +636,14 @@ impl NativeStreamCut {
             )));
             let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let target_address = target.local_addr().unwrap();
-            provider
-                .enable_forwarding(Protocol::Tcp, vec![target_address])
-                .await
-                .unwrap();
+            grant_member_forward(
+                &provider,
+                Protocol::Tcp,
+                target_address,
+                consumer.status().await.node.node_id,
+            )
+            .await
+            .unwrap();
             let dial = iroh::EndpointAddr::new(server_data.id).with_addrs([route.clone()]);
             let listener = consumer
                 .start_forwarding(
@@ -1142,8 +1152,66 @@ async fn verify_first_forward_reply(
 ) {
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let target_address = target.local_addr().unwrap();
-    provider
-        .enable_forwarding(Protocol::Tcp, vec![target_address])
+    grant_member_forward(
+        provider,
+        Protocol::Tcp,
+        target_address,
+        consumer.status().await.node.node_id,
+    )
+    .await
+    .unwrap();
+    let (_reply, ()) =
+        timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                async {
+                    consumer
+                        .forward_exchange(
+                            contact.clone(),
+                            Protocol::Tcp,
+                            target_address,
+                            b"contact-only request",
+                            b"qualified data reply".len(),
+                        )
+                        .await
+                        .expect("restricted call must deliver the qualified native reply")
+                },
+                async {
+                    let (mut socket, _) = target.accept().await.unwrap();
+                    let mut request = [0; 20];
+                    socket.read_exact(&mut request).await.unwrap();
+                    assert_eq!(&request, b"contact-only request");
+                    for (side, endpoint, peer) in [
+                        ("consumer", consumer, provider),
+                        ("provider", provider, consumer),
+                    ] {
+                        let status = flow(endpoint, Protocol::Tcp);
+                        let transport = &status["transport"];
+                        assert_eq!(
+                            transport["peer"],
+                            peer.address().id.to_string(),
+                            "{side}: {status}"
+                        );
+                        assert!(transport["stream"].is_string(), "{side}: {status}");
+                        assert!(
+                            transport["initial_data_path"]["Ip"].is_string(),
+                            "{side}: {status}"
+                        );
+                        // The initial qualified path may already have handed off to a
+                        // different verified UDP path by the time the stream arrives.
+                        assert!(
+                            transport["paths"].as_array().unwrap().iter().any(
+                                |path| path["selected"] == true
+                                    && path["remote"]["Ip"].is_string()
+                                    && path["last_ack_age_ms"].is_number()
+                            ),
+                            "{side}: {status}"
+                        );
+                        eprintln!("MIO148 {side} {transport}");
+                    }
+                    socket.write_all(b"qualified data reply").await.unwrap();
+                },
+            )
+        })
         .await
         .unwrap();
     let (reply, ()) = timeout(Duration::from_secs(20), async {
@@ -1211,10 +1279,14 @@ async fn verify_no_forward_release(
 ) {
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = target.local_addr().unwrap();
-    provider
-        .enable_forwarding(Protocol::Tcp, vec![address])
-        .await
-        .unwrap();
+    grant_member_forward(
+        provider,
+        Protocol::Tcp,
+        address,
+        consumer.status().await.node.node_id,
+    )
+    .await
+    .unwrap();
     let started = Instant::now();
     let error = timeout(
         Duration::from_secs(20),
@@ -1284,6 +1356,13 @@ async fn small_reply_meets_its_original_deadline_during_large_relay_stream_progr
     )
     .await;
     let pair = Pair::admit(url).await;
+    grant_member_service(
+        &pair.provider,
+        Service::Files,
+        [pair.consumer.status().await.node.node_id],
+    )
+    .await
+    .unwrap();
     pair.provider
         .enable_files(pair.root.path().join("inbox"))
         .await

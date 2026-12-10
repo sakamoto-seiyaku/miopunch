@@ -1,6 +1,6 @@
 //! Actual Native hosts and an ordinary member carrying a signed correction.
 //! No private node key, process interposition, alternate data plane or SDK hook.
-use crate::common::{local_direct_resource_config, spawn_local_relay_config};
+use crate::common::{grant_member_service, local_direct_resource_config, spawn_local_relay_config};
 use miopunch_native_probe::{
     admission_gate::ProtocolScope,
     data_stream::DataStream,
@@ -11,7 +11,7 @@ use miopunch_native_probe::{
     native_network::NativeNetwork,
     recovery_card::RecoveryCard,
     resources::{ResourceConfig, ResourceEndpoint, ResourceUse},
-    service_policy::{POLICY_ALPN, now},
+    service_policy::{POLICY_ALPN, Service, ServiceRule, now},
     service_protocol::{ManagementRecords, ServiceBundle},
 };
 use p2panda_auth::{
@@ -206,24 +206,49 @@ async fn native_case(hosts: &mut Hosts, directory: &Path, obsolete_policy: bool)
             .await?,
     );
     let receiver = hosts.receiver.as_ref().unwrap();
-    let card = RecoveryCard::import(&receiver.export_recovery_card(None).await?, None)?;
+    let card = RecoveryCard::import_encrypted(
+        &receiver
+            .export_recovery_card(Some("test-passphrase"))
+            .await?,
+        "test-passphrase",
+    )?;
     receiver.acknowledge_recovery_saved().await?;
     receiver.enable_files(&received).await?;
     let receiver_id = receiver.status().await.node.node_id;
     hosts.carrier = Some(joined(receiver, &carrier_path, resources.clone()).await?);
+    let carrier = hosts.carrier.as_ref().unwrap();
+    let carrier_id = carrier.status().await.node.node_id;
+    // Persist the carrier's grant on the common branch so it can still send
+    // after correction without importing any policy from the removed provider.
+    let receiver_rule = grant_member_service(receiver, Service::Files, [carrier_id]).await?;
+    carrier.sync_services(receiver.address()).await?;
     hosts.carrier.take().unwrap().close().await?;
     let common = records(&carrier_path, card.anchor()).await?;
     let demotion = correction(&card, &common, receiver_id)?;
     hosts.provider = Some(joined(receiver, &provider_path, resources).await?);
     let provider = hosts.provider.as_ref().unwrap();
+    let provider_id = provider.status().await.node.node_id;
+    receiver
+        .set_service_rule(
+            receiver_id,
+            Service::Files,
+            Some(receiver_rule),
+            ServiceRule {
+                allowed: [carrier_id, provider_id].into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    grant_member_service(provider, Service::Files, [receiver_id]).await?;
     provider
         .enable_files(directory.join("provider-received"))
         .await?;
     provider.sync_services(receiver.address()).await?;
-    let provider_id = provider.status().await.node.node_id;
     let small = directory.join("source-small.bin");
     fs::write(&small, b"actual save")?;
-    saved(provider, receiver, &small, &received).await?;
+    saved(provider, receiver, &small, &received)
+        .await
+        .map_err(|error| std::io::Error::other(format!("provider baseline save: {error}")))?;
     let incoming_services = if obsolete_policy {
         provider.disable_files().await?;
         serde_json::from_slice(&fs::read(provider_path.join("services.records"))?)?
@@ -308,7 +333,9 @@ async fn native_case(hosts: &mut Hosts, directory: &Path, obsolete_policy: bool)
     hosts.carrier_resources.take().unwrap().close().await;
     hosts.carrier_network.take().unwrap().close().await;
     hosts.carrier = Some(NativeClient::open(&carrier_path, Ipv4Addr::LOCALHOST).await?);
-    saved(hosts.carrier.as_ref().unwrap(), receiver, &small, &received).await?;
+    saved(hosts.carrier.as_ref().unwrap(), receiver, &small, &received)
+        .await
+        .map_err(|error| std::io::Error::other(format!("carrier post-correction save: {error}")))?;
     Ok(
         json!({"case":if obsolete_policy {"incoming_obsolete_policy"} else {"retained_declaration"},
         "actualBytesBeforeCorrection":progress.bytes,"actualBytesAtStop":stopped.bytes,"noReceipt":true,
@@ -368,7 +395,9 @@ async fn metadata_case(hosts: &mut Hosts, directory: &Path) -> Result<Value> {
         .await?,
     );
     let receiver = hosts.receiver.as_ref().unwrap();
-    receiver.export_recovery_card(None).await?;
+    receiver
+        .export_recovery_card(Some("test-passphrase"))
+        .await?;
     receiver.acknowledge_recovery_saved().await?;
     receiver.enable_files(&received).await?;
     hosts.carrier = Some(joined(receiver, &peer_path, resources.clone()).await?);
@@ -380,7 +409,25 @@ async fn metadata_case(hosts: &mut Hosts, directory: &Path) -> Result<Value> {
         .await?;
     hosts.provider = Some(joined(receiver, &requester_path, resources).await?);
     let requester = hosts.provider.as_ref().unwrap();
+    let carrier = hosts.carrier.as_ref().unwrap();
+    grant_member_service(
+        receiver,
+        Service::Files,
+        [
+            carrier.status().await.node.node_id,
+            requester.status().await.node.node_id,
+        ],
+    )
+    .await?;
+    grant_member_service(
+        carrier,
+        Service::Files,
+        [receiver.status().await.node.node_id],
+    )
+    .await?;
     requester.sync_services(receiver.address()).await?;
+    carrier.sync_services(receiver.address()).await?;
+    receiver.sync_services(carrier.address()).await?;
     let source = directory.join("source-small.bin");
     fs::write(&source, b"actual save")?;
     let original_id = hosts
@@ -572,11 +619,13 @@ async fn external_correction_carrier() {
     let path = std::env::var_os("MIOPUNCH_CORRECTION_CONFIG").expect("private owned config path");
     let config: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let node_path = PathBuf::from(config["carrierNode"].as_str().unwrap());
-    let card = RecoveryCard::import(
-        &fs::read_to_string(config["recoveryCard"].as_str().unwrap()).unwrap(),
-        None,
-    )
-    .unwrap();
+    let card_path = config["recoveryCard"].as_str().unwrap();
+    let password_path = config["recoveryCardPasswordPath"]
+        .as_str()
+        .expect("recovery card password file");
+    let card =
+        miopunch_native_probe::client_commands::read_recovery_card(card_path, Some(password_path))
+            .unwrap();
     let common = records(&node_path, card.anchor()).await.unwrap();
     let administrator = config["administrator"].as_str().unwrap().parse().unwrap();
     let demotion = correction(&card, &common, administrator).unwrap();
@@ -711,7 +760,10 @@ async fn member_sync_delivers_history_larger_than_one_encoded_page() {
         NativeClient::create_with_resources(&provider_path, Ipv4Addr::LOCALHOST, config.clone())
             .await
             .unwrap();
-    let card = provider.export_recovery_card(None).await.unwrap();
+    let card = provider
+        .export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     provider.acknowledge_recovery_saved().await.unwrap();
     let invitation = provider.issue_precode(now() + 300, Some(1)).await.unwrap();
     let consumer_path = root.path().join("consumer");
@@ -722,7 +774,7 @@ async fn member_sync_delivers_history_larger_than_one_encoded_page() {
     consumer.request_admission(&invitation).await.unwrap();
     provider.close().await.unwrap();
 
-    let card = RecoveryCard::import(&card, None).unwrap();
+    let card = RecoveryCard::import_encrypted(&card, "test-passphrase").unwrap();
     let body = vec![255; 2_200_000];
     let expected = append_member_history(&provider_path, &card, &body, 31..33).await;
     let provider = NativeClient::open(&provider_path, Ipv4Addr::LOCALHOST)
@@ -790,7 +842,7 @@ async fn append_member_history(
 
 #[tokio::test]
 async fn paged_guest_redeems_once_and_uses_its_service_after_reopen() -> Result<()> {
-    use miopunch_native_probe::{service_policy::Service, web::WebRequest};
+    use miopunch_native_probe::web::WebRequest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let root = tempfile::tempdir()?;
@@ -798,7 +850,10 @@ async fn paged_guest_redeems_once_and_uses_its_service_after_reopen() -> Result<
     let path = root.path().join("issuer");
     let issuer =
         NativeClient::create_with_resources(&path, Ipv4Addr::LOCALHOST, config.clone()).await?;
-    let card = RecoveryCard::import(&issuer.export_recovery_card(None).await?, None)?;
+    let card = RecoveryCard::import_encrypted(
+        &issuer.export_recovery_card(Some("test-passphrase")).await?,
+        "test-passphrase",
+    )?;
     issuer.acknowledge_recovery_saved().await?;
     issuer.close().await?;
     let body = vec![0; 6 * 1024 * 1024];
@@ -808,6 +863,17 @@ async fn paged_guest_redeems_once_and_uses_its_service_after_reopen() -> Result<
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let url = format!("http://{}", listener.local_addr()?);
     issuer.enable_web(vec![url.clone()], vec![]).await?;
+    issuer
+        .set_service_rule(
+            issuer.status().await.node.node_id,
+            Service::Web,
+            None,
+            ServiceRule {
+                guests: true,
+                ..Default::default()
+            },
+        )
+        .await?;
     let invite = issuer
         .issue_service_guest(issuer.address(), Service::Web, now() + 300)
         .await?;

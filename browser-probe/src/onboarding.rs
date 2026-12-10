@@ -87,28 +87,61 @@ impl SavedNode {
     }
 }
 
+// A missing password never selects the paper format. Only an explicit UI
+// confirmation for a paper-card operation can do so.
+pub(super) fn import_recovery_card(
+    text: &str,
+    passphrase: Option<&str>,
+    paper_confirmed: Option<bool>,
+) -> Result<crate::recovery_card::RecoveryCard, JsValue> {
+    use crate::recovery_card::{PlaintextPaperConfirmation, RecoveryCard};
+
+    if paper_confirmed == Some(true) {
+        if passphrase.is_some() {
+            return Err(error("choose either an encrypted card or a confirmed paper card"));
+        }
+        RecoveryCard::import_paper(text, PlaintextPaperConfirmation::Confirmed).map_err(error)
+    } else {
+        RecoveryCard::import_encrypted(text, passphrase.unwrap_or_default()).map_err(error)
+    }
+}
+
+impl BrowserNetwork {
+    async fn save_recovery_card_export(
+        &self,
+        export: impl FnOnce(crate::recovery_card::RecoveryCard) -> Result<String, JsValue>,
+    ) -> Result<String, JsValue> {
+        self.gate
+            .update_saved(|saved| {
+                let seed = saved.creator_seed.ok_or_else(|| error("no genesis credential"))?;
+                let card = crate::recovery_card::RecoveryCard::new(
+                    seed,
+                    saved.invitation()?.anchor.genesis,
+                );
+                let text = export(card)?;
+                saved.recovery_exported = true;
+                Ok(text)
+            })
+            .await
+    }
+}
+
 impl Configuration {
     pub(super) fn import_contact(&mut self, invitation: &ClientInvitation) -> Result<(), JsValue> {
         let contact = invitation.bootstrap();
         contact.validate().map_err(error)?;
-        if !self.relay_replacement {
-            for relay in contact
-                .relays
-                .iter()
-                .cloned()
-                .chain(invitation.address().relay_urls().map(ToString::to_string))
-            {
-                origin(&relay)?;
-                if !self.relays.contains(&relay) {
-                    self.relays.push(relay);
+        if !self.relay_replacement && self.resource_permissions.replacement.is_none() {
+            // The complete invitation's typed descriptor can extend defaults;
+            // relay addresses in the endpoint candidate list are only hints.
+            for relay in &contact.relays {
+                origin(relay)?;
+                if !self.relays.contains(relay) {
+                    self.relays.push(relay.clone());
                 }
             }
         }
         if !self.mqtt_replacement {
             for facility in &contact.mqtt {
-                if facility.check_allowed(&self.disabled).is_err() {
-                    continue;
-                }
                 if let Some(old) = self
                     .mqtt
                     .iter()
@@ -124,9 +157,6 @@ impl Configuration {
         }
         if !self.irc_replacement {
             for facility in &contact.irc {
-                if facility.check_allowed(&self.disabled).is_err() {
-                    continue;
-                }
                 if let Some(old) = self
                     .irc
                     .iter()
@@ -153,7 +183,7 @@ impl Configuration {
                 .mqtt
                 .iter()
                 .find(|f| {
-                    f.check_allowed(&self.disabled).is_ok()
+                    self.allows_mqtt(f)
                         && f.service_tag().is_ok_and(|tag| {
                             crate::mqtt_datagram::route_from_addr(address, Some(tag)).is_ok()
                         })
@@ -163,7 +193,7 @@ impl Configuration {
                     self.irc
                         .iter()
                         .find(|entry| {
-                            entry.facility.check_allowed(&self.disabled).is_ok()
+                            self.allows_irc(&entry.facility)
                                 && entry.facility.service_tag().is_ok_and(|tag| {
                                     crate::irc_datagram::route_from_addr(address, tag).is_ok()
                                 })
@@ -228,39 +258,39 @@ impl BrowserNetwork {
         Self::start_onboarding(configuration, None, Startup::Pairing).await
     }
 
-    /// Secret-bearing return for an explicit private save/print operation.
-    /// Export alone does not confirm the user saved the recovery card.
+    /// Encrypted export does not confirm the user saved the recovery card.
     pub async fn export_recovery_card(
         &mut self,
-        password: Option<String>,
+        passphrase: String,
     ) -> Result<String, JsValue> {
-        self.gate
-            .update_saved(|saved| {
-                let seed = saved
-                    .creator_seed
-                    .ok_or_else(|| error("no genesis credential"))?;
-                let card = crate::recovery_card::RecoveryCard::new(
-                    seed,
-                    saved.invitation()?.anchor.genesis,
-                );
-                let text = card.export(password.as_deref()).map_err(error)?;
-                saved.recovery_exported = true;
-                Ok(text)
-            })
+        self.save_recovery_card_export(|card| card.export_encrypted(&passphrase).map_err(error))
             .await
+    }
+
+    /// The caller must explicitly confirm that the plaintext is for a paper card.
+    pub async fn export_paper_recovery_card(
+        &mut self,
+        paper_confirmed: bool,
+    ) -> Result<String, JsValue> {
+        if !paper_confirmed {
+            return Err(error("paper card export requires explicit confirmation"));
+        }
+        self.save_recovery_card_export(|card| {
+            Ok(card.export_paper(crate::recovery_card::PlaintextPaperConfirmation::Confirmed).to_string())
+        })
+        .await
     }
 
     pub fn inspect_recovery_card(
         text: String,
-        password: Option<String>,
+        passphrase: Option<String>,
+        paper_confirmed: Option<bool>,
     ) -> Result<String, JsValue> {
-        let anchor = crate::recovery_card::RecoveryCard::import(&text, password.as_deref())
-            .map_err(error)?
-            .anchor();
+        let anchor = import_recovery_card(&text, passphrase.as_deref(), paper_confirmed)?.anchor();
         Ok(serde_json::json!({"network":anchor.root.to_string(),"genesis":anchor.genesis.to_string()}).to_string())
     }
 
-    /// Explicit user acknowledgment; no forced password or read-back step.
+    /// Explicit user acknowledgment that the exported card was saved.
     pub async fn acknowledge_recovery_saved(&mut self) -> Result<(), JsValue> {
         self.gate
             .update_saved(|saved| {
@@ -547,7 +577,7 @@ impl BrowserNetwork {
             .filter(|facility| {
                 resources
                     .as_ref()
-                    .is_some_and(|resources| resources.mqtt.contains(facility))
+                    .is_some_and(|resources| resources.mqtt.contains(facility) && resources.allows_mqtt(facility))
             })
             .collect();
         let irc: Vec<_> = self
@@ -556,7 +586,7 @@ impl BrowserNetwork {
             .map(|(entry, _)| &entry.facility)
             .filter(|facility| {
                 resources.as_ref().is_some_and(|resources| {
-                    resources
+                    resources.allows_irc(facility) && resources
                         .irc
                         .iter()
                         .any(|entry| &entry.facility == *facility)

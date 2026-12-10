@@ -1,5 +1,5 @@
 //! Real public forwarding futures, OS sockets and cancellation/drop ownership.
-use crate::common::spawn_local_relay_config;
+use crate::common::{grant_member_forward, spawn_local_relay_config};
 use miopunch_native_probe::{
     forwarding::Protocol,
     manual_admission::AdmissionStage,
@@ -40,14 +40,58 @@ async fn configured_guest_resources_preserve_local_allow_list_after_reopen() {
     let mut guest = None;
     let mut reopened = None;
     let result = async {
-        provider.export_recovery_card_to(root.join("card"), None).await?;
+        provider.export_recovery_card_to(root.join("card"), Some("test-passphrase")).await?;
         provider.acknowledge_recovery_saved().await?;
-        provider.enable_forwarding(Protocol::Tcp, vec![target.local_addr()?]).await?;
-        let invitation = provider.issue_service_guest(provider.address(), Service::TcpForward, service_policy::now() + 180).await?;
+        let target_address = target.local_addr()?;
+        provider.enable_forwarding(Protocol::Tcp, vec![target_address]).await?;
+        let expires = service_policy::now() + 180;
+        if provider
+            .issue_service_guest(provider.address(), Service::TcpForward, expires)
+            .await
+            .is_ok()
+        {
+            return Err("default policy allowed issuing a forwarding guest invitation".into());
+        }
+        provider.set_service_rule(
+            provider.status().await.node.node_id,
+            Service::TcpForward,
+            None,
+            service_policy::ServiceRule { guests: true, ..Default::default() },
+        ).await?;
+        let invitation = provider.issue_service_guest(provider.address(), Service::TcpForward, expires).await?;
         guest = Some(NativeClient::join_guest_with_resources(root.join("guest"), &invitation, Ipv4Addr::LOCALHOST, config.clone()).await?);
         let active = guest.as_ref().unwrap().redeem_guest().await?;
         let deadline = active["scope"]["expires"].clone();
         if active["stage"] != "GuestActive" { return Err("configured guest did not redeem".into()); }
+        let guest_client = guest.as_ref().unwrap();
+        let denied = tokio::time::timeout(
+            Duration::from_secs(10),
+            guest_client.forward_exchange(
+                provider.address(),
+                Protocol::Tcp,
+                target_address,
+                b"denied",
+                1,
+            ),
+        )
+        .await?;
+        let denied_by_provider = denied.err().is_some_and(|error| {
+            error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                error.kind() == std::io::ErrorKind::PermissionDenied
+            })
+        });
+        if !denied_by_provider
+            || tokio::time::timeout(Duration::from_millis(150), target.accept())
+                .await
+                .is_ok()
+        {
+            return Err("provider did not reject a bound guest without a target grant".into());
+        }
+        let peer = guest_client.status().await.node.node_id;
+        let mut whitelist = provider.serve_whitelist();
+        let rule_id = whitelist.rules()[0].id.clone();
+        whitelist.allow_peer(&rule_id, peer)?;
+        provider.set_serve_whitelist(whitelist).await?;
         guest.take().unwrap().close().await?;
         let node = NativeNetwork::open(root.join("guest")).await?;
         let saved = node.resource_configuration();
@@ -60,6 +104,23 @@ async fn configured_guest_resources_preserve_local_allow_list_after_reopen() {
             _ => true,
         });
         if retained["scope"]["expires"] != deadline || !only_local_relays { return Err("reopen changed guest deadline or relay allow-list".into()); }
+        let guest_exchange = reopened.as_ref().unwrap().forward_exchange(
+            provider.address(), Protocol::Tcp, target_address, b"guest", 5,
+        );
+        let serve = async {
+            let (mut socket, _) = target.accept().await?;
+            let mut request = [0; 5];
+            socket.read_exact(&mut request).await?;
+            if &request != b"guest" { return Err("guest target received wrong bytes".into()); }
+            socket.write_all(b"reply").await?;
+            Ok::<_, ClientError>(())
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(guest_exchange, serve)
+        }).await??;
+        if response.as_slice() != b"reply" {
+            return Err("whitelisted guest did not receive the target reply".into());
+        }
         eprintln!("configured-guest saved_exact_resource_policy=true reopened_same_deadline=true no_public_relay_hint={only_local_relays}");
         Ok::<_, ClientError>(())
     }.await;
@@ -157,7 +218,7 @@ impl Pair {
         let setup = async {
             let provider = pair.provider.as_ref().unwrap();
             provider
-                .export_recovery_card_to(root.join("card"), None)
+                .export_recovery_card_to(root.join("card"), Some("test-passphrase"))
                 .await?;
             provider.acknowledge_recovery_saved().await?;
             let invitation = provider
@@ -262,7 +323,7 @@ async fn actual_pending_forward_can_cancel_drop_and_reopen_without_late_effect()
     let result = async {
         let provider = pair.provider.as_ref().unwrap();
         let consumer = pair.consumer.as_ref().unwrap().clone();
-        provider.enable_forwarding(Protocol::Tcp, vec![target]).await?;
+        grant_member_forward(provider, Protocol::Tcp, target, consumer.status().await.node.node_id).await?;
         let address = provider.address();
         let (notice, observed) = tokio::sync::oneshot::channel();
         let starting = {
@@ -424,7 +485,7 @@ async fn provider_drop_at_capacity_closes_both_sockets_without_late_effect() {
         let provider = pair.provider.as_ref().unwrap();
         let identity = provider.status().await.node.node_id;
         let consumer = pair.consumer.as_ref().unwrap();
-        provider.enable_forwarding(Protocol::Tcp, vec![address]).await?;
+        grant_member_forward(provider, Protocol::Tcp, address, consumer.status().await.node.node_id).await?;
         let listener = consumer.start_forwarding(provider.address(), Protocol::Tcp, address, "[::1]:0".parse()?).await?;
         let local: std::net::SocketAddr = listener["listen"].as_str().ok_or("missing local listener")?.parse()?;
         let mut applications = Vec::new();

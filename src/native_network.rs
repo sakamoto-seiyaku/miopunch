@@ -22,6 +22,7 @@ use thiserror::Error;
 use crate::admission_gate::AdmissionGate;
 use crate::admission_proof::{AdmissionScope, AdmissionSecret};
 use crate::device_name::{DeviceAlias, DeviceNames, DeviceNaming};
+pub use crate::endpoint_crypto::{prefer_product_cipher, tls256_provider};
 use crate::genesis_recovery::GenesisCredential;
 use crate::management_auth::{ManagementExtension, NetworkAnchor};
 use crate::management_recovery::RecoveryBinding;
@@ -39,6 +40,78 @@ const NODE_KEY: &str = "node.key";
 const GENESIS_CREDENTIAL: &str = "genesis.credential";
 const ANCHOR: &str = "network.anchor";
 const ADMISSION_SECRET: &str = "admission.secret";
+
+#[derive(Clone, Copy)]
+pub(crate) enum CredentialFile {
+    NodeKey,
+    GenesisCredential,
+    AdmissionSecret,
+}
+
+impl CredentialFile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::NodeKey => NODE_KEY,
+            Self::GenesisCredential => GENESIS_CREDENTIAL,
+            Self::AdmissionSecret => ADMISSION_SECRET,
+        }
+    }
+
+    #[cfg(windows)]
+    fn purpose(self) -> crate::windows_service::config::machine_dpapi::KeyPurpose {
+        use crate::windows_service::config::machine_dpapi::KeyPurpose;
+        match self {
+            Self::NodeKey => KeyPurpose::NodeKey,
+            Self::GenesisCredential => KeyPurpose::GenesisCredential,
+            Self::AdmissionSecret => KeyPurpose::AdmissionSecret,
+        }
+    }
+
+    pub(crate) fn read<const N: usize>(
+        self,
+        directory: &Path,
+    ) -> Result<zeroize::Zeroizing<[u8; N]>, NodeError> {
+        let path = directory.join(self.name());
+        #[cfg(windows)]
+        if crate::windows_service::config::is_protected_machine_path(&path)? {
+            return Ok(crate::windows_service::config::machine_dpapi::read_file(
+                &path,
+                self.purpose(),
+            )?);
+        }
+        let stored = zeroize::Zeroizing::new(fs::read(path)?);
+        if stored.len() != N {
+            return Err(NodeError::InvalidData);
+        }
+        let mut bytes = zeroize::Zeroizing::new([0; N]);
+        bytes.copy_from_slice(&stored);
+        Ok(bytes)
+    }
+
+    pub(crate) fn write(
+        self,
+        directory: &Path,
+        bytes: &[u8],
+        replace: bool,
+    ) -> Result<(), NodeError> {
+        let path = directory.join(self.name());
+        #[cfg(windows)]
+        if crate::windows_service::config::is_protected_machine_path(&path)? {
+            return Ok(crate::windows_service::config::machine_dpapi::write_file(
+                &path,
+                self.purpose(),
+                bytes,
+                replace,
+            )?);
+        }
+        if replace {
+            crate::native_files::write_private_atomic(&path, bytes)?;
+        } else {
+            write_private(&path, bytes)?;
+        }
+        Ok(())
+    }
+}
 const MANAGEMENT_DB: &str = "management.sqlite";
 const JOIN_BINDING: &str = "join.invitation";
 const ADMISSION_MATERIAL: &str = "admission.material";
@@ -304,7 +377,7 @@ impl NativeNetwork {
         };
         let prepared = prepared.and_then(|()| {
             if let Some(alias) = alias {
-                let key = SigningKey::from_bytes(&read_array::<32>(&staging.join(NODE_KEY))?);
+                let key = SigningKey::from_bytes(&*CredentialFile::NodeKey.read(&staging)?);
                 let mut naming = DeviceNaming::default();
                 naming.set_alias(&key, alias)?;
                 write_private(
@@ -344,11 +417,12 @@ impl NativeNetwork {
             contact,
             attempt: rand::random(),
         };
-        write_private(&path.join(NODE_KEY), key.as_bytes())?;
+        CredentialFile::NodeKey.write(path, key.as_bytes(), false)?;
         write_private(&path.join(ANCHOR), &SavedAnchor::encode(anchor).0)?;
-        write_private(
-            &path.join(GENESIS_CREDENTIAL),
+        CredentialFile::GenesisCredential.write(
+            path,
             &SavedGenesisCredential::encode(&credential.root, anchor.genesis).0,
+            false,
         )?;
         write_private(&path.join(RECOVERY_BINDING), &binding.encode())?;
         let store = ManagementStore::open(path.join(MANAGEMENT_DB), anchor).await?;
@@ -366,7 +440,7 @@ impl NativeNetwork {
             invitation,
             request_id: rand::random(),
         };
-        write_private(&path.join(NODE_KEY), key.as_bytes())?;
+        CredentialFile::NodeKey.write(path, key.as_bytes(), false)?;
         write_private(
             &path.join(ANCHOR),
             &SavedAnchor::encode(invitation.anchor).0,
@@ -411,13 +485,14 @@ impl NativeNetwork {
             root: root.verifying_key(),
             genesis: Hash::digest(&header),
         };
-        write_private(&path.join(NODE_KEY), node_key.as_bytes())?;
-        write_private(
-            &path.join(GENESIS_CREDENTIAL),
+        CredentialFile::NodeKey.write(path, node_key.as_bytes(), false)?;
+        CredentialFile::GenesisCredential.write(
+            path,
             &SavedGenesisCredential::encode(&root, anchor.genesis).0,
+            false,
         )?;
         write_private(&path.join(ANCHOR), &SavedAnchor::encode(anchor).0)?;
-        write_private(&path.join(ADMISSION_SECRET), admission_secret.saved_bytes())?;
+        CredentialFile::AdmissionSecret.write(path, admission_secret.saved_bytes(), false)?;
         let mut store = ManagementStore::open(path.join(MANAGEMENT_DB), anchor).await?;
         let create = ManagementRecord::new(header, None);
         store.ingest(&create).await?;
@@ -506,7 +581,7 @@ impl NativeNetwork {
     }
 
     pub(crate) async fn open_migration_context(path: &Path) -> Result<Self, NodeError> {
-        let node_key = SigningKey::from_bytes(&read_array::<32>(&path.join(NODE_KEY))?);
+        let node_key = SigningKey::from_bytes(&*CredentialFile::NodeKey.read(path)?);
         let anchor = SavedAnchor(read_array::<64>(&path.join(ANCHOR))?).decode()?;
         let join = if path.join(JOIN_BINDING).exists() {
             let binding = JoinBinding::decode(&read_array::<112>(&path.join(JOIN_BINDING))?)
@@ -526,8 +601,10 @@ impl NativeNetwork {
             None
         };
         if path.join(GENESIS_CREDENTIAL).exists() {
-            let credential =
-                SavedGenesisCredential(read_array::<64>(&path.join(GENESIS_CREDENTIAL))?).decode();
+            let credential = SavedGenesisCredential(
+                *CredentialFile::GenesisCredential.read(path)?,
+            )
+            .decode();
             if credential.anchor() != anchor {
                 return Err(NodeError::InvalidCredential);
             }
@@ -546,6 +623,16 @@ impl NativeNetwork {
             return Err(NodeError::InvalidData);
         }
         let (scope, mut secret) = if path.join(ADMISSION_MATERIAL).exists() {
+            // Migrate the original epoch-zero file even if superseded. Do not
+            // introduce a new prerequisite for non-service profiles.
+            #[cfg(windows)]
+            if path.join(ADMISSION_SECRET).exists()
+                && crate::windows_service::config::is_protected_machine_path(
+                    &path.join(ADMISSION_SECRET),
+                )?
+            {
+                CredentialFile::AdmissionSecret.read::<32>(path)?;
+            }
             let bytes = read_array::<40>(&path.join(ADMISSION_MATERIAL))?;
             (
                 AdmissionScope::new(
@@ -557,9 +644,7 @@ impl NativeNetwork {
         } else if path.join(ADMISSION_SECRET).exists() {
             (
                 AdmissionScope::new(*anchor.root.as_bytes(), 0),
-                Some(AdmissionSecret::from_saved(read_array::<32>(
-                    &path.join(ADMISSION_SECRET),
-                )?)),
+                Some(AdmissionSecret::from_saved(*CredentialFile::AdmissionSecret.read(path)?)),
             )
         } else if join.is_some() || recovery.is_some() {
             (AdmissionScope::new(*anchor.root.as_bytes(), 0), None)
@@ -807,6 +892,7 @@ impl NativeNetwork {
         NodeError,
     > {
         resources.validate_contact_facilities()?;
+        let builder = prefer_product_cipher(builder);
         #[cfg(feature = "rtc-probe")]
         if let Some(rtc) = &rtc {
             let disabled: Vec<_> = resources
@@ -1134,8 +1220,7 @@ impl NativeNetwork {
             .max_ack_delay(Some(std::time::Duration::from_millis(2)))
             .reordering_threshold(iroh::endpoint::VarInt::from_u32(4));
         let config = self.resource_configuration()?;
-        let builder =
-            crate::endpoint_crypto::prefer_product_cipher(Endpoint::builder(presets::Minimal));
+        let builder = Endpoint::builder(presets::Minimal);
         #[cfg(feature = "miopunch-test-hooks")]
         let builder = if self.suppress_member_direct_announcements {
             builder.test_suppress_member_direct_announcements()
@@ -1637,9 +1722,10 @@ impl NativeNetwork {
     }
 
     pub(crate) fn saved_genesis_credential(&self) -> Result<GenesisCredential, NodeError> {
-        let credential =
-            SavedGenesisCredential(read_array::<64>(&self.directory.join(GENESIS_CREDENTIAL))?)
-                .decode();
+        let credential = SavedGenesisCredential(
+            *CredentialFile::GenesisCredential.read(&self.directory)?,
+        )
+        .decode();
         if credential.anchor() != self.anchor {
             return Err(NodeError::InvalidCredential);
         }
@@ -1658,17 +1744,33 @@ async fn copy_node_backup(source: &Path, target: &Path, restoring: bool) -> Resu
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
+    #[cfg(windows)]
+    if crate::windows_service::config::is_protected_machine_path(&source.join(NODE_KEY))?
+        && !crate::windows_service::config::is_protected_machine_path(target)?
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Windows service snapshots must stay in the protected state tree; use encrypted node replacement export for a portable backup",
+        )
+        .into());
+    }
     let staging = parent.join(format!(".miopunch-backup-{:032x}", rand::random::<u128>()));
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
     builder.create(&staging)?;
     let prepare = async {
+        for credential in [CredentialFile::NodeKey, CredentialFile::AdmissionSecret] {
+            if source.join(credential.name()).exists() {
+                credential.write(&staging, &*credential.read::<32>(source)?, false)?;
+            }
+        }
+        let genesis = CredentialFile::GenesisCredential;
+        if source.join(genesis.name()).exists() {
+            genesis.write(&staging, &*genesis.read::<64>(source)?, false)?;
+        }
         for name in [
-            NODE_KEY,
-            GENESIS_CREDENTIAL,
             ANCHOR,
-            ADMISSION_SECRET,
             MANAGEMENT_DB,
             JOIN_BINDING,
             ADMISSION_MATERIAL,

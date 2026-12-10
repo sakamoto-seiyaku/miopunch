@@ -1,10 +1,33 @@
-use crate::management_auth::{AuthError, ManagementAuth, ManagementExtension, NetworkAnchor};
+use crate::management_auth::{
+    AuthError, GenesisConfirmation, ManagementAuth, ManagementExtension, NetworkAnchor,
+};
 use p2panda_auth::group::resolver::StrongRemove;
 use p2panda_auth::group::{
     CheckedGroupCrdtError, GroupAction, GroupCrdt, GroupCrdtError, GroupMember,
 };
 use p2panda_auth::{Access, GroupsExtensionArgs, GroupsOperation};
 use p2panda_core::{Hash, Header, SigningKey, VerifyingKey};
+
+#[test]
+fn genesis_confirmation_checks_canonical_network_and_exact_operation() {
+    let author = SigningKey::generate();
+    let network = NetworkAnchor {
+        root: author.verifying_key(),
+        genesis: Hash::digest(b"original Create"),
+    };
+    let other_create = NetworkAnchor {
+        genesis: Hash::digest(b"different Create"),
+        ..network
+    };
+    let original = Hash::digest(b"appoint the first administrator");
+    let different = Hash::digest(b"appoint the second administrator");
+    let wrong = SigningKey::generate();
+    assert!(GenesisConfirmation::new(network, original, wrong).is_none());
+    let confirmation = GenesisConfirmation::new(network, original, author).unwrap();
+    assert!(confirmation.matches(network, original));
+    assert!(!confirmation.matches(other_create, original));
+    assert!(confirmation.consume(network, different).is_none());
+}
 
 fn individual(key: &SigningKey) -> GroupMember<VerifyingKey> {
     GroupMember::Individual(key.verifying_key())

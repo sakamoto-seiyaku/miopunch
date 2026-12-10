@@ -375,7 +375,9 @@ async fn desktop_stream_product_rules_and_fresh_epochs_on_admitted_member_nodes(
     )
     .await
     .unwrap();
-    host.export_recovery_card(None).await.unwrap();
+    host.export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     host.acknowledge_recovery_saved().await.unwrap();
     let viewer = admit(&host, &root.path().join("viewer"), config.clone()).await;
     let other = admit(&host, &root.path().join("other"), config).await;
@@ -570,7 +572,9 @@ async fn desktop_stream_persists_master_toggle_and_allowlist_across_host_restart
     let host = NativeClient::create_with_resources(&host_dir, Ipv4Addr::LOCALHOST, config.clone())
         .await
         .unwrap();
-    host.export_recovery_card(None).await.unwrap();
+    host.export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     host.acknowledge_recovery_saved().await.unwrap();
     let viewer = admit(&host, &root.path().join("viewer"), config.clone()).await;
     let viewer_key = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
@@ -733,7 +737,9 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
     )
     .await
     .unwrap();
-    host.export_recovery_card(None).await.unwrap();
+    host.export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     host.acknowledge_recovery_saved().await.unwrap();
     let viewer = admit(&host, &root.path().join("viewer"), config).await;
     let viewer_key = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
@@ -1133,7 +1139,9 @@ async fn desktop_stream_accepts_amf_nvenc_qsv_and_rejects_software_encoders() {
     )
     .await
     .unwrap();
-    host.export_recovery_card(None).await.unwrap();
+    host.export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     host.acknowledge_recovery_saved().await.unwrap();
     let viewer = admit(&host, &root.path().join("viewer"), config).await;
     let viewer_key = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
@@ -1250,7 +1258,9 @@ async fn desktop_stream_revocation_before_initial_frame_never_emits_frame_zero()
     )
     .await
     .unwrap();
-    host.export_recovery_card(None).await.unwrap();
+    host.export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     host.acknowledge_recovery_saved().await.unwrap();
     let viewer = admit(&host, &root.path().join("viewer"), config).await;
     let viewer_key = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
@@ -1331,7 +1341,9 @@ async fn desktop_stream_controls_channel_delivers_cursor_and_displays_independen
     )
     .await
     .unwrap();
-    host.export_recovery_card(None).await.unwrap();
+    host.export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     host.acknowledge_recovery_saved().await.unwrap();
     let viewer = admit(&host, &root.path().join("viewer"), config).await;
     let viewer_key = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();

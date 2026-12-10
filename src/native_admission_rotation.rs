@@ -7,13 +7,14 @@ use std::{
     time::Duration,
 };
 
+use futures_util::{StreamExt, stream};
 use iroh::EndpointAddr;
 use tokio::sync::{Mutex, Notify};
 
 use crate::{
-    admission_rotation::{RotationError, RotationProgress, RotationStage},
+    admission_rotation::{ROTATION_DELIVERY_ALPN, RotationError, RotationProgress, RotationStage},
     control_protocol::AuthenticatedControl,
-    daily_management::ManagementSession,
+    daily_management::{ManagementError, ManagementSession},
     genesis_recovery::GenesisCredential,
     native_client::{ClientError, NativeClient},
     native_network::NativeNetwork,
@@ -22,15 +23,24 @@ use crate::{
     service_protocol::next_member_sync_peer,
 };
 
-const CONFIRMATION_WINDOW: Duration = Duration::from_secs(60);
-
-/// A live, device-local confirmation can authorize only the saved rotation ID.
-/// Closing the client drops its elevation; the worker can still distribute
-/// material and verified completion using the durable proposal after reopen.
+/// The worker holds one proposal-bound commit confirmation. A poll or network
+/// retry does not expire it; closing the client drops the in-memory consent,
+/// while the signed proposal and its acknowledgements survive reopen.
 #[derive(Default)]
 pub(crate) struct RotationConfirmation {
     pending: Mutex<Option<([u8; 16], ManagementSession)>>,
     wake: Notify,
+}
+
+impl RotationConfirmation {
+    async fn arm(&self, id: [u8; 16], session: ManagementSession) {
+        *self.pending.lock().await = Some((id, session));
+        self.wake.notify_one();
+    }
+
+    pub(crate) async fn clear(&self) {
+        *self.pending.lock().await = None;
+    }
 }
 
 impl NativeClient {
@@ -48,15 +58,22 @@ impl NativeClient {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         let mut node = client_runtime.node.lock().await;
-        let mut session = confirmed_session(&node, card)?;
-        let progress = node.begin_admission_rotation(&mut session).await?;
-        *client_runtime.rotation_confirmation.pending.lock().await = Some((progress.id, session));
-        client_runtime.rotation_confirmation.wake.notify_one();
+        let credential = confirmed_credential(&node, card)?;
+        let mut session = node.begin_management_session();
+        let progress = node
+            .begin_admission_rotation(&mut session, credential)
+            .await?;
+        client_runtime
+            .rotation_confirmation
+            .arm(progress.id, session)
+            .await;
         Ok(progress)
     }
 
-    /// Renew confirmation for the same pending rotation. The worker commits
-    /// only after all still-retained members have acknowledged durably.
+    /// Confirm this pending rotation by ID. With the root credential, a
+    /// current member can take over, or the initiator can renew a round whose
+    /// retained set expanded. If a peer already committed it, recover that
+    /// decision instead of publishing a takeover.
     pub async fn confirm_admission_rotation(
         &self,
         id: [u8; 16],
@@ -64,34 +81,69 @@ impl NativeClient {
     ) -> Result<RotationProgress, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
-        let node = client_runtime.node.lock().await;
-        let progress = node
-            .rotation_progress()
-            .await?
-            .ok_or(RotationError::Rejected)?;
-        if progress.id != id || progress.initiator != node.status().node_id {
-            return Err(RotationError::Rejected.into());
+        let (credential, candidates) = {
+            let node = client_runtime.node.lock().await;
+            let progress = node.rotation_progress().await?.ok_or(RotationError::Rejected)?;
+            if progress.id != id {
+                return Err(RotationError::Rejected.into());
+            }
+            if progress.stage == RotationStage::Complete {
+                return Ok(progress);
+            }
+            let credential = confirmed_credential(&node, card)?;
+            if credential.anchor() != node.anchor {
+                return Err(RotationError::Management(ManagementError::InvalidCredential).into());
+            }
+            let candidates = if progress.initiator != node.node_key.verifying_key() {
+                let peer = iroh::EndpointId::from_bytes(progress.initiator.as_bytes())?;
+                let mut candidates = node.rotation_reconciliation_plan(false).await?;
+                let initiator = candidates.remove(&peer).map(|proposals| (peer, proposals));
+                initiator.into_iter().chain(candidates).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (credential, candidates)
+        };
+        // Check the original initiator and any other peer holding its decision
+        // within one contact budget. Offline peers cannot block takeover;
+        // maintenance can still reconcile any previously acknowledged round.
+        if !candidates.is_empty() {
+            let (node, resources) = (&client_runtime.node, &client_runtime.resources);
+            let _ = tokio::time::timeout_at(resources.contact_deadline(), async {
+                let mut probes = stream::iter(candidates)
+                    .map(|(peer, proposals)| async move {
+                        reconcile_peer(node, resources, peer, &proposals).await
+                    })
+                    .buffer_unordered(4);
+                while let Some(reconciled) = probes.next().await {
+                    if reconciled {
+                        break;
+                    }
+                }
+            }).await;
         }
-        if progress.stage == RotationStage::Distributing {
-            let session = confirmed_session(&node, card)?;
-            *client_runtime.rotation_confirmation.pending.lock().await = Some((id, session));
-            client_runtime.rotation_confirmation.wake.notify_one();
+        let mut node = client_runtime.node.lock().await;
+        let mut session = node.begin_management_session();
+        let progress = node
+            .resume_admission_rotation(&mut session, credential, id)
+            .await?;
+        if progress.stage == RotationStage::Complete {
+            client_runtime.rotation_confirmation.clear().await;
+        } else {
+            client_runtime.rotation_confirmation.arm(progress.id, session).await;
         }
         Ok(progress)
     }
 }
 
-fn confirmed_session(
+fn confirmed_credential(
     node: &NativeNetwork,
     card: Option<&RecoveryCard>,
-) -> Result<ManagementSession, ClientError> {
-    let credential = match card {
+) -> Result<GenesisCredential, ClientError> {
+    Ok(match card {
         Some(card) => GenesisCredential::from_saved(card.credential().0, card.anchor().genesis),
         None => node.saved_genesis_credential()?,
-    };
-    let mut session = node.begin_management_session();
-    node.elevate_genesis(&mut session, credential, CONFIRMATION_WINDOW)?;
-    Ok(session)
+    })
 }
 
 pub(crate) async fn maintain(
@@ -100,7 +152,19 @@ pub(crate) async fn maintain(
     recovery_saved: Arc<AtomicBool>,
     replacement_ready: Arc<AtomicBool>,
 ) {
-    let mut ticks = rotation_ticks(&resources);
+    tokio::join!(
+        push_rotations(&node, &resources, &recovery_saved, &replacement_ready),
+        reconcile_rotations(&node, &resources, &recovery_saved, &replacement_ready),
+    );
+}
+
+async fn push_rotations(
+    node: &Mutex<NativeNetwork>,
+    resources: &ResourceEndpoint,
+    recovery_saved: &AtomicBool,
+    replacement_ready: &AtomicBool,
+) {
+    let mut ticks = rotation_ticks(resources);
     let mut changes = node.lock().await.store.changes.subscribe();
     let mut rotation = None;
     let mut completed = BTreeSet::new();
@@ -140,7 +204,7 @@ pub(crate) async fn maintain(
             continue;
         };
         let result = NativeNetwork::deliver_current_rotation(
-            &node,
+            node,
             &connection,
             progress.id,
             progress.stage,
@@ -157,6 +221,57 @@ pub(crate) async fn maintain(
             Err(error) => {
                 attempt.failed(error.to_string());
             }
+        }
+    }
+}
+
+async fn reconcile_rotations(
+    node: &Mutex<NativeNetwork>,
+    resources: &ResourceEndpoint,
+    recovery_saved: &AtomicBool,
+    replacement_ready: &AtomicBool,
+) {
+    let mut ticks = rotation_ticks(resources);
+    let mut changes = node.lock().await.store.changes.subscribe();
+    let mut last = None;
+    loop {
+        tokio::select! {
+            _ = ticks.tick() => {},
+            _ = changes.changed() => {},
+        }
+        if !recovery_saved.load(Ordering::Acquire) || !replacement_ready.load(Ordering::Acquire) {
+            continue;
+        }
+        let Ok(plan) = node.lock().await.rotation_reconciliation_plan(true).await else {
+            continue;
+        };
+        let peers = plan.keys().copied().filter(|peer| resources.contact_ready(*peer, ContactClass::Rotation));
+        if let Some(peer) = next_member_sync_peer(peers, last) {
+            last = Some(peer);
+            reconcile_peer(node, resources, peer, &plan[&peer]).await;
+        }
+    }
+}
+
+async fn reconcile_peer(
+    node: &Mutex<NativeNetwork>,
+    resources: &ResourceEndpoint,
+    peer: iroh::EndpointId,
+    proposals: &[[u8; 32]],
+) -> bool {
+    let Ok((connection, attempt)) = resources
+        .connect_control_attempt(EndpointAddr::new(peer), ROTATION_DELIVERY_ALPN, ContactClass::Rotation)
+        .await else { return false };
+    let result = NativeNetwork::query_rotation_completion(node, &connection, proposals).await;
+    connection.close(0u32.into(), b"rotation reconciliation ended");
+    match result {
+        Ok(reconciled) => {
+            attempt.succeeded();
+            reconciled
+        }
+        Err(error) => {
+            attempt.failed(error.to_string());
+            false
         }
     }
 }
@@ -178,23 +293,28 @@ pub(crate) async fn commit_when_ready(
         }
         let mut node = node.lock().await;
         let mut pending = confirmation.pending.lock().await;
-        let Some((id, session)) = pending.as_mut() else {
-            continue;
-        };
-        if session.elevation_remaining().is_none() {
-            *pending = None;
-            continue;
-        }
-        let Ok(Some(progress)) = node.rotation_progress().await else {
-            continue;
-        };
-        if *id != progress.id
-            || progress.stage == RotationStage::Complete
-            || progress.retained.len() == progress.acknowledged.len()
-                && node.finish_admission_rotation(session).await.is_ok()
-        {
-            *pending = None;
-        }
+        commit_pending(&mut node, &mut pending).await;
+    }
+}
+
+async fn commit_pending(
+    node: &mut NativeNetwork,
+    pending: &mut Option<([u8; 16], ManagementSession)>,
+) {
+    let Some((id, session)) = pending.as_mut() else {
+        return;
+    };
+    let Ok(Some(progress)) = node.rotation_progress().await else {
+        return;
+    };
+    if *id != progress.id || progress.stage == RotationStage::Complete {
+        *pending = None;
+        return;
+    }
+    if progress.retained.len() == progress.acknowledged.len()
+        && node.finish_admission_rotation(session).await.is_ok()
+    {
+        *pending = None;
     }
 }
 
@@ -203,4 +323,50 @@ fn rotation_ticks(resources: &ResourceEndpoint) -> tokio::time::Interval {
     let mut ticks = tokio::time::interval(interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daily_management::ManagementAction;
+    use p2panda_core::SigningKey;
+
+    #[tokio::test]
+    async fn confirmed_rotation_can_commit_after_more_than_sixty_seconds() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut node = NativeNetwork::create(directory.path().join("node"))
+            .await
+            .unwrap();
+        let mut session = node.begin_management_session();
+        let offline = SigningKey::generate().verifying_key();
+        node.manage(&mut session, ManagementAction::AddMember(offline))
+            .await
+            .unwrap();
+        let credential = node.saved_genesis_credential().unwrap();
+        let started = node
+            .begin_admission_rotation(&mut session, credential)
+            .await
+            .unwrap();
+        let mut pending = Some((started.id, session));
+
+        commit_pending(&mut node, &mut pending).await;
+        assert!(pending.is_some());
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        commit_pending(&mut node, &mut pending).await;
+        assert!(pending.is_some());
+        let waiting = node.rotation_progress().await.unwrap().unwrap();
+        assert_eq!(waiting.id, started.id);
+        assert_eq!(waiting.stage, RotationStage::Distributing);
+
+        let mut daily = node.begin_management_session();
+        node.manage(&mut daily, ManagementAction::RemoveMember(offline))
+            .await
+            .unwrap();
+        commit_pending(&mut node, &mut pending).await;
+        let completed = node.rotation_progress().await.unwrap().unwrap();
+        assert_eq!(completed.id, started.id);
+        assert_eq!(completed.stage, RotationStage::Complete);
+        assert!(pending.is_none());
+        node.close().await;
+    }
 }

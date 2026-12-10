@@ -17,6 +17,8 @@ use iroh::{
 };
 use miopunch_native_probe::{
     admission_gate::{ADMISSION_REQUEST_ALPN, ProtocolScope},
+    daily_management::ManagementAction,
+    genesis_recovery::GenesisCredential,
     manual_admission::ManualExchange,
     member_transport::{MemberDataRelay, MemberDataTransport, SignalingLease},
     native_network::NativeNetwork,
@@ -25,6 +27,7 @@ use std::{net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 
 const BUSINESS: &[u8] = b"miopunch/member-forward-business/1";
 const LEASE: Duration = Duration::from_secs(60);
+const LINK_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 
 async fn connect(
     client: &RestrictedEndpoint,
@@ -86,27 +89,22 @@ async fn nodes() -> (
     config.tcp_listen = Some((Ipv4Addr::LOCALHOST, 0).into());
     config.udp_direct_disabled = true;
     let saved = std::fs::read(directory.path().join("b/genesis.credential")).unwrap();
-    let credential = miopunch_native_probe::genesis_recovery::GenesisCredential::from_saved(
-        saved[..32].try_into().unwrap(),
-        p2panda_core::Hash::from_bytes(saved[32..].try_into().unwrap()),
-    );
+    let credential = || {
+        GenesisCredential::from_saved(
+            saved[..32].try_into().unwrap(),
+            p2panda_core::Hash::from_bytes(saved[32..].try_into().unwrap()),
+        )
+    };
     let mut session = b.begin_management_session();
-    b.elevate_genesis(&mut session, credential, LEASE).unwrap();
-    b.manage(
-        &mut session,
-        miopunch_native_probe::daily_management::ManagementAction::AppointAdministrator(
-            a.status().node_id,
-        ),
-    )
-    .await
-    .unwrap();
     let b_id = b.status().node_id;
-    b.manage(
-        &mut session,
-        miopunch_native_probe::daily_management::ManagementAction::DemoteAdministrator(b_id),
-    )
-    .await
-    .unwrap();
+    for action in [
+        ManagementAction::AppointAdministrator(a.status().node_id),
+        ManagementAction::DemoteAdministrator(b_id),
+    ] {
+        b.confirm_genesis_action(&mut session, credential(), action, LEASE)
+            .unwrap();
+        b.manage(&mut session, action).await.unwrap();
+    }
     session.end();
     assert!(
         b.status()
@@ -149,7 +147,7 @@ async fn endpoint_with_signal(
         .transport_config(
             iroh::endpoint::QuicTransportConfig::builder()
                 .keep_alive_interval(Duration::from_secs(1))
-                .max_idle_timeout(Some(Duration::from_secs(4).try_into().unwrap()))
+                .max_idle_timeout(Some(LINK_IDLE_TIMEOUT.try_into().unwrap()))
                 .build(),
         );
     if let Some(transport) = transport {
@@ -435,7 +433,16 @@ async fn backup_survives(loss: RelayLoss) {
     let since = std::time::Instant::now();
     match loss {
         RelayLoss::Disabled => topology.forwarder.set_enabled(false),
-        RelayLoss::Disconnected => topology.b.close().await,
+        RelayLoss::Disconnected => {
+            topology.b.close().await;
+            // A lost TCP carrier may leave its peer to detect the loss by
+            // QUIC idle timeout. Start the withdrawal check after that signal.
+            tokio::time::timeout(LINK_IDLE_TIMEOUT + Duration::from_secs(1), async {
+                tokio::join!(topology.ab.0.closed(), topology.cb.0.closed())
+            })
+            .await
+            .expect("A and C detect the loss of their respective links to B");
+        }
         RelayLoss::Removed => {
             let target = topology._nodes.1.status().node_id;
             let mut session = topology._nodes.0.begin_management_session();

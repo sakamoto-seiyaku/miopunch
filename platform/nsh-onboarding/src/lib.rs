@@ -171,12 +171,27 @@ impl Ui {
     }
 
     fn recovery(self) -> AnyElement {
+        let passphrase = signal(String::new());
         view()
             .gap_3()
             .child(text("保存恢复卡").text_size(px(23.0)))
             .child(text("如果以后丢失管理员设备，可以用恢复卡找回网络管理权。"))
+            .child(text("请设置口令以加密恢复卡，找回管理权时需要此口令。"))
+            .child(
+                input()
+                    .masked(true)
+                    .value(move || passphrase.get())
+                    .placeholder("恢复卡加密口令")
+                    .on_change(move |value: &str| passphrase.set(value.to_owned())),
+            )
             .child(control("导出恢复卡", move || {
-                self.export_recovery();
+                let value = passphrase.get();
+                if value.is_empty() {
+                    self.message.set(node::RECOVERY_PASSPHRASE_REQUIRED.into());
+                    return;
+                }
+                passphrase.set(String::new());
+                self.export_recovery(value);
             }))
             .child(control("我已妥善保存", move || {
                 #[cfg(target_os = "android")]
@@ -190,13 +205,17 @@ impl Ui {
     }
 
     #[cfg(not(target_os = "android"))]
-    fn export_recovery(self) {
+    fn export_recovery(self, passphrase: String) {
         spawn(async move {
             let dialog = nsh_core::file_dialog::SaveDialog::new()
                 .file_name("MioCube-恢复卡.txt")
                 .title("保存恢复卡");
             match element::pick_save_path(dialog).await {
-                Ok(Some(path)) => self.send(Action::ExportRecovery(path, None)),
+                Ok(Some(path)) => self.send(Action::ExportRecovery {
+                    path,
+                    passphrase,
+                    receipt: None,
+                }),
                 Ok(None) => (),
                 Err(_) => self.message.set("无法打开保存窗口。".into()),
             }
@@ -204,7 +223,7 @@ impl Ui {
     }
 
     #[cfg(target_os = "android")]
-    fn export_recovery(self) {
+    fn export_recovery(self, passphrase: String) {
         let Some(directory) = element::data_dir().or_else(platform_data) else {
             self.message.set("无法打开应用文件目录。".into());
             return;
@@ -213,7 +232,11 @@ impl Ui {
             recovery_staging::remove_legacy_card(&directory);
             let filename = recovery_staging::next_staging_path(&directory);
             let (done, saved) = tokio::sync::oneshot::channel();
-            self.send(Action::ExportRecovery(filename.clone(), Some(done)));
+            self.send(Action::ExportRecovery {
+                path: filename.clone(),
+                passphrase,
+                receipt: Some(done),
+            });
             if !matches!(saved.await, Ok(Ok(()))) {
                 let _ = std::fs::remove_file(&filename);
                 self.message.set("无法导出恢复卡。".into());
@@ -333,7 +356,9 @@ impl Ui {
                 .with(|state| self.desktop_input.open(self, state));
         }));
         #[cfg(any(windows, test, not(feature = "host-runtime")))]
-        let tabs = tabs.child(control("桌面串流", move || self.tab.set(Tab::DesktopStream)));
+        let tabs = tabs.child(control("桌面串流", move || {
+            self.tab.set(Tab::DesktopStream)
+        }));
         let tabs = tabs
             .flex_wrap()
             .child(control("剪贴板", move || self.tab.set(Tab::Clipboard)));
@@ -685,7 +710,7 @@ pub fn App() -> impl IntoElement {
     #[cfg(windows)]
     keep_window_background(ui);
     #[cfg(windows)]
-    let tray_service_mode = signal(false);
+    let tray_background_controls = signal(false);
     element::set_interval(Duration::from_millis(300), move || {
         let next = ui
             .worker
@@ -700,10 +725,10 @@ pub fn App() -> impl IntoElement {
                     ui.tab.set(Tab::Share);
                     element::desktop::main_window().focus();
                 }
-                let service_attached = next.runtime_mode.is_service_attached();
-                if service_attached != tray_service_mode.get() {
-                    tray_service_mode.set(service_attached);
-                    apply_tray_menu(ui, service_attached);
+                let background_controls = next.runtime_mode.background_service_controls();
+                if background_controls != tray_background_controls.get() {
+                    tray_background_controls.set(background_controls);
+                    apply_tray_menu(ui, background_controls);
                 }
             }
             ui.state.set(next);
@@ -808,8 +833,8 @@ pub enum TrayMenuAction {
 }
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
-pub fn tray_menu_descriptors(service_attached: bool) -> Vec<(&'static str, TrayMenuAction)> {
-    if service_attached {
+pub fn tray_menu_descriptors(background_controls: bool) -> Vec<(&'static str, TrayMenuAction)> {
+    if background_controls {
         vec![
             ("打开 MioCube", TrayMenuAction::Open),
             ("启动后台服务（需要管理员）", TrayMenuAction::StartService),
@@ -825,8 +850,8 @@ pub fn tray_menu_descriptors(service_attached: bool) -> Vec<(&'static str, TrayM
 }
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
-pub fn tray_menu_labels(service_attached: bool) -> Vec<&'static str> {
-    tray_menu_descriptors(service_attached)
+pub fn tray_menu_labels(background_controls: bool) -> Vec<&'static str> {
+    tray_menu_descriptors(background_controls)
         .into_iter()
         .map(|(label, _)| label)
         .collect()
@@ -842,15 +867,17 @@ fn keep_window_background(ui: Ui) {
     attributes.close_on_press = Some(false);
     window.set(attributes);
     window.on_close_press(|_| main_window().hide());
-    let initial_service = ui.state.with_untracked(|state| state.runtime_mode.is_service_attached());
-    apply_tray_menu(ui, initial_service);
+    let background_controls = ui
+        .state
+        .with_untracked(|state| state.runtime_mode.background_service_controls());
+    apply_tray_menu(ui, background_controls);
 }
 
 #[cfg(windows)]
-fn apply_tray_menu(ui: Ui, service_attached: bool) {
+fn apply_tray_menu(ui: Ui, background_controls: bool) {
     use element::desktop::{MenuItem, main_window, quit, set_tray, tray};
 
-    let items: Vec<MenuItem> = tray_menu_descriptors(service_attached)
+    let items: Vec<MenuItem> = tray_menu_descriptors(background_controls)
         .into_iter()
         .map(|(label, action)| match action {
             TrayMenuAction::Open => MenuItem::new(label).on_select(|| main_window().focus()),
@@ -873,7 +900,7 @@ fn apply_tray_menu(ui: Ui, service_attached: bool) {
             }),
         })
         .collect();
-    let tooltip = if service_attached {
+    let tooltip = if background_controls {
         "MioCube（服务模式）"
     } else {
         "MioCube"
@@ -888,7 +915,10 @@ fn apply_tray_menu(ui: Ui, service_attached: bool) {
 
 #[cfg(windows)]
 fn shell_path(path: &std::path::Path) -> PathBuf {
-    use std::{ffi::OsString, path::{Component, Prefix}};
+    use std::{
+        ffi::OsString,
+        path::{Component, Prefix},
+    };
 
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
@@ -948,7 +978,9 @@ pub(crate) mod recovery_staging {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        directory.join(format!("{STAGING_PREFIX}{pid}-{nanos}-{seq}{STAGING_SUFFIX}"))
+        directory.join(format!(
+            "{STAGING_PREFIX}{pid}-{nanos}-{seq}{STAGING_SUFFIX}"
+        ))
     }
 
     pub(crate) fn remove_legacy_card(directory: &Path) {

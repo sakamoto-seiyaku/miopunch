@@ -47,6 +47,51 @@ pub const USER_VIEWER_CONTROL_CAPACITY: usize = 64;
 pub const USER_VIEWER_AUDIO_CAPACITY: usize = 8;
 pub const USER_VIEWER_VIDEO_CAPACITY: usize = 2;
 
+/// Owned RPC secret. Debug output is redacted and every owned copy is wiped,
+/// including a request dropped while queued or during connection cancellation.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RecoveryPassphrase(String);
+
+impl From<String> for RecoveryPassphrase {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl std::ops::Deref for RecoveryPassphrase {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<&str> for RecoveryPassphrase {
+    fn eq(&self, other: &&str) -> bool {
+        self.0.as_str() == *other
+    }
+}
+
+impl std::fmt::Debug for RecoveryPassphrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecoveryPassphrase([redacted])")
+    }
+}
+
+impl Drop for RecoveryPassphrase {
+    fn drop(&mut self) {
+        // SAFETY: we have exclusive access and replace each byte with valid UTF-8.
+        // Volatile writes prevent dead-store elimination before deallocation.
+        unsafe {
+            for byte in self.0.as_bytes_mut() {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Request envelope sent from User Companion -> Session 0 Host Service on Conn #1.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UserControlEnvelope {
@@ -92,6 +137,10 @@ pub enum UserControlRequest {
     },
     GetUiSnapshot,
     GetDiagnosticsSnapshot,
+    ExportRedactedServiceLog {
+        #[serde(default)]
+        max_bytes: Option<usize>,
+    },
 
     // Onboarding, identity, pairing, and device management
     CreateTeam {
@@ -122,7 +171,18 @@ pub enum UserControlRequest {
         alias: String,
     },
     UseSystemDeviceName,
-    ExportRecoveryCard,
+    /// Old companions sent no passphrase. An intermediate build sent one
+    /// with this tag; decode and wipe it too, but never perform the export.
+    #[serde(rename = "export_recovery_card")]
+    LegacyExportRecoveryCard {
+        #[serde(default, skip_serializing)]
+        passphrase: RecoveryPassphrase,
+    },
+    /// The encrypted operation deliberately does not use the legacy wire tag.
+    #[serde(rename = "export_encrypted_recovery_card")]
+    ExportRecoveryCard {
+        passphrase: RecoveryPassphrase,
+    },
     MarkRecoveryExported,
     AcknowledgeRecoverySaved,
     RetryAdmission,
@@ -235,6 +295,11 @@ pub type HostControlCall<'a> = Pin<
 pub trait HostControl: Send + Sync {
     fn call(&self, request: UserControlRequest) -> HostControlCall<'_>;
 
+    /// False until the connected host explicitly advertises encrypted export.
+    fn supports_encrypted_recovery_export(&self) -> bool {
+        false
+    }
+
     /// Attempts an emergency release without waiting behind ordinary requests.
     fn try_force_release_desktop_input(&self) -> bool;
 }
@@ -255,6 +320,9 @@ pub enum UserControlResponse {
     },
     RecoveryCard {
         card_text: String,
+    },
+    RedactedLog {
+        text: String,
     },
     UiSnapshot {
         snapshot: Box<ServiceUiSnapshot>,
@@ -786,5 +854,37 @@ impl FileTaskStatusDto {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_export_wire_tags_are_distinct_and_passphrases_are_redacted() {
+        let legacy = serde_json::from_str::<UserControlRequest>(r#"{"op":"export_recovery_card"}"#)
+            .unwrap();
+        assert!(matches!(legacy, UserControlRequest::LegacyExportRecoveryCard { .. }));
+        let intermediate = serde_json::from_str::<UserControlRequest>(
+            r#"{"op":"export_recovery_card","passphrase":"should never be retransmitted"}"#,
+        )
+        .unwrap();
+        assert!(matches!(intermediate, UserControlRequest::LegacyExportRecoveryCard { .. }));
+        assert_eq!(
+            serde_json::to_string(&intermediate).unwrap(),
+            r#"{"op":"export_recovery_card"}"#,
+        );
+
+        let secret = r#"recovery "test-secret-phrase""#;
+        let request = UserControlRequest::ExportRecoveryCard {
+            passphrase: secret.to_owned().into(),
+        };
+        assert!(!format!("{request:?}").contains("test-secret-phrase"));
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains(r#""op":"export_encrypted_recovery_card""#));
+        let decoded: UserControlRequest = serde_json::from_str(&json).unwrap();
+        assert!(matches!(decoded, UserControlRequest::ExportRecoveryCard { passphrase }
+            if passphrase == secret));
     }
 }

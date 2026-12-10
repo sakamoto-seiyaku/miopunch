@@ -4,6 +4,7 @@ use std::path::Path;
 
 use p2panda_core::{Hash, VerifyingKey};
 use sqlx::{Row, sqlite::SqliteRow};
+use zeroize::Zeroizing;
 
 use crate::{
     management_store::ManagementStore,
@@ -18,7 +19,7 @@ use crate::{
 
 fn blob<const N: usize>(row: &SqliteRow, name: &str) -> Result<[u8; N], ClientError> {
     Ok(row
-        .try_get::<Vec<u8>, _>(name)?
+        .try_get::<&[u8], _>(name)?
         .try_into()
         .map_err(|_| "invalid portable control field length")?)
 }
@@ -49,8 +50,9 @@ pub(crate) async fn export(
     .fetch_all(&node.store.pool)
     .await?;
     for row in rows {
+        let token = Zeroizing::new(blob(&row, "token")?);
         admission.codes.push(SavedCode {
-            token: blob(&row, "token")?,
+            token: *token,
             origin: Hash::from_bytes(blob(&row, "origin")?),
             expires: u64::try_from(row.try_get::<i64, _>("expires")?)?,
             limit: row
@@ -69,7 +71,8 @@ pub(crate) async fn export(
             blob::<32>(&row, "applicant")?,
             blob::<16>(&row, "request_id")?,
         );
-        if codes.insert(key, blob::<32>(&row, "token")?).is_some() {
+        let token = Zeroizing::new(blob::<32>(&row, "token")?);
+        if codes.insert(key, token).is_some() {
             return Err("request consumed more than one code".into());
         }
     }
@@ -91,7 +94,7 @@ pub(crate) async fn export(
             applicant: VerifyingKey::from_bytes(&applicant)?,
             request,
             authorization: optional_hash(&row, "authorization")?,
-            code: codes.remove(&(applicant, request)),
+            code: codes.remove(&(applicant, request)).map(|token| *token),
             complete: phase == 3,
             rejected: rejected.contains(&(applicant, request)),
             delivery_phase: Some(phase),
@@ -193,7 +196,7 @@ pub(crate) async fn import(
         });
         sqlx::query("INSERT INTO admission_deliveries (applicant,request_id,authorization,phase) VALUES (?,?,?,?)")
             .bind(approval.applicant.as_bytes().as_slice()).bind(approval.request.as_slice()).bind(approval.authorization.map(|id|id.as_bytes().to_vec())).bind(i64::from(phase)).execute(&mut *tx).await?;
-        if let Some(token) = approval.code {
+        if let Some(token) = &approval.code {
             sqlx::query("INSERT INTO precode_redemptions VALUES (?,?,?)")
                 .bind(token.as_slice())
                 .bind(approval.applicant.as_bytes().as_slice())
@@ -244,7 +247,8 @@ pub(crate) async fn import(
     }
     tx.commit().await?;
     for material in &rotation.materials {
-        crate::native_network::write_private(
+        // create_new + mode(0600) sets privacy before any secret is written.
+        crate::native_files::write_private(
             &path.join(format!("rotation.material.{:016x}", material.generation)),
             &material.bytes,
         )?;
@@ -443,6 +447,13 @@ mod tests {
         )
         .await
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let material = source_dir.join("rotation.material.0000000000000001");
+            let mode = std::fs::metadata(material).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         crate::native_network::write_private(
             &source_dir.join("rotation.material.0000000000000002"),
             AdmissionSecret::generate().saved_bytes(),

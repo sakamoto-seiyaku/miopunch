@@ -24,7 +24,7 @@ async fn admitted(
     .await
     .unwrap();
     provider
-        .export_recovery_card_to(root.join("card"), None)
+        .export_recovery_card_to(root.join("card"), Some("test-passphrase"))
         .await
         .unwrap();
     provider.acknowledge_recovery_saved().await.unwrap();
@@ -104,7 +104,7 @@ async fn five_idle_peers(
     let hub = NativeClient::create_with_resources(&hub_path, Ipv4Addr::LOCALHOST, config.clone())
         .await
         .unwrap();
-    hub.export_recovery_card_to(root.path().join("card"), None)
+    hub.export_recovery_card_to(root.path().join("card"), Some("test-passphrase"))
         .await
         .unwrap();
     hub.acknowledge_recovery_saved().await.unwrap();
@@ -622,8 +622,12 @@ async fn first_tcp_exchange_joins_standby_and_next_exchange_reuses_the_session()
         .await
         .unwrap();
     let target = listener.local_addr().unwrap();
-    provider
-        .enable_forwarding(Protocol::Tcp, vec![target])
+    crate::common::grant_member_forward(
+        &provider,
+        Protocol::Tcp,
+        target,
+        consumer.status().await.node.node_id,
+    )
         .await
         .unwrap();
     let address = iroh::EndpointAddr::new(provider.address().id);

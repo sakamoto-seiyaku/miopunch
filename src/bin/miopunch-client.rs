@@ -14,7 +14,8 @@ use tokio::{
 };
 
 use miopunch_native_probe::client_commands::{
-    Command, Request, read_invitation, save_invitation, save_private, status,
+    Command, Request, read_invitation, read_password_file, read_recovery_card, save_invitation,
+    save_private, status,
 };
 
 fn write_value(output: &mut impl Write, value: &Value) -> std::io::Result<()> {
@@ -162,6 +163,30 @@ async fn run() -> Result<(), ClientError> {
             .await;
         }
     }
+    let password_path = if args.first().is_some_and(|action| {
+        matches!(
+            action.as_str(),
+            "prepare-replacement" | "retry-replacement" | "restore" | "recover"
+                | "export-recovery-card" | "inspect-recovery-card"
+        )
+    }) {
+        if args.len() < 3 || args[args.len() - 2] != "--password-file" {
+            return Err("this command requires --password-file <PATH>".into());
+        }
+        let path = args.pop();
+        args.pop();
+        path
+    } else {
+        None
+    };
+    if let [action, card] = args.as_slice() {
+        if action == "inspect-recovery-card" {
+            let card = read_recovery_card(card, password_path.as_deref())?;
+            let anchor = card.anchor();
+            emit(json!({"network":anchor.root.to_string(),"genesis":anchor.genesis.to_string()}))?;
+            return Ok(());
+        }
+    }
     // Every application entry that reads/mutates a node participates in the
     // same lease, including pairing and offline replacement operations.
     let owns_directory = match args.as_slice() {
@@ -174,6 +199,9 @@ async fn run() -> Result<(), ClientError> {
                 | "join-guest"
                 | "resume"
                 | "restore"
+                | "prepare-replacement"
+                | "retry-replacement"
+                | "export-recovery-card"
                 | "finalize-replacement"
         ),
         [action, _, _, _] => matches!(
@@ -193,6 +221,37 @@ async fn run() -> Result<(), ClientError> {
     } else {
         None
     };
+    if let [action, source, path] = args.as_slice() {
+        match action.as_str() {
+            "prepare-replacement" | "retry-replacement" | "export-recovery-card" => {
+                let passphrase =
+                    read_password_file(password_path.as_deref().ok_or("password file required")?)?;
+                let result = match action.as_str() {
+                    "prepare-replacement" => {
+                        NativeClient::open(source, Ipv4Addr::UNSPECIFIED)
+                            .await?
+                            .prepare_node_replacement(path, &passphrase)
+                            .await?
+                    }
+                    "retry-replacement" => {
+                        NativeClient::retry_node_replacement_backup(source, path, &passphrase)
+                            .await?
+                    }
+                    _ => {
+                        let client = NativeClient::open(source, Ipv4Addr::UNSPECIFIED).await?;
+                        let saved = client.export_recovery_card_to(path, Some(&passphrase)).await;
+                        let closed = client.close().await;
+                        saved?;
+                        closed?;
+                        json!({"saved":true})
+                    }
+                };
+                emit(result)?;
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     if let [action, source, receipt] = args.as_slice() {
         if action == "finalize-replacement" {
             let receipt = serde_json::from_slice(&std::fs::read(receipt)?)?;
@@ -231,18 +290,18 @@ async fn run() -> Result<(), ClientError> {
     }
     let client = match args.as_slice() {
         [action, path, backup] if action == "restore" => {
-            NativeClient::restore_node_replacement(
-                &std::fs::read_to_string(backup)?,
+            let passphrase =
+                read_password_file(password_path.as_deref().ok_or("password file required")?)?;
+            NativeClient::restore_node_replacement_from(
+                backup,
                 path,
                 Ipv4Addr::UNSPECIFIED,
+                &passphrase,
             )
             .await?
         }
         [action, path, card, contact] if action == "recover" => {
-            let card = miopunch_native_probe::recovery_card::RecoveryCard::import(
-                &std::fs::read_to_string(card)?,
-                None,
-            )?;
+            let card = read_recovery_card(card, password_path.as_deref())?;
             let contact: iroh::EndpointAddr = serde_json::from_slice(&std::fs::read(contact)?)?;
             NativeClient::prepare_management_recovery(
                 path,
@@ -302,8 +361,12 @@ async fn run() -> Result<(), ClientError> {
         }
         _ => {
             return Err(
-                "usage: miopunch-client create|open DATA_DIR | join DATA_DIR INVITATION_FILE"
-                    .into(),
+                "usage: miopunch-client create|open DATA_DIR | join DATA_DIR INVITATION_FILE | \
+                 prepare-replacement|retry-replacement DATA_DIR BACKUP --password-file PATH | \
+                 restore DATA_DIR BACKUP --password-file PATH | \
+                 recover DATA_DIR CARD CONTACT --password-file PATH | \
+                 export-recovery-card DATA_DIR CARD --password-file PATH | \
+                 inspect-recovery-card CARD --password-file PATH".into(),
             );
         }
     };
@@ -323,7 +386,7 @@ async fn run_client(
 ) -> Result<(), ClientError> {
     enum Ending {
         Stop(u64),
-        Replace(u64, String),
+        Replace(Value),
     }
     if ready {
         emit(json!({"event":"ready","status":status(&client).await,"address":client.address()}))?;
@@ -361,8 +424,16 @@ async fn run_client(
             if matches!(request.command, Command::Stop) {
                 return Ok::<_, ClientError>(Some(Ending::Stop(request.id)));
             }
-            if let Command::ReplacementPrepare { path } = request.command {
-                return Ok(Some(Ending::Replace(request.id, path)));
+            if matches!(request.command, Command::ReplacementPrepare { .. }) {
+                let mut response = host.dispatch_request(request).await;
+                if !host.running().await {
+                    if response["ok"] != true {
+                        response["error"] = "replacement_export_failed_host_stopped".into();
+                    }
+                    return Ok(Some(Ending::Replace(response)));
+                }
+                emit(response)?;
+                continue;
             }
             if matches!(
                 request.command,
@@ -383,18 +454,7 @@ async fn run_client(
     .await;
     // A stop response is emitted only after the SDK and owned tasks close.
     let ending_response = match result {
-        Ok(Some(Ending::Replace(id, path))) => {
-            let mut response = host
-                .dispatch_request(Request {
-                    id,
-                    command: Command::ReplacementPrepare { path },
-                })
-                .await;
-            if response["ok"] != true {
-                response["error"] = "replacement_export_failed_host_stopped".into();
-            }
-            Ok(Some(response))
-        }
+        Ok(Some(Ending::Replace(response))) => Ok(Some(response)),
         other => host
             .stop()
             .await

@@ -2,7 +2,8 @@
 //! Signatures, membership policy, SCRAM and TLS remain the shared implementations.
 use crate::applied_history::AppliedHistory;
 use crate::connection_coordinator::ControlFailure;
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::control_protocol::{AuthenticatedControl, ControlOwner, OwnedControl};
@@ -142,7 +143,9 @@ struct SavedNode {
     secret: Option<[u8; 32]>,
     #[serde(flatten)]
     device_naming: DeviceNaming,
-    #[serde(default)]
+    // Both startup and offline replacement decode through this storage field.
+    // The string returned by read_node remains the unmodified CAS token.
+    #[serde(default, deserialize_with = "crate::config_contract::decode_saved_configuration")]
     resources: Option<Configuration>,
     #[serde(default)]
     pending: Records,
@@ -709,6 +712,8 @@ struct Configuration {
     congestion_control: CongestionControl,
     relays: Vec<String>,
     disabled: Vec<String>,
+    #[serde(default)]
+    resource_permissions: ResourcePermissions,
     #[serde(default = "legacy_resource_replacement")]
     relay_replacement: bool,
     #[serde(default = "legacy_resource_replacement")]
@@ -722,11 +727,17 @@ struct Configuration {
     #[serde(default)]
     maintenance: BrowserMaintenancePolicy,
     #[serde(default)]
+    business_channel: crate::forwarding::ChannelPolicy,
+    #[serde(default)]
     irc: Vec<IrcConfiguration>,
     #[cfg(feature = "rtc-probe")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rtc_ice: Option<crate::rtc_ice_profile::RtcIceProfile>,
 }
+
+use crate::config_contract::{ResourcePermissions, ResourceUse};
+
+type RelayPermissions = Arc<RwLock<BTreeSet<String>>>;
 
 use crate::maintenance_policy::MaintenancePolicy as BrowserMaintenancePolicy;
 
@@ -762,21 +773,32 @@ fn target_address(
 
 impl Configuration {
     fn allowed_relays(&self) -> Result<Vec<RelayUrl>, JsValue> {
-        if self.relays.len() > 16 || self.disabled.len() > 64 {
-            return Err(error("too many relay resources"));
-        }
-        let disabled: Vec<_> = self
-            .disabled
-            .iter()
-            .filter_map(|url| origin(url).ok())
-            .collect();
-        let mut relays = Vec::new();
-        for value in &self.relays {
-            if !disabled.contains(&origin(value)?) {
-                relays.push(value.parse::<RelayUrl>().map_err(error)?);
-            }
-        }
-        Ok(relays)
+        crate::config_contract::effective_relays(
+            &self.resource_permissions,
+            &self.relays,
+            &self.disabled,
+        )
+        .map_err(error)
+    }
+
+    fn allows_member_data_relay(&self) -> bool {
+        !self.member_data_relay_disabled && self.resource_permissions.enabled(ResourceUse::DataRelay)
+    }
+
+    fn allows_signaling_mapping(&self, native: &str, wss: &str, logical_id: &str) -> bool {
+        self.resource_permissions.allows(wss, ResourceUse::Signaling, true, &self.disabled)
+            && !self.resource_permissions.denied(native, ResourceUse::Signaling)
+            && !self.resource_permissions.denied(logical_id, ResourceUse::Signaling)
+    }
+
+    fn allows_mqtt(&self, facility: &crate::mqtt_datagram::MqttFacility) -> bool {
+        facility.check_allowed(&self.disabled).is_ok()
+            && self.allows_signaling_mapping(&facility.native_url, &facility.wss_url, &facility.logical_id)
+    }
+
+    fn allows_irc(&self, facility: &crate::irc_datagram::IrcFacility) -> bool {
+        facility.check_allowed(&self.disabled).is_ok()
+            && self.allows_signaling_mapping(&facility.native_url, &facility.wss_url, &facility.logical_id)
     }
 
     fn validate_signaling(&self) -> Result<(), JsValue> {
@@ -848,10 +870,10 @@ impl Configuration {
             };
             if !self.mqtt.iter().any(|facility| {
                 facility.logical_id == route.facility
-                    && facility.check_allowed(&self.disabled).is_ok()
+                    && self.allows_mqtt(facility)
             }) && !self.irc.iter().any(|entry| {
                 entry.facility.logical_id == route.facility
-                    && entry.facility.check_allowed(&self.disabled).is_ok()
+                    && self.allows_irc(&entry.facility)
             }) {
                 continue;
             }
@@ -897,6 +919,7 @@ impl Default for Configuration {
                 .map(|url| url.to_string())
                 .collect(),
             disabled: Vec::new(),
+            resource_permissions: Default::default(),
             relay_replacement: false,
             mqtt_replacement: false,
             irc_replacement: false,
@@ -904,6 +927,7 @@ impl Default for Configuration {
             irc: Vec::new(),
             contact_routes: Vec::new(),
             maintenance: BrowserMaintenancePolicy::default(),
+            business_channel: crate::forwarding::ChannelPolicy::default(),
             #[cfg(feature = "rtc-probe")]
             rtc_ice: None,
         }
@@ -919,10 +943,12 @@ struct ConfigurationInput {
     rtc_enabled: Option<bool>,
     relays: Option<Vec<String>>,
     disabled: Option<Vec<String>>,
+    resource_permissions: Option<ResourcePermissions>,
     mqtt: Option<Vec<crate::mqtt_datagram::MqttFacility>>,
     irc: Option<Vec<IrcConfiguration>>,
     contact_routes: Option<Vec<ContactRoute>>,
     maintenance: Option<BrowserMaintenancePolicy>,
+    business_channel: Option<crate::forwarding::ChannelPolicy>,
     #[cfg(feature = "rtc-probe")]
     rtc_ice: Option<crate::rtc_ice_profile::RtcIceProfile>,
 }
@@ -989,6 +1015,7 @@ pub struct BrowserNetwork {
     incoming: std::rc::Rc<incoming::IncomingDispatcher>,
     member: iroh::endpoint::MemberFusionEndpoint,
     member_relay: crate::shared_member_relay::MemberRelay,
+    standby: member_standby::Runtime,
     admission: admission::AdmissionService,
     rotation: rotation::RotationRuntime,
     migration: migration::Runtime,
@@ -1131,36 +1158,33 @@ impl BrowserNetwork {
         let mut prepared =
             startup::PreparedNode::load(configuration, caller_override, startup).await?;
         let configuration = prepared.configuration();
+        let relays = configuration.allowed_relays()?;
         let pairing_receiver = prepared.pairing_receiver();
         let reopening_application = prepared.reopening_application();
         configuration.maintenance.validate().map_err(error)?;
+        let channel_budget =
+            crate::business_channel::ChannelContext::new(configuration.business_channel.clone())
+                .map_err(error)?;
         let caller_budget = caller_override.unwrap_or_else(|| {
             std::time::Duration::from_millis(configuration.maintenance.contact_timeout_ms)
         });
-        let rtc_capability =
-            crate::rtc_capability::RtcCapability::probe(configuration.rtc_enabled)?;
         #[cfg(feature = "rtc-probe")]
-        let ice_profile = {
-            let configured = configuration.rtc_ice.clone().unwrap_or_default();
-            configured.validate().map_err(error)?;
-            if rtc_capability.effective {
-                configured
-                    .check_allowed(&configuration.disabled)
-                    .map_err(error)?;
-                configured
-            } else {
-                // Keep the saved preference for a later enabled startup, but
-                // never authorize or install observers for an absent adapter.
-                crate::rtc_ice_profile::RtcIceProfile::default()
-            }
-        };
-        let relays = configuration.allowed_relays()?;
+        let ice_profile = crate::config_contract::effective_ice_profile(
+            configuration.rtc_ice.clone().unwrap_or_default(),
+            &configuration.resource_permissions,
+            &configuration.disabled,
+        )
+        .map_err(error)?;
+        let rtc_permitted = configuration.rtc_enabled;
+        #[cfg(feature = "rtc-probe")]
+        let rtc_permitted = rtc_permitted && ice_profile.is_some();
+        let rtc_capability = crate::rtc_capability::RtcCapability::probe(rtc_permitted)?;
         configuration.validate_signaling()?;
         let pending_migration = prepared.migration_resources(&configuration);
         let signaling_config = pending_migration.as_ref().unwrap_or(&configuration);
         let mut mqtt = Vec::new();
         for facility in &signaling_config.mqtt {
-            if facility.check_allowed(&configuration.disabled).is_ok() {
+            if signaling_config.allows_mqtt(facility) {
                 mqtt.push((
                     facility.clone(),
                     crate::mqtt::BrowserMqttTransport::new(facility, &configuration.disabled)?,
@@ -1169,11 +1193,7 @@ impl BrowserNetwork {
         }
         let mut irc = Vec::new();
         for entry in &signaling_config.irc {
-            if entry
-                .facility
-                .check_allowed(&configuration.disabled)
-                .is_ok()
-            {
+            if signaling_config.allows_irc(&entry.facility) {
                 let mut profile = entry.profile.clone();
                 if caller_override.is_some() {
                     profile.attempt_ms = profile.attempt_ms.min(
@@ -1197,7 +1217,7 @@ impl BrowserNetwork {
             .member_data
             .as_ref()
             .filter(|entry| {
-                entry.forward_data && !entry.disabled && !configuration.member_data_relay_disabled
+                entry.forward_data && !entry.disabled && configuration.allows_member_data_relay()
             })
             .map(|entry| {
                 entry
@@ -1213,7 +1233,7 @@ impl BrowserNetwork {
             installed_direct.push(crate::rtc_transport::TRANSPORT_ID);
         }
         let member_relay =
-            crate::shared_member_relay::MemberRelay::new(!configuration.member_data_relay_disabled);
+            crate::shared_member_relay::MemberRelay::new(configuration.allows_member_data_relay());
         let installed_relay = vec![crate::member_data::DATA_TRANSPORT_ID];
         let path_selector = configuration
             .path_selection
@@ -1223,7 +1243,8 @@ impl BrowserNetwork {
             ))
             .map_err(error)?;
         let congestion_control = configuration.congestion_control;
-        let standby_member_limit = configuration.maintenance.standby_member_limit;
+        let standby_policy = configuration.maintenance.clone();
+        let standby_member_limit = standby_policy.standby_member_limit;
         let (saved, committed, lease) = prepared.commit(configuration).await?;
         let has_carriers = !(relays.is_empty() && mqtt.is_empty() && irc.is_empty());
         // Reopened applicants can read saved progress while paths reconnect.
@@ -1237,7 +1258,6 @@ impl BrowserNetwork {
             ));
         }
         let relay_map = RelayMode::custom(relays.clone()).relay_map();
-        let allowed_relays = relay_map.clone();
         let gate = BrowserGate::with_runtime(
             &saved,
             committed.clone(),
@@ -1247,6 +1267,7 @@ impl BrowserNetwork {
             member_relay.clone(),
             pairing_receiver,
         );
+        let allowed_relays = gate.relay_permissions();
         let mut signaling: Vec<iroh::RelayUrl> = mqtt
             .iter()
             .map(|(facility, _)| facility.wss_url.parse().unwrap())
@@ -1289,15 +1310,9 @@ impl BrowserNetwork {
                 .relay_mode(RelayMode::Custom(relay_map.clone()))
                 .relay_resource_policy(
                     RelayResourcePolicy::new(move |url, usage| match usage {
-                        RelayResourceUse::DataRelay => {
-                            origin(url.as_str()).is_ok_and(|url_origin| {
-                                allowed_relays.urls::<Vec<_>>().iter().any(|relay| {
-                                    origin(relay.as_str())
-                                        .as_ref()
-                                        .is_ok_and(|origin| *origin == url_origin)
-                                })
-                            })
-                        }
+                        RelayResourceUse::DataRelay => origin(url.as_str()).is_ok_and(|origin| {
+                            allowed_relays.read().unwrap().contains(&origin)
+                        }),
                         RelayResourceUse::Signaling => signaling.contains(url),
                         _ => false,
                     })
@@ -1359,8 +1374,12 @@ impl BrowserNetwork {
             builder = builder.add_custom_transport(Arc::new(transport.clone()));
         }
         #[cfg(feature = "rtc-probe")]
-        let rtc_transport =
-            crate::rtc_transport::RtcTransport::with_ice_profile(ice_profile).map_err(error)?;
+        let rtc_transport = if rtc_capability.effective {
+            crate::rtc_transport::RtcTransport::with_ice_profile(ice_profile.unwrap())
+                .map_err(error)?
+        } else {
+            crate::rtc_transport::RtcTransport::new()
+        };
         #[cfg(feature = "rtc-probe")]
         {
             rtc_transport.set_resource_allowed(rtc_capability.effective);
@@ -1375,7 +1394,7 @@ impl BrowserNetwork {
                 member_services::FUSED_MEMBER_ALPN,
                 gate.clone(),
                 iroh::endpoint::MemberRetention::Standby(
-                    standby_member_limit.unwrap_or(usize::MAX),
+                    crate::standby_schedule::retention_limit(standby_member_limit),
                 ),
             )
             .await
@@ -1435,8 +1454,6 @@ impl BrowserNetwork {
         }
         let incoming = incoming::IncomingDispatcher::start(endpoint.clone());
         gate.install_active_responder(&endpoint, &incoming);
-        let channel_budget = crate::business_channel::ChannelContext::new(Default::default())
-            .expect("default channel limits");
         let files = files::BrowserFiles::start(
             endpoint.clone(),
             gate.clone(),
@@ -1484,6 +1501,7 @@ impl BrowserNetwork {
             member_relay,
             endpoint,
             incoming,
+            standby: Default::default(),
             admission,
             rotation: Default::default(),
             migration: Default::default(),
@@ -1530,6 +1548,7 @@ impl BrowserNetwork {
             .admission
             .start_receipts(&network, network.lease.as_ref().unwrap().0);
         network.services.start_member_sync(&network);
+        network.standby = member_standby::Runtime::start(&network, standby_policy);
         network
             .files
             .start_reconciling(network.service_dialer(), caller_budget);
@@ -1849,6 +1868,7 @@ impl BrowserNetwork {
     /// Disconnect only. Closing, freezing or reclaiming a page never authors
     /// a membership Remove, and successful saved admission survives restart.
     pub async fn close(&mut self) {
+        self.standby.cancel();
         self.forwarding.close().await;
         self.stop_runtime().await;
         if let Some(lease) = self.lease.take() {
@@ -1856,6 +1876,7 @@ impl BrowserNetwork {
         }
     }
     pub(super) async fn stop_runtime(&mut self) {
+        self.standby.stop().await;
         self.migration.stop().await;
         self.terminal.close().await;
         self.web.close().await;
@@ -2139,6 +2160,9 @@ mod management;
 mod admission;
 #[path = "network_migration.rs"]
 mod migration;
+
+#[path = "member_standby.rs"]
+mod member_standby;
 
 #[path = "member_connection.rs"]
 mod member_connection;

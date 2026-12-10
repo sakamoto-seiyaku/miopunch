@@ -89,8 +89,8 @@ use super::{
     },
     agent_worker::{AgentBridgeConfig, WindowsAgentBackend, run_agent_bridge_session},
     config::{
-        ServiceConfig, strip_verbatim_prefix, validate_production_install_path,
-        validate_service_name,
+        ServiceConfig, prepare_machine_data, strip_verbatim_prefix,
+        validate_production_install_path, validate_service_name,
     },
     ipc::{
         ControlMessage, FrameReader, HANDSHAKE_TIMEOUT, HardenedPipeListener, PipeRole,
@@ -323,8 +323,10 @@ fn append_durable_service_log(logs_dir: &Path, level: &str, message: &str) {
         "[ts={millis} pid={} level={level}] {message}\n",
         std::process::id()
     );
-    let _ = fs::create_dir_all(logs_dir)
-        .and_then(|()| fs::OpenOptions::new().create(true).append(true).open(path))
+    let _ = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
         .and_then(|mut file| file.write_all(line.as_bytes()));
 }
 
@@ -379,12 +381,11 @@ pub fn install_service(exe_path: &Path, config: &ServiceConfig) -> Result<(), St
         validate_production_install_path(&clean_exe, &allowed)?;
     }
 
-    let _ = fs::create_dir_all(config.logs_dir());
-
     // SAFETY: Null machine/database selects the local active SCM database.
     let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
         .map(ScHandleGuard)
         .map_err(|err| format!("OpenSCManagerW failed: {err}"))?;
+    let _secured_state = prepare_machine_data(config)?;
 
     let wide_name = encode_wide(&config.service_name);
     let wide_display = encode_wide(&config.display_name());
@@ -896,27 +897,34 @@ fn service_main_inner() {
     reporter.report_start_pending(10_000);
 
     let logs_dir = bootstrap.config.logs_dir();
-    append_durable_service_log(
-        &logs_dir,
-        "INFO",
-        &format!(
-            "service_main starting service='{}' data_dir='{}'",
-            bootstrap.config.service_name,
-            bootstrap.config.data_dir.display()
-        ),
-    );
+    let secured_state = prepare_machine_data(&bootstrap.config);
+    let runtime_result = if let Err(err) = &secured_state {
+        error!(%err, "refusing to start with unsecured service state");
+        Err(err.clone())
+    } else {
+        append_durable_service_log(
+            &logs_dir,
+            "INFO",
+            &format!(
+                "service_main starting service='{}' data_dir='{}'",
+                bootstrap.config.service_name,
+                bootstrap.config.data_dir.display()
+            ),
+        );
 
-    let runtime_fn = bootstrap.runtime_fn;
-    let config = bootstrap.config;
-    let runtime_reporter = reporter.clone();
-    let runtime_result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        (runtime_fn)(config, event_rx, runtime_reporter)
-    })) {
-        Ok(res) => res,
-        Err(payload) => Err(format!(
-            "service runtime panicked: {}",
-            panic_payload_message(payload)
-        )),
+        let runtime_fn = bootstrap.runtime_fn;
+        let mut config = bootstrap.config;
+        let runtime_reporter = reporter.clone();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            config.load_operator_sid()?;
+            (runtime_fn)(config, event_rx, runtime_reporter)
+        })) {
+            Ok(res) => res,
+            Err(payload) => Err(format!(
+                "service runtime panicked: {}",
+                panic_payload_message(payload)
+            )),
+        }
     };
 
     reporter.report_stop_pending(5_000);
@@ -928,10 +936,12 @@ fn service_main_inner() {
 
     // Persist any fatal runtime reason BEFORE reporting SERVICE_STOPPED because SCM
     // may terminate the service process immediately after SERVICE_STOPPED.
-    if let Err(err) = &runtime_result {
-        append_durable_service_log(&logs_dir, "ERROR", &format!("service fatal error: {err}"));
-    } else {
-        append_durable_service_log(&logs_dir, "INFO", "service stopped cleanly");
+    if secured_state.is_ok() {
+        if let Err(err) = &runtime_result {
+            append_durable_service_log(&logs_dir, "ERROR", &format!("service fatal error: {err}"));
+        } else {
+            append_durable_service_log(&logs_dir, "INFO", "service stopped cleanly");
+        }
     }
 
     reporter.report_stopped(runtime_result.is_ok());
@@ -1979,7 +1989,6 @@ async fn run_agent_pipe_accept_loop(
 }
 
 fn open_service_link_log(logs_dir: &Path) -> std::io::Result<(PathBuf, LinkLog)> {
-    fs::create_dir_all(logs_dir)?;
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(std::io::Error::other)?;

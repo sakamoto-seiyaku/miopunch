@@ -1,14 +1,14 @@
-//! Device/session-local genesis elevation authors real root-signed records.
-//! Remote receipt and durable replay continue to use the causal verifier;
-//! neither a session handle nor its local lifetime is a network authority.
+//! One explicit local confirmation can author one root-signed management record.
+//! Remote receipt and durable replay continue to use the causal verifier.
 use std::time::{Duration, Instant};
 
 use p2panda_auth::{Access, GroupsExtensionArgs};
-use p2panda_core::{Hash, Header, SigningKey};
+use p2panda_core::{Hash, Header, SigningKey, VerifyingKey};
 use thiserror::Error;
 
+use crate::admission_rotation::RotationCommit;
 use crate::genesis_recovery::GenesisCredential;
-use crate::management_auth::ManagementExtension;
+use crate::management_auth::{GenesisConfirmation, ManagementExtension};
 use crate::management_store::{ManagementRecord, StoreError};
 use crate::native_network::{NativeNetwork, NodeError};
 
@@ -27,11 +27,11 @@ pub struct ManagementResult {
 pub enum ManagementError {
     #[error("management session belongs to another node instance or has ended")]
     InvalidSession,
-    #[error("a current genesis elevation is required")]
+    #[error("the exact genesis operation must be confirmed")]
     ElevationRequired,
     #[error("genesis credential does not match this network and canonical Create")]
     InvalidCredential,
-    #[error("elevation duration must be nonzero and representable")]
+    #[error("confirmation timeout must be between zero (exclusive) and 60 seconds")]
     InvalidWindow,
     #[error("management validation or storage failed: {0}")]
     Store(#[from] StoreError),
@@ -39,64 +39,50 @@ pub enum ManagementError {
     Node(#[from] NodeError),
 }
 
-struct Elevation {
-    root: SigningKey,
+struct PendingManagement {
+    confirmation: GenesisConfirmation,
     deadline: Instant,
 }
 
-/// An opaque, non-cloneable local management session. Each session owns its
-/// own credential window. It cannot be serialized or transferred to another
-/// open node, including a reopened instance of the same device.
+/// A local, non-cloneable session tied to one open instance of a node.
 pub struct ManagementSession {
     node_instance: [u8; 16],
     ended: bool,
-    elevation: Option<Elevation>,
+    management: Option<PendingManagement>,
+    // Once a rotation has started, its confirmation may wait for durable ACKs.
+    // It signs at most one completion of this exact proposal.
+    pub(crate) rotation: Option<RotationCommit>,
 }
 
 impl ManagementSession {
     pub fn exit_genesis_elevation(&mut self) {
-        self.elevation = None;
+        self.management = None;
+        self.rotation = None;
     }
 
     pub fn end(&mut self) {
         self.exit_genesis_elevation();
         self.ended = true;
     }
-
-    /// Secret-free feedback only; signing always checks the window again.
-    pub fn elevation_remaining(&mut self) -> Option<Duration> {
-        let remaining = self
-            .elevation
-            .as_ref()?
-            .deadline
-            .checked_duration_since(Instant::now());
-        match remaining {
-            Some(remaining) if !remaining.is_zero() => Some(remaining),
-            _ => {
-                self.exit_genesis_elevation();
-                None
-            }
-        }
-    }
 }
 
 impl NativeNetwork {
-    pub(crate) fn genesis_author<'a>(
+    pub(crate) fn checked_genesis_key(
         &self,
-        session: &'a mut ManagementSession,
-    ) -> Result<&'a SigningKey, ManagementError> {
-        self.check_management_session(session)?;
-        session
-            .elevation_remaining()
-            .ok_or(ManagementError::ElevationRequired)?;
-        Ok(&session.elevation.as_ref().unwrap().root)
+        credential: GenesisCredential,
+    ) -> Result<SigningKey, ManagementError> {
+        if credential.anchor() != self.anchor {
+            return Err(ManagementError::InvalidCredential);
+        }
+        Ok(credential.into_signing_key())
     }
 
     pub fn begin_management_session(&self) -> ManagementSession {
         ManagementSession {
             node_instance: self.management_instance,
             ended: false,
-            elevation: None,
+            management: None,
+            rotation: None,
         }
     }
 
@@ -110,28 +96,76 @@ impl NativeNetwork {
         Ok(())
     }
 
-    /// Supply the independent root private key AND trusted canonical Create
-    /// hash. Opening a creator's stored data never automatically elevates it.
-    /// The caller chooses a finite window; re-verification replaces that window.
-    pub fn elevate_genesis(
+    /// Confirm only this action, target and current target grant on this network.
+    /// The timeout bounds the interaction before the first execution attempt.
+    pub fn confirm_genesis_action(
         &self,
         session: &mut ManagementSession,
         credential: GenesisCredential,
-        window: Duration,
+        action: ManagementAction,
+        timeout: Duration,
     ) -> Result<(), ManagementError> {
         self.check_management_session(session)?;
-        if credential.anchor() != self.anchor {
-            return Err(ManagementError::InvalidCredential);
+        session.management = None;
+        if timeout.is_zero() || timeout > Duration::from_secs(60) {
+            return Err(ManagementError::InvalidWindow);
         }
-        let deadline = Instant::now()
-            .checked_add(window)
-            .filter(|_| !window.is_zero())
-            .ok_or(ManagementError::InvalidWindow)?;
-        session.elevation = Some(Elevation {
-            root: credential.into_signing_key(),
-            deadline,
+        let author = self.checked_genesis_key(credential)?;
+        let current = self.management_target_access(action.target());
+        let fingerprint = self.action_fingerprint(action, current)?;
+        let confirmation = GenesisConfirmation::new(self.anchor, fingerprint, author)
+            .ok_or(ManagementError::InvalidCredential)?;
+        session.management = Some(PendingManagement {
+            confirmation,
+            deadline: Instant::now() + timeout,
         });
         Ok(())
+    }
+
+    /// Check a prerequisite for this exact management action without signing.
+    /// Only `manage` can consume it to author the record.
+    pub fn management_confirmation_matches(
+        &self,
+        session: &ManagementSession,
+        action: ManagementAction,
+    ) -> bool {
+        let Some(pending) = session.management.as_ref() else {
+            return false;
+        };
+        if self.check_management_session(session).is_err() || pending.deadline <= Instant::now() {
+            return false;
+        }
+        let current = self.management_target_access(action.target());
+        self.action_fingerprint(action, current)
+            .is_ok_and(|fingerprint| pending.confirmation.matches(self.anchor, fingerprint))
+    }
+
+    fn management_target_access(&self, target: VerifyingKey) -> Option<Access> {
+        self.store
+            .nodes()
+            .into_iter()
+            .find_map(|(node, access)| (node == target).then_some(access))
+    }
+
+    fn action_fingerprint(
+        &self,
+        action: ManagementAction,
+        current_access: Option<Access>,
+    ) -> Result<Hash, StoreError> {
+        let target = action.target();
+        let current_grant = current_access.as_ref().and_then(|access| {
+            let auth = self.store.authorization();
+            auth.authorization_origin_at(target, &auth.tips(), *access == Access::manage())
+        });
+        let operation = action.group_action(current_access.clone());
+        let bytes = p2panda_core::cbor::encode_cbor(&(
+            "miopunch/genesis-management-confirmation/1",
+            self.anchor,
+            operation,
+            current_access,
+            current_grant,
+        ))?;
+        Ok(Hash::digest(bytes))
     }
 
     /// Author against verified current causal heads, preflight with the same
@@ -143,27 +177,38 @@ impl NativeNetwork {
         action: ManagementAction,
     ) -> Result<ManagementResult, ManagementError> {
         self.check_management_session(session)?;
+        // Spend the handle before any asynchronous work, even if the request
+        // turns out to be stale, mismatched, or cannot be committed.
+        let pending = session.management.take();
         self.store.apply_ready().await?;
         self.refresh_authorization();
         let target = action.target();
-        let current = self
-            .store
-            .nodes()
-            .into_iter()
-            .find(|(node, _)| *node == target)
-            .map(|(_, access)| access);
+        let current = self.management_target_access(target);
+        let privileged = action.requires_genesis(current.clone());
+        let signed_action = action.group_action(current.clone());
+        let author_id = if privileged {
+            self.anchor.root
+        } else {
+            self.node_key.verifying_key()
+        };
+        let confirmed = if let Some(pending) = pending {
+            let expected = self.action_fingerprint(action, current.clone())?;
+            if pending.deadline <= Instant::now()
+                || !pending.confirmation.matches(self.anchor, expected)
+            {
+                return Err(ManagementError::ElevationRequired);
+            }
+            Some((pending, expected))
+        } else if privileged {
+            return Err(ManagementError::ElevationRequired);
+        } else {
+            None
+        };
         if matches!(action, ManagementAction::AddMember(_))
             || matches!(action, ManagementAction::AppointAdministrator(_)) && current.is_none()
         {
             self.store.ensure_admissions_open().await?;
         }
-        let privileged = action.requires_genesis(current.clone());
-        let signed_action = action.group_action(current);
-        let author_id = if privileged {
-            self.genesis_author(session)?.verifying_key()
-        } else {
-            self.node_key.verifying_key()
-        };
         let log_id = loop {
             let candidate = rand::random();
             if !self.store.has_author_log_id(author_id, candidate) {
@@ -179,12 +224,16 @@ impl NativeNetwork {
                 dependencies: self.store.tips(),
             },
         };
-        // Check immediately before signing, after asynchronous recovery and
-        // potentially costly graph/log preparation. No root key is borrowed
-        // for a signature after this session's window has expired.
         let header = if privileged {
+            let (pending, expected) = confirmed
+                .filter(|(pending, _)| pending.deadline > Instant::now())
+                .ok_or(ManagementError::ElevationRequired)?;
+            let author = pending
+                .confirmation
+                .consume(self.anchor, expected)
+                .ok_or(ManagementError::ElevationRequired)?;
             Header::<ManagementExtension>::builder()
-                .build(self.genesis_author(session)?, extension)
+                .build(&author, extension)
                 .encode()
         } else {
             Header::<ManagementExtension>::builder()
@@ -194,12 +243,7 @@ impl NativeNetwork {
         self.store
             .validate_local_record(&ManagementRecord::new(header.clone(), None))?;
         let record = self.ingest_management_record(&header, None).await?;
-        let effective_access = self
-            .store
-            .nodes()
-            .into_iter()
-            .find(|(node, _)| *node == target)
-            .map(|(_, access)| access);
+        let effective_access = self.management_target_access(target);
         Ok(ManagementResult {
             record,
             action,
@@ -212,35 +256,48 @@ impl NativeNetwork {
 mod tests {
     use super::*;
 
-    #[test]
-    fn elevation_window_remains_reusable_until_expiry_or_exit() {
-        let mut session = ManagementSession {
-            node_instance: [0; 16],
-            ended: false,
-            elevation: Some(Elevation {
-                root: SigningKey::generate(),
-                deadline: Instant::now() + Duration::from_secs(60),
-            }),
-        };
-        assert!(session.elevation_remaining().is_some());
-        assert!(session.elevation_remaining().is_some());
+    #[tokio::test]
+    async fn management_confirmation_is_spent_on_success_and_cannot_target_another_device() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut node = NativeNetwork::create(directory.path().join("node"))
+            .await
+            .unwrap();
+        let first = SigningKey::generate().verifying_key();
+        let second = SigningKey::generate().verifying_key();
+        let appoint = ManagementAction::AppointAdministrator(first);
+        let other = ManagementAction::AppointAdministrator(second);
+        let mut session = node.begin_management_session();
 
-        session.exit_genesis_elevation();
-        assert_eq!(session.elevation_remaining(), None);
+        node.confirm_genesis_action(
+            &mut session,
+            node.saved_genesis_credential().unwrap(),
+            appoint,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let appointed = node.manage(&mut session, appoint).await.unwrap();
+        assert_eq!(appointed.effective_access, Some(Access::manage()));
+        assert!(matches!(
+            node.manage(&mut session, appoint).await,
+            Err(ManagementError::ElevationRequired)
+        ));
 
-        session.elevation = Some(Elevation {
-            root: SigningKey::generate(),
-            deadline: Instant::now(),
-        });
-        assert_eq!(session.elevation_remaining(), None);
-        assert!(session.elevation.is_none());
-
-        session.elevation = Some(Elevation {
-            root: SigningKey::generate(),
-            deadline: Instant::now() + Duration::from_secs(60),
-        });
-        session.end();
-        assert!(session.ended);
-        assert_eq!(session.elevation_remaining(), None);
+        node.confirm_genesis_action(
+            &mut session,
+            node.saved_genesis_credential().unwrap(),
+            appoint,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(matches!(
+            node.manage(&mut session, other).await,
+            Err(ManagementError::ElevationRequired)
+        ));
+        assert!(matches!(
+            node.manage(&mut session, appoint).await,
+            Err(ManagementError::ElevationRequired)
+        ));
+        assert_eq!(node.management_target_access(second), None);
+        node.close().await;
     }
 }

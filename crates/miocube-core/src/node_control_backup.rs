@@ -4,28 +4,97 @@ use std::io;
 
 use p2panda_core::{Hash, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use zeroize::ZeroizeOnDrop;
 
-#[derive(Clone, Serialize, Deserialize)]
+use crate::{encrypted_envelope, management_auth::NetworkAnchor};
+
+const PURPOSE: &str = "miocube.control_backup.v1";
+const MAX_PLAINTEXT_LEN: usize = 80 * 1024 * 1024;
+
+/// A separate encrypted control archive, distinct from a complete NodeBackup.
+pub struct ControlBackup {
+    pub admission: AdmissionLedger,
+    pub rotation: NativeRotationState,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ControlBackupPayload<A, R> {
+    network: NetworkAnchor,
+    admission: A,
+    rotation: R,
+}
+
+impl ControlBackup {
+    pub fn export_encrypted(&self, network: NetworkAnchor, passphrase: &str) -> io::Result<String> {
+        encrypted_envelope::validate_passphrase(passphrase)?;
+        self.admission.verify_shape()?;
+        self.rotation.verify_cryptographic(network)?;
+        encrypted_envelope::seal_json(
+            PURPOSE,
+            passphrase,
+            &ControlBackupPayload {
+                network,
+                admission: &self.admission,
+                rotation: &self.rotation,
+            },
+            MAX_PLAINTEXT_LEN,
+        )
+    }
+
+    pub fn import_encrypted(
+        text: &str,
+        network: NetworkAnchor,
+        passphrase: &str,
+    ) -> io::Result<Self> {
+        let payload = encrypted_envelope::open(PURPOSE, passphrase, text, MAX_PLAINTEXT_LEN)?;
+        let ControlBackupPayload {
+            network: saved_network,
+            admission,
+            rotation,
+        }: ControlBackupPayload<AdmissionLedger, NativeRotationState> =
+            serde_json::from_slice(&payload)?;
+        if saved_network != network {
+            return Err(invalid());
+        }
+        admission.verify_shape()?;
+        rotation.verify_cryptographic(network)?;
+        Ok(Self { admission, rotation })
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct SavedCode {
     pub token: [u8; 32],
+    #[zeroize(skip)]
     pub origin: Hash,
+    #[zeroize(skip)]
     pub expires: u64,
+    #[zeroize(skip)]
     pub limit: Option<u64>,
+    #[zeroize(skip)]
     pub used: u64,
+    #[zeroize(skip)]
     pub revoked: bool,
     #[serde(default)]
+    #[zeroize(skip)]
     pub stopped: bool,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct SavedApproval {
+    #[zeroize(skip)]
     pub applicant: VerifyingKey,
+    #[zeroize(skip)]
     pub request: [u8; 16],
+    #[zeroize(skip)]
     pub authorization: Option<Hash>,
     pub code: Option<[u8; 32]>,
+    #[zeroize(skip)]
     pub complete: bool,
     #[serde(default)]
+    #[zeroize(skip)]
     pub rejected: bool,
     #[serde(default)]
+    #[zeroize(skip)]
     pub delivery_phase: Option<u8>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -59,9 +128,9 @@ impl AdmissionLedger {
             let actual = self
                 .approvals
                 .iter()
-                .filter(|a| a.code == Some(code.token) && a.authorization.is_some())
+                .filter(|a| a.code.as_ref() == Some(&code.token) && a.authorization.is_some())
                 .count() as u64;
-            if !codes.insert(code.token)
+            if !codes.insert(&code.token)
                 || code.used != actual
                 || code.limit == Some(0)
                 || code.limit.is_some_and(|limit| code.used > limit)
@@ -72,7 +141,7 @@ impl AdmissionLedger {
         let mut requests = std::collections::BTreeSet::new();
         for approval in &self.approvals {
             if !requests.insert((approval.applicant, approval.request))
-                || approval.code.is_some_and(|t| !codes.contains(&t))
+                || approval.code.as_ref().is_some_and(|t| !codes.contains(&t))
                 || approval.complete && approval.authorization.is_none()
                 || approval.rejected
                     && (approval.authorization.is_some() || approval.code.is_some())
@@ -132,8 +201,9 @@ pub struct RetainedRotationAck {
     pub member: [u8; 32],
     pub acknowledgement: Vec<u8>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct RetainedRotationMaterial {
+    #[zeroize(skip)]
     pub generation: u64,
     pub bytes: Vec<u8>,
 }
@@ -249,7 +319,7 @@ impl NativeRotationState {
             }
         }
         for material in &self.materials {
-            let bytes: [u8; 32] = material
+            let bytes: &[u8; 32] = material
                 .bytes
                 .as_slice()
                 .try_into()
@@ -258,7 +328,7 @@ impl NativeRotationState {
                 return Err(invalid());
             };
             let scope = AdmissionScope::new(saved.proposal.network, saved.proposal.generation);
-            let secret = AdmissionSecret::from_saved(bytes);
+            let secret = AdmissionSecret::from_saved(*bytes);
             if secret.fingerprint(&scope) != saved.proposal.fingerprint {
                 return Err(invalid());
             }
@@ -297,6 +367,29 @@ mod tests {
         management_auth::NetworkAnchor,
     };
     use p2panda_core::SigningKey;
+
+    #[test]
+    fn control_archive_is_encrypted_and_bound_to_its_network_and_purpose() {
+        let network = NetworkAnchor {
+            root: SigningKey::generate().verifying_key(),
+            genesis: Hash::digest(b"original Create"),
+        };
+        let archive = ControlBackup {
+            admission: AdmissionLedger::default(),
+            rotation: NativeRotationState::default(),
+        };
+        let passphrase = "test control passphrase";
+        assert!(archive.export_encrypted(network, "").is_err());
+        let envelope = archive.export_encrypted(network, passphrase).unwrap();
+        let restored = ControlBackup::import_encrypted(&envelope, network, passphrase).unwrap();
+        assert!(restored.admission.codes.is_empty());
+        let other_network = NetworkAnchor {
+            genesis: Hash::digest(b"other Create"),
+            ..network
+        };
+        assert!(ControlBackup::import_encrypted(&envelope, other_network, passphrase).is_err());
+        assert!(crate::node_backup::NodeBackup::import_encrypted(&envelope, passphrase).is_err());
+    }
 
     fn sample_rotation_state() -> (NetworkAnchor, NativeRotationState) {
         let root = SigningKey::generate();

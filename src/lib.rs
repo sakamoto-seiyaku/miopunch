@@ -93,6 +93,10 @@ pub mod client_host;
 #[cfg(target_os = "linux")]
 pub mod headless_host;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod spool_file;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod netcheck;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod windows_service;
 use miocube_core::state_observation;
 mod native_control_backup;
@@ -109,6 +113,7 @@ mod native_services;
 pub mod network_migration;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_migration;
+pub use miocube_core::encrypted_envelope;
 pub use miocube_core::node_backup;
 pub use miocube_core::node_control_backup;
 pub mod offline_replica;

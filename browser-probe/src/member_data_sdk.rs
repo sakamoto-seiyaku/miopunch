@@ -29,6 +29,9 @@ impl BrowserNetwork {
     pub async fn set_member_data_relay_enabled(&mut self, enabled: bool) -> Result<(), JsValue> {
         self.gate.update_saved(|saved| {
             let resources = saved.resources.as_mut().ok_or_else(rejected)?;
+            if enabled && !resources.resource_permissions.enabled(ResourceUse::DataRelay) {
+                return Err(error("data relay is disabled by the resource permission policy"));
+            }
             resources.member_data_relay_disabled = !enabled;
             Ok(())
         }).await?;

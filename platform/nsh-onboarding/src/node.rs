@@ -6,10 +6,6 @@ use miocube_types::links::LinkThroughputMode;
 use miocube_types::{NetworkId as NetworkAnchor, NodeId as EndpointId};
 #[cfg(all(feature = "host-runtime", any(windows, test)))]
 use miopunch_native_probe::{management_auth::NetworkAnchor, native_client::EndpointId};
-#[cfg(all(windows, feature = "host-runtime"))]
-use miopunch_native_probe::{
-    native_client::NativeClient, windows_service::user_bridge::UserControlClient,
-};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
@@ -18,9 +14,11 @@ use std::{
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 #[cfg(feature = "host-runtime")]
+pub(crate) mod backend;
+#[cfg(feature = "host-runtime")]
 mod runtime;
 #[cfg(all(test, feature = "host-runtime"))]
-pub(crate) use runtime::stage_from_status;
+pub(crate) use backend::stage_from_status;
 #[cfg(feature = "host-runtime")]
 pub use runtime::worker;
 
@@ -52,6 +50,11 @@ pub enum RuntimeMode {
 }
 
 impl RuntimeMode {
+    #[cfg(windows)]
+    pub(crate) fn background_service_controls(&self) -> bool {
+        self.is_service_attached()
+    }
+
     pub fn is_service_attached(&self) -> bool {
         matches!(self, Self::ServiceAttached { .. })
     }
@@ -182,10 +185,21 @@ pub enum Stage {
     Removed,
 }
 
+pub(crate) const RECOVERY_PASSPHRASE_REQUIRED: &str = "请输入口令以加密恢复卡。";
+
 #[cfg_attr(not(feature = "host-runtime"), allow(dead_code))] // The offline worker only acknowledges shutdown.
 pub enum Action {
     Create(String),
-    ExportRecovery(PathBuf, Option<oneshot::Sender<Result<(), String>>>),
+    ExportRecovery {
+        path: PathBuf,
+        passphrase: String,
+        receipt: Option<oneshot::Sender<Result<(), String>>>,
+    },
+    #[cfg(all(feature = "host-runtime", any(windows, test)))]
+    ExportDiagnosticLog {
+        path: PathBuf,
+        receipt: oneshot::Sender<Result<(), String>>,
+    },
     RecoverySaved,
     Join(String, String),
     Pair(String),
@@ -227,15 +241,7 @@ pub enum Action {
 }
 
 #[cfg(all(windows, feature = "host-runtime"))]
-#[derive(Default)]
-pub(crate) struct ActiveHandle {
-    client: std::sync::Weak<NativeClient>,
-    service_control: Option<Arc<UserControlClient>>,
-    runtime: Option<tokio::runtime::Handle>,
-}
-
-#[cfg(all(windows, feature = "host-runtime"))]
-type ActiveClient = Arc<Mutex<ActiveHandle>>;
+type ActiveClient = Arc<Mutex<backend::ActiveHandle>>;
 
 pub struct Worker {
     pub sender: UnboundedSender<Action>,

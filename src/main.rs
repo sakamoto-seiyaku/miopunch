@@ -23,7 +23,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use miopunch_native_probe::mqtt_transport::{MqttTransport, Traffic as MqttTraffic};
-use miopunch_native_probe::native_network::{NativeNetwork, NodeStatus};
+use miopunch_native_probe::native_network::{NativeNetwork, NodeStatus, prefer_product_cipher};
 use miopunch_native_probe::tcp_transport;
 use tcp_transport::{TcpOnly, TcpTransport, Traffic};
 
@@ -105,7 +105,7 @@ fn quic_config() -> QuicTransportConfig {
 }
 
 async fn raw_endpoint(key: &SigningKey, bind_ip: Ipv4Addr) -> Result<Endpoint, Box<dyn Error>> {
-    let endpoint = Endpoint::builder(presets::Minimal)
+    let endpoint = prefer_product_cipher(Endpoint::builder(presets::Minimal))
         .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
         .secret_key(iroh_secret(key))
         .transport_config(quic_config())
@@ -149,7 +149,7 @@ async fn tcp_endpoint(
     key: &SigningKey,
     transport: Arc<TcpTransport>,
 ) -> Result<Endpoint, Box<dyn Error>> {
-    Ok(Endpoint::builder(presets::Minimal)
+    Ok(prefer_product_cipher(Endpoint::builder(presets::Minimal))
         .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
         .secret_key(iroh_secret(key))
         .transport_config(quic_config())
@@ -218,7 +218,7 @@ async fn mqtt_endpoint(
     key: &SigningKey,
     transport: Arc<MqttTransport>,
 ) -> Result<Endpoint, Box<dyn Error>> {
-    Ok(Endpoint::builder(presets::Minimal)
+    Ok(prefer_product_cipher(Endpoint::builder(presets::Minimal))
         .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
         .secret_key(iroh_secret(key))
         .transport_config(quic_config())
@@ -346,7 +346,7 @@ async fn serve_wrapped(key: &SigningKey, bind_ip: Ipv4Addr) -> Result<(), Box<dy
         .signing_key(key.clone())
         .config(panda_config(bind_ip))
         .endpoint_builder_hook(|builder| {
-            builder
+            prefer_product_cipher(builder)
                 .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
                 .transport_config(quic_config())
         })
@@ -387,7 +387,7 @@ async fn send_wrapped(
         .signing_key(key.clone())
         .config(panda_config(bind_ip))
         .endpoint_builder_hook(move |builder| {
-            builder
+            prefer_product_cipher(builder)
                 .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
                 .address_lookup(lookup.clone())
                 .transport_config(quic_config())

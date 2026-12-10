@@ -49,7 +49,7 @@ fn requires_replacement_qualification(command: &Command) -> bool {
             | Command::Ping { .. }
             | Command::Sync { .. }
             | Command::Manage { .. }
-            | Command::Elevate { .. }
+            | Command::ConfirmGenesisAction { .. }
     )
 }
 
@@ -187,11 +187,13 @@ enum Command {
         action: Action,
         target: p2panda_core::VerifyingKey,
     },
-    Elevate {
+    ConfirmGenesisAction {
         path: String,
         seconds: u64,
+        action: Action,
+        target: p2panda_core::VerifyingKey,
     },
-    ExitElevation,
+    CancelGenesisConfirmation,
     Stop,
 }
 
@@ -202,6 +204,17 @@ enum Action {
     RemoveMember,
     AppointAdministrator,
     DemoteAdministrator,
+}
+
+impl Action {
+    fn for_target(self, target: p2panda_core::VerifyingKey) -> ManagementAction {
+        match self {
+            Self::AddMember => ManagementAction::AddMember(target),
+            Self::RemoveMember => ManagementAction::RemoveMember(target),
+            Self::AppointAdministrator => ManagementAction::AppointAdministrator(target),
+            Self::DemoteAdministrator => ManagementAction::DemoteAdministrator(target),
+        }
+    }
 }
 
 fn error_code(error: &(dyn Error + Send + Sync + 'static)) -> &'static str {
@@ -524,29 +537,35 @@ async fn dispatch(
             )
         }
         Command::Manage { action, target } => {
-            let action = match action {
-                Action::AddMember => ManagementAction::AddMember(target),
-                Action::RemoveMember => ManagementAction::RemoveMember(target),
-                Action::AppointAdministrator => ManagementAction::AppointAdministrator(target),
-                Action::DemoteAdministrator => ManagementAction::DemoteAdministrator(target),
-            };
-            let result = node.manage(session, action).await?;
+            let result = node.manage(session, action.for_target(target)).await?;
             Ok(json!({"record": result.record.to_string()}))
         }
-        Command::Elevate { path, seconds } => {
-            let bytes: [u8; 64] = std::fs::read(path)?
+        Command::ConfirmGenesisAction {
+            path,
+            seconds,
+            action,
+            target,
+        } => {
+            let bytes = zeroize::Zeroizing::new(std::fs::read(path)?);
+            let bytes: &[u8; 64] = bytes
+                .as_slice()
                 .try_into()
                 .map_err(|_| "invalid credential file")?;
             let credential = GenesisCredential::from_saved(
                 bytes[..32].try_into().unwrap(),
                 p2panda_core::Hash::from_bytes(bytes[32..].try_into().unwrap()),
             );
-            node.elevate_genesis(session, credential, std::time::Duration::from_secs(seconds))?;
-            Ok(json!({"elevated": true, "seconds": seconds}))
+            node.confirm_genesis_action(
+                session,
+                credential,
+                action.for_target(target),
+                std::time::Duration::from_secs(seconds),
+            )?;
+            Ok(json!({"confirmed": true, "seconds": seconds}))
         }
-        Command::ExitElevation => {
+        Command::CancelGenesisConfirmation => {
             session.exit_genesis_elevation();
-            Ok(json!({"elevated": false}))
+            Ok(json!({"confirmed": false}))
         }
         Command::Stop => Ok(json!({"stopped": true})),
     }
@@ -767,9 +786,11 @@ mod tests {
                 applicant: peer_key.to_string(),
                 request_id: hex::encode([7u8; 16]),
             },
-            Command::Elevate {
+            Command::ConfirmGenesisAction {
                 path: origin.join("genesis.credential").to_string_lossy().into_owned(),
                 seconds: 60,
+                action: Action::RemoveMember,
+                target: peer_key,
             },
             Command::OpenBusiness {
                 address: peer_addr.clone(),

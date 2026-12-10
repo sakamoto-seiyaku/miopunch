@@ -2,6 +2,7 @@
 use miopunch_native_probe::{
     client_host::{ClientHost, StartMode},
     native_client::ClientError,
+    node_backup::NodeBackup,
     resources::ResourceConfig,
 };
 use serde_json::{Value, json};
@@ -86,7 +87,9 @@ async fn run_native_host_lifecycle() -> Result<(), ClientError> {
         let source_id = ready["status"]["node"].clone();
         ensure(ready["status"]["stage"] == "AwaitingRecoverySave", "creation bypassed save gate")?;
         ensure(duplicate.start(root.join("source"), StartMode::Open, config.clone()).await.is_err(), "second host opened same directory")?;
-        call(&source, json!({"op":"export_recovery_card","path":root.join("card")})).await?;
+        let password_path = root.join("card-password");
+        std::fs::write(&password_path, "test-passphrase")?;
+        call(&source, json!({"op":"export_recovery_card","path":root.join("card"),"password_path":password_path})).await?;
         call(&source, json!({"op":"acknowledge_recovery_saved"})).await?;
         let invite = root.join("invite");
         call(&source, json!({"op":"issue_precode","path":invite,"seconds":300,"max_uses":1})).await?;
@@ -96,7 +99,12 @@ async fn run_native_host_lifecycle() -> Result<(), ClientError> {
         ensure(call(&member, json!({"op":"request","path":invite})).await?["stage"] == "Complete", "member admission incomplete")?;
         ensure(call(&member, json!({"op":"ping","address":source_address})).await?["reply"] == "PONG", "member connection premise")?;
         let directory = root.join("receive");
+        let member_rule = json!({"members":false,"guests":false,"allowed":[identity],"denied":[]});
+        call(&source, json!({
+            "op":"service_rule","provider":source_id,"service":"files","rule":member_rule
+        })).await?;
         call(&source, json!({"op":"files_enable","directory":directory})).await?;
+        call(&member, json!({"op":"service_sync","address":source_address})).await?;
         let input = root.join("actual-file.bin");
         let bytes = b"M121 actual SDK saved file\0\xff";
         std::fs::write(&input, bytes)?;
@@ -114,6 +122,9 @@ async fn run_native_host_lifecycle() -> Result<(), ClientError> {
         // A real HTTP request is held by an owned target before host stop.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let target = format!("http://{}",listener.local_addr()?);
+        call(&source, json!({
+            "op":"service_rule","provider":source_id,"service":"web","rule":member_rule
+        })).await?;
         call(&source, json!({"op":"web_enable","targets":[target]})).await?;
         call(&member, json!({"op":"service_sync","address":source_address})).await?;
         let pending_host = member.clone();
@@ -136,6 +147,40 @@ async fn run_native_host_lifecycle() -> Result<(), ClientError> {
         ensure(member.request("bad json").await["error"]=="invalid_command", "malformed control accepted")?;
         ensure(member.request(&" ".repeat(65537)).await["error"]=="invalid_command", "oversized control accepted")?;
         ensure(call(&member,json!({"op":"stop"})).await?["stopped"]==true, "stop response preceded close")?;
+        let tcp_target = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let tcp_address = tcp_target.local_addr()?;
+        let no_peers = call(&source, json!({
+            "op":"forward_enable","protocol":"tcp","targets":[tcp_address]
+        })).await?;
+        ensure(
+            no_peers["serve_rules"][0]["allowed_peers"] == json!([]),
+            "omitting forwarding peers granted target access",
+        )?;
+        let granted = call(&source, json!({
+            "op":"forward_enable","protocol":"tcp","targets":[tcp_address],"allowed_peers":[identity]
+        })).await?;
+        ensure(
+            granted["serve_rules"][0]["allowed_peers"] == json!([identity]),
+            "forwarding whitelist did not preserve the exact peer",
+        )?;
+
+        let capsule = root.join("replacement.json");
+        let omitted = source.request(&json!({
+            "id":73,"op":"replacement_prepare","path":capsule
+        }).to_string()).await;
+        ensure(
+            omitted["error"] == "invalid_command" && source.running().await && !capsule.exists(),
+            "missing replacement password path did not fail before pausing source",
+        )?;
+        call(&source, json!({
+            "op":"replacement_prepare","path":capsule,"password_path":password_path
+        })).await?;
+        let backup = NodeBackup::import_encrypted(&std::fs::read_to_string(capsule)?, "test-passphrase")?;
+        ensure(
+            !source.running().await
+                && backup.package.identity.to_string() == source_id.as_str().ok_or("missing source identity")?,
+            "encrypted host backup did not pause and preserve the source identity",
+        )?;
         println!("M121_HOST_CHAIN {}",json!({"duplicate_host_denied":true,"independent_saved_bytes":bytes.len(),"same_identity_reopened":true,"membership_retained":true,"explicit_stop_completed":true}));
         Ok::<_,ClientError>(())
     })

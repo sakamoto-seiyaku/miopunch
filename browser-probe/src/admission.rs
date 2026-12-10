@@ -568,7 +568,6 @@ impl SavedNode {
                 &auth,
                 &SigningKey::from_bytes(&self.key),
                 ManagementAction::AddMember(applicant),
-                None,
             )?;
             let id = Arc::make_mut(&mut auth).accept(&header).map_err(error)?;
             self.records.push((header, None));

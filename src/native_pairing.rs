@@ -51,7 +51,9 @@ impl NativePairing {
         }
         config.validate_contact_facilities()?;
         let key = iroh_base::SecretKey::generate();
-        let builder = iroh::Endpoint::builder(presets::Minimal)
+        let builder = crate::endpoint_crypto::prefer_product_cipher(
+            iroh::Endpoint::builder(presets::Minimal),
+        )
             .secret_key(key.clone())
             .bind_addr((bind, 0))?
             .alpns(vec![PAIRING_ALPN.to_vec()])

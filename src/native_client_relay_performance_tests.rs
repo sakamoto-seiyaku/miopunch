@@ -102,7 +102,7 @@ async fn member_relay_bulk_protected_switch_keeps_file_and_terminal_streams() {
     )
     .await
     .unwrap();
-    c.export_recovery_card_to(root.path().join("card"), None)
+    c.export_recovery_card_to(root.path().join("card"), Some("test-passphrase"))
         .await
         .unwrap();
     c.acknowledge_recovery_saved().await.unwrap();
@@ -178,6 +178,24 @@ async fn member_relay_bulk_protected_switch_keeps_file_and_terminal_streams() {
     // Service synchronization uses its own policy channel. Complete it before
     // faulting the original member data paths, as in the normal file harness.
     let inbox = root.path().join("inbox");
+    let peer = sender.status().await.node.node_id;
+    for service in [
+        crate::service_policy::Service::Files,
+        crate::service_policy::Service::Terminal,
+    ] {
+        receiver
+            .set_service_rule(
+                receiver.status().await.node.node_id,
+                service,
+                None,
+                crate::service_policy::ServiceRule {
+                    allowed: [peer].into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
     receiver.enable_files(&inbox).await.unwrap();
     receiver
         .enable_terminal(TerminalProvider {

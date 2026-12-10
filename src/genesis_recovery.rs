@@ -19,6 +19,7 @@ use p2panda_auth::group::{GroupAction, GroupMember};
 use p2panda_auth::{Access, GroupsExtensionArgs};
 use p2panda_core::{Hash, Header, Signature, SigningKey, VerifyingKey};
 use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::admission_history_wire::HistoryCheckpoint;
 use crate::admission_proof::{AdmissionScope, AdmissionSecret};
@@ -26,6 +27,7 @@ use crate::control_protocol::AuthenticatedControl;
 use crate::management_auth::{AuthError, ManagementExtension, NetworkAnchor};
 use crate::management_recovery_wire::{history_binding, receive_history, send_history};
 use crate::management_store::{ManagementRecord, ManagementStore, StoreError};
+use crate::recovery_card::RecoveryCard;
 
 pub(crate) const DOMAIN: &[u8] = b"miopunch/genesis-recovery/v1\0";
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-Channel-Binding";
@@ -110,6 +112,7 @@ pub struct RecoveredNetwork {
 /// Backup material required to recover the original network. The canonical
 /// Create hash stays separate from both the node identity and admission secret.
 pub struct GenesisCredential {
+    // The underlying ed25519-dalek SigningKey clears the owned seed on drop.
     pub(crate) root: SigningKey,
     genesis: Hash,
     // This low-level API has no node directory. A credential retained by the
@@ -126,8 +129,10 @@ impl GenesisCredential {
         }
     }
 
-    pub fn from_saved(root_bytes: [u8; 32], genesis: Hash) -> Self {
-        Self::new(SigningKey::from_bytes(&root_bytes), genesis)
+    pub fn from_saved(mut root_bytes: [u8; 32], genesis: Hash) -> Self {
+        let root = SigningKey::from_bytes(&root_bytes);
+        root_bytes.zeroize();
+        Self::new(root, genesis)
     }
 
     pub fn anchor(&self) -> NetworkAnchor {
@@ -137,10 +142,19 @@ impl GenesisCredential {
         }
     }
 
+    pub fn recovery_card(&self) -> RecoveryCard {
+        RecoveryCard::new(*self.root.as_bytes(), self.genesis)
+    }
+
     pub(crate) fn into_signing_key(self) -> SigningKey {
         self.root
     }
 }
+
+// Keep the existing two-element CBOR tuple; wipe the received wire seed on
+// success as well as when receive_history rejects the accompanying history.
+#[derive(serde::Deserialize, ZeroizeOnDrop)]
+struct RecoveryAdmissionMaterial(#[zeroize(skip)] u64, [u8; 32]);
 
 pub(crate) fn proof_statement(
     connection: &(impl AuthenticatedControl + ?Sized),
@@ -294,15 +308,20 @@ async fn recover_client_at(
             .as_ref()
             .filter(|(owner, checkpoint)| *owner == local_id && checkpoint.binding == binding)
             .map(|(_, checkpoint)| checkpoint.clone());
-        let ((generation, secret), raw, mut auth) =
-            receive_history::<(u64, [u8; 32]), _>(&exchange, binding, previous, |checkpoint| {
+        let (material, raw, mut auth) = receive_history::<RecoveryAdmissionMaterial, _>(
+            &exchange,
+            binding,
+            previous,
+            |checkpoint| {
                 *credential.history.lock().unwrap() = Some((local_id, checkpoint));
                 std::future::ready(Ok(()))
-            })
-            .await
-            .map_err(history_error)?;
-        let scope = AdmissionScope::new(*anchor.root.as_bytes(), generation);
-        let secret = AdmissionSecret::from_saved(secret);
+            },
+        )
+        .await
+        .map_err(history_error)?;
+        let scope = AdmissionScope::new(*anchor.root.as_bytes(), material.0);
+        let secret = AdmissionSecret::from_saved(material.1);
+        drop(material);
         let mut records: Vec<_> = raw
             .into_iter()
             .map(|(header, body)| ManagementRecord::from_parts(header, body))
@@ -507,4 +526,19 @@ async fn serve_recovery_at(
     .await
     .unwrap_or(Err(RecoveryError::Timeout));
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_material_keeps_the_existing_cbor_tuple() {
+        let old = (7u64, [19u8; 32]);
+        let encoded = p2panda_core::cbor::encode_cbor(&old).unwrap();
+        let decoded: RecoveryAdmissionMaterial =
+            p2panda_core::cbor::decode_cbor_strict(encoded.as_slice()).unwrap();
+        assert_eq!(decoded.0, old.0);
+        assert_eq!(decoded.1, old.1);
+    }
 }

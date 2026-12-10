@@ -890,6 +890,7 @@ async fn priority_closed_connection_fails_old_stream_and_reports_new_identity() 
 // QUIC/TLS packets are unchanged. Delay/loss are real socket fault injection.
 struct TcpProxy {
     address: std::net::SocketAddr,
+    upstream_peers: Arc<std::sync::Mutex<Vec<TransportAddr>>>,
     frames: Arc<TcpFrameControl>,
     stop: tokio_util::sync::CancellationToken,
     task: tokio::task::JoinHandle<()>,
@@ -904,11 +905,14 @@ const PATH_LOSS_SEED: u64 = 132;
 
 impl TcpProxy {
     async fn new(upstream: std::net::SocketAddr, delay_ms: u64) -> Self {
+        use miopunch_native_probe::tcp_transport::TcpTransport;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let address = listener.local_addr().unwrap();
+        let upstream_peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let peers = upstream_peers.clone();
         let frames = Arc::new(TcpFrameControl {
             delay_ms: delay_ms.into(),
             blackhole: false.into(),
@@ -926,13 +930,17 @@ impl TcpProxy {
                     accepted = listener.accept() => {
                         let (mut downstream, _) = accepted.unwrap();
                         let frame_control = frame_control.clone();
+                        let peers = peers.clone();
                         circuits.spawn(async move {
                             let mut upstream = tokio::net::TcpStream::connect(upstream).await?;
+                            peers.lock().unwrap().push(TransportAddr::Custom(
+                                TcpTransport::address(upstream.local_addr()?),
+                            ));
                             downstream.set_nodelay(true)?;
                             upstream.set_nodelay(true)?;
                             let mut preface = [0; 6];
                             downstream.read_exact(&mut preface).await?;
-                            let route = miopunch_native_probe::tcp_transport::TcpTransport::address(address);
+                            let route = TcpTransport::address(address);
                             upstream.write_all(route.data()).await?;
                             upstream.read_exact(&mut preface).await?;
                             downstream.write_all(route.data()).await?;
@@ -957,6 +965,7 @@ impl TcpProxy {
         });
         Self {
             address,
+            upstream_peers,
             frames,
             stop,
             task,
@@ -2719,9 +2728,10 @@ async fn a_second_fast_contact_gets_its_attempt_inside_the_original_caller_windo
         (b, a)
     };
     first.blackhole(true);
-    let second_route = TransportAddr::Custom(second.custom());
-    let contact = EndpointAddr::new(target.id)
-        .with_addrs([TransportAddr::Custom(first.custom()), second_route.clone()]);
+    let contact = EndpointAddr::new(target.id).with_addrs([
+        TransportAddr::Custom(first.custom()),
+        TransportAddr::Custom(second.custom()),
+    ]);
     pair.server
         .endpoint()
         .set_alpns(vec![BUSINESS.to_vec(), CONNECTION_RECOVERY_ALPN.to_vec()]);
@@ -2745,9 +2755,17 @@ async fn a_second_fast_contact_gets_its_attempt_inside_the_original_caller_windo
                 .load(std::sync::atomic::Ordering::Relaxed)
                 > 0
         );
+        // The server identifies the proxy by its connected upstream socket,
+        // not by the preface's listener address used by the dialing client.
         control
             .paths_stream()
-            .wait_any(|path| path.remote_addr() == &second_route)
+            .wait_any(|path| {
+                second
+                    .upstream_peers
+                    .lock()
+                    .unwrap()
+                    .contains(path.remote_addr())
+            })
             .await
             .expect("authenticated contact via the second TCP proxy");
         pair.admin

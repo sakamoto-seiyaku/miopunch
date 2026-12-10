@@ -168,7 +168,12 @@ async fn daily_management_and_elevated_appointment_are_verified_on_remote_node()
         .unwrap();
     assert_eq!(removed.effective_access, None);
     creator
-        .elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+        .confirm_genesis_action(
+            &mut session,
+            credential(&cp),
+            ManagementAction::AppointAdministrator(member.status().node_id),
+            Duration::from_secs(60),
+        )
         .unwrap();
     let appointed = creator
         .manage(
@@ -209,112 +214,152 @@ async fn daily_management_and_elevated_appointment_are_verified_on_remote_node()
 }
 
 #[tokio::test]
-async fn expired_elevation_and_other_device_or_session_cannot_reuse_the_window() {
+async fn genesis_confirmation_is_single_use_and_bound_to_action_target_and_session() {
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
     let bp = dir.path().join("other-device");
     let mut creator = NativeNetwork::create(&cp).await.unwrap();
     let mut other = join(&mut creator, &bp).await;
     let mut session = creator.begin_management_session();
+    let appoint = ManagementAction::AppointAdministrator(other.status().node_id);
+    let another_target = SigningKey::generate().verifying_key();
+    let other_appointment = ManagementAction::AppointAdministrator(another_target);
     creator
-        .elevate_genesis(&mut session, credential(&cp), Duration::from_millis(30))
+        .confirm_genesis_action(
+            &mut session,
+            credential(&cp),
+            appoint,
+            Duration::from_millis(30),
+        )
         .unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
     let before = creator.status();
+    assert!(!creator.management_confirmation_matches(&session, appoint));
     assert!(matches!(
-        creator
-            .manage(
-                &mut session,
-                ManagementAction::AppointAdministrator(other.status().node_id)
-            )
-            .await,
+        creator.manage(&mut session, appoint).await,
         Err(ManagementError::ElevationRequired)
     ));
     assert_eq!(creator.status(), before);
-    assert_eq!(session.elevation_remaining(), None);
 
     creator
-        .elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
-        .unwrap();
-    creator
-        .manage(
+        .confirm_genesis_action(
             &mut session,
-            ManagementAction::AppointAdministrator(other.status().node_id),
+            credential(&cp),
+            appoint,
+            Duration::from_secs(60),
         )
-        .await
         .unwrap();
-    let target = SigningKey::generate().verifying_key();
+    assert!(creator.management_confirmation_matches(&session, appoint));
+    assert!(!creator.management_confirmation_matches(
+        &session,
+        ManagementAction::RemoveMember(other.status().node_id),
+    ));
+    assert!(matches!(
+        creator.manage(&mut session, other_appointment).await,
+        Err(ManagementError::ElevationRequired)
+    ));
+    assert_eq!(creator.status(), before);
+    assert!(
+        matches!(
+            creator.manage(&mut session, appoint).await,
+            Err(ManagementError::ElevationRequired)
+        ),
+        "a mismatched attempt spends the confirmation"
+    );
+
     creator
-        .manage(&mut session, ManagementAction::AppointAdministrator(target))
+        .confirm_genesis_action(
+            &mut session,
+            credential(&cp),
+            appoint,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    creator.manage(&mut session, appoint).await.unwrap();
+    assert!(!creator.management_confirmation_matches(&session, appoint));
+    assert!(
+        matches!(
+            creator.manage(&mut session, other_appointment).await,
+            Err(ManagementError::ElevationRequired)
+        ),
+        "a successful action cannot authorize another target"
+    );
+    creator
+        .confirm_genesis_action(
+            &mut session,
+            credential(&cp),
+            other_appointment,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    creator
+        .manage(&mut session, other_appointment)
         .await
         .unwrap();
-    // The same verified window signs repeated actions; its root signatures
-    // propagate, but its local signing ability does not.
     replicate(&creator, &mut other).await;
     let before = other.status();
     let another_target = SigningKey::generate().verifying_key();
+    let other_appointment = ManagementAction::AppointAdministrator(another_target);
+    creator
+        .confirm_genesis_action(
+            &mut session,
+            credential(&cp),
+            other_appointment,
+            Duration::from_secs(60),
+        )
+        .unwrap();
     assert!(matches!(
-        other
-            .manage(
-                &mut session,
-                ManagementAction::AppointAdministrator(another_target)
-            )
-            .await,
+        other.manage(&mut session, other_appointment).await,
         Err(ManagementError::InvalidSession)
     ));
     let mut other_session = other.begin_management_session();
     assert!(matches!(
-        other
-            .manage(
-                &mut other_session,
-                ManagementAction::AppointAdministrator(another_target)
-            )
-            .await,
+        other.manage(&mut other_session, other_appointment).await,
         Err(ManagementError::ElevationRequired)
     ));
     assert_eq!(other.status(), before);
     let mut second_session = creator.begin_management_session();
     assert!(matches!(
-        creator
-            .manage(
-                &mut second_session,
-                ManagementAction::AppointAdministrator(another_target)
-            )
-            .await,
+        creator.manage(&mut second_session, other_appointment).await,
         Err(ManagementError::ElevationRequired)
     ));
 
     session.exit_genesis_elevation();
     assert!(matches!(
-        creator
-            .manage(
-                &mut session,
-                ManagementAction::AppointAdministrator(another_target)
-            )
-            .await,
+        creator.manage(&mut session, other_appointment).await,
         Err(ManagementError::ElevationRequired)
     ));
     creator
-        .elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+        .confirm_genesis_action(
+            &mut session,
+            credential(&cp),
+            other_appointment,
+            Duration::from_secs(60),
+        )
         .unwrap();
     session.end();
     assert!(matches!(
-        creator
-            .manage(
-                &mut session,
-                ManagementAction::AppointAdministrator(another_target)
-            )
-            .await,
+        creator.manage(&mut session, other_appointment).await,
         Err(ManagementError::InvalidSession)
     ));
     assert!(matches!(
-        creator.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60)),
+        creator.confirm_genesis_action(
+            &mut session,
+            credential(&cp),
+            other_appointment,
+            Duration::from_secs(60)
+        ),
         Err(ManagementError::InvalidSession)
     ));
 
     let mut live_session = creator.begin_management_session();
     creator
-        .elevate_genesis(&mut live_session, credential(&cp), Duration::from_secs(60))
+        .confirm_genesis_action(
+            &mut live_session,
+            credential(&cp),
+            other_appointment,
+            Duration::from_secs(60),
+        )
         .unwrap();
     creator.close().await;
     let mut creator = NativeNetwork::open(&cp).await.unwrap();
@@ -366,11 +411,24 @@ async fn demotion_keeps_membership_and_separate_admin_removal_survives_offline_f
         "an administrator cannot use daily self-removal to bypass genesis"
     );
     creator
-        .elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+        .confirm_genesis_action(
+            &mut session,
+            credential(&cp),
+            ManagementAction::AppointAdministrator(b_id),
+            Duration::from_secs(60),
+        )
         .unwrap();
     creator
         .manage(&mut session, ManagementAction::AppointAdministrator(b_id))
         .await
+        .unwrap();
+    creator
+        .confirm_genesis_action(
+            &mut session,
+            credential(&cp),
+            ManagementAction::AppointAdministrator(removed_admin),
+            Duration::from_secs(60),
+        )
         .unwrap();
     creator
         .manage(
@@ -379,7 +437,6 @@ async fn demotion_keeps_membership_and_separate_admin_removal_survives_offline_f
         )
         .await
         .unwrap();
-    session.exit_genesis_elevation();
     assert!(matches!(
         creator
             .manage(&mut session, ManagementAction::RemoveMember(removed_admin))
@@ -387,7 +444,12 @@ async fn demotion_keeps_membership_and_separate_admin_removal_survives_offline_f
         Err(ManagementError::ElevationRequired)
     ));
     creator
-        .elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+        .confirm_genesis_action(
+            &mut session,
+            credential(&cp),
+            ManagementAction::DemoteAdministrator(b_id),
+            Duration::from_secs(60),
+        )
         .unwrap();
     let demoted = creator
         .manage(&mut session, ManagementAction::DemoteAdministrator(b_id))
@@ -395,6 +457,14 @@ async fn demotion_keeps_membership_and_separate_admin_removal_survives_offline_f
         .unwrap();
     assert_eq!(demoted.action, ManagementAction::DemoteAdministrator(b_id));
     assert_eq!(demoted.effective_access, Some(Access::read()));
+    creator
+        .confirm_genesis_action(
+            &mut session,
+            credential(&cp),
+            ManagementAction::RemoveMember(removed_admin),
+            Duration::from_secs(60),
+        )
+        .unwrap();
     let removed = creator
         .manage(&mut session, ManagementAction::RemoveMember(removed_admin))
         .await
@@ -404,7 +474,6 @@ async fn demotion_keeps_membership_and_separate_admin_removal_survives_offline_f
         ManagementAction::RemoveMember(removed_admin)
     );
     assert_eq!(removed.effective_access, None);
-    session.exit_genesis_elevation();
     replicate(&creator, &mut b).await;
     let original_demotion = creator
         .management_record(demoted.record)
@@ -473,15 +542,19 @@ async fn directly_signed_daily_admin_privilege_records_fail_locally_on_wire_and_
     let mut a = join(&mut c, &ap).await;
     let mut b = join(&mut c, &bp).await;
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
-        .unwrap();
+    c.confirm_genesis_action(
+        &mut session,
+        credential(&cp),
+        ManagementAction::AppointAdministrator(b.status().node_id),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     c.manage(
         &mut session,
         ManagementAction::AppointAdministrator(b.status().node_id),
     )
     .await
     .unwrap();
-    session.exit_genesis_elevation();
     let target = SigningKey::generate().verifying_key();
     let actions = [
         GroupAction::Add {
@@ -576,8 +649,13 @@ async fn concurrent_admin_demotion_corrects_member_removal_in_both_wire_orders_a
     c.manage(&mut root_session, ManagementAction::AddMember(target))
         .await
         .unwrap();
-    c.elevate_genesis(&mut root_session, credential(&cp), Duration::from_secs(60))
-        .unwrap();
+    c.confirm_genesis_action(
+        &mut root_session,
+        credential(&cp),
+        ManagementAction::AppointAdministrator(b_id),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     c.manage(
         &mut root_session,
         ManagementAction::AppointAdministrator(b_id),
@@ -593,6 +671,13 @@ async fn concurrent_admin_demotion_corrects_member_removal_in_both_wire_orders_a
     assert_eq!(removed.effective_access, None);
     // C has not received B's removal: its demotion is genuinely concurrent,
     // with signed dependencies taken from each node's own verified view.
+    c.confirm_genesis_action(
+        &mut root_session,
+        credential(&cp),
+        ManagementAction::DemoteAdministrator(b_id),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     let demoted = c
         .manage(
             &mut root_session,
@@ -631,22 +716,24 @@ async fn concurrent_admin_demotion_corrects_member_removal_in_both_wire_orders_a
 }
 
 #[tokio::test]
-async fn elevation_requires_independent_root_and_canonical_create_not_node_key_or_admission_secret()
+async fn confirmation_requires_independent_root_and_canonical_create_not_node_key_or_admission_secret()
 {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("creator");
     let mut node = NativeNetwork::create(&path).await.unwrap();
     let mut session = node.begin_management_session();
     let anchor = node.status().anchor;
+    let action = ManagementAction::AppointAdministrator(SigningKey::generate().verifying_key());
     for filename in ["node.key", "admission.secret"] {
         let bytes = std::fs::read(path.join(filename))
             .unwrap()
             .try_into()
             .unwrap();
         assert!(matches!(
-            node.elevate_genesis(
+            node.confirm_genesis_action(
                 &mut session,
                 GenesisCredential::from_saved(bytes, anchor.genesis),
+                action,
                 Duration::from_secs(60)
             ),
             Err(ManagementError::InvalidCredential)
@@ -654,31 +741,28 @@ async fn elevation_requires_independent_root_and_canonical_create_not_node_key_o
     }
     let root = std::fs::read(path.join("genesis.credential")).unwrap();
     assert!(matches!(
-        node.elevate_genesis(
+        node.confirm_genesis_action(
             &mut session,
             GenesisCredential::from_saved(
                 root[..32].try_into().unwrap(),
                 Hash::digest(b"another Create")
             ),
+            action,
             Duration::from_secs(60)
         ),
         Err(ManagementError::InvalidCredential)
     ));
     assert!(matches!(
-        node.elevate_genesis(&mut session, credential(&path), Duration::ZERO),
+        node.confirm_genesis_action(&mut session, credential(&path), action, Duration::ZERO),
         Err(ManagementError::InvalidWindow)
     ));
     assert!(matches!(
-        node.elevate_genesis(&mut session, credential(&path), Duration::MAX),
+        node.confirm_genesis_action(&mut session, credential(&path), action, Duration::MAX),
         Err(ManagementError::InvalidWindow)
     ));
-    assert_eq!(session.elevation_remaining(), None);
+    assert!(!node.management_confirmation_matches(&session, action));
     assert!(matches!(
-        node.manage(
-            &mut session,
-            ManagementAction::AppointAdministrator(SigningKey::generate().verifying_key())
-        )
-        .await,
+        node.manage(&mut session, action).await,
         Err(ManagementError::ElevationRequired)
     ));
     node.close().await;

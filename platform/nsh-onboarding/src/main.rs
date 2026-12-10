@@ -4,22 +4,11 @@
 fn main() -> std::process::ExitCode {
     use miocube_onboarding::launch::{LaunchConfig, LaunchMode};
 
-    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let launch = match LaunchConfig::parse(raw_args.iter().cloned()) {
+    install_panic_hook(None);
+    let launch = match LaunchConfig::parse(std::env::args_os().skip(1)) {
         Ok(config) => config,
         Err(error) => {
-            if raw_args.iter().any(|arg| {
-                arg == "--service"
-                    || arg == "--desktop-agent"
-                    || arg == "--install-service"
-                    || arg == "--uninstall-service"
-            }) {
-                let default_logs =
-                    miopunch_native_probe::windows_service::ServiceConfig::default().logs_dir();
-                write_service_error_log(&default_logs, "cli-parse", &error);
-            }
-            nsh_platform_windows::debug_output(&error);
-            eprintln!("{error}");
+            report_startup_error("cli-parse", &error);
             return std::process::ExitCode::FAILURE;
         }
     };
@@ -54,17 +43,18 @@ fn main() -> std::process::ExitCode {
         options.data_dir = Some(profile.path.clone());
         options.schemes.clear();
     }
-    let _companion_guard = match miopunch_native_probe::windows_service::scm::try_acquire_user_companion_guard(
-        &options.app_id,
-    ) {
-        Ok(Some(guard)) => Some(guard),
-        Ok(None) if launch.mode == LaunchMode::Tray && launch.share_paths.is_empty() => {
-            // Another companion instance is already running in this console session;
-            // duplicate `--tray` launches exit silently without popping the window.
-            return std::process::ExitCode::SUCCESS;
-        }
-        Ok(None) | Err(_) => None,
-    };
+    let _companion_guard =
+        match miopunch_native_probe::windows_service::scm::try_acquire_user_companion_guard(
+            &options.app_id,
+        ) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) if launch.mode == LaunchMode::Tray && launch.share_paths.is_empty() => {
+                // Another companion instance is already running in this console session;
+                // duplicate `--tray` launches exit silently without popping the window.
+                return std::process::ExitCode::SUCCESS;
+            }
+            Ok(None) | Err(_) => None,
+        };
     // Match NSH's Windows support directory (AppData/Roaming) when no
     // explicit profile was supplied.
     let data_dir = options.data_dir.clone().or_else(|| {
@@ -74,7 +64,7 @@ fn main() -> std::process::ExitCode {
             .map(|path| std::path::PathBuf::from(path).join(&options.app_id))
     });
     if let Some(data_dir) = data_dir {
-        install_panic_log(data_dir.join("logs"));
+        install_panic_hook(Some(data_dir.join("logs")));
     }
     // Pipe ownership chooses the cold UI host before NSH can exit a second
     // instance. An existing host handles this launch's live share first.
@@ -102,20 +92,14 @@ fn run_non_ui_mode(launch: &miocube_onboarding::launch::LaunchConfig) -> std::pr
     use miocube_onboarding::launch::LaunchMode;
     use miopunch_native_probe::windows_service::scm;
 
+    // SCM owns durable machine logging after verifying the service directory.
     let service_config = match launch.to_service_config() {
         Ok(config) => config,
         Err(error) => {
-            let default_logs =
-                miopunch_native_probe::windows_service::ServiceConfig::default().logs_dir();
-            write_service_error_log(&default_logs, "config", &error);
-            nsh_platform_windows::debug_output(&error);
-            eprintln!("{error}");
+            report_startup_error("config", &error);
             return std::process::ExitCode::FAILURE;
         }
     };
-    let logs_dir = service_config.logs_dir();
-    install_panic_log(logs_dir.clone());
-
     let mode_label = match launch.mode {
         LaunchMode::InstallService => "install-service",
         LaunchMode::UninstallService => "uninstall-service",
@@ -137,44 +121,28 @@ fn run_non_ui_mode(launch: &miocube_onboarding::launch::LaunchConfig) -> std::pr
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            write_service_error_log(&logs_dir, mode_label, &error);
-            nsh_platform_windows::debug_output(&error);
-            eprintln!("{error}");
+            report_startup_error(mode_label, &error);
             std::process::ExitCode::FAILURE
         }
     }
 }
 
 #[cfg(windows)]
-fn write_service_error_log(logs: &std::path::Path, mode: &str, error: &str) {
-    use std::{fs, io::Write, time::SystemTime};
-
-    let millis = SystemTime::UNIX_EPOCH
-        .elapsed()
-        .unwrap_or_default()
-        .as_millis();
-    let path = logs.join(format!("service-{millis}-{}.log", std::process::id()));
-    let sanitized = error
-        .lines()
-        .map(miocube_onboarding::sanitize_diagnostic_text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let line = format!("[mode={mode} pid={}] {sanitized}\n", std::process::id());
-    let _ = fs::create_dir_all(logs)
-        .and_then(|()| fs::OpenOptions::new().create(true).append(true).open(path))
-        .and_then(|mut file| file.write_all(line.as_bytes()));
+fn report_startup_error(mode: &str, error: &str) {
+    let report = format!(
+        "[mode={mode} pid={}] {}",
+        std::process::id(),
+        miocube_onboarding::sanitize_diagnostic_text(error)
+    );
+    nsh_platform_windows::debug_output(&report);
+    eprintln!("{report}");
 }
 
 #[cfg(windows)]
-fn install_panic_log(logs: std::path::PathBuf) {
+fn install_panic_hook(logs: Option<std::path::PathBuf>) {
     use std::{backtrace::Backtrace, fs, io::Write, time::SystemTime};
 
     std::panic::set_hook(Box::new(move |info| {
-        let millis = SystemTime::UNIX_EPOCH
-            .elapsed()
-            .unwrap_or_default()
-            .as_millis();
-        let path = logs.join(format!("panic-{millis}-{}.log", std::process::id()));
         let thread = std::thread::current();
         let raw_message = info
             .payload()
@@ -206,13 +174,20 @@ fn install_panic_log(logs: std::path::PathBuf) {
             .map(miocube_onboarding::sanitize_diagnostic_text)
             .collect::<Vec<_>>()
             .join("\n");
-        let report = format!(
-            "thread '{thread_name}' panicked at {location}:\n{message}\n\n{backtrace}\n",
-        );
-        let written = fs::create_dir_all(&logs)
-            .and_then(|()| fs::OpenOptions::new().create(true).append(true).open(path))
-            .and_then(|mut file| file.write_all(report.as_bytes()));
-        if written.is_err() {
+        let report =
+            format!("thread '{thread_name}' panicked at {location}:\n{message}\n\n{backtrace}\n",);
+        let written = logs.as_ref().is_some_and(|logs| {
+            let millis = SystemTime::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_millis();
+            let path = logs.join(format!("panic-{millis}-{}.log", std::process::id()));
+            fs::create_dir_all(logs)
+                .and_then(|()| fs::OpenOptions::new().create(true).append(true).open(path))
+                .and_then(|mut file| file.write_all(report.as_bytes()))
+                .is_ok()
+        });
+        if !written {
             nsh_platform_windows::debug_output(&report);
         }
     }));

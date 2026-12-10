@@ -41,6 +41,24 @@ fn desktop_resources(relay: &iroh_relay::server::Server) -> ResourceConfig {
     resources
 }
 
+async fn grant_drop_files(
+    receiver: &NativeClient,
+    sender: &NativeClient,
+) -> Result<(), ClientError> {
+    receiver
+        .set_service_rule(
+            receiver.status().await.node.node_id,
+            crate::service_policy::Service::Files,
+            None,
+            crate::service_policy::ServiceRule {
+                allowed: [sender.status().await.node.node_id].into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    Ok(())
+}
+
 async fn admitted_pair() -> Result<
     (
         tempfile::TempDir,
@@ -66,7 +84,7 @@ async fn admitted_pair() -> Result<
     )
     .await?;
     sender
-        .export_recovery_card_to(path.join("card"), None)
+        .export_recovery_card_to(path.join("card"), Some("test-passphrase"))
         .await?;
     sender.acknowledge_recovery_saved().await?;
     let invitation = sender.issue_precode(now() + 300, Some(1)).await?;
@@ -91,7 +109,9 @@ async fn released_selection_saves_all_roots_only_in_the_chosen_folder() -> Resul
     let inbox = path.join("default");
     let target = path.join("chosen");
     fs::create_dir(&target)?;
+    grant_drop_files(&receiver, &sender).await?;
     receiver.enable_files(&inbox).await?;
+    sender.sync_services(receiver.address()).await?;
     let tree = path.join("资料");
     fs::create_dir_all(tree.join("empty"))?;
     for sub in ["first", "second"] {
@@ -1749,6 +1769,7 @@ async fn admitted_drag_hover_has_no_payload_and_escape_return_and_forbidden_canc
     let pair = DesktopPair::new().await?;
     let root = pair.directory.path();
     let inbox = root.join("inbox");
+    grant_drop_files(&pair.receiver, &pair.sender).await?;
     pair.receiver.enable_files(&inbox).await?;
     pair.sender.sync_services(pair.receiver.address()).await?;
     let file = root.join("hover.txt");
@@ -1852,6 +1873,7 @@ async fn admitted_drop_saves_single_files_groups_and_tree_while_input_is_live()
     let pair = DesktopPair::new().await?;
     let root = pair.directory.path();
     let inbox = root.join("inbox");
+    grant_drop_files(&pair.receiver, &pair.sender).await?;
     pair.receiver.enable_files(&inbox).await?;
     pair.sender.sync_services(pair.receiver.address()).await?;
     let one = root.join("single.txt");

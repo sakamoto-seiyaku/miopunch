@@ -160,13 +160,15 @@ impl BrowserNetwork {
                     self.saved.verify()?.ok_or_else(rejected)?.as_ref(),
                 )
                 .map_err(error)?;
-            let seed = self
-                .saved
-                .creator_seed
-                .ok_or_else(|| error("no saved genesis credential"))?;
-            let reply = self
-                .custody_exchange(target, CustodyRequest::Deliver { offer, seed })
-                .await?;
+            let request = CustodyRequest::Deliver {
+                offer,
+                seed: *self
+                    .saved
+                    .creator_seed
+                    .as_ref()
+                    .ok_or_else(|| error("no saved genesis credential"))?,
+            };
+            let reply = self.custody_exchange(target, request).await?;
             self.retain_custody_reply(id, reply).await?;
         } else {
             self.retain_custody_reply(id, reply).await?;
@@ -299,7 +301,7 @@ pub(super) async fn serve_custody(
     {
         return Err(rejected());
     }
-    let reply = match request {
+    let reply = match &request {
         CustodyRequest::Offer { offer } => {
             offer.check_current(network, &auth).map_err(error)?;
             if offer.description.source != peer || offer.description.recipient != local {
@@ -321,7 +323,7 @@ pub(super) async fn serve_custody(
                 return Err(rejected());
             }
             let entry = next.custody.get(offer.id).map_err(error)?;
-            if entry.offer != offer {
+            if &entry.offer != offer {
                 return Err(rejected());
             }
             if let Some(receipt) = entry.delivery().map_err(error)? {
@@ -331,21 +333,24 @@ pub(super) async fn serve_custody(
                     proof: None,
                 }
             } else {
-                if SigningKey::from_bytes(&seed).verifying_key() != network.root
-                    || next.creator_seed.is_some_and(|old| old != seed)
+                if SigningKey::from_bytes(seed).verifying_key() != network.root
+                    || next.creator_seed.as_ref().is_some_and(|old| old != seed)
                 {
                     return Err(rejected());
                 }
-                next.creator_seed = Some(seed);
+                next.creator_seed = Some(*seed);
                 next.recovery_exported = true;
                 next.recovery_saved = true;
                 version.commit(&next).await?;
                 // Independent readback follows the actual strict transaction.
                 let (mut saved, version) = gate.snapshot().await?;
-                let root = SigningKey::from_bytes(&saved.creator_seed.ok_or_else(rejected)?);
-                let receipt =
-                    CustodyReceipt::saved(&offer, &root, &SigningKey::from_bytes(&saved.key))
-                        .map_err(error)?;
+                let seed = saved.creator_seed.as_ref().ok_or_else(rejected)?;
+                let receipt = CustodyReceipt::saved(
+                    offer,
+                    &SigningKey::from_bytes(seed),
+                    &SigningKey::from_bytes(&saved.key),
+                )
+                .map_err(error)?;
                 let entry = saved.custody.get_mut(offer.id).map_err(error)?;
                 if entry.receipt.as_ref().is_some_and(|old| old != &receipt) {
                     return Err(rejected());
@@ -370,8 +375,9 @@ pub(super) async fn serve_custody(
             }
             let proof = next
                 .creator_seed
+                .as_ref()
                 .map(|seed| {
-                    CustodyProof::sign(probe, &SigningKey::from_bytes(&seed)).map_err(error)
+                    CustodyProof::sign(probe.clone(), &SigningKey::from_bytes(seed)).map_err(error)
                 })
                 .transpose()?;
             CustodyReply {

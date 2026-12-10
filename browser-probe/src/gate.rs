@@ -37,6 +37,7 @@ struct GateState {
     member_reports: std::collections::BTreeMap<usize, serde_json::Value>,
     member_data: Option<crate::member_data::BrowserMemberDataTransport>,
     member_relay: Option<crate::shared_member_relay::MemberRelay>,
+    relay_permissions: RelayPermissions,
     member_data_sources: std::collections::BTreeMap<usize, MemberDataQualificationSource>,
     // Temporary bounded causal-observation trace; no identities or wire values.
     relay_checks: Vec<RelayCheckAttempt>,
@@ -288,6 +289,13 @@ impl BrowserGate {
         });
         let changed = gate.installed_raw.as_deref() != Some(&encoded);
         if changed {
+            // The installed resource policy, not RelayMap or learned
+            // candidates, owns permission at the relay actor's send boundary.
+            let mut origins: BTreeSet<_> = Self::permitted_relay_origins(saved).into_iter().collect();
+            if let Some(inactive) = saved.migration_relay_node() {
+                origins.extend(Self::permitted_relay_origins(inactive));
+            }
+            *gate.relay_permissions.write().unwrap() = origins;
             gate.qualification_revision
                 .fetch_update(
                     std::sync::atomic::Ordering::AcqRel,
@@ -595,16 +603,9 @@ impl BrowserGate {
         let Some(resources) = saved.resources.as_ref() else {
             return Vec::new();
         };
-        let disabled: Vec<_> = resources
-            .disabled
+        resources.allowed_relays().unwrap_or_default()
             .iter()
-            .filter_map(|url| origin(url).ok())
-            .collect();
-        resources
-            .relays
-            .iter()
-            .filter_map(|url| origin(url).ok())
-            .filter(|url| !disabled.contains(url))
+            .filter_map(|url| origin(url.as_str()).ok())
             .collect()
     }
 
@@ -1417,15 +1418,15 @@ impl BrowserGate {
         if !agreed {
             return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
         }
-        if let Some(proof) = proof {
-            let mut gate = self.0.lock().unwrap();
-            if !gate.saved.as_ref().is_some_and(|current| {
-                Self::control_permitted(
-                    current,
-                    connection.remote_id(),
-                    connection.alpn(),
-                    connection.side().is_client(),
-                ) && (connection.alpn() == ADMISSION_ROTATION_ALPN
+        let mut gate = self.0.lock().unwrap();
+        if !gate.saved.as_ref().is_some_and(|current| {
+            Self::control_permitted(
+                current,
+                connection.remote_id(),
+                connection.alpn(),
+                connection.side().is_client(),
+            ) && proof.as_ref().is_none_or(|proof| {
+                (connection.alpn() == ADMISSION_ROTATION_ALPN
                     || current.generation == saved.generation)
                     && current
                         .rotation_credential(proof.scope().secret_generation())
@@ -1433,25 +1434,26 @@ impl BrowserGate {
                             proof.applies_to(connection, &scope)
                                 && proof.credential_fingerprint() == &secret.fingerprint(&scope)
                         })
-            }) {
-                return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
-            }
-            gate.proofs.retain(BootstrapProof::is_live);
-            gate.connections.retain(|weak| {
-                weak.upgrade()
-                    .is_some_and(|connection| connection.close_reason().is_none())
-            });
-            if gate.proofs.len() >= 32 {
-                return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
-            }
-            gate.proofs.push(proof);
-        }
-        let mut gate = self.0.lock().unwrap();
-        gate.control_sessions
-            .retain(|_, session| session.connection.is_open());
-        if gate.control_sessions.len() >= 32 {
+            })
+        }) {
             return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
         }
+        gate.proofs.retain(BootstrapProof::is_live);
+        gate.control_sessions
+            .retain(|_, session| session.connection.is_open());
+        // Each live session owns at most one proof. Reserve its slot before
+        // publishing either entry, independently of long-lived fused members.
+        if gate.control_sessions.contains_key(&connection.stable_id())
+            || !crate::standby_schedule::has_gate_slot(
+                gate.control_sessions
+                    .values()
+                    .map(|session| session.alpn.as_slice()),
+                connection.alpn(),
+            )
+        {
+            return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
+        }
+        gate.proofs.extend(proof);
         gate.control_sessions.insert(
             connection.stable_id(),
             BrowserControlSession {
@@ -1697,12 +1699,12 @@ impl iroh::endpoint::MemberFusionAdmission for BrowserGate {
             return false;
         };
         resources.mqtt.iter().any(|facility| {
-            facility.check_allowed(&resources.disabled).is_ok()
+            resources.allows_mqtt(facility)
                 && facility.service_tag().is_ok_and(|tag| {
                     crate::mqtt_datagram::route_from_addr(address, Some(tag)).is_ok()
                 })
         }) || resources.irc.iter().any(|entry| {
-            entry.facility.check_allowed(&resources.disabled).is_ok()
+            resources.allows_irc(&entry.facility)
                 && entry
                     .facility
                     .service_tag()
@@ -1719,7 +1721,7 @@ impl BrowserGate {
         saved
             .resources
             .as_ref()
-            .filter(|resources| !resources.member_data_relay_disabled)
+            .filter(|resources| resources.allows_member_data_relay())
             .and_then(|resources| resources.member_data.as_ref())
             .is_some_and(|entry| {
                 entry.forward_data
@@ -1826,6 +1828,21 @@ impl BrowserGate {
         }
         gate.install_encoded(saved, encoded);
         gate
+    }
+
+    pub(super) fn relay_permissions(&self) -> RelayPermissions {
+        self.0.lock().unwrap().relay_permissions.clone()
+    }
+
+    pub(super) fn live_fused_members(&self) -> std::collections::BTreeSet<iroh::EndpointId> {
+        self.0.lock().unwrap().connections.iter()
+            .filter_map(|weak| weak.upgrade())
+            .filter(|connection| {
+                connection.alpn() == member_services::FUSED_MEMBER_ALPN
+                    && connection.close_reason().is_none()
+            })
+            .map(|connection| connection.remote_id())
+            .collect()
     }
 
     pub(super) fn same_node(&self, other: &Self) -> bool {

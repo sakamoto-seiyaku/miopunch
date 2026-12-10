@@ -432,16 +432,22 @@ impl NetworkMigration {
     pub fn begin_source_management_session(&self) -> ManagementSession {
         self.source.begin_management_session()
     }
-    pub fn elevate_source(
+    pub fn confirm_source_exit(
         &self,
         session: &mut ManagementSession,
         credential: GenesisCredential,
-        duration: Duration,
+        timeout: Duration,
     ) -> Result<(), MigrationError> {
-        self.source.elevate_genesis(session, credential, duration)?;
+        self.source.confirm_genesis_action(
+            session,
+            credential,
+            ManagementAction::RemoveMember(self.source.status().node_id),
+            timeout,
+        )?;
         Ok(())
     }
     pub async fn switch(&mut self, session: &mut ManagementSession) -> Result<(), MigrationError> {
+        self.source.check_management_session(session)?;
         if self.switch_unknown {
             match marker(&self.directory, SWITCHED)? {
                 true => {
@@ -465,16 +471,6 @@ impl NetworkMigration {
             || self.target.admission_stage() != AdmissionStage::Complete
         {
             return Err(MigrationError::Stage);
-        }
-        self.source.check_management_session(session)?;
-        if self
-            .source
-            .status()
-            .members
-            .contains(&(self.source.status().node_id, Access::manage()))
-            && session.elevation_remaining().is_none()
-        {
-            return Err(ManagementError::ElevationRequired.into());
         }
         let published = mark_switched(&self.directory);
         // Publication may succeed before directory flushing reports an error.
@@ -502,7 +498,7 @@ impl NetworkMigration {
         Ok(())
     }
     /// Separately durable source departure. After restart, an administrator
-    /// explicitly elevates again; target remains active while exit is pending.
+    /// confirms the departure again; target remains active while exit is pending.
     pub async fn finish_source_exit(
         &mut self,
         session: &mut ManagementSession,
@@ -559,8 +555,12 @@ impl NetworkMigration {
         }
         let mut session = self.target.begin_management_session();
         if let Some(credential) = credential {
-            self.target
-                .elevate_genesis(&mut session, credential, Duration::from_secs(60))?;
+            self.target.confirm_genesis_action(
+                &mut session,
+                credential,
+                ManagementAction::RemoveMember(id),
+                Duration::from_secs(60),
+            )?;
         }
         if member
             && self
@@ -568,7 +568,9 @@ impl NetworkMigration {
                 .status()
                 .members
                 .contains(&(id, Access::manage()))
-            && session.elevation_remaining().is_none()
+            && !self
+                .target
+                .management_confirmation_matches(&session, ManagementAction::RemoveMember(id))
         {
             return Err(ManagementError::ElevationRequired.into());
         }

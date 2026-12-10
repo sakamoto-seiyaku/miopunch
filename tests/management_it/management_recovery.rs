@@ -1191,16 +1191,16 @@ async fn old_signed_recovery_snapshot_cannot_reverse_current_verified_demotion()
     me.close().await;
     let target = node.status().node_id;
     let mut session = node.begin_management_session();
-    node.elevate_genesis(
+    node.confirm_genesis_action(
         &mut session,
         GenesisCredential::from_saved(*root.as_bytes(), original.anchor.genesis),
+        ManagementAction::DemoteAdministrator(target),
         Duration::from_secs(60),
     )
     .unwrap();
     node.manage(&mut session, ManagementAction::DemoteAdministrator(target))
         .await
         .unwrap();
-    session.exit_genesis_elevation();
     replicate(&node, &mut member).await;
     let before = node.status();
     assert!(before.members.contains(&(target, Access::read())));
@@ -1295,7 +1295,7 @@ async fn completed_recovery_retries_same_root_grant_without_duplicate_add() {
 }
 
 #[tokio::test]
-async fn both_offline_old_administrators_survive_recovery_and_root_elevation_is_explicit() {
+async fn both_offline_old_administrators_survive_recovery_and_root_confirmation_is_explicit() {
     use miopunch_native_probe::daily_management::ManagementError;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("original");
@@ -1307,7 +1307,12 @@ async fn both_offline_old_administrators_survive_recovery_and_root_elevation_is_
     let anchor = original.status().anchor;
     let mut session = original.begin_management_session();
     original
-        .elevate_genesis(&mut session, original_backup(&cp), Duration::from_secs(60))
+        .confirm_genesis_action(
+            &mut session,
+            original_backup(&cp),
+            ManagementAction::AppointAdministrator(second_id),
+            Duration::from_secs(60),
+        )
         .unwrap();
     original
         .manage(
@@ -1316,7 +1321,6 @@ async fn both_offline_old_administrators_survive_recovery_and_root_elevation_is_
         )
         .await
         .unwrap();
-    session.exit_genesis_elevation();
     replicate(&original, &mut member).await;
     replicate(&original, &mut old_admin).await;
     assert!(
@@ -1359,8 +1363,13 @@ async fn both_offline_old_administrators_survive_recovery_and_root_elevation_is_
             .await,
         Err(ManagementError::ElevationRequired)
     ));
-    node.elevate_genesis(&mut session, original_backup(&cp), Duration::from_secs(60))
-        .unwrap();
+    node.confirm_genesis_action(
+        &mut session,
+        original_backup(&cp),
+        ManagementAction::AppointAdministrator(target),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     node.manage(&mut session, ManagementAction::AppointAdministrator(target))
         .await
         .unwrap();
@@ -1522,9 +1531,10 @@ async fn completed_recovery_after_effective_removal_can_rejoin_with_fresh_ordina
     me.close().await;
     let identity = node.status().node_id;
     let mut session = node.begin_management_session();
-    node.elevate_genesis(
+    node.confirm_genesis_action(
         &mut session,
         GenesisCredential::from_saved(*root.as_bytes(), original.anchor.genesis),
+        ManagementAction::AppointAdministrator(member.status().node_id),
         Duration::from_secs(60),
     )
     .unwrap();
@@ -1535,10 +1545,16 @@ async fn completed_recovery_after_effective_removal_can_rejoin_with_fresh_ordina
     .await
     .unwrap();
     replicate(&node, &mut member).await;
+    node.confirm_genesis_action(
+        &mut session,
+        GenesisCredential::from_saved(*root.as_bytes(), original.anchor.genesis),
+        ManagementAction::RemoveMember(identity),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     node.manage(&mut session, ManagementAction::RemoveMember(identity))
         .await
         .unwrap();
-    session.exit_genesis_elevation();
     // The valid new administrator learns the actual signed removal through
     // public record receipt; a removed node cannot open normal LogSync.
     let removal = node
@@ -1650,9 +1666,10 @@ async fn removed_recovery_for_rejoin() -> (
     me.close().await;
     let identity = node.status().node_id;
     let mut session = node.begin_management_session();
-    node.elevate_genesis(
+    node.confirm_genesis_action(
         &mut session,
         GenesisCredential::from_saved(*root.as_bytes(), original.anchor.genesis),
+        ManagementAction::AppointAdministrator(member.status().node_id),
         Duration::from_secs(60),
     )
     .unwrap();
@@ -1663,10 +1680,16 @@ async fn removed_recovery_for_rejoin() -> (
     .await
     .unwrap();
     replicate(&node, &mut member).await;
+    node.confirm_genesis_action(
+        &mut session,
+        GenesisCredential::from_saved(*root.as_bytes(), original.anchor.genesis),
+        ManagementAction::RemoveMember(identity),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     node.manage(&mut session, ManagementAction::RemoveMember(identity))
         .await
         .unwrap();
-    session.exit_genesis_elevation();
     // The valid new administrator learns the actual signed removal through
     // public record receipt; a removed node cannot open normal LogSync.
     let removal = node

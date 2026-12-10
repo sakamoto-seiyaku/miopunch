@@ -26,8 +26,8 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    sync::{Notify, broadcast, mpsc, oneshot, watch},
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite},
+    sync::{Notify, Semaphore, broadcast, mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -46,7 +46,8 @@ use super::{
     config::ServiceConfig,
     ipc::{
         BinaryChannelKind, ControlMessage, FrameKind, FrameReader, HANDSHAKE_TIMEOUT, IPC_VERSION,
-        IpcError, IpcFrame, PipeRole, ValidatedPipeClient, WRITE_TIMEOUT,
+        IpcError, IpcFrame, MAX_FRAME_BYTES, MAX_HELLO_FRAME_BYTES, PipeRole,
+        UserCompanionWelcome, ValidatedPipeClient, WRITE_TIMEOUT,
         check_pipe_client_session, complete_user_server_handshake_with_registration,
         write_control_with_timeout, write_frame_with_timeout, write_json_frame_with_timeout,
     },
@@ -80,6 +81,8 @@ use crate::{
 };
 
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const RECOVERY_EXPORT_UPGRADE_REQUIRED: &str =
+    "upgrade_required: 请更新 MioCube 用户界面和后台服务以导出加密恢复卡。";
 const VIEWER_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const VIEWER_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const SERVICE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -87,6 +90,75 @@ const CONTROL_URGENT_CAPACITY: usize = 16;
 const MAX_VIEWER_CONNECTIONS: usize = 8;
 const MAX_CONTROL_HANDSHAKES: usize = 2;
 const ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_LOG_EXPORT_BYTES: usize = 256 * 1024;
+const MAX_LOG_EXPORT_BYTES: usize = 1024 * 1024;
+
+async fn read_redacted_service_log(
+    path: Option<&Path>,
+    max_bytes: Option<usize>,
+) -> Result<String, String> {
+    let path = path.ok_or("当前没有可导出的服务日志。")?;
+    let limit = max_bytes
+        .unwrap_or(DEFAULT_LOG_EXPORT_BYTES)
+        .min(MAX_LOG_EXPORT_BYTES);
+    let read = async {
+        let mut file = tokio::fs::File::open(path).await?;
+        let len = file.metadata().await?.len();
+        let start = len.saturating_sub(limit as u64);
+        file.seek(io::SeekFrom::Start(start)).await?;
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        file.take(len - start).read_to_end(&mut bytes).await?;
+        // A truncated first line might contain only the value of a sensitive field.
+        let bytes = if start > 0 {
+            bytes
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(&[][..], |newline| &bytes[newline + 1..])
+        } else {
+            bytes.as_slice()
+        };
+        Ok::<_, io::Error>(redact_service_log(bytes, limit))
+    };
+    read.await.map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            "当前服务日志文件不存在。".to_owned()
+        } else {
+            format!("无法读取当前服务日志：{error}")
+        }
+    })
+}
+
+fn redact_service_log(bytes: &[u8], limit: usize) -> String {
+    const SENSITIVE: &[&str] = &[
+        "password", "passwd", "passphrase", "pwd=", "token", "bearer", "authorization",
+        "secret", "credential", "recovery card", "recovery_card", "recovery-card",
+        "recoverycard", "miopunch-recovery", "api_key", "private_key",
+    ];
+    let mut text = String::new();
+    for raw in bytes.split_inclusive(|&byte| byte == b'\n') {
+        let line = std::str::from_utf8(raw).ok();
+        let line = line.filter(|line| {
+            let lower = zeroize::Zeroizing::new(line.to_ascii_lowercase());
+            !SENSITIVE.iter().any(|marker| lower.contains(*marker))
+                && !line.split("://").skip(1).any(|rest| {
+                    rest.split(|c: char| "/?#\"'<>".contains(c) || c.is_whitespace())
+                        .next()
+                        .is_some_and(|authority| authority.contains('@'))
+                })
+        });
+        let replacement = if raw.ends_with(b"\n") {
+            "[redacted]\n"
+        } else {
+            "[redacted]"
+        };
+        let line = line.unwrap_or(replacement);
+        if text.len() + line.len() > limit {
+            break;
+        }
+        text.push_str(line);
+    }
+    text
+}
 
 pub const SERVICE_USER_FILE_IO_UNAVAILABLE: &str =
     "服务模式下后台服务禁止直接访问用户文件路径；用户端文件数据面将在后续版本提供。";
@@ -361,6 +433,9 @@ pub struct ServiceNodeHost {
     /// `ForceReleaseDesktopInput` and viewer session open without touching
     /// onboarding state.
     active_client: Mutex<Option<Arc<NativeClient>>>,
+    /// One 64 MiB Argon2 job across all companion connections, including jobs
+    /// still running after their initiating connection has disconnected.
+    recovery_export_permits: Arc<Semaphore>,
 }
 
 impl ServiceNodeHost {
@@ -390,6 +465,7 @@ impl ServiceNodeHost {
             }),
             onboarding_done: Notify::new(),
             active_client: Mutex::new(None),
+            recovery_export_permits: Arc::new(Semaphore::new(1)),
         })
     }
 
@@ -1350,7 +1426,10 @@ impl UserControlBackend for ServiceNodeHost {
                         },
                     }
                 }
-                UserControlRequest::ExportRecoveryCard => {
+                UserControlRequest::LegacyExportRecoveryCard { .. } => UserControlResponse::Error {
+                    message: RECOVERY_EXPORT_UPGRADE_REQUIRED.to_owned(),
+                },
+                UserControlRequest::ExportRecoveryCard { passphrase } => {
                     if conn_cancel.is_cancelled() {
                         return UserControlResponse::Error {
                             message: "会话已断开，已取消未提交操作".to_owned(),
@@ -1361,15 +1440,40 @@ impl UserControlBackend for ServiceNodeHost {
                             message: "节点尚未打开".to_owned(),
                         };
                     };
+                    let Ok(permit) = self.recovery_export_permits.clone().try_acquire_owned() else {
+                        return UserControlResponse::Error {
+                            message: "正在导出另一张恢复卡，请稍后重试。".to_owned(),
+                        };
+                    };
                     // ADR 0028: Session 0 (LocalSystem) MUST NOT write to a caller-supplied
                     // user filesystem path. Render the card text without marking exported;
                     // the Medium-IL User Companion writes the file and then sends
                     // `MarkRecoveryExported`.
-                    match client.render_recovery_card(None).await {
-                        Ok(card_text) => UserControlResponse::RecoveryCard { card_text },
-                        Err(err) => UserControlResponse::Error {
+                    let runtime = tokio::runtime::Handle::current();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        if conn_cancel.is_cancelled() {
+                            return Err("会话已断开，已取消未提交操作".into());
+                        }
+                        runtime.block_on(client.render_recovery_card(Some(&passphrase)))
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(card_text)) => UserControlResponse::RecoveryCard { card_text },
+                        Ok(Err(err)) => UserControlResponse::Error {
                             message: err.to_string(),
                         },
+                        Err(err) => UserControlResponse::Error {
+                            message: format!("无法完成恢复卡导出。{err}"),
+                        },
+                    }
+                }
+                UserControlRequest::ExportRedactedServiceLog { max_bytes } => {
+                    match read_redacted_service_log(runtime.active_log_path.as_deref(), max_bytes)
+                        .await
+                    {
+                        Ok(text) => UserControlResponse::RedactedLog { text },
+                        Err(message) => UserControlResponse::Error { message },
                     }
                 }
                 UserControlRequest::MarkRecoveryExported => {
@@ -2371,6 +2475,9 @@ impl UserBridgeHub {
                 PipeRole::Agent => Err(IpcError::ProtocolViolation(
                     "unexpected Agent role on user pipe".to_owned(),
                 )),
+                PipeRole::Cli => Err(IpcError::ProtocolViolation(
+                    "CLI role requires the separate CLI pipe".to_owned(),
+                )),
             },
         )
         .await?
@@ -2455,6 +2562,9 @@ impl UserBridgeHub {
             PipeRole::Agent => Err(IpcError::ProtocolViolation(
                 "unexpected Agent role on user pipe".to_owned(),
             )),
+            PipeRole::Cli => Err(IpcError::ProtocolViolation(
+                "CLI role requires the separate CLI pipe".to_owned(),
+            )),
         }
     }
 
@@ -2528,7 +2638,7 @@ impl UserBridgeHub {
                 _ = session_cancel.cancelled() => break Ok(()),
                 _ = conn_cancel.cancelled() => break Ok(()),
                 _ = writer_exited.cancelled() => break Ok(()),
-                frame = reader.read_raw_frame(&mut read_half) => match frame {
+                frame = reader.read_zeroizing_frame_with_limit(&mut read_half, MAX_FRAME_BYTES) => match frame {
                     Ok(frame) => frame,
                     Err(IpcError::Io(ref err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
                         break Ok(());
@@ -2546,14 +2656,15 @@ impl UserBridgeHub {
 
             let envelope: UserControlEnvelope = match serde_json::from_slice(&payload) {
                 Ok(env) => env,
-                Err(err) => {
+                Err(_) => {
                     // Allow clean graceful Shutdown control frames from clients.
                     if let Ok(ControlMessage::Shutdown { .. }) = serde_json::from_slice(&payload) {
                         break Ok(());
                     }
-                    break Err(IpcError::Json(err));
+                    break Err(IpcError::ProtocolViolation("malformed Conn #1 request".to_owned()));
                 }
             };
+            drop(payload);
 
             let live_session = verify_active_session();
             if let Err(err) = check_pipe_client_session(
@@ -2651,6 +2762,7 @@ impl UserBridgeHub {
             });
         };
 
+        drop(reader);
         conn_cancel.cancel();
         // Clear generation-matched active companion AND release the session-exclusive
         // `UserCompanion` lease + control permit immediately before draining in-flight
@@ -3666,6 +3778,7 @@ impl Drop for PendingRequestGuard {
 pub struct UserControlClient {
     service_name: String,
     service_pid: u32,
+    encrypted_recovery_export: bool,
     next_id: Arc<AtomicU64>,
     urgent_tx: mpsc::Sender<UserControlEnvelope>,
     tx: mpsc::Sender<UserControlEnvelope>,
@@ -3686,6 +3799,10 @@ impl miocube_types::host_ipc::HostControl for UserControlClient {
 
     fn try_force_release_desktop_input(&self) -> bool {
         UserControlClient::try_force_release_desktop_input(self)
+    }
+
+    fn supports_encrypted_recovery_export(&self) -> bool {
+        self.encrypted_recovery_export
     }
 }
 
@@ -3717,10 +3834,21 @@ impl UserControlClient {
         write_control_with_timeout(&mut stream, &hello, WRITE_TIMEOUT).await?;
 
         let mut reader = FrameReader::new();
-        let welcome = tokio::time::timeout(HANDSHAKE_TIMEOUT, reader.read_control(&mut stream))
-            .await
-            .map_err(|_| IpcError::Timeout("UserCompanion Welcome handshake"))??;
-        let (service_name, service_pid) = match welcome {
+        let (kind, payload) = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            reader.read_zeroizing_frame_with_limit(&mut stream, MAX_HELLO_FRAME_BYTES),
+        )
+        .await
+        .map_err(|_| IpcError::Timeout("UserCompanion Welcome handshake"))??;
+        if kind != FrameKind::ControlJson {
+            return Err(IpcError::UnknownFrameKind(kind as u8));
+        }
+        let UserCompanionWelcome {
+            control,
+            encrypted_recovery_export,
+        } = serde_json::from_slice(&payload)?;
+        drop(payload);
+        let (service_name, service_pid) = match control {
             ControlMessage::Welcome {
                 service_name,
                 service_pid,
@@ -3797,7 +3925,7 @@ impl UserControlClient {
                 let raw = tokio::select! {
                     biased;
                     _ = reader_cancel.cancelled() => break,
-                    res = reader.read_raw_frame(&mut read_half) => match res {
+                    res = reader.read_zeroizing_frame_with_limit(&mut read_half, MAX_FRAME_BYTES) => match res {
                         Ok(frame) => frame,
                         Err(_) => break,
                     },
@@ -3835,6 +3963,7 @@ impl UserControlClient {
         Ok(Self {
             service_name,
             service_pid,
+            encrypted_recovery_export,
             next_id: Arc::new(AtomicU64::new(1)),
             urgent_tx,
             tx,
@@ -3975,6 +4104,13 @@ impl UserControlClient {
     }
 
     pub async fn call(&self, request: UserControlRequest) -> Result<UserControlResponse, IpcError> {
+        if matches!(request, UserControlRequest::ExportRecoveryCard { .. })
+            && !self.encrypted_recovery_export
+        {
+            return Err(IpcError::ProtocolViolation(
+                RECOVERY_EXPORT_UPGRADE_REQUIRED.to_owned(),
+            ));
+        }
         if self.is_closed() {
             return Err(IpcError::Io(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -4909,6 +5045,22 @@ mod viewer_lifetime_and_audio_tests {
         desktop_stream_experiment::{Codec, CtrlAltDelOutcome, DisplayTopology},
         windows_service::agent_bridge::ServiceSasDispatcher,
     };
+
+    #[tokio::test]
+    async fn service_log_export_drops_partial_lines_and_redacts_secrets() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("service.log");
+        let safe = "link online\n";
+        let tail = format!(
+            "partial-secret-value\n{safe}password=hunter2\nAuthorization: Bearer abc\n\
+             relay=https://user:pass@example.com/\nrecovery_card=paper\n"
+        );
+        std::fs::write(&path, format!("token={tail}")).unwrap();
+        let text = read_redacted_service_log(Some(&path), Some(tail.len())).await.unwrap();
+        assert_eq!(text, format!("{safe}{}", "[redacted]\n".repeat(4)));
+        assert!(read_redacted_service_log(None, None).await.is_err());
+        assert!(read_redacted_service_log(Some(&path.with_extension("missing")), None).await.is_err());
+    }
 
     #[tokio::test]
     async fn clear_partial_requires_companion_file_io() {

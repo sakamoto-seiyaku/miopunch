@@ -126,9 +126,13 @@ impl NativeNetwork {
         let quota = endpoint
             .begin_contact_attempt_until(original.remote_id(), ContactClass::Foreground, deadline)
             .map_err(|error| core::failed(original, error))?;
+        let direct_endpoint = DirectRecovery {
+            endpoint: endpoint.endpoint(),
+            tcp: endpoint.tcp_transport(),
+        };
         let result = lease
             .run_ref(core::recover(
-                endpoint.endpoint(),
+                &direct_endpoint,
                 original,
                 contact,
                 data_offer(endpoint),

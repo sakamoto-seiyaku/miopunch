@@ -22,7 +22,6 @@ use miopunch_native_probe::{
     file_transfer::{FileError, FileState, FileTaskStatus},
     native_client::{
         ClientError, FileReceiveFolder, FileShareItem, FileShareItemOutcome, FileShareStatus,
-        NativeClient, OwnedFileSelection,
     },
 };
 #[cfg(not(feature = "host-runtime"))]
@@ -49,8 +48,8 @@ const MIN_RATE_SPAN: Duration = Duration::from_millis(100);
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct SelectionRef {
-    id: u64,
-    names: Vec<String>,
+    pub(crate) id: u64,
+    pub(crate) names: Vec<String>,
 }
 
 #[cfg(any(test, feature = "host-runtime"))]
@@ -231,7 +230,7 @@ impl Snapshot {
 
 #[derive(Default)]
 #[cfg(any(test, feature = "host-runtime"))]
-struct RateTracker {
+pub(crate) struct RateTracker {
     samples: BTreeMap<String, VecDeque<(Instant, u64)>>,
 }
 
@@ -330,437 +329,44 @@ pub enum Action {
     },
 }
 
-#[derive(Default)]
-#[cfg(feature = "host-runtime")]
-pub(crate) struct Controller {
-    selection: Option<(SelectionRef, OwnedFileSelection)>,
-    service_selection: Option<(SelectionRef, Vec<PathBuf>)>,
-    next_selection: u64,
-    rates: RateTracker,
+#[cfg(all(feature = "host-runtime", any(windows, test)))]
+pub(crate) struct Inventory {
+    pub(crate) targets: Vec<String>,
+    pub(crate) receiving: bool,
+    pub(crate) receive_folder: Option<Result<(FileReceiveFolder, PathBuf), String>>,
+    pub(crate) shares: Vec<FileShareStatus>,
+    pub(crate) tasks: Vec<FileTaskStatus>,
 }
 
-#[cfg(feature = "host-runtime")]
-impl Controller {
-    pub(crate) async fn perform(
+#[cfg(all(feature = "host-runtime", any(windows, test)))]
+impl RateTracker {
+    pub(crate) fn snapshot(
         &mut self,
-        client: &NativeClient,
-        action: Action,
-    ) -> Result<(), ClientError> {
-        match action {
-            Action::Select(_) => {
-                // Handled asynchronously in node::Controller so slow directory
-                // selection never blocks the node control loop.
-            }
-            Action::Clear(id) => {
-                if self
-                    .selection
-                    .as_ref()
-                    .is_some_and(|(selection, _)| selection.id == id)
-                {
-                    self.selection = None;
-                }
-                if self
-                    .service_selection
-                    .as_ref()
-                    .is_some_and(|(selection, _)| selection.id == id)
-                {
-                    self.service_selection = None;
-                }
-            }
-            Action::Submit { selection, peer } => {
-                self.submit_share(client, selection, &peer).await?;
-            }
-            Action::CancelShare(group) => {
-                client.cancel_file_share(group)?;
-            }
-            Action::Receive(true) => client
-                .enable_preferred_files()
-                .await
-                .map_err(|error| format!("无法开启文件接收：{error}"))?,
-            Action::Receive(false) => client.disable_files().await?,
-            Action::SetReceiveFolder(folder) => {
-                client
-                    .set_file_receive_folder(folder)
-                    .await
-                    .map_err(|error| format!("接收目录未更改：{error}"))?;
-            }
-            Action::SavedPath { task, reply } => {
-                let _ = reply.send(client.saved_file_path(&task).await);
-            }
-            Action::Cancel(task) => {
-                client.cancel_file(&task)?;
-            }
-            Action::Abandon(task) => client.abandon_file(&task)?,
-            Action::ClearPartial(task) => client.clear_file_partial(&task).await?,
-            Action::CheckResult(task) => client.check_file_result(&task).await?,
-            Action::Continue { task, source } => match source {
-                Some(path) => client.continue_file_from_path(&task, path).await?,
-                None => client.continue_file(&task).await?,
-            },
-            Action::Decide { task, approve } => {
-                if approve {
-                    client.approve_file(&task)?;
-                } else {
-                    client.reject_file(&task)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn open_external_selection(
-        paths: Vec<PathBuf>,
-    ) -> Result<OwnedFileSelection, ClientError> {
-        Self::open_external_selection_cancellable(
-            paths,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-    }
-
-    #[cfg(all(windows, feature = "host-runtime"))]
-    pub(crate) async fn open_external_selection_cancellable(
-        paths: Vec<PathBuf>,
-        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<OwnedFileSelection, ClientError> {
-        let files = OwnedFileSelection::open_cancellable(paths, cancelled).await?;
-        if let Some(error) = files.source_error() {
-            return Err(error.to_owned().into());
-        }
-        Ok(files)
-    }
-
-    #[cfg(all(test, not(windows)))]
-    pub(crate) async fn open_external_selection_cancellable(
-        paths: Vec<PathBuf>,
-        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<OwnedFileSelection, ClientError> {
-        let files = OwnedFileSelection::open_cancellable(paths, cancelled).await?;
-        if let Some(error) = files.source_error() {
-            return Err(error.to_owned().into());
-        }
-        Ok(files)
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn commit_external_selection(
-        &mut self,
-        result: Result<OwnedFileSelection, ClientError>,
-        done: std::sync::mpsc::Sender<Result<(), String>>,
-    ) -> Result<(), ClientError> {
-        match result {
-            Ok(files) => {
-                if done.send(Ok(())).is_err() {
-                    drop(files);
-                    return Err("系统分享已结束，请重新选择文件。".into());
-                }
-                self.set_selection(files);
-                Ok(())
-            }
-            Err(error) => {
-                let _ = done.send(Err(error.to_string()));
-                Err(error)
-            }
-        }
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn set_selection(&mut self, files: OwnedFileSelection) {
-        self.next_selection += 1;
-        self.selection = Some((
-            SelectionRef {
-                id: self.next_selection,
-                names: files.names().map(str::to_owned).collect(),
-            },
-            files,
-        ));
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn clear_selection(&mut self) {
-        self.selection = None;
-        self.service_selection = None;
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn set_service_selection(&mut self, paths: Vec<PathBuf>) {
-        self.next_selection += 1;
-        let names = paths
-            .iter()
-            .map(|p| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
-            })
-            .collect();
-        self.selection = None;
-        self.service_selection = Some((
-            SelectionRef {
-                id: self.next_selection,
-                names,
-            },
-            paths,
-        ));
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) async fn perform_service(
-        &mut self,
-        client: &dyn miocube_types::host_ipc::HostControl,
-        action: Action,
-    ) -> Result<(), ClientError> {
-        use miocube_types::host_ipc::{
-            FileReceiveFolderDto, UserControlRequest, UserControlResponse,
-        };
-        let expect_ok = |resp: UserControlResponse| -> Result<(), ClientError> {
-            match resp {
-                UserControlResponse::Ok | UserControlResponse::Message { .. } => Ok(()),
-                UserControlResponse::Error { message } => Err(message.into()),
-                _ => Err("后台服务返回了意外的文件传输响应".into()),
-            }
-        };
-        match action {
-            Action::Select(paths) => {
-                self.set_service_selection(paths);
-                Ok(())
-            }
-            Action::Clear(id) => {
-                if self
-                    .service_selection
-                    .as_ref()
-                    .is_some_and(|(selection, _)| selection.id == id)
-                {
-                    self.service_selection = None;
-                }
-                Ok(())
-            }
-            Action::Submit { selection, peer } => {
-                let Some((_, paths)) = self
-                    .service_selection
-                    .as_ref()
-                    .filter(|(selected, _)| selected.id == selection)
-                else {
-                    return Err("请重新选择文件。".into());
-                };
-                let response = client
-                    .call(UserControlRequest::SubmitFileShare {
-                        peer,
-                        paths: paths.clone(),
-                    })
-                    .await
-                    .map_err(|error| ClientError::from(error.to_string()))?;
-                expect_ok(response)?;
-                self.service_selection = None;
-                Ok(())
-            }
-            Action::CancelShare(group) => {
-                let resp = client
-                    .call(UserControlRequest::CancelFileShare { group })
-                    .await
-                    .map_err(|e| ClientError::from(e.to_string()))?;
-                expect_ok(resp)
-            }
-            Action::Receive(enabled) => {
-                let resp = client
-                    .call(UserControlRequest::SetFilesEnabled { enabled })
-                    .await
-                    .map_err(|e| ClientError::from(e.to_string()))?;
-                expect_ok(resp).map_err(|err| {
-                    if enabled {
-                        format!("无法开启文件接收：{err}").into()
-                    } else {
-                        err
-                    }
-                })
-            }
-            Action::SetReceiveFolder(folder) => {
-                let resp = client
-                    .call(UserControlRequest::SetFileReceiveFolder {
-                        folder: FileReceiveFolderDto::from(&folder),
-                    })
-                    .await
-                    .map_err(|e| ClientError::from(e.to_string()))?;
-                expect_ok(resp).map_err(|err| format!("接收目录未更改：{err}").into())
-            }
-            Action::SavedPath { task, reply } => {
-                let res = match client
-                    .call(UserControlRequest::SavedFilePath { task })
-                    .await
-                {
-                    Ok(UserControlResponse::SavedFilePath { path: Some(path) }) => Ok(path),
-                    Ok(UserControlResponse::SavedFilePath { path: None }) => {
-                        Err("找不到已保存的文件路径".into())
-                    }
-                    Ok(UserControlResponse::Error { message }) => Err(ClientError::from(message)),
-                    Ok(_) => Err("后台服务返回了意外的文件路径响应".into()),
-                    Err(err) => Err(err.to_string().into()),
-                };
-                let _ = reply.send(res);
-                Ok(())
-            }
-            Action::Cancel(task) => {
-                let resp = client
-                    .call(UserControlRequest::CancelFile { task })
-                    .await
-                    .map_err(|e| ClientError::from(e.to_string()))?;
-                expect_ok(resp)
-            }
-            Action::Abandon(task) => {
-                let resp = client
-                    .call(UserControlRequest::AbandonFile { task })
-                    .await
-                    .map_err(|e| ClientError::from(e.to_string()))?;
-                expect_ok(resp)
-            }
-            Action::ClearPartial(task) => {
-                let resp = client
-                    .call(UserControlRequest::ClearFilePartial { task })
-                    .await
-                    .map_err(|e| ClientError::from(e.to_string()))?;
-                expect_ok(resp)
-            }
-            Action::CheckResult(task) => {
-                let resp = client
-                    .call(UserControlRequest::CheckFileResult { task })
-                    .await
-                    .map_err(|e| ClientError::from(e.to_string()))?;
-                expect_ok(resp)
-            }
-            Action::Continue { task, source } => {
-                let resp = client
-                    .call(UserControlRequest::ContinueFile { task, path: source })
-                    .await
-                    .map_err(|e| ClientError::from(e.to_string()))?;
-                expect_ok(resp)
-            }
-            Action::Decide { task, approve } => {
-                let resp = client
-                    .call(UserControlRequest::DecideFile { task, approve })
-                    .await
-                    .map_err(|e| ClientError::from(e.to_string()))?;
-                expect_ok(resp)
-            }
-        }
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn snapshot_from_service(
-        &mut self,
-        dto: &miocube_types::host_ipc::ServiceFilesSnapshot,
+        selection: Option<SelectionRef>,
+        mut inventory: Inventory,
     ) -> Snapshot {
-        let mut targets = dto.targets.clone();
-        targets.sort_unstable();
-        let shares: Vec<FileShareStatus> = dto
+        inventory.targets.sort_unstable();
+        let grouped: BTreeSet<_> = inventory
             .shares
             .iter()
-            .cloned()
-            .map(FileShareStatus::from)
-            .collect();
-        let grouped: BTreeSet<_> = shares
-            .iter()
             .flat_map(|share| share.items.iter().map(|item| item.task_id.as_str()))
             .collect();
-        let tasks: Vec<FileTaskStatus> = dto
+        inventory
             .tasks
-            .iter()
-            .cloned()
-            .map(FileTaskStatus::from)
-            .filter(|task| task.direction == "receive" || !grouped.contains(task.id.as_str()))
-            .collect();
-        let sample_inputs: Vec<(&str, FileState, u64)> = all_tasks(&tasks, &shares)
+            .retain(|task| task.direction == "receive" || !grouped.contains(task.id.as_str()));
+        let samples: Vec<_> = all_tasks(&inventory.tasks, &inventory.shares)
             .map(|task| (task.id.as_str(), task.state, task.bytes))
             .collect();
-        let task_rates = self.rates.update(Instant::now(), &sample_inputs);
-        let receive_folder = dto.receive_folder.as_ref().map(|entry| match entry {
-            Ok((folder, path)) => Ok((FileReceiveFolder::from(folder.clone()), path.clone())),
-            Err(err) => Err(sanitize_diagnostic_text(err)),
-        });
-        let selection = self
-            .service_selection
-            .as_ref()
-            .map(|(sel, _)| sel.clone())
-            .or_else(|| self.selection.as_ref().map(|(sel, _)| sel.clone()));
+        let task_rates = self.update(Instant::now(), &samples);
         Snapshot {
             selection,
-            targets,
-            receiving: dto.receiving,
-            receive_folder,
-            shares,
-            tasks,
-            task_rates,
-            active_errors: BTreeMap::new(),
-            latest_error: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn selection_names(&self) -> Option<&[String]> {
-        self.selection
-            .as_ref()
-            .map(|(selection, _)| selection.names.as_slice())
-    }
-
-    async fn submit_share(
-        &mut self,
-        client: &NativeClient,
-        id: u64,
-        peer: &str,
-    ) -> Result<u64, ClientError> {
-        let peer = peer.parse()?;
-        // Re-check the device is an eligible member and the selection still
-        // refers to the same opened objects before taking ownership of them.
-        if !client.file_targets().await?.contains(&peer) {
-            return Err("该设备当前不可接收文件。".into());
-        }
-        if self
-            .selection
-            .as_ref()
-            .is_none_or(|(selection, _)| selection.id != id)
-        {
-            return Err("请重新选择文件。".into());
-        }
-        let (_, files) = self.selection.take().expect("current share selection");
-        client.submit_share(peer, files).await
-    }
-
-    pub(crate) async fn snapshot(&mut self, client: &NativeClient) -> Snapshot {
-        let mut targets: Vec<_> = client
-            .file_targets()
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|peer| peer.to_string())
-            .collect();
-        targets.sort_unstable();
-        let shares = client.file_shares();
-        let grouped: BTreeSet<_> = shares
-            .iter()
-            .flat_map(|share| share.items.iter().map(|item| item.task_id.as_str()))
-            .collect();
-        let tasks: Vec<FileTaskStatus> = client
-            .file_tasks()
-            .into_iter()
-            .filter(|task| task.direction == "receive" || !grouped.contains(task.id.as_str()))
-            .collect();
-        let sample_inputs: Vec<(&str, FileState, u64)> = all_tasks(&tasks, &shares)
-            .map(|task| (task.id.as_str(), task.state, task.bytes))
-            .collect();
-        let task_rates = self.rates.update(Instant::now(), &sample_inputs);
-        Snapshot {
-            selection: self
-                .selection
-                .as_ref()
-                .map(|(selection, _)| selection.clone()),
-            targets,
-            receiving: client.files_enabled(),
-            receive_folder: Some(
-                client
-                    .file_receive_folder()
-                    .map_err(|error| sanitize_diagnostic_text(&error.to_string())),
-            ),
-            shares,
-            tasks,
+            targets: inventory.targets,
+            receiving: inventory.receiving,
+            receive_folder: inventory
+                .receive_folder
+                .map(|result| result.map_err(|error| sanitize_diagnostic_text(&error))),
+            shares: inventory.shares,
+            tasks: inventory.tasks,
             task_rates,
             active_errors: BTreeMap::new(),
             latest_error: None,
@@ -1478,126 +1084,6 @@ fn open_saved_path(ui: Ui, task: String, open_parent: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    #[cfg(feature = "host-runtime")]
-    fn file_receive_actions_use_host_control_and_surface_host_errors() {
-        use miocube_types::host_ipc::{
-            HostControl, HostControlCall, UserControlRequest, UserControlResponse,
-        };
-
-        #[derive(Default)]
-        struct FakeHost(std::sync::Mutex<Vec<bool>>);
-
-        impl HostControl for FakeHost {
-            fn call(&self, request: UserControlRequest) -> HostControlCall<'_> {
-                let UserControlRequest::SetFilesEnabled { enabled } = request else {
-                    panic!("unexpected host request: {request:?}");
-                };
-                self.0.lock().unwrap().push(enabled);
-                Box::pin(async move {
-                    Ok(if enabled {
-                        UserControlResponse::Error {
-                            message: "folder unavailable".into(),
-                        }
-                    } else {
-                        UserControlResponse::Ok
-                    })
-                })
-            }
-
-            fn try_force_release_desktop_input(&self) -> bool {
-                panic!("file sharing must not issue an emergency desktop input release")
-            }
-        }
-
-        let host = FakeHost::default();
-        let mut controller = Controller::default();
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let error = controller
-                    .perform_service(&host, Action::Receive(true))
-                    .await
-                    .unwrap_err();
-                assert_eq!(error.to_string(), "无法开启文件接收：folder unavailable");
-                controller
-                    .perform_service(&host, Action::Receive(false))
-                    .await
-                    .unwrap();
-            });
-        assert_eq!(*host.0.lock().unwrap(), [true, false]);
-    }
-
-    #[test]
-    #[cfg(feature = "host-runtime")]
-    fn service_share_retains_selection_until_host_accepts_it() {
-        use miocube_types::host_ipc::{
-            HostControl, HostControlCall, UserControlRequest, UserControlResponse,
-        };
-
-        struct Host(std::sync::Mutex<VecDeque<usize>>);
-
-        impl HostControl for Host {
-            fn call(&self, request: UserControlRequest) -> HostControlCall<'_> {
-                let UserControlRequest::SubmitFileShare { peer, paths } = request else {
-                    panic!("unexpected host request: {request:?}");
-                };
-                assert_eq!(peer, "peer");
-                assert_eq!(
-                    paths,
-                    [PathBuf::from("first.txt"), PathBuf::from("second.txt")]
-                );
-                let attempt = self.0.lock().unwrap().pop_front().unwrap();
-                Box::pin(async move {
-                    match attempt {
-                        1 => Err("control pipe disconnected".into()),
-                        2 => Ok(UserControlResponse::Error {
-                            message: "不能接收文件".into(),
-                        }),
-                        _ => Ok(UserControlResponse::Ok),
-                    }
-                })
-            }
-
-            fn try_force_release_desktop_input(&self) -> bool {
-                false
-            }
-        }
-
-        let host = Host(std::sync::Mutex::new(VecDeque::from([1, 2, 3])));
-        let mut controller = Controller::default();
-        controller.set_service_selection(vec!["first.txt".into(), "second.txt".into()]);
-        let selected = controller.service_selection.as_ref().unwrap().0.clone();
-        let submit = || Action::Submit {
-            selection: selected.id,
-            peer: "peer".into(),
-        };
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async {
-                for expected in ["control pipe disconnected", "不能接收文件"] {
-                    assert_eq!(
-                        controller
-                            .perform_service(&host, submit())
-                            .await
-                            .unwrap_err()
-                            .to_string(),
-                        expected
-                    );
-                    assert!(
-                        controller
-                            .service_selection
-                            .as_ref()
-                            .is_some_and(|(selection, _)| selection == &selected)
-                    );
-                }
-                controller.perform_service(&host, submit()).await.unwrap();
-                assert!(controller.service_selection.is_none());
-            });
-    }
 
     fn sample_task(id: &str, state: FileState, bytes: u64, size: u64) -> FileTaskStatus {
         FileTaskStatus {

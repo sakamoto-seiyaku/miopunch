@@ -3,7 +3,6 @@
 use super::*;
 use crate::management_action::ManagementAction;
 use crate::management_auth::ManagementExtension;
-use n0_future::time::Instant;
 use p2panda_auth::GroupsExtensionArgs;
 use p2panda_core::{Header, SigningKey};
 
@@ -22,8 +21,7 @@ impl BrowserNetwork {
         self.management = Some(Session { id: id.clone() });
         Ok(id)
     }
-    /// Explicitly supplied root seed and pinned canonical Create. The caller
-    /// chooses the temporary window. Neither seed nor elevation enters IDB.
+    /// Legacy ABI: a general genesis elevation window is always rejected.
     pub fn elevate_genesis(
         &mut self,
         session: String,
@@ -73,7 +71,7 @@ impl BrowserNetwork {
                 return Err(error("this action requires its own genesis confirmation"));
             }
             let header =
-                saved.author_action(&auth, &SigningKey::from_bytes(&saved.key), action, None)?;
+                saved.author_action(&auth, &SigningKey::from_bytes(&saved.key), action)?;
             let id = Hash::digest(&header);
             *saved = saved.merge_records(vec![(header, None)])?;
             Ok(id)
@@ -105,7 +103,6 @@ impl SavedNode {
         auth: &ManagementAuth,
         author: &SigningKey,
         action: ManagementAction,
-        deadline: Option<Instant>,
     ) -> Result<Vec<u8>, JsValue> {
         if matches!(action, ManagementAction::AddMember(_)) {
             self.admissions_open()?;
@@ -131,11 +128,6 @@ impl SavedNode {
                 dependencies: auth.tips(),
             },
         };
-        // Graph/log preparation can consume the last part of the window.
-        // As on native, do not sign with an expired root credential.
-        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-            return Err(error("genesis elevation required"));
-        }
         let header = Header::<ManagementExtension>::builder()
             .build(author, extension)
             .encode();

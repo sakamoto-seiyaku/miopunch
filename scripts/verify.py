@@ -6,6 +6,7 @@ from contextlib import ExitStack, contextmanager, redirect_stdout
 import json
 import os
 from pathlib import Path
+import secrets
 import select
 import shutil
 import signal
@@ -428,7 +429,11 @@ def browser_admission(native, browser, directory, relay_url):
     ready = native.json_message("startup")
     require(ready.get("event") == "ready", "native client did not report readiness")
     native_status = ready["status"]
-    native.call("export_recovery_card", path=str(directory / "recovery-card.json"))
+    with tempfile.NamedTemporaryFile(dir=directory, prefix="recovery-password-") as password:
+        password.write(secrets.token_urlsafe(32).encode())
+        password.flush()
+        native.call("export_recovery_card", path=str(directory / "recovery-card.json"),
+                    password_path=password.name)
     native.call("acknowledge_recovery_saved")
     invitation = directory / "invitation.txt"
     native.call("invite", path=str(invitation), text=True)

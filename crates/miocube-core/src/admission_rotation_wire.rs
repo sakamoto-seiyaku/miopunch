@@ -414,7 +414,7 @@ pub fn verify_proposal(
     let proposal: Proposal = signed.verify(PROPOSAL_DOMAIN, anchor.root)?;
     if proposal.network != *anchor.root.as_bytes()
         || proposal.genesis != *anchor.genesis.as_bytes()
-        || proposal.previous_generation.checked_add(1) != Some(proposal.generation)
+        || proposal.generation <= proposal.previous_generation
         || proposal.generation > i64::MAX as u64
         || !ordered_members(&proposal.retained)
         || proposal.retained.contains(anchor.root.as_bytes())

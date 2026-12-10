@@ -75,6 +75,13 @@ pub(super) async fn restricted_contact_first_reply(tcp: bool) {
         } else {
             None
         };
+        for (name, client) in [("consumer", &consumer), ("provider", &provider)] {
+            fs::write(
+                root.join(format!("{name}.id")),
+                client.status().await.node.node_id.to_string(),
+            )
+            .unwrap();
+        }
         consumer.close().await.unwrap();
         provider.close().await.unwrap();
         resources.udp_direct_disabled = tcp && !parallel;
@@ -312,8 +319,12 @@ pub(super) async fn restricted_contact_first_reply(tcp: bool) {
     } else {
         let sink = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let target = sink.local_addr().unwrap();
-        client
-            .enable_forwarding(Protocol::Tcp, vec![target])
+        crate::common::grant_member_forward(
+            &client,
+            Protocol::Tcp,
+            target,
+            lab_member_id(root, "consumer"),
+        )
             .await
             .unwrap();
         let mut contact = client.invitation().await.unwrap().address().clone();
@@ -420,4 +431,11 @@ pub(super) async fn wait_file(path: &Path) {
     })
     .await
     .unwrap_or_else(|_| panic!("missing lab signal {}", path.display()));
+}
+
+pub(super) fn lab_member_id(root: &std::path::Path, name: &str) -> p2panda_core::VerifyingKey {
+    fs::read_to_string(root.join(format!("{name}.id")))
+        .unwrap()
+        .parse()
+        .unwrap()
 }

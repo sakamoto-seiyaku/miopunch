@@ -121,11 +121,11 @@ impl BrowserNetwork {
     pub async fn prepare_management_recovery(
         configuration: String,
         card: String,
-        password: Option<String>,
+        passphrase: Option<String>,
         contact: String,
+        paper_confirmed: Option<bool>,
     ) -> Result<BrowserNetwork, JsValue> {
-        let card = crate::recovery_card::RecoveryCard::import(&card, password.as_deref())
-            .map_err(error)?;
+        let card = onboarding::import_recovery_card(&card, passphrase.as_deref(), paper_confirmed)?;
         Self::start_onboarding(
             configuration,
             None,

@@ -1966,10 +1966,7 @@ impl NativeClient {
         let node = client_runtime.node.lock().await;
         let credential = node.saved_genesis_credential()?;
         let mut state = recovery_state(&node)?.ok_or("no genesis credential")?;
-        let card = crate::recovery_card::RecoveryCard::new(
-            *credential.root.as_bytes(),
-            credential.anchor().genesis,
-        );
+        let card = credential.recovery_card();
         let text = card.export(password)?;
         if let Some(path) = destination {
             crate::native_network::write_private(path, text.as_bytes())?;
@@ -1990,15 +1987,25 @@ impl NativeClient {
     /// Companion) must call [`Self::mark_recovery_exported`] only after durable
     /// local write succeeds.
     pub async fn render_recovery_card(&self, password: Option<&str>) -> Result<String, ClientError> {
+        Ok(self.recovery_card_for_render().await?.export(password)?)
+    }
+
+    /// Render a plaintext paper card in memory after explicit confirmation.
+    pub async fn render_recovery_paper(
+        &self,
+        confirmation: crate::recovery_card::PlaintextPaperConfirmation,
+    ) -> Result<zeroize::Zeroizing<String>, ClientError> {
+        Ok(self.recovery_card_for_render().await?.export_paper(confirmation))
+    }
+
+    async fn recovery_card_for_render(
+        &self,
+    ) -> Result<crate::recovery_card::RecoveryCard, ClientError> {
         let client_runtime = self.runtime();
         let node = client_runtime.node.lock().await;
         let credential = node.saved_genesis_credential()?;
         let _ = recovery_state(&node)?.ok_or("no genesis credential")?;
-        let card = crate::recovery_card::RecoveryCard::new(
-            *credential.root.as_bytes(),
-            credential.anchor().genesis,
-        );
-        Ok(card.export(password)?)
+        Ok(credential.recovery_card())
     }
 
     /// Records that the recovery card has been durably written by an external
@@ -2305,7 +2312,7 @@ mod tests {
         let provider = NativeClient::create_with_resources(
             work.path().join("provider"), Ipv4Addr::LOCALHOST, resources.clone(),
         ).await.unwrap();
-        provider.export_recovery_card(None).await.unwrap();
+        provider.export_recovery_card(Some("test-passphrase")).await.unwrap();
         provider.acknowledge_recovery_saved().await.unwrap();
         let invitation = provider.invitation().await.unwrap();
         let path = work.path().join("applicant");
@@ -2345,7 +2352,7 @@ mod tests {
         let provider = NativeClient::create_with_resources(&path, Ipv4Addr::LOCALHOST, resources)
             .await
             .unwrap();
-        provider.export_recovery_card(None).await.unwrap();
+        provider.export_recovery_card(Some("test-passphrase")).await.unwrap();
         provider.acknowledge_recovery_saved().await.unwrap();
         let applicant = p2panda_core::SigningKey::generate().verifying_key();
         let attempts: Vec<_> = (0..130)
@@ -2448,7 +2455,7 @@ mod tests {
         .await
         .unwrap();
         provider
-            .export_recovery_card_to(root.path().join("card"), None)
+            .export_recovery_card_to(root.path().join("card"), Some("test-passphrase"))
             .await
             .unwrap();
         provider.acknowledge_recovery_saved().await.unwrap();
@@ -2579,7 +2586,7 @@ mod tests {
         .await
         .unwrap();
         provider
-            .export_recovery_card_to(dir.path().join("card"), None)
+            .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
             .await
             .unwrap();
         provider.acknowledge_recovery_saved().await.unwrap();

@@ -570,10 +570,10 @@ async fn restricted_native_rotation_waits_for_saved_ack_and_reopens_on_new_gener
         p2panda_core::Hash::from_bytes(saved[32..].try_into().unwrap()),
     );
     let mut session = admin.begin_management_session();
-    admin
-        .elevate_genesis(&mut session, backup, Duration::from_secs(60))
+    let started = admin
+        .begin_admission_rotation(&mut session, backup)
+        .await
         .unwrap();
-    let started = admin.begin_admission_rotation(&mut session).await.unwrap();
     assert_eq!(started.generation, 1);
     assert_eq!(started.retained.len(), 2);
     assert_eq!(started.acknowledged.len(), 1);

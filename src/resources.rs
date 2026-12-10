@@ -911,6 +911,9 @@ impl<T: Send + 'static> ContactObservationQueue<T> {
     }
 }
 
+// Service ACL updates go to the owners of the affected streams, including
+// forwarding. Revoking a service grant must leave unrelated streams on this
+// shared member carrier alone.
 type MemberSessionInstaller =
     std::sync::Arc<dyn Fn(&iroh::endpoint::MemberConnection) + Send + Sync>;
 

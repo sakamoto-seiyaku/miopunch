@@ -3,52 +3,14 @@
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{self, Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    io::{self, SeekFrom},
 };
+
+pub use crate::spool_file::SpoolFile;
 
 /// Default in-memory sliding window for sequential clipboard file reads (4 MiB).
 /// Combined with the 4 MiB prefetch queue (`16 * 256 KiB`), total memory stays within 4-8 MiB.
 pub const MEMORY_WINDOW_BYTES: usize = 4 * 1024 * 1024;
-
-/// Backing file for lazy out-of-window rewind spooling; closes and removes its
-/// temporary path on `Drop` across all platforms.
-pub struct SpoolFile {
-    file: Option<File>,
-    path: Option<PathBuf>,
-}
-
-impl SpoolFile {
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-    pub fn new(file: File, path: Option<PathBuf>) -> Self {
-        Self {
-            file: Some(file),
-            path,
-        }
-    }
-
-    fn file_mut(&mut self) -> &mut File {
-        self.file.as_mut().expect("spool file active until drop")
-    }
-}
-
-impl From<File> for SpoolFile {
-    fn from(file: File) -> Self {
-        Self {
-            file: Some(file),
-            path: None,
-        }
-    }
-}
-
-impl Drop for SpoolFile {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
 
 pub struct ClipboardFileReader {
     size: u64,
@@ -65,6 +27,9 @@ pub struct ClipboardFileReader {
     /// Lazily created temporary spool file; stays `None` unless a real backward seek
     /// lands before `window_start` and triggers `prepare_rewind`.
     spool: Option<SpoolFile>,
+    /// Once an append fails, the current upstream stream has consumed a chunk
+    /// we cannot serve. Do not reinterpret its remaining bytes as a fresh stream.
+    spool_error: Option<io::ErrorKind>,
 }
 
 impl ClipboardFileReader {
@@ -84,6 +49,7 @@ impl ClipboardFileReader {
             window_bytes: 0,
             window: VecDeque::new(),
             spool: None,
+            spool_error: None,
         }
     }
 
@@ -121,20 +87,13 @@ impl ClipboardFileReader {
     }
 
     #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-    pub fn prepare_rewind(
-        &mut self,
-        backing: impl FnOnce() -> io::Result<SpoolFile>,
-    ) -> io::Result<()> {
+    pub fn prepare_rewind(&mut self, backing: impl FnOnce() -> io::Result<SpoolFile>) -> io::Result<()> {
         if self.spool.is_some() {
             return Ok(());
         }
         let mut spool = backing()?;
-        spool.file_mut().seek(SeekFrom::Start(0))?;
-        self.window.clear();
-        self.window_bytes = 0;
-        self.window_start = 0;
-        self.received = 0;
-        self.verified = false;
+        spool.rewind()?;
+        self.discard();
         self.spool = Some(spool);
         Ok(())
     }
@@ -146,6 +105,7 @@ impl ClipboardFileReader {
         self.window_start = 0;
         self.received = 0;
         self.verified = false;
+        self.spool_error = None;
         drop(self.spool.take());
     }
 
@@ -158,8 +118,10 @@ impl ClipboardFileReader {
         if output.is_empty() || self.at_eof() {
             return Ok(0);
         }
-        let remaining = (self.size - self.position) as usize;
-        let mut want = output.len().min(remaining);
+        if let Some(kind) = self.spool_error {
+            return Err(io::Error::new(kind, "clipboard spool write failed"));
+        }
+        let mut want = (self.size - self.position).min(output.len() as u64) as usize;
         if self.spool.is_none() {
             want = want.min(self.window_limit);
         }
@@ -182,9 +144,11 @@ impl ClipboardFileReader {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
                     if let Some(spool) = self.spool.as_mut() {
-                        let file = spool.file_mut();
-                        file.seek(SeekFrom::Start(self.received))?;
-                        file.write_all(&chunk)?;
+                        if let Err(error) = spool.append(&chunk) {
+                            self.discard();
+                            self.spool_error = Some(error.kind());
+                            return Err(error);
+                        }
                     } else {
                         self.window_bytes += chunk.len();
                         self.window.push_back(chunk);
@@ -204,9 +168,7 @@ impl ClipboardFileReader {
 
         if want > 0 {
             if let Some(spool) = self.spool.as_mut() {
-                let file = spool.file_mut();
-                file.seek(SeekFrom::Start(self.position))?;
-                file.read_exact(&mut output[..want])?;
+                spool.read_exact_at(self.position, &mut output[..want])?;
             } else {
                 self.copy_from_window(self.position, &mut output[..want]);
             }
@@ -265,6 +227,42 @@ mod tests {
 
     fn pattern(len: usize) -> Vec<u8> {
         (0..len).map(|idx| ((idx * 31 + 17) % 251) as u8).collect()
+    }
+
+    #[test]
+    fn spool_overflow_discards_backing_and_stops_consuming_the_failed_stream() {
+        use crate::spool_file::SpoolBudget;
+
+        static BUDGET: SpoolBudget = SpoolBudget::new(4, 8);
+        let dir = tempfile::tempdir().unwrap();
+        let spool = SpoolFile::create_for_test(dir.path(), &BUDGET).unwrap();
+        let path = spool.path().unwrap().to_owned();
+        let mut reader = ClipboardFileReader::new(6);
+        reader.prepare_rewind(|| Ok(spool)).unwrap();
+        let mut output = [0; 3];
+        assert_eq!(
+            reader
+                .read(&mut output, || unreachable!(), || Ok(Some(b"abc".to_vec())))
+                .unwrap(),
+            3
+        );
+        assert_eq!(&output, b"abc");
+        assert_eq!(
+            reader
+                .read(&mut output, || unreachable!(), || Ok(Some(b"def".to_vec())))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert!(!reader.has_spool());
+        assert!(!path.exists());
+        assert_eq!(
+            reader
+                .read(&mut output, || unreachable!(), || panic!("failed stream was consumed"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::FileTooLarge
+        );
     }
 
     #[test]

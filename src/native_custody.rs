@@ -8,17 +8,18 @@ use p2panda_core::{Hash, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use zeroize::Zeroizing;
 
 use crate::{
     credential_custody::{
         CUSTODY_ALPN, CustodyJournal, CustodyOffer, CustodyProbe, CustodyProof, CustodyReceipt,
     },
     custody_protocol::{CustodyReply, CustodyRequest},
-    data_stream::DataStream,
+    data_stream::{CHUNK_BYTES, DataStream},
     device_protocol::{read_message, write_exchange},
     native_client::{ClientError, NativeClient},
     native_file_transfer::NativeFiles,
-    native_network::NativeNetwork,
+    native_network::{CredentialFile, NativeNetwork},
     native_services::NativeServices,
     service_protocol::ServiceBundle,
 };
@@ -120,38 +121,42 @@ impl NativeClient {
         let offer = {
             let node = client_runtime.node.lock().await;
             let journal = load(&node)?;
-            let offer = journal.get(id)?.offer.clone();
+            let entry = journal.get(id)?;
+            let offer = &entry.offer;
             if offer.description.source != node.status().node_id
                 || offer.description.recipient.as_bytes() != recipient.id.as_bytes()
             {
                 return Err("custody destination does not match confirmed recipient".into());
             }
-            offer
+            if entry.receipt.is_some() {
+                return Ok(view(entry));
+            }
+            offer.clone()
         };
         let reply = self
             .custody_exchange(
                 recipient.clone(),
-                CustodyRequest::Offer {
+                Zeroizing::new(CustodyRequest::Offer {
                     offer: offer.clone(),
-                },
+                }),
             )
             .await?;
         if reply.accepted && reply.receipt.is_none() {
-            let seed = {
+            let request = {
                 let node = client_runtime.node.lock().await;
+                let journal = load(&node)?;
+                let entry = journal.get(id)?;
+                if entry.receipt.is_some() {
+                    return Ok(view(entry));
+                }
                 let auth = client_runtime.services.lock().await.access(&node).await?.auth;
                 offer.check_current(node.anchor, &auth)?;
-                *node.saved_genesis_credential()?.root.as_bytes()
+                Zeroizing::new(CustodyRequest::Deliver {
+                    offer,
+                    seed: *node.saved_genesis_credential()?.root.as_bytes(),
+                })
             };
-            let reply = self
-                .custody_exchange(
-                    recipient,
-                    CustodyRequest::Deliver {
-                        offer: offer.clone(),
-                        seed,
-                    },
-                )
-                .await?;
+            let reply = self.custody_exchange(recipient, request).await?;
             self.retain_custody_reply(id, reply).await?;
         } else {
             self.retain_custody_reply(id, reply).await?;
@@ -182,7 +187,7 @@ impl NativeClient {
     async fn custody_exchange(
         &self,
         target: EndpointAddr,
-        request: CustodyRequest,
+        request: Zeroizing<CustodyRequest>,
     ) -> Result<CustodyReply, ClientError> {
         let client_runtime = self.runtime();
         let history = {
@@ -192,7 +197,16 @@ impl NativeClient {
         let connection = client_runtime.resources.connect(target, CUSTODY_ALPN).await?;
         let result = tokio::time::timeout(Duration::from_secs(60), async {
             let mut stream = DataStream::open(&connection).await?;
-            write_exchange(&mut stream, &request, &history).await?;
+            {
+                // Serialize into a bounded buffer that never reallocates while holding the seed.
+                let mut bytes = Zeroizing::new(vec![0; CHUNK_BYTES]);
+                let mut output = bytes.as_mut_slice();
+                serde_json::to_writer(&mut output, &*request)?;
+                let length = CHUNK_BYTES - output.len();
+                drop(request);
+                stream.write_chunk(&bytes[..length]).await?;
+            }
+            history.write(&mut stream).await?;
             let reply: CustodyReply = read_message(&mut stream).await?;
             let anchor = client_runtime.node.lock().await.anchor;
             let history = ServiceBundle::read_verified(&mut stream, anchor).await?;
@@ -249,9 +263,9 @@ impl NativeClient {
             let result = self
                 .custody_exchange(
                     address,
-                    CustodyRequest::Probe {
+                    Zeroizing::new(CustodyRequest::Probe {
                         probe: probe.clone(),
-                    },
+                    }),
                 )
                 .await;
             match result {
@@ -308,22 +322,28 @@ impl NativeClient {
         let now = crate::service_policy::now();
         let auth = client_runtime.services.lock().await.access(&node).await?.auth;
         let recent = now >= check.checked_at && now - check.checked_at <= CHECK_SECONDS;
-        let confirmed = recent
-            && check.proofs.iter().any(|proof| {
-                proof.probe.network == node.anchor
-                    && proof.probe.member != check.local
-                    && current_member(&node, proof.probe.member)
-                    && auth.authorization_origin_at(proof.probe.member, &auth.tips(), false)
-                        == Some(proof.probe.member_authorization)
-                    && proof.verify(&proof.probe).is_ok()
-            });
+        if !recent {
+            return Err("custody check expired; check again before confirming deletion".into());
+        }
+        let confirmed = check.proofs.iter().any(|proof| {
+            proof.probe.network == node.anchor
+                && proof.probe.member != check.local
+                && current_member(&node, proof.probe.member)
+                && auth.authorization_origin_at(proof.probe.member, &auth.tips(), false)
+                    == Some(proof.probe.member_authorization)
+                && proof.verify(&proof.probe).is_ok()
+        });
         if !confirmed && !force_without_confirmed_copy {
             return Err(
                 "no recent confirmed member copy; explicit risk force-delete required".into(),
             );
         }
-        // Persist consent cancellation before deleting material. If deletion
-        // fails, retry remains safe and old pending consent cannot store again.
+        // Consume this exact check before deletion so it cannot delete a
+        // later copy, including if this process stops partway through.
+        std::fs::remove_file(node.directory.join(CHECK))?;
+        crate::native_files::sync_directory(&node.directory)?;
+        client_runtime.rotation_confirmation.clear().await;
+        // Old incoming consent must not restore the retired credential.
         let mut journal = load(&node)?;
         journal.stop_received(node.status().node_id);
         save(&node, &journal)?;
@@ -397,7 +417,10 @@ pub(crate) async fn serve_custody(
     let result = async {
         let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes())?;
         let mut stream = DataStream::accept(&connection).await?;
-        let request: CustodyRequest = read_message(&mut stream).await?;
+        let request = {
+            let bytes = Zeroizing::new(stream.read_chunk().await?);
+            Zeroizing::new(serde_json::from_slice::<CustodyRequest>(&bytes)?)
+        };
         let anchor = node.lock().await.anchor;
         let history = ServiceBundle::read_verified(&mut stream, anchor).await?;
         let (reply, history) = {
@@ -410,7 +433,7 @@ pub(crate) async fn serve_custody(
                 return Err("custody requires current membership".into());
             }
             let mut journal = load(&node)?;
-            let reply = match request {
+            let reply = match &*request {
                 CustodyRequest::Offer { offer } => {
                     offer.check_current(node.anchor, &auth)?;
                     if offer.description.source != peer || offer.description.recipient != local {
@@ -431,7 +454,7 @@ pub(crate) async fn serve_custody(
                         return Err("wrong custody endpoints".into());
                     }
                     let entry = journal.get_mut(offer.id)?;
-                    if entry.offer != offer {
+                    if &entry.offer != offer {
                         return Err("recipient has not confirmed this custody offer".into());
                     }
                     if let Some(receipt) = entry.delivery()? {
@@ -441,27 +464,31 @@ pub(crate) async fn serve_custody(
                             proof: None,
                         }
                     } else {
-                        let root = p2panda_core::SigningKey::from_bytes(&seed);
-                        if root.verifying_key() != node.anchor.root {
+                        if p2panda_core::SigningKey::from_bytes(seed).verifying_key()
+                            != node.anchor.root
+                        {
                             return Err("wrong genesis credential".into());
                         }
                         if node.directory.join("genesis.credential").exists()
-                            && node.saved_genesis_credential()?.root.as_bytes() != root.as_bytes()
+                            && node.saved_genesis_credential()?.root.as_bytes() != seed
                         {
                             return Err("a different credential is already saved".into());
                         }
                         // The first-network recovery-card gate applies to creation,
                         // not to an already admitted custody recipient.
                         crate::native_client::record_received_credential(&node)?;
-                        let mut material = seed.to_vec();
-                        material.extend_from_slice(node.anchor.genesis.as_bytes());
-                        crate::native_files::write_private_atomic(
-                            &node.directory.join("genesis.credential"),
-                            &material,
+                        let mut material = Zeroizing::new([0; 64]);
+                        material[..32].copy_from_slice(seed);
+                        material[32..].copy_from_slice(node.anchor.genesis.as_bytes());
+                        CredentialFile::GenesisCredential.write(
+                            &node.directory,
+                            &material[..],
+                            true,
                         )?;
+                        drop(material);
                         node.store.changes.publish();
                         let saved = node.saved_genesis_credential()?;
-                        let receipt = CustodyReceipt::saved(&offer, &saved.root, &node.node_key)?;
+                        let receipt = CustodyReceipt::saved(offer, &saved.root, &node.node_key)?;
                         if entry.receipt.as_ref().is_some_and(|old| old != &receipt) {
                             return Err("saved custody receipt mismatch".into());
                         }
@@ -484,7 +511,7 @@ pub(crate) async fn serve_custody(
                     }
                     let proof = if node.directory.join("genesis.credential").exists() {
                         Some(CustodyProof::sign(
-                            probe,
+                            probe.clone(),
                             &node.saved_genesis_credential()?.root,
                         )?)
                     } else {
@@ -497,6 +524,7 @@ pub(crate) async fn serve_custody(
                     }
                 }
             };
+            drop(request);
             (reply, services.snapshot(&node).await?)
         };
         write_exchange(&mut stream, &reply, &history).await?;

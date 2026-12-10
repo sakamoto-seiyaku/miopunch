@@ -32,6 +32,7 @@ pub enum StartMode {
 struct Session {
     client: RwLock<Option<NativeClient>>,
     cancelled: CancellationToken,
+    forwarding_commands: Mutex<()>,
     // Application-host exclusion only; not a distributed or physical clone lock.
     _directory_lock: HostLease,
 }
@@ -125,6 +126,7 @@ impl ClientHost {
             session: Arc::new(Mutex::new(Some(Arc::new(Session {
                 client: RwLock::new(Some(client)),
                 cancelled: CancellationToken::new(),
+                forwarding_commands: Mutex::new(()),
                 _directory_lock: directory_lock,
             })))),
         }
@@ -172,6 +174,7 @@ impl ClientHost {
         *owner = Some(Arc::new(Session {
             client: RwLock::new(Some(client)),
             cancelled: CancellationToken::new(),
+            forwarding_commands: Mutex::new(()),
             _directory_lock: directory_lock,
         }));
         Ok(ready)
@@ -193,7 +196,9 @@ impl ClientHost {
     pub async fn dispatch_request(&self, request: Request) -> Value {
         let result = match request.command {
             Command::Stop => self.stop().await.map(|()| json!({"stopped":true})),
-            Command::ReplacementPrepare { path } => self.replace(&path).await,
+            Command::ReplacementPrepare { path, password_path } => {
+                self.replace(path, password_path).await
+            }
             command => self.execute(command).await,
         };
         match result {
@@ -222,7 +227,19 @@ impl ClientHost {
         tokio::select! {
             biased;
             _ = session.cancelled.cancelled() => Err("host is stopping".into()),
-            result = client_commands::dispatch(client, command) => result,
+            result = async {
+                // Enable computes a replacement whitelist from the current rules.
+                // Keep it ordered with other rule edits from this host.
+                let _forwarding = if matches!(
+                    command,
+                    Command::ForwardEnable { .. } | Command::ForwardDisable { .. }
+                ) {
+                    Some(session.forwarding_commands.lock().await)
+                } else {
+                    None
+                };
+                client_commands::dispatch(client, command).await
+            } => result,
         }
     }
 
@@ -247,11 +264,13 @@ impl ClientHost {
         .await?
     }
 
-    async fn replace(&self, destination: &str) -> Result<Value, ClientError> {
+    async fn replace(&self, destination: String, password_path: String) -> Result<Value, ClientError> {
+        let passphrase =
+            tokio::task::spawn_blocking(move || client_commands::read_password_file(&password_path))
+                .await??;
         let mut owner = self.session.clone().lock_owned().await;
         let session = owner.take().ok_or("host is stopped")?;
         session.cancelled.cancel();
-        let destination = destination.to_owned();
         tokio::spawn(async move {
             let client = session
                 .client
@@ -259,7 +278,9 @@ impl ClientHost {
                 .await
                 .take()
                 .ok_or("host is stopped")?;
-            let result = client.prepare_node_replacement(destination).await;
+            let result = client
+                .prepare_node_replacement(destination, &passphrase)
+                .await;
             drop(session);
             drop(owner);
             result

@@ -234,9 +234,8 @@ pub(crate) async fn serve_admission_receipt(
         };
         let approved = node
             .store
-            .approved_admission(&request)
+            .admission_for_receipt(&request, receipt.authorization)
             .await?
-            .filter(|approved| approved.authorization == receipt.authorization)
             .ok_or(ManualAdmissionError::Rejected)?;
         let material = match node.valid_approval(&approved) {
             Err(_) => None,

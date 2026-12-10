@@ -461,6 +461,7 @@ async fn connect_stream(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IRC TCP timeout"))??;
     let stream: Stream = if resource.scheme() == "ircs" {
         let mut roots = rustls::RootCertStore::empty();
+        let private_ca = ca.is_some();
         if let Some(ca) = ca {
             for cert in rustls_pemfile::certs(&mut ca.as_slice()) {
                 roots.add(cert?).map_err(io::Error::other)?;
@@ -468,9 +469,19 @@ async fn connect_stream(
         } else {
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         }
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let config = if private_ca {
+            rustls::ClientConfig::builder_with_provider(crate::endpoint_crypto::tls256_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+        } else {
+            // External IRC facilities may still require TLS 1.2.
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+        }
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let name =
             rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
         let tls = tokio::time::timeout(

@@ -15,6 +15,8 @@ use miopunch_native_probe::{
 };
 use p2panda_core::{Hash, SigningKey};
 
+const BACKUP_PASSPHRASE: &str = "portable-capsule-test-passphrase";
+
 fn owned_directory() -> PathBuf {
     std::env::temp_dir().join(format!(
         "miopunch-device-backup-{}-{}",
@@ -38,7 +40,10 @@ async fn backup_compositions_require_qualification_on_every_open() {
     )
     .await
     .unwrap();
-    client.export_recovery_card(None).await.unwrap();
+    client
+        .export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     client.acknowledge_recovery_saved().await.unwrap();
     client
         .set_device_display_name("Travel laptop")
@@ -79,14 +84,27 @@ async fn backup_compositions_require_qualification_on_every_open() {
         .unwrap();
     assert!(original.status().await.replacement_ready);
     original
-        .prepare_node_replacement(owned.join("portable"))
+        .prepare_node_replacement(owned.join("portable"), BACKUP_PASSPHRASE)
         .await
         .unwrap();
     let text = std::fs::read_to_string(owned.join("portable")).unwrap();
+    let target = owned.join("portable-target");
+    for passphrase in ["", "wrong-test-passphrase"] {
+        assert!(
+            NativeClient::restore_node_replacement(&text, &target, Ipv4Addr::LOCALHOST, passphrase)
+                .await
+                .is_err()
+        );
+        assert!(
+            !target.exists(),
+            "failed decryption must not initialize the target"
+        );
+    }
     let portable = NativeClient::restore_node_replacement(
         &text,
-        owned.join("portable-target"),
+        &target,
         Ipv4Addr::LOCALHOST,
+        BACKUP_PASSPHRASE,
     )
     .await
     .unwrap();
@@ -235,7 +253,10 @@ async fn qualified_legacy_copy_keeps_fresh_precode_counts_across_reopen() {
         NativeClient::create_with_resources(&source_path, Ipv4Addr::LOCALHOST, resources.clone())
             .await
             .unwrap();
-    source.export_recovery_card(None).await.unwrap();
+    source
+        .export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     source.acknowledge_recovery_saved().await.unwrap();
     let expiry = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -317,7 +338,13 @@ async fn complete_node_backup_retains_effective_service_policy() {
     )
     .await
     .unwrap();
-    let card = client.export_recovery_card(None).await.unwrap();
+    assert!(client.export_recovery_card(None).await.is_err());
+    assert!(!client.status().await.recovery_saved);
+    assert!(client.acknowledge_recovery_saved().await.is_err());
+    let card = client
+        .export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     assert!(!card.is_empty());
     client.acknowledge_recovery_saved().await.unwrap();
     let identity = client.status().await.node.node_id;
@@ -377,13 +404,16 @@ async fn failed_capsule_save_retains_paused_source_until_explicit_abort() {
     )
     .await
     .unwrap();
-    client.export_recovery_card(None).await.unwrap();
+    client
+        .export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     client.acknowledge_recovery_saved().await.unwrap();
     let identity = client.status().await.node.node_id;
     // A missing parent is a real filesystem failure, without fault hooks.
     assert!(
         client
-            .prepare_node_replacement(owned.join("absent/capsule"))
+            .prepare_node_replacement(owned.join("absent/capsule"), BACKUP_PASSPHRASE)
             .await
             .is_err()
     );
@@ -395,10 +425,12 @@ async fn failed_capsule_save_retains_paused_source_until_explicit_abort() {
             .is_err()
     );
     let path = owned.join("retry-capsule");
-    NativeClient::retry_node_replacement_backup(&source, &path)
+    NativeClient::retry_node_replacement_backup(&source, &path, BACKUP_PASSPHRASE)
         .await
         .unwrap();
-    let backup = NodeBackup::decode(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let backup =
+        NodeBackup::import_encrypted(&std::fs::read_to_string(&path).unwrap(), BACKUP_PASSPHRASE)
+            .unwrap();
     assert_eq!(backup.package.identity, identity);
     let wrong_package = ReplacementPackage::new(identity, backup.package.network);
     let wrong = ReplacementReceipt::sign(
@@ -449,18 +481,22 @@ async fn portable_backup_preserves_completed_rotation_and_refuses_pending_rotati
         Hash::from_bytes(saved[32..].try_into().unwrap()),
     );
     let mut session = node.begin_management_session();
-    node.elevate_genesis(&mut session, credential, std::time::Duration::from_secs(60))
+    let rotation = node
+        .begin_admission_rotation(&mut session, credential)
+        .await
         .unwrap();
-    let rotation = node.begin_admission_rotation(&mut session).await.unwrap();
     node.close().await;
     let client = NativeClient::open(&source, Ipv4Addr::LOCALHOST)
         .await
         .unwrap();
-    client.export_recovery_card(None).await.unwrap();
+    client
+        .export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     client.acknowledge_recovery_saved().await.unwrap();
     assert!(
         client
-            .prepare_node_replacement(owned.join("pending-capsule"))
+            .prepare_node_replacement(owned.join("pending-capsule"), BACKUP_PASSPHRASE)
             .await
             .is_err()
     );
@@ -472,25 +508,36 @@ async fn portable_backup_preserves_completed_rotation_and_refuses_pending_rotati
         Hash::from_bytes(saved[32..].try_into().unwrap()),
     );
     let mut session = node.begin_management_session();
-    node.elevate_genesis(&mut session, credential, std::time::Duration::from_secs(60))
+    let resumed = node
+        .resume_admission_rotation(&mut session, credential, rotation.id)
+        .await
         .unwrap();
+    assert_eq!(resumed.id, rotation.id);
     node.finish_admission_rotation(&mut session).await.unwrap();
     node.close().await;
     let client = NativeClient::open(&source, Ipv4Addr::LOCALHOST)
         .await
         .unwrap();
     let path = owned.join("complete-capsule");
-    client.prepare_node_replacement(&path).await.unwrap();
+    client
+        .prepare_node_replacement(&path, BACKUP_PASSPHRASE)
+        .await
+        .unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
-    let backup = NodeBackup::decode(&text).unwrap();
+    let backup = NodeBackup::import_encrypted(&text, BACKUP_PASSPHRASE).unwrap();
     assert_eq!(backup.node.native_rotation.rotations.len(), 1);
     assert_eq!(backup.node.native_rotation.acknowledgements.len(), 1);
     assert!(!backup.node.native_rotation.materials.is_empty());
     assert_eq!(backup.node.generation, rotation.generation);
     let target = owned.join("target");
-    let restored = NativeClient::restore_node_replacement(&text, &target, Ipv4Addr::LOCALHOST)
-        .await
-        .unwrap();
+    let restored = NativeClient::restore_node_replacement_from(
+        &path,
+        &target,
+        Ipv4Addr::LOCALHOST,
+        BACKUP_PASSPHRASE,
+    )
+    .await
+    .unwrap();
     assert!(!restored.status().await.replacement_ready);
     restored.close().await.unwrap();
     let restored = NativeNetwork::open(&target).await.unwrap();

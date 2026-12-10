@@ -7,11 +7,12 @@ use crate::{
     channel_stream::{ChannelStream, MemberPair, unavailable_replacement},
     data_stream::DataStream,
     forwarding::{
-        self, ChannelOrigin, ChannelReady, ChannelRequest, MemberTcpOpen, Protocol, TcpMode,
+        self, ChannelOrigin, ChannelReady, ChannelRequest, MemberTcpOpen, Protocol, ServeRule,
+        ServeWhitelist, TcpMode,
     },
     native_client::{ClientError, NativeClient, allocate_service_handle},
     native_member_services::{MemberService, ServiceTransport},
-    service_policy::ServiceAccess,
+    service_policy::{ServiceAccess, ServiceDeniedReason},
 };
 use iroh::EndpointAddr;
 use p2panda_core::VerifyingKey;
@@ -41,7 +42,7 @@ const UDP_RECEIVE_BYTES: usize = 65_536;
 struct Flow {
     peer: VerifyingKey,
     protocol: Protocol,
-    provider: bool,
+    serve_rule: Option<String>,
     target: SocketAddr,
     cancel: CancellationToken,
     connection: Option<ServiceTransport>,
@@ -51,7 +52,7 @@ struct Flow {
 struct Receiver {
     peer: VerifyingKey,
     protocol: Protocol,
-    target: Option<SocketAddr>,
+    target: Option<(SocketAddr, String)>,
     cancel: CancellationToken,
     connection: ServiceTransport,
 }
@@ -93,6 +94,7 @@ struct ChannelAttachment {
     incoming: tokio::sync::mpsc::Sender<(ServiceTransport, ChannelStream)>,
     connected: tokio::sync::watch::Receiver<bool>,
     generation: u64,
+    cancel: CancellationToken,
 }
 enum ChannelOpen {
     New {
@@ -108,7 +110,7 @@ enum ChannelOpen {
 #[derive(Default)]
 struct State {
     access: Option<ServiceAccess>,
-    scopes: BTreeMap<Protocol, BTreeSet<SocketAddr>>,
+    serve: ServeWhitelist,
     listeners: BTreeMap<u64, Listener>,
     flows: BTreeMap<u64, Flow>,
     receivers: BTreeMap<u64, Receiver>,
@@ -117,6 +119,91 @@ struct State {
 }
 
 impl State {
+    fn provider_enabled(&self, protocol: Protocol) -> bool {
+        self.serve
+            .rules()
+            .iter()
+            .any(|rule| rule.enabled && rule.protocol == protocol.into())
+    }
+
+    fn check_provider(
+        &self,
+        peer: VerifyingKey,
+        protocol: Protocol,
+    ) -> Result<(), ServiceDeniedReason> {
+        if self.closed || !self.provider_enabled(protocol) {
+            return Err(ServiceDeniedReason::Disabled);
+        }
+        let access = self
+            .access
+            .as_ref()
+            .filter(|access| access.member(access.local))
+            .ok_or(ServiceDeniedReason::PeerNotAuthorized)?;
+        access.check_service_access(protocol.service(), peer, true)
+    }
+
+    fn provider_rule(
+        &self,
+        peer: VerifyingKey,
+        protocol: Protocol,
+        target: SocketAddr,
+    ) -> Result<&ServeRule, ClientError> {
+        self.check_provider(peer, protocol)?;
+        Ok(self.serve.authorize_target(peer, target, protocol.into())?)
+    }
+
+    fn still_serves(
+        &self,
+        peer: VerifyingKey,
+        protocol: Protocol,
+        target: SocketAddr,
+        rule: &str,
+    ) -> bool {
+        self.provider_rule(peer, protocol, target)
+            .is_ok_and(|current| current.id == rule)
+    }
+
+    /// Both signed ACL updates and local serve edits reach this fence under the
+    /// same lock used to authorize and register flows and their replacement carriers.
+    fn retire_unauthorized(&self) {
+        for receiver in self.receivers.values() {
+            let permitted = match &receiver.target {
+                Some((target, rule)) => {
+                    self.still_serves(receiver.peer, receiver.protocol, *target, rule)
+                }
+                None => self.check_provider(receiver.peer, receiver.protocol).is_ok(),
+            };
+            if !permitted && !receiver.cancel.is_cancelled() {
+                receiver.cancel.cancel();
+                receiver.connection.abort(1, b"forward receiver authorization ended");
+            }
+        }
+        let can_contact = |peer, protocol| {
+            self.access
+                .as_ref()
+                .is_some_and(|access| forwarding::peer_permitted(access, peer, protocol))
+        };
+        for flow in self.flows.values() {
+            let permitted = match &flow.serve_rule {
+                Some(rule) => self.still_serves(flow.peer, flow.protocol, flow.target, rule),
+                None => can_contact(flow.peer, flow.protocol),
+            };
+            if !permitted {
+                // A receiver may already have cancelled this flow's child token,
+                // but the flow can own a different, replacement transport.
+                flow.cancel.cancel();
+                if let Some(connection) = &flow.connection {
+                    connection.abort(1, b"forward authorization ended");
+                }
+            }
+        }
+        for listener in self.listeners.values() {
+            if !can_contact(listener.peer, listener.protocol) {
+                listener.cancel.cancel();
+            }
+        }
+    }
+
     fn can_start_listener(&self, peer: VerifyingKey, protocol: Protocol) -> bool {
         !self.closed
             && self
@@ -238,6 +325,11 @@ impl NativeForwarding {
         }))
     }
     pub fn enforce_access(&self, access: &ServiceAccess) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.access = Some(access.clone());
+            state.retire_unauthorized();
+        }
         for protocol in [Protocol::Tcp, Protocol::Udp] {
             self.gate.update_service_policy(
                 protocol.alpn(),
@@ -245,56 +337,12 @@ impl NativeForwarding {
                 Default::default(),
             );
         }
+    }
+
+    fn replace_serve_whitelist(&self, whitelist: ServeWhitelist) {
         let mut state = self.state.lock().unwrap();
-        for receiver in state.receivers.values() {
-            if !Self::provides(&state, access, receiver.peer, receiver.protocol)
-                || receiver.target.is_some_and(|target| {
-                    !state
-                        .scopes
-                        .get(&receiver.protocol)
-                        .is_some_and(|targets| targets.contains(&target))
-                })
-            {
-                receiver.cancel.cancel();
-                receiver
-                    .connection
-                    .abort(1, b"forward receiver authorization ended");
-            }
-        }
-        for flow in state.flows.values() {
-            if !Self::permitted(&state, access, flow) {
-                flow.cancel.cancel();
-                if let Some(connection) = &flow.connection {
-                    connection.abort(1, b"forward authorization ended");
-                }
-            }
-        }
-        for listener in state.listeners.values() {
-            if !forwarding::peer_permitted(access, listener.peer, listener.protocol) {
-                listener.cancel.cancel();
-            }
-        }
-        state.access = Some(access.clone());
-    }
-    fn permitted(state: &State, access: &ServiceAccess, flow: &Flow) -> bool {
-        forwarding::peer_permitted(access, flow.peer, flow.protocol)
-            && (!flow.provider
-                || Self::provides(state, access, flow.peer, flow.protocol)
-                    && state
-                        .scopes
-                        .get(&flow.protocol)
-                        .is_some_and(|targets| targets.contains(&flow.target)))
-    }
-    fn provides(
-        state: &State,
-        access: &ServiceAccess,
-        peer: VerifyingKey,
-        protocol: Protocol,
-    ) -> bool {
-        !state.closed
-            && state.scopes.contains_key(&protocol)
-            && access.member(access.local)
-            && access.permits_service(protocol.service(), peer)
+        state.serve = whitelist;
+        state.retire_unauthorized();
     }
     /// Transfer a long-lived service flow out of the generic ingress handler.
     /// Full business capacity must leave normal policy/control receipt usable.
@@ -304,22 +352,20 @@ impl NativeForwarding {
         protocol: Protocol,
     ) -> Result<(), ClientError> {
         let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes())?;
-        let authorized = {
-            let state = self.state.lock().unwrap();
-            state
-                .access
-                .as_ref()
-                .is_some_and(|access| Self::provides(&state, access, peer, protocol))
-        };
-        if !authorized {
+        let authorization = self.state.lock().unwrap().check_provider(peer, protocol);
+        if let Err(denial) = authorization {
             if let Some(stream) = connection.take_channel()? {
                 stream.finish_open(ChannelReady::Rejected).await?;
             } else {
-                connection.abort(1, b"forward receiver unavailable");
+                connection.abort(1, denial.to_string().as_bytes());
             }
-            return Err("forward receiver unavailable".into());
+            return Err(denial.into());
         }
         if let Some(mut stream) = connection.take_channel()? {
+            if protocol != Protocol::Tcp {
+                stream.finish_open(ChannelReady::Rejected).await?;
+                return Err("paired forward requires TCP".into());
+            }
             // Perform the bounded MemberTcpOpen handshake inside a dedicated,
             // separately-capped handshake task set so slow/stalled opens neither
             // block the shared member service accept loop nor consume active
@@ -366,41 +412,32 @@ impl NativeForwarding {
                         }
                         let owner = {
                             let mut state = runtime.state.lock().unwrap();
-                            let target_allowed = state.access.as_ref().is_some_and(|access| {
-                                Self::provides(&state, access, peer, protocol)
-                                    && state
-                                        .scopes
-                                        .get(&protocol)
-                                        .is_some_and(|targets| targets.contains(&open.target))
-                            });
                             let existing_channel = state.channels.contains_key(&open.channel.id);
-                            if !target_allowed {
-                                Err(ChannelReady::Rejected)
-                            } else if (!existing_channel
-                                && !open.channel.resume
-                                && state.flows.len() >= MAX_FLOWS)
-                                || state.receivers.len() >= MAX_FLOWS + state.channels.len()
-                            {
-                                Err(ChannelReady::Busy)
-                            } else if let Ok(id) = allocate_service_handle(&runtime.handles) {
-                                let cancel = CancellationToken::new();
-                                state.receivers.insert(
-                                    id,
-                                    Receiver {
-                                        peer,
-                                        protocol,
-                                        target: Some(open.target),
-                                        cancel: cancel.clone(),
-                                        connection: connection.clone(),
-                                    },
-                                );
-                                Ok(ReceiverOwner {
-                                    runtime: runtime.clone(),
-                                    id,
-                                    cancel,
-                                })
-                            } else {
-                                Err(ChannelReady::Busy)
+                            match state.provider_rule(peer, protocol, open.target).map(|rule| rule.id.clone()) {
+                                Err(_) => Err(ChannelReady::Rejected),
+                                Ok(_) if (!existing_channel
+                                    && !open.channel.resume
+                                    && state.flows.len() >= MAX_FLOWS)
+                                    || state.receivers.len() >= MAX_FLOWS + state.channels.len() =>
+                                {
+                                    Err(ChannelReady::Busy)
+                                }
+                                Ok(rule) => allocate_service_handle(&runtime.handles)
+                                    .map_err(|_| ChannelReady::Busy)
+                                    .map(|id| {
+                                        let cancel = CancellationToken::new();
+                                        state.receivers.insert(
+                                            id,
+                                            Receiver {
+                                                peer,
+                                                protocol,
+                                                target: Some((open.target, rule)),
+                                                cancel: cancel.clone(),
+                                                connection: connection.clone(),
+                                            },
+                                        );
+                                        ReceiverOwner { runtime: runtime.clone(), id, cancel }
+                                    }),
                             }
                         };
                         let owner = match owner {
@@ -440,11 +477,7 @@ impl NativeForwarding {
         while tasks.try_join_next().is_some() {}
         let owner = {
             let mut state = self.state.lock().unwrap();
-            if !state
-                .access
-                .as_ref()
-                .is_some_and(|access| Self::provides(&state, access, peer, protocol))
-            {
+            if state.check_provider(peer, protocol).is_err() {
                 Err(ChannelReady::Rejected)
             } else if state.receivers.len() >= MAX_FLOWS + state.channels.len() {
                 Err(ChannelReady::Busy)
@@ -488,31 +521,41 @@ impl NativeForwarding {
         peer: VerifyingKey,
         protocol: Protocol,
         target: SocketAddr,
-        provider: bool,
+        receiver: Option<&ReceiverOwner>,
         cancel: CancellationToken,
     ) -> Result<FlowOwner, ClientError> {
         let mut state = self.state.lock().unwrap();
+        if state.closed || cancel.is_cancelled() {
+            return Err("forward stopped".into());
+        }
+        let serve_rule = if let Some(receiver) = receiver {
+            let rule = state.provider_rule(peer, protocol, target)?.id.clone();
+            let receiver = state
+                .receivers
+                .get_mut(&receiver.id)
+                .ok_or("forward receiver ended")?;
+            receiver.target = Some((target, rule.clone()));
+            Some(rule)
+        } else {
+            if !state.access.as_ref()
+                .is_some_and(|access| forwarding::peer_permitted(access, peer, protocol))
+            {
+                return Err("forward unavailable or denied".into());
+            }
+            None
+        };
         let flow = Flow {
             peer,
             protocol,
             target,
-            provider,
+            serve_rule,
             cancel: cancel.clone(),
             connection: None,
             dropped_datagrams: 0,
             channel: None,
         };
-        if state.closed
-            || cancel.is_cancelled()
-            || !state
-                .access
-                .as_ref()
-                .is_some_and(|access| Self::permitted(&state, access, &flow))
-        {
-            return Err("forward unavailable or denied".into());
-        }
         if state.flows.len() >= MAX_FLOWS {
-            return Err(if provider {
+            return Err(if receiver.is_some() {
                 OpenBusy.into()
             } else {
                 "local forward capacity reached".into()
@@ -588,7 +631,7 @@ impl NativeForwarding {
                     state.receivers.values().any(|receiver| {
                         receiver.protocol == protocol && receiver.cancel.is_cancelled()
                     }) || state.flows.values().any(|flow| {
-                        flow.provider && flow.protocol == protocol && flow.cancel.is_cancelled()
+                        flow.serve_rule.is_some() && flow.protocol == protocol && flow.cancel.is_cancelled()
                     })
                 };
                 if !pending {
@@ -603,16 +646,22 @@ impl NativeForwarding {
     pub fn status(&self) -> Value {
         let state = self.state.lock().unwrap();
         json!({"channel_buffers":self.channel_budget.status(),"native_listener":true,"provider":true,"max_listeners":MAX_LISTENERS,"max_flows":MAX_FLOWS,
-            "active_flows":state.flows.len(),"provider_workers":state.receivers.len(),"max_provider_workers":MAX_FLOWS + state.channels.len(),"services":([Protocol::Tcp,Protocol::Udp].map(|protocol|json!({"protocol":protocol,
-                "enabled":state.scopes.contains_key(&protocol),"targets":state.scopes.get(&protocol)}))),
+            "serve_rules":state.serve,"active_flows":state.flows.len(),"provider_workers":state.receivers.len(),"max_provider_workers":MAX_FLOWS + state.channels.len(),
+            "services":([Protocol::Tcp,Protocol::Udp].map(|protocol| {
+                let targets: BTreeSet<_> = state.serve.rules().iter()
+                    .filter(|rule| rule.enabled && rule.protocol == protocol.into())
+                    .map(|rule| rule.target).collect();
+                let enabled = !targets.is_empty();
+                json!({"protocol":protocol,"enabled":enabled,"targets":enabled.then_some(targets)})
+            })),
             "flows":state.flows.iter().map(|(id,flow)|json!({"id":id.to_string(),"protocol":flow.protocol,"peer":flow.peer,
-                "target":flow.target,"provider":flow.provider,"channel":flow.channel,"dropped_datagrams":flow.dropped_datagrams,"transport":flow.connection.as_ref().map(ServiceTransport::status)})).collect::<Vec<_>>(),
+                "target":flow.target,"provider":flow.serve_rule.is_some(),"serve_rule":flow.serve_rule,"channel":flow.channel,"dropped_datagrams":flow.dropped_datagrams,"transport":flow.connection.as_ref().map(ServiceTransport::status)})).collect::<Vec<_>>(),
             "listeners":state.listeners.iter().map(|(id,l)|json!({"id":id.to_string(),"protocol":l.protocol,"peer":l.peer,
                 "target":l.target,"listen":l.listen,"running":l.active(),
                 "counters":*l.counters.lock().unwrap()})).collect::<Vec<_>>()})
     }
     pub(crate) fn provider_enabled(&self, protocol: Protocol) -> bool {
-        self.state.lock().unwrap().scopes.contains_key(&protocol)
+        self.state.lock().unwrap().provider_enabled(protocol)
     }
     async fn serve(
         self: &Arc<Self>,
@@ -620,27 +669,24 @@ impl NativeForwarding {
         protocol: Protocol,
         receiver: &ReceiverOwner,
     ) -> Result<(), ClientError> {
-        // The guard closes rejected transports as well as accepted flows.
+        // Paired carriers are handled before this worker is started.
         let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes())?;
         let result = async {
-            if let Some(mut stream) = connection.take_channel()? {
-                let open: MemberTcpOpen = tokio::time::timeout(Duration::from_secs(10), stream.control.read_control()).await??;
-                stream.attempt.matches(&open.channel)?;
-                if let Some(current) = self.state.lock().unwrap().receivers.get_mut(&receiver.id) {
-                    current.target = Some(open.target);
-                }
-                return self.serve_channel(stream, connection.clone(), receiver, peer, open).await;
-            }
-            if protocol == Protocol::Tcp && connection.is_member() {
-                return Err("member TCP requires a paired carrier".into());
-            }
             let mut stream = tokio::time::timeout(Duration::from_secs(10), connection.stream(false)).await??;
             let open: forwarding::Open = tokio::time::timeout(Duration::from_secs(10), stream.read_control()).await??;
             if open.channel.is_some() {
                 return Err("business channel requires a paired carrier".into());
             }
-            if let Some(current) = self.state.lock().unwrap().receivers.get_mut(&receiver.id) { current.target = Some(open.target); }
-            let owner = self.claim(peer, protocol, open.target, true, receiver.cancel.child_token())?;
+            let owner = match self.claim(peer, protocol, open.target, Some(receiver), receiver.cancel.child_token()) {
+                Ok(owner) => owner,
+                Err(denial) => {
+                    stream.write_control(&forwarding::Ready { connected: false }).await?;
+                    stream.finish()?;
+                    // Let the rejection reach the caller before closing its legacy connection.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), stream.wait_until_sent()).await;
+                    return Err(denial);
+                }
+            };
             self.attach(&owner, connection.clone())?;
             tokio::select! {
                 biased;
@@ -682,13 +728,7 @@ impl NativeForwarding {
         let _setup = self.setup.lock().await;
         {
             let mut state = self.state.lock().unwrap();
-            if !state.access.as_ref().is_some_and(|access| {
-                Self::provides(&state, access, peer, Protocol::Tcp)
-                    && state
-                        .scopes
-                        .get(&Protocol::Tcp)
-                        .is_some_and(|targets| targets.contains(&target))
-            }) {
+            if receiver.cancel.is_cancelled() || state.provider_rule(peer, Protocol::Tcp, target).is_err() {
                 return Ok(ChannelOpen::Decline(ChannelReady::Rejected));
             }
             if let Some(retained) = state.channels.get_mut(&request.id) {
@@ -698,6 +738,9 @@ impl NativeForwarding {
                     || retained.origin != request.origin
                 {
                     return Err("business channel identity mismatch".into());
+                }
+                if retained.cancel.is_cancelled() {
+                    return Ok(ChannelOpen::Decline(ChannelReady::Ended));
                 }
                 if request.generation <= retained.generation {
                     return Ok(ChannelOpen::Duplicate(retained.connected.clone()));
@@ -725,7 +768,7 @@ impl NativeForwarding {
             peer,
             Protocol::Tcp,
             target,
-            true,
+            Some(receiver),
             receiver.cancel.child_token(),
         )?;
         let (incoming, replacements) = tokio::sync::mpsc::channel(1);
@@ -742,6 +785,7 @@ impl NativeForwarding {
                 incoming,
                 connected: outcome,
                 generation: request.generation,
+                cancel: owner.cancel.clone(),
             },
         );
         Ok(ChannelOpen::New {
@@ -1216,7 +1260,7 @@ impl NativeClient {
             peer,
             protocol,
             target,
-            false,
+            None,
             CancellationToken::new(),
         )?;
         tokio::select! {
@@ -1278,58 +1322,106 @@ impl NativeClient {
         protocol: Protocol,
         targets: Vec<SocketAddr>,
     ) -> Result<Value, ClientError> {
-        let client_runtime = self.runtime();
-        client_runtime.require_ready()?;
-        if targets.is_empty()
-            || targets.len() > 32
-            || targets
-                .iter()
-                .any(|a| a.port() == 0 || a.ip().is_unspecified() || a.ip().is_multicast())
-        {
+        if targets.is_empty() || targets.len() > 32 {
             return Err("invalid forwarding targets".into());
         }
-        let _setup = client_runtime.forwarding.setup.lock().await;
+        let targets: BTreeSet<_> = targets.into_iter().collect();
+        self.update_serve_whitelist(move |current| {
+            // This entry point sets targets, not peer permissions. Preserve
+            // grants for retained targets; new rules have no authorized peers.
+            let mut rules = current.rules().iter()
+                .filter(|rule| rule.protocol != protocol.into() || targets.contains(&rule.target))
+                .cloned()
+                .collect::<Vec<_>>();
+            for target in targets {
+                if let Some(rule) = rules.iter_mut().find(|rule| {
+                    rule.protocol == protocol.into() && rule.target == target
+                }) {
+                    rule.enabled = true;
+                } else {
+                    let mut rule = ServeRule::new(
+                        format!("{protocol:?}/{target}"),
+                        target.to_string(),
+                        target,
+                        protocol.into(),
+                    );
+                    rule.enabled = true;
+                    rules.push(rule);
+                }
+            }
+            Ok(ServeWhitelist::try_from(rules)?)
+        }).await
+    }
+
+    pub fn serve_whitelist(&self) -> ServeWhitelist {
+        self.runtime().forwarding.state.lock().unwrap().serve.clone()
+    }
+
+    /// Apply a local whitelist and await teardown of the flows it revokes.
+    pub async fn set_serve_whitelist(&self, whitelist: ServeWhitelist) -> Result<Value, ClientError> {
+        self.update_serve_whitelist(|_| Ok(whitelist)).await
+    }
+
+    async fn update_serve_whitelist(
+        &self,
+        update: impl FnOnce(&ServeWhitelist) -> Result<ServeWhitelist, ClientError> + Send,
+    ) -> Result<Value, ClientError> {
+        let client_runtime = self.runtime();
+        client_runtime.require_ready()?;
+        let forwarding = &client_runtime.forwarding;
+        let _setup = forwarding.setup.lock().await;
+        let whitelist = update(&forwarding.state.lock().unwrap().serve)?;
         let node = client_runtime.node.lock().await;
         let mut services = client_runtime.services.lock().await;
         let access = services.access(&node).await?;
         if !access.member(access.local) {
             return Err("forward provider requires membership".into());
         }
-        if let Some(change) = access.declaration_change(protocol.service(), true, true) {
-            services.apply(&node, &client_runtime.files, change).await?;
+        let services_enabled = [Protocol::Tcp, Protocol::Udp].map(|protocol| {
+            let enabled = whitelist.rules().iter()
+                .any(|rule| rule.enabled && rule.protocol == protocol.into());
+            (protocol, enabled)
+        });
+        for (protocol, _) in services_enabled.into_iter().filter(|(_, enabled)| *enabled) {
+            if let Some(change) = access.declaration_change(protocol.service(), true, true) {
+                services.apply(&node, &client_runtime.files, change).await?;
+            }
         }
-        client_runtime
-            .forwarding
-            .state
-            .lock()
-            .unwrap()
-            .scopes
-            .insert(protocol, targets.into_iter().collect());
-        client_runtime
-            .forwarding
-            .enforce_access(&services.access(&node).await?);
-        client_runtime.forwarding.join_retired(protocol).await?;
-        Ok(client_runtime.forwarding.status())
+        forwarding.replace_serve_whitelist(whitelist);
+        // A failure to save an off declaration must not keep an old local
+        // grant alive. Its flows have already been cancelled above.
+        for (protocol, _) in services_enabled.into_iter().filter(|(_, enabled)| !*enabled) {
+            if let Some(change) = access.declaration_change(protocol.service(), true, false) {
+                services.apply(&node, &client_runtime.files, change).await?;
+            }
+        }
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            forwarding.join_retired(protocol).await?;
+        }
+        Ok(forwarding.status())
     }
     pub async fn disable_forwarding(&self, protocol: Protocol) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
-        let _setup = client_runtime.forwarding.setup.lock().await;
-        client_runtime
-            .forwarding
-            .state
-            .lock()
-            .unwrap()
-            .scopes
-            .remove(&protocol);
+        let forwarding = &client_runtime.forwarding;
+        let _setup = forwarding.setup.lock().await;
+        {
+            let mut state = forwarding.state.lock().unwrap();
+            let ids = state.serve.rules().iter()
+                .filter(|rule| rule.enabled && rule.protocol == protocol.into())
+                .map(|rule| rule.id.clone()).collect::<Vec<_>>();
+            for id in ids {
+                state.serve.set_enabled(&id, false)?;
+            }
+            state.retire_unauthorized();
+        }
         let node = client_runtime.node.lock().await;
         let mut services = client_runtime.services.lock().await;
         let access = services.access(&node).await?;
-        client_runtime.forwarding.enforce_access(&access);
         if let Some(change) = access.declaration_change(protocol.service(), true, false) {
             services.apply(&node, &client_runtime.files, change).await?;
         }
-        client_runtime.forwarding.join_retired(protocol).await?;
-        Ok(client_runtime.forwarding.status())
+        forwarding.join_retired(protocol).await?;
+        Ok(forwarding.status())
     }
     pub fn forwarding_status(&self) -> Value {
         let client_runtime = self.runtime();
@@ -1425,7 +1517,7 @@ impl NativeClient {
                             let source = match &input { Input::Udp(_, source, _) => Some(*source), _ => None };
                             let mut original = None;
                             let result = async {
-                                let owner = runtime.claim(peer, protocol, target, false, cancel.clone())?;
+                                let owner = runtime.claim(peer, protocol, target, None, cancel.clone())?;
                                 tokio::select! {
                                     biased;
                                     _ = cancel.cancelled() => Err("forward stopped".into()),
@@ -1533,6 +1625,155 @@ impl BoundSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        manual_admission::AdmissionStage,
+        resources::{ResourceConfig, ResourceTable},
+        service_policy::{Service, ServiceRule, now},
+    };
+    use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn serve_revocation_closes_all_matching_target_and_member_streams() -> Result<(), ClientError> {
+        let work = tempfile::tempdir()?;
+        let config = ResourceConfig::with_defaults(ResourceTable { revision: 1, resources: vec![] });
+        let provider = NativeClient::create_with_resources(
+            work.path().join("provider"), Ipv4Addr::LOCALHOST, config.clone(),
+        ).await?;
+        provider
+            .export_recovery_card_to(work.path().join("card"), Some("test-passphrase"))
+            .await?;
+        provider.acknowledge_recovery_saved().await?;
+        let invitation = provider.issue_precode(now() + 300, Some(1)).await?;
+        let consumer = NativeClient::join_with_resources(
+            work.path().join("consumer"), &invitation, Ipv4Addr::LOCALHOST, config,
+        ).await?;
+        assert_eq!(consumer.request_admission(&invitation).await?, AdmissionStage::Complete);
+        provider.sync_services(consumer.address()).await?;
+
+        let peer = VerifyingKey::from_bytes(consumer.address().id.as_bytes())?;
+        let provider_id = VerifyingKey::from_bytes(provider.address().id.as_bytes())?;
+        let revision = provider.set_service_rule(
+            provider_id,
+            Service::TcpForward,
+            None,
+            ServiceRule { allowed: BTreeSet::from([peer]), ..Default::default() },
+        ).await?;
+        let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let unaffected = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let target_addr = target.local_addr()?;
+        let unaffected_addr = unaffected.local_addr()?;
+        // The signed ACL alone authorizes neither an absent target nor a
+        // configured target that has no grant for this peer.
+        assert!(provider.serve_whitelist().rules().is_empty());
+        provider.enable_forwarding(Protocol::Tcp, vec![unaffected_addr]).await?;
+        for unavailable in [&target, &unaffected] {
+            assert_forward_denied(&consumer, &provider, unavailable).await?;
+        }
+
+        provider.enable_forwarding(Protocol::Tcp, vec![target_addr, unaffected_addr]).await?;
+        let mut allowed = provider.serve_whitelist();
+        let target_id = allowed.rules().iter().find(|rule| rule.target == target_addr).unwrap().id.clone();
+        for rule in provider.serve_whitelist().rules() {
+            allowed.allow_peer(&rule.id, peer)?;
+        }
+        provider.set_serve_whitelist(allowed.clone()).await?;
+
+        let mut listens = Vec::new();
+        for addr in [target_addr, unaffected_addr] {
+            let result = consumer.start_forwarding(
+                provider.address(), Protocol::Tcp, addr, (Ipv4Addr::LOCALHOST, 0).into(),
+            ).await?;
+            listens.push(result["listen"].as_str().unwrap().parse::<SocketAddr>()?);
+        }
+        let (mut other_app, mut other_socket) = established_forward(listens[1], &unaffected).await?;
+
+        let mut deleted = allowed.clone();
+        deleted.remove(&target_id).unwrap();
+        let mut disabled = allowed.clone();
+        disabled.set_enabled(&target_id, false)?;
+        let mut peer_revoked = allowed.clone();
+        assert!(peer_revoked.revoke_peer(&target_id, peer)?);
+
+        for revoked in [deleted, disabled, peer_revoked] {
+            provider.set_serve_whitelist(allowed.clone()).await?;
+            let (mut app_a, mut socket_a) = established_forward(listens[0], &target).await?;
+            let (mut app_b, mut socket_b) = established_forward(listens[0], &target).await?;
+            assert_eq!(provider.forwarding_status()["active_flows"], 3);
+            provider.set_serve_whitelist(revoked).await?;
+            assert_eq!(provider.forwarding_status()["active_flows"], 1);
+            for stream in [&mut app_a, &mut app_b, &mut socket_a, &mut socket_b] {
+                assert_forward_closed(stream).await?;
+            }
+            assert_forward_denied(&consumer, &provider, &target).await?;
+            assert_forward_payload(&mut other_app, &mut other_socket).await?;
+        }
+
+        // Revoke the signed ACL while the surviving target still grants this peer.
+        provider.set_service_rule(
+            provider_id, Service::TcpForward, Some(revision), ServiceRule::default(),
+        ).await?;
+        assert_forward_closed(&mut other_socket).await?;
+        assert_forward_closed(&mut other_app).await?;
+        provider
+            .serve_whitelist()
+            .authorize_target(peer, unaffected_addr, Protocol::Tcp.into())?;
+        assert_forward_denied(&consumer, &provider, &unaffected).await?;
+        consumer.close().await?;
+        provider.close().await?;
+        Ok(())
+    }
+
+    async fn assert_forward_denied(
+        consumer: &NativeClient,
+        provider: &NativeClient,
+        target: &TcpListener,
+    ) -> Result<(), ClientError> {
+        let error = consumer
+            .forward_exchange(provider.address(), Protocol::Tcp, target.local_addr()?, b"denied", 1)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(100), target.accept()).await.is_err());
+        Ok(())
+    }
+
+    async fn established_forward(
+        listen: SocketAddr,
+        target: &TcpListener,
+    ) -> Result<(TcpStream, TcpStream), ClientError> {
+        let mut app = TcpStream::connect(listen).await?;
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), target.accept()).await??;
+        assert_forward_payload(&mut app, &mut socket).await?;
+        Ok((app, socket))
+    }
+
+    async fn assert_forward_payload(app: &mut TcpStream, socket: &mut TcpStream) -> Result<(), ClientError> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut byte = [0];
+            app.write_all(b"a").await?;
+            socket.read_exact(&mut byte).await?;
+            assert_eq!(&byte, b"a");
+            socket.write_all(b"b").await?;
+            app.read_exact(&mut byte).await?;
+            assert_eq!(&byte, b"b");
+            Ok::<_, io::Error>(())
+        }).await??;
+        Ok(())
+    }
+
+    async fn assert_forward_closed(stream: &mut TcpStream) -> Result<(), ClientError> {
+        let mut byte = [0];
+        let result = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await?;
+        assert!(match result {
+            Ok(0) => true,
+            Err(error) => matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted),
+            Ok(_) => false,
+        });
+        Ok(())
+    }
 
     #[test]
     fn udp_idle_deadline_moves_after_activity_in_either_direction() {

@@ -884,6 +884,11 @@ impl EndpointInner {
             configured_addrs,
         } = opts;
 
+        #[cfg(not(wasm_browser))]
+        let qad_tls_config = QuicClientConfig::try_from(qad_tls_config)
+            .map_err(tls::TlsConfigError::from)?
+            .with_enforce_256bit_traffic(static_config.tls_config.enforce_256bit_traffic);
+
         let address_lookup =
             address_lookup::AddressLookupServices::with_resource_policy_and_metrics(
                 static_config.relay_resource_policy.clone(),
@@ -1117,7 +1122,7 @@ impl EndpointInner {
         .map_err(|err| e!(BindError::CreateQuicEndpoint, err))?;
 
         #[cfg(not(wasm_browser))]
-        let qad_client = iroh_relay::quic::QuicClient::new_with_congestion_controller(
+        let qad_client = iroh_relay::quic::QuicClient::new_with_quic_config(
             endpoint.clone(),
             qad_tls_config,
             qad_congestion_controller,

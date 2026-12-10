@@ -27,11 +27,11 @@ use crate::manual_admission::{AdmissionRequest, AdmissionStage, ApprovedAdmissio
 
 pub use crate::management_record::ManagementRecord;
 
-/// Bounded retention limits for terminal admission/control history so long-running
-/// nodes never exceed the 4,096-entry portable backup export ceiling.
+/// Keep terminal history within its share of the portable export budget.
 pub(crate) const MAX_TERMINAL_ADMISSION_HISTORY: i64 = 1024;
 pub(crate) const MAX_RETAINED_MATERIAL_GENERATIONS: i64 = 1024;
 pub(crate) const MAX_RETAINED_TERMINAL_PRECODES: i64 = 1024;
+const MAX_ADMISSION_COMPLETION_RECEIPTS: i64 = 1024;
 
 fn unix_now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -216,6 +216,16 @@ impl ManagementStore {
         .execute(&pool)
         .await?;
         sqlx::query(
+            "CREATE TABLE IF NOT EXISTS admission_completion_receipts (
+                applicant BLOB NOT NULL,
+                request_id BLOB NOT NULL,
+                authorization BLOB NOT NULL,
+                PRIMARY KEY (applicant, request_id, authorization)
+            )",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
             "CREATE TABLE IF NOT EXISTS local_admission_attempt (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 request_id BLOB NOT NULL,
@@ -321,6 +331,14 @@ impl ManagementStore {
         .execute(&pool)
         .await?;
         sqlx::query(
+            "CREATE TABLE IF NOT EXISTS admission_rotation_high_water (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                generation INTEGER NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
             "CREATE TABLE IF NOT EXISTS admission_rotation_acks (
             rotation BLOB NOT NULL, member BLOB NOT NULL, acknowledgement BLOB NOT NULL,
             PRIMARY KEY (rotation, member)
@@ -340,6 +358,13 @@ impl ManagementStore {
         )
         .execute(&pool)
         .await?;
+
+        for statement in [
+            "CREATE INDEX IF NOT EXISTS admission_deliveries_request ON admission_deliveries(request_id)",
+            "CREATE INDEX IF NOT EXISTS precode_redemptions_request ON precode_redemptions(applicant, request_id)",
+        ] {
+            sqlx::query(statement).execute(&pool).await?;
+        }
 
         sqlx::query("INSERT OR IGNORE INTO management_anchor VALUES (1, ?, ?)")
             .bind(anchor.root.as_bytes().as_slice())
@@ -413,6 +438,9 @@ impl ManagementStore {
             #[cfg(feature = "replica-test-hooks")]
             checkpoint_observer: None,
         };
+        let mut tx = store.pool.begin().await?;
+        Self::prune_terminal_admission(&mut tx, None).await?;
+        tx.commit().await?;
         store.restore_admission_history().await?;
         store.rotation_history_stage().restore().await?;
         Ok(store)
@@ -593,76 +621,79 @@ impl ManagementStore {
         let generation: i64 = generation
             .try_into()
             .map_err(|_| StoreError::InvalidAdmission)?;
-        if self
-            .expected_admission_generation(request_id)
-            .await?
-            .is_some_and(|old| old > generation as u64)
-        {
+        let mut tx = self.pool.begin().await?;
+        let saved = sqlx::query(
+            "INSERT INTO admission_material_generations VALUES (?, ?)
+             ON CONFLICT(request_id) DO UPDATE SET generation=excluded.generation
+             WHERE generation<=excluded.generation",
+        )
+        .bind(request_id.as_slice())
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?;
+        if saved.rows_affected() != 1 {
             return Err(StoreError::InvalidAdmission);
         }
-        sqlx::query("INSERT INTO admission_material_generations VALUES (?, ?) ON CONFLICT(request_id) DO UPDATE SET generation=excluded.generation WHERE generation<=excluded.generation")
-            .bind(request_id.as_slice()).bind(generation).execute(&self.pool).await?;
-        self.prune_bounded_history_with_protected(Some(request_id))
-            .await?;
+        Self::prune_terminal_admission(&mut tx, Some(request_id)).await?;
+        tx.commit().await?;
         Ok(())
     }
 
     pub(crate) async fn prune_bounded_history(&self) -> Result<(), StoreError> {
-        self.prune_bounded_history_with_protected(None).await
+        let mut tx = self.pool.begin().await?;
+        Self::prune_terminal_admission(&mut tx, None).await?;
+        management_orderer::quarantine_dependents(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
-    async fn prune_bounded_history_with_protected(
-        &self,
+    async fn prune_terminal_admission(
+        db: &mut sqlx::SqliteConnection,
         protected_generation_request: Option<[u8; 16]>,
     ) -> Result<(), StoreError> {
         let now = unix_now_secs();
-        let mut tx = self.pool.begin().await?;
-        // 1. Prune oldest terminal precodes (stopped, revoked, or expired) whose
-        //    redemptions have all reached delivery phase 3, deleting their
-        //    redemptions and code rows atomically to preserve precode ledger
-        //    consistency (`precodes.used == count(precode_redemptions)`).
-        sqlx::query(
-            "DELETE FROM precode_redemptions
-             WHERE token IN (
-                 SELECT p.token FROM precodes p
-                 WHERE (p.stopped != 0 OR p.revoked != 0 OR p.expires <= ?)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM precode_redemptions r
-                       LEFT JOIN admission_deliveries d
-                         ON d.applicant = r.applicant AND d.request_id = r.request_id
-                       WHERE r.token = p.token AND (d.authorization IS NULL OR d.phase < 3)
-                   )
-                   AND p.rowid NOT IN (
-                       SELECT rowid FROM precodes
-                       WHERE stopped != 0 OR revoked != 0 OR expires <= ?
-                       ORDER BY rowid DESC
-                       LIMIT ?
-                   )
-             )",
+        // Retire old codes and their delivery history together, without touching
+        // the independently bounded completion receipts. A partial ledger
+        // changes quota; a delivery without its redemption exports as manual.
+        let retired: Vec<Vec<u8>> = sqlx::query_scalar(
+            "WITH terminal AS (
+                SELECT p.token,
+                       row_number() OVER (ORDER BY p.rowid DESC) AS position,
+                       sum(p.used) OVER (ORDER BY p.rowid DESC) AS retained_redemptions
+                FROM precodes p
+                WHERE (p.stopped != 0 OR p.revoked != 0 OR p.expires <= ?
+                       OR (p.max_uses IS NOT NULL AND p.used >= p.max_uses))
+                  AND p.used >= 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM precode_redemptions r
+                      LEFT JOIN admission_deliveries d
+                        ON d.applicant = r.applicant AND d.request_id = r.request_id
+                      WHERE r.token = p.token AND (d.authorization IS NULL OR d.phase < 3)
+                  )
+             )
+             DELETE FROM precodes WHERE token IN (
+                 SELECT token FROM terminal WHERE position > ? OR retained_redemptions > ?
+             ) RETURNING token",
         )
         .bind(now)
-        .bind(now)
         .bind(MAX_RETAINED_TERMINAL_PRECODES)
-        .execute(&mut *tx)
+        .bind(MAX_TERMINAL_ADMISSION_HISTORY)
+        .fetch_all(&mut *db)
         .await?;
-        sqlx::query(
-            "DELETE FROM precodes
-             WHERE (stopped != 0 OR revoked != 0 OR expires <= ?)
-               AND NOT EXISTS (
-                   SELECT 1 FROM precode_redemptions r WHERE r.token = precodes.token
-               )
-               AND rowid NOT IN (
-                   SELECT rowid FROM precodes
-                   WHERE stopped != 0 OR revoked != 0 OR expires <= ?
-                   ORDER BY rowid DESC
-                   LIMIT ?
-               )",
-        )
-        .bind(now)
-        .bind(now)
-        .bind(MAX_RETAINED_TERMINAL_PRECODES)
-        .execute(&mut *tx)
-        .await?;
+        for token in retired {
+            sqlx::query(
+                "DELETE FROM admission_deliveries WHERE (applicant, request_id) IN (
+                     SELECT applicant, request_id FROM precode_redemptions WHERE token=?
+                 )",
+            )
+            .bind(&token)
+            .execute(&mut *db)
+            .await?;
+            sqlx::query("DELETE FROM precode_redemptions WHERE token=?")
+                .bind(&token)
+                .execute(&mut *db)
+                .await?;
+        }
 
         // 2. Prune oldest terminal admission deliveries (completed phase 3 or
         //    rejected) that are not referenced by any retained precode redemption.
@@ -700,7 +731,7 @@ impl ManagementStore {
              )",
         )
         .bind(MAX_TERMINAL_ADMISSION_HISTORY)
-        .execute(&mut *tx)
+        .execute(&mut *db)
         .await?;
 
         // 3. Prune orphaned/oldest admission rejections no longer linked to a
@@ -723,7 +754,7 @@ impl ManagementStore {
              )",
         )
         .bind(MAX_TERMINAL_ADMISSION_HISTORY)
-        .execute(&mut *tx)
+        .execute(&mut *db)
         .await?;
 
         // 4. Prune oldest admission material generation records that are no
@@ -760,13 +791,9 @@ impl ManagementStore {
         .bind(protected_generation_request.as_ref().map(|id| id.as_slice()))
         .bind(protected_generation_request.as_ref().map(|id| id.as_slice()))
         .bind(MAX_RETAINED_MATERIAL_GENERATIONS)
-        .execute(&mut *tx)
+        .execute(&mut *db)
         .await?;
 
-        // 5. Scrub payloads and bound tombstones for terminally rejected management
-        //    records while keeping all applied and active pending records intact.
-        management_orderer::quarantine_dependents(&mut tx).await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -1008,15 +1035,20 @@ impl ManagementStore {
         &self,
         request: &AdmissionRequest,
     ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
             "INSERT OR IGNORE INTO admission_rejections (applicant, request_id) VALUES (?, ?)",
         )
         .bind(request.applicant.as_bytes().as_slice())
         .bind(request.request_id.as_slice())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        if result.rows_affected() != 0 {
-            self.prune_bounded_history().await?;
+        let changed = result.rows_affected() != 0;
+        if changed {
+            Self::prune_terminal_admission(&mut tx, None).await?;
+        }
+        tx.commit().await?;
+        if changed {
             self.changes.publish();
         }
         Ok(())
@@ -1091,24 +1123,84 @@ impl ManagementStore {
                 return Err(StoreError::Corrupt("cannot undo admission approval"));
             }
         };
+        let mut tx = self.pool.begin().await?;
         let changed = sqlx::query("UPDATE admission_deliveries SET phase = ? WHERE applicant = ? AND request_id = ? AND authorization = ? AND phase < ?")
             .bind(phase).bind(approved.request.applicant.as_bytes().as_slice())
             .bind(approved.request.request_id.as_slice()).bind(approved.authorization.as_bytes().as_slice())
             .bind(phase)
-            .execute(&self.pool).await?;
-        if changed.rows_affected() == 0
-            && self
-                .approved_admission(&approved.request)
-                .await?
-                .is_none_or(|current| current.authorization != approved.authorization)
-        {
-            return Err(StoreError::Corrupt("delivery result changed"));
+            .execute(&mut *tx).await?.rows_affected() != 0;
+        if !changed {
+            let current: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM admission_deliveries WHERE applicant=?1 AND request_id=?2 AND authorization=?3
+                    UNION ALL
+                    SELECT 1 FROM admission_completion_receipts
+                    WHERE ?4 = 3 AND applicant=?1 AND request_id=?2 AND authorization=?3
+                 )",
+            )
+            .bind(approved.request.applicant.as_bytes().as_slice())
+            .bind(approved.request.request_id.as_slice())
+            .bind(approved.authorization.as_bytes().as_slice())
+            .bind(phase)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !current {
+                return Err(StoreError::Corrupt("delivery result changed"));
+            }
         }
-        if changed.rows_affected() != 0 && stage == AdmissionStage::Complete {
-            self.prune_bounded_history().await?;
+        let terminal = changed && stage == AdmissionStage::Complete;
+        if terminal {
+            // This evidence must commit with the phase change: DONE is sent
+            // afterwards, and pruning can already remove the original delivery.
+            sqlx::query("INSERT OR IGNORE INTO admission_completion_receipts VALUES (?, ?, ?)")
+                .bind(approved.request.applicant.as_bytes().as_slice())
+                .bind(approved.request.request_id.as_slice())
+                .bind(approved.authorization.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "DELETE FROM admission_completion_receipts WHERE rowid IN (
+                    SELECT rowid FROM admission_completion_receipts ORDER BY rowid DESC LIMIT -1 OFFSET ?
+                 )",
+            )
+            .bind(MAX_ADMISSION_COMPLETION_RECEIPTS)
+            .execute(&mut *tx)
+            .await?;
+            Self::prune_terminal_admission(&mut tx, None).await?;
+        }
+        tx.commit().await?;
+        if terminal {
             self.changes.publish();
         }
         Ok(())
+    }
+
+    /// Only the receipt protocol may consult retired delivery evidence. It
+    /// still authenticates the applicant, the exact grant and current secret.
+    pub(crate) async fn admission_for_receipt(
+        &self,
+        request: &AdmissionRequest,
+        authorization: Hash,
+    ) -> Result<Option<ApprovedAdmission>, StoreError> {
+        if let Some(approved) = self.approved_admission(request).await?
+            && approved.authorization == authorization
+        {
+            return Ok(Some(approved));
+        }
+        let completed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM admission_completion_receipts
+             WHERE applicant=? AND request_id=? AND authorization=?)",
+        )
+        .bind(request.applicant.as_bytes().as_slice())
+        .bind(request.request_id.as_slice())
+        .bind(authorization.as_bytes().as_slice())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(completed.then(|| ApprovedAdmission {
+            request: request.clone(),
+            authorization,
+            stage: AdmissionStage::Complete,
+        }))
     }
 
     /// The returned hash means the complete record is durable, not yet applied.

@@ -117,8 +117,12 @@ pub(super) async fn run(root: &Path, client: &NativeClient, role: &str, visitor:
     } else {
         let sink = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let target = sink.local_addr().unwrap();
-        client
-            .enable_forwarding(Protocol::Tcp, vec![target])
+        crate::common::grant_member_forward(
+            client,
+            Protocol::Tcp,
+            target,
+            super::native_service_nat::lab_member_id(root, "consumer"),
+        )
             .await
             .unwrap();
         let mut contact = client.invitation().await.unwrap().address().clone();

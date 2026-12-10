@@ -65,6 +65,7 @@ pub struct ViewState {
     open_requests: u64,
     prefs: ViewerPrefs,
     prefs_revision: u64,
+    host_mute_revision: u64,
     playback: ViewerStatus,
     error: Option<DiagnosticError>,
 }
@@ -73,6 +74,14 @@ impl ViewState {
     #[cfg(any(test, all(windows, feature = "host-runtime")))]
     pub(crate) fn complete_open_request(&mut self) {
         self.open_requests = self.open_requests.wrapping_add(1);
+    }
+
+    #[cfg(all(feature = "host-runtime", any(windows, test)))]
+    pub(crate) fn complete_host_mute(&mut self, applied: Option<bool>) {
+        self.host_mute_revision = self.host_mute_revision.wrapping_add(1);
+        if let Some(enabled) = applied {
+            self.prefs.host_mute_enabled = enabled;
+        }
     }
 
     fn open(&self) -> bool {
@@ -84,15 +93,15 @@ impl ViewState {
         self.host_enabled
     }
 
-    #[cfg(all(test, not(windows), feature = "host-runtime"))]
-    pub(crate) fn apply_service_dto(
+    #[cfg(all(feature = "host-runtime", any(windows, test)))]
+    pub(crate) fn apply_host_status(
         &mut self,
-        dto: &miocube_types::host_ipc::DesktopStreamHostStatusDto,
+        dto: miocube_types::host_ipc::DesktopStreamHostStatusDto,
     ) {
         self.host_enabled = dto.enabled;
         self.host_ready = dto.host_ready;
-        self.allowed = dto.allowed.iter().cloned().collect();
-        self.viewer = dto.viewer.clone();
+        self.allowed = dto.allowed.into_iter().collect();
+        self.viewer = dto.viewer;
         self.encoder = dto.encoder;
         self.encoder_backend = dto.encoder_backend;
         self.host_route = dto.route;
@@ -382,6 +391,7 @@ fn format_viewer_audio_line(playback: &ViewerStatus) -> Option<String> {
 pub(crate) struct Panel {
     peer: Signal<Option<String>>,
     pending_prefs: Signal<Option<(u64, ViewerPrefs)>>,
+    pending_host_mute: Signal<Option<(u64, bool)>>,
     open_requested_at: Signal<Option<u64>>,
 }
 
@@ -390,6 +400,7 @@ impl Panel {
         Self {
             peer: signal(None),
             pending_prefs: signal(None),
+            pending_host_mute: signal(None),
             open_requested_at: signal(None),
         }
     }
@@ -419,6 +430,16 @@ impl Panel {
         });
         let host_enabled =
             computed(move || ui.state.with(|state| state.desktop_stream.host_enabled));
+        let host_mute = computed(move || {
+            let (revision, saved) = ui.state.with(|state| {
+                let stream = &state.desktop_stream;
+                (stream.host_mute_revision, stream.prefs.host_mute_enabled)
+            });
+            match self.pending_host_mute.get() {
+                Some((pending_revision, enabled)) if revision == pending_revision => enabled,
+                _ => saved,
+            }
+        });
         let host_line = computed(move || {
             ui.state.with(|state| {
                 let stream = &state.desktop_stream;
@@ -704,33 +725,16 @@ impl Panel {
                 },
             ))
             .child(control(
+                move || host_mute_label(host_mute.get()),
                 move || {
-                    let enabled = ui.state.with(|state| {
-                        if state.runtime_mode.is_service_attached() {
-                            state.desktop_stream.prefs.host_mute_enabled
-                        } else {
-                            effective_prefs.get().host_mute_enabled
-                        }
-                    });
-                    host_mute_label(enabled)
-                },
-                move || {
-                    let (service_attached, current) = ui.state.with_untracked(|state| {
-                        let attached = state.runtime_mode.is_service_attached();
-                        let enabled = if attached {
-                            state.desktop_stream.prefs.host_mute_enabled
-                        } else {
-                            effective_prefs.get_untracked().host_mute_enabled
-                        };
-                        (attached, enabled)
-                    });
-                    if service_attached {
-                        ui.send(node::Action::DesktopStream(Action::UpdatePrefs(
-                            ViewerPrefsPatch::HostMuteEnabled(!current),
-                        )));
-                    } else {
-                        apply_patch(ViewerPrefsPatch::HostMuteEnabled(!current));
-                    }
+                    let revision = ui
+                        .state
+                        .with_untracked(|state| state.desktop_stream.host_mute_revision);
+                    let enabled = !host_mute.get_untracked();
+                    self.pending_host_mute.set(Some((revision, enabled)));
+                    ui.send(node::Action::DesktopStream(Action::UpdatePrefs(
+                        ViewerPrefsPatch::HostMuteEnabled(enabled),
+                    )));
                 },
             ))
             .child(text(move || host_line.get()))
@@ -923,7 +927,9 @@ impl Panel {
 #[cfg(all(windows, feature = "host-runtime"))]
 mod windows {
     use std::{
+        future::Future,
         path::{Path, PathBuf},
+        pin::Pin,
         sync::Arc,
         time::Instant,
     };
@@ -942,10 +948,16 @@ mod windows {
 
     use super::*;
 
+    pub(crate) enum ViewerRoute {
+        Native(Arc<NativeClient>),
+        Pipe {
+            pipe_name: String,
+            service_name: String,
+        },
+    }
+
     pub(crate) struct Controller {
         data_dir: PathBuf,
-        service_pipe_name: Option<String>,
-        service_name: Option<String>,
         media: Option<WindowsMedia>,
         prefs: ViewerPrefsStore,
         host_mute_tx: watch::Sender<bool>,
@@ -963,59 +975,35 @@ mod windows {
     }
 
     impl Controller {
-        pub(crate) fn new(data_dir: &Path) -> Self {
+        pub(crate) fn new(data_dir: &Path, restore_local_host: bool) -> Self {
             let prefs = ViewerPrefsStore::open(data_dir.to_path_buf());
             let (host_mute_tx, _) = watch::channel(prefs.current().host_mute_enabled);
-            // A crashed host may have left a monitor on a viewer-driven mode.
-            match recover_display_modes(data_dir) {
-                Ok(0) => {}
-                Ok(restored) => {
-                    eprintln!("MioCube restored {restored} host display mode(s) after a crash")
+            if restore_local_host {
+                // A crashed host may have left a monitor on a viewer-driven mode.
+                match recover_display_modes(data_dir) {
+                    Ok(0) => {}
+                    Ok(restored) => {
+                        eprintln!("MioCube restored {restored} host display mode(s) after a crash")
+                    }
+                    Err(error) => eprintln!(
+                        "MioCube host display mode recovery failed: {}",
+                        crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                    ),
                 }
-                Err(error) => eprintln!(
-                    "MioCube host display mode recovery failed: {}",
-                    crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
-                ),
-            }
-            // A crashed host may also have left its default render endpoint muted.
-            match recover_host_audio_mute(data_dir) {
-                Ok(false) => {}
-                Ok(true) => {
-                    eprintln!("MioCube restored host speaker mute state after a crash")
+                // A crashed host may also have left its default render endpoint muted.
+                match recover_host_audio_mute(data_dir) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        eprintln!("MioCube restored host speaker mute state after a crash")
+                    }
+                    Err(error) => eprintln!(
+                        "MioCube host audio mute recovery failed: {}",
+                        crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                    ),
                 }
-                Err(error) => eprintln!(
-                    "MioCube host audio mute recovery failed: {}",
-                    crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
-                ),
             }
             Self {
                 data_dir: data_dir.to_path_buf(),
-                service_pipe_name: None,
-                service_name: None,
-                media: None,
-                prefs,
-                host_mute_tx,
-                running: None,
-                playback: PlaybackStatus::default(),
-                action_issue: None,
-                restore_failed: false,
-            }
-        }
-
-        /// Creates a User Companion stream controller attached to the Session 0
-        /// background service. Keeps per-user `%APPDATA%` `ViewerPrefsStore` local
-        /// and never touches host display-mode or speaker-mute crash recovery.
-        pub(crate) fn new_service_companion(
-            data_dir: &Path,
-            pipe_name: String,
-            service_name: String,
-        ) -> Self {
-            let prefs = ViewerPrefsStore::open(data_dir.to_path_buf());
-            let (host_mute_tx, _) = watch::channel(prefs.current().host_mute_enabled);
-            Self {
-                data_dir: data_dir.to_path_buf(),
-                service_pipe_name: Some(pipe_name),
-                service_name: Some(service_name),
                 media: None,
                 prefs,
                 host_mute_tx,
@@ -1032,10 +1020,9 @@ mod windows {
             view.prefs_revision = prefs_revision;
         }
 
-        pub(crate) async fn perform(&mut self, client: Arc<NativeClient>, action: Action) {
-            self.reap().await;
-            self.action_issue = self.apply(client, action).await.err().map(|error| {
-                let issue = stream_issue_from_error(&error);
+        pub(crate) fn record_action_result(&mut self, result: &Result<(), ClientError>) {
+            self.action_issue = result.as_ref().err().map(|error| {
+                let issue = stream_issue_from_error(error);
                 eprintln!(
                     "MioCube desktop stream action failed: {}",
                     crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
@@ -1076,91 +1063,97 @@ mod windows {
             }
         }
 
-        async fn apply(
+        pub(crate) async fn set_local_host_enabled(
             &mut self,
-            client: Arc<NativeClient>,
-            action: Action,
+            client: &NativeClient,
+            enabled: bool,
         ) -> Result<(), ClientError> {
-            match action {
-                Action::HostEnabled(true) => {
-                    self.restore_failed = false;
-                    let data_dir = self.data_dir.clone();
-                    let host_mute_rx = self.host_mute_tx.subscribe();
-                    let host =
-                        self.media()?
-                            .capture_host_with_mute(None, &data_dir, host_mute_rx)?;
-                    client
-                        .set_desktop_stream_host_enabled(true, Some(host))
-                        .await?;
-                }
-                Action::HostEnabled(false) => {
-                    self.restore_failed = false;
-                    client.set_desktop_stream_host_enabled(false, None).await?;
-                }
-                Action::Access(peer, allowed) => {
-                    client
-                        .set_desktop_stream_member_allowed(peer.parse()?, allowed)
-                        .await?;
-                }
-                Action::Open(peer) if self.running.is_none() => {
-                    let member = peer.parse()?;
-                    let media = self.media()?.clone();
-                    let (stop, stop_rx) = watch::channel(false);
-                    let (commands, commands_rx) = mpsc::unbounded_channel();
-                    self.playback = PlaybackStatus::default();
-                    let playback = self.playback.clone();
-                    let prefs_store = self.prefs.clone();
-                    let task = tokio::spawn(async move {
-                        if let Err(error) = media
-                            .run_viewer_with_commands(
-                                &client,
-                                member,
-                                prefs_store,
-                                stop_rx,
-                                playback,
-                                commands_rx,
-                            )
-                            .await
-                        {
-                            eprintln!(
-                                "MioCube desktop viewer stopped: {}",
-                                crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
-                            );
-                        }
-                    });
-                    self.running = Some(Running {
-                        peer,
-                        stop,
-                        commands,
-                        task,
-                    });
-                }
-                Action::SendCtrlAltDel => {
-                    if let Some(running) = &self.running {
-                        let _ = running.commands.send(ViewerCommand::SendCtrlAltDel);
-                    }
-                }
-                Action::UpdatePrefs(patch) => match self.prefs.apply_patch(patch) {
-                    Ok((_, saved)) => {
-                        // Use `send_replace` so updating `host_mute_enabled`
-                        // before hosting starts (when 0 receivers exist) is
-                        // preserved for late host subscribers.
-                        self.host_mute_tx.send_replace(saved.host_mute_enabled);
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "MioCube desktop viewer prefs save failed: {}",
-                            crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
-                        );
-                    }
-                },
-                Action::Close => self.close().await,
-                Action::Open(..) => {}
+            self.restore_failed = false;
+            let host = if enabled {
+                let data_dir = self.data_dir.clone();
+                let host_mute = self.host_mute_tx.subscribe();
+                Some(
+                    self.media()?
+                        .capture_host_with_mute(None, &data_dir, host_mute)?,
+                )
+            } else {
+                None
+            };
+            client.set_desktop_stream_host_enabled(enabled, host).await
+        }
+
+        pub(crate) fn open(&mut self, route: ViewerRoute, peer: String) -> Result<(), ClientError> {
+            if self.running.is_some() {
+                return Ok(());
             }
+            let member = peer.parse()?;
+            let media = self.media()?.clone();
+            let (stop, stop_rx) = watch::channel(false);
+            let (commands, commands_rx) = mpsc::unbounded_channel();
+            self.playback = PlaybackStatus::default();
+            let playback = self.playback.clone();
+            let prefs_store = self.prefs.clone();
+            let task = tokio::spawn(async move {
+                // In service mode the viewer uses its own authenticated pipe
+                // (Conn #2), independent of the control and event pipe.
+                // Keep the deep viewer futures out of the spawned task's layout.
+                let viewer: Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send + '_>> =
+                    match &route {
+                        ViewerRoute::Native(client) => Box::pin(media.run_viewer_with_commands(
+                            client,
+                            member,
+                            prefs_store,
+                            stop_rx,
+                            playback,
+                            commands_rx,
+                        )),
+                        ViewerRoute::Pipe {
+                            pipe_name,
+                            service_name,
+                        } => Box::pin(media.run_viewer_via_service_pipe_with_commands(
+                            pipe_name,
+                            service_name,
+                            member,
+                            prefs_store,
+                            stop_rx,
+                            playback,
+                            commands_rx,
+                        )),
+                    };
+                if let Err(error) = viewer.await {
+                    eprintln!(
+                        "MioCube desktop viewer stopped: {}",
+                        crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                    );
+                }
+            });
+            self.running = Some(Running {
+                peer,
+                stop,
+                commands,
+                task,
+            });
             Ok(())
         }
 
-        async fn reap(&mut self) {
+        pub(crate) fn send_ctrl_alt_del(&self) {
+            if let Some(running) = &self.running {
+                let _ = running.commands.send(ViewerCommand::SendCtrlAltDel);
+            }
+        }
+
+        pub(crate) fn save_prefs(&mut self, patch: ViewerPrefsPatch) -> Result<(), ClientError> {
+            let (_, saved) = self.prefs.apply_patch(patch)?;
+            // Preserve the saved value even before capture subscribes.
+            self.host_mute_tx.send_replace(saved.host_mute_enabled);
+            Ok(())
+        }
+
+        pub(crate) fn local_host_mute_enabled(&self) -> bool {
+            self.prefs.current().host_mute_enabled
+        }
+
+        pub(crate) async fn reap(&mut self) {
             if self
                 .running
                 .as_ref()
@@ -1191,231 +1184,30 @@ mod windows {
 
         pub(crate) async fn snapshot(
             &mut self,
-            client: &NativeClient,
+            host: Option<miocube_types::host_ipc::DesktopStreamHostStatusDto>,
+            host_issue_at: Option<Instant>,
             prev: &ViewState,
         ) -> ViewState {
             self.reap().await;
-            let host = client.desktop_stream_status();
-            let playback = self.playback.snapshot();
             let (prefs_revision, prefs) = self.prefs.current_with_rev();
             let mut view = ViewState {
-                host_enabled: host.enabled,
-                host_ready: host.host_ready,
-                allowed: host
-                    .allowed
-                    .into_iter()
-                    .map(|peer| peer.to_string())
-                    .collect(),
-                viewer: host.viewer.map(|peer| peer.to_string()),
-                encoder: host.encoder,
-                encoder_backend: host.encoder_backend,
-                host_route: host.route,
-                host_audio_state: host.audio_state,
-                host_muted: host.host_muted,
                 viewing: self.running.as_ref().map(|running| running.peer.clone()),
                 open_requests: prev.open_requests,
                 prefs,
                 prefs_revision,
+                host_mute_revision: prev.host_mute_revision,
                 error: prev.error.clone(),
-                playback,
+                playback: self.playback.snapshot(),
+                ..ViewState::default()
             };
-            let latest = [
-                self.action_issue,
-                view.playback.last_issue_at.zip(view.playback.last_issue),
-                host.last_issue_at.zip(host.last_issue),
-            ]
-            .into_iter()
-            .flatten()
-            .max_by_key(|(at, _)| *at);
-            view.issue(latest.map(|(_, issue)| issue));
-            view
-        }
-
-        pub(crate) async fn perform_service(
-            &mut self,
-            control: &dyn miocube_types::host_ipc::HostControl,
-            action: Action,
-        ) {
-            self.reap().await;
-            self.action_issue = self
-                .apply_service(control, action)
-                .await
-                .err()
-                .map(|error| {
-                    let issue = stream_issue_from_error(&error);
-                    eprintln!(
-                        "MioCube desktop stream service action failed: {}",
-                        crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
-                    );
-                    (Instant::now(), issue)
-                });
-        }
-
-        async fn apply_service(
-            &mut self,
-            control: &dyn miocube_types::host_ipc::HostControl,
-            action: Action,
-        ) -> Result<(), ClientError> {
-            use miocube_types::host_ipc::{UserControlRequest, UserControlResponse};
-            let expect_ok = |resp: UserControlResponse| -> Result<(), ClientError> {
-                match resp {
-                    UserControlResponse::Ok => Ok(()),
-                    UserControlResponse::Error { message } => Err(message.into()),
-                    _ => Err("后台服务返回了意外的桌面串流响应".into()),
-                }
-            };
-            match action {
-                Action::HostEnabled(enabled) => {
-                    let resp = control
-                        .call(UserControlRequest::SetDesktopStreamHostEnabled { enabled })
-                        .await
-                        .map_err(|e| ClientError::from(e.to_string()))?;
-                    expect_ok(resp)?;
-                }
-                Action::Access(peer, allowed) => {
-                    let resp = control
-                        .call(UserControlRequest::SetDesktopStreamAccess { peer, allowed })
-                        .await
-                        .map_err(|e| ClientError::from(e.to_string()))?;
-                    expect_ok(resp)?;
-                }
-                Action::Open(peer) if self.running.is_none() => {
-                    let member = peer.parse()?;
-                    let pipe_name = self
-                        .service_pipe_name
-                        .clone()
-                        .ok_or("缺少后台服务串流管道名称")?;
-                    let service_name = self.service_name.clone().ok_or("缺少后台服务名称")?;
-                    let media = self.media()?.clone();
-                    let (stop, stop_rx) = watch::channel(false);
-                    let (commands, commands_rx) = mpsc::unbounded_channel();
-                    self.playback = PlaybackStatus::default();
-                    let playback = self.playback.clone();
-                    let prefs_store = self.prefs.clone();
-                    let task = tokio::spawn(async move {
-                        if let Err(error) = media
-                            .run_viewer_via_service_pipe_with_commands(
-                                &pipe_name,
-                                &service_name,
-                                member,
-                                prefs_store,
-                                stop_rx,
-                                playback,
-                                commands_rx,
-                            )
-                            .await
-                        {
-                            eprintln!(
-                                "MioCube desktop viewer (service proxy) stopped: {}",
-                                crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
-                            );
-                        }
-                    });
-                    self.running = Some(Running {
-                        peer,
-                        stop,
-                        commands,
-                        task,
-                    });
-                }
-                Action::SendCtrlAltDel => {
-                    if let Some(running) = &self.running {
-                        let _ = running.commands.send(ViewerCommand::SendCtrlAltDel);
-                    }
-                }
-                Action::UpdatePrefs(ViewerPrefsPatch::HostMuteEnabled(enabled)) => {
-                    // In ServiceAttached mode, `host_mute_enabled` is strictly
-                    // host-scoped and persisted solely in Session 0 (`%ProgramData%`).
-                    // Never write it into per-user `%APPDATA%` viewer preferences.
-                    let resp = control
-                        .call(UserControlRequest::SetDesktopStreamHostMuteEnabled { enabled })
-                        .await
-                        .map_err(|e| ClientError::from(e.to_string()))?;
-                    expect_ok(resp)?;
-                    self.host_mute_tx.send_replace(enabled);
-                }
-                Action::UpdatePrefs(patch) => {
-                    if let Err(error) = self.prefs.apply_patch(patch) {
-                        eprintln!(
-                            "MioCube desktop viewer prefs save failed: {}",
-                            crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
-                        );
-                    }
-                }
-                Action::Close => self.close().await,
-                Action::Open(..) => {}
+            let host_issue = host.as_ref().and_then(|host| host.last_issue);
+            if let Some(host) = host {
+                view.apply_host_status(host);
             }
-            Ok(())
-        }
-
-        pub(crate) async fn snapshot_from_service(
-            &mut self,
-            host_dto: Option<&miocube_types::host_ipc::DesktopStreamHostStatusDto>,
-            prev: &ViewState,
-        ) -> ViewState {
-            self.reap().await;
-            let playback = self.playback.snapshot();
-            let (prefs_revision, mut prefs) = self.prefs.current_with_rev();
-            let (
-                host_enabled,
-                host_ready,
-                allowed,
-                viewer,
-                encoder,
-                encoder_backend,
-                host_route,
-                host_audio_state,
-                host_muted,
-                host_issue,
-            ) = match host_dto {
-                Some(dto) => {
-                    prefs.host_mute_enabled = dto.host_mute_enabled;
-                    (
-                        dto.enabled,
-                        dto.host_ready,
-                        dto.allowed.iter().cloned().collect(),
-                        dto.viewer.clone(),
-                        dto.encoder,
-                        dto.encoder_backend,
-                        dto.route,
-                        dto.audio_state,
-                        dto.host_muted,
-                        dto.last_issue,
-                    )
-                }
-                None => (
-                    false,
-                    false,
-                    BTreeSet::new(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    None,
-                ),
-            };
-            let mut view = ViewState {
-                host_enabled,
-                host_ready,
-                allowed,
-                viewer,
-                encoder,
-                encoder_backend,
-                host_route,
-                host_audio_state,
-                host_muted,
-                viewing: self.running.as_ref().map(|running| running.peer.clone()),
-                open_requests: prev.open_requests,
-                prefs,
-                prefs_revision,
-                error: prev.error.clone(),
-                playback,
-            };
             let latest = [
                 self.action_issue,
                 view.playback.last_issue_at.zip(view.playback.last_issue),
+                host_issue_at.zip(host_issue),
             ]
             .into_iter()
             .flatten()
@@ -1429,7 +1221,7 @@ mod windows {
 }
 
 #[cfg(all(windows, feature = "host-runtime"))]
-pub(crate) use windows::Controller;
+pub(crate) use windows::{Controller, ViewerRoute};
 
 #[cfg(test)]
 mod tests {

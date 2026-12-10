@@ -287,7 +287,7 @@ pub(super) struct ServiceDialer {
     relay: crate::shared_member_relay::MemberRelay,
 }
 impl ServiceDialer {
-    async fn acquire_member(
+    pub(super) async fn acquire_member(
         &self,
         address: EndpointAddr,
         alpn: &[u8],

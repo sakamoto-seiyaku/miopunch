@@ -1,12 +1,14 @@
 #[cfg(not(feature = "host-runtime"))]
-use miocube_types::desktop_input::{Arrangement, DesktopDragStatus, DesktopInputStatus, DesktopLayoutVersion, Placement};
+use miocube_types::desktop_input::{
+    Arrangement, DesktopDragStatus, DesktopInputStatus, DesktopLayoutVersion, Placement,
+};
 use miocube_types::desktop_input::{DesktopInputEndReason, DesktopInputIssue, Edge, Point, Rect};
 #[cfg(feature = "host-runtime")]
 use miopunch_native_probe::{
     desktop_input::{
         Arrangement, DesktopDragStatus, DesktopInputStatus, DesktopLayoutVersion, Placement,
     },
-    native_client::{ClientError, NativeClient},
+    native_client::ClientError,
 };
 use nsh_base::{input, theme};
 use nsh_core::{
@@ -46,128 +48,6 @@ pub enum Action {
     },
 }
 
-#[cfg(feature = "host-runtime")]
-impl Action {
-    pub(crate) async fn run(self, client: &NativeClient) -> Result<(), ClientError> {
-        match self {
-            Self::Enable(enabled) => client.set_desktop_input_enabled(enabled).await,
-            Self::ForceRelease => {
-                client.force_release_desktop_input();
-                Ok(())
-            }
-            Self::Arrange { peer, edge, offset } => {
-                client
-                    .arrange_desktop_input(peer.parse()?, edge, offset)
-                    .await
-            }
-            Self::Permit { peer, allowed } => {
-                client
-                    .set_desktop_input_permission(peer.parse()?, allowed)
-                    .await
-            }
-            Self::Refresh(peer) => {
-                let _ = client.refresh_desktop_input_display(peer.parse()?).await;
-                Ok(())
-            }
-            Self::Save {
-                edit_session_id: _edit_session_id,
-                placements,
-                version,
-                done,
-            } => {
-                let result = client.save_desktop_input_layout(placements, version).await;
-                let _ = done.send(
-                    result
-                        .as_ref()
-                        .copied()
-                        .map_err(|error| settings_error(error).into()),
-                );
-                result.map(|_| ())
-            }
-        }
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) async fn run_via_service(
-        self,
-        client: &dyn miocube_types::host_ipc::HostControl,
-    ) -> Result<(), ClientError> {
-        use miocube_types::host_ipc::{PlacementDto, UserControlRequest, UserControlResponse};
-        match self {
-            Self::Enable(enabled) => {
-                match client
-                    .call(UserControlRequest::SetDesktopInputEnabled { enabled })
-                    .await
-                    .map_err(|e| ClientError::from(e.to_string()))?
-                {
-                    UserControlResponse::Ok => Ok(()),
-                    UserControlResponse::Error { message } => Err(message.into()),
-                    _ => Err("后台服务返回了意外的键鼠响应".into()),
-                }
-            }
-            Self::ForceRelease => {
-                let _ = client.try_force_release_desktop_input();
-                Ok(())
-            }
-            Self::Arrange { peer, edge, offset } => {
-                match client
-                    .call(UserControlRequest::ArrangeDesktopInput { peer, edge, offset })
-                    .await
-                    .map_err(|e| ClientError::from(e.to_string()))?
-                {
-                    UserControlResponse::Ok => Ok(()),
-                    UserControlResponse::Error { message } => Err(message.into()),
-                    _ => Err("后台服务返回了意外的键鼠响应".into()),
-                }
-            }
-            Self::Permit { peer, allowed } => {
-                match client
-                    .call(UserControlRequest::SetDesktopInputPermission { peer, allowed })
-                    .await
-                    .map_err(|e| ClientError::from(e.to_string()))?
-                {
-                    UserControlResponse::Ok => Ok(()),
-                    UserControlResponse::Error { message } => Err(message.into()),
-                    _ => Err("后台服务返回了意外的键鼠响应".into()),
-                }
-            }
-            Self::Refresh(peer) => {
-                let _ = client
-                    .call(UserControlRequest::RefreshDesktopInputDisplay { peer })
-                    .await;
-                Ok(())
-            }
-            Self::Save {
-                edit_session_id: _edit_session_id,
-                placements,
-                version,
-                done,
-            } => {
-                let rpc = client
-                    .call(UserControlRequest::SaveDesktopInputLayout {
-                        placements: placements.iter()
-                            .map(PlacementDto::from)
-                            .collect(),
-                        version: version.map(|(rev, vk)| (rev, vk.to_string())),
-                    })
-                    .await
-                    .map_err(|e| e.to_string());
-                let result: Result<DesktopLayoutVersion, String> = match rpc {
-                    Ok(UserControlResponse::LayoutVersion { version: (rev, vk) }) => vk
-                        .parse()
-                        .map(|parsed| (rev, parsed))
-                        .map_err(|err: _| format!("invalid layout version key: {err}")),
-                    Ok(UserControlResponse::Error { message }) => Err(message),
-                    Ok(_) => Err("后台服务返回了意外的布局保存响应".into()),
-                    Err(err) => Err(err),
-                };
-                let _ = done.send(result.clone());
-                result.map(|_| ()).map_err(ClientError::from)
-            }
-        }
-    }
-}
-
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct ViewState {
     input: DesktopInputStatus,
@@ -177,21 +57,9 @@ pub(crate) struct ViewState {
 
 impl ViewState {
     #[cfg(all(windows, feature = "host-runtime"))]
-    pub(crate) fn read(client: &NativeClient, ready: bool, error: bool) -> Self {
-        if !ready {
-            return Self::default();
-        }
-        Self {
-            input: client.desktop_input_status(),
-            error: error.then(|| "无法启动键鼠共享。".into()),
-            latest_error: None,
-        }
-    }
-
-    #[cfg(all(windows, feature = "host-runtime"))]
-    pub(crate) fn refresh_status(&mut self, client: &NativeClient) {
+    pub(crate) fn refresh_status(&mut self, input: DesktopInputStatus) {
         let mut next = Self {
-            input: client.desktop_input_status(),
+            input,
             error: self.error.clone(),
             latest_error: None,
         };
@@ -199,21 +67,23 @@ impl ViewState {
         *self = next;
     }
 
-    #[cfg(all(feature = "host-runtime", any(windows, test)))]
-    pub(crate) fn from_service_dto(
-        dto: &miocube_types::host_ipc::DesktopInputStatusDto,
-        previous: &Self,
-    ) -> Self {
-        let mut next = match DesktopInputStatus::try_from(dto.clone()) {
-            Ok(input) => Self { input, ..Self::default() },
-            Err(error) => Self {
-                input: previous.input.clone(),
-                error: Some(format!("后台服务的键鼠共享布局无效：{error}")),
-                latest_error: None,
-            },
+    #[cfg(feature = "host-runtime")]
+    pub(crate) fn from_status(input: DesktopInputStatus, error: Option<String>) -> Self {
+        Self {
+            input,
+            error,
+            latest_error: None,
+        }
+    }
+
+    #[cfg(feature = "host-runtime")]
+    pub(crate) fn update_status(&mut self, update: Result<DesktopInputStatus, String>) {
+        let mut next = match update {
+            Ok(input) => Self::from_status(input, None),
+            Err(error) => Self::from_status(self.input.clone(), Some(error)),
         };
-        next.sync_error_from(previous);
-        next
+        next.sync_error_from(self);
+        *self = next;
     }
 
     #[cfg(test)]
@@ -1026,11 +896,7 @@ impl Panel {
                             ui.message.set("请先加入另一台设备。".into());
                             return;
                         }
-                        if Arrangement::new(
-                            draft.placements.clone(),
-                        )
-                        .is_err()
-                        {
+                        if Arrangement::new(draft.placements.clone()).is_err() {
                             ui.message
                                 .set("屏幕摆放有重叠或超出范围，请调整后保存。".into());
                             return;

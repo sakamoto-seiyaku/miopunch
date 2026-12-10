@@ -28,7 +28,7 @@ async fn admitted_pair_with_config(root: &Path, config: ResourceConfig) -> [Nati
     .await
     .unwrap();
     provider
-        .export_recovery_card_to(root.join("card"), None)
+        .export_recovery_card_to(root.join("card"), Some("test-passphrase"))
         .await
         .unwrap();
     provider.acknowledge_recovery_saved().await.unwrap();
@@ -591,6 +591,18 @@ async fn many_tcp_interfaces_preserve_bounded_invitation_bootstrap() {
     assert!(
         crate::client_invitation::ClientInvitation::decode(&invitation.encode().unwrap()).is_ok()
     );
+    clients[0]
+        .set_service_rule(
+            clients[0].status().await.node.node_id,
+            crate::service_policy::Service::Files,
+            None,
+            crate::service_policy::ServiceRule {
+                guests: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let guest = clients[0].issue_service_guest(
         clients[0].address(), crate::service_policy::Service::Files,
         crate::service_policy::now() + 300,
@@ -904,10 +916,30 @@ async fn actual_interface_changes_preserve_valid_work_and_the_original_forwardin
         if provider {
             let sink = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let target = sink.local_addr().unwrap();
+            let peer_key = p2panda_core::VerifyingKey::from_bytes(peer.as_bytes()).unwrap();
             client
-                .enable_forwarding(Protocol::Tcp, vec![target])
+                .set_service_rule(
+                    client.status().await.node.node_id,
+                    Protocol::Tcp.service(),
+                    None,
+                    crate::service_policy::ServiceRule {
+                        allowed: [peer_key].into(),
+                        ..Default::default()
+                    },
+                )
                 .await
                 .unwrap();
+            let mut whitelist = client.serve_whitelist();
+            let mut rule = crate::forwarding::ServeRule::new(
+                "interface-test".into(),
+                target.to_string(),
+                target,
+                Protocol::Tcp.into(),
+            );
+            rule.enabled = true;
+            rule.allowed_peers.insert(peer_key);
+            whitelist.add(rule).unwrap();
+            client.set_serve_whitelist(whitelist).await.unwrap();
             std::fs::write(root.join("target"), target.to_string()).unwrap();
             let echo_received = received.clone();
             echo = Some(tokio::spawn(async move {

@@ -1938,7 +1938,7 @@ mod tests {
         .await
         .unwrap();
         provider
-            .export_recovery_card_to(temp.path().join("card"), None)
+            .export_recovery_card_to(temp.path().join("card"), Some("test-passphrase"))
             .await
             .unwrap();
         provider.acknowledge_recovery_saved().await.unwrap();

@@ -126,7 +126,9 @@ async fn setup_admitted_pair() -> (
     )
     .await
     .unwrap();
-    host.export_recovery_card(None).await.unwrap();
+    host.export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     host.acknowledge_recovery_saved().await.unwrap();
     let invite = host.issue_precode(now() + 300, Some(2)).await.unwrap();
     let viewer = NativeClient::join_with_resources(

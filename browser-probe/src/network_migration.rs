@@ -89,6 +89,8 @@ impl SavedNode {
         if migration.switched() {
             if let Some(old) = &mut migration.inactive.resources {
                 old.disabled = active.disabled.clone();
+                old.resource_permissions = active.resource_permissions.clone();
+                old.member_data_relay_disabled = active.member_data_relay_disabled;
                 if active.relay_replacement {
                     old.relays = active.relays.clone();
                     old.relay_replacement = true;
@@ -109,6 +111,18 @@ impl SavedNode {
         };
         migration.inactive.resources = Some(target.clone());
         Some(target)
+    }
+
+    pub(super) fn migration_relay_node(&self) -> Option<&Self> {
+        let migration = self.migration.as_ref()?;
+        let needed = if migration.switched() {
+            migration.inactive.migration_source_exit().is_ok_and(|exit| {
+                matches!(exit, SourceExit::NotStarted | SourceExit::GenesisConfirmationRequired | SourceExit::PendingDelivery { .. })
+            })
+        } else {
+            !migration.preparation_ended()
+        };
+        needed.then_some(migration.inactive.as_ref())
     }
 
     pub(super) fn validate_migration(&self) -> Result<(), JsValue> {
@@ -279,12 +293,13 @@ impl BrowserNetwork {
     pub async fn confirm_migration_source_exit(
         &self,
         recovery_card: Option<String>,
-        password: Option<String>,
+        passphrase: Option<String>,
+        paper_confirmed: Option<bool>,
     ) -> Result<String, JsValue> {
         let card = recovery_card
             .as_deref()
             .map(|card| {
-                crate::recovery_card::RecoveryCard::import(card, password.as_deref()).map_err(error)
+                onboarding::import_recovery_card(card, passphrase.as_deref(), paper_confirmed)
             })
             .transpose()?;
         let progress = self.gate.update_saved(|active| {

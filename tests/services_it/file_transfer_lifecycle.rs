@@ -186,7 +186,7 @@ impl FilePair {
         .await
         .unwrap();
         provider
-            .export_recovery_card_to(root.path().join("card"), None)
+            .export_recovery_card_to(root.path().join("card"), Some("test-passphrase"))
             .await
             .unwrap();
         provider.acknowledge_recovery_saved().await.unwrap();
@@ -213,6 +213,13 @@ impl FilePair {
             .set_file_receive_folder(FileReceiveFolder::ChosenDirectory(inbox.clone()))
             .await
             .unwrap();
+        crate::common::grant_member_service(
+            &provider,
+            service_policy::Service::Files,
+            [consumer.status().await.node.node_id],
+        )
+        .await
+        .unwrap();
         provider.enable_preferred_files().await.unwrap();
         consumer.sync_services(target.clone()).await.unwrap();
         Self {

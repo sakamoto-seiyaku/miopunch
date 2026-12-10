@@ -88,8 +88,12 @@ async fn restricted_first_reply_for_family(ipv6: bool) {
         }
         let sink = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let target = sink.local_addr().unwrap();
-        provider
-            .enable_forwarding(Protocol::Tcp, vec![target])
+        crate::common::grant_member_forward(
+            &provider,
+            Protocol::Tcp,
+            target,
+            consumer.status().await.node.node_id,
+        )
             .await
             .unwrap();
         let mut contact = provider.invitation().await.unwrap().address().clone();
@@ -153,12 +157,17 @@ pub(super) async fn simultaneous_first_reply(
     client: &NativeClient,
     role: &str,
 ) {
-    use super::native_service_nat::wait_file;
+    use super::native_service_nat::{lab_member_id, wait_file};
+    let is_visitor = std::env::var("MIO150_VISITOR").unwrap() == role;
     let peer = if role == "a" { "b" } else { "a" };
     let sink = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let target = sink.local_addr().unwrap();
-    client
-        .enable_forwarding(Protocol::Tcp, vec![target])
+    crate::common::grant_member_forward(
+        client,
+        Protocol::Tcp,
+        target,
+        lab_member_id(root, if is_visitor { "provider" } else { "consumer" }),
+    )
         .await
         .unwrap();
     wait_file(&root.join(format!("contact-{role}"))).await;

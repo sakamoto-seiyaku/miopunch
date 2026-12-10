@@ -11,7 +11,9 @@ import hashlib
 import json
 from pathlib import Path
 import queue
+import secrets
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -203,7 +205,18 @@ class Runner:
         join_remote = not creator_remote if not self.local_only else False
         creator = self.start(prefix + "-creator", creator_remote)
         if creator.ready["status"]["stage"] == "AwaitingRecoverySave":
-            creator.call("export_recovery_card", path=self.path(prefix + "-recovery-card.json", creator_remote))
+            with tempfile.NamedTemporaryFile(dir=self.output, prefix=prefix + "-password-") as password:
+                password.write(secrets.token_urlsafe(32).encode())
+                password.flush()
+                name = Path(password.name).name
+                password_path = self.transfer(name, False, creator_remote)
+                try:
+                    creator.call("export_recovery_card",
+                                 path=self.path(prefix + "-recovery-card.json", creator_remote),
+                                 password_path=password_path)
+                finally:
+                    if creator_remote:
+                        self.remote("Remove-Item -LiteralPath " + quote(password_path))
             creator.call("acknowledge_recovery_saved")
         name = prefix + "-invite.json"
         creator.call("invite", path=self.path(name, creator_remote))

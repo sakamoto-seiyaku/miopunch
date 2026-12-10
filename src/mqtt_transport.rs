@@ -547,7 +547,22 @@ async fn drive(
     );
     if resource.scheme() == "mqtts" {
         options.set_transport(match tls_ca {
-            Some(ca) => rumqttc::Transport::tls(ca, None, None),
+            Some(ca) => {
+                let mut roots = rustls::RootCertStore::empty();
+                for cert in rustls_pemfile::certs(&mut ca.as_slice()) {
+                    roots.add(cert?).map_err(io::Error::other)?;
+                }
+                let config = rustls::ClientConfig::builder_with_provider(
+                    crate::endpoint_crypto::tls256_provider(),
+                )
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(io::Error::other)?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+                rumqttc::Transport::tls_with_config(rumqttc::TlsConfiguration::Rustls(Arc::new(
+                    config,
+                )))
+            }
             None => {
                 #[cfg(target_os = "android")]
                 {
@@ -738,6 +753,7 @@ async fn drive_connected(
 
 #[cfg(any(target_os = "android", test))]
 fn android_public_tls_config() -> Arc<rustls::ClientConfig> {
+    // Public brokers are not MioCube peers and may still require TLS 1.2.
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     Arc::new(

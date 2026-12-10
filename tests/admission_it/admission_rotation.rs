@@ -133,7 +133,7 @@ async fn native_sdk_resumes_the_same_rotation_and_switches_with_fresh_confirmati
             .await
             .unwrap();
     creator
-        .export_recovery_card_to(directory.path().join("card"), None)
+        .export_recovery_card_to(directory.path().join("card"), Some("test-passphrase"))
         .await
         .unwrap();
     creator.acknowledge_recovery_saved().await.unwrap();
@@ -285,9 +285,10 @@ async fn two_retained_members_save_ack_switch_and_reopen_with_stable_identities(
     let identities = [c.status().node_id, a.status().node_id, b.status().node_id];
     let anchor = c.status().anchor;
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    let initial = c
+        .begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    let initial = c.begin_admission_rotation(&mut session).await.unwrap();
     assert_eq!(initial.generation, 1);
     assert_eq!(
         initial.retained.len(),
@@ -444,9 +445,9 @@ async fn new_manual_approval_waits_for_rotation_without_creating_membership() {
     let request = c.manual_requests().await.unwrap().pop().unwrap();
     let before = c.status();
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    c.begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    c.begin_admission_rotation(&mut session).await.unwrap();
     assert!(
         c.approve_manual_admission(&request).await.is_err(),
         "rotation pauses new manual approvals"
@@ -501,9 +502,10 @@ async fn already_approved_member_without_old_secret_receives_only_rotation_repla
     let original = c.approve_manual_admission(&request).await.unwrap();
     assert_eq!(a.admission_stage(), AdmissionStage::AwaitingApproval);
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    let progress = c
+        .begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    let progress = c.begin_admission_rotation(&mut session).await.unwrap();
     assert!(
         progress.retained.contains(&a.status().node_id),
         "current approved membership must not be silently excluded"
@@ -576,9 +578,9 @@ async fn pending_root_generation(
     let mut c = NativeNetwork::create(&cp).await.unwrap();
     for _ in 0..generation {
         let mut session = c.begin_management_session();
-        c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+        c.begin_admission_rotation(&mut session, credential(&cp))
+            .await
             .unwrap();
-        c.begin_admission_rotation(&mut session).await.unwrap();
         c.finish_admission_rotation(&mut session).await.unwrap();
     }
     let ce = bind_local(&c).await;
@@ -645,9 +647,9 @@ async fn pending_root_recovery_delivery_pauses_but_fresh_root_proof_receives_rep
     let id = root.status().node_id;
     let old = root.recovery_progress().await.unwrap();
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    c.begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    c.begin_admission_rotation(&mut session).await.unwrap();
     let ce = bind_local(&c).await;
     let re = bind_local(&root).await;
     let (client, server) =
@@ -711,9 +713,9 @@ async fn forged_ack_signature_is_rejected_without_counting_the_member() {
     let mut c = NativeNetwork::create(&cp).await.unwrap();
     let mut a = join(&mut c, &dir.path().join("member")).await;
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    c.begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    c.begin_admission_rotation(&mut session).await.unwrap();
     let ce = bind_local(&c).await;
     let ae = bind_local(&a).await;
     let (client, server) =
@@ -771,9 +773,10 @@ async fn ack_signed_by_another_retained_identity_cannot_count_on_this_tls_connec
         "a genuine other retained node signs the wrong-identity acknowledgement"
     );
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    let initial = c
+        .begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    let initial = c.begin_admission_rotation(&mut session).await.unwrap();
     assert!(initial.retained.contains(&b.status().node_id));
     let ce = bind_local(&c).await;
     let ae = bind_local(&a).await;
@@ -822,9 +825,10 @@ async fn actual_previous_rotation_signed_ack_is_rejected_in_the_next_generation(
     let mut c = NativeNetwork::create(&cp).await.unwrap();
     let mut a = join(&mut c, &dir.path().join("member")).await;
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    let old = c
+        .begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    let old = c.begin_admission_rotation(&mut session).await.unwrap();
     distribute(&mut c, &mut a).await;
     c.finish_admission_rotation(&mut session).await.unwrap();
     distribute(&mut c, &mut a).await;
@@ -832,7 +836,10 @@ async fn actual_previous_rotation_signed_ack_is_rejected_in_the_next_generation(
         a.rotation_progress().await.unwrap().unwrap().stage,
         RotationStage::Complete
     );
-    let next = c.begin_admission_rotation(&mut session).await.unwrap();
+    let next = c
+        .begin_admission_rotation(&mut session, credential(&cp))
+        .await
+        .unwrap();
     assert_ne!(next.id, old.id);
     assert_eq!(next.generation, 2);
     let ce = bind_local(&c).await;
@@ -885,15 +892,17 @@ async fn explicit_removal_changes_retained_set_and_takes_effect_before_rotation_
     be.set_alpns(vec![REPLICA_ALPN.to_vec()]);
     let (old_client, old_server) = connect(&ce, &be, REPLICA_ALPN).await;
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    let initial = c
+        .begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    let initial = c.begin_admission_rotation(&mut session).await.unwrap();
     distribute(&mut c, &mut a).await;
     assert!(matches!(
         c.finish_admission_rotation(&mut session).await,
         Err(RotationError::Waiting)
     ));
-    session.exit_genesis_elevation();
+    session.end();
+    let mut session = c.begin_management_session();
     let removed = c
         .manage(&mut session, ManagementAction::RemoveMember(bid))
         .await
@@ -918,10 +927,16 @@ async fn explicit_removal_changes_retained_set_and_takes_effect_before_rotation_
     assert_eq!(pending.acknowledged.len(), 2);
     assert!(
         c.finish_admission_rotation(&mut session).await.is_err(),
-        "switch rechecks genesis elevation"
+        "a new session cannot finish a pending round without confirming it"
     );
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    let resumed = c
+        .resume_admission_rotation(&mut session, credential(&cp), initial.id)
+        .await
         .unwrap();
+    assert_eq!(
+        resumed, pending,
+        "resuming the same round preserves durable ACKs"
+    );
     let complete = c.finish_admission_rotation(&mut session).await.unwrap();
     assert_eq!(complete.retained.len(), 2);
     distribute(&mut c, &mut a).await;
@@ -991,9 +1006,10 @@ async fn completed_root_recovery_rotates_reopens_and_rejoins_ordinary_at_a_later
     re.close().await;
     ce.close().await;
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    let first = c
+        .begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    let first = c.begin_admission_rotation(&mut session).await.unwrap();
     assert_eq!(first.generation, 1);
     distribute(&mut c, &mut r).await;
     c.finish_admission_rotation(&mut session).await.unwrap();
@@ -1010,8 +1026,13 @@ async fn completed_root_recovery_rotates_reopens_and_rejoins_ordinary_at_a_later
     assert_eq!(r.status().anchor, anchor);
     replicate(&c, &mut r).await;
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
-        .unwrap();
+    c.confirm_genesis_action(
+        &mut session,
+        credential(&cp),
+        ManagementAction::RemoveMember(id),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     let removed = c
         .manage(&mut session, ManagementAction::RemoveMember(id))
         .await
@@ -1032,7 +1053,10 @@ async fn completed_root_recovery_rotates_reopens_and_rejoins_ordinary_at_a_later
         r.recovery_progress().await.is_err(),
         "historical root evidence is inert in the ordinary flow"
     );
-    let second = c.begin_admission_rotation(&mut session).await.unwrap();
+    let second = c
+        .begin_admission_rotation(&mut session, credential(&cp))
+        .await
+        .unwrap();
     assert_eq!(second.generation, 2);
     assert_eq!(second.retained, vec![c.status().node_id]);
     c.finish_admission_rotation(&mut session).await.unwrap();
@@ -1092,24 +1116,33 @@ async fn completed_root_recovery_rotates_reopens_and_rejoins_ordinary_at_a_later
 }
 
 #[tokio::test]
-async fn standalone_rotation_requires_current_device_session_elevation_at_start_and_switch() {
+async fn rotation_confirmation_outlives_sixty_seconds_waiting_for_durable_ack() {
     use miopunch_native_probe::admission_rotation::RotationError;
     use miopunch_native_probe::daily_management::ManagementError;
     let dir = tempfile::tempdir().unwrap();
     let cp = dir.path().join("creator");
     let mut c = NativeNetwork::create(&cp).await.unwrap();
+    let mut a = join(&mut c, &dir.path().join("retained")).await;
     let mut session = c.begin_management_session();
+    let wrong = GenesisCredential::from_saved(
+        *p2panda_core::SigningKey::generate().as_bytes(),
+        c.status().anchor.genesis,
+    );
     assert!(matches!(
-        c.begin_admission_rotation(&mut session).await,
+        c.begin_admission_rotation(&mut session, wrong).await,
         Err(RotationError::Management(
-            ManagementError::ElevationRequired
+            ManagementError::InvalidCredential
         ))
     ));
     assert!(c.rotation_progress().await.unwrap().is_none());
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+
+    let started = c
+        .begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    let started = c.begin_admission_rotation(&mut session).await.unwrap();
-    assert_eq!(started.retained, vec![c.status().node_id]);
+    assert_eq!(started.retained.len(), 2);
+    assert!(started.retained.contains(&c.status().node_id));
+    assert!(started.retained.contains(&a.status().node_id));
     let mut foreign_session = c.begin_management_session();
     assert!(matches!(
         c.finish_admission_rotation(&mut foreign_session).await,
@@ -1117,31 +1150,85 @@ async fn standalone_rotation_requires_current_device_session_elevation_at_start_
             ManagementError::ElevationRequired
         ))
     ));
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_millis(5))
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(matches!(
         c.finish_admission_rotation(&mut session).await,
+        Err(RotationError::Waiting)
+    ));
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    assert_eq!(c.rotation_progress().await.unwrap(), Some(started.clone()));
+    distribute(&mut c, &mut a).await;
+    let complete = c.finish_admission_rotation(&mut session).await.unwrap();
+    assert_eq!(complete.id, started.id);
+    assert_eq!(complete.stage, RotationStage::Complete);
+    distribute(&mut c, &mut a).await;
+    c.close().await;
+    let c = NativeNetwork::open(&cp).await.unwrap();
+    assert_eq!(c.rotation_progress().await.unwrap(), Some(complete));
+    c.close().await;
+    a.close().await;
+}
+
+#[tokio::test]
+async fn replacement_round_retires_old_confirmation_and_requires_new_acks() {
+    use miopunch_native_probe::admission_rotation::RotationError;
+    use miopunch_native_probe::daily_management::ManagementError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cp = dir.path().join("creator");
+    let mut c = NativeNetwork::create(&cp).await.unwrap();
+    let mut a = join(&mut c, &dir.path().join("retained")).await;
+    let mut old_session = c.begin_management_session();
+    let old = c
+        .begin_admission_rotation(&mut old_session, credential(&cp))
+        .await
+        .unwrap();
+    distribute(&mut c, &mut a).await;
+    assert_eq!(
+        c.rotation_progress()
+            .await
+            .unwrap()
+            .unwrap()
+            .acknowledged
+            .len(),
+        2
+    );
+
+    let mut session = c.begin_management_session();
+    assert!(matches!(
+        c.begin_admission_rotation(&mut session, credential(&cp))
+            .await,
+        Err(RotationError::Rejected)
+    ));
+    let next = c
+        .replace_admission_rotation(&mut session, credential(&cp), old.id)
+        .await
+        .unwrap();
+    assert_ne!(next.id, old.id);
+    assert_eq!(next.generation, old.generation + 1);
+    assert_eq!(next.retained, old.retained);
+    assert_eq!(next.acknowledged, vec![c.status().node_id]);
+    assert!(matches!(
+        c.resume_admission_rotation(&mut old_session, credential(&cp), old.id)
+            .await,
+        Err(RotationError::Rejected)
+    ));
+    assert!(matches!(
+        c.finish_admission_rotation(&mut old_session).await,
         Err(RotationError::Management(
             ManagementError::ElevationRequired
         ))
     ));
-    assert_eq!(
-        c.rotation_progress().await.unwrap().unwrap().stage,
-        RotationStage::Distributing
-    );
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
-        .unwrap();
-    c.finish_admission_rotation(&mut session).await.unwrap();
-    c.close().await;
-    let c = NativeNetwork::open(&cp).await.unwrap();
-    assert_eq!(
-        c.rotation_progress().await.unwrap().unwrap().stage,
-        RotationStage::Complete
-    );
-    eprintln!(
-        "MIO37_STANDALONE no_elevation_rejected=true other_session_rejected=true expired_switch_rejected=true valid_standalone_complete_reopened=true"
-    );
+    assert!(matches!(
+        c.finish_admission_rotation(&mut session).await,
+        Err(RotationError::Waiting)
+    ));
+    distribute(&mut c, &mut a).await;
+    let complete = c.finish_admission_rotation(&mut session).await.unwrap();
+    assert_eq!(complete.id, next.id);
+    assert_eq!(complete.stage, RotationStage::Complete);
+    distribute(&mut c, &mut a).await;
+    assert_eq!(a.rotation_progress().await.unwrap(), Some(complete));
+    a.close().await;
     c.close().await;
 }
 
@@ -1155,14 +1242,25 @@ async fn explicit_combined_remove_and_rotate_removes_first_and_waits_for_other_r
     let b = join(&mut c, &dir.path().join("removed")).await;
     let bid = b.status().node_id;
     let mut session = c.begin_management_session();
-    assert!(c.remove_member_and_rotate(&mut session, bid).await.is_err());
+    let wrong = GenesisCredential::from_saved(
+        *p2panda_core::SigningKey::generate().as_bytes(),
+        c.status().anchor.genesis,
+    );
+    assert!(matches!(
+        c.remove_member_and_rotate(&mut session, bid, wrong).await,
+        Err(RotationError::Management(
+            miopunch_native_probe::daily_management::ManagementError::InvalidCredential
+        ))
+    ));
+    assert!(c.rotation_progress().await.unwrap().is_none());
     assert!(
         c.status().members.iter().any(|(id, _)| *id == bid),
         "unauthorized combined operation has no removal side effect"
     );
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    let progress = c
+        .remove_member_and_rotate(&mut session, bid, credential(&cp))
+        .await
         .unwrap();
-    let progress = c.remove_member_and_rotate(&mut session, bid).await.unwrap();
     assert!(!c.status().members.iter().any(|(id, _)| *id == bid));
     assert!(!progress.retained.contains(&bid));
     assert_eq!(progress.retained.len(), 2);
@@ -1205,9 +1303,9 @@ async fn staged_proof_stays_restricted_and_switch_closes_old_member_sessions() {
     ]);
     let (old_client, old_server) = connect(&ce, &ae, REPLICA_ALPN).await;
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    c.begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    c.begin_admission_rotation(&mut session).await.unwrap();
     distribute(&mut c, &mut a).await;
     assert!(
         c.admission_gate()
@@ -1270,9 +1368,10 @@ async fn receiver_switch_commit_before_material_publication_recovers_after_actua
     let mut a = join(&mut c, &mp).await;
     let identities = [c.status().node_id, a.status().node_id];
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    let original = c
+        .begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    let original = c.begin_admission_rotation(&mut session).await.unwrap();
     distribute(&mut c, &mut a).await;
     c.finish_admission_rotation(&mut session).await.unwrap();
     a.close().await;
@@ -1360,9 +1459,9 @@ async fn new_precode_redemption_pauses_without_consumption_and_resumes_current_g
         .unwrap();
     let before = c.status();
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    c.begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    c.begin_admission_rotation(&mut session).await.unwrap();
     assert!(!redeem(&mut c, &mut a, &code).await);
     assert_eq!(c.precode_usage(&code).await.unwrap(), 0);
     assert_eq!(c.status(), before);
@@ -1409,9 +1508,9 @@ async fn old_precode_material_resumption_pauses_but_retained_replacement_preserv
     assert_eq!(c.precode_usage(&code).await.unwrap(), 1);
     let original = c.precode_redemptions(&code).await.unwrap()[0].authorization;
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    c.begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    c.begin_admission_rotation(&mut session).await.unwrap();
     assert!(!redeem(&mut c, &mut a, &code).await);
     assert_eq!(c.precode_usage(&code).await.unwrap(), 1);
     let ce = bind_local(&c).await;
@@ -1453,9 +1552,9 @@ async fn unapproved_tls_identity_cannot_receive_retained_replacement_or_history(
     .await
     .unwrap();
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    c.begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    c.begin_admission_rotation(&mut session).await.unwrap();
     let ce = bind_local(&c).await;
     let ae = bind_local(&a).await;
     let (client, server) = native_connections::control_pair(&ce, &ae, ROTATION_DELIVERY_ALPN).await;
@@ -1493,12 +1592,15 @@ async fn missed_predecessor_completion_recovers_when_initiator_starts_next_rotat
     let mut a = join(&mut c, &ap).await;
     let identities = (c.status().node_id, a.status().node_id);
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    c.begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    c.begin_admission_rotation(&mut session).await.unwrap();
     distribute(&mut c, &mut a).await;
     c.finish_admission_rotation(&mut session).await.unwrap();
-    let next = c.begin_admission_rotation(&mut session).await.unwrap();
+    let next = c
+        .begin_admission_rotation(&mut session, credential(&cp))
+        .await
+        .unwrap();
     assert_eq!(next.generation, 2);
     c.close().await;
     a.close().await;
@@ -1510,8 +1612,11 @@ async fn missed_predecessor_completion_recovers_when_initiator_starts_next_rotat
     );
     distribute(&mut c, &mut a).await;
     let mut session = c.begin_management_session();
-    c.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    let resumed = c
+        .resume_admission_rotation(&mut session, credential(&cp), next.id)
+        .await
         .unwrap();
+    assert_eq!(resumed.id, next.id);
     c.finish_admission_rotation(&mut session).await.unwrap();
     distribute(&mut c, &mut a).await;
     a.close().await;
@@ -1577,9 +1682,10 @@ async fn original_provider_relays_different_initiator_replacement_and_signed_ack
     ae.close().await;
     replicate(&a, &mut b).await;
     let mut session = b.begin_management_session();
-    b.elevate_genesis(&mut session, credential(&ap), Duration::from_secs(60))
+    let pending = b
+        .begin_admission_rotation(&mut session, credential(&ap))
+        .await
         .unwrap();
-    let pending = b.begin_admission_rotation(&mut session).await.unwrap();
     assert!(pending.retained.contains(&x.status().node_id));
     distribute(&mut b, &mut a).await;
     replacement(&mut a, &mut x).await;
@@ -1643,8 +1749,11 @@ async fn original_provider_relays_different_initiator_replacement_and_signed_ack
         3
     );
     let mut session = b.begin_management_session();
-    b.elevate_genesis(&mut session, credential(&ap), Duration::from_secs(60))
+    let resumed = b
+        .resume_admission_rotation(&mut session, credential(&ap), pending.id)
+        .await
         .unwrap();
+    assert_eq!(resumed.id, pending.id);
     b.finish_admission_rotation(&mut session).await.unwrap();
     distribute(&mut b, &mut a).await;
     distribute(&mut a, &mut x).await;
@@ -1683,9 +1792,10 @@ async fn original_root_provider_relays_other_initiator_but_node_key_cannot_repla
     let requests_before = a.manual_requests().await.unwrap();
     let original_id = root.status().node_id;
     let mut session = b.begin_management_session();
-    b.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    let pending = b
+        .begin_admission_rotation(&mut session, credential(&cp))
+        .await
         .unwrap();
-    b.begin_admission_rotation(&mut session).await.unwrap();
     distribute(&mut b, &mut a).await;
     let ae = bind_local(&a).await;
     let re = bind_local(&root).await;
@@ -1762,8 +1872,11 @@ async fn original_root_provider_relays_other_initiator_but_node_key_cannot_repla
         3
     );
     let mut session = b.begin_management_session();
-    b.elevate_genesis(&mut session, credential(&cp), Duration::from_secs(60))
+    let resumed = b
+        .resume_admission_rotation(&mut session, credential(&cp), pending.id)
+        .await
         .unwrap();
+    assert_eq!(resumed.id, pending.id);
     b.finish_admission_rotation(&mut session).await.unwrap();
     distribute(&mut b, &mut a).await;
     distribute(&mut a, &mut root).await;

@@ -15,8 +15,14 @@ use iroh::{
     endpoint::{RestrictedEndpoint, presets},
 };
 use iroh_relay::server::{RelayConfig, Server, ServerConfig};
-use miopunch_native_probe::native_network::NativeNetwork;
-use miopunch_native_probe::resources::{Resource, ResourceConfig, ResourceTable, ResourceUse};
+use miopunch_native_probe::{
+    forwarding::{Protocol, ServeRule},
+    native_client::{ClientError, NativeClient},
+    native_network::NativeNetwork,
+    resources::{Resource, ResourceConfig, ResourceTable, ResourceUse},
+    service_policy::{Service, ServiceRule},
+};
+use p2panda_core::{Hash, VerifyingKey};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -26,6 +32,55 @@ use tokio::{
 
 #[path = "../support/relay_contact_broker.rs"]
 pub mod mqtt_broker;
+
+pub async fn grant_member_service(
+    provider: &NativeClient,
+    service: Service,
+    peers: impl IntoIterator<Item = VerifyingKey>,
+) -> Result<Hash, ClientError> {
+    provider
+        .set_service_rule(
+            provider.status().await.node.node_id,
+            service,
+            None,
+            ServiceRule {
+                allowed: peers.into_iter().collect(),
+                ..Default::default()
+            },
+        )
+        .await
+}
+
+pub async fn allow_forward_target(
+    provider: &NativeClient,
+    protocol: Protocol,
+    target: SocketAddr,
+    peer: VerifyingKey,
+) -> Result<(), ClientError> {
+    let mut whitelist = provider.serve_whitelist();
+    let mut rule = ServeRule::new(
+        format!("{protocol:?}/{target}"),
+        target.to_string(),
+        target,
+        protocol.into(),
+    );
+    rule.enabled = true;
+    rule.allowed_peers.insert(peer);
+    whitelist.add(rule)?;
+    provider.set_serve_whitelist(whitelist).await?;
+    Ok(())
+}
+
+pub async fn grant_member_forward(
+    provider: &NativeClient,
+    protocol: Protocol,
+    target: SocketAddr,
+    peer: VerifyingKey,
+) -> Result<Hash, ClientError> {
+    let revision = grant_member_service(provider, protocol.service(), [peer]).await?;
+    allow_forward_target(provider, protocol, target, peer).await?;
+    Ok(revision)
+}
 
 pub async fn bind_ipv4_loopback(node: &NativeNetwork, alpns: &[&[u8]]) -> RestrictedEndpoint {
     node.bind_endpoint_with(

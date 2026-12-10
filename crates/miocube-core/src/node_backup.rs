@@ -6,16 +6,27 @@ use std::io;
 
 use p2panda_core::{Hash, Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     client_invitation::{BootstrapContact, ClientInvitation},
     credential_custody::CustodyJournal,
     device_name::DeviceNaming,
     device_operation::OperationJournal,
+    encrypted_envelope,
     management_auth::NetworkAnchor,
     service_policy::GuestInvitation,
     service_protocol::{ManagementRecords, ServiceBundle},
 };
+
+const PURPOSE: &str = "miocube.node_backup.v1";
+const MAX_PLAINTEXT_LEN: usize = 80 * 1024 * 1024;
+/// Bound native and browser input before parsing the encrypted JSON.
+pub const MAX_NODE_BACKUP_FILE_LEN: usize =
+    match encrypted_envelope::max_encoded_len(MAX_PLAINTEXT_LEN) {
+        Some(len) => len,
+        None => panic!("backup length bound overflows usize"),
+    };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReplacementPackage {
@@ -92,6 +103,21 @@ pub struct PortableNode {
     pub native_rotation: crate::node_control_backup::NativeRotationState,
     pub settings: PortableSettings,
 }
+impl Drop for PortableNode {
+    fn drop(&mut self) {
+        self.key.zeroize();
+        self.secret.zeroize();
+        self.genesis_seed.zeroize();
+        if let Some(invitation) = &mut self.complete_invitation {
+            invitation.precode.zeroize();
+        }
+        if let Some(guest) = &mut self.guest {
+            guest.token.zeroize();
+        }
+    }
+}
+impl ZeroizeOnDrop for PortableNode {}
+
 impl PortableNode {
     pub fn identity(&self) -> VerifyingKey {
         SigningKey::from_bytes(&self.key).verifying_key()
@@ -107,7 +133,8 @@ impl PortableNode {
             || self.recovery_saved && !self.recovery_exported
             || self
                 .genesis_seed
-                .is_some_and(|s| SigningKey::from_bytes(&s).verifying_key() != self.network.root)
+                .as_ref()
+                .is_some_and(|s| SigningKey::from_bytes(s).verifying_key() != self.network.root)
         {
             return Err(invalid());
         }
@@ -144,7 +171,7 @@ impl PortableNode {
         }
         self.settings.contact.validate()?;
         if let Some(invitation) = &self.complete_invitation {
-            invitation.encode()?;
+            let _encoded = Zeroizing::new(invitation.encode()?);
             let material = invitation.material_bytes()?;
             if material[..32] != *self.network.root.as_bytes()
                 || material[32..64] != *self.network.genesis.as_bytes()
@@ -153,7 +180,7 @@ impl PortableNode {
             }
         }
         if let Some(guest) = &self.guest {
-            guest.encode().map_err(io::Error::other)?;
+            let _encoded = Zeroizing::new(guest.encode().map_err(io::Error::other)?);
             if guest.anchor != self.network {
                 return Err(invalid());
             }
@@ -168,11 +195,17 @@ impl PortableNode {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct NodeBackup {
     pub package: ReplacementPackage,
     pub node: PortableNode,
 }
+#[derive(Serialize, Deserialize)]
+struct BackupPayload<N> {
+    package: ReplacementPackage,
+    node: N,
+}
+
 impl NodeBackup {
     pub fn verify(&self) -> io::Result<()> {
         self.package.verify()?;
@@ -184,19 +217,23 @@ impl NodeBackup {
         }
         Ok(())
     }
-    pub fn encode(&self) -> io::Result<String> {
+    pub fn export_encrypted(&self, passphrase: &str) -> io::Result<String> {
+        encrypted_envelope::validate_passphrase(passphrase)?;
         self.verify()?;
-        let text = serde_json::to_string(self)?;
-        if text.len() > 80 * 1024 * 1024 {
-            return Err(invalid());
-        }
-        Ok(text)
+        encrypted_envelope::seal_json(
+            PURPOSE,
+            passphrase,
+            &BackupPayload {
+                package: self.package.clone(),
+                node: &self.node,
+            },
+            MAX_PLAINTEXT_LEN,
+        )
     }
-    pub fn decode(text: &str) -> io::Result<Self> {
-        if text.len() > 80 * 1024 * 1024 {
-            return Err(invalid());
-        }
-        let backup: Self = serde_json::from_str(text)?;
+    pub fn import_encrypted(text: &str, passphrase: &str) -> io::Result<Self> {
+        let plaintext = encrypted_envelope::open(PURPOSE, passphrase, text, MAX_PLAINTEXT_LEN)?;
+        let BackupPayload { package, node } = serde_json::from_slice(&plaintext)?;
+        let backup = Self { package, node };
         backup.verify()?;
         Ok(backup)
     }
@@ -442,21 +479,49 @@ mod tests {
     }
 
     #[test]
-    fn node_backup_decode_and_verify_reject_tampered_native_rotation() {
-        let valid = sample_backup();
-        let encoded = valid.encode().unwrap();
-        assert!(NodeBackup::decode(&encoded).is_ok());
+    fn node_backup_encrypted_roundtrip_rejects_plaintext() {
+        let backup = sample_backup();
+        let passphrase = "test backup passphrase";
+        assert!(backup.export_encrypted("").is_err());
+        let encoded = backup.export_encrypted(passphrase).unwrap();
+        let restored = NodeBackup::import_encrypted(&encoded, passphrase).unwrap();
+        assert_eq!(restored.package, backup.package);
+        assert_eq!(restored.node.key, backup.node.key);
+        let plain = Zeroizing::new(
+            serde_json::to_string(&BackupPayload {
+                package: backup.package.clone(),
+                node: &backup.node,
+            })
+            .unwrap(),
+        );
+        assert!(NodeBackup::import_encrypted(&plain, passphrase).is_err());
+    }
 
+    #[test]
+    fn node_backup_import_and_verify_reject_tampered_native_rotation() {
+        let valid = sample_backup();
         let assert_rejected = |mutated: NodeBackup| {
             assert!(mutated.node.verify().is_err());
             assert!(mutated.verify().is_err());
-            let raw = serde_json::to_string(&mutated).unwrap();
-            assert!(NodeBackup::decode(&raw).is_err());
         };
 
         let mut bad_proposal = valid.clone();
         bad_proposal.node.native_rotation.rotations[0].proposal =
             tamper_signed(&bad_proposal.node.native_rotation.rotations[0].proposal);
+        // Simulate authenticated input from another producer, bypassing our
+        // exporter. Envelope authentication does not replace state validation.
+        let passphrase = "test backup passphrase";
+        let encrypted = encrypted_envelope::seal_json(
+            PURPOSE,
+            passphrase,
+            &BackupPayload {
+                package: valid.package.clone(),
+                node: &bad_proposal.node,
+            },
+            MAX_PLAINTEXT_LEN,
+        )
+        .unwrap();
+        assert!(NodeBackup::import_encrypted(&encrypted, passphrase).is_err());
         assert_rejected(bad_proposal);
 
         let mut bad_completion = valid.clone();

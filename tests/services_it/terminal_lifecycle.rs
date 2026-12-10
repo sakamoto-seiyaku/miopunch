@@ -45,7 +45,7 @@ impl Pair {
             );
             let provider = pair.provider.as_ref().unwrap();
             provider
-                .export_recovery_card_to(pair.root.join("card"), None)
+                .export_recovery_card_to(pair.root.join("card"), Some("test-passphrase"))
                 .await?;
             provider.acknowledge_recovery_saved().await?;
             let invitation = provider
@@ -70,6 +70,12 @@ impl Pair {
             {
                 return Err("distinct real member premise failed".into());
             }
+            crate::common::grant_member_service(
+                provider,
+                service_policy::Service::Terminal,
+                [consumer.status().await.node.node_id],
+            )
+            .await?;
             provider
                 .enable_terminal(TerminalProvider {
                     directory: pair

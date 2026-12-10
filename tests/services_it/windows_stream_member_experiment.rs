@@ -112,7 +112,9 @@ async fn desktop_stream_uses_member_access_and_revokes_a_live_view_without_closi
     )
     .await
     .unwrap();
-    host.export_recovery_card(None).await.unwrap();
+    host.export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     host.acknowledge_recovery_saved().await.unwrap();
     let invite = host.issue_precode(now() + 300, Some(2)).await.unwrap();
     let viewer = NativeClient::join_with_resources(
@@ -279,7 +281,9 @@ async fn desktop_stream_three_channel_quic_recovers_from_media_reset_and_routes_
     )
     .await
     .unwrap();
-    host.export_recovery_card(None).await.unwrap();
+    host.export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     host.acknowledge_recovery_saved().await.unwrap();
     let invite = host.issue_precode(now() + 300, Some(1)).await.unwrap();
     let viewer = NativeClient::join_with_resources(
@@ -649,7 +653,9 @@ async fn desktop_stream_live_update_settings_and_non_blocking_backlog_preserve_c
     )
     .await
     .unwrap();
-    host.export_recovery_card(None).await.unwrap();
+    host.export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     host.acknowledge_recovery_saved().await.unwrap();
     let invite = host.issue_precode(now() + 300, Some(1)).await.unwrap();
     let viewer = NativeClient::join_with_resources(
@@ -978,7 +984,9 @@ async fn desktop_stream_reconfigured_on_epoch_switch_fires_only_after_reset_medi
     )
     .await
     .unwrap();
-    host.export_recovery_card(None).await.unwrap();
+    host.export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
     host.acknowledge_recovery_saved().await.unwrap();
     let invite = host.issue_precode(now() + 300, Some(1)).await.unwrap();
     let viewer = NativeClient::join_with_resources(

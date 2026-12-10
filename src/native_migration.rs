@@ -600,7 +600,7 @@ impl NativeClient {
             if card.anchor() != source.anchor {
                 return Err("card belongs to another network".into());
             }
-            SigningKey::from_bytes(&card.credential().0)
+            SigningKey::from_bytes(card.seed())
         } else {
             source.saved_genesis_credential()?.root
         };
@@ -873,9 +873,10 @@ mod tests {
         let local = source.status().node_id;
         let mut session = source.begin_management_session();
         source
-            .elevate_genesis(
+            .confirm_genesis_action(
                 &mut session,
                 source.saved_genesis_credential().unwrap(),
+                ManagementAction::RemoveMember(local),
                 Duration::from_secs(30),
             )
             .unwrap();

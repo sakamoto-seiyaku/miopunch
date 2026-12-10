@@ -10,7 +10,6 @@
 
 use std::{io, time::Duration};
 
-use bytes::{Buf, BytesMut};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
@@ -19,6 +18,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+use zeroize::Zeroizing;
 
 use super::leases::{ConnectionLeaseGuard, LeaseKind, LeaseRegistry};
 use crate::{
@@ -35,6 +35,16 @@ pub const FRAME_MAGIC: [u8; 4] = *b"MCIP";
 
 /// Current local IPC wire protocol version.
 pub const IPC_VERSION: u16 = 1;
+
+/// Additive Conn #1 Welcome field; old clients ignore it, and an old
+/// service's Welcome decodes with support disabled.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct UserCompanionWelcome {
+    #[serde(flatten)]
+    pub(crate) control: ControlMessage,
+    #[serde(default)]
+    pub(crate) encrypted_recovery_export: bool,
+}
 
 /// Maximum permitted payload length per frame (8 MiB).
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -97,6 +107,10 @@ pub const AGENT_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)";
 /// create rogue server instances of the pipe.
 pub const USER_COMPANION_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;0x0012019b;;;IU)";
 
+/// Authenticated local users may connect, but never create a server instance.
+/// The connected client's effective Windows token determines its CLI privilege.
+pub const CLI_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;0x0012019b;;;AU)";
+
 /// Exact Win32 access mask granted to `INTERACTIVE` (`IU`) on the companion pipe.
 pub const USER_COMPANION_IU_ACCESS_MASK: u32 = 0x0012_019b;
 
@@ -139,6 +153,8 @@ pub enum PipeRole {
     /// (Conn #3 — user-context Clipboard, cross-screen FileDrag, and T5-B file I/O;
     /// requires an active matching `UserCompanion` Conn #1).
     UserCollab,
+    /// Separate console CLI endpoint; never served by the companion or agent protocol.
+    Cli,
 }
 
 impl PipeRole {
@@ -146,8 +162,44 @@ impl PipeRole {
     pub const fn sddl(self) -> &'static str {
         match self {
             Self::Agent => AGENT_PIPE_SDDL,
+            Self::Cli => CLI_PIPE_SDDL,
             Self::UserCompanion | Self::UserViewer | Self::UserCollab => USER_COMPANION_PIPE_SDDL,
         }
+    }
+}
+
+/// Authorization boundary for LocalAPI requests, after pipe admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CliPrivilegeTier {
+    /// SYSTEM or an enabled Administrators SID: unrestricted, including cross-session operations.
+    Admin,
+    /// Configured operator on the active physical console: routine local reads and writes only.
+    AuthorizedOperator,
+    /// Other authenticated local clients: status and diagnostics only.
+    ReadOnlyUser,
+}
+
+/// Classifies kernel-derived token facts. `is_console_logon` requires the token
+/// to belong to the local interactive console logon, not just its session ID.
+pub fn classify_cli_privilege(
+    client_sid: &str,
+    has_enabled_admin_sid: bool,
+    is_console_logon: bool,
+    client_session_id: u32,
+    active_console_session: Option<u32>,
+    operator_sid: Option<&str>,
+) -> CliPrivilegeTier {
+    if client_sid == "S-1-5-18" || has_enabled_admin_sid {
+        CliPrivilegeTier::Admin
+    } else if is_console_logon
+        && client_session_id != 0
+        && client_session_id != u32::MAX
+        && active_console_session == Some(client_session_id)
+        && operator_sid.is_some_and(|sid| sid.eq_ignore_ascii_case(client_sid))
+    {
+        CliPrivilegeTier::AuthorizedOperator
+    } else {
+        CliPrivilegeTier::ReadOnlyUser
     }
 }
 
@@ -460,6 +512,11 @@ pub fn check_pipe_client_session(
         ));
     }
     match role {
+        PipeRole::Cli => {
+            return Err(IpcError::UnauthorizedClient(
+                "Cli requires token-based authorization on its dedicated pipe".to_owned(),
+            ));
+        }
         PipeRole::UserCompanion | PipeRole::UserViewer | PipeRole::UserCollab => {
             let Some(active) = active_console_session else {
                 return Err(IpcError::UnauthorizedClient(format!(
@@ -491,14 +548,26 @@ pub fn check_pipe_client_session(
     })
 }
 
-/// Cancel-safe buffered frame reader backed by a persistent [`BytesMut`] buffer.
+/// Cancel-safe frame reader. Reads never go past the current frame, so secret
+/// bytes cannot be left in a shared read-ahead allocation or copied on growth.
 ///
 /// Safe to poll inside `tokio::select!` alongside timers or cancellation tokens:
 /// dropping an in-flight read future preserves all already-buffered bytes so
 /// subsequent calls continue decoding without stream desynchronization.
-#[derive(Debug)]
 pub struct FrameReader {
-    buf: BytesMut,
+    header: [u8; FRAME_HEADER_BYTES],
+    header_read: usize,
+    payload: Zeroizing<Vec<u8>>,
+    payload_read: usize,
+}
+
+impl std::fmt::Debug for FrameReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameReader")
+            .field("header_read", &self.header_read)
+            .field("payload_read", &self.payload_read)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for FrameReader {
@@ -508,44 +577,55 @@ impl Default for FrameReader {
 }
 
 impl FrameReader {
-    const INITIAL_CAPACITY: usize = 8 * 1024;
-
     pub fn new() -> Self {
         Self {
-            buf: BytesMut::with_capacity(Self::INITIAL_CAPACITY),
+            header: [0; FRAME_HEADER_BYTES],
+            header_read: 0,
+            payload: Zeroizing::default(),
+            payload_read: 0,
         }
     }
 
-    fn try_decode_buffered_with_limit(
+    pub(crate) async fn read_zeroizing_frame_with_limit<R>(
         &mut self,
+        reader: &mut R,
         max_frame_bytes: usize,
-    ) -> Result<Option<(FrameKind, Vec<u8>)>, IpcError> {
-        if self.buf.len() < FRAME_HEADER_BYTES {
-            return Ok(None);
+    ) -> Result<(FrameKind, Zeroizing<Vec<u8>>), IpcError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        while self.header_read < FRAME_HEADER_BYTES {
+            let n = reader.read(&mut self.header[self.header_read..]).await?;
+            if n == 0 {
+                let detail = if self.header_read == 0 {
+                    "IPC stream closed cleanly"
+                } else {
+                    "IPC stream closed mid-frame"
+                };
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, detail).into());
+            }
+            self.header_read += n;
         }
-        let magic = [self.buf[0], self.buf[1], self.buf[2], self.buf[3]];
-        if magic != FRAME_MAGIC {
-            return Err(IpcError::InvalidMagic(magic));
+
+        let (kind, len) = decode_frame_header(&self.header, max_frame_bytes)?;
+        // Allocate before reading payload bytes, never while one is resident.
+        if self.payload.len() != len {
+            self.payload = Zeroizing::new(vec![0; len]);
         }
-        let version = u16::from_le_bytes([self.buf[4], self.buf[5]]);
-        if version != IPC_VERSION {
-            return Err(IpcError::UnsupportedVersion(version));
+        while self.payload_read < len {
+            let n = reader.read(&mut self.payload[self.payload_read..]).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "IPC stream closed mid-frame",
+                )
+                .into());
+            }
+            self.payload_read += n;
         }
-        let kind = FrameKind::try_from(self.buf[6])?;
-        let len =
-            u32::from_le_bytes([self.buf[8], self.buf[9], self.buf[10], self.buf[11]]) as usize;
-        let limit = max_frame_bytes.min(MAX_FRAME_BYTES);
-        if len > limit {
-            return Err(IpcError::FrameTooLarge { size: len, limit });
-        }
-        let total = FRAME_HEADER_BYTES + len;
-        if self.buf.len() < total {
-            self.buf.reserve(total - self.buf.len());
-            return Ok(None);
-        }
-        self.buf.advance(FRAME_HEADER_BYTES);
-        let payload = self.buf.split_to(len).to_vec();
-        Ok(Some((kind, payload)))
+        self.header_read = 0;
+        self.payload_read = 0;
+        Ok((kind, std::mem::take(&mut self.payload)))
     }
 
     /// Reads and validates a single raw frame using an explicit payload byte limit
@@ -558,23 +638,10 @@ impl FrameReader {
     where
         R: AsyncRead + Unpin,
     {
-        loop {
-            if let Some(frame) = self.try_decode_buffered_with_limit(max_frame_bytes)? {
-                return Ok(frame);
-            }
-            let read = reader.read_buf(&mut self.buf).await?;
-            if read == 0 {
-                let detail = if self.buf.is_empty() {
-                    "IPC stream closed cleanly"
-                } else {
-                    "IPC stream closed mid-frame"
-                };
-                return Err(IpcError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    detail,
-                )));
-            }
-        }
+        let (kind, mut payload) = self
+            .read_zeroizing_frame_with_limit(reader, max_frame_bytes)
+            .await?;
+        Ok((kind, std::mem::take(&mut *payload)))
     }
 
     /// Reads and validates a single raw frame without losing buffered bytes if cancelled.
@@ -627,6 +694,7 @@ impl FrameReader {
 fn decode_frame(kind: FrameKind, payload: Vec<u8>) -> Result<IpcFrame, IpcError> {
     match kind {
         FrameKind::ControlJson => {
+            let payload = Zeroizing::new(payload);
             let msg: ControlMessage = serde_json::from_slice(&payload)?;
             Ok(IpcFrame::Control(msg))
         }
@@ -679,9 +747,13 @@ pub async fn read_raw_frame<R>(reader: &mut R) -> Result<(FrameKind, Vec<u8>), I
 where
     R: AsyncRead + Unpin,
 {
-    let mut header = [0u8; FRAME_HEADER_BYTES];
-    reader.read_exact(&mut header).await?;
+    FrameReader::new().read_raw_frame(reader).await
+}
 
+fn decode_frame_header(
+    header: &[u8; FRAME_HEADER_BYTES],
+    max_frame_bytes: usize,
+) -> Result<(FrameKind, usize), IpcError> {
     let magic: [u8; 4] = [header[0], header[1], header[2], header[3]];
     if magic != FRAME_MAGIC {
         return Err(IpcError::InvalidMagic(magic));
@@ -692,18 +764,14 @@ where
     }
     let kind = FrameKind::try_from(header[6])?;
     let len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
-    if len > MAX_FRAME_BYTES {
+    let limit = max_frame_bytes.min(MAX_FRAME_BYTES);
+    if len > limit {
         return Err(IpcError::FrameTooLarge {
             size: len,
-            limit: MAX_FRAME_BYTES,
+            limit,
         });
     }
-
-    let mut payload = vec![0u8; len];
-    if len > 0 {
-        reader.read_exact(&mut payload).await?;
-    }
-    Ok((kind, payload))
+    Ok((kind, len))
 }
 
 /// Writes a typed [`IpcFrame`] to `writer`.
@@ -753,7 +821,7 @@ pub async fn write_control<W>(writer: &mut W, msg: &ControlMessage) -> Result<()
 where
     W: AsyncWrite + Unpin,
 {
-    let encoded = serde_json::to_vec(msg)?;
+    let encoded = encode_json(msg)?;
     write_raw_frame(writer, FrameKind::ControlJson, &encoded).await
 }
 
@@ -806,13 +874,61 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let payload = serde_json::to_vec(msg)?;
+    let payload = encode_json(msg)?;
     tokio::time::timeout(
         timeout,
         write_raw_frame(writer, FrameKind::ControlJson, &payload),
     )
     .await
     .map_err(|_| IpcError::Timeout("json control frame write"))?
+}
+
+fn encode_json<T: Serialize>(message: &T) -> Result<Zeroizing<Vec<u8>>, IpcError> {
+    struct WipingWriter {
+        bytes: Zeroizing<Vec<u8>>,
+        oversized: Option<usize>,
+    }
+
+    impl io::Write for WipingWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let size = self.bytes.len().saturating_add(data.len());
+            if size > MAX_FRAME_BYTES {
+                self.oversized = Some(size);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "IPC JSON payload exceeds the frame limit",
+                ));
+            }
+            if size > self.bytes.capacity() {
+                let capacity = size.max(self.bytes.capacity() * 2).min(MAX_FRAME_BYTES);
+                let mut next = Zeroizing::new(Vec::with_capacity(capacity));
+                next.extend_from_slice(&self.bytes);
+                // Reallocation via Vec::reserve would free already-written
+                // portions of a passphrase without wiping them.
+                self.bytes = next;
+            }
+            self.bytes.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = WipingWriter {
+        bytes: Zeroizing::new(Vec::with_capacity(128)),
+        oversized: None,
+    };
+    let result = serde_json::to_writer(&mut writer, message);
+    if let Some(size) = writer.oversized {
+        return Err(IpcError::FrameTooLarge {
+            size,
+            limit: MAX_FRAME_BYTES,
+        });
+    }
+    result?;
+    Ok(writer.bytes)
 }
 
 /// Writes a [`BinaryFrame`] with a deadline.
@@ -1053,7 +1169,21 @@ where
         biased;
         _ = shutdown.cancelled() => return Ok(None),
         _ = session_cancel.cancelled() => return Ok(None),
-        res = write_control_with_timeout(stream, &welcome, write_timeout) => res?,
+        res = async {
+            if role == PipeRole::UserCompanion {
+                write_json_frame_with_timeout(
+                    stream,
+                    &UserCompanionWelcome {
+                        control: welcome,
+                        encrypted_recovery_export: true,
+                    },
+                    write_timeout,
+                )
+                .await
+            } else {
+                write_control_with_timeout(stream, &welcome, write_timeout).await
+            }
+        } => res?,
     }
     Ok(Some((role, lease_guard)))
 }
@@ -1524,36 +1654,51 @@ where
 #[cfg(windows)]
 mod win_pipe {
     use std::{
+        ffi::c_void,
         io,
-        os::windows::io::{AsRawHandle, RawHandle},
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
         time::{Duration, Instant},
     };
 
     use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
     use windows::{
         Win32::{
-            Foundation::{HANDLE, HLOCAL, LocalFree},
+            Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL, LUID, LocalFree},
             Security::{
                 Authorization::{
-                    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+                    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                    SDDL_REVISION_1,
                 },
-                PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+                CheckTokenMembership, CreateWellKnownSid, GetTokenInformation,
+                PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES,
+                SECURITY_MAX_SID_SIZE, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_STATISTICS,
+                TOKEN_USER, TokenSessionId, TokenStatistics, TokenUser, WELL_KNOWN_SID_TYPE,
+                WinBuiltinAdministratorsSid, WinInteractiveSid, WinRemoteLogonIdSid,
             },
             Storage::FileSystem::{
                 CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
                 FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_SHARE_MODE,
                 FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
             },
-            System::Pipes::{
-                CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeClientSessionId,
-                GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+            System::{
+                Pipes::{
+                    CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeClientSessionId,
+                    GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
+                    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+                    PIPE_WAIT,
+                },
+                RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
+                Threading::{GetCurrentThread, OpenThreadToken},
             },
         },
-        core::PCWSTR,
+        core::{BOOL, PCWSTR, PWSTR},
     };
 
-    use super::{IpcError, PipeRole, ValidatedPipeClient, check_pipe_client_session};
+    use super::{
+        CliPrivilegeTier, IpcError, PipeRole, ValidatedPipeClient, check_pipe_client_session,
+        classify_cli_privilege,
+    };
+    use crate::windows_service::supervisor::normalize_console_session;
 
     const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
     const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -1644,30 +1789,182 @@ mod win_pipe {
         unsafe { NamedPipeServer::from_raw_handle(handle.0 as RawHandle) }
     }
 
-    /// Queries the connected Named Pipe client's kernel session ID via
-    /// `GetNamedPipeClientSessionId` and PID via `GetNamedPipeClientProcessId`,
-    /// enforcing active-console-session policy for `role`.
+    fn pipe_client(raw_handle: RawHandle) -> io::Result<ValidatedPipeClient> {
+        let handle = HANDLE(raw_handle);
+        let mut pid = 0u32;
+        let mut session_id = 0u32;
+        // SAFETY: handle is an open connected server pipe, and both outputs are writable.
+        unsafe {
+            GetNamedPipeClientProcessId(handle, &mut pid).map_err(win32_io_error)?;
+            GetNamedPipeClientSessionId(handle, &mut session_id).map_err(win32_io_error)?;
+        }
+        Ok(ValidatedPipeClient { pid, session_id })
+    }
+
+    /// Enforces the agent or companion role's active-console session policy.
     pub fn validate_pipe_client_session(
         raw_handle: RawHandle,
         role: PipeRole,
         active_console_session: Option<u32>,
     ) -> Result<ValidatedPipeClient, IpcError> {
-        let mut client_pid = 0u32;
-        // SAFETY: `raw_handle` is an open connected Named Pipe server handle owned by the caller.
+        let client = pipe_client(raw_handle)?;
+        check_pipe_client_session(role, client.pid, client.session_id, active_console_session)
+    }
+
+    fn client_token(pipe: &NamedPipeServer) -> io::Result<OwnedHandle> {
+        let mut token = HANDLE::default();
+        // SAFETY: pipe owns a connected server handle. Only open a query handle to
+        // the thread's client token while impersonating; never await or do service
+        // work before returning the thread to the service identity.
         unsafe {
-            GetNamedPipeClientProcessId(HANDLE(raw_handle), &mut client_pid)
-                .map_err(win32_io_error)?;
+            ImpersonateNamedPipeClient(HANDLE(pipe.as_raw_handle())).map_err(win32_io_error)?;
+            let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
+            if RevertToSelf().is_err() {
+                // Continuing would leave the runtime thread under the client's identity.
+                std::process::abort();
+            }
+            opened.map_err(win32_io_error)?;
+            Ok(OwnedHandle::from_raw_handle(token.0))
+        }
+    }
+
+    fn token_has_group(token: HANDLE, group: WELL_KNOWN_SID_TYPE) -> io::Result<bool> {
+        let mut storage = [0u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()];
+        let mut bytes = SECURITY_MAX_SID_SIZE;
+        let sid = PSID(storage.as_mut_ptr().cast());
+        let mut enabled = BOOL::default();
+        // SAFETY: storage is aligned and large enough for a SID; token is a queryable
+        // impersonation token. CheckTokenMembership excludes disabled and deny-only SIDs.
+        unsafe {
+            CreateWellKnownSid(group, None, Some(sid), &mut bytes).map_err(win32_io_error)?;
+            CheckTokenMembership(Some(token), sid, &mut enabled).map_err(win32_io_error)?;
+        }
+        Ok(enabled.as_bool())
+    }
+
+    fn token_user_sid(token: HANDLE) -> io::Result<String> {
+        let mut bytes = 0u32;
+        // SAFETY: a null buffer and zero capacity query the required buffer size.
+        match unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut bytes) } {
+            Err(err) if err.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
+            Err(err) => return Err(win32_io_error(err)),
+            Ok(()) => return Err(io::Error::other("TokenUser returned no data")),
+        }
+        let mut storage = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        let mut text_sid = PWSTR::null();
+        // SAFETY: storage is aligned for TOKEN_USER and large enough for its trailing SID.
+        // ConvertSidToStringSidW writes an owned NUL-terminated string on success.
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(storage.as_mut_ptr().cast()),
+                bytes,
+                &mut bytes,
+            )
+            .map_err(win32_io_error)?;
+            let user = &*storage.as_ptr().cast::<TOKEN_USER>();
+            ConvertSidToStringSidW(user.User.Sid, &mut text_sid).map_err(win32_io_error)?;
+            let sid = text_sid.to_string();
+            let _ = LocalFree(Some(HLOCAL(text_sid.0.cast())));
+            sid.map_err(io::Error::other)
+        }
+    }
+
+    /// SAFETY: `class` must produce a value with the FFI layout of `T`.
+    unsafe fn fixed_token_info<T: Default>(
+        token: HANDLE,
+        class: TOKEN_INFORMATION_CLASS,
+    ) -> io::Result<T> {
+        let mut info = T::default();
+        let mut bytes = 0;
+        // SAFETY: the caller specifies the right layout, and info is writable.
+        unsafe {
+            GetTokenInformation(
+                token,
+                class,
+                Some((&mut info as *mut T).cast::<c_void>()),
+                size_of::<T>() as u32,
+                &mut bytes,
+            )
+        }
+        .map_err(win32_io_error)?;
+        Ok(info)
+    }
+
+    fn authentication_id(token: HANDLE) -> io::Result<LUID> {
+        // SAFETY: TokenStatistics writes a TOKEN_STATISTICS.
+        let info: TOKEN_STATISTICS = unsafe { fixed_token_info(token, TokenStatistics) }?;
+        Ok(info.AuthenticationId)
+    }
+
+    fn is_physical_console_logon(token: HANDLE, session_id: u32) -> io::Result<bool> {
+        // SAFETY: TokenSessionId writes a u32.
+        let token_session: u32 = unsafe { fixed_token_info(token, TokenSessionId) }?;
+        if token_session != session_id
+            || !token_has_group(token, WinInteractiveSid)?
+            || token_has_group(token, WinRemoteLogonIdSid)?
+        {
+            return Ok(false);
         }
 
-        let mut client_session_id = 0u32;
-        // SAFETY: `GetNamedPipeClientSessionId` reads the kernel session ID recorded when the
-        // client opened the pipe handle, avoiding any PID-reuse race.
-        unsafe {
-            GetNamedPipeClientSessionId(HANDLE(raw_handle), &mut client_session_id)
-                .map_err(win32_io_error)?;
+        // Match the exact WTS logon, not just the account SID or a token running
+        // in the same terminal session. This excludes separate SSH/RDP logons.
+        let mut console = HANDLE::default();
+        // SAFETY: console is a writable output. WTSQueryUserToken requires LocalSystem.
+        if unsafe { WTSQueryUserToken(session_id, &mut console) }.is_err() {
+            return Ok(false);
         }
+        // SAFETY: successful WTSQueryUserToken returned an owned token handle.
+        let console = unsafe { OwnedHandle::from_raw_handle(console.0) };
+        Ok(authentication_id(token)? == authentication_id(HANDLE(console.as_raw_handle()))?)
+    }
 
-        check_pipe_client_session(role, client_pid, client_session_id, active_console_session)
+    /// Authorizes the token attached to the last message read from the dedicated
+    /// CLI pipe. Call after reading a request, before dispatch, and re-evaluate
+    /// for each privileged request rather than caching across console changes.
+    /// No identity or session field supplied in protocol messages is trusted.
+    pub fn validate_cli_pipe_client(
+        pipe: &NamedPipeServer,
+        operator_sid: Option<&str>,
+    ) -> Result<CliPrivilegeTier, IpcError> {
+        let client = pipe_client(pipe.as_raw_handle())?;
+        if client.pid == 0 {
+            return Err(IpcError::UnauthorizedClient(
+                "client PID must be non-zero".to_owned(),
+            ));
+        }
+        let handle = client_token(pipe).map_err(|err| {
+            IpcError::UnauthorizedClient(format!("could not authenticate CLI pipe token: {err}"))
+        })?;
+        let token = HANDLE(handle.as_raw_handle());
+        let sid = token_user_sid(token)?;
+        let administrator = token_has_group(token, WinBuiltinAdministratorsSid)?;
+        // SAFETY: this API takes no parameters and returns the live console session.
+        let active = normalize_console_session(unsafe { WTSGetActiveConsoleSessionId() });
+        let candidate = classify_cli_privilege(
+            &sid,
+            administrator,
+            true,
+            client.session_id,
+            active,
+            operator_sid,
+        );
+        if candidate != CliPrivilegeTier::AuthorizedOperator {
+            return Ok(candidate);
+        }
+        let is_console_logon = is_physical_console_logon(token, client.session_id)?;
+        // Re-read after the WTS lookup to avoid granting Operator if the console changed.
+        // SAFETY: the session query takes no parameters.
+        let live_console = normalize_console_session(unsafe { WTSGetActiveConsoleSessionId() });
+        Ok(classify_cli_privilege(
+            &sid,
+            administrator,
+            is_console_logon,
+            client.session_id,
+            live_console,
+            operator_sid,
+        ))
     }
 
     /// Opens an overlapped Tokio Named Pipe client handle to `pipe_name` using
@@ -1785,6 +2082,24 @@ mod win_pipe {
             self.role
         }
 
+        async fn accept_connected(&mut self) -> io::Result<NamedPipeServer> {
+            self.pending.connect().await?;
+            let next = create_hardened_named_pipe_server(&self.pipe_name, self.role, false)?;
+            Ok(std::mem::replace(&mut self.pending, next))
+        }
+
+        /// Accepts a CLI connection for token validation after reading its first request.
+        /// This does not authorize requests: call `validate_cli_pipe_client` before dispatch.
+        pub async fn accept_cli(&mut self) -> io::Result<NamedPipeServer> {
+            if self.role != PipeRole::Cli {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a CLI pipe",
+                ));
+            }
+            self.accept_connected().await
+        }
+
         /// Waits for the next client connection, pre-allocates the replacement
         /// server instance immediately, and validates the client's session ID
         /// against `active_console_session`.
@@ -1795,9 +2110,7 @@ mod win_pipe {
         where
             F: FnMut() -> Option<u32>,
         {
-            self.pending.connect().await?;
-            let next = create_hardened_named_pipe_server(&self.pipe_name, self.role, false)?;
-            let connected = std::mem::replace(&mut self.pending, next);
+            let connected = self.accept_connected().await?;
             let validation = validate_pipe_client_session(
                 connected.as_raw_handle(),
                 self.role,
@@ -1812,7 +2125,7 @@ mod win_pipe {
 pub use win_pipe::{
     HardenedPipeListener, connect_authenticated_service_pipe_with_retry,
     connect_named_pipe_with_retry, create_hardened_named_pipe_server, open_named_pipe_client,
-    validate_pipe_client_session, verify_named_pipe_server_pid,
+    validate_cli_pipe_client, validate_pipe_client_session, verify_named_pipe_server_pid,
 };
 
 #[cfg(test)]
@@ -1874,6 +2187,89 @@ mod tests {
         ));
         assert!(registered.load(Ordering::SeqCst));
         assert!(server_task.await.unwrap().unwrap().is_some());
+    }
+
+    #[test]
+    fn cli_privilege_requires_both_operator_sid_and_active_physical_console_logon() {
+        use CliPrivilegeTier::{Admin, AuthorizedOperator, ReadOnlyUser};
+
+        let operator = "S-1-5-21-1-2-3-1001";
+        let other_user = "S-1-5-21-1-2-3-1002";
+        for (sid, admin, console, session, active, configured_sid, expected) in [
+            ("S-1-5-18", false, false, 0, None, None, Admin),
+            (other_user, true, false, 42, Some(1), None, Admin),
+            (
+                operator,
+                false,
+                true,
+                1,
+                Some(1),
+                Some(operator),
+                AuthorizedOperator,
+            ),
+            (
+                other_user,
+                false,
+                true,
+                1,
+                Some(1),
+                Some(operator),
+                ReadOnlyUser,
+            ),
+            (operator, false, true, 1, Some(1), None, ReadOnlyUser),
+            (
+                operator,
+                false,
+                true,
+                2,
+                Some(1),
+                Some(operator),
+                ReadOnlyUser,
+            ),
+            (
+                operator,
+                false,
+                false,
+                1,
+                Some(1),
+                Some(operator),
+                ReadOnlyUser,
+            ),
+            (
+                operator,
+                false,
+                false,
+                0,
+                Some(1),
+                Some(operator),
+                ReadOnlyUser,
+            ),
+            (
+                operator,
+                false,
+                true,
+                0,
+                Some(0),
+                Some(operator),
+                ReadOnlyUser,
+            ),
+            (operator, false, true, 1, None, Some(operator), ReadOnlyUser),
+        ] {
+            assert_eq!(
+                classify_cli_privilege(sid, admin, console, session, active, configured_sid),
+                expected,
+                "SID {sid}, admin {admin}, console {console}, session {session}, active {active:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn cli_pipe_requires_its_own_token_authentication() {
+        assert_eq!(PipeRole::Cli.sddl(), CLI_PIPE_SDDL);
+        assert!(matches!(
+            check_pipe_client_session(PipeRole::Cli, 123, 1, Some(1)),
+            Err(IpcError::UnauthorizedClient(_))
+        ));
     }
 
     #[test]

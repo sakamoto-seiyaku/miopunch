@@ -1,5 +1,5 @@
 //! Coherent Browser/Native portable node replacement, real storage ownership
-//! and authorization quarantine. Exported text contains complete node secrets.
+//! and authorization quarantine. Portable secrets are exported only in an encrypted envelope.
 use super::*;
 use crate::{
     node_backup::{
@@ -20,13 +20,38 @@ fn browser_configuration(settings: &PortableSettings) -> Result<Configuration, J
     let mut config: Configuration = settings
         .browser
         .clone()
-        .map(serde_json::from_value)
+        .map(|mut browser| {
+            crate::config_contract::retire_configuration_fields(&mut browser);
+            serde_json::from_value(browser)
+        })
         .transpose()
         .map_err(error)?
         .unwrap_or_default();
     if settings.source == SourceRuntime::Native || settings.browser.is_none() {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct NativeDenials {
+            disabled: BTreeSet<(String, ResourceUse)>,
+            disabled_uses: BTreeSet<ResourceUse>,
+            member_data_relay_disabled: bool,
+        }
+
+        let denials: NativeDenials = settings.native.as_ref()
+            .map(|native| serde_json::from_value(native.clone()))
+            .transpose()
+            .map_err(error)?
+            .unwrap_or_default();
+        // The native contact bundle lists the effective portable grants. Do
+        // not let a stale browser replacement override them, or revive a
+        // globally disabled purpose through a browser-only carrier.
         config.relays = settings.contact.relays.clone();
-        config.disabled = Vec::new();
+        config.disabled.clear();
+        config.resource_permissions = ResourcePermissions {
+            replacement: None,
+            disabled: denials.disabled,
+            disabled_uses: denials.disabled_uses,
+        };
+        config.member_data_relay_disabled = denials.member_data_relay_disabled;
         config.mqtt = settings.contact.mqtt.clone();
         config.irc = settings
             .contact
@@ -174,7 +199,11 @@ impl SavedNode {
 impl BrowserNetwork {
     /// Explicit secret-bearing export. Services and endpoint owners are joined
     /// before the coherent snapshot; the source is durably paused before return.
-    pub async fn prepare_node_replacement(&mut self) -> Result<String, JsValue> {
+    pub async fn prepare_node_replacement(
+        &mut self,
+        passphrase: String,
+    ) -> Result<String, JsValue> {
+        miocube_core::encrypted_envelope::validate_passphrase(&passphrase).map_err(error)?;
         self.refresh_service_snapshot().await?;
         self.require_device_ready()?;
         self.saved.admissions_open()?;
@@ -209,7 +238,7 @@ impl BrowserNetwork {
                 ),
                 settings,
             };
-            let text = self.saved.node_backup(&source)?.encode().map_err(error)?;
+            let text = self.saved.node_backup(&source)?.export_encrypted(&passphrase).map_err(error)?;
             let mut next = self.saved.clone();
             next.replacement_source = Some(source);
             self.commit(next).await?;
@@ -220,7 +249,8 @@ impl BrowserNetwork {
         result
     }
 
-    pub async fn retry_node_replacement_backup() -> Result<String, JsValue> {
+    pub async fn retry_node_replacement_backup(passphrase: String) -> Result<String, JsValue> {
+        miocube_core::encrypted_envelope::validate_passphrase(&passphrase).map_err(error)?;
         let lease = Lease(acquire_node().await?.as_f64().ok_or_else(rejected)? as u32);
         let result = async {
             let raw = read_node(lease.0).await?.as_string().ok_or_else(rejected)?;
@@ -230,7 +260,7 @@ impl BrowserNetwork {
                 .replacement_source
                 .as_ref()
                 .ok_or_else(|| error("source is not paused for replacement"))?;
-            saved.node_backup(source)?.encode().map_err(error)
+            saved.node_backup(source)?.export_encrypted(&passphrase).map_err(error)
         }
         .await;
         let released = release_node_and_wait(lease.0).await;
@@ -242,8 +272,10 @@ impl BrowserNetwork {
     pub async fn restore_node_replacement(
         configuration: String,
         backup: String,
+        passphrase: String,
     ) -> Result<BrowserNetwork, JsValue> {
-        let backup = NodeBackup::decode(&backup).map_err(error)?;
+        miocube_core::encrypted_envelope::validate_passphrase(&passphrase).map_err(error)?;
+        let backup = NodeBackup::import_encrypted(&backup, &passphrase).map_err(error)?;
         Self::start_onboarding(configuration, None, Startup::Restore(backup)).await
     }
 
@@ -325,22 +357,37 @@ impl BrowserNetwork {
     pub async fn finalize_node_replacement(receipt: String) -> Result<String, JsValue> {
         let receipt: ReplacementReceipt = serde_json::from_str(&receipt).map_err(error)?;
         let lease = Lease(acquire_node().await?.as_f64().ok_or_else(rejected)? as u32);
-        let result=async {
-            let raw=read_node(lease.0).await?.as_string().ok_or_else(rejected)?;
-            let value:serde_json::Value=serde_json::from_str(&raw).map_err(error)?;
-            if value["miopunch_replacement_retired"]==true {
-                let prior:ReplacementReceipt=serde_json::from_value(value["receipt"].clone()).map_err(error)?;
-                if serde_json::to_vec(&prior).map_err(error)?!=serde_json::to_vec(&receipt).map_err(error)? {return Err(rejected());}
+        let result = async {
+            let raw = read_node(lease.0).await?;
+            let snapshot = raw.as_string().ok_or_else(rejected)?;
+            let value: serde_json::Value = serde_json::from_str(&snapshot).map_err(error)?;
+            if value["miopunch_replacement_retired"] == true {
+                let prior: ReplacementReceipt =
+                    serde_json::from_value(value["receipt"].clone()).map_err(error)?;
+                if serde_json::to_vec(&prior).map_err(error)?
+                    != serde_json::to_vec(&receipt).map_err(error)?
+                {
+                    return Err(rejected());
+                }
                 receipt.verify(&receipt.package).map_err(error)?;
                 return Ok(serde_json::json!({"source_retired":true,"already_finalized":true,"network_departure_published":false}).to_string());
             }
-            let saved:SavedNode=serde_json::from_str(&raw).map_err(error)?;saved.verify()?;
-            let source=saved.replacement_source.as_ref().ok_or_else(||error("source is not paused for replacement"))?;
+            let saved: SavedNode = serde_json::from_str(&snapshot).map_err(error)?;
+            saved.verify()?;
+            let source = saved
+                .replacement_source
+                .as_ref()
+                .ok_or_else(|| error("source is not paused for replacement"))?;
             receipt.verify(&source.package).map_err(error)?;
-            let tombstone=serde_json::json!({"miopunch_replacement_retired":true,"receipt":receipt}).to_string();
-            save_node(lease.0,JsValue::from_str(&raw),tombstone).await?;
+            let tombstone = serde_json::json!({
+                "miopunch_replacement_retired": true,
+                "receipt": receipt
+            })
+            .to_string();
+            save_node(lease.0, raw, tombstone).await?;
             Ok(serde_json::json!({"source_retired":true,"already_finalized":false,"network_departure_published":false}).to_string())
-        }.await;
+        }
+        .await;
         let released = release_node_and_wait(lease.0).await;
         drop(lease);
         released?;
@@ -359,8 +406,9 @@ impl BrowserNetwork {
         let id: Hash = package.parse().map_err(error)?;
         let lease = Lease(acquire_node().await?.as_f64().ok_or_else(rejected)? as u32);
         let result = async {
-            let raw = read_node(lease.0).await?.as_string().ok_or_else(rejected)?;
-            let mut saved: SavedNode = serde_json::from_str(&raw).map_err(error)?;
+            let raw = read_node(lease.0).await?;
+            let snapshot = raw.as_string().ok_or_else(rejected)?;
+            let mut saved: SavedNode = serde_json::from_str(&snapshot).map_err(error)?;
             saved.verify()?;
             if saved
                 .replacement_source
@@ -370,12 +418,7 @@ impl BrowserNetwork {
                 return Err(rejected());
             }
             saved.replacement_source = None;
-            save_node(
-                lease.0,
-                JsValue::from_str(&raw),
-                serde_json::to_string(&saved).map_err(error)?,
-            )
-            .await?;
+            save_node(lease.0, raw, serde_json::to_string(&saved).map_err(error)?).await?;
             Ok(())
         }
         .await;

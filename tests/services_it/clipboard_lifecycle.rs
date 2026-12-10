@@ -16,7 +16,10 @@ async fn unsupported_clipboard_rejects_enable_and_stays_disabled() {
     .await
     .unwrap();
     let card = state.path().join("card");
-    client.export_recovery_card_to(&card, None).await.unwrap();
+    client
+        .export_recovery_card_to(&card, Some("test-passphrase"))
+        .await
+        .unwrap();
     client.acknowledge_recovery_saved().await.unwrap();
 
     let failure = client.enable_clipboard().await.unwrap_err();

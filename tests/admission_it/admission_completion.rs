@@ -107,7 +107,12 @@ async fn second_administrator(
     );
     let mut session = original.begin_management_session();
     original
-        .elevate_genesis(&mut session, credential, Duration::from_secs(60))
+        .confirm_genesis_action(
+            &mut session,
+            credential,
+            ManagementAction::AppointAdministrator(alternate.status().node_id),
+            Duration::from_secs(60),
+        )
         .unwrap();
     original
         .manage(

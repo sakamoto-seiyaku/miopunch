@@ -268,15 +268,22 @@ async fn administrator_regrant_never_revives_codes_from_the_previous_authority_o
         .unwrap();
     assert!(redeem(&mut admin, &mut admitted, &old).await);
     let saved = std::fs::read(path.join("genesis.credential")).unwrap();
-    let credential = GenesisCredential::from_saved(
-        saved[..32].try_into().unwrap(),
-        Hash::from_bytes(saved[32..].try_into().unwrap()),
-    );
+    let credential = || {
+        GenesisCredential::from_saved(
+            saved[..32].try_into().unwrap(),
+            Hash::from_bytes(saved[32..].try_into().unwrap()),
+        )
+    };
+    let me = admin.status().node_id;
     let mut session = admin.begin_management_session();
     admin
-        .elevate_genesis(&mut session, credential, Duration::from_secs(60))
+        .confirm_genesis_action(
+            &mut session,
+            credential(),
+            ManagementAction::DemoteAdministrator(me),
+            Duration::from_secs(60),
+        )
         .unwrap();
-    let me = admin.status().node_id;
     admin
         .manage(&mut session, ManagementAction::DemoteAdministrator(me))
         .await
@@ -288,6 +295,14 @@ async fn administrator_regrant_never_revives_codes_from_the_previous_authority_o
             .members
             .contains(&(admitted.status().node_id, Access::read()))
     );
+    admin
+        .confirm_genesis_action(
+            &mut session,
+            credential(),
+            ManagementAction::AppointAdministrator(me),
+            Duration::from_secs(60),
+        )
+        .unwrap();
     admin
         .manage(&mut session, ManagementAction::AppointAdministrator(me))
         .await
@@ -637,7 +652,12 @@ async fn code_is_only_redeemable_and_revocable_at_its_designated_same_network_ad
     );
     let mut session = admin.begin_management_session();
     admin
-        .elevate_genesis(&mut session, credential, Duration::from_secs(60))
+        .confirm_genesis_action(
+            &mut session,
+            credential,
+            ManagementAction::AppointAdministrator(alternate.status().node_id),
+            Duration::from_secs(60),
+        )
         .unwrap();
     admin
         .manage(
@@ -727,22 +747,43 @@ async fn late_signed_loss_and_regrant_history_invalidates_the_old_code_origin() 
         .unwrap();
     assert!(redeem(&mut root, &mut manager, &seed).await);
     let bytes = std::fs::read(path.join("genesis.credential")).unwrap();
-    let credential = GenesisCredential::from_saved(
-        bytes[..32].try_into().unwrap(),
-        Hash::from_bytes(bytes[32..].try_into().unwrap()),
-    );
+    let credential = || {
+        GenesisCredential::from_saved(
+            bytes[..32].try_into().unwrap(),
+            Hash::from_bytes(bytes[32..].try_into().unwrap()),
+        )
+    };
     let mut session = root.begin_management_session();
-    root.elevate_genesis(&mut session, credential, Duration::from_secs(60))
-        .unwrap();
     let id = manager.status().node_id;
+    root.confirm_genesis_action(
+        &mut session,
+        credential(),
+        ManagementAction::AppointAdministrator(id),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     root.manage(&mut session, ManagementAction::AppointAdministrator(id))
         .await
         .unwrap();
     replicate(&root, &mut manager).await;
     let old = manager.issue_precode(expiry(), Some(1)).await.unwrap();
+    root.confirm_genesis_action(
+        &mut session,
+        credential(),
+        ManagementAction::DemoteAdministrator(id),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     root.manage(&mut session, ManagementAction::DemoteAdministrator(id))
         .await
         .unwrap();
+    root.confirm_genesis_action(
+        &mut session,
+        credential(),
+        ManagementAction::AppointAdministrator(id),
+        Duration::from_secs(60),
+    )
+    .unwrap();
     root.manage(&mut session, ManagementAction::AppointAdministrator(id))
         .await
         .unwrap();

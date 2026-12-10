@@ -1,0 +1,563 @@
+//! Bounded native diagnostics shared by CLI and UI.
+//!
+//! A local address is not proof of Internet access. UDP and NAT properties
+//! require observations on the relevant UDP socket. Probes must be async and
+//! cancellation-safe; gateway probing is opt-in.
+use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use futures_util::{stream::FuturesUnordered, StreamExt};
+use serde::{Deserialize, Serialize};
+
+pub type ProbeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ObservedEndpoint {
+    pub address: SocketAddr,
+    pub mapping_varies_by_dest_ip: Option<bool>,
+}
+
+/// None means not measured, not unavailable.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortMappingSummary {
+    pub upnp: Option<bool>,
+    pub nat_pmp: Option<bool>,
+    pub pcp: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayLatencyEntry {
+    /// Public host name; caller-provided arbitrary labels are not retained.
+    pub name: String,
+    /// Scheme, host and port only.
+    pub url: String,
+    pub rtt_ms: Option<u64>,
+    pub reachable: bool,
+    pub preferred: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NetcheckSummaryCode {
+    DirectReady,
+    SymmetricNatRelayFallback,
+    RelayOnly,
+    UdpRestricted,
+    Offline,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetcheckReport {
+    pub captured_at_unix_ms: u64,
+    /// True only when a UDP observation succeeded, not when a socket bound.
+    pub udp_available: bool,
+    pub local_ipv4: Option<bool>,
+    pub local_ipv6: Option<bool>,
+    pub ipv4: Option<ObservedEndpoint>,
+    pub ipv6: Option<ObservedEndpoint>,
+    pub mapping_varies_by_dest_ip: Option<bool>,
+    pub hairpinning: Option<bool>,
+    pub port_mapping: PortMappingSummary,
+    pub preferred_relay: Option<String>,
+    pub relays: Vec<RelayLatencyEntry>,
+    pub captive_portal_suspected: Option<bool>,
+    pub summary_zh: String,
+    pub summary_code: NetcheckSummaryCode,
+    pub diagnostics_redacted: bool,
+}
+
+fn summary(code: NetcheckSummaryCode) -> &'static str {
+    match code {
+        NetcheckSummaryCode::DirectReady => "UDP 观测成功，可尝试直连；实际连接仍需验证。",
+        NetcheckSummaryCode::SymmetricNatRelayFallback => "UDP 映射随目标变化，可使用中继回退。",
+        NetcheckSummaryCode::RelayOnly => "未观测到 UDP，中继可达。",
+        NetcheckSummaryCode::UdpRestricted => "UDP 映射随目标变化，未发现可达中继。",
+        NetcheckSummaryCode::Offline => "未观测到 UDP 或可达中继；无法判断是否离线。",
+    }
+}
+
+impl NetcheckReport {
+    // Rebuild free-form fields even for reports modified or deserialized by callers.
+    fn sanitized(&self) -> Self {
+        let mut report = self.clone();
+        for (index, relay) in report.relays.iter_mut().enumerate() {
+            let origin = public_origin(&relay.url);
+            relay.url = origin.as_ref().map(|(url, _)| url.to_string()).unwrap_or_default();
+            relay.name = origin.map(|(_, host)| host).unwrap_or_else(|| format!("Relay {}", index + 1));
+        }
+        report.preferred_relay = report.relays.iter().find(|r| r.preferred && r.reachable).map(|r| r.name.clone());
+        report.summary_zh = summary(report.summary_code).into();
+        report.diagnostics_redacted = true;
+        report
+    }
+
+    pub fn to_sanitized_json(&self) -> String {
+        serde_json::to_string_pretty(&self.sanitized()).unwrap_or_else(|_| "{}".into())
+    }
+
+    pub fn format_human(&self) -> String {
+        let report = self.sanitized();
+        let option = |value: Option<bool>| match value { Some(true) => "是", Some(false) => "否", None => "未知" };
+        let endpoint = |value: &Option<ObservedEndpoint>| value.as_ref().map(|v| v.address.to_string()).unwrap_or_else(|| "未知".into());
+        let mut out = format!("网络体检\n  本地 IPv4:       {}\n  本地 IPv6:       {}\n  UDP 观测:        {}\n  公网 IPv4:       {}\n  公网 IPv6:       {}\n  映射随目标变化:  {}\n  NAT 回环:        {}\n  UPnP / NAT-PMP / PCP: {} / {} / {}\n  强制门户疑似:    {}\n  结论:            {}\n", option(report.local_ipv4), option(report.local_ipv6), if report.udp_available { "成功" } else { "未成功" }, endpoint(&report.ipv4), endpoint(&report.ipv6), option(report.mapping_varies_by_dest_ip), option(report.hairpinning), option(report.port_mapping.upnp), option(report.port_mapping.nat_pmp), option(report.port_mapping.pcp), option(report.captive_portal_suspected), report.summary_zh);
+        for relay in &report.relays {
+            let latency = relay.rtt_ms.map(|v| format!("{v} ms")).unwrap_or_else(|| "不可达或超时".into());
+            out.push_str(&format!("  Relay {}: {} ({}){}\n", relay.name, latency, relay.url, if relay.preferred { " [首选]" } else { "" }));
+        }
+        out
+    }
+}
+
+/// A UDP observation, not TCP STUN. A destination-dependent mapping result
+/// requires comparable observations on the same socket to distinct target IPs.
+#[derive(Debug, Clone, Default)]
+pub struct NatObservation {
+    pub ipv4: Option<ObservedEndpoint>,
+    pub ipv6: Option<ObservedEndpoint>,
+    pub mapping_varies_by_dest_ip: Option<bool>,
+    pub hairpinning: Option<bool>,
+    pub captive_portal_suspected: Option<bool>,
+}
+
+/// Convert existing UDP mapping samples from one socket and observation round.
+pub fn mapping_varies_by_dest_ip(samples: &[crate::nat_mapping::MappingSample]) -> Option<bool> {
+    let mut compared = false;
+    for (i, a) in samples.iter().enumerate() {
+        for b in &samples[i + 1..] {
+            if a.destination.ip() != b.destination.ip() && a.mapped.is_ipv4() == b.mapped.is_ipv4() {
+                compared = true;
+                if a.mapped != b.mapped { return Some(true); }
+            }
+        }
+    }
+    compared.then_some(false)
+}
+
+/// Default gateway results are unknown: repository policy defaults to disabled
+/// and the native mapping integration currently validates NAT-PMP only.
+pub trait NetcheckProbe: Send + Sync {
+    fn observe_nat(&self) -> ProbeFuture<'_, NatObservation> { Box::pin(async { NatObservation::default() }) }
+    fn probe_port_mapping(&self) -> ProbeFuture<'_, PortMappingSummary> { Box::pin(async { PortMappingSummary::default() }) }
+    fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, Option<Duration>>;
+}
+
+#[derive(Default)]
+pub struct NetworkProbe;
+
+const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+enum RelayProtocols {
+    HttpOnly,
+    IncludeTcp,
+}
+
+impl NetcheckProbe for NetworkProbe {
+    fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, Option<Duration>> {
+        network_relay_probe(url, RelayProtocols::HttpOnly)
+    }
+}
+
+// Keep the CLI's explicit tcp:// reachability diagnostic separate from the
+// public HTTP(S) relay boundary.
+struct ConfiguredNetworkProbe;
+
+impl NetcheckProbe for ConfiguredNetworkProbe {
+    fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, Option<Duration>> {
+        network_relay_probe(url, RelayProtocols::IncludeTcp)
+    }
+}
+
+fn network_relay_probe(url: &str, protocols: RelayProtocols) -> ProbeFuture<'_, Option<Duration>> {
+    Box::pin(probe_relay_with(
+        url,
+        protocols,
+        RELAY_PROBE_TIMEOUT,
+        connect_tcp_origin,
+        || rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+    ))
+}
+
+async fn probe_relay_with<F>(
+    input: &str,
+    protocols: RelayProtocols,
+    timeout: Duration,
+    connect_tcp: impl FnOnce(url::Url) -> F,
+    http_roots: impl FnOnce() -> rustls::RootCertStore,
+) -> Option<Duration>
+where
+    F: Future<Output = Option<()>>,
+{
+    tokio::time::timeout(timeout, async {
+        let (origin, _) = public_origin(input)?;
+        if origin.scheme() == "tcp" {
+            if matches!(protocols, RelayProtocols::HttpOnly) {
+                return None;
+            }
+            let start = Instant::now();
+            connect_tcp(origin).await?;
+            return Some(start.elapsed());
+        }
+
+        // HTTP reachability only, not a MioCube handshake. Keep TLS 1.2 support.
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_root_certificates(http_roots())
+        .with_no_client_auth();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .tls_sslkeylogfile(false)
+            .tls_backend_preconfigured(tls)
+            .build()
+            .ok()?;
+        // Any HTTP status establishes reachability, regardless of its body.
+        let start = Instant::now();
+        client.get(origin).send().await.ok()?;
+        Some(start.elapsed())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn connect_tcp_origin(origin: url::Url) -> Option<()> {
+    let port = origin.port()?;
+    // URL host strings include brackets for IPv6, unlike a TCP socket address.
+    match origin.host()? {
+        url::Host::Ipv4(ip) => tokio::net::TcpStream::connect((ip, port)).await,
+        url::Host::Ipv6(ip) => tokio::net::TcpStream::connect((ip, port)).await,
+        url::Host::Domain(host) => tokio::net::TcpStream::connect((host, port)).await,
+    }
+    .ok()?;
+    Some(())
+}
+
+pub struct NetcheckConfig {
+    /// Overall deadline, capped at five minutes.
+    pub timeout: Duration,
+    /// Only public origins are retained or sent, never userinfo/path/query.
+    pub relay_urls: Vec<String>,
+    pub probe: Arc<dyn NetcheckProbe>,
+}
+
+impl Default for NetcheckConfig {
+    fn default() -> Self {
+        Self {
+            timeout: RELAY_PROBE_TIMEOUT,
+            relay_urls: Vec::new(),
+            probe: Arc::new(ConfiguredNetworkProbe),
+        }
+    }
+}
+
+fn public_origin(input: &str) -> Option<(url::Url, String)> {
+    let mut url = url::Url::parse(input).ok()?;
+    match url.scheme() {
+        "http" | "https" => {}
+        // The existing connect-only diagnostic takes an explicit TCP port.
+        "tcp" if url.port().is_some() => {}
+        _ => return None,
+    }
+    let host = url.host_str()?.to_owned();
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_path("");
+    url.set_query(None);
+    url.set_fragment(None);
+    Some((url, host))
+}
+
+enum Event {
+    Local(bool, bool),
+    LocalUnavailable,
+    Nat(NatObservation),
+    Mapping(PortMappingSummary),
+    Relay(usize, Option<Duration>),
+}
+
+pub async fn run_netcheck(config: NetcheckConfig) -> NetcheckReport {
+    let captured_at_unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
+    let deadline = tokio::time::Instant::now() + config.timeout.min(Duration::from_secs(300));
+    let mut relays: Vec<_> = config.relay_urls.iter().map(|raw| {
+        let (url, name) = public_origin(raw)
+            .map(|(url, host)| (url.to_string(), host))
+            .unwrap_or_default();
+        RelayLatencyEntry { name, url, rtt_ms: None, reachable: false, preferred: false }
+    }).collect();
+    let mut jobs: FuturesUnordered<ProbeFuture<'_, Event>> = FuturesUnordered::new();
+    jobs.push(Box::pin(async {
+        let found = tokio::task::spawn_blocking(|| netwatch::ip::LocalAddresses::new().regular).await;
+        match found {
+            Ok(addrs) => Event::Local(addrs.iter().any(|ip| ip.is_ipv4()), addrs.iter().any(|ip| ip.is_ipv6())),
+            Err(_) => Event::LocalUnavailable,
+        }
+    }));
+    jobs.push(Box::pin(async { Event::Nat(config.probe.observe_nat().await) }));
+    jobs.push(Box::pin(async { Event::Mapping(config.probe.probe_port_mapping().await) }));
+    for (index, relay) in relays.iter().enumerate() {
+        if !relay.url.is_empty() {
+            let probe = &config.probe;
+            let url = relay.url.clone();
+            jobs.push(Box::pin(async move { Event::Relay(index, probe.probe_relay(&url).await) }));
+        }
+    }
+    let mut nat = NatObservation::default();
+    let mut mapping = PortMappingSummary::default();
+    let mut local = (None, None);
+    loop {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => break,
+            event = jobs.next() => match event {
+                Some(Event::Local(v4, v6)) => local = (Some(v4), Some(v6)),
+                Some(Event::LocalUnavailable) => {},
+                Some(Event::Nat(value)) => nat = value,
+                Some(Event::Mapping(value)) => mapping = value,
+                Some(Event::Relay(index, result)) => if let Some(duration) = result {
+                    relays[index].reachable = true;
+                    relays[index].rtt_ms = Some(duration.as_millis().min(u64::MAX as u128) as u64);
+                },
+                None => break,
+            }
+        }
+    }
+    drop(jobs);
+    relays.sort_by_key(|r| (!r.reachable, r.rtt_ms));
+    if let Some(first) = relays.first_mut().filter(|r| r.reachable) { first.preferred = true; }
+    let preferred_relay = relays.iter().find(|r| r.preferred).map(|r| r.name.clone());
+    let udp_available = nat.ipv4.is_some() || nat.ipv6.is_some();
+    let code = match (udp_available, nat.mapping_varies_by_dest_ip, preferred_relay.is_some()) {
+        (true, Some(true), true) => NetcheckSummaryCode::SymmetricNatRelayFallback,
+        (true, Some(true), false) => NetcheckSummaryCode::UdpRestricted,
+        (true, _, _) => NetcheckSummaryCode::DirectReady,
+        (false, _, true) => NetcheckSummaryCode::RelayOnly,
+        (false, _, false) => NetcheckSummaryCode::Offline,
+    };
+    NetcheckReport { captured_at_unix_ms, udp_available, local_ipv4: local.0, local_ipv6: local.1,
+        ipv4: nat.ipv4, ipv6: nat.ipv6, mapping_varies_by_dest_ip: nat.mapping_varies_by_dest_ip,
+        hairpinning: nat.hairpinning, port_mapping: mapping, preferred_relay, relays,
+        captive_portal_suspected: nat.captive_portal_suspected, summary_zh: summary(code).into(),
+        summary_code: code, diagnostics_redacted: true }.sanitized()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+
+    struct MockProbe {
+        nat: NatObservation,
+        hang: bool,
+    }
+
+    impl NetcheckProbe for MockProbe {
+        fn observe_nat(&self) -> ProbeFuture<'_, NatObservation> {
+            Box::pin(async { self.nat.clone() })
+        }
+        fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, Option<Duration>> {
+            Box::pin(async move {
+                if self.hang && url.contains("slow.example") {
+                    return std::future::pending().await;
+                }
+                if url.contains("fast.example") { Some(Duration::from_millis(12)) }
+                else if url.contains("middle.example") { Some(Duration::from_millis(35)) }
+                else { None }
+            })
+        }
+    }
+
+    fn config(nat: NatObservation, hang: bool) -> NetcheckConfig {
+        NetcheckConfig {
+            timeout: Duration::from_millis(50),
+            relay_urls: vec!["https://slow.example".into(), "https://middle.example".into(), "https://fast.example".into()],
+            probe: Arc::new(MockProbe { nat, hang }),
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_sorting_and_partial_timeout() {
+        let report = run_netcheck(config(NatObservation::default(), true)).await;
+        assert_eq!(report.summary_code, NetcheckSummaryCode::RelayOnly);
+        assert_eq!(report.relays.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), vec!["fast.example", "middle.example", "slow.example"]);
+        assert_eq!(report.preferred_relay.as_deref(), Some("fast.example"));
+        assert!(report.relays[0].preferred);
+        assert_eq!(report.relays[0].rtt_ms, Some(12));
+        assert!(!report.relays[2].reachable);
+        assert_eq!(report.relays[2].rtt_ms, None);
+    }
+
+    #[tokio::test]
+    async fn symmetric_nat_uses_relay_fallback() {
+        let nat = NatObservation {
+            ipv4: Some(ObservedEndpoint { address: "203.0.113.1:1234".parse().unwrap(), mapping_varies_by_dest_ip: Some(true) }),
+            mapping_varies_by_dest_ip: Some(true),
+            ..Default::default()
+        };
+        let report = run_netcheck(config(nat, false)).await;
+        assert_eq!(report.summary_code, NetcheckSummaryCode::SymmetricNatRelayFallback);
+        assert!(report.udp_available);
+    }
+
+    #[test]
+    fn mapping_samples_require_distinct_destination_ips() {
+        let now = Instant::now();
+        let sample = |destination: &str, mapped: &str| crate::nat_mapping::MappingSample {
+            observer: "observer".into(), destination: destination.parse().unwrap(),
+            mapped: mapped.parse().unwrap(), observed_at: now,
+        };
+        let a = sample("192.0.2.1:1", "203.0.113.1:10");
+        let same_ip = sample("192.0.2.1:2", "203.0.113.1:11");
+        let other_ip = sample("192.0.2.2:1", "203.0.113.1:11");
+        assert_eq!(mapping_varies_by_dest_ip(&[a.clone(), same_ip]), None);
+        assert_eq!(mapping_varies_by_dest_ip(&[a, other_ip]), Some(true));
+    }
+
+    #[tokio::test]
+    async fn json_and_human_output_strip_credentials_and_roundtrip() {
+        let mut cfg = config(NatObservation::default(), false);
+        cfg.relay_urls = vec!["https://user:password@fast.example/private-token?token=secret#precode".into()];
+        let mut report = run_netcheck(cfg).await;
+        report.summary_zh = "private-key".into();
+        report.relays[0].name = "secret-label".into();
+        report.relays[0].url = "https://user:password@fast.example/private-token?token=secret#precode".into();
+        let json = report.to_sanitized_json();
+        let human = report.format_human();
+        for secret in ["user", "password", "private-token", "secret", "precode", "private-key"] {
+            assert!(!json.contains(secret));
+            assert!(!human.contains(secret));
+        }
+        let decoded: NetcheckReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.to_sanitized_json(), json);
+        assert_eq!(decoded.relays[0].url, "https://fast.example/");
+        assert!(human.contains("fast.example"));
+        assert!(human.contains("12 ms"));
+        assert!(decoded.diagnostics_redacted);
+    }
+
+    #[tokio::test]
+    async fn overall_timeout_returns_when_probes_do_not_finish() {
+        let mut cfg = config(NatObservation::default(), true);
+        cfg.relay_urls = vec!["https://slow.example".into()];
+        cfg.timeout = Duration::from_millis(20);
+        let report = tokio::time::timeout(Duration::from_secs(1), run_netcheck(cfg)).await.unwrap();
+        assert_eq!(report.summary_code, NetcheckSummaryCode::Offline);
+        assert!(!report.relays[0].reachable);
+    }
+
+    async fn assert_origin_request(stream: impl AsyncRead + AsyncWrite + Unpin) {
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "GET / HTTP/1.1\r\n");
+        loop {
+            line.clear();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+        }
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        stream.get_mut().shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_probe_sends_only_the_http_origin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://user:secret@{}/secret?token=1#private", listener.local_addr().unwrap());
+        let serve = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            assert_origin_request(socket).await;
+        };
+        let (served, latency) = tokio::join!(
+            tokio::time::timeout(RELAY_PROBE_TIMEOUT, serve),
+            NetworkProbe.probe_relay(&url),
+        );
+        served.unwrap();
+        assert!(latency.is_some());
+        for invalid in [
+            format!("tcp://{}", listener.local_addr().unwrap()),
+            "ftp://127.0.0.1/secret".into(),
+            "https://".into(),
+        ] {
+            assert!(NetworkProbe.probe_relay(&invalid).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn https_probe_sends_no_credentials_or_private_request_target() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://user:secret@{}/secret?token=1#private", listener.local_addr().unwrap());
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        let serve = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            assert_origin_request(tls.accept(socket).await.unwrap()).await;
+        };
+        // Exercise the same probe path with only the test listener's root trusted.
+        let (served, latency) = tokio::join!(
+            tokio::time::timeout(RELAY_PROBE_TIMEOUT, serve),
+            probe_relay_with(
+                &url,
+                RelayProtocols::HttpOnly,
+                RELAY_PROBE_TIMEOUT,
+                connect_tcp_origin,
+                || roots,
+            ),
+        );
+        served.unwrap();
+        assert!(latency.is_some());
+    }
+
+    #[tokio::test]
+    async fn stalled_tcp_connect_is_cancelled_at_the_probe_deadline() {
+        let connect_started = std::cell::Cell::new(false);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            probe_relay_with(
+                "tcp://user:secret@127.0.0.1:2345/secret?token=1#private",
+                RelayProtocols::IncludeTcp,
+                Duration::from_millis(20),
+                |origin| {
+                    connect_started.set(true);
+                    assert_eq!(origin.as_str(), "tcp://127.0.0.1:2345");
+                    std::future::pending::<Option<()>>()
+                },
+                || panic!("TCP probes do not use TLS roots"),
+            ),
+        )
+        .await
+        .expect("the probe must finish without the outer timeout");
+        assert!(connect_started.get());
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn real_tcp_probe_uses_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("tcp://{}", listener.local_addr().unwrap());
+        let cfg = NetcheckConfig { timeout: Duration::from_secs(1), relay_urls: vec![url], ..Default::default() };
+        let report = run_netcheck(cfg).await;
+        assert!(report.relays[0].reachable);
+        assert!(report.relays[0].rtt_ms.is_some());
+        assert!(report.relays[0].preferred);
+    }
+}

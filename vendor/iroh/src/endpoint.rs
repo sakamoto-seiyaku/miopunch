@@ -178,6 +178,7 @@ pub struct Builder {
     portmapper_config: PortmapperConfig,
     net_report_config: NetReportConfig,
     crypto_provider: Option<Arc<rustls::crypto::CryptoProvider>>,
+    require_256bit_traffic_cipher: bool,
     configured_addrs: BTreeSet<SocketAddr>,
 }
 
@@ -248,6 +249,7 @@ impl Builder {
             portmapper_config: Default::default(),
             net_report_config: Default::default(),
             crypto_provider: None,
+            require_256bit_traffic_cipher: false,
             configured_addrs: Default::default(),
         }
     }
@@ -270,11 +272,12 @@ impl Builder {
             RustlsTokenKey::new(&mut rand::rng(), &crypto_provider)
                 .ok_or_else(|| e!(BindError::InvalidCryptoProvider))?,
         );
-        let tls_config = tls::TlsConfig::new(
+        let mut tls_config = tls::TlsConfig::new(
             secret_key.clone(),
             self.max_tls_tickets,
             crypto_provider.clone(),
         );
+        tls_config.enforce_256bit_traffic = self.require_256bit_traffic_cipher;
         let static_config = StaticConfig {
             #[cfg(feature = "miopunch-test-hooks")]
             suppress_member_direct_announcements: self.miocube.suppress_member_direct_announcements,
@@ -293,8 +296,23 @@ impl Builder {
         let metrics = EndpointMetrics::default();
 
         let ca_tls_config = self.ca_tls_config.unwrap_or_default();
+        // CA-authenticated TLS connections must not inherit QUIC's Initial suite.
+        let mut ca_crypto_provider = crypto_provider.clone();
+        if self.require_256bit_traffic_cipher {
+            let suites = &mut Arc::make_mut(&mut ca_crypto_provider).cipher_suites;
+            suites.retain(|suite| {
+                matches!(
+                    suite.suite(),
+                    rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+                        | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                )
+            });
+            if suites.is_empty() {
+                return Err(e!(BindError::InvalidCryptoProvider));
+            }
+        }
         let tls_config = ca_tls_config
-            .client_config(crypto_provider.clone())
+            .client_config(ca_crypto_provider)
             .map_err(|err| e!(BindError::InvalidCaRootConfig, err))?;
         #[cfg(not(wasm_browser))]
         let qad_tls_config = miocube_ext::qad_tls_config(&ca_tls_config, &crypto_provider)?;
@@ -840,6 +858,16 @@ impl Builder {
     /// If none of these features are set, then calling this function in the builder is mandatory.
     pub fn crypto_provider(mut self, crypto_provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
         self.crypto_provider = Some(crypto_provider);
+        self
+    }
+
+    /// Require AES-256-GCM or ChaCha20-Poly1305 for this endpoint's TLS 1.3 traffic.
+    ///
+    /// This is disabled by default. When enabled, QUIC rejects any other negotiated
+    /// suite, and the endpoint's non-QUIC TLS configuration contains only those suites.
+    /// The configured provider must still include AES-128-GCM for QUIC Initial packets.
+    pub fn require_256bit_traffic_cipher(mut self, enforce: bool) -> Self {
+        self.require_256bit_traffic_cipher = enforce;
         self
     }
 
