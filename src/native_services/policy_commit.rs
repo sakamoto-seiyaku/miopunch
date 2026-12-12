@@ -1,7 +1,7 @@
 //! The only replacement of services.records. Management has its own commit
 //! boundary; a staged service edit must revalidate that view before publication.
 use super::{
-    ClientError, NativeFiles, NativeNetwork, NativeServices, PolicyCommits, ServiceAccess,
+    ClientError, NativeFiles, NativeNetwork, NativeServices, PolicyCommits, Service, ServiceAccess,
     ServiceAction,
 };
 use crate::{native_files::PrivateReplacement, virtual_network::LocalSettings};
@@ -153,9 +153,12 @@ impl PolicyCommit {
         access: Option<ServiceAccess>,
     ) -> Result<Self, ClientError> {
         services.require_verified_policy()?;
-        let records = match &access {
-            Some(access) => access.ledger.records().to_vec(),
-            None => services.image.records.clone(),
+        // The signed candidate already owns its originals. Copy them on
+        // the staging worker, not while holding the live projection.
+        let records = if access.is_some() {
+            Vec::new()
+        } else {
+            services.image.records.clone()
         };
         Ok(Self {
             path: services.path.clone(),
@@ -169,40 +172,30 @@ impl PolicyCommit {
         })
     }
 
-    pub(super) fn save(
+    pub(super) fn save_locked(
         services: &mut NativeServices,
         node: &NativeNetwork,
         files: &Arc<NativeFiles>,
-        access: Option<ServiceAccess>,
-        local: Option<LocalPolicyEdit<'_>>,
+        access: ServiceAccess,
     ) -> Result<(), ClientError> {
-        if access.is_none() && local.is_none() {
-            return Ok(());
-        }
-        let mut commit = Self::prepare(services, access)?;
-        let apply = local.map(|edit| {
-            match edit.change {
-                LocalChange::DesktopInput(enabled) => {
-                    commit.image.local.desktop_input = Some(enabled);
-                }
-                LocalChange::VirtualNetwork(settings) => {
-                    commit.image.local.virtual_network = Some(settings);
-                }
-            }
-            edit.apply
-        });
-        let staged = commit.stage()?;
-        #[cfg(feature = "miocube-test-hooks")]
-        if apply.is_some() && std::mem::take(&mut services.fail_next_local_replace) {
-            return Err(io::Error::other("policy replacement interrupted").into());
-        }
-        staged.publish(services, node, files, apply, || ())
+        let staged = Self::prepare(services, Some(access))?.stage()?;
+        staged.publish(services, node, files, None, || ()).map(drop)
     }
 
-    fn stage(self) -> Result<StagedPolicy, ClientError> {
+    async fn stage_async(self) -> Result<StagedPolicy, ClientError> {
+        let staged = tokio::task::spawn_blocking(move || self.stage()).await??;
+        #[cfg(test)]
+        staged.pause_if_requested().await;
+        Ok(staged)
+    }
+
+    fn stage(mut self) -> Result<StagedPolicy, ClientError> {
         #[cfg(test)]
         if matches!(self.fault, CommitFault::BeforeWrite) {
             return Err(io::Error::other("policy write interrupted").into());
+        }
+        if let Some(access) = &self.access {
+            self.image.records = access.ledger.records().to_vec();
         }
         let file = PrivateReplacement::stage(&self.path, &self.image.encode()?)?;
         Ok(StagedPolicy { commit: self, file })
@@ -228,8 +221,16 @@ impl StagedPolicy {
         files: &Arc<NativeFiles>,
         install_local: Option<Box<dyn FnOnce() + '_>>,
         after_access: impl FnOnce() -> R,
-    ) -> Result<R, ClientError> {
+    ) -> Result<(R, DirectorySync), ClientError> {
+        services.require_verified_policy()?;
+        #[cfg(feature = "miocube-test-hooks")]
+        if install_local.is_some() && std::mem::take(&mut services.fail_next_local_replace) {
+            return Err(io::Error::other("policy replacement interrupted").into());
+        }
         let Self { commit, file } = self;
+        if services.path != commit.path {
+            return Err("policy location changed during preparation".into());
+        }
         let replaced = file.replace();
         #[cfg(test)]
         let replaced = replaced.and_then(|()| match &commit.fault {
@@ -274,19 +275,246 @@ impl StagedPolicy {
             PolicyCommits::publish_access(services, node, files, access);
         }
         let result = after_access();
-        // Rename already committed the entire image. A directory flush error
-        // affects power-loss durability, not which revision is live. Returning
-        // an abort here would let callers undo a committed host transition.
-        let synced = crate::native_files::sync_directory(&node.directory);
+        Ok((
+            result,
+            DirectorySync {
+                path: node.directory.clone(),
+                #[cfg(test)]
+                fail: matches!(commit.fault, CommitFault::DirectorySync),
+            },
+        ))
+    }
+}
+
+// Rename already decided the revision. Flush after releasing both guards,
+// including on an early return; a durability warning cannot undo publication.
+struct DirectorySync {
+    path: PathBuf,
+    #[cfg(test)]
+    fail: bool,
+}
+
+impl Drop for DirectorySync {
+    fn drop(&mut self) {
+        let synced = crate::native_files::sync_directory(&self.path);
         #[cfg(test)]
-        let synced = match commit.fault {
-            CommitFault::DirectorySync => Err(io::Error::other("directory sync failed")),
-            _ => synced,
+        let synced = if self.fail {
+            Err(io::Error::other("directory sync failed"))
+        } else {
+            synced
         };
         if let Err(error) = synced {
             tracing::warn!(%error, "policy committed; directory sync failed");
         }
-        Ok(result)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FileDeclaration {
+    Enable(u64),
+    Disable,
+    Closed,
+    External,
+    RefreshStale,
+}
+
+/// A short view inside a writer reservation. Consume the view before waiting
+/// for I/O; no borrowed ledger or host guard can cross that boundary.
+pub(super) struct PolicyWrite<'a> {
+    pub(super) policy: &'a PolicyCommits,
+    pub(super) node: tokio::sync::MutexGuard<'a, NativeNetwork>,
+    pub(super) services: tokio::sync::MutexGuard<'a, NativeServices>,
+    // Fields drop in declaration order, after node and services.
+    sync: Option<DirectorySync>,
+}
+
+impl<'a> PolicyWrite<'a> {
+    pub(super) async fn lock(policy: &'a PolicyCommits) -> Self {
+        Self {
+            policy,
+            node: policy.node.lock().await,
+            services: policy.services.lock().await,
+            sync: None,
+        }
+    }
+
+    pub(super) fn access(&self) -> Result<Arc<ServiceAccess>, ClientError> {
+        self.services.access_shared(&self.node)
+    }
+
+    pub(super) fn require_current(&self, base: &Arc<ServiceAccess>) -> Result<(), ClientError> {
+        self.services.require_verified_policy()?;
+        if !Arc::ptr_eq(base, &self.access()?) {
+            return Err("membership or policy changed during preparation".into());
+        }
+        Ok(())
+    }
+
+    async fn stage(
+        mut self,
+        next: Option<ServiceAccess>,
+        input: Option<bool>,
+    ) -> Result<(Self, StagedPolicy), ClientError> {
+        let base = self.access()?;
+        let mut commit = PolicyCommit::prepare(&mut self.services, next)?;
+        if let Some(enabled) = input {
+            commit.image.local.desktop_input = Some(enabled);
+        }
+        let policy = self.policy;
+        drop(self);
+        let staged = commit.stage_async().await?;
+        let tx = Self::lock(policy).await;
+        tx.require_current(&base)?;
+        Ok((tx, staged))
+    }
+
+    fn publish(
+        &mut self,
+        staged: StagedPolicy,
+        local: Option<LocalPolicyEdit<'_>>,
+    ) -> Result<(), ClientError> {
+        let ((), sync) = staged.publish(
+            &mut self.services,
+            &self.node,
+            &self.policy.files,
+            local.map(|edit| edit.apply),
+            || (),
+        )?;
+        self.sync = Some(sync);
+        Ok(())
+    }
+
+    pub(super) async fn save(self, next: ServiceAccess) -> Result<Self, ClientError> {
+        self.save_checked(next, |_| Ok(())).await
+    }
+
+    pub(super) async fn save_checked(
+        self,
+        next: ServiceAccess,
+        check: impl FnOnce(&Self) -> Result<(), ClientError>,
+    ) -> Result<Self, ClientError> {
+        let (mut tx, staged) = self.stage(Some(next), None).await?;
+        check(&tx)?;
+        tx.publish(staged, None)?;
+        Ok(tx)
+    }
+
+    pub(super) async fn save_input(
+        self,
+        next: Option<ServiceAccess>,
+        input: &crate::native_desktop_input::NativeDesktopInput,
+        enabled: Option<bool>,
+        capability: (bool, bool),
+    ) -> Result<Self, ClientError> {
+        if enabled.is_none() && next.is_none() {
+            return Ok(self);
+        }
+        let (mut tx, staged) = self.stage(next, enabled).await?;
+        if enabled.is_none() && input.capability() != capability {
+            return Err("desktop input capability changed during preparation".into());
+        }
+        // Take the host fence only for the final synchronous decision.
+        let switch = enabled
+            .map(|enabled| input.prepare_switch(enabled))
+            .transpose()?;
+        tx.publish(staged, switch)?;
+        Ok(tx)
+    }
+
+    pub(super) fn save_fenced(
+        &mut self,
+        next: Option<ServiceAccess>,
+        local: LocalPolicyEdit<'_>,
+    ) -> Result<(), ClientError> {
+        let mut commit = PolicyCommit::prepare(&mut self.services, next)?;
+        match &local.change {
+            LocalChange::DesktopInput(enabled) => commit.image.local.desktop_input = Some(*enabled),
+            LocalChange::VirtualNetwork(settings) => {
+                commit.image.local.virtual_network = Some(settings.clone());
+            }
+        }
+        self.publish(commit.stage()?, Some(local))
+    }
+
+    pub(super) async fn declare_files(self, edit: FileDeclaration) -> Result<Self, ClientError> {
+        let policy = self.policy;
+        let files = &policy.files;
+        let generation = match edit {
+            FileDeclaration::Enable(generation) => generation,
+            _ => *policy.receive_generation.lock().unwrap(),
+        };
+        let external = files.external_receive_enabled();
+        let enabled = match edit {
+            FileDeclaration::Enable(_) => true,
+            // A drain can overlap a newer enable. Never sign it away.
+            FileDeclaration::Disable if files.configured_enabled() => {
+                self.services.notify_service_sync();
+                return Ok(self);
+            }
+            FileDeclaration::Disable | FileDeclaration::Closed => false,
+            FileDeclaration::External => match external {
+                Some(active) => active,
+                None => return Ok(self),
+            },
+            FileDeclaration::RefreshStale => files.enabled(),
+        };
+        let directory = if external == Some(true) {
+            files.receive_directory()?
+        } else {
+            None
+        };
+        let check = |tx: &Self| -> Result<(), ClientError> {
+            if files.external_receive_enabled() != external
+                || (directory.is_some() && files.receive_directory()? != directory)
+                || (enabled && (!files.configured_enabled() || external == Some(false)))
+            {
+                return Err("file receiver changed during preparation".into());
+            }
+            if matches!(edit, FileDeclaration::Enable(_)) {
+                tx.services.require_file_access(&tx.node)?;
+            }
+            Ok(())
+        };
+        if *policy.receive_generation.lock().unwrap() != generation {
+            return Err("file receiver superseded during preparation".into());
+        }
+        check(&self)?;
+        let next = if matches!(edit, FileDeclaration::RefreshStale) {
+            let access = self.access()?;
+            let Some(change) = access.refresh_declaration(Service::Files, true, enabled) else {
+                return Ok(self);
+            };
+            let mut next = PolicyCommits::prepare_action(&self.node, &access, change)?;
+            next.add_provider_receipts(&self.node.node_key)?;
+            Some(next)
+        } else {
+            PolicyCommits::prepare_declaration(
+                &self.services,
+                &self.node,
+                Service::Files,
+                true,
+                enabled,
+            )?
+        };
+        let (mut tx, staged) = match next {
+            Some(next) => {
+                let (tx, staged) = self.stage(Some(next), None).await?;
+                (tx, Some(staged))
+            }
+            None => (self, None),
+        };
+        let current = policy.receive_generation.lock().unwrap();
+        if *current != generation {
+            return Err("file receiver superseded during preparation".into());
+        }
+        check(&tx)?;
+        if let Some(staged) = staged {
+            tx.publish(staged, None)?;
+            tx.services.notify_service_sync();
+        } else if matches!(edit, FileDeclaration::Enable(_) | FileDeclaration::Disable) {
+            tx.services.notify_service_sync();
+        }
+        Ok(tx)
     }
 }
 
@@ -313,19 +541,20 @@ impl PolicyCommits {
                 let commit = PolicyCommit::prepare(&mut services, Some(next.clone()))?;
                 (access, next, value, commit)
             };
-            let staged = tokio::task::spawn_blocking(move || commit.stage()).await??;
-            #[cfg(test)]
-            staged.pause_if_requested().await;
+            let staged = commit.stage_async().await?;
 
             let node = self.node.lock().await;
             let mut services = self.services.lock().await;
             if !Arc::ptr_eq(&base, &services.access_shared(&node)?) {
                 continue;
             }
-            let result = staged.publish(&mut services, &node, &self.files, None, || {
+            let (result, sync) = staged.publish(&mut services, &node, &self.files, None, || {
                 apply(value, &next)
             })?;
             services.notify_service_sync();
+            drop(services);
+            drop(node);
+            drop(sync);
             return Ok(result);
         }
     }

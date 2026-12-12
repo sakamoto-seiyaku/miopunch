@@ -58,7 +58,10 @@ impl ControlBackup {
         }
         admission.verify_shape()?;
         rotation.verify_cryptographic(network)?;
-        Ok(Self { admission, rotation })
+        Ok(Self {
+            admission,
+            rotation,
+        })
     }
 }
 
@@ -210,6 +213,7 @@ pub struct RetainedRotationMaterial {
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PendingAdmissionReceipt {
     pub receipt: Vec<u8>,
+    #[serde(with = "crate::client_invitation::contact_addr")]
     pub contact: iroh::EndpointAddr,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -291,14 +295,10 @@ impl NativeRotationState {
             if proposal.generation != rotation.generation {
                 return Err(invalid());
             }
-            let signed_completion: Signed =
-                decode(&rotation.completion).map_err(|_| invalid())?;
-            let saved = SavedRotation::new(
-                signed_proposal,
-                proposal,
-                Some(signed_completion.clone()),
-            )
-            .map_err(|_| invalid())?;
+            let signed_completion: Signed = decode(&rotation.completion).map_err(|_| invalid())?;
+            let saved =
+                SavedRotation::new(signed_proposal, proposal, Some(signed_completion.clone()))
+                    .map_err(|_| invalid())?;
             verify_completion(&saved, anchor.root, &signed_completion).map_err(|_| invalid())?;
             let proposal_id = saved.proposal.id;
             let generation = saved.proposal.generation;
@@ -334,11 +334,7 @@ impl NativeRotationState {
             }
         }
         for entry in &self.pending_receipts {
-            let bytes: [u8; 80] = entry
-                .receipt
-                .as_slice()
-                .try_into()
-                .map_err(|_| invalid())?;
+            let bytes: [u8; 80] = entry.receipt.as_slice().try_into().map_err(|_| invalid())?;
             let receipt = crate::admission_progress::AdmissionReceipt::decode(bytes);
             if receipt.genesis != anchor.genesis {
                 return Err(invalid());
@@ -370,19 +366,25 @@ mod tests {
 
     #[test]
     fn control_archive_is_encrypted_and_bound_to_its_network_and_purpose() {
-        let network = NetworkAnchor {
-            root: SigningKey::generate().verifying_key(),
-            genesis: Hash::digest(b"original Create"),
-        };
+        let (network, rotation) = sample_rotation_state();
         let archive = ControlBackup {
             admission: AdmissionLedger::default(),
-            rotation: NativeRotationState::default(),
+            rotation,
         };
         let passphrase = "test control passphrase";
         assert!(archive.export_encrypted(network, "").is_err());
         let envelope = archive.export_encrypted(network, passphrase).unwrap();
         let restored = ControlBackup::import_encrypted(&envelope, network, passphrase).unwrap();
         assert!(restored.admission.codes.is_empty());
+        assert!(restored.rotation.pending_receipts == archive.rotation.pending_receipts);
+        let pending = &restored.rotation.pending_receipts[0];
+        assert_eq!(
+            serde_json::to_value(pending).unwrap()["contact"],
+            serde_json::json!({
+                "node": hex::encode(pending.contact.id.as_bytes()),
+                "relays": [], "ips": ["192.0.2.1:443"], "custom": []
+            })
+        );
         let other_network = NetworkAnchor {
             genesis: Hash::digest(b"other Create"),
             ..network
@@ -431,7 +433,8 @@ mod tests {
         };
         let contact = iroh::EndpointAddr::new(
             iroh_base::EndpointId::from_bytes(member.verifying_key().as_bytes()).unwrap(),
-        );
+        )
+        .with_ip_addr("192.0.2.1:443".parse().unwrap());
         let state = NativeRotationState {
             rotations: vec![RetainedRotation {
                 generation: 1,

@@ -199,8 +199,10 @@ pub(crate) struct InviteArgs {
     pub uses: Option<u32>,
     #[arg(long, requires = "invite_kind", value_name = "SECS", value_parser = value_parser!(u64).range(1..))]
     pub ttl: Option<u64>,
+    /// Issue a separate invitation per service. Repeated names are reported as errors.
     #[arg(long, requires = "guest", value_name = "SVC")]
     pub service: Vec<String>,
+    /// Save a note for each guest on this node only. The link does not include it.
     #[arg(long, requires = "guest")]
     pub alias: Option<String>,
 }

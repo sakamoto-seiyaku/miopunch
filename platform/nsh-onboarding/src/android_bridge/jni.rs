@@ -1,6 +1,8 @@
 //! JNI boundary for the Android service and activities.
 #[cfg(feature = "host-runtime")]
 use super::lease;
+#[cfg(feature = "host-runtime")]
+use crate::shares::FilePick;
 use nsh::jni::{
     JNIEnv, JavaVM,
     errors::{Error as JniError, Result as JniResult},
@@ -9,15 +11,14 @@ use nsh::jni::{
 };
 #[cfg(feature = "host-runtime")]
 use serde_json::Value;
+#[cfg(feature = "host-runtime")]
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     ptr,
-    sync::{
-        LazyLock, Mutex, OnceLock,
-        atomic::{AtomicI64, Ordering},
-    },
+    sync::{LazyLock, Mutex, OnceLock},
 };
 use tokio::sync::oneshot;
 
@@ -497,13 +498,14 @@ fn downloads_call(operation: &str, request: Value) -> Result<Value, String> {
     }
 }
 
-static NEXT_PICK: AtomicI64 = AtomicI64::new(1);
 type PickResult = Result<PickedFile, String>;
 static PICKS: LazyLock<Mutex<HashMap<i64, oneshot::Sender<PickResult>>>> =
     LazyLock::new(Default::default);
 
+#[cfg(feature = "host-runtime")]
 struct PickRequest(i64);
 
+#[cfg(feature = "host-runtime")]
 impl Drop for PickRequest {
     fn drop(&mut self) {
         PICKS.lock().unwrap().remove(&self.0);
@@ -517,13 +519,13 @@ struct PickedFile {
 
 impl Drop for PickedFile {
     fn drop(&mut self) {
-        if !self.path.as_os_str().is_empty() {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
-pub(crate) async fn request_pick_file_for_send() -> Result<(PathBuf, String), String> {
+#[cfg(feature = "host-runtime")]
+async fn request_pick_file_for_send(intent: FilePick) -> Result<(FilePick, PickedFile), String> {
+    static NEXT_PICK: AtomicI64 = AtomicI64::new(1);
     let id = NEXT_PICK
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| "文件选择请求编号已用尽。")?;
@@ -541,11 +543,7 @@ pub(crate) async fn request_pick_file_for_send() -> Result<(PathBuf, String), St
     if !opened {
         return Err("无法打开系统文件选择器。".into());
     }
-    let mut picked = receiver.await.map_err(|_| "文件选择已取消。")??;
-    Ok((
-        std::mem::take(&mut picked.path),
-        std::mem::take(&mut picked.display_name),
-    ))
+    intent.receive(receiver).await
 }
 
 fn owned_picker_path(path: PathBuf) -> Option<PathBuf> {
@@ -570,7 +568,7 @@ mod host {
     use miocube_native::{
         client_host::HostLease,
         file_transfer::{FileError, FileFuture, FileSource, is_basename},
-        native_client::{EndpointId, NativeClient},
+        native_client::NativeClient,
     };
     use std::{
         io::SeekFrom,
@@ -1456,14 +1454,18 @@ mod host {
                     // Android's SystemDownloads has no filesystem path. A corrupt
                     // preference is a real error; don't silently replace it.
                     if let Err(error) = client.file_receive_folder() {
-                        if !error.downcast_ref::<io::Error>().is_some_and(|err| {
-                            err.kind() == io::ErrorKind::NotFound
-                        }) {
+                        if !error
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|err| err.kind() == io::ErrorKind::NotFound)
+                        {
                             return Err(error);
                         }
                         let staging = profile.join("received");
                         tokio::fs::create_dir_all(&staging).await?;
-                        let folder = miocube_native::native_client::FileReceiveFolder::ChosenDirectory(staging);
+                        let folder =
+                            miocube_native::native_client::FileReceiveFolder::ChosenDirectory(
+                                staging,
+                            );
                         client.set_file_receive_folder(folder).await?;
                     }
                     let client = Arc::new(client);
@@ -1478,10 +1480,15 @@ mod host {
                     let export_client = client.clone();
                     let views = export_views.clone();
                     let handle = tokio::runtime::Handle::current();
-                    let exports = tokio::task::spawn_blocking(move ||
-                        export_downloads(export_client, profile, views, handle, stopped));
+                    let exports = tokio::task::spawn_blocking(move || {
+                        export_downloads(export_client, profile, views, handle, stopped)
+                    });
                     Ok::<_, miocube_native::native_client::ClientError>(Host {
-                        client, stop_exports, exports, export_views, lease,
+                        client,
+                        stop_exports,
+                        exports,
+                        export_views,
+                        lease,
                     })
                 })
                 .await?
@@ -1554,13 +1561,9 @@ mod host {
         f()
     }
 
-    pub(crate) async fn send_picked_file(peer: EndpointId) -> Result<(), String> {
+    pub(crate) async fn send_picked_file(intent: FilePick) -> Result<(), String> {
         let client = running_client().ok_or("MioCube 节点未运行。")?;
-        let (path, display_name) = request_pick_file_for_send().await?;
-        let picked = PickedFile { path, display_name };
-        if !is_basename(&picked.display_name) {
-            return Err("所选文件的名称不受支持。".into());
-        }
+        let (intent, picked) = request_pick_file_for_send(intent).await?;
         let file = tokio::fs::File::open(&picked.path)
             .await
             .map_err(|error| error.to_string())?;
@@ -1569,23 +1572,28 @@ mod host {
             return Err("无法读取所选文件。".into());
         }
         with_running_client(&client, || Ok(()))?;
-        let name = picked.display_name.clone();
         let size = metadata.len();
         // Keep the staging object owned by the send job across transfer and resume.
-        let source = StagedSource {
-            file,
-            _staging: picked,
-        };
-        client
-            .start_file(peer, name, size, source)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        let source = StagedSource { file, picked };
+        match intent {
+            FilePick::Send(peer) => {
+                let name = source.picked.display_name.clone();
+                if !is_basename(&name) {
+                    return Err("所选文件的名称不受支持。".into());
+                }
+                client
+                    .start_file(peer, name, size, source)
+                    .await
+                    .map(|_| ())
+            }
+            FilePick::Reselect(task) => client.continue_file_from_source(&task, size, source).await,
+        }
+        .map_err(|error| error.to_string())
     }
 
     struct StagedSource {
         file: tokio::fs::File,
-        _staging: PickedFile,
+        picked: PickedFile,
     }
 
     impl FileSource for StagedSource {
@@ -1836,9 +1844,7 @@ pub unsafe extern "system" fn Java_org_miocube_onboarding_NativeAndroidBridge_na
         let _ = generation;
         #[cfg(feature = "host-runtime")]
         if generation > 0 {
-            miocube_native::virtual_network::tun::android::on_vpn_destroyed(
-                generation as u64,
-            );
+            miocube_native::virtual_network::tun::android::on_vpn_destroyed(generation as u64);
         }
         Ok(())
     });

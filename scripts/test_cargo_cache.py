@@ -19,6 +19,25 @@ import cargo_cache as cache
 
 
 class CargoCacheTests(unittest.TestCase):
+    def test_dev_profile_optimizes_vendor_members_and_hot_libraries(self):
+        manifest = tomllib.loads((cache.ROOT / 'Cargo.toml').read_text())
+        vendor = {Path(path).name for path in manifest['workspace']['members'] if path.startswith('vendor/')}
+        config = tomllib.loads((cache.ROOT / '.cargo/config.toml').read_text())
+        packages = config['profile']['dev']['package']
+        self.assertEqual(set(packages), vendor | {'*', 'miocube-core', 'miocube-types'})
+        for package in packages.values():
+            self.assertEqual(package['opt-level'], 2)
+
+    def test_nextest_schedules_long_cases_without_retry_or_fail_fast(self):
+        profile = tomllib.loads((cache.ROOT / '.config/nextest.toml').read_text())['profile']['default']
+        self.assertFalse(profile['fail-fast'])
+        self.assertEqual(profile['retries'], 0)
+        for name in ('rotation_confirmation_outlives_sixty_seconds', 'paged_history_tests',
+                     'confirmed_rotation_can_commit_after_more_than_sixty_seconds',
+                     'paged_rotation_tests', 'file_transfer_lifecycle'):
+            self.assertTrue(any(f'test({name})' in rule['filter'] and 0 < rule['priority'] <= 100
+                                for rule in profile['overrides']), name)
+
     def test_per_case_target_requires_an_explicit_isolation_reason(self):
         root = Path('/tmp/owned-project')
         self.assertEqual(cache.target_directory(root), root / 'target')
@@ -42,7 +61,7 @@ class CargoCacheTests(unittest.TestCase):
         cache.build_environment(Path('/tmp/shared'), {'RUSTFLAGS': ''})
 
     def test_low_disk_or_oversized_cache_refuses_before_compilation(self):
-        self.assertEqual(cache.MAX_CACHE, 150 * cache.GIB)
+        self.assertEqual(cache.MAX_CACHE, 200 * cache.GIB)
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, clear=True):
             for state in ({'freeBytes': 1, 'cacheBytes': 0},
                           {'freeBytes': cache.MIN_FREE, 'cacheBytes': cache.MAX_CACHE + 1}):
@@ -77,6 +96,67 @@ class CargoCacheTests(unittest.TestCase):
             target = root / 'target'
             target.symlink_to(shared, target_is_directory=True)
             self.assertEqual(cache.disk_state(target)['cacheBytes'], cache.disk_state(shared)['cacheBytes'])
+
+    def test_lane_leases_are_independent_but_charge_the_whole_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / 'target'
+            lane = target / 'lanes/win'
+            self.assertEqual(cache.target_directory(root, lane), lane)
+            self.assertEqual(cache.build_environment(lane, {})['CARGO_TARGET_DIR'], str(lane))
+            for name in (None, 'workspace'):
+                self.assertEqual(cache.lane_target_directory(target, name), target)
+            with self.assertRaises(cache.CacheError):
+                cache.target_directory(root, target / 'lanes/unknown')
+            with self.assertRaises(cache.CacheError):
+                cache.lane_target_directory(target, '../escape')
+            state = {'freeBytes': cache.MIN_FREE, 'cacheBytes': cache.MAX_CACHE}
+            with patch.object(cache, 'fast_disk_state', return_value=state) as measure:
+                with cache.cache_lease(target), cache.cache_lease(lane):
+                    for path in (target, lane):
+                        with (path / '.miocube-build.lock').open() as lock, self.assertRaises(BlockingIOError):
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual([call.args for call in measure.call_args_list], [(target,), (target,)])
+            (target / 'blob').write_bytes(b'x' * 131072)
+            self.assertEqual(cache.disk_state(lane)['cacheBytes'], cache.directory_bytes(target))
+            cache._invalidate_cache_size_stamp(lane)
+            self.assertFalse(cache._cache_size_stamp_path(target).exists())
+
+    def test_cleanup_visits_lanes_and_triples_but_preserves_active_outputs(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(cache, 'active_compilers', return_value=[]):
+            root = Path(directory)
+            target = root / 'target'
+            lane = target / 'lanes/win'
+            profiles = [target / 'debug', lane / 'x86_64-pc-windows-gnu/debug', target / 'lanes/nsh/release']
+            for profile in profiles:
+                (profile / 'deps').mkdir(parents=True)
+                (profile / 'incremental').mkdir()
+                for version in (1, 2):
+                    for name in ('suite', 'libx'):
+                        suffix = '.exe' if name == 'suite' else '.rlib'
+                        path = profile / 'deps' / f'{name}-{version}{suffix}'
+                        path.write_bytes(b'compiled')
+                        os.utime(path, (version, version))
+            external = root / 'outside/debug/incremental'
+            external.mkdir(parents=True)
+            (target / 'lanes/wasm').symlink_to(root / 'outside', target_is_directory=True)
+            for marker in ('.miocube-build.lock', '.miocube-tests.lock'):
+                with (lane / marker).open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_SH)
+                    for cleanup in (cache.cleanup_incremental, cache.prune_stale_outputs):
+                        with self.assertRaisesRegex(cache.CacheError, 'in use'):
+                            cleanup(target, root)
+                    cache.bound_profile_executables(target, keep_versions=1)
+                    self.assertTrue((profiles[1] / 'deps/suite-1.exe').exists())
+                    self.assertTrue((lane / marker).exists())
+            self.assertFalse((profiles[2] / 'deps/suite-1.exe').exists())
+            cache.prune_stale_outputs(target, root, keep_versions=1)
+            report = cache.cleanup_incremental(target, root)
+            self.assertEqual(len(report['removedIncrementalCaches']), len(profiles))
+            for profile in profiles:
+                self.assertFalse((profile / 'incremental').exists())
+                self.assertEqual(sorted(p.name for p in (profile / 'deps').iterdir()), ['libx-2.rlib', 'suite-2.exe'])
+            self.assertTrue(external.exists())
 
     def test_incremental_cleanup_preserves_compiled_artifacts_and_external_symlinks(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -213,6 +293,67 @@ class CargoCacheTests(unittest.TestCase):
         with self.assertRaises(cache.CacheError):
             cache.quick_arguments(argparse_quick)
 
+    def test_quick_routes_to_platform_or_feature_lane(self):
+        target = Path('/project/target')
+        for args, lane in [([], None), (['--nsh'], 'nsh'), (['--win'], 'win'), (['--wasm'], 'wasm'),
+                           (['--features', 'other,miocube-native/rtc-probe'], 'rtc'),
+                           (['--features', 'other rtc-probe'], 'rtc'),
+                           (['--features', 'not-rtc-probe'], None),
+                           (['--wasm', '--features', 'rtc-probe'], 'wasm')]:
+            with self.subTest(args=args), patch.object(sys, 'argv', ['cargo_cache.py', 'quick', *args]), \
+                    patch.object(cache, 'target_directory', return_value=target), \
+                    patch.object(cache, 'run_cargo', return_value=0) as run:
+                self.assertEqual(cache.main(), 0)
+                expected = target / 'lanes' / lane if lane else target
+                self.assertEqual(run.call_args.args[1], expected)
+                if lane == 'win':
+                    self.assertEqual(run.call_args.args[0][-3:], ['--bins', '--lib', '--tests'])
+
+    def test_gate_overlaps_lanes_keeps_order_and_reports_failure(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        target = root / 'target'
+        expected = {target: ['workspace', 'miocube-cli'],
+                    target / 'lanes/nsh': ['nsh-host', 'nsh-ui-pure'],
+                    target / 'lanes/wasm': ['browser-wasm', 'browser-wasm-rtc-probe'],
+                    target / 'lanes/rtc': ['rtc-probe', 'rtc-probe-tools'],
+                    target / 'lanes/win': ['windows-nsh', 'windows-lib-tests', 'windows-share-shell']}
+        seen = {}
+        jobs = {}
+        barrier = Barrier(len(expected))
+
+        def receipt(label, active):
+            output = root / label
+            output.mkdir()
+            return output
+
+        def run(command, *, cwd, env, stdout, stderr):
+            path = Path(env['CARGO_TARGET_DIR'])
+            label = Path(stdout.name).parent.name
+            count = int(env['CARGO_BUILD_JOBS'])
+            self.assertEqual(jobs.setdefault(path, count), count)
+            if os.name == 'posix':
+                self.assertIn(cache.NICE_EXEC, command)
+            steps = seen.setdefault(path, [])
+            steps.append(label.removeprefix('gate-'))
+            if len(steps) == 1:
+                barrier.wait(timeout=5)
+            return subprocess.CompletedProcess(command, 101 if label == 'gate-nsh-ui-pure' else 0)
+
+        with patch.dict(os.environ, clear=True), patch.object(os, 'cpu_count', return_value=12), \
+                patch('verify.check_manifests', return_value=(True, {})), \
+                patch.object(cache, 'allocate_receipt_directory', side_effect=receipt), \
+                patch.object(cache, 'fast_disk_state', return_value={'freeBytes': cache.MIN_FREE, 'cacheBytes': 0}), \
+                patch.object(cache.subprocess, 'run', side_effect=run), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cache.run_gate(target, with_windows=True), 101)
+        self.assertEqual(seen, expected)
+        self.assertEqual(jobs, {path: 3 if path == target else 2 for path in expected})
+        self.assertEqual(sum(jobs.values()), 11)
+        summary = json.loads(out.getvalue().splitlines()[-1])
+        self.assertGreaterEqual(summary.pop('seconds'), 0)
+        self.assertEqual(summary, {'check': 'gate', 'exit': 101, 'passedSteps': 10, 'totalSteps': 11})
+
     def test_linked_worktree_is_blocked_unless_explicitly_allowed(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, clear=True):
             root = Path(directory)
@@ -280,27 +421,58 @@ class CargoCacheTests(unittest.TestCase):
 
 
 class FastTestTests(unittest.TestCase):
-    def run_fast(self, *args, nextest=True, build_errors=(), test_errors=(), barrier=None):
+    def test_phase_wall_time_counts_overlaps_once_and_excludes_idle_gaps(self):
+        steps = [{"start": 10, "finish": 15}, {"start": 9, "finish": 12},
+                 {"start": 11, "finish": 12}, {"start": 20, "finish": 23}]
+        self.assertEqual(cache.phase_seconds(steps), 9)
+
+    def test_android_discovery_uses_the_builders_sdk_and_kotlin_paths(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(cache, "ROOT", Path(directory)):
+            self.assertIn("build_nsh_android.py", cache.android_skip_reason())
+        with patch("build_nsh_android.executable", return_value=False):
+            self.assertIn("kotlinc", cache.android_skip_reason())
+        with patch("build_nsh_android.executable", return_value=True), \
+                patch("build_nsh_android.find_sdk_jar", side_effect=ValueError("android.jar missing")):
+            self.assertEqual(cache.android_skip_reason(), "android.jar missing")
+
+    def run_fast(self, *args, nextest=True, build_errors=(), test_errors=(), barrier=None,
+                 action="fast-test", android_skip=None, cpus=12, environment=None):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         output = Path(temporary.name)
         target = output / "target"
         calls = []
+        targets = {}
+        self.build_jobs = {}
+        self.test_workers = {}
+        self.niced = set()
 
         def run(command, *, cwd, env, stdout, stderr):
             name, phase, _ = Path(stdout.name).name.split(".")
             calls.append((name, phase))
-            with (target / ".miocube-build.lock").open("a") as lock:
+            if env is not None:
+                path = Path(env["CARGO_TARGET_DIR"])
+                targets[name, phase] = path.relative_to(target)
+                if cache.NICE_EXEC in command:
+                    self.niced.add((name, phase))
                 if phase == "build":
-                    with self.assertRaises(BlockingIOError):
+                    self.build_jobs[name] = env.get("CARGO_BUILD_JOBS")
+                    with (path / ".miocube-build.lock").open() as lock, self.assertRaises(BlockingIOError):
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    if name in build_errors:
-                        stderr.write(f"error: cannot compile {name}\n")
-                        return subprocess.CompletedProcess(command, 101)
-                    return subprocess.CompletedProcess(command, 0)
-                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            if barrier and name != "nsh-onboarding":
+                else:
+                    self.test_workers[name] = env["TOKIO_WORKER_THREADS"]
+                    for build_lock in target.rglob(".miocube-build.lock"):
+                        with build_lock.open() as lock:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with (path / ".miocube-tests.lock").open() as marker, self.assertRaises(BlockingIOError):
+                        fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if barrier and (phase == "build" or env is None) and name != "nsh-ui-pure":
                 barrier.wait(timeout=5)
+            if phase == "build":
+                if name in build_errors:
+                    stderr.write(f"error: cannot compile {name}\n")
+                    return subprocess.CompletedProcess(command, 101)
+                return subprocess.CompletedProcess(command, 0)
             failed = name in test_errors
             if name == "python":
                 stderr.write("...\nRan 3 tests in 0.1s\n\nOK (skipped=1)\n")
@@ -320,26 +492,34 @@ class FastTestTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, int(failed))
 
         stderr = io.StringIO()
-        with patch.object(sys, "argv", ["cargo_cache.py", "fast-test", *args]), \
+        with patch.object(sys, "argv", ["cargo_cache.py", action, *args]), \
+                patch.dict(os.environ, environment or {}, clear=True), patch.object(os, "cpu_count", return_value=cpus), \
                 patch.object(cache, "allocate_receipt_directory", return_value=output), \
                 patch.object(cache, "target_directory", return_value=target), \
+                patch.object(cache, "android_skip_reason", return_value=android_skip), \
                 patch.object(cache, "fast_disk_state", return_value={"freeBytes": cache.MIN_FREE, "cacheBytes": 0}), \
                 patch.object(cache.shutil, "which", return_value="cargo-nextest" if nextest else None), \
                 patch.object(cache.subprocess, "run", side_effect=run), \
-                redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(stderr):
             code = cache.main()
         report = json.loads((output / "summary.json").read_text())
         self.assertEqual(code, report["exit"])
         self.calls = calls
+        self.targets = targets
+        self.stdout = out.getvalue()
         self.diagnostics = stderr.getvalue()
         self.failures = (output / "failures.txt").read_text()
         return report
 
-    def test_default_builds_under_one_lease_then_overlaps_suites_and_collects_all_failures(self):
-        report = self.run_fast(test_errors=("workspace", "nsh-onboarding"), barrier=Barrier(3))
+    def test_parallel_builds_then_sequential_rust_tests_collect_all_failures(self):
+        report = self.run_fast(test_errors=("workspace", "nsh-onboarding"), barrier=Barrier(4))
         self.assertEqual(report["exit"], 1)
-        self.assertEqual(self.calls[:2], [("workspace", "build"), ("nsh-onboarding", "build")])
-        self.assertEqual(self.calls[-1], ("nsh-onboarding", "test"))
+        self.assertEqual(self.calls[-2:], [("workspace", "test"), ("nsh-onboarding", "test")])
+        self.assertEqual(self.build_jobs, {"workspace": "6", "nsh-onboarding": "5"})
+        self.assertEqual(self.test_workers, {"workspace": "2", "nsh-onboarding": "2"})
+        for phase in ("build", "test"):
+            self.assertEqual(self.targets["workspace", phase], Path("."))
+            self.assertEqual(self.targets["nsh-onboarding", phase], Path("lanes/nsh"))
         groups = report["groups"]
         self.assertEqual(set(groups), {"workspace", "nsh-onboarding", "python", "node"})
         self.assertEqual(groups["python"]["passed"], 2)
@@ -355,12 +535,32 @@ class FastTestTests(unittest.TestCase):
                 self.assertIn(flag, build)
                 self.assertIn(flag, command)
             self.assertIn("--no-fail-fast", command)
-            self.assertIn("--test-threads=num-cpus", command)
+            self.assertIn("--test-threads=10", command)
             self.assertIn("--retries=0", command)
             self.assertEqual(groups[name]["failed"], 2)
             self.assertEqual(groups[name]["skipped"], 2)
             for test in ("first", "second"):
                 self.assertIn(f"[{name}] {test}\npanic: {test}", self.failures)
+
+    def test_explicit_jobs_and_environment_override_defaults(self):
+        report = self.run_fast("--rust-only", "-j", "24",
+                               environment={"CARGO_BUILD_JOBS": "8", "TOKIO_WORKER_THREADS": "3"})
+        self.assertEqual(self.build_jobs, {"workspace": "8", "nsh-onboarding": "8"})
+        self.assertEqual(self.test_workers, {"workspace": "3", "nsh-onboarding": "3"})
+        for group in report["groups"].values():
+            self.assertIn("--test-threads=24", group["command"])
+        if os.name == "posix":
+            self.assertEqual(self.niced, {("workspace", "build"), ("nsh-onboarding", "build")})
+
+    def test_small_hosts_queue_excess_lanes_and_cap_test_threads(self):
+        for cpus, workers, threads in ((None, 1, 1), (2, 2, 2), (3, 3, 3), (4, 3, 4), (5, 4, 4)):
+            with self.subTest(cpus=cpus), patch.object(os, "cpu_count", return_value=cpus):
+                count, jobs = cache.build_lane_plan(["workspace", "nsh", "win", "wasm"])
+                self.assertEqual(count, workers)
+                self.assertEqual(set(jobs.values()), {1})
+                report = self.run_fast("--with-cross", "--rust-only", "--no-android", cpus=cpus)
+                self.assertEqual(report["exit"], 0)
+                self.assertIn(f"--test-threads={threads}", report["groups"]["workspace"]["command"])
 
     def test_default_selects_only_miocube_host_packages(self):
         root = tomllib.loads((cache.ROOT / "Cargo.toml").read_text())
@@ -373,6 +573,8 @@ class FastTestTests(unittest.TestCase):
         self.assertCountEqual(cache.MIOCUBE_FAST_TEST_PACKAGES, packages)
 
         report = self.run_fast("--rust-only", "--no-nsh")
+        self.assertEqual(self.build_jobs, {"workspace": None})
+        self.assertFalse(self.niced)
         for phase in ("builds", "groups"):
             command = report[phase]["workspace"]["command"]
             self.assertNotIn("--workspace", command)
@@ -398,15 +600,77 @@ class FastTestTests(unittest.TestCase):
     def test_both_build_errors_reported_and_independent_tests_still_run(self):
         report = self.run_fast(build_errors=("workspace", "nsh-onboarding"))
         self.assertEqual(report["exit"], 1)
-        self.assertCountEqual(self.calls[2:], [("python", "test"), ("node", "test")])
+        self.assertCountEqual(self.calls, [("workspace", "build"), ("nsh-onboarding", "build"),
+                                           ("python", "test"), ("node", "test")])
         for name in ("workspace", "nsh-onboarding"):
             self.assertIn(f"cannot compile {name}", self.failures)
 
     def test_one_failed_build_does_not_block_the_other_rust_suite(self):
         report = self.run_fast("--rust-only", build_errors=("workspace",))
         self.assertEqual(report["exit"], 1)
-        self.assertEqual(self.calls[2:], [("nsh-onboarding", "test")])
+        self.assertCountEqual(self.calls, [("workspace", "build"), ("nsh-onboarding", "build"),
+                                           ("nsh-onboarding", "test")])
         self.assertEqual(report["groups"]["nsh-onboarding"]["passed"], 1)
+
+    def test_filtered_rerun_reuses_the_canonical_build_commands(self):
+        baseline = self.run_fast("--rust-only")
+        filtered = self.run_fast("--rust-only", "--", "-E", "test(paged_history_tests)")
+        for name in ("workspace", "nsh-onboarding"):
+            self.assertEqual(filtered["builds"][name]["command"], baseline["builds"][name]["command"])
+            self.assertEqual(filtered["groups"][name]["command"],
+                             baseline["groups"][name]["command"] + ["-E", "test(paged_history_tests)"])
+
+    def test_cross_check_constructs_the_full_matrix_and_reports_failures(self):
+        report = self.run_fast(action="cross-check", build_errors=("win", "android-kotlin"))
+        self.assertEqual(report["exit"], 1)
+        self.assertEqual(self.build_jobs, {"nsh-ui-pure": "4", "win": "4", "wasm": "3"})
+        self.assertEqual(sum(map(int, self.build_jobs.values())), 11)
+        groups = report["groups"]
+        self.assertEqual(set(groups), {"nsh-ui-pure", "win", "wasm", "android-kotlin"})
+        self.assertEqual(groups["android-kotlin"]["command"],
+                         [sys.executable, "scripts/build_nsh_android.py", "--kotlin-only"])
+        for name, lane, args in (
+            ("nsh-ui-pure", "nsh", ["platform/nsh-onboarding/Cargo.toml", "--lib", "--no-default-features"]),
+            ("win", "win", ["platform/nsh-onboarding/Cargo.toml", "--target", "x86_64-pc-windows-gnu",
+                            "--bins", "--lib", "--tests"]),
+            ("wasm", "wasm", ["browser-probe/Cargo.toml", "--target", "wasm32-unknown-unknown"]),
+        ):
+            self.assertEqual(self.targets[name, "build"], Path("lanes") / lane)
+            self.assertEqual(groups[name]["command"], ["rtk", "proxy", "cargo", "check", "--locked", "--offline",
+                                                       "--manifest-path", *args, "--message-format=json"])
+        for name in ("win", "android-kotlin"):
+            self.assertEqual(groups[name]["exit"], 101)
+            self.assertIn(f"[{name}] build exit 101", self.failures)
+            self.assertIn(f"{name}: 0 passed, 1 failed", self.stdout)
+        self.assertEqual(groups["wasm"]["passed"], 1)
+
+    def test_with_cross_finishes_all_builds_and_lightweight_work_before_rust_tests(self):
+        report = self.run_fast("--with-cross", barrier=Barrier(7), build_errors=("wasm",))
+        self.assertEqual(report["exit"], 1)
+        self.assertIn("[wasm] build exit 101", self.failures)
+        self.assertEqual(report["groups"]["android-kotlin"]["passed"], 1)
+        self.assertEqual(self.build_jobs, {"workspace": "3", "nsh-onboarding": "3", "nsh-ui-pure": "3",
+                                           "win": "3", "wasm": "2"})
+        per_lane = {self.targets[name, "build"]: int(jobs) for name, jobs in self.build_jobs.items()}
+        self.assertEqual(sum(per_lane.values()), 11)
+        if os.name == "posix":
+            self.assertEqual(self.niced, {(name, "build") for name in self.build_jobs})
+        builds, groups = report["builds"], report["groups"]
+        self.assertGreaterEqual(builds["nsh-ui-pure"]["start"], builds["nsh-onboarding"]["finish"])
+        first_phase = [*builds.values(), groups["python"], groups["node"]]
+        self.assertGreaterEqual(groups["workspace"]["start"], max(step["finish"] for step in first_phase))
+        self.assertGreaterEqual(groups["nsh-onboarding"]["start"], groups["workspace"]["finish"])
+        self.assertEqual(self.calls[-2:], [("workspace", "test"), ("nsh-onboarding", "test")])
+
+    def test_cross_check_skips_unavailable_android_and_respects_opt_out(self):
+        report = self.run_fast(action="cross-check", android_skip="kotlinc not installed")
+        self.assertEqual(report["exit"], 0)
+        self.assertEqual(report["groups"]["android-kotlin"]["skipped"], 1)
+        self.assertIn("kotlinc not installed", self.stdout)
+        self.assertNotIn(("android-kotlin", "build"), self.calls)
+        for action, args in (("fast-test", ["--with-cross"]), ("cross-check", [])):
+            report = self.run_fast(*args, "--no-android", action=action)
+            self.assertNotIn("android-kotlin", report["groups"])
 
     def test_selection_and_filters_do_not_expand_the_build(self):
         report = self.run_fast("--rust-only", "--no-nsh", "-p", "miocube-native", "--features", "rtc-probe",
@@ -414,6 +678,7 @@ class FastTestTests(unittest.TestCase):
         self.assertEqual(report["exit"], 0)
         self.assertEqual(self.failures, "")
         self.assertEqual(self.calls, [("workspace", "build"), ("workspace", "test")])
+        self.assertEqual(self.targets["workspace", "build"], Path("lanes/rtc"))
         build = report["builds"]["workspace"]["command"]
         run = report["groups"]["workspace"]["command"]
         for command in (build, run):

@@ -90,7 +90,10 @@ pub enum LocalApiRequest {
         ttl_secs: u64,
     },
     InviteGuest {
+        /// Issuer-local inventory note, never part of a signed invitation.
         alias: Option<String>,
+        /// One outcome per entry, in request order. Only the first occurrence
+        /// of each service may issue a grant.
         services: Vec<String>,
         ttl_secs: u64,
     },
@@ -458,6 +461,25 @@ impl Drop for LocalApiStreamSpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalApiGuestInvitation {
+    pub service: String,
+    pub invitation_text: LocalApiSecret,
+    pub guest_id: String,
+    pub expires_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LocalApiGuestOutcome {
+    Issued(LocalApiGuestInvitation),
+    Rejected {
+        service: String,
+        code: LocalApiErrorCode,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum LocalApiResponse {
     Ok,
@@ -486,10 +508,8 @@ pub enum LocalApiResponse {
     Invitation {
         invitation_text: LocalApiSecret,
     },
-    GuestInvitation {
-        invitation_text: LocalApiSecret,
-        guest_id: String,
-        expires_at_unix_ms: u64,
+    GuestInvitations {
+        outcomes: Vec<LocalApiGuestOutcome>,
     },
     Requests {
         requests: Vec<ServiceJoinRequestDto>,

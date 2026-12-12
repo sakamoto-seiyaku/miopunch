@@ -45,6 +45,7 @@ use crate::{
     file_transfer::{FileSource, FileTaskStatus},
     manual_admission::{AdmissionRequest, AdmissionStage, ManualExchange, ManualInvitation},
     native_admission_rotation::{self, RotationConfirmation},
+    native_file_transfer::SendRecovery,
     native_member_links,
     native_member_services::{self, DatagramLease, MemberDatagramOwner, MemberService},
     native_migration::MigrationDriver,
@@ -1986,13 +1987,8 @@ impl NativeClient {
         descriptor: crate::native_file_transfer::DragFile,
         source: Arc<dyn crate::native_file_transfer::DragSource>,
     ) -> Result<(), ClientError> {
-        let runtime = self.ready_file_sender().await?;
-        Ok(runtime.files.continue_companion_send(
-            runtime.resources.clone(),
-            task,
-            descriptor,
-            source,
-        )?)
+        self.recover_file(task, SendRecovery::Companion { descriptor, source })
+            .await
     }
 
     async fn send_file_source(
@@ -2049,12 +2045,17 @@ impl NativeClient {
     pub fn file_tasks(&self) -> Vec<FileTaskStatus> {
         self.runtime().files.tasks.status()
     }
-    /// Continue the paused task with its still-selected source and original peer.
-    pub async fn continue_file(&self, id: &str) -> Result<(), ClientError> {
+
+    async fn recover_file(&self, id: &str, recovery: SendRecovery) -> Result<(), ClientError> {
         let runtime = self.ready_file_sender().await?;
         Ok(runtime
             .files
-            .continue_send(runtime.resources.clone(), id, None, false)?)
+            .continue_send(runtime.resources.clone(), id, recovery)?)
+    }
+
+    /// Continue the paused task with its still-selected source and original peer.
+    pub async fn continue_file(&self, id: &str) -> Result<(), ClientError> {
+        self.recover_file(id, SendRecovery::Original).await
     }
 
     /// Use a newly selected source only if it matches the paused task's content.
@@ -2063,18 +2064,30 @@ impl NativeClient {
         id: &str,
         path: PathBuf,
     ) -> Result<(), ClientError> {
-        let runtime = self.ready_file_sender().await?;
-        Ok(runtime
-            .files
-            .continue_send(runtime.resources.clone(), id, Some(path), false)?)
+        self.recover_file(id, SendRecovery::Path(path)).await
+    }
+
+    /// Rebind an owned, pathless file after checking the original receipt and content.
+    /// The task owns the staging guard through subsequent pauses; no path is journaled.
+    pub async fn continue_file_from_source(
+        &self,
+        id: &str,
+        size: u64,
+        source: impl FileSource + Send + 'static,
+    ) -> Result<(), ClientError> {
+        self.recover_file(
+            id,
+            SendRecovery::Staged {
+                size,
+                source: Box::new(source),
+            },
+        )
+        .await
     }
 
     /// Ask whether the receiving device saved the original task. This never uploads a file.
     pub async fn check_file_result(&self, id: &str) -> Result<(), ClientError> {
-        let runtime = self.ready_file_sender().await?;
-        Ok(runtime
-            .files
-            .continue_send(runtime.resources.clone(), id, None, true)?)
+        self.recover_file(id, SendRecovery::CheckResult).await
     }
 
     /// Look up the file or directory that was published by a completed receive.

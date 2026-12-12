@@ -8,6 +8,13 @@ use std::{
 };
 
 use clap::{CommandFactory, Parser};
+use miocube_native::{
+    local_api::{LocalApiConnectionContext, LocalApiServer},
+    windows_service::{
+        BinaryChannelKind, FrameKind, FrameReader, IpcFrame, WRITE_TIMEOUT,
+        ipc::{write_binary_frame_with_timeout, write_json_frame_with_timeout},
+    },
+};
 use miocube_types::{
     DigestId, NetworkId, NodeId, VerifyingKeyId,
     files::FileReceipt,
@@ -22,13 +29,6 @@ use miocube_types::{
         SubnetRuleDto, VirtualIpRuleDto, VirtualNetworkAclSnapshotDto, VirtualNetworkPoolDto,
         VirtualNetworkProto, VirtualNetworkRuleEffect, VirtualNetworkSelectorDto,
         VirtualNetworkStatusDto,
-    },
-};
-use miocube_native::{
-    local_api::{LocalApiConnectionContext, LocalApiServer},
-    windows_service::{
-        BinaryChannelKind, FrameKind, FrameReader, IpcFrame, WRITE_TIMEOUT,
-        ipc::{write_binary_frame_with_timeout, write_json_frame_with_timeout},
     },
 };
 use tokio::io::{AsyncReadExt as _, DuplexStream};
@@ -98,7 +98,6 @@ fn command_tree_accepts_all_commands_and_global_json() {
         "set --vnet-claim-ipv4-salt 81 --vnet-claim-ipv6-salt 81",
         "invite",
         "invite --precode --uses 3 --ttl 900",
-        "invite --guest --service terminal --service files --ttl 900 --alias guest",
         "requests",
         "approve request",
         "reject request",
@@ -277,6 +276,7 @@ fn malformed_or_incomplete_arguments_are_usage_errors() {
         "invite --precode",
         "invite --ttl 300",
         "invite --guest --service files",
+        "invite --guest --ttl 300",
         "invite --guest --precode",
         "recovery-card export card --paper-plaintext",
         "recovery-card export card --confirm-plaintext-paper",
@@ -1548,6 +1548,187 @@ async fn with_local_api<T>(
     let (result, served) = tokio::join!(exchange(client), daemon);
     served.unwrap();
     result
+}
+
+#[cfg(unix)]
+async fn run_invite(server: &LocalApiServer, line: &str) -> (i32, String) {
+    let scratch = Scratch::new();
+    let socket = scratch.path().join("control.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let mut cli = parse(line).unwrap();
+    cli.endpoint.socket = Some(socket);
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut out = Output::new(cli.json, &mut stdout, &mut stderr);
+    let serve = async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        drop(listener);
+        Box::pin(server.serve_stream(
+            stream,
+            |_| {
+                Ok(LocalApiConnectionContext {
+                    tier: LocalApiAccessTier::Admin,
+                    caller_id: "guest-cli-test".into(),
+                    transport_label: "unix".into(),
+                })
+            },
+            Default::default(),
+        ))
+        .await
+        .unwrap();
+    };
+    let (exit, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(super::dispatch(cli, &mut out), serve)
+    })
+    .await
+    .expect("guest invitation stalled");
+    assert!(stderr.is_empty());
+    (exit.unwrap(), String::from_utf8(stdout).unwrap())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
+    use std::{net::Ipv4Addr, sync::Arc};
+
+    use miocube_native::{
+        local_api::host_features::read_host_features,
+        native_client::NativeClient,
+        resources::{ResourceConfig, ResourceTable},
+        service_policy::{GuestInvitation, Service, ServiceRule, now},
+    };
+
+    let dir = Scratch::new();
+    let node_dir = dir.path().join("node");
+    let client = Arc::new(
+        NativeClient::create_with_resources(
+            &node_dir,
+            Ipv4Addr::LOCALHOST,
+            ResourceConfig::with_defaults(ResourceTable {
+                revision: 1,
+                resources: vec![],
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    client
+        .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
+        .await
+        .unwrap();
+    client.acknowledge_recovery_saved().await.unwrap();
+    let provider = client.status().await.node.node_id;
+    for service in [Service::Files, Service::Terminal] {
+        client
+            .set_service_rule(
+                provider,
+                service,
+                None,
+                ServiceRule {
+                    guests: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let server = LocalApiServer::new_with_client(
+        client.clone(),
+        dir.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        Default::default(),
+    );
+
+    let before = now();
+    let (exit, text) = run_invite(
+        &server,
+        "invite --guest --service files --ttl 300 --alias visitor",
+    )
+    .await;
+    assert_eq!(exit, 0);
+    let mut lines = text.lines();
+    let header = lines.next().unwrap();
+    let single = GuestInvitation::decode(lines.next().unwrap().as_bytes()).unwrap();
+    assert!(lines.next().is_none());
+    let details = single.details().unwrap();
+    assert_eq!(details.service, Service::Files);
+    assert!((before + 300..=now() + 300).contains(&details.expires));
+    assert!(header.contains(&single.id().to_string()));
+    assert!(header.contains(&(details.expires * 1000).to_string()));
+    let guests = read_host_features(&client, &node_dir, false, false)
+        .await
+        .guests
+        .unwrap();
+    assert_eq!(guests.len(), 1);
+    assert_eq!(guests[0].id.to_string(), single.id().to_string());
+    assert_eq!(guests[0].alias.as_deref(), Some("visitor"));
+    assert_eq!(guests[0].expires_at_unix_ms, details.expires * 1000);
+
+    let (exit, json) = run_invite(
+        &server,
+        "invite --guest --service terminal --service files --ttl 900 --alias guest --json",
+    )
+    .await;
+    assert_eq!(exit, 0);
+    let batch: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(batch["status"], "guest_invitations");
+    let items = batch["outcomes"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_ne!(items[0]["guest_id"], items[1]["guest_id"]);
+    for (item, service) in items.iter().zip([Service::Terminal, Service::Files]) {
+        assert_eq!(item["status"], "issued");
+        assert_eq!(item["service"], serde_json::json!(service));
+        let link = item["invitation_text"].as_str().unwrap();
+        let invite = GuestInvitation::decode(link.as_bytes()).unwrap();
+        let details = invite.details().unwrap();
+        assert_eq!(details.service, service);
+        assert_eq!(item["guest_id"], invite.id().to_string());
+        assert_eq!(item["expires_at_unix_ms"], details.expires * 1000);
+    }
+
+    let (exit, json) = run_invite(
+        &server,
+        "invite --guest --service files --service clipboard --ttl 120 --json",
+    )
+    .await;
+    assert_eq!(exit, Exit::Failed as i32);
+    let mixed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let items = mixed["outcomes"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["status"], "issued");
+    let link = items[0]["invitation_text"].as_str().unwrap();
+    let issued = GuestInvitation::decode(link.as_bytes()).unwrap();
+    assert_eq!(issued.details().unwrap().service, Service::Files);
+    assert_eq!(items[0]["guest_id"], issued.id().to_string());
+    assert_eq!(
+        items[1],
+        serde_json::json!({
+            "service": "clipboard", "status": "rejected", "code": "permission_denied",
+            "message": "guest sharing disabled by effective rule"
+        })
+    );
+    let (exit, text) = run_invite(
+        &server,
+        "invite --guest --service clipboard --service web --ttl 120",
+    )
+    .await;
+    assert_eq!(exit, Exit::Failed as i32);
+    for service in ["clipboard", "web"] {
+        assert!(text.contains(&format!(
+            "{service}: rejected (permission_denied): guest sharing disabled by effective rule"
+        )));
+    }
+    let guests = read_host_features(&client, &node_dir, false, false)
+        .await
+        .guests
+        .unwrap();
+    assert_eq!(guests.len(), 4);
+    let grant = guests
+        .iter()
+        .find(|g| g.id.to_string() == issued.id().to_string())
+        .unwrap();
+    assert!(!grant.ended && grant.node.is_none() && grant.expires_at_unix_ms > now() * 1000);
+    server.shutdown().await;
 }
 
 #[tokio::test]

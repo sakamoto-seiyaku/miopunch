@@ -12,8 +12,8 @@ use tokio::sync::{mpsc, oneshot};
 use miocube_types::{
     NetworkId, NodeId,
     host_ipc::{
-        LocalApiAdminResult, LocalApiErrorCode, LocalApiEvent, LocalApiResponse, LocalApiStage,
-        MemberPingDto,
+        LocalApiAdminResult, LocalApiErrorCode, LocalApiEvent, LocalApiGuestOutcome,
+        LocalApiResponse, LocalApiStage, MemberPingDto,
     },
     virtual_network::{
         OverlayProbeState, SubnetAcceptMode, SubnetOfferApproval, SubnetRouteBlockReason,
@@ -177,6 +177,13 @@ impl<'a> Output<'a> {
             }
             LocalApiResponse::PeerPing { replies, .. }
                 if !replies.iter().any(|reply| reply.response_time_us.is_some()) =>
+            {
+                Exit::Failed
+            }
+            LocalApiResponse::GuestInvitations { outcomes }
+                if outcomes
+                    .iter()
+                    .any(|item| matches!(item, LocalApiGuestOutcome::Rejected { .. })) =>
             {
                 Exit::Failed
             }
@@ -967,16 +974,31 @@ fn render_response(
         }
         LocalApiResponse::PairingStarted { pairing_text } => writeln!(out, "{}", &**pairing_text),
         LocalApiResponse::Invitation { invitation_text } => writeln!(out, "{}", &**invitation_text),
-        LocalApiResponse::GuestInvitation {
-            invitation_text,
-            guest_id,
-            expires_at_unix_ms,
-        } => {
-            writeln!(
-                out,
-                "Guest {guest_id} expires at Unix time {expires_at_unix_ms} ms"
-            )?;
-            writeln!(out, "{}", &**invitation_text)
+        LocalApiResponse::GuestInvitations { outcomes } => {
+            for item in outcomes {
+                match item {
+                    LocalApiGuestOutcome::Issued(invite) => {
+                        writeln!(
+                            out,
+                            "{}: guest {} expires at Unix time {} ms",
+                            invite.service, invite.guest_id, invite.expires_at_unix_ms
+                        )?;
+                        writeln!(out, "{}", invite.invitation_text.as_str())?;
+                    }
+                    LocalApiGuestOutcome::Rejected {
+                        service,
+                        code,
+                        message,
+                    } => writeln!(
+                        out,
+                        "{}: rejected ({}): {}",
+                        terminal_text(service),
+                        label(code),
+                        terminal_text(message)
+                    )?,
+                }
+            }
+            Ok(())
         }
         LocalApiResponse::Requests { requests } => table(
             out,

@@ -172,9 +172,7 @@ pub async fn write_head(stream: &mut DataStream, head: &impl Serialize) -> io::R
     }
     stream.write_chunk(&bytes).await
 }
-pub async fn read_head<T: serde::de::DeserializeOwned>(
-    stream: &mut DataStream,
-) -> io::Result<T> {
+pub async fn read_head<T: serde::de::DeserializeOwned>(stream: &mut DataStream) -> io::Result<T> {
     let bytes = stream.read_chunk().await?;
     if bytes.len() > MAX_HEADERS {
         return Err(invalid("Web headers too large"));
@@ -379,6 +377,119 @@ pub fn decode_socket_message(record: &[u8]) -> io::Result<WebSocketMessage> {
     message.validate()?;
     Ok(message)
 }
+
+const SOCKET_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run both directions until the remote close has been delivered and, on a
+/// member stream, acknowledged. The host races this entire future against
+/// cancellation and disconnect, then publishes its outcome before dropping
+/// the incoming sender (which makes the terminal read observable).
+pub async fn consume_socket(
+    writer: &mut crate::data_stream::DataWriter,
+    reader: &mut crate::data_stream::DataReader,
+    mut outgoing: mpsc::Receiver<WebSocketMessage>,
+    incoming: &mpsc::Sender<WebSocketMessage>,
+    receipt: bool,
+) -> io::Result<()> {
+    use n0_future::time::timeout;
+
+    let stop = CancellationToken::new();
+    let stopped = stop.cancelled();
+    let sending = async move {
+        tokio::pin!(stopped);
+        loop {
+            let message = tokio::select! {
+                biased;
+                _ = &mut stopped => break,
+                message = outgoing.recv() => message.ok_or(io::ErrorKind::BrokenPipe)?,
+            };
+            write_socket_message(writer, &message).await?;
+            if message.is_close() {
+                break;
+            }
+        }
+        Ok::<_, io::Error>(writer)
+    };
+    let receiving = async {
+        loop {
+            let message = read_socket_message(reader).await?;
+            let closed = message.is_close();
+            incoming
+                .send(message)
+                .await
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            if closed {
+                return Ok::<_, io::Error>(());
+            }
+        }
+    };
+    tokio::pin!(sending, receiving);
+    let sent = tokio::select! {
+        biased;
+        result = &mut receiving => {
+            result?;
+            stop.cancel();
+            None
+        }
+        result = &mut sending => {
+            let writer = result?;
+            timeout(SOCKET_CLOSE_TIMEOUT, receiving)
+                .await
+                .map_err(|_| io::ErrorKind::TimedOut)??;
+            Some(writer)
+        }
+    };
+    if receipt {
+        timeout(SOCKET_CLOSE_TIMEOUT, async {
+            // A cancelled partial write poisons the writer. Finish just that
+            // record within the receipt budget, never dequeue another one.
+            let writer = match sent {
+                Some(writer) => writer,
+                None => sending.await?,
+            };
+            writer.write_chunk(&[]).await?;
+            writer.finish()
+        })
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
+    }
+    Ok(())
+}
+
+/// Enqueue and handshake share a deadline. The host supplies the exact owner
+/// to join and retires its handle on either outcome.
+pub async fn close_socket(
+    cancel: &CancellationToken,
+    outgoing: &mpsc::Sender<WebSocketMessage>,
+    joined: impl Future<Output = ()>,
+) -> Result<(), &'static str> {
+    use n0_future::time::timeout;
+
+    let _close_owner = cancel.clone().drop_guard();
+    tokio::pin!(joined);
+    let protocol = async {
+        if !cancel.is_cancelled() {
+            // A remote-first close can already have stopped the sender.
+            // Only the owner's terminal outcome determines success.
+            let _ = outgoing
+                .send(WebSocketMessage::Close {
+                    code: 1000,
+                    reason: String::new(),
+                })
+                .await;
+        }
+        joined.as_mut().await;
+    };
+    if timeout(SOCKET_CLOSE_TIMEOUT, protocol).await.is_ok() {
+        return Ok(());
+    }
+    cancel.cancel();
+    timeout(Duration::from_secs(1), joined)
+        .await
+        .map_err(|_| "WebSocket cancelled owner did not finish")?;
+    Err("WebSocket close handshake did not finish")
+}
+
 pub(crate) async fn open_socket(
     connection: &iroh::endpoint::Connection,
     url: String,
@@ -426,5 +537,149 @@ mod body_base64 {
             return Err(serde::de::Error::custom("Web body too large"));
         }
         STANDARD.decode(value).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod socket_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Length-prefixed close, code 1000, no reason.
+    const CLOSE: &[u8] = &[0, 0, 0, 3, 8, 3, 232];
+
+    #[tokio::test]
+    async fn remote_close_stops_queued_sends_and_only_members_acknowledge() {
+        for member in [false, true] {
+            let (stream, mut wire, mut peer) = DataStream::local(64);
+            let (mut writer, mut reader) = stream.split();
+            let (send, outgoing) = mpsc::channel(1);
+            let (incoming, mut read) = mpsc::channel(1);
+            send.try_send(WebSocketMessage::Text {
+                text: "late".into(),
+            })
+            .unwrap();
+            peer.write_all(CLOSE).await.unwrap();
+            consume_socket(&mut writer, &mut reader, outgoing, &incoming, member)
+                .await
+                .unwrap();
+            assert!(read.try_recv().unwrap().is_close());
+            if member {
+                assert_eq!(
+                    writer.write_chunk(&[]).await.unwrap_err().kind(),
+                    io::ErrorKind::BrokenPipe
+                );
+            }
+            drop(writer);
+            let mut records = Vec::new();
+            wire.read_to_end(&mut records).await.unwrap();
+            assert_eq!(records, if member { vec![0; 4] } else { vec![] });
+        }
+    }
+
+    #[tokio::test]
+    async fn local_close_drains_the_partial_read_before_acknowledging() {
+        let (stream, mut wire, mut peer) = DataStream::local(64);
+        let (mut writer, mut reader) = stream.split();
+        let (send, outgoing) = mpsc::channel(1);
+        let (incoming, mut read) = mpsc::channel(2);
+        let cancel = CancellationToken::new();
+        peer.write_all(&[0, 0]).await.unwrap();
+        let consumer = consume_socket(&mut writer, &mut reader, outgoing, &incoming, true);
+        let close = close_socket(&cancel, &send, async {
+            consumer.await.unwrap();
+        });
+        let target = async {
+            let mut local = [0; 7];
+            wire.read_exact(&mut local).await.unwrap();
+            assert_eq!(&local[..], CLOSE);
+            peer.write_all(&[0, 2, 1, b'x']).await.unwrap();
+            peer.write_all(CLOSE).await.unwrap();
+            assert_eq!(wire.read_u32().await.unwrap(), 0);
+            assert_eq!(wire.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(close, target)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(matches!(read.try_recv(), Ok(WebSocketMessage::Text { text }) if text == "x"));
+        assert!(read.try_recv().unwrap().is_close());
+    }
+
+    #[tokio::test]
+    async fn sending_close_alone_never_completes_the_handshake() {
+        let (stream, mut wire, _peer) = DataStream::local(64);
+        let (mut writer, mut reader) = stream.split();
+        let (send, outgoing) = mpsc::channel(1);
+        let (incoming, mut read) = mpsc::channel(1);
+        send.try_send(WebSocketMessage::Close {
+            code: 1000,
+            reason: String::new(),
+        })
+        .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_millis(6250),
+            consume_socket(&mut writer, &mut reader, outgoing, &incoming, true),
+        )
+        .await
+        .expect("receive drain did not time out");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(read.try_recv().is_err());
+        drop(writer);
+        let mut records = Vec::new();
+        wire.read_to_end(&mut records).await.unwrap();
+        assert_eq!(records, CLOSE);
+    }
+
+    #[tokio::test]
+    async fn remote_close_finishes_the_in_flight_record_before_the_receipt() {
+        let (stream, mut wire, mut peer) = DataStream::local(8);
+        let (mut writer, mut reader) = stream.split();
+        let (send, outgoing) = mpsc::channel(1);
+        let (incoming, mut read) = mpsc::channel(1);
+        send.try_send(WebSocketMessage::Binary { data: vec![7; 32] })
+            .unwrap();
+        let consumer = consume_socket(&mut writer, &mut reader, outgoing, &incoming, true);
+        let target = async {
+            assert_eq!(wire.read_u32().await.unwrap(), 33);
+            assert_eq!(wire.read_u8().await.unwrap(), 2);
+            peer.write_all(CLOSE).await.unwrap();
+            assert!(read.recv().await.unwrap().is_close());
+            let mut bytes = [0; 32];
+            wire.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, [7; 32]);
+            assert_eq!(wire.read_u32().await.unwrap(), 0);
+            assert_eq!(wire.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(consumer, target)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_blocked_member_receipt_fails_without_an_explicit_close() {
+        let (stream, mut wire, mut peer) = DataStream::local(1);
+        let (mut writer, mut reader) = stream.split();
+        let (_send, outgoing) = mpsc::channel(1);
+        let (incoming, mut read) = mpsc::channel(1);
+        let consumer = consume_socket(&mut writer, &mut reader, outgoing, &incoming, true);
+        let started = std::time::Instant::now();
+        let (result, sent) = tokio::time::timeout(Duration::from_millis(6250), async {
+            tokio::join!(consumer, peer.write_all(CLOSE))
+        })
+        .await
+        .expect("receipt did not time out");
+        sent.unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= SOCKET_CLOSE_TIMEOUT);
+        assert!(read.try_recv().unwrap().is_close());
+        // Exactly one byte of the empty record fit before the timeout.
+        assert_eq!(wire.read_u8().await.unwrap(), 0);
+        assert_eq!(wire.read(&mut [0]).await.unwrap(), 0);
     }
 }

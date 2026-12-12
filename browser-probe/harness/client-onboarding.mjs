@@ -44,6 +44,19 @@ const server = http.createServer(async (request, response) => {
     response.writeHead(404); response.end();
   }
 });
+// A loopback target for an admitted Native Web provider. Send the close in
+// the same flight as the upgrade, before any consumer close can be enqueued.
+server.on('upgrade', (request, socket) => {
+  const key = request.headers['sec-websocket-key'];
+  if (request.url !== '/socket-close' || !key) return socket.destroy();
+  const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  socket.on('error', () => socket.destroy());
+  socket.setTimeout(7000, () => socket.destroy());
+  socket.resume();
+  socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+    `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  socket.end(Buffer.from([0x88, 2, 0x03, 0xe8]));
+});
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const address = `http://127.0.0.1:${server.address().port}/`;
 await mkdir(privateDirectory, { recursive: true, mode: 0o700 });
@@ -96,6 +109,45 @@ async function dispatch(command) {
   }
   const actor = actors.get(name);
   if (!actor) throw new Error('unknown actor');
+  // Allow this origin on the local provider, then pass its peer ID to each case.
+  if (op === 'web_socket_close_target') return address;
+  if (op === 'web_socket_remote_close' || op === 'web_socket_blocked_ack') {
+    return actor.page.evaluate(async ([peer, url, blocked]) => {
+      const node = window.node;
+      const status = () => JSON.parse(node.web_status());
+      const before = status();
+      if (blocked) {
+        if (!node.hold_next_web_socket_receipt) throw new Error('requires miocube-test-hooks WASM');
+        node.hold_next_web_socket_receipt();
+      }
+      const { id } = JSON.parse(await node.open_web_socket(peer, url, '[]'));
+      const read = async ms => JSON.parse(await node.read_web_socket(id, ms));
+      let closed, elapsed;
+      try {
+        const frame = await read(5000);
+        if (!frame.closed || frame.message?.type !== 'close' || frame.message.code !== 1000)
+          throw new Error('missing target close frame');
+        // Observe autonomous completion before calling close: the explicit
+        // close deadline must not be what unblocks a stuck receipt.
+        const start = performance.now();
+        let terminal = await read(5000);
+        if (terminal.pending) terminal = await read(1000);
+        elapsed = performance.now() - start;
+        if (!terminal.closed || terminal.failed !== blocked || elapsed > 6250 || (blocked && elapsed < 4500))
+          throw new Error(`unexpected terminal read after ${elapsed}ms: ${JSON.stringify(terminal)}`);
+      } finally {
+        closed = JSON.parse(await node.close_web_socket(id));
+      }
+      const after = status();
+      if (!closed.closed || closed.failed !== blocked || after.active_operations !== before.active_operations ||
+          after.socket_handles !== before.socket_handles) throw new Error('inconsistent close or retained Web owner');
+      if (blocked) {
+        const prefix = await node.held_web_socket_receipt();
+        if (prefix.length !== 1 || prefix[0] !== 0) throw new Error('member receipt did not block mid-write');
+      }
+      return { closed, elapsed, active: after.active_operations, handles: after.socket_handles };
+    }, [args[0], address.replace('http:', 'ws:') + 'socket-close', op === 'web_socket_blocked_ack']);
+  }
   if (op === 'duplicate_start') {
     const page = await actor.context.newPage();
     try {

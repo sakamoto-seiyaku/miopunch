@@ -21,6 +21,10 @@ pub(super) struct BrowserWeb {
     requests: RefCell<BTreeMap<u64, Rc<RequestSlot>>>,
     responses: RefCell<BTreeMap<u64, Arc<web::ResponseSlot>>>,
     sockets: RefCell<BTreeMap<u64, Rc<Socket>>>,
+    #[cfg(feature = "miocube-test-hooks")]
+    next_socket_writer: Cell<Option<crate::data_stream::DataWriter>>,
+    #[cfg(feature = "miocube-test-hooks")]
+    receipt_probe: Cell<Option<tokio::io::DuplexStream>>,
     joined: Notify,
     connecting: Mutex<()>,
 }
@@ -151,69 +155,27 @@ impl BrowserWeb {
     async fn duplex(
         owner: OperationOwner,
         stream: crate::data_stream::DataStream,
-        mut outgoing: mpsc::Receiver<WebSocketMessage>,
+        outgoing: mpsc::Receiver<WebSocketMessage>,
         incoming: mpsc::Sender<WebSocketMessage>,
         outcome: Rc<Cell<Option<bool>>>,
+        #[cfg(feature = "miocube-test-hooks")] pressure: Option<crate::data_stream::DataWriter>,
     ) {
+        let connection = owner
+            .connection
+            .as_ref()
+            .expect("attached WebSocket connection");
         let (mut writer, mut reader) = stream.split();
-        let completed = {
-            let sending = async {
-                loop {
-                    let message = outgoing.recv().await.ok_or_else(rejected)?;
-                    let closed = message.is_close();
-                    web::write_socket_message(&mut writer, &message)
-                        .await
-                        .map_err(error)?;
-                    if closed {
-                        return Ok::<_, JsValue>(());
-                    }
-                }
-            }
-            .fuse();
-            let receiving = async {
-                loop {
-                    let message = web::read_socket_message(&mut reader).await.map_err(error)?;
-                    let closed = message.is_close();
-                    incoming.send(message).await.map_err(error)?;
-                    if closed {
-                        return Ok::<_, JsValue>(());
-                    }
-                }
-            }
-            .fuse();
-            let stop = owner.cancel.cancelled().fuse();
-            let peer_closed = owner
-                .connection
-                .as_ref()
-                .expect("attached WebSocket connection")
-                .closed()
-                .fuse();
-            futures_util::pin_mut!(sending, receiving, stop, peer_closed);
-            // These are persistent directional futures, not per-message selects
-            // that could discard a partially read shared wire record.
-            futures_util::select_biased! {
-                _ = stop => false,
-                result = receiving => result.is_ok(),
-                _ = peer_closed => false,
-                result = sending => {
-                    if result.is_ok() {
-                        let drain = n0_future::time::timeout(Duration::from_secs(5), receiving).fuse();
-                        futures_util::pin_mut!(drain);
-                        futures_util::select_biased! { _ = stop => false, result = drain => result.is_ok_and(|result| result.is_ok()), _ = peer_closed => false }
-                    } else { false }
-                },
-            }
-        };
-        let completed = if completed && owner.connection.as_ref().is_some_and(Connection::is_member)
-        {
-            n0_future::time::timeout(Duration::from_secs(5), async {
-                writer.write_chunk(&[]).await?;
-                writer.finish()
-            })
-            .await
-            .is_ok_and(|result| result.is_ok())
-        } else {
-            completed
+        // Keep the real member stream alive. Only the post-upgrade write
+        // direction is constrained in the remote-first pressure fixture.
+        #[cfg(feature = "miocube-test-hooks")]
+        let _member_writer = pressure.map(|blocked| std::mem::replace(&mut writer, blocked));
+        let completed = tokio::select! {
+            biased;
+            _ = owner.cancel.cancelled() => false,
+            result = web::consume_socket(
+                &mut writer, &mut reader, outgoing, &incoming, connection.is_member(),
+            ) => result.is_ok(),
+            _ = connection.closed() => false,
         };
         owner.completed.set(completed);
         outcome.set(Some(completed));
@@ -222,6 +184,27 @@ impl BrowserWeb {
 impl Drop for BrowserWeb {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+#[cfg(feature = "miocube-test-hooks")]
+#[wasm_bindgen]
+impl BrowserNetwork {
+    pub fn hold_next_web_socket_receipt(&self) {
+        // Even the empty record requires four length bytes. Leave space for
+        // exactly one so the harness can prove a write actually started.
+        let (stream, probe, _) = crate::data_stream::DataStream::local(1);
+        self.web.next_socket_writer.set(Some(stream.split().0));
+        self.web.receipt_probe.set(Some(probe));
+    }
+
+    pub async fn held_web_socket_receipt(&self) -> Result<Vec<u8>, JsValue> {
+        use tokio::io::AsyncReadExt;
+
+        let mut probe = self.web.receipt_probe.take().ok_or_else(rejected)?;
+        let mut bytes = Vec::new();
+        probe.read_to_end(&mut bytes).await.map_err(error)?;
+        Ok(bytes)
     }
 }
 
@@ -415,6 +398,8 @@ impl BrowserNetwork {
         url: String,
         headers: String,
     ) -> Result<String, JsValue> {
+        #[cfg(feature = "miocube-test-hooks")]
+        let pressure = self.web.next_socket_writer.take();
         self.require_device_ready()?;
         self.check_store().await?;
         if self.web.sockets.borrow().len() >= MAX_OPERATIONS
@@ -467,7 +452,13 @@ impl BrowserNetwork {
             }),
         );
         wasm_bindgen_futures::spawn_local(BrowserWeb::duplex(
-            owner, stream, outgoing, incoming, outcome,
+            owner,
+            stream,
+            outgoing,
+            incoming,
+            outcome,
+            #[cfg(feature = "miocube-test-hooks")]
+            pressure,
         ));
         Ok(serde_json::json!({"id":id.to_string(),"headers":ready.headers,"max_message_bytes":web::MAX_SOCKET_MESSAGE}).to_string())
     }
@@ -517,34 +508,14 @@ impl BrowserNetwork {
     pub async fn close_web_socket(&self, id: String) -> Result<String, JsValue> {
         let socket = self.web.socket(&id)?;
         let identifier = id.parse::<u64>().map_err(error)?;
-        let _close_owner = socket.cancel.clone().drop_guard();
-        // Match Native: enqueue and handshake share one protocol deadline;
-        // then cancellation joins this exact owner within its cleanup budget.
-        let protocol = n0_future::time::timeout(Duration::from_secs(5), async {
-            if !socket.cancel.is_cancelled() {
-                let _ = self
-                    .send_web_socket(
-                        id.clone(),
-                        serde_json::json!({"type":"close","code":1000,"reason":""}).to_string(),
-                    )
-                    .await;
-            }
-            self.web.socket_joined(identifier).await;
-        })
+        let closed = web::close_socket(
+            &socket.cancel,
+            &socket.outgoing,
+            self.web.socket_joined(identifier),
+        )
         .await;
-        if protocol.is_err() {
-            socket.cancel.cancel();
-        }
-        let joined =
-            n0_future::time::timeout(Duration::from_secs(1), self.web.socket_joined(identifier))
-                .await;
         self.web.sockets.borrow_mut().remove(&identifier);
-        if joined.is_err() {
-            return Err(error("WebSocket cancelled owner did not finish"));
-        }
-        if protocol.is_err() {
-            return Err(error("WebSocket close handshake did not finish"));
-        }
+        closed.map_err(error)?;
         Ok(
             serde_json::json!({"closed":true,"failed":socket.outcome.get() != Some(true)})
                 .to_string(),

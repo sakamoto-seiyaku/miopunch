@@ -1,9 +1,11 @@
 # Rust build cache
 
-Use one cache at the repository's `target/`. Native, WASM and Android artifacts
-already occupy their own Cargo target subdirectories. A new verification output
-directory is for receipts and selected immutable artifacts, not another Cargo
-cache. Do not clone `target`, its `deps`, or its incremental directories.
+Use one **200 GiB** budget for the repository's entire `target/`. Ordinary
+`run`, `quick` and workspace tests reuse the root cache. Parallel checks use
+stable lanes at `target/lanes/{nsh,win,wasm,rtc}` for NSH, Windows, browser
+WASM and host `rtc-probe` respectively. Each has its own `.miocube-build.lock`.
+The first build in each lane warms its own dependencies. Never copy `target/`,
+`deps` or incremental files into a lane or receipt directory.
 
 These requirements also cover throwaway drivers, worktrees and delegated work.
 The invocation's location does not justify a new cache. Run Rust unit and
@@ -64,16 +66,19 @@ receipts in `.artifacts/receipts/`. Rotation skips active receipts, so concurren
 runs can temporarily exceed the 3-directory retention limit.
 
 ```sh
-# Fast inner-loop incremental checks (1-5s):
+# Inner-loop incremental checks:
 rtk proxy python3 scripts/cargo_cache.py quick
 rtk proxy python3 scripts/cargo_cache.py quick --nsh
 rtk proxy python3 scripts/cargo_cache.py quick --win
 rtk proxy python3 scripts/cargo_cache.py quick --wasm
 
-# Offline parallel tests, or just one integration target with a name filter:
+# Offline parallel tests, with optional platform checks:
 rtk proxy python3 scripts/cargo_cache.py fast-test
-rtk proxy python3 scripts/cargo_cache.py fast-test --rust-only --no-nsh \
-  -p miocube-native --test management_it -j 6 -- offline_replica
+rtk proxy python3 scripts/cargo_cache.py fast-test --with-cross
+rtk proxy python3 scripts/cargo_cache.py cross-check
+
+# Rerun matching cases without changing the default Cargo package selection:
+rtk proxy python3 scripts/cargo_cache.py fast-test -- -E 'test(offline_replica)'
 
 # Batched tests or explicit Cargo commands:
 rtk proxy python3 scripts/cargo_cache.py run -- \
@@ -95,37 +100,46 @@ rtk proxy python3 scripts/cargo_cache.py gate --with-windows
 ```
 
 Use `--features` with any quick scope. Use `-p` for workspace checks only;
-`--nsh`, `--win` and `--wasm` already select a manifest.
+`--nsh`, `--win` and `--wasm` already select a manifest and lane. Host
+`quick` and `fast-test` with `--features rtc-probe` use the RTC lane.
+`gate` runs lanes concurrently and keeps steps in order within each lane.
 
 `fast-test` defaults to all MioCube host packages in the main workspace.
 Use `--include-vendor` for the full workspace (including `vendor/*`); explicit
-`-p` selections take precedence. The selected packages (`--lib --tests`) and NSH
-(`--lib`) compile under one cache lease. After releasing it, the two Rust suites run
-in order, alongside Python `scripts/test_*.py` and Node harness `*.test.mjs`.
-Nextest schedules individual cases on all CPUs by default (`-j N` or `--jobs N`
-to limit concurrency), skips ignored tests and never retries. Nextest 0.9.152
-reuses the warmed `--no-run` selection; without nextest the runner uses
-`cargo test --no-fail-fast`.
+`-p` selections take precedence. Workspace (`--lib --tests`) and NSH (`--lib`)
+build concurrently while Python and Node tests run. Each Rust suite releases
+its own build lease and starts testing as soon as its binaries are ready.
+Nextest prioritizes long history, rotation and file transfer cases, skips
+ignored tests and never retries. Use `-j N` to limit test threads per suite.
+Without nextest the runner uses `cargo test --no-fail-fast`.
 
-Use `--rust-only` to skip Python and Node, `--no-nsh` to skip NSH, and `--no-it`
+`cross-check` runs pure NSH UI, Windows NSH binaries/library/tests, browser
+WASM and Android Kotlin/D8 checks. `fast-test --with-cross` overlaps these
+with local tests, queuing pure UI after the NSH suite. Both commands accept
+`--no-android`; a missing Android builder, SDK or kotlinc reports a skip.
+
+Use `--rust-only` to skip Python and Node, `--no-nsh` to skip NSH tests, and `--no-it`
 for Rust libraries only. `-p`, `--features` and repeated `--test` select workspace
-targets. Pass nextest filters after `--` (for example `-- -E 'test(sync)'`).
-All runnable suites finish even after a build or test failure. Check
-`.artifacts/receipts/*-fast-test/summary.json` for timings and counts and
-`failures.txt` for failing names and output tails. Any failure returns 1.
+targets. To reuse a warm build, keep those options unchanged and pass nextest
+filters after `--`. Only the run command receives the filters.
 
-`.cargo/config.toml` sets `[profile.dev.package."*"] opt-level = 2` so
-third-party cryptographic and transport dependencies (`ring`, `ed25519`,
-`iroh`, `noq`, `tokio`) execute at near-release speed during `cargo test` and
-Windows `--debug` runs while local workspace crates stay at `opt-level = 0`
-with `incremental = true` for fast rebuilds.
+`fast-test` and `cross-check` finish independent work after failures and
+return 1 if any group failed. Their receipts under `.artifacts/receipts/`
+include `failures.txt` and `summary.json`. Use `totalSeconds` for wall time:
+`compileSeconds` and `executionSeconds` overlap, so don't add them together.
 
-The entry point serializes compilation, checks free space and cache size,
+`.cargo/config.toml` uses `[profile.dev.package."*"]` for non-workspace
+dependencies and explicit `[profile.dev.package.<name>]` overrides for all
+ten vendored workspace crates, `miocube-core` and `miocube-types`. These use
+`opt-level = 2` in dev/test to speed up transport and DAG replay. Hosts,
+CLI, browser and native integration tests retain level 0 and incremental builds.
+
+The entry point serializes compilation within each lane, checks free space and cache size,
 automatically bounds linked executables per profile to the 3 newest outputs
 (while preserving all executables emitted in the current invocation and active
 `.rlib`/`.rmeta` dependencies), and records Cargo's actual `fresh`/rebuilt
 artifact counts and raw logs. Its defaults require 10 GiB free and bound the
-shared cache to 150 GiB before starting another build. Host Linux ELF linking
+shared cache to 200 GiB before starting another build. Host Linux ELF linking
 routes through `scripts/linux-mold-linker.sh` (`mold` when installed, falling
 back to `cc`), and Windows PE/COFF cross-linking routes through
 `scripts/windows-lld-linker.sh` (`x86_64-w64-mingw32-gcc -fuse-ld=lld` on the
@@ -248,6 +262,8 @@ rtk proxy python3 scripts/cargo_cache.py prune --keep-versions 3
 rtk proxy python3 scripts/cargo_cache.py cleanup-incremental
 ```
 
+Both cleanup commands cover the root and lane caches, including target triples,
+and refuse cleanup while a build or Rust test lease is active.
 `prune --keep-versions 3` keeps at most the 3 newest linked executables per
 profile and prunes superseded crate library/incremental versions outside the
 active 48-hour fingerprint window while preserving active dependency `.rlib`/`.rmeta`

@@ -839,12 +839,18 @@ impl<T> Driver<T> {
         false
     }
 
-    async fn next(&mut self, commands: &mut CommandLoop<Action>) -> Event<T> {
-        poll_fn(|cx| {
-            if self.epoch != commands.epoch() {
-                self.jobs.clear();
-                self.epoch = commands.epoch();
-            }
+    fn sync_epoch(&mut self, epoch: NodeEpoch) {
+        if self.epoch != epoch {
+            self.jobs.clear();
+            self.epoch = epoch;
+        }
+    }
+
+    fn next(&mut self, commands: &mut CommandLoop<Action>) -> impl Future<Output = Event<T>> {
+        // Release retired futures when constructing the select, even if a
+        // snapshot or a feature completion wins before we are polled.
+        self.sync_epoch(commands.epoch());
+        poll_fn(move |cx| {
             // Admit a burst before dispatch, so quit supersedes queued work.
             // Include the complete backlog, but don't let a concurrent
             // producer keep us here indefinitely. One extra poll registers
@@ -855,14 +861,13 @@ impl<T> Driver<T> {
                     Poll::Ready(Some(action)) => {
                         commands.submit(self.epoch, action);
                         if self.epoch != commands.epoch() {
-                            self.jobs.clear();
-                            self.epoch = commands.epoch();
+                            self.sync_epoch(commands.epoch());
                             break;
                         }
                     }
                     Poll::Ready(None) => {
                         commands.request_shutdown();
-                        self.jobs.clear();
+                        self.sync_epoch(commands.epoch());
                         return Poll::Ready(Event::Closed);
                     }
                     Poll::Pending => {
@@ -888,7 +893,6 @@ impl<T> Driver<T> {
             }
             Poll::Pending
         })
-        .await
     }
 }
 

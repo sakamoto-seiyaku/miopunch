@@ -10,6 +10,13 @@ use std::{
     path::PathBuf,
 };
 
+#[cfg(all(any(not(target_os = "android"), test), feature = "host-runtime"))]
+use miocube_native::native_client::{ClientError, FileShareItem};
+#[cfg(feature = "host-runtime")]
+use miocube_native::{
+    file_transfer::{FileError, FileState, FileTaskStatus},
+    native_client::{FileReceiveFolder, FileShareItemOutcome, FileShareStatus},
+};
 #[cfg(all(not(feature = "host-runtime"), any(not(target_os = "android"), test)))]
 use miocube_types::host_ipc::FileShareItemDto as FileShareItem;
 #[cfg(not(feature = "host-runtime"))]
@@ -21,13 +28,6 @@ use miocube_types::{
         FileTaskStatusDto as FileTaskStatus,
     },
 };
-#[cfg(all(any(not(target_os = "android"), test), feature = "host-runtime"))]
-use miocube_native::native_client::{ClientError, FileShareItem};
-#[cfg(feature = "host-runtime")]
-use miocube_native::{
-    file_transfer::{FileError, FileState, FileTaskStatus},
-    native_client::{FileReceiveFolder, FileShareItemOutcome, FileShareStatus},
-};
 #[cfg(all(not(target_os = "android"), not(feature = "host-runtime")))]
 type ClientError = Box<dyn std::error::Error + Send + Sync>;
 use nsh_core::{
@@ -37,7 +37,7 @@ use nsh_core::{
 };
 #[cfg(not(target_os = "android"))]
 use nsh_core::{element, file_dialog::OpenDialog};
-#[cfg(any(not(target_os = "android"), test))]
+#[cfg(any(not(target_os = "android"), feature = "host-runtime", test))]
 use tokio::sync::oneshot;
 
 #[cfg(any(test, feature = "host-runtime"))]
@@ -590,6 +590,24 @@ pub(super) fn download_export_text(state: &crate::node::DownloadExportState) -> 
                 sanitize_diagnostic_text(error)
             )
         }
+    }
+}
+
+#[cfg(all(feature = "host-runtime", any(target_os = "android", test)))]
+pub(crate) enum FilePick {
+    Send(miocube_native::native_client::EndpointId),
+    Reselect(String),
+}
+
+#[cfg(all(feature = "host-runtime", any(target_os = "android", test)))]
+impl FilePick {
+    // The intent belongs to this request, not the current screen or the last button pressed.
+    pub(crate) async fn receive<T>(
+        self,
+        result: oneshot::Receiver<Result<T, String>>,
+    ) -> Result<(Self, T), String> {
+        let picked = result.await.map_err(|_| "文件选择已取消。")??;
+        Ok((self, picked))
     }
 }
 
@@ -1458,7 +1476,7 @@ enum TaskAction {
     ClearPartial,
     CheckSaved,
     Continue,
-    #[cfg(not(target_os = "android"))]
+    #[cfg(any(not(target_os = "android"), feature = "host-runtime"))]
     Reselect(bool),
     CheckOriginal,
     Abandon,
@@ -1481,8 +1499,10 @@ fn retained_actions(task: &FileTaskStatus) -> Vec<TaskAction> {
                 task.error,
                 Some(FileError::SourceFailed | FileError::IntegrityMismatch)
             ) {
-                #[cfg(not(target_os = "android"))]
-                actions.push(TaskAction::Reselect(task.directory));
+                #[cfg(any(not(target_os = "android"), feature = "host-runtime"))]
+                if !task.directory || !cfg!(target_os = "android") {
+                    actions.push(TaskAction::Reselect(task.directory));
+                }
                 actions.push(TaskAction::CheckOriginal);
             } else {
                 actions.push(TaskAction::Continue);
@@ -1498,7 +1518,11 @@ fn retained_actions(task: &FileTaskStatus) -> Vec<TaskAction> {
 }
 
 fn task_controls(
-    #[cfg_attr(target_os = "android", allow(unused_variables))] ui: Ui,
+    #[cfg_attr(
+        all(target_os = "android", not(feature = "host-runtime")),
+        allow(unused_variables)
+    )]
+    ui: Ui,
     id: String,
     actions: Memo<Vec<TaskAction>>,
     send: impl Fn(Action) + Copy + 'static,
@@ -1554,6 +1578,10 @@ fn task_controls(
                         task: id.clone(),
                         source: None,
                     })
+                }),
+                #[cfg(all(target_os = "android", feature = "host-runtime"))]
+                TaskAction::Reselect(_) => task_button("重新选择源文件…", move || {
+                    crate::device_services_v3::android_reselect_file(id.clone(), ui.message)
                 }),
                 #[cfg(not(target_os = "android"))]
                 TaskAction::Reselect(directory) => file_picker::button(
@@ -1668,6 +1696,63 @@ mod tests {
             can_check_saved: false,
             transport: None,
         }
+    }
+
+    #[cfg(any(not(target_os = "android"), feature = "host-runtime"))]
+    #[test]
+    fn reselect_is_for_paused_sends_and_never_preempts_a_receipt_check() {
+        let mut task = sample_task("original", FileState::Paused, 512, 2048);
+        for error in [FileError::SourceFailed, FileError::IntegrityMismatch] {
+            task.error = Some(error);
+            let actions = retained_actions(&task);
+            assert!(actions.contains(&TaskAction::Reselect(false)));
+            assert!(!actions.contains(&TaskAction::Continue));
+        }
+        task.can_check_saved = true;
+        for state in [FileState::Paused, FileState::ResultUnconfirmed] {
+            task.state = state;
+            let actions = retained_actions(&task);
+            assert!(actions.contains(&TaskAction::CheckSaved));
+            assert!(!actions.contains(&TaskAction::Reselect(false)));
+        }
+        task.state = FileState::Paused;
+        task.can_check_saved = false;
+        task.direction = "receive".into();
+        assert!(!retained_actions(&task).contains(&TaskAction::Reselect(false)));
+    }
+
+    #[cfg(feature = "host-runtime")]
+    #[tokio::test]
+    async fn picker_hands_each_document_to_its_own_intent_or_cancels() {
+        use miocube_native::native_client::EndpointId;
+
+        let mut key = [0x66; 32];
+        key[0] = 0x58;
+        let peer = EndpointId::from_bytes(&key).unwrap();
+        let (first, new_file) = oneshot::channel();
+        let (second, replacement) = oneshot::channel();
+        let send = FilePick::Send(peer).receive(new_file);
+        let reselect = FilePick::Reselect("original".into()).receive(replacement);
+        second.send(Ok("replacement")).unwrap();
+        first.send(Ok("new")).unwrap();
+        assert!(matches!(send.await, Ok((FilePick::Send(id), "new")) if id == peer));
+        assert!(matches!(
+            reselect.await,
+            Ok((FilePick::Reselect(id), "replacement")) if id == "original"
+        ));
+
+        let (cancel, result) = oneshot::channel::<Result<(), String>>();
+        cancel.send(Err("已取消文件选择。".into())).unwrap();
+        let intent = FilePick::Reselect("original".into());
+        assert!(matches!(intent.receive(result).await, Err(error) if error == "已取消文件选择。"));
+        let (host, result) = oneshot::channel::<Result<(), String>>();
+        drop(host);
+        assert!(
+            FilePick::Reselect("original".into())
+                .receive(result)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

@@ -10,6 +10,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use iroh::{RelayConfig, RelayMap, RelayUrl};
+use miocube_core::maintenance_policy::{
+    MEMBER_BUILD_LIMIT,
+    standby::{Dial, RetryPolicy, Schedule},
+};
 use miocube_core::resource_origin::ResourceOrigin;
 pub use miocube_core::resource_origin::ResourceUse;
 use p2panda_core::{Signature, SigningKey, VerifyingKey};
@@ -504,9 +508,7 @@ impl ResourceConfig {
     ) -> bool {
         match path {
             iroh::TransportAddr::Ip(_) => !self.udp_direct_disabled,
-            iroh::TransportAddr::Relay(url) => {
-                self.allows(url.as_str(), ResourceUse::DataRelay)
-            }
+            iroh::TransportAddr::Relay(url) => self.allows(url.as_str(), ResourceUse::DataRelay),
             iroh::TransportAddr::Custom(address) => {
                 if address.id() == crate::member_transport::DATA_TRANSPORT_ID
                     && let Some(relay) = relay
@@ -565,8 +567,69 @@ pub(crate) enum ContactClass {
     Standby,
 }
 
-type ContactStates =
-    std::sync::Arc<std::sync::Mutex<BTreeMap<(iroh::EndpointId, ContactClass), ContactBackoff>>>;
+type ContactStates = std::sync::Arc<std::sync::Mutex<ContactBudget>>;
+
+// Scheduled and on-demand background contacts share one reservation per
+// identity. Network changes and successful contacts can reset the same clock.
+struct ContactBudget {
+    contacts: BTreeMap<(iroh::EndpointId, ContactClass), ContactBackoff>,
+    standby: Schedule<iroh::EndpointId>,
+    started: tokio::time::Instant,
+}
+
+impl ContactBudget {
+    fn new(limit: Option<usize>) -> Self {
+        Self {
+            contacts: BTreeMap::new(),
+            standby: Schedule::new(limit, MEMBER_BUILD_LIMIT, RetryPolicy::NATIVE),
+            started: tokio::time::Instant::now(),
+        }
+    }
+
+    fn succeeded(&mut self, id: iroh::EndpointId) {
+        for class in [
+            ContactClass::Foreground,
+            ContactClass::Background,
+            ContactClass::Rotation,
+        ] {
+            if let Some(state) = self.contacts.get_mut(&(id, class)) {
+                state.reset();
+            }
+        }
+        self.standby.reset_retry(id);
+    }
+}
+
+/// Reserve before spawning so a dropped, aborted or panicked task releases
+/// its slot even if the future was never polled.
+pub(crate) struct StandbyAttempt {
+    states: ContactStates,
+    dial: Dial<iroh::EndpointId>,
+}
+
+impl StandbyAttempt {
+    pub(crate) fn peer(&self) -> iroh::EndpointId {
+        self.dial.peer
+    }
+
+    fn finish(&self, connected: bool) {
+        let mut budget = self.states.lock().expect("contact budget");
+        let now = budget.started.elapsed();
+        if budget.standby.finished(self.dial, connected, now) && connected {
+            budget.succeeded(self.peer());
+        }
+    }
+}
+
+impl Drop for StandbyAttempt {
+    fn drop(&mut self) {
+        self.states
+            .lock()
+            .expect("contact budget")
+            .standby
+            .cancelled(self.dial);
+    }
+}
 
 pub(crate) struct ContactAttempt {
     states: ContactStates,
@@ -588,7 +651,7 @@ impl ContactAttempt {
             });
         }
         let mut backoff = states.lock().expect("contact budget");
-        let state = backoff.entry((id, class)).or_default();
+        let state = backoff.contacts.entry((id, class)).or_default();
         if state.in_flight {
             return Err(ResourceContactError::TemporarilyUnreachable {
                 retry_after: timeout,
@@ -613,23 +676,17 @@ impl ContactAttempt {
     }
 
     pub(crate) fn succeeded(&self) {
-        let mut states = self.states.lock().expect("contact budget");
-        for class in [
-            ContactClass::Foreground,
-            ContactClass::Background,
-            ContactClass::Rotation,
-            ContactClass::Standby,
-        ] {
-            if let Some(state) = states.get_mut(&(self.id, class)) {
-                state.reset();
-            }
-        }
+        self.states
+            .lock()
+            .expect("contact budget")
+            .succeeded(self.id);
     }
 
     pub(crate) fn failed(&self, cause: String) -> ResourceContactError {
         self.states
             .lock()
             .expect("contact budget")
+            .contacts
             .entry((self.id, self.class))
             .or_default()
             .failed(cause)
@@ -641,6 +698,7 @@ impl Drop for ContactAttempt {
             .states
             .lock()
             .expect("contact budget")
+            .contacts
             .get_mut(&(self.id, self.class))
         {
             state.in_flight = false;
@@ -910,11 +968,12 @@ impl ResourceEndpoint {
         let endpoint = endpoint
             .with_admission_timeout(crate::connection_budget::DEFAULT)
             .expect("the SDK default contact budget is positive");
+        let budget = ContactBudget::new(config.maintenance.standby_member_limit);
         Self {
             endpoint,
             config: config.into(),
             timeout: crate::connection_budget::DEFAULT,
-            backoff: Default::default(),
+            backoff: std::sync::Arc::new(std::sync::Mutex::new(budget)),
             contacts: iroh::address_lookup::memory::MemoryLookup::new(),
             member_contacts: None,
             contact_observations: std::sync::Arc::new(ContactObservationQueue::default()),
@@ -1192,14 +1251,16 @@ impl ResourceEndpoint {
     /// Candidate eligibility for an existing member data connection. Unknown
     /// custom/signaling carriers are never promoted by the repair coordinator.
     pub(crate) fn allows_data_path(&self, path: &iroh::TransportAddr) -> bool {
-        self.config.allows_data_path(path, self.member_relay.as_ref().map(|r| &r.transport))
+        self.config
+            .allows_data_path(path, self.member_relay.as_ref().map(|r| &r.transport))
     }
 
     /// Observers may outlive their client. Retain its policy and live relay
     /// registrations without keeping the endpoint itself open.
     pub(crate) fn member_path_classifier(
         &self,
-    ) -> impl Fn(&iroh::TransportAddr) -> Option<crate::path_selection::MemberPathKind> + use<> {
+    ) -> impl Fn(&iroh::TransportAddr) -> Option<crate::path_selection::MemberPathKind> + use<>
+    {
         #[cfg(feature = "rtc-probe")]
         let rtc = self.rtc.is_some();
         #[cfg(not(feature = "rtc-probe"))]
@@ -1294,6 +1355,26 @@ impl ResourceEndpoint {
             .await
     }
 
+    pub(crate) fn reserve_standby(
+        &self,
+        eligible: &BTreeSet<iroh::EndpointId>,
+        live: &BTreeSet<iroh::EndpointId>,
+    ) -> (Vec<iroh::EndpointId>, Vec<StandbyAttempt>) {
+        let mut budget = self.backoff.lock().expect("contact budget");
+        let now = budget.started.elapsed();
+        let cancel = budget.standby.reconcile(eligible, live, now);
+        let ready = budget.standby.start_ready(eligible, now);
+        drop(budget);
+        let attempts = ready
+            .into_iter()
+            .map(|dial| StandbyAttempt {
+                states: self.backoff.clone(),
+                dial,
+            })
+            .collect();
+        (cancel, attempts)
+    }
+
     pub(crate) async fn connect_member_background(
         &self,
         target: iroh::EndpointAddr,
@@ -1306,18 +1387,35 @@ impl ResourceEndpoint {
         if !gate.member_contact_allowed(target.id) {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
-        let attempt = self
-            .begin_contact_attempt_until(target.id, ContactClass::Standby, deadline.into())
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::WouldBlock, error))?;
+        if deadline <= tokio::time::Instant::now() {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        let dial = {
+            let mut budget = self.backoff.lock().expect("contact budget");
+            let now = budget.started.elapsed();
+            budget
+                .standby
+                .start_requested(target.id, now)
+                .ok_or(std::io::ErrorKind::WouldBlock)?
+        };
+        let attempt = StandbyAttempt {
+            states: self.backoff.clone(),
+            dial,
+        };
+        self.connect_reserved_member(attempt, target, deadline)
+            .await
+    }
+
+    pub(crate) async fn connect_reserved_member(
+        &self,
+        attempt: StandbyAttempt,
+        target: iroh::EndpointAddr,
+        deadline: tokio::time::Instant,
+    ) -> std::io::Result<iroh::endpoint::MemberConnection> {
         let result = self
             .connect_member_with_class(target, deadline, ContactClass::Standby, None)
             .await;
-        match &result {
-            Ok(_) => attempt.succeeded(),
-            Err(error) => {
-                attempt.failed(error.to_string());
-            }
-        }
+        attempt.finish(result.is_ok());
         result
     }
 
@@ -1934,19 +2032,20 @@ impl ResourceEndpoint {
     }
 
     pub(crate) fn reset_contact(&self, id: iroh::EndpointId, class: ContactClass) {
-        if let Some(state) = self
-            .backoff
-            .lock()
-            .expect("contact budget")
-            .get_mut(&(id, class))
-        {
+        let mut budget = self.backoff.lock().expect("contact budget");
+        if class == ContactClass::Standby {
+            budget.standby.reset_retry(id);
+        } else if let Some(state) = budget.contacts.get_mut(&(id, class)) {
             state.reset();
         }
     }
 
     pub(crate) fn member_retry_after(&self, id: iroh::EndpointId, cause: String) -> Duration {
         let mut states = self.backoff.lock().expect("contact budget");
-        let state = states.entry((id, ContactClass::Foreground)).or_default();
+        let state = states
+            .contacts
+            .entry((id, ContactClass::Foreground))
+            .or_default();
         if let Some(delay) = state
             .retry_at
             .and_then(|at| at.checked_duration_since(Instant::now()))
@@ -1960,13 +2059,13 @@ impl ResourceEndpoint {
     }
 
     pub(crate) fn contact_ready(&self, id: iroh::EndpointId, class: ContactClass) -> bool {
-        self.backoff
-            .lock()
-            .expect("contact budget")
-            .get(&(id, class))
-            .is_none_or(|state| {
-                !state.in_flight && state.retry_at.is_none_or(|at| at <= Instant::now())
-            })
+        let budget = self.backoff.lock().expect("contact budget");
+        if class == ContactClass::Standby {
+            return budget.standby.contact_ready(id, budget.started.elapsed());
+        }
+        budget.contacts.get(&(id, class)).is_none_or(|state| {
+            !state.in_flight && state.retry_at.is_none_or(|at| at <= Instant::now())
+        })
     }
 
     pub async fn close(self) {

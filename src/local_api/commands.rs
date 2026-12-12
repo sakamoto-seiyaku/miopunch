@@ -303,43 +303,7 @@ impl LocalApiServer {
                 alias,
                 services,
                 ttl_secs,
-            } => {
-                let [service] = services.as_slice() else {
-                    return Err(invalid(
-                        "a native guest invitation grants exactly one service",
-                    ));
-                };
-                // The native capability does not carry an alias. It is chosen by
-                // the receiving device independently of authorization.
-                if alias.is_some() {
-                    return Err(invalid(
-                        "native guest invitations do not carry a device alias",
-                    ));
-                }
-                let invitation = client
-                    .issue_service_guest(
-                        client.address(),
-                        parse_service(service)?,
-                        expiry(*ttl_secs)?,
-                    )
-                    .await
-                    .map_err(failed("could not issue the guest invitation"))?;
-                let expires_at_unix_ms = invitation
-                    .details()
-                    .map_err(|_| error(Code::Internal, "could not read the guest scope"))?
-                    .expires
-                    .saturating_mul(1000);
-                Ok(Response::GuestInvitation {
-                    invitation_text: invitation
-                        .text()
-                        .map_err(|_| {
-                            error(Code::Internal, "could not encode the guest invitation")
-                        })?
-                        .into(),
-                    guest_id: invitation.id().to_string(),
-                    expires_at_unix_ms,
-                })
-            }
+            } => invite_guests(client, alias.as_deref(), services, *ttl_secs).await,
             Request::ListRequests => {
                 let snapshot = client
                     .membership_view(ViewScope::PendingAdmissions)
@@ -1820,6 +1784,50 @@ fn guest_alias_path(node_dir: &Path, invitation: Hash) -> PathBuf {
     node_dir.join(format!("guest-alias-{invitation}.txt"))
 }
 
+async fn invite_guests(
+    client: &NativeClient,
+    alias: Option<&str>,
+    services: &[String],
+    ttl_secs: u64,
+) -> ApiResult {
+    if services.is_empty() {
+        return Err(invalid("at least one guest service is required"));
+    }
+    // Reserve room before committing any grants: even rejected entries echo the
+    // service name (up to six bytes per escaped byte) and carry an error.
+    let max_links = services.len().min(ACL_SERVICES.len());
+    let link_bytes = max_links * crate::client_invitation::MAX_INVITATION_BYTES * 2;
+    let result_bytes = services
+        .iter()
+        .map(|name| 512 + 6 * name.len())
+        .sum::<usize>();
+    if link_bytes + result_bytes + 1024 > MAX_FRAME_BYTES {
+        return Err(invalid("guest batch is too large for a LocalAPI response"));
+    }
+    let node_dir = client.runtime().node.lock().await.directory.clone();
+    let mut seen = BTreeSet::new();
+    let mut outcomes = Vec::with_capacity(services.len());
+    for scope in services {
+        // Record attempts, not just successes: a duplicate must never retry a write.
+        let result = if seen.insert(scope) {
+            issue_guest(client, &node_dir, alias, scope, ttl_secs).await
+        } else {
+            Err(invalid(
+                "duplicate service; only the first occurrence is processed",
+            ))
+        };
+        outcomes.push(match result {
+            Ok(invitation) => LocalApiGuestOutcome::Issued(invitation),
+            Err(Failure(code, message)) => LocalApiGuestOutcome::Rejected {
+                service: scope.clone(),
+                code,
+                message,
+            },
+        });
+    }
+    Ok(Response::GuestInvitations { outcomes })
+}
+
 pub(super) async fn create_host_guest(
     client: &NativeClient,
     node_dir: &Path,
@@ -1832,14 +1840,26 @@ pub(super) async fn create_host_guest(
             "a guest invitation must name exactly one supported service",
         ));
     };
+    let issued = issue_guest(client, node_dir, alias.as_deref(), scope, ttl_secs).await?;
+    Ok(UserControlResponse::GuestInvitationCreated {
+        invitation_text: issued.invitation_text,
+        guest_id: issued.guest_id,
+        expires_at_unix_ms: issued.expires_at_unix_ms,
+    })
+}
+
+async fn issue_guest(
+    client: &NativeClient,
+    node_dir: &Path,
+    alias: Option<&str>,
+    scope: &str,
+    ttl_secs: u64,
+) -> ApiResult<LocalApiGuestInvitation> {
     let service = parse_service(scope)?;
     if !service.guest_supported() {
         return Err(invalid("this service does not support guest invitations"));
     }
-    let alias = alias
-        .as_deref()
-        .map(str::trim)
-        .filter(|alias| !alias.is_empty());
+    let alias = alias.map(str::trim).filter(|alias| !alias.is_empty());
     if let Some(alias) = alias {
         DeviceAlias::new(alias).map_err(|_| invalid("invalid guest alias"))?;
     }
@@ -1850,17 +1870,21 @@ pub(super) async fn create_host_guest(
     let invitation = client
         .issue_service_guest(client.address(), service, expires)
         .await
-        .map_err(failed("could not issue the guest invitation"))?;
+        .map_err(guest_issue_failure)?;
     let id = invitation.id();
     if let Some(alias) = alias
         && let Err(failure) = write_note(guest_alias_path(node_dir, id), alias.to_owned()).await
     {
-        client.revoke_guest(id).await.map_err(failed(
-            "could not revoke the guest after an alias save failure",
-        ))?;
+        client.revoke_guest(id).await.map_err(|_| {
+            error(
+                Code::Internal,
+                format!("could not save the alias or revoke guest {id}; check the guest inventory"),
+            )
+        })?;
         return Err(failure);
     }
-    Ok(UserControlResponse::GuestInvitationCreated {
+    Ok(LocalApiGuestInvitation {
+        service: scope.to_owned(),
         invitation_text: invitation
             .text()
             .map_err(|_| error(Code::Internal, "could not encode the guest invitation"))?
@@ -1868,6 +1892,24 @@ pub(super) async fn create_host_guest(
         guest_id: id.to_string(),
         expires_at_unix_ms,
     })
+}
+
+fn guest_issue_failure(err: ClientError) -> Failure {
+    // The native commit checks the effective rule under the writer lock.
+    // Only expose known rejection reasons, never arbitrary SDK diagnostics.
+    if let Some(PolicyError::Rejected) = err.downcast_ref::<PolicyError>() {
+        return error(
+            Code::PermissionDenied,
+            "signed service policy rejected the invitation",
+        );
+    }
+    match err.to_string().as_str() {
+        reason @ "guest sharing disabled by effective rule" => {
+            error(Code::PermissionDenied, reason)
+        }
+        reason @ "guest deadline must be in the future" => error(Code::InvalidArgument, reason),
+        _ => failed("could not issue the guest invitation")(err),
+    }
 }
 
 async fn guest_inventory(

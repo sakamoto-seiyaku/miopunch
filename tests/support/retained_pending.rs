@@ -126,6 +126,27 @@ async fn dynamic_permission_releases_only_the_abandoned_binding_in_a_live_driver
     retained_driver(true).await;
 }
 
+async fn open_candidate(client: &noq::Connection, remote: SocketAddr) -> noq::OpenPath {
+    loop {
+        // Reading "before" on the server doesn't order receipt of its path CIDs.
+        // Snapshot before opening so we can't miss a concurrent CID arrival.
+        let received = client.stats().frame_rx.path_new_connection_id;
+        let opening = client.open_path(remote, noq::PathStatus::Backup);
+        if opening.path_id().is_some() {
+            // The driver sends the challenge. Validation cannot finish on a full carrier.
+            return opening;
+        }
+        assert_eq!(
+            opening.await.unwrap_err(),
+            noq::PathError::RemoteCidsExhausted,
+            "unexpected rejection opening {remote}"
+        );
+        while client.stats().frame_rx.path_new_connection_id == received {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
 async fn retained_driver(dynamic: bool) {
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -199,15 +220,27 @@ async fn retained_driver(dynamic: bool) {
             path.remote() != blocked[0] || allowed.load(Ordering::Acquire)
         });
     }
-    let pending_a = client.open_path(blocked[0], noq::PathStatus::Backup);
-    let pending_b = client.open_path(blocked[1], noq::PathStatus::Backup);
-    tokio::time::timeout(Duration::from_secs(1), async {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let (pending_a, pending_b) = tokio::time::timeout_at(deadline, async {
+        let a = open_candidate(&client, blocked[0]).await;
+        let b = open_candidate(&client, blocked[1]).await;
+        (a, b)
+    })
+    .await
+    .expect("peer provides connection IDs for both backup paths");
+    tokio::time::timeout_at(deadline, async {
         while queue.pending.lock().unwrap().len() != 2 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
     .expect("both real QUIC candidate batches wait on the full carrier");
+    {
+        let pending = queue.pending.lock().unwrap();
+        for remote in blocked {
+            assert!(pending.iter().any(|path| path.remote() == remote));
+        }
+    }
     let original_owner = queue.owner.lock().unwrap().as_ref().unwrap().clone();
     if dynamic {
         allowed.store(false, Ordering::Release);

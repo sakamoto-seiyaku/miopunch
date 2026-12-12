@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import fcntl
 import hashlib
 import json
@@ -24,7 +25,9 @@ ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = ROOT / ".artifacts"
 GIB = 1024 ** 3
 MIN_FREE = 10 * GIB
-MAX_CACHE = 150 * GIB
+MAX_CACHE = 200 * GIB
+LANES = ("nsh", "win", "wasm", "rtc")
+BUILD_TARGET = ContextVar("build_target", default=None)
 DEFAULT_KEEP_VERSIONS = 3
 MIOCUBE_FAST_TEST_PACKAGES = (
     "miocube-native",
@@ -95,15 +98,62 @@ def summarize_failure_tail(stderr_path, jsonl_path=None, max_lines=45):
     return header + "\n" + "\n---\n".join(sections)
 
 
+def cache_root(target):
+    if target.parent.name == "lanes" and target.name in LANES:
+        return target.parent.parent
+    return target
+
+
+def lane_target_directory(target, lane):
+    target = cache_root(Path(target))
+    if lane in (None, "workspace"):
+        return target
+    if lane not in LANES:
+        raise CacheError(f"unknown build lane: {lane}")
+    path = target / "lanes" / lane
+    if path.parent.is_symlink() or path.is_symlink():
+        raise CacheError(f"build lanes must stay inside the shared cache: {path}")
+    return path
+
+
 def target_directory(root=ROOT, requested=None, isolation_reason=None):
     shared = (root / "target").resolve()
     selected = Path(requested).resolve() if requested is not None else shared
-    if selected != shared and not isolation_reason:
+    if cache_root(selected) != shared and not isolation_reason:
         raise CacheError("use the shared target directory; an isolated cache requires an explicit reason")
     return selected
 
 
-def build_environment(target, environment=None):
+def build_lane_plan(lanes):
+    """Limit simultaneous lanes as well as jobs per lane on small hosts."""
+    if len(lanes) == 1:
+        return 1, {lane: None for lane in lanes}
+    cpus = os.cpu_count() or 1
+    budget = cpus - 1 if cpus >= 4 else cpus
+    workers = min(budget, len(lanes))
+    jobs, remainder = divmod(budget, workers)
+    # Both matrices insert the workspace first, including its rtc variant.
+    return workers, {lane: jobs + (index < remainder) for index, lane in enumerate(lanes)}
+
+
+# Run nice in the child, not in a pool thread or a thread-unsafe preexec_fn.
+NICE_EXEC = """\
+import os, sys
+try:
+    os.nice(5)
+except OSError:
+    pass
+os.execvp(sys.argv[1], sys.argv[1:])
+"""
+
+
+def build_command(command, jobs):
+    if jobs is not None and os.name == "posix":
+        return [sys.executable, "-I", "-S", "-c", NICE_EXEC, *command]
+    return command
+
+
+def build_environment(target, environment=None, *, jobs=None):
     result = dict(os.environ if environment is None else environment)
     overrides = [key for key in result if key.startswith(("CARGO_PROFILE_DEV_", "CARGO_PROFILE_TEST_"))]
     if overrides:
@@ -116,6 +166,8 @@ def build_environment(target, environment=None):
     if flags:
         raise CacheError("compiler flag/wrapper overrides split the cache: " + ", ".join(sorted(flags)))
     result.update(CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL="1")
+    if jobs is not None:
+        result.setdefault("CARGO_BUILD_JOBS", str(jobs))
     result.setdefault("CC_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-gcc")
     result.setdefault("AR_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-ar")
     result.setdefault("RC_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-windres")
@@ -128,14 +180,20 @@ def directory_bytes(path):
     path = Path(path)
     if not path.exists():
         return 0
-    return int(subprocess.check_output(["rtk", "proxy", "du", "-s", "-B1", str(path.resolve())], text=True).split()[0])
+    # A concurrent lane can rename or unlink transient compiler outputs during du.
+    result = subprocess.run(["rtk", "proxy", "du", "-s", "-B1", str(path.resolve())],
+                            env=dict(os.environ, LC_ALL="C"), capture_output=True, text=True)
+    if result.returncode and not (result.stdout and result.stderr and all(
+            line.endswith(": No such file or directory") for line in result.stderr.splitlines())):
+        raise CacheError(f"cannot measure {path}: {result.stderr.strip()}")
+    return int(result.stdout.split()[0])
 
 
 CACHE_SIZE_TTL_SECONDS = 300.0
 
 
 def _cache_size_stamp_path(target):
-    key = hashlib.sha256(str(Path(target).resolve()).encode("utf-8")).hexdigest()[:16]
+    key = hashlib.sha256(str(cache_root(Path(target).resolve())).encode("utf-8")).hexdigest()[:16]
     return Path(tempfile.gettempdir()) / f"miocube-cache-size-{key}.json"
 
 
@@ -165,7 +223,7 @@ def _live_free_bytes(target):
 
 
 def disk_state(target, artifacts=None):
-    target = target.resolve()
+    target = cache_root(target.resolve())
     free = _live_free_bytes(target)
     size = directory_bytes(target) if target.exists() else 0
     _write_cache_size_stamp(target, size)
@@ -259,18 +317,57 @@ def cache_lease(target, min_free=MIN_FREE, max_cache=None, *, allow_cached_size=
     target.mkdir(parents=True, exist_ok=True)
     with (target / ".miocube-build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        state = fast_disk_state(target) if allow_cached_size else disk_state(target)
+        root = cache_root(target)
+        # Coalesce simultaneous cold size scans without holding a global build lock.
+        with (root / ".miocube-size.lock").open("a") as size_lock:
+            fcntl.flock(size_lock, fcntl.LOCK_EX)
+            state = fast_disk_state(root) if allow_cached_size else disk_state(root)
         if state["freeBytes"] < min_free:
             raise CacheError(f"only {state['freeBytes'] / GIB:.2f} GiB free; need {min_free / GIB:.2f} GiB before compiling")
         if state["cacheBytes"] > max_cache:
             raise CacheError(f"cache is {state['cacheBytes'] / GIB:.2f} GiB; limit is {max_cache / GIB:.2f} GiB; inspect before cleanup")
-        yield state
+        token = BUILD_TARGET.set(target)
+        try:
+            yield state
+        finally:
+            BUILD_TARGET.reset(token)
+
+
+def cache_targets(target):
+    yield target
+    lanes = target / "lanes"
+    if lanes.is_dir() and not lanes.is_symlink():
+        for path in sorted(lanes.iterdir()):
+            if path.is_dir() and not path.is_symlink():
+                yield path
+
+
+def lock_for_cleanup(stack, target, *, owned=False):
+    # Rust suites release the build lock but still need their executables.
+    if not owned:
+        build = stack.enter_context((target / ".miocube-build.lock").open("a"))
+        fcntl.flock(build, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    tests = stack.enter_context((target / ".miocube-tests.lock").open("a"))
+    fcntl.flock(tests, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@contextmanager
+def maintenance_targets(target):
+    target.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        targets = list(cache_targets(target))
+        for path in targets:
+            try:
+                lock_for_cleanup(stack, path)
+            except BlockingIOError:
+                raise CacheError(f"cache is in use: {path}") from None
+        yield targets
 
 
 def incremental_directories(target):
     candidates = [target / profile / "incremental" for profile in ("debug", "release")]
     for triple in target.iterdir() if target.exists() else ():
-        if triple.is_dir() and not triple.is_symlink():
+        if triple.name != "lanes" and triple.is_dir() and not triple.is_symlink():
             candidates += [triple / profile / "incremental" for profile in ("debug", "release")]
     owned = []
     for path in candidates:
@@ -302,16 +399,32 @@ def profile_directories(target):
     profiles = [target / p for p in ("debug", "release")]
     for entry in sorted(target.iterdir()) if target.exists() else ():
         if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith("."):
-            if entry.name not in ("debug", "release"):
+            if entry.name not in ("debug", "release", "lanes"):
                 profiles.extend([entry / "debug", entry / "release"])
-    return [prof for prof in profiles if (prof / "deps").is_dir() and not prof.is_symlink()]
+    return [prof for prof in profiles if (prof / "deps").is_dir() and not prof.is_symlink()
+            and not (prof / "deps").is_symlink()]
 
 
 def bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, protected_paths=()):
-    """Keep at most `keep_versions` linked executables per profile while preserving current outputs."""
+    """Bound only the caller's lane during builds; otherwise visit all idle lanes."""
+    removed = 0
+    owned = BUILD_TARGET.get() == target
+    for path in (target,) if owned else cache_targets(target):
+        if not path.is_dir():
+            continue
+        with ExitStack() as stack:
+            try:
+                lock_for_cleanup(stack, path, owned=owned)
+            except BlockingIOError:
+                continue
+            removed += _bound_executables(profile_directories(path), keep_versions, protected_paths)
+    return removed
+
+
+def _bound_executables(profiles, keep_versions, protected_paths=()):
     protected = {Path(p).resolve() for p in protected_paths if p}
     removed = 0
-    for prof in profile_directories(target):
+    for prof in profiles:
         deps = prof / "deps"
         top_families = {}
         for p in prof.iterdir():
@@ -351,16 +464,15 @@ def bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, prote
 
 
 def cleanup_incremental(target, root=ROOT):
-    target.mkdir(parents=True, exist_ok=True)
-    with (target / ".miocube-build.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with maintenance_targets(target) as targets:
         if active_compilers(root):
             raise CacheError("wait for this repository's Cargo/rustc processes to end before removing incremental caches")
         removed = []
-        for path in incremental_directories(target):
-            size = disk_state(path)["cacheBytes"]
-            shutil.rmtree(path)
-            removed.append({"path": str(path), "bytes": size})
+        for lane in targets:
+            for path in incremental_directories(lane):
+                size = directory_bytes(path)
+                shutil.rmtree(path)
+                removed.append({"path": str(path), "bytes": size})
         return {"removedIncrementalCaches": removed, "diskAfter": disk_state(target)}
 
 
@@ -368,15 +480,14 @@ def prune_stale_outputs(target, root=ROOT, keep_versions=DEFAULT_KEEP_VERSIONS, 
     """Bound compiled binaries, old hashed crate versions, receipts, and artifact runs."""
     if keep_versions < 1:
         raise CacheError("keep_versions must be at least 1")
-    target.mkdir(parents=True, exist_ok=True)
-    with (target / ".miocube-build.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with maintenance_targets(target) as targets:
         if active_compilers(root):
             raise CacheError("wait for this repository's Cargo/rustc processes to end before pruning caches")
         now = time.time()
         before = disk_state(target, artifacts=artifacts)
-        removed_files = bound_profile_executables(target, keep_versions=keep_versions)
-        for prof in profile_directories(target):
+        profiles = [prof for lane in targets for prof in profile_directories(lane)]
+        removed_files = _bound_executables(profiles, keep_versions)
+        for prof in profiles:
             deps = prof / "deps"
             protected_hashes = set()
             fp_dir = prof / ".fingerprint"
@@ -514,9 +625,12 @@ def run_cargo(
     label="run",
     measure_after=True,
     timeout=None,
+    build_jobs=None,
 ):
     command = cargo_command(arguments, target)
-    environment = build_environment(target)
+    environment = build_environment(target, jobs=build_jobs)
+    if command[3] == "test" and build_jobs is not None:
+        environment.setdefault("TOKIO_WORKER_THREADS", "2")
     with ExitStack() as active:
         if output is None:
             output = allocate_receipt_directory(label=label, active=active)
@@ -532,8 +646,9 @@ def run_cargo(
                 with (output / "cargo.jsonl").open("w") as stdout, (output / "cargo.stderr.log").open("w") as stderr:
                     options = dict(cwd=ROOT, env=environment, stdout=stdout, stderr=stderr)
                     try:
-                        code = (subprocess.run(command, **options).returncode if timeout is None
-                                else run_with_deadline(command, timeout=timeout, **options))
+                        launch = build_command(command, build_jobs)
+                        code = (subprocess.run(launch, **options).returncode if timeout is None
+                                else run_with_deadline(launch, timeout=timeout, **options))
                     except subprocess.TimeoutExpired:
                         code = 124
                         report["failure"] = f"subprocess timed out after {timeout}s"
@@ -570,6 +685,39 @@ def run_cargo(
         return report["exit"] if report["exit"] is not None else 1
 
 
+NSH_MANIFEST = "platform/nsh-onboarding/Cargo.toml"
+PLATFORM_CHECKS = {
+    "nsh": (["--manifest-path", NSH_MANIFEST], ["--lib"]),
+    "win": (["--manifest-path", NSH_MANIFEST, "--target", "x86_64-pc-windows-gnu"],
+            ["--bins", "--lib", "--tests"]),
+    "wasm": (["--manifest-path", "browser-probe/Cargo.toml", "--target", "wasm32-unknown-unknown"], []),
+}
+
+
+def workspace_lane(features):
+    for value in features:
+        if any(f.split("/")[-1] == "rtc-probe" for f in value.replace(",", " ").split()):
+            return "rtc"
+    return "workspace"
+
+
+def quick_lane(args):
+    for lane in PLATFORM_CHECKS:
+        if getattr(args, lane):
+            return lane
+    return workspace_lane([args.features or ""])
+
+
+def platform_check(lane, extra=(), *, features=None, packages=None):
+    scope, targets = PLATFORM_CHECKS.get(lane, ([], ["--lib"]))
+    args = ["check", "--locked", "--offline", *scope]
+    for package in packages or ():
+        args.extend(["-p", package])
+    if features:
+        args.extend(["--features", features])
+    return args + list(extra or targets)
+
+
 def quick_arguments(args):
     extra = args.extra[1:] if args.extra[:1] == ["--"] else list(args.extra)
     if any(flag == "--workspace" for flag in extra):
@@ -577,21 +725,7 @@ def quick_arguments(args):
     if args.nsh or args.win or args.wasm:
         if args.package or any(flag.startswith(("-p", "--package")) for flag in extra):
             raise CacheError("-p/--package cannot be combined with --nsh, --win or --wasm")
-    base = ["check", "--locked", "--offline"]
-    targets = ["--lib"]
-    if args.nsh or args.win:
-        base.extend(["--manifest-path", "platform/nsh-onboarding/Cargo.toml"])
-    if args.win:
-        base.extend(["--target", "x86_64-pc-windows-gnu"])
-        targets = ["--bins", "--lib"]
-    if args.wasm:
-        base.extend(["--manifest-path", "browser-probe/Cargo.toml", "--target", "wasm32-unknown-unknown"])
-        targets = []
-    for pkg in args.package or ():
-        base.extend(["-p", pkg])
-    if args.features:
-        base.extend(["--features", args.features])
-    return base + (extra or targets)
+    return platform_check(quick_lane(args), extra, features=args.features, packages=args.package)
 
 
 def fast_test_commands(args, nextest):
@@ -613,7 +747,7 @@ def fast_test_commands(args, nextest):
             workspace.append("--tests")
     scopes = {"workspace": workspace}
     if not args.no_nsh:
-        scopes["nsh-onboarding"] = ["--manifest-path", "platform/nsh-onboarding/Cargo.toml", "--lib"]
+        scopes["nsh-onboarding"] = ["--manifest-path", NSH_MANIFEST, "--lib"]
 
     extra = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
     # Runner filters belong after compilation. Don't let them select a different
@@ -627,7 +761,8 @@ def fast_test_commands(args, nextest):
             runner_args.extend(extra[index:])
             break
         if flag in ("--fail-fast", "--ff", "--max-fail", "--no-run", "--retries", "--message-format",
-                    "--config", "--target", "--target-dir", "--manifest-path", "--cargo-profile",
+                    "--config", "--config-file", "--cargo-message-format", "--target", "--target-dir",
+                    "--manifest-path", "--cargo-profile",
                     "--features", "--all-features", "--no-default-features", "--release", "--workspace",
                     "--package", "--exclude", "--all", "--all-targets", "--lib", "--test", "--tests",
                     "--bin", "--bins", "--bench", "--benches", "--example", "--examples",
@@ -635,6 +770,10 @@ def fast_test_commands(args, nextest):
             raise CacheError(f"{flag} conflicts with fast-test build or execution options")
         runner_args.append(value)
     cargo = ["rtk", "proxy", "cargo"]
+    threads = args.jobs
+    if threads is None:
+        cpus = os.cpu_count() or 1
+        threads = min(cpus, max(4, cpus - 2))
     commands = {}
     for name, scope in scopes.items():
         selection = select_packages(["--locked", "--offline", *scope])
@@ -643,7 +782,7 @@ def fast_test_commands(args, nextest):
             build = [*base, "--no-run", "--cargo-message-format=json-render-diagnostics"]
             # nextest 0.9.152 has no --no-build. Reuse the exact --no-run selection.
             run = [*base, "--no-fail-fast", "--no-tests=warn", "--retries=0",
-                   f"--test-threads={args.jobs or 'num-cpus'}", "--message-format=libtest-json",
+                   f"--test-threads={threads}", "--message-format=libtest-json",
                    "--color=never", *runner_args]
         else:
             base = [*cargo, "test", *selection]
@@ -727,17 +866,18 @@ def node_results(stdout, stderr):
     return passed, skipped, failures
 
 
-def fast_test_step(output, name, command, env, parse=None):
+def fast_test_step(output, name, command, env, parse=None, *, build_jobs=None):
     phase = "test" if parse else "build"
-    print(f"fast-test: {phase} {name}", flush=True)
+    print(f"{phase}: {name}", flush=True)
     log = output / f"{name}.{phase}.stdout"
     err = output / f"{name}.{phase}.stderr"
-    result = {"command": command}
+    result = {"command": command, "phase": phase, "start": time.monotonic()}
     if parse:
         result.update(passed=0, failed=0, skipped=0, failures=[])
     try:
         with log.open("w") as out, err.open("w") as stderr:
-            code = subprocess.run(command, cwd=ROOT, env=env, stdout=out, stderr=stderr).returncode
+            launch = build_command(command, build_jobs)
+            code = subprocess.run(launch, cwd=ROOT, env=env, stdout=out, stderr=stderr).returncode
         result["exit"] = code
         if parse:
             passed, skipped, failures = parse(log.read_text(errors="replace"), err.read_text(errors="replace"))
@@ -748,50 +888,111 @@ def fast_test_step(output, name, command, env, parse=None):
     except (OSError, ValueError, KeyError, ET.ParseError) as error:
         diagnostic = err.read_text(errors="replace") if err.is_file() else ""
         result.update(exit=result.get("exit") or 1, error=f"{error}\n{failure_detail(name, diagnostic)['tail']}")
+    result["finish"] = time.monotonic()
     return result
 
 
-def fast_test_builds(commands, target, env, output):
-    builds = {}
-    with cache_lease(target):
-        protected = []
-        for name, (build, _) in commands.items():
-            builds[name] = fast_test_step(output, name, build, env)
-            log = output / f"{name}.build.stdout"
-            if log.is_file():
-                artifacts = list(cargo_artifacts(log))
-                protected.extend(item["executable"] for item in artifacts if item.get("executable"))
-                builds[name]["freshArtifacts"] = sum(item["fresh"] for item in artifacts)
-                builds[name]["rebuiltArtifacts"] = len(artifacts) - builds[name]["freshArtifacts"]
-        if any(build["exit"] or build.get("rebuiltArtifacts") for build in builds.values()):
-            _invalidate_cache_size_stamp(target)
+def cross_check_commands():
+    return {
+        "nsh-ui-pure": platform_check("nsh", ["--lib", "--no-default-features"]),
+        "win": platform_check("win"),
+        "wasm": platform_check("wasm"),
+    }
+
+
+def android_skip_reason():
+    if not (ROOT / "scripts/build_nsh_android.py").is_file():
+        return "scripts/build_nsh_android.py not found"
+    import build_nsh_android as android
+
+    if not android.executable(android.android_package.KOTLIN / "bin/kotlinc"):
+        return "kotlinc not installed"
+    try:
+        android.find_sdk_jar("android.jar")
+        android.find_sdk_jar("d8.jar", tools=True)
+    except ValueError as error:
+        return str(error)
+    return None
+
+
+def build_suite(output, name, build, env, target, jobs):
+    result = fast_test_step(output, name, build, env, build_jobs=jobs)
+    result["targetDirectory"] = str(target)
+    log = output / f"{name}.build.stdout"
+    if log.is_file():
+        artifacts = list(cargo_artifacts(log))
+        result["freshArtifacts"] = sum(item["fresh"] for item in artifacts)
+        result["rebuiltArtifacts"] = len(artifacts) - result["freshArtifacts"]
+        protected = [item["executable"] for item in artifacts if item.get("executable")]
         if protected:
             bound_profile_executables(target, protected_paths=protected)
-    return builds
+    if result["exit"] or result.get("rebuiltArtifacts"):
+        _invalidate_cache_size_stamp(target)
+    return result
+
+
+def build_test_lane(output, target, commands, nextest, jobs, test_locks):
+    results = {}
+    for name, (build, run) in commands.items():
+        try:
+            env = build_environment(target, jobs=jobs)
+            if run and nextest:
+                env["NEXTEST_EXPERIMENTAL_LIBTEST_JSON"] = "1"
+            with cache_lease(target):
+                result = build_suite(output, name, build, env, target, jobs)
+                test = (run, env) if run and not result["exit"] else None
+                if test:
+                    # Protect waiting binaries before relinquishing the build lease.
+                    marker = test_locks.enter_context((target / ".miocube-tests.lock").open("a"))
+                    fcntl.flock(marker, fcntl.LOCK_SH)
+        except (CacheError, OSError) as error:
+            result = {"exit": 1, "command": build, "error": str(error)}
+            test = None
+        results[name] = result, test
+    return results
+
+
+def build_group(result):
+    failed = bool(result["exit"])
+    return {**result, "passed": int(not failed), "failed": int(failed),
+            "skipped": 0, "failures": []}
+
+
+def phase_seconds(steps):
+    """Wall time covered by at least one command in this phase."""
+    total = end = 0
+    for start, finish in sorted((s["start"], s["finish"]) for s in steps if "start" in s):
+        total += max(0, finish - max(end, start))
+        end = max(end, finish)
+    return round(total, 3)
 
 
 def run_fast_test(args, target):
     started = time.monotonic()
-    nextest = shutil.which("cargo-nextest") is not None
-    if not nextest:
-        print("cargo-nextest not found; falling back to cargo test --no-fail-fast", file=sys.stderr)
-    commands = fast_test_commands(args, nextest)
-    groups = {}
-    with ExitStack() as active:
-        output = allocate_receipt_directory("fast-test", active=active)
-        try:
-            env = build_environment(target)
-            if nextest:
-                env["NEXTEST_EXPERIMENTAL_LIBTEST_JSON"] = "1"
-            builds = fast_test_builds(commands, target, env, output)
-        except (CacheError, OSError) as error:
-            builds = {name: {"exit": 1, "error": str(error)} for name in commands}
+    fast = args.action == "fast-test"
+    cross = not fast or args.with_cross
+    nextest = fast and shutil.which("cargo-nextest") is not None
+    lanes = {}
+    if fast:
+        if not nextest:
+            print("cargo-nextest not found; falling back to cargo test --no-fail-fast", file=sys.stderr)
+        for name, commands in fast_test_commands(args, nextest).items():
+            lane = workspace_lane(args.features) if name == "workspace" else "nsh"
+            lanes[lane] = {name: commands}
+    if cross:
+        for name, arguments in cross_check_commands().items():
+            lane = "nsh" if name == "nsh-ui-pure" else name
+            command = cargo_command(arguments, lane_target_directory(target, lane))
+            lanes.setdefault(lane, {})[name] = (command, None)
 
-        # No build lease while running tests. Only one Rust scheduler owns the CPUs.
-        compiled = time.monotonic()
-        with ThreadPoolExecutor(max_workers=2) as pool:
+    builds, groups = {}, {}
+    with ExitStack() as active:
+        output = allocate_receipt_directory(args.action, active=active)
+        workers, jobs = build_lane_plan(lanes)
+        tests = {}
+        with ThreadPoolExecutor(max_workers=3) as pool, ThreadPoolExecutor(max_workers=workers) as rust:
             pending = {}
-            if not args.rust_only:
+            if fast and not args.rust_only:
                 python = [sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"]
                 node_tests = sorted((ROOT / "browser-probe/harness").glob("*.test.mjs"))
                 node = ["node", "--test", "--test-reporter=junit", *map(str, node_tests)]
@@ -801,33 +1002,69 @@ def run_fast_test(args, target):
                 else:
                     groups["node"] = {"exit": 1, "passed": 0, "failed": 0, "skipped": 0,
                                       "failures": [], "error": "No browser-probe/harness/*.test.mjs files"}
-            for name, (_, run) in commands.items():
-                if builds[name]["exit"]:
-                    groups[name] = {"exit": builds[name]["exit"], "passed": 0, "failed": 0, "skipped": 0,
-                                    "failures": [], "error": builds[name]["error"]}
+            builds_pending = [
+                rust.submit(build_test_lane, output, lane_target_directory(target, lane), commands,
+                            nextest, jobs[lane], active.enter_context(ExitStack()))
+                for lane, commands in lanes.items()
+            ]
+            if cross and not args.no_android:
+                reason = android_skip_reason()
+                if reason:
+                    groups["android-kotlin"] = {"exit": 0, "passed": 0, "failed": 0, "skipped": 1,
+                                                "failures": [], "skipReason": reason}
                 else:
-                    groups[name] = fast_test_step(output, name, run, env, nextest_results if nextest else libtest_results)
-            groups.update((name, future.result()) for name, future in pending.items())
+                    command = [sys.executable, "scripts/build_nsh_android.py", "--kotlin-only"]
+                    pending["android-kotlin"] = pool.submit(fast_test_step, output, "android-kotlin", command, None)
+            for worker in builds_pending:
+                for name, (build, test) in worker.result().items():
+                    builds[name] = build
+                    if test:
+                        tests[name] = test
+                    else:
+                        groups[name] = build_group(build)
+            for name, future in pending.items():
+                result = future.result()
+                if name == "android-kotlin":
+                    builds[name] = result
+                    result = build_group(result)
+                groups[name] = result
 
-        finished = time.monotonic()
-        code = int(any(group["exit"] or group["failed"] for group in groups.values()))
-        summary = {"exit": code, "compileSeconds": round(compiled - started, 3),
-                   "executionSeconds": round(finished - compiled, 3), "totalSeconds": round(finished - started, 3),
-                   "builds": builds, "groups": groups}
-        details = []
-        for name, group in groups.items():
-            print(f"{name}: {group['passed']} passed, {group['failed']} failed, {group['skipped']} skipped")
-            for failure in group["failures"]:
-                details.append(f"[{name}] {failure['name']}\n{failure['tail']}\n")
-            if "error" in group:
-                phase = "build" if builds.get(name, {}).get("exit") else "test"
-                details.append(f"[{name}] {phase} exit {group['exit']}\n{group['error']}\n")
-        (output / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
-        (output / "failures.txt").write_text("".join(details))
-        print("".join(details), end="")
-        print(f"fast-test: {summary['totalSeconds']}s (compile {summary['compileSeconds']}s, "
-              f"execute {summary['executionSeconds']}s); {output / 'summary.json'}")
-        return code
+        # All build leases are released. Only one Rust scheduler runs at a time.
+        parse = nextest_results if nextest else libtest_results
+        for name, (run, env) in tests.items():
+            env.setdefault("TOKIO_WORKER_THREADS", "2")
+            groups[name] = fast_test_step(output, name, run, env, parse)
+        return report_suites(args.action, output, started, builds, groups)
+
+
+def report_suites(action, output, started, builds, groups):
+    code = int(any(group["exit"] or group["failed"] for group in groups.values()))
+    tests = [group for group in groups.values() if group.get("phase") == "test"]
+    summary = {"exit": code, "compileSeconds": phase_seconds(builds.values()),
+               "executionSeconds": phase_seconds(tests), "totalSeconds": round(time.monotonic() - started, 3),
+               "builds": builds, "groups": groups}
+    # Report offsets from the start of this run, not the host's monotonic clock.
+    for step in (*builds.values(), *groups.values()):
+        if "start" in step:
+            step["start"] = round(step["start"] - started, 3)
+            step["finish"] = round(step["finish"] - started, 3)
+    details = []
+    for name, group in groups.items():
+        status = f"{group['passed']} passed, {group['failed']} failed, {group['skipped']} skipped"
+        if "skipReason" in group:
+            status += f" ({group['skipReason']})"
+        print(f"{name}: {status}")
+        for failure in group["failures"]:
+            details.append(f"[{name}] {failure['name']}\n{failure['tail']}\n")
+        if "error" in group:
+            phase = "build" if builds.get(name, {}).get("exit") else "test"
+            details.append(f"[{name}] {phase} exit {group['exit']}\n{group['error']}\n")
+    (output / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+    (output / "failures.txt").write_text("".join(details))
+    print("".join(details), end="")
+    print(f"{action}: {summary['totalSeconds']}s (compile {summary['compileSeconds']}s, "
+          f"execute {summary['executionSeconds']}s); {output / 'summary.json'}")
+    return code
 
 
 def discover_rtc_probe_tests(root=ROOT):
@@ -846,6 +1083,7 @@ def discover_rtc_probe_tests(root=ROOT):
 
 
 def gate_steps(with_windows=False, root=ROOT):
+    cross = cross_check_commands()
     rtc_tests = discover_rtc_probe_tests(root=root)
     rtc_probe_args = [
         "check", "--locked", "--offline", "--profile", "test",
@@ -859,20 +1097,14 @@ def gate_steps(with_windows=False, root=ROOT):
         ("rtc-probe", rtc_probe_args),
         ("rtc-probe-tools", ["check", "--locked", "--offline", "-p", "miocube-native-tools",
                              "--features", "rtc-probe", "--bins", "--tests"]),
-        ("nsh-host", ["check", "--locked", "--offline", "--manifest-path", "platform/nsh-onboarding/Cargo.toml",
-                      "--lib", "--bins"]),
-        ("nsh-ui-pure", ["check", "--locked", "--offline", "--manifest-path", "platform/nsh-onboarding/Cargo.toml",
-                         "--lib", "--no-default-features"]),
-        ("browser-wasm", ["check", "--locked", "--offline", "--manifest-path", "browser-probe/Cargo.toml",
-                          "--target", "wasm32-unknown-unknown"]),
-        ("browser-wasm-rtc-probe", ["check", "--locked", "--offline", "--manifest-path", "browser-probe/Cargo.toml",
-                                    "--target", "wasm32-unknown-unknown", "--lib", "--features", "rtc-probe"]),
+        ("nsh-host", platform_check("nsh", ["--lib", "--bins"])),
+        ("nsh-ui-pure", cross["nsh-ui-pure"]),
+        ("browser-wasm", cross["wasm"]),
+        ("browser-wasm-rtc-probe", [*cross["wasm"], "--lib", "--features", "rtc-probe"]),
     ]
     if with_windows:
         steps.extend([
-            ("windows-nsh", ["check", "--locked", "--offline", "--manifest-path",
-                             "platform/nsh-onboarding/Cargo.toml", "--target", "x86_64-pc-windows-gnu",
-                             "--bins", "--lib", "--tests"]),
+            ("windows-nsh", cross["win"]),
             ("windows-lib-tests", ["check", "--locked", "--offline", "--profile", "test",
                                    "-p", "miocube-native", "-p", "miocube-windows-media",
                                    "--target", "x86_64-pc-windows-gnu", "--lib"]),
@@ -880,6 +1112,29 @@ def gate_steps(with_windows=False, root=ROOT):
                                      "platform/windows-share-shell/Cargo.toml", "--target", "x86_64-pc-windows-gnu"]),
         ])
     return steps
+
+
+def gate_lanes(steps):
+    lanes = {}
+    for name, arguments in steps:
+        lane = {"rtc": "rtc", "nsh": "nsh", "browser": "wasm", "windows": "win"}.get(
+            name.partition("-")[0], "workspace")
+        lanes.setdefault(lane, []).append((name, arguments))
+    return lanes
+
+
+def run_gate_lane(target, steps, jobs):
+    passed = 0
+    for name, arguments in steps:
+        try:
+            code = run_cargo(arguments, target, label=f"gate-{name}", measure_after=False, build_jobs=jobs)
+        except (CacheError, OSError) as error:
+            print(f"gate-{name}: {error}", file=sys.stderr)
+            code = 1
+        if code:
+            return passed, code
+        passed += 1
+    return passed, 0
 
 
 def run_gate(target, with_windows=False):
@@ -892,19 +1147,14 @@ def run_gate(target, with_windows=False):
                           "totalSteps": 0, "seconds": round(time.monotonic() - started, 3)}))
         return 1
     steps = gate_steps(with_windows=with_windows, root=ROOT)
-    passed = 0
-    code = 0
-    for idx, (name, cargo_args) in enumerate(steps):
-        code = run_cargo(
-            cargo_args,
-            target,
-            output=None,
-            label=f"gate-{name}",
-            measure_after=(idx == len(steps) - 1),
-        )
-        if code != 0:
-            break
-        passed += 1
+    lanes = gate_lanes(steps)
+    concurrency, jobs = build_lane_plan(lanes)
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        workers = [pool.submit(run_gate_lane, lane_target_directory(target, lane), batch, jobs[lane])
+                   for lane, batch in lanes.items()]
+        results = [worker.result() for worker in workers]
+    passed = sum(count for count, _ in results)
+    code = next((error for _, error in results if error), 0)
     print(json.dumps({"check": "gate", "exit": code, "passedSteps": passed,
                       "totalSteps": len(steps), "seconds": round(time.monotonic() - started, 3)}))
     return code
@@ -927,14 +1177,18 @@ def main():
     quick = sub.add_parser("quick", help="fast inner-loop incremental cargo check on a single target")
     scope = quick.add_mutually_exclusive_group()
     scope.add_argument("--nsh", action="store_true", help="check platform/nsh-onboarding (--lib by default)")
-    scope.add_argument("--win", action="store_true", help="check Windows x64 NSH host (--bins --lib)")
+    scope.add_argument("--win", action="store_true", help="check Windows x64 NSH host (--bins --lib --tests)")
     scope.add_argument("--wasm", action="store_true", help="check browser-probe for wasm32-unknown-unknown")
     quick.add_argument("-p", "--package", action="append", help="check specific workspace package(s)")
     quick.add_argument("--features", help="comma/space-separated feature list")
     quick.add_argument("--output", type=Path, help="optional receipt directory")
     quick.add_argument("extra", nargs=argparse.REMAINDER)
 
-    fast = sub.add_parser("fast-test", help="build once, then run offline local tests in parallel")
+    cross = sub.add_parser("cross-check", help="check NSH pure UI, Windows, WASM and Android Kotlin in parallel")
+    fast = sub.add_parser("fast-test", help="build offline in parallel, then run Rust suites one at a time")
+    fast.add_argument("--with-cross", action="store_true", help="also run cross-check")
+    for action in (fast, cross):
+        action.add_argument("--no-android", action="store_true", help="omit the optional Android Kotlin check")
     fast.add_argument("--rust-only", action="store_true", help="skip Python and Node")
     fast.add_argument("--no-nsh", action="store_true", help="skip the standalone NSH library")
     targets = fast.add_mutually_exclusive_group()
@@ -944,7 +1198,8 @@ def main():
     fast.add_argument("--include-vendor", action="store_true",
                       help="test the full workspace instead of MioCube packages unless -p is given")
     fast.add_argument("--features", action="append", default=[], help="workspace feature list")
-    fast.add_argument("-j", "--jobs", type=int, help="parallel Rust test cases (default: num-cpus)")
+    fast.add_argument("-j", "--jobs", type=int,
+                      help="parallel Rust test cases (nextest default: CPUs minus two, bounded by 4 and CPU count)")
     fast.add_argument("extra", nargs=argparse.REMAINDER, help="-- nextest filters or extra arguments")
 
     gate = sub.add_parser("gate", help="run the full pre-commit verification check matrix")
@@ -958,7 +1213,7 @@ def main():
     args = parser.parse_args()
     try:
         target = target_directory(requested=args.target_dir, isolation_reason=args.isolation_reason)
-        if args.action in ("run", "quick", "fast-test", "gate"):
+        if args.action in ("run", "quick", "fast-test", "cross-check", "gate"):
             ensure_worktree_allowed(allow_worktree=args.allow_worktree_build)
         if args.action == "run":
             if args.min_free_gib < 0 or (args.max_cache_gib is not None and args.max_cache_gib <= 0):
@@ -969,9 +1224,9 @@ def main():
             return run_cargo(arguments, target, out, int(args.min_free_gib * GIB), max_cache, args.isolation_reason)
         if args.action == "quick":
             out = args.output.resolve() if args.output is not None else None
-            return run_cargo(quick_arguments(args), target, out, label="quick")
-        if args.action == "fast-test":
-            if args.jobs is not None and args.jobs < 1:
+            return run_cargo(quick_arguments(args), lane_target_directory(target, quick_lane(args)), out, label="quick")
+        if args.action in ("fast-test", "cross-check"):
+            if args.action == "fast-test" and args.jobs is not None and args.jobs < 1:
                 parser.error("--jobs must be positive")
             return run_fast_test(args, target)
         if args.action == "gate":

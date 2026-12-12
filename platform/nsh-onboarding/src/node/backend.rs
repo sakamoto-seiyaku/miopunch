@@ -978,64 +978,84 @@ async fn read_recovery_file(path: PathBuf) -> Result<LocalApiSecret, ClientError
     .map_err(|_| "recovery card reader stopped")?
 }
 
-type FeatureTask<T> = tokio::task::JoinHandle<T>;
-
-pub(super) enum SecretJobResult {
+enum FeatureResult {
+    Netcheck(Result<NetcheckReport, ClientError>),
     Verification(VerifyRecoveryOutcome),
     Backup(Result<(), ClientError>),
 }
 
-pub(super) enum FeatureCompletion {
-    Netcheck(Result<Result<NetcheckReport, ClientError>, tokio::task::JoinError>),
-    Secret(Result<SecretJobResult, tokio::task::JoinError>),
+pub(super) struct FeatureCompletion {
+    ticket: super::Ticket,
+    result: FeatureResult,
+}
+
+struct FeatureTask {
+    ticket: super::Ticket,
+    task: tokio::task::JoinHandle<FeatureResult>,
+    stopped: fn() -> FeatureResult,
+}
+
+impl FeatureTask {
+    fn spawn(
+        ticket: super::Ticket,
+        stopped: fn() -> FeatureResult,
+        work: impl Future<Output = FeatureResult> + Send + 'static,
+    ) -> Self {
+        Self {
+            ticket,
+            task: tokio::spawn(work),
+            stopped,
+        }
+    }
+
+    async fn wait(slot: &mut Option<Self>) -> FeatureCompletion {
+        let Some(job) = slot else {
+            return pending().await;
+        };
+        let result = (&mut job.task).await.unwrap_or_else(|_| (job.stopped)());
+        let ticket = job.ticket;
+        // Consume only the handle we just polled. Publication may follow a
+        // host reattachment and must never clear a replacement's slot.
+        *slot = None;
+        FeatureCompletion { ticket, result }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct FeatureJobs {
-    netcheck: Option<FeatureTask<Result<NetcheckReport, ClientError>>>,
-    secret: Option<FeatureTask<SecretJobResult>>,
-}
-
-async fn wait_for_feature<T>(
-    task: &mut Option<FeatureTask<T>>,
-) -> Result<T, tokio::task::JoinError> {
-    match task {
-        Some(task) => task.await,
-        None => pending().await,
-    }
+    netcheck: Option<FeatureTask>,
+    secret: Option<FeatureTask>,
 }
 
 impl FeatureJobs {
     pub(super) async fn wait(&mut self) -> FeatureCompletion {
         tokio::select! {
-            result = wait_for_feature(&mut self.netcheck) => FeatureCompletion::Netcheck(result),
-            result = wait_for_feature(&mut self.secret) => FeatureCompletion::Secret(result),
+            result = FeatureTask::wait(&mut self.netcheck) => result,
+            result = FeatureTask::wait(&mut self.secret) => result,
         }
     }
 
-    async fn cancel_netcheck(&mut self) {
-        if let Some(task) = self.netcheck.take() {
-            task.abort();
-            let _ = task.await;
+    fn abort(&self) {
+        for job in [&self.netcheck, &self.secret].into_iter().flatten() {
+            job.task.abort();
         }
     }
 
-    async fn cancel_secret(&mut self) {
-        if let Some(task) = self.secret.take() {
-            task.abort();
-            let _ = task.await;
+    // Only session teardown needs to wait for native client references to drop.
+    pub(super) async fn cancel_and_join(mut self) {
+        self.abort();
+        for job in [self.netcheck.take(), self.secret.take()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = job.task.await;
         }
     }
 }
 
 impl Drop for FeatureJobs {
     fn drop(&mut self) {
-        if let Some(task) = &self.netcheck {
-            task.abort();
-        }
-        if let Some(task) = &self.secret {
-            task.abort();
-        }
+        self.abort();
     }
 }
 
@@ -1318,14 +1338,33 @@ impl Controller {
         update(&mut self.state.lock().expect("onboarding view state"));
     }
 
+    fn advance_epoch(&mut self) -> FeatureJobs {
+        self.commands.advance_epoch();
+        self.service_identity = None;
+        self.retire_waiters()
+    }
+
+    // Shutdown advances the command epoch at admission, before the host
+    // decides whether to allow exit. Retire its other waiters there too.
+    pub(super) fn retire_waiters(&mut self) -> FeatureJobs {
+        self.poll.request = None;
+        let retired = std::mem::take(&mut self.features);
+        self.change(|state| {
+            state.netcheck = NetcheckState::Idle;
+            state.recovery_verification_running = false;
+            state.recovery_verification = None;
+            state.backup_export = BackupExportState::Idle;
+        });
+        retired
+    }
+
     #[cfg(not(target_os = "android"))]
     fn set_client(&mut self, client: NativeClient) {
         self.attach_client(Arc::new(client));
     }
 
     fn attach_client(&mut self, client: Arc<NativeClient>) {
-        self.commands.advance_epoch();
-        self.service_identity = None;
+        self.advance_epoch();
         #[cfg(windows)]
         {
             self.desktop_input_error = false;
@@ -1349,8 +1388,7 @@ impl Controller {
 
     #[cfg(any(windows, test))]
     pub(super) fn attach_control(&mut self, control: Arc<UserControlClient>) {
-        self.commands.advance_epoch();
-        self.service_identity = None;
+        self.advance_epoch();
         let service_name = self.options.service_name.clone();
         #[cfg(windows)]
         let pipe_name = self.options.service_pipe_name.clone();
@@ -1515,8 +1553,7 @@ impl Controller {
     }
 
     fn mark_service_disconnected(&mut self, message: impl Into<String>) {
-        self.commands.advance_epoch();
-        self.service_identity = None;
+        self.advance_epoch();
         let message = message.into();
         if let ClientBackend::ServiceAttached {
             service_name,
@@ -1526,7 +1563,6 @@ impl Controller {
         {
             let existing = control.take();
             let service_name = service_name.clone();
-            self.poll = SnapshotPoll::default();
             #[cfg(windows)]
             {
                 self.active_client.lock().unwrap().control = None;
@@ -1889,8 +1925,7 @@ impl Controller {
             );
         let result = self.perform_action(action).await;
         if service_transition && result.is_ok() {
-            self.commands.advance_epoch();
-            self.service_identity = None;
+            self.advance_epoch();
         }
         #[cfg(windows)]
         if stream_open {
@@ -1900,46 +1935,27 @@ impl Controller {
     }
 
     pub(super) fn finish_feature(&mut self, completion: FeatureCompletion) {
-        match completion {
-            FeatureCompletion::Netcheck(result) => {
-                self.features.netcheck = None;
-                self.change(|state| {
-                    state.netcheck = match result {
-                        Ok(Ok(report)) => NetcheckState::Ready(report),
-                        Ok(Err(error)) => NetcheckState::Failed(error.to_string()),
-                        Err(_) => NetcheckState::Failed("网络体检任务已停止。".into()),
-                    };
-                });
-            }
-            FeatureCompletion::Secret(result) => {
-                self.features.secret = None;
-                self.change(|state| {
-                    match result {
-                        Ok(SecretJobResult::Verification(outcome)) => {
-                            state.recovery_verification = Some(outcome);
-                        }
-                        Ok(SecretJobResult::Backup(result)) => {
-                            state.backup_export = match result {
-                                Ok(()) => BackupExportState::Saved,
-                                Err(error) => BackupExportState::Failed(error.to_string()),
-                            };
-                        }
-                        Err(_) if state.recovery_verification_running => {
-                            state.recovery_verification = Some(VerifyRecoveryOutcome {
-                                ok: false,
-                                network_id: None,
-                                message: "恢复卡验证任务已停止。".into(),
-                            });
-                        }
-                        Err(_) => {
-                            state.backup_export =
-                                BackupExportState::Failed("备份导出任务已停止。".into());
-                        }
-                    }
-                    state.recovery_verification_running = false;
-                });
-            }
+        if !self.commands.can_publish(completion.ticket) {
+            return;
         }
+        self.change(|state| match completion.result {
+            FeatureResult::Netcheck(result) => {
+                state.netcheck = match result {
+                    Ok(report) => NetcheckState::Ready(report),
+                    Err(error) => NetcheckState::Failed(error.to_string()),
+                };
+            }
+            FeatureResult::Verification(outcome) => {
+                state.recovery_verification = Some(outcome);
+                state.recovery_verification_running = false;
+            }
+            FeatureResult::Backup(result) => {
+                state.backup_export = match result {
+                    Ok(()) => BackupExportState::Saved,
+                    Err(error) => BackupExportState::Failed(error.to_string()),
+                };
+            }
+        });
     }
 
     fn start_netcheck(&mut self) -> Result<(), ClientError> {
@@ -1955,17 +1971,22 @@ impl Controller {
         }
         let client = self.client.clone();
         self.change(|state| state.netcheck = NetcheckState::Running);
-        self.features.netcheck = Some(tokio::spawn(async move {
-            if let Some(control) = control {
-                let response = rpc(control.as_ref(), UserControlRequest::RunNetcheck).await?;
-                match response {
-                    UserControlResponse::Netcheck(report) => Ok(report),
-                    _ => Err("后台服务未返回网络体检结果。".into()),
-                }
-            } else {
-                Ok(host_features::run_host_netcheck(client.as_deref()).await)
-            }
-        }));
+        self.features.netcheck = Some(FeatureTask::spawn(
+            self.commands.issue_ticket(),
+            || FeatureResult::Netcheck(Err("网络体检任务已停止。".into())),
+            async move {
+                let result = if let Some(control) = control {
+                    match rpc(control.as_ref(), UserControlRequest::RunNetcheck).await {
+                        Ok(UserControlResponse::Netcheck(report)) => Ok(report),
+                        Ok(_) => Err("后台服务未返回网络体检结果。".into()),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Ok(host_features::run_host_netcheck(client.as_deref()).await)
+                };
+                FeatureResult::Netcheck(result)
+            },
+        ));
         Ok(())
     }
 
@@ -1983,38 +2004,50 @@ impl Controller {
             state.recovery_verification_running = true;
             state.recovery_verification = None;
         });
-        self.features.secret = Some(tokio::spawn(async move {
-            let result = async move {
-                let payload = match source {
-                    RecoveryCardSource::File(path) => read_recovery_file(path).await?,
-                    RecoveryCardSource::Pasted(payload) => payload,
-                };
-                if !service_attached {
-                    return Ok(host_features::verify_host_recovery_card(payload, passphrase).await);
-                }
-                let control = control.ok_or("后台服务控制连接尚未就绪。")?;
-                match rpc(
-                    control.as_ref(),
-                    UserControlRequest::VerifyRecoveryCard {
-                        payload,
-                        passphrase,
-                    },
-                )
-                .await
-                {
-                    Ok(UserControlResponse::RecoveryVerified(outcome)) => Ok(outcome),
-                    _ => Err("后台服务未返回恢复卡验证结果。".into()),
-                }
-            }
-            .await;
-            SecretJobResult::Verification(result.unwrap_or_else(|error: ClientError| {
-                VerifyRecoveryOutcome {
+        self.features.secret = Some(FeatureTask::spawn(
+            self.commands.issue_ticket(),
+            || {
+                FeatureResult::Verification(VerifyRecoveryOutcome {
                     ok: false,
                     network_id: None,
-                    message: error.to_string(),
+                    message: "恢复卡验证任务已停止。".into(),
+                })
+            },
+            async move {
+                let result = async move {
+                    let payload = match source {
+                        RecoveryCardSource::File(path) => read_recovery_file(path).await?,
+                        RecoveryCardSource::Pasted(payload) => payload,
+                    };
+                    if !service_attached {
+                        return Ok(
+                            host_features::verify_host_recovery_card(payload, passphrase).await,
+                        );
+                    }
+                    let control = control.ok_or("后台服务控制连接尚未就绪。")?;
+                    match rpc(
+                        control.as_ref(),
+                        UserControlRequest::VerifyRecoveryCard {
+                            payload,
+                            passphrase,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(UserControlResponse::RecoveryVerified(outcome)) => Ok(outcome),
+                        _ => Err("后台服务未返回恢复卡验证结果。".into()),
+                    }
                 }
-            }))
-        }));
+                .await;
+                FeatureResult::Verification(result.unwrap_or_else(|error: ClientError| {
+                    VerifyRecoveryOutcome {
+                        ok: false,
+                        network_id: None,
+                        message: error.to_string(),
+                    }
+                }))
+            },
+        ));
         Ok(())
     }
 
@@ -2030,27 +2063,33 @@ impl Controller {
         let service_attached = self.is_service_attached();
         let client = self.client.clone();
         self.change(|state| state.backup_export = BackupExportState::Saving);
-        self.features.secret = Some(tokio::spawn(async move {
-            let result = async move {
-                if !service_attached {
-                    let client = client.ok_or("节点尚未打开")?;
-                    return Ok(host_features::export_host_backup(&client, path, passphrase).await?);
+        self.features.secret = Some(FeatureTask::spawn(
+            self.commands.issue_ticket(),
+            || FeatureResult::Backup(Err("备份导出任务已停止。".into())),
+            async move {
+                let result = async move {
+                    if !service_attached {
+                        let client = client.ok_or("节点尚未打开")?;
+                        return Ok(
+                            host_features::export_host_backup(&client, path, passphrase).await?
+                        );
+                    }
+                    let control = control.ok_or("后台服务控制连接尚未就绪。")?;
+                    let request = UserControlRequest::PrepareEncryptedBackup {
+                        passphrase: passphrase.clone(),
+                    };
+                    let response = rpc(control.as_ref(), request).await?;
+                    let UserControlResponse::EncryptedBackup { envelope } = response else {
+                        return Err("后台服务未返回加密备份。".into());
+                    };
+                    // The selected path never enters the request. Verify and
+                    // publish the exact encrypted bytes in this process only.
+                    Ok(host_features::save_host_backup(path, envelope, passphrase).await?)
                 }
-                let control = control.ok_or("后台服务控制连接尚未就绪。")?;
-                let request = UserControlRequest::PrepareEncryptedBackup {
-                    passphrase: passphrase.clone(),
-                };
-                let response = rpc(control.as_ref(), request).await?;
-                let UserControlResponse::EncryptedBackup { envelope } = response else {
-                    return Err("后台服务未返回加密备份。".into());
-                };
-                // The selected path never enters the request. Verify and
-                // publish the exact encrypted bytes in this process only.
-                Ok(host_features::save_host_backup(path, envelope, passphrase).await?)
-            }
-            .await;
-            SecretJobResult::Backup(result)
-        }));
+                .await;
+                FeatureResult::Backup(result)
+            },
+        ));
         Ok(())
     }
 
@@ -2214,12 +2253,6 @@ impl Controller {
     }
 
     async fn perform_network_lifecycle(&mut self, resume: bool) -> Result<(), ClientError> {
-        self.features.cancel_netcheck().await;
-        self.change(|state| {
-            if state.netcheck == NetcheckState::Running {
-                state.netcheck = NetcheckState::Idle;
-            }
-        });
         if self.is_service_attached() {
             let request = if resume {
                 UserControlRequest::ResumeNetwork
@@ -2240,7 +2273,13 @@ impl Controller {
             self.standalone_down().await
         };
         match result {
-            Ok(ApiResponse::Ok) => Ok(()),
+            Ok(ApiResponse::Ok) => {
+                // Android's host can acknowledge a transition before the
+                // attachment changes on the next refresh.
+                #[cfg(target_os = "android")]
+                self.advance_epoch();
+                Ok(())
+            }
             Err(ApiResponse::Error { message, .. }) => Err(message.into()),
             _ => unreachable!("up and down only return Ok or a coded error"),
         }
@@ -3070,8 +3109,7 @@ impl Controller {
     }
 
     async fn stop_session_work(&mut self) {
-        self.features.cancel_netcheck().await;
-        self.features.cancel_secret().await;
+        self.advance_epoch().cancel_and_join().await;
         self.clear_one_shot();
         #[cfg(any(windows, test))]
         self.shares.shutdown().await;
@@ -3096,14 +3134,11 @@ impl Controller {
         {
             self.active_client.lock().unwrap().client = std::sync::Weak::new();
         }
-        let client = self.client.take()?;
-        self.commands.advance_epoch();
-        Some(client)
+        self.client.take()
     }
 
     #[cfg(any(windows, test))]
     pub(super) async fn quit(&mut self) -> Result<(), ClientError> {
-        self.poll = SnapshotPoll::default();
         if self.is_service_attached() {
             rpc_ok(
                 self.backend.require_control()?.as_ref(),
@@ -3116,7 +3151,6 @@ impl Controller {
 
     #[cfg(any(windows, test))]
     async fn close(&mut self) -> Result<(), ClientError> {
-        self.poll = SnapshotPoll::default();
         if let Some(control) = self.service_control() {
             control.disconnect();
         }
@@ -3684,7 +3718,7 @@ impl Controller {
             .as_ref()
             .is_some_and(|old| old != &identity)
         {
-            self.commands.advance_epoch();
+            self.advance_epoch();
         }
         self.service_identity = Some(identity);
         let stage = stage_from_service_dto(snapshot.stage);
@@ -4565,17 +4599,47 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn pending_service_snapshot_does_not_delay_worker_quit() {
-        let (selection_tx, _selection_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut node = Controller::new(
+    fn unopened_controller() -> Controller {
+        Controller::new(
             PathBuf::new(),
             WorkerOptions::default(),
             Arc::new(Mutex::new(Snapshot::default())),
             #[cfg(windows)]
             ActiveClient::default(),
-            selection_tx,
+            tokio::sync::mpsc::unbounded_channel().0,
+        )
+    }
+
+    #[tokio::test]
+    async fn completed_before_replacement_cannot_publish_after_it() {
+        let mut node = unopened_controller();
+        // An unopened node returns an immediate backup error. Hold that
+        // completion past retirement so aborting the waiter alone cannot help.
+        let backup = || Action::ExportEncryptedBackup {
+            path: PathBuf::new(),
+            passphrase: String::from("test passphrase").into(),
+        };
+        node.perform_action(backup()).await.unwrap();
+        let stale = node.features.wait().await;
+        node.advance_epoch();
+        node.perform_action(backup()).await.unwrap();
+        node.finish_feature(stale);
+        assert_eq!(
+            node.state.lock().unwrap().backup_export,
+            BackupExportState::Saving
         );
+        assert!(node.features.secret.is_some());
+        let current = node.features.wait().await;
+        node.finish_feature(current);
+        assert!(matches!(
+            node.state.lock().unwrap().backup_export,
+            BackupExportState::Failed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn pending_service_snapshot_does_not_delay_worker_quit() {
+        let mut node = unopened_controller();
         let (reply, response) = tokio::sync::oneshot::channel::<SnapshotResponse>();
         node.poll.request = Some(Box::pin(async move { response.await.unwrap() }));
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();

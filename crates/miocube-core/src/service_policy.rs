@@ -53,8 +53,10 @@ pub struct GuestInvitation {
     #[zeroize(skip)]
     pub anchor: NetworkAnchor,
     #[zeroize(skip)]
+    #[serde(with = "crate::client_invitation::contact_addr")]
     pub issuer: iroh::EndpointAddr,
     #[zeroize(skip)]
+    #[serde(with = "crate::client_invitation::contact_addr")]
     pub provider: iroh::EndpointAddr,
     #[zeroize(skip)]
     pub bootstrap: crate::client_invitation::BootstrapContact,
@@ -3872,6 +3874,59 @@ mod tests {
         let mut auth = ManagementAuth::new(anchor);
         auth.accept(&header).unwrap();
         (anchor, auth)
+    }
+
+    #[test]
+    fn guest_contact_keys_must_match_their_distinct_signed_roles() {
+        use crate::{management_action::ManagementAction, management_auth::ManagementRecord};
+
+        let issuer = SigningKey::generate();
+        let provider = SigningKey::generate();
+        let (anchor, mut auth) = test_auth(&SigningKey::generate(), &issuer);
+        let grant = ManagementRecord::author(
+            &auth,
+            &issuer,
+            ManagementAction::AddMember(provider.verifying_key()),
+            None,
+        )
+        .unwrap();
+        auth.accept(grant.header()).unwrap();
+        let token = [7u8; 32];
+        let record = ServiceLedger::default()
+            .author(
+                anchor,
+                &auth,
+                &issuer,
+                ServiceAction::InviteGuest {
+                    provider: provider.verifying_key(),
+                    service: Service::Files,
+                    token_hash: Hash::digest(token),
+                    created: 1,
+                    expires: 2,
+                },
+            )
+            .unwrap();
+        let contact = |key: &SigningKey| {
+            serde_json::json!({
+                "node": hex::encode(key.verifying_key().as_bytes()),
+                "relays": [], "ips": [], "custom": []
+            })
+        };
+        let mut wire = serde_json::json!({
+            "anchor": anchor, "record": record, "token": token,
+            "issuer": contact(&issuer), "provider": contact(&provider),
+            "bootstrap": {"relays": []}
+        });
+        let decode =
+            |wire: &serde_json::Value| GuestInvitation::decode(&serde_json::to_vec(wire).unwrap());
+        let guest = decode(&wire).unwrap();
+        assert_eq!(serde_json::to_value(&guest).unwrap(), wire);
+        assert_eq!(guest.ordinary_contact().unwrap().address(), &guest.issuer);
+        wire["provider"] = contact(&issuer);
+        assert!(decode(&wire).is_err());
+        wire["provider"] = contact(&provider);
+        wire["issuer"] = contact(&provider);
+        assert!(decode(&wire).is_err());
     }
 
     #[test]

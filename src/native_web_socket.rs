@@ -213,50 +213,6 @@ impl NativeWeb {
         }
         Ok(())
     }
-    async fn socket_consumer(
-        &self,
-        stream: DataStream,
-        mut outgoing: mpsc::Receiver<WebSocketMessage>,
-        incoming: mpsc::Sender<WebSocketMessage>,
-        acknowledge: bool,
-    ) -> Result<(), ClientError> {
-        let (mut writer, mut reader) = stream.split();
-        {
-            let sending = async {
-                loop {
-                    let message = outgoing.recv().await.ok_or("WebSocket owner ended")?;
-                    let closed = message.is_close();
-                    web::write_socket_message(&mut writer, &message).await?;
-                    if closed {
-                        return Ok::<_, ClientError>(());
-                    }
-                }
-            };
-            let receiving = async {
-                loop {
-                    let message = web::read_socket_message(&mut reader).await?;
-                    let closed = message.is_close();
-                    incoming
-                        .send(message)
-                        .await
-                        .map_err(|_| "WebSocket reader ended")?;
-                    if closed {
-                        return Ok::<_, ClientError>(());
-                    }
-                }
-            };
-            tokio::pin!(sending, receiving);
-            tokio::select! {
-                result = &mut receiving => result,
-                result = &mut sending => { result?; tokio::time::timeout(Duration::from_secs(5), &mut receiving).await? },
-            }?;
-        }
-        if acknowledge {
-            writer.write_chunk(&[]).await?;
-            writer.finish()?;
-        }
-        Ok(())
-    }
     fn socket(&self, id: &str) -> Result<Arc<SocketSlot>, ClientError> {
         self.state
             .lock()
@@ -331,14 +287,17 @@ impl NativeClient {
         }
         let runtime = client_runtime.web.clone();
         tasks.spawn(async move {
-            let result = tokio::select! {
+            let (mut writer, mut reader) = stream.split();
+            let completed = tokio::select! {
                 biased;
-                _ = owner.cancel.cancelled() => Err("WebSocket cancelled".into()),
-                result = runtime.socket_consumer(stream, outgoing, incoming, connection.is_member()) => result,
-                _ = connection.closed() => Err("WebSocket peer closed before complete receipt".into()),
+                _ = owner.cancel.cancelled() => false,
+                result = web::consume_socket(
+                    &mut writer, &mut reader, outgoing, &incoming, connection.is_member(),
+                ) => result.is_ok(),
+                _ = connection.closed() => false,
             };
-            *outcome.lock().unwrap() = Some(result.is_ok());
-            if result.is_ok() {
+            *outcome.lock().unwrap() = Some(completed);
+            if completed {
                 runtime.completed(&owner);
             }
         });
@@ -383,29 +342,9 @@ impl NativeClient {
         let client_runtime = self.runtime();
         let slot = client_runtime.web.socket(id)?;
         let identifier = id.parse::<u64>()?;
-        let _close_owner = slot.cancel.clone().drop_guard();
-        // The protocol budget includes waiting for outgoing queue capacity.
-        // Cancellation has a separate bounded join of this exact owner.
-        let protocol = tokio::time::timeout(Duration::from_secs(5), async {
-            if !slot.cancel.is_cancelled() {
-                let _ = self
-                    .send_web_socket(
-                        id,
-                        WebSocketMessage::Close {
-                            code: 1000,
-                            reason: String::new(),
-                        },
-                    )
-                    .await;
-            }
-            client_runtime.web.socket_joined(identifier).await;
-        })
-        .await;
-        if protocol.is_err() {
-            slot.cancel.cancel();
-        }
-        let joined = tokio::time::timeout(
-            Duration::from_secs(1),
+        let closed = web::close_socket(
+            &slot.cancel,
+            &slot.outgoing,
             client_runtime.web.socket_joined(identifier),
         )
         .await;
@@ -416,12 +355,7 @@ impl NativeClient {
             .unwrap()
             .sockets
             .remove(&identifier);
-        if joined.is_err() {
-            return Err("WebSocket cancelled owner did not finish".into());
-        }
-        if protocol.is_err() {
-            return Err("WebSocket close handshake did not finish".into());
-        }
+        closed?;
         Ok(json!({"closed":true,"failed":*slot.outcome.lock().unwrap() != Some(true)}))
     }
 }
@@ -433,11 +367,17 @@ mod tests {
     #[test]
     fn socket_upgrade_strips_connection_nominated_and_handshake_headers() {
         let headers = vec![
-            ("Connection".into(), "Upgrade, X-Hop-Secret, X-Proxy-Tag".into()),
+            (
+                "Connection".into(),
+                "Upgrade, X-Hop-Secret, X-Proxy-Tag".into(),
+            ),
             ("Upgrade".into(), "websocket".into()),
             ("X-Hop-Secret".into(), "drop-me".into()),
             ("x-proxy-tag".into(), "drop-me-too".into()),
-            ("Sec-WebSocket-Key".into(), "dGhlIHNhbXBsZSBub25jZQ==".into()),
+            (
+                "Sec-WebSocket-Key".into(),
+                "dGhlIHNhbXBsZSBub25jZQ==".into(),
+            ),
             ("Sec-WebSocket-Version".into(), "13".into()),
             ("Sec-WebSocket-Protocol".into(), "chat".into()),
             ("Origin".into(), "https://app.example".into()),

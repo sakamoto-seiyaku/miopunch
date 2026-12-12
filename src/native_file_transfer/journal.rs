@@ -68,6 +68,7 @@ impl Location {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Source {
     pub path: Option<StoredPath>,
+    #[serde(with = "crate::client_invitation::contact_addr")]
     pub address: iroh::EndpointAddr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blake3: Option<[u8; 32]>,
@@ -889,6 +890,45 @@ mod tests {
 
     const TASK: &str = "0123456789abcdef0123456789abcdef";
     const BODY: &[u8] = b"saved";
+
+    #[test]
+    fn paused_sender_reopens_with_all_hints_but_only_for_its_checkpoint_peer() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = Journal::open(profile.path()).unwrap().path(TASK);
+        let peer = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        // A persisted sender is not limited to the 32 routes of a QR invitation.
+        let ips: Vec<_> = (1000..1033)
+            .map(|port| format!("192.0.2.1:{port}"))
+            .collect();
+        let mut wire = serde_json::json!({
+            "state": "send",
+            "checkpoint": {
+                "identity": {
+                    "offer": {"id": TASK, "name": "saved.txt", "size": 5, "sha256": "00".repeat(32)},
+                    "peer": peer, "attempts": 1
+                },
+                "bytes": 3, "resumed": 1, "commit_possible": false
+            },
+            "source": {
+                "path": null,
+                "address": {"node": peer, "relays": [], "ips": ips, "custom": []}
+            }
+        });
+        fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
+        let journal = Journal::open(profile.path()).unwrap();
+        let record = journal.records().pop().unwrap();
+        let Record::Send { source, .. } = &record else {
+            panic!("expected a paused send");
+        };
+        assert_eq!(source.address.ip_addrs().count(), 33);
+        journal.write(record).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, wire);
+
+        wire["source"]["address"]["node"] = iroh::SecretKey::generate().public().to_string().into();
+        fs::write(path, serde_json::to_vec(&wire).unwrap()).unwrap();
+        assert!(Journal::open(profile.path()).is_err());
+    }
 
     fn publishing_file(user: &Path) -> (PathBuf, PathBuf, Record) {
         use sha2::{Digest, Sha256};

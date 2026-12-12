@@ -354,7 +354,11 @@ fn start_worker(
                     loop {
                         tokio::select! {
                             response = node.poll.wait() => node.finish_poll(response).await,
-                            result = node.features.wait() => node.finish_feature(result),
+                            result = node.features.wait() => {
+                                #[cfg(target_os = "android")]
+                                node.refresh_android_attachment().await;
+                                node.finish_feature(result);
+                            }
                             _ = async {
                                 #[cfg(windows)]
                                 stream_clock.tick().await;
@@ -399,6 +403,9 @@ fn start_worker(
                                 let (): () = call;
                             }
                             event = driver.next(&mut node.commands) => {
+                                if matches!(event, Event::Closed | Event::Dispatch(Dispatch::Shutdown(_))) {
+                                    node.retire_waiters().cancel_and_join().await;
+                                }
                                 #[cfg(target_os = "android")]
                                 {
                                     let epoch = node.commands.epoch();
@@ -485,7 +492,10 @@ fn apply_error(state: &mut Snapshot, error: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::{AclService, Action};
+    use crate::node::{
+        AclService, Action, BackupExportState, NetcheckState, RecoveryCardSource,
+        VerifyRecoveryOutcome,
+    };
     use miocube_native::{
         desktop_stream::SasDispatcher,
         windows_service::{
@@ -502,8 +512,8 @@ mod tests {
         NodeId,
         desktop_stream::{CtrlAltDelOutcome, StreamSettings},
         host_ipc::{
-            ServiceNodeStage, ServiceRuntimeSnapshot, ServiceUiSnapshot, UserControlRequest,
-            UserControlResponse, UserControlServerMessage,
+            LocalApiNetcheckSummary, NetcheckReport, ServiceNodeStage, ServiceRuntimeSnapshot,
+            ServiceUiSnapshot, UserControlRequest, UserControlResponse, UserControlServerMessage,
         },
     };
     use std::{
@@ -512,9 +522,79 @@ mod tests {
     };
     use tokio::sync::{mpsc, oneshot};
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum Feature {
+        Netcheck,
+        Backup,
+        Verification,
+    }
+
+    struct PendingFeature {
+        kind: Feature,
+        release: oneshot::Sender<()>,
+        returned: oneshot::Receiver<()>,
+    }
+
+    impl PendingFeature {
+        async fn respond(self) {
+            self.release.send(()).unwrap();
+            self.returned.await.unwrap();
+        }
+    }
+
     struct Control {
         generation: AtomicU8,
         writes: mpsc::UnboundedSender<(String, bool, oneshot::Sender<()>)>,
+        features: mpsc::UnboundedSender<PendingFeature>,
+    }
+
+    impl Control {
+        async fn delay(&self, kind: Feature) -> UserControlResponse {
+            let generation = self.generation.load(Ordering::Acquire);
+            let message = format!("{kind:?} on {generation}");
+            let response = match kind {
+                Feature::Netcheck => UserControlResponse::Netcheck(NetcheckReport {
+                    captured_at_unix_ms: 1000,
+                    udp_available: false,
+                    local_ipv4: None,
+                    local_ipv6: None,
+                    ipv4: None,
+                    ipv6: None,
+                    mapping_varies_by_dest_ip: None,
+                    hairpinning: None,
+                    upnp: None,
+                    nat_pmp: None,
+                    pcp: None,
+                    preferred_relay: None,
+                    relays: Vec::new(),
+                    captive_portal_suspected: None,
+                    summary_zh: message,
+                    summary_code: LocalApiNetcheckSummary::Offline,
+                    diagnostics_redacted: true,
+                }),
+                // Distinct RPC errors exercise publication without writing a backup.
+                Feature::Backup => UserControlResponse::Error { message },
+                Feature::Verification => {
+                    UserControlResponse::RecoveryVerified(VerifyRecoveryOutcome {
+                        ok: true,
+                        network_id: None,
+                        message,
+                    })
+                }
+            };
+            let (release, wait) = oneshot::channel();
+            let (done, returned) = oneshot::channel();
+            self.features
+                .send(PendingFeature {
+                    kind,
+                    release,
+                    returned,
+                })
+                .unwrap();
+            let _ = wait.await;
+            let _ = done.send(());
+            response
+        }
     }
 
     impl UserControlBackend for Control {
@@ -569,6 +649,13 @@ mod tests {
                         }
                         UserControlResponse::Ok
                     }
+                    UserControlRequest::RunNetcheck => self.delay(Feature::Netcheck).await,
+                    UserControlRequest::PrepareEncryptedBackup { .. } => {
+                        self.delay(Feature::Backup).await
+                    }
+                    UserControlRequest::VerifyRecoveryCard { .. } => {
+                        self.delay(Feature::Verification).await
+                    }
                     UserControlRequest::SuspendDesktopAppsForTrayExit => UserControlResponse::Ok,
                     _ => UserControlResponse::Error {
                         message: "unexpected RPC".into(),
@@ -602,20 +689,18 @@ mod tests {
         }
     }
 
-    async fn wait_for_snapshot(worker: &Worker, name: &str) {
-        while worker.state.lock().unwrap().display_name.as_deref() != Some(name) {
+    async fn wait_for_view(worker: &Worker, ready: impl Fn(&Snapshot) -> bool) {
+        while !ready(&worker.state.lock().unwrap()) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
-    #[tokio::test]
-    async fn worker_progresses_during_remote_acl_and_retires_old_network_waiters() {
-        let (writes, mut started) = unbounded_channel();
-        let host = Arc::new(Control {
-            generation: AtomicU8::new(0),
-            writes,
-        });
-        let name = "MioCubeCommandTest".to_owned();
+    async fn wait_for_snapshot(worker: &Worker, name: &str) {
+        wait_for_view(worker, |state| state.display_name.as_deref() == Some(name)).await;
+    }
+
+    async fn start_control(host: Arc<Control>, name: &str) -> (Worker, impl Future<Output = ()>) {
+        let name = name.to_owned();
         let hub = UserBridgeHub::new(
             ServiceConfig::new(Some(name.clone()), None).unwrap(),
             AgentBridgeHub::new(host.clone()),
@@ -630,8 +715,23 @@ mod tests {
             .connect_control_duplex(5207, 1, stop.clone())
             .await
             .unwrap();
-        let base = std::env::temp_dir().join(format!("miocube-command-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
         let worker = Worker::start_with_service_control_for_test(base, name, control);
+        (worker, async move {
+            stop.cancel();
+            let _ = server.await.unwrap();
+        })
+    }
+
+    #[tokio::test]
+    async fn worker_progresses_during_remote_acl_and_retires_old_network_waiters() {
+        let (writes, mut started) = unbounded_channel();
+        let host = Arc::new(Control {
+            generation: AtomicU8::new(0),
+            writes,
+            features: unbounded_channel().0,
+        });
+        let (worker, stop) = start_control(host.clone(), "MioCubeCommandTest").await;
         let write = |provider, allowed| {
             worker
                 .sender
@@ -687,7 +787,125 @@ mod tests {
         })
         .await
         .expect("quit and refresh must not wait for the control RPC timeout");
-        stop.cancel();
-        let _ = server.await.unwrap();
+        stop.await;
+    }
+
+    async fn start_feature(
+        worker: &Worker,
+        started: &mut mpsc::UnboundedReceiver<PendingFeature>,
+        kind: Feature,
+    ) -> PendingFeature {
+        let action = match kind {
+            Feature::Netcheck => Action::RunNetcheck,
+            Feature::Backup => Action::ExportEncryptedBackup {
+                path: PathBuf::from("unused.backup"),
+                passphrase: String::from("test passphrase").into(),
+            },
+            Feature::Verification => Action::VerifyRecoveryCard {
+                source: RecoveryCardSource::Pasted(String::from("test card").into()),
+                passphrase: None,
+            },
+        };
+        worker.sender.send(action).unwrap();
+        let request = started.recv().await.unwrap();
+        assert_eq!(request.kind, kind);
+        request
+    }
+
+    fn assert_idle(worker: &Worker) {
+        let state = worker.state.lock().unwrap();
+        assert_eq!(state.netcheck, NetcheckState::Idle);
+        assert_eq!(state.backup_export, BackupExportState::Idle);
+        assert!(!state.recovery_verification_running);
+        assert!(state.recovery_verification.is_none());
+    }
+
+    #[tokio::test]
+    async fn worker_retires_feature_waiters_before_publishing_a_new_identity() {
+        let (features, mut started) = unbounded_channel();
+        let host = Arc::new(Control {
+            generation: AtomicU8::new(0),
+            writes: unbounded_channel().0,
+            features,
+        });
+        let (worker, stop) = start_control(host.clone(), "MioCubeFeatureTest").await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            wait_for_snapshot(&worker, "0").await;
+            let old_check = start_feature(&worker, &mut started, Feature::Netcheck).await;
+            let old_backup = start_feature(&worker, &mut started, Feature::Backup).await;
+            let assert_busy = || {
+                let state = worker.state.lock().unwrap();
+                assert_eq!(state.netcheck, NetcheckState::Running);
+                assert_eq!(state.backup_export, BackupExportState::Saving);
+                assert!(!state.recovery_verification_running);
+                assert!(state.last_error.is_none());
+            };
+            assert_busy();
+
+            host.generation.store(2, Ordering::Release);
+            wait_for_snapshot(&worker, "2").await;
+            assert_idle(&worker);
+            let check = start_feature(&worker, &mut started, Feature::Netcheck).await;
+            let backup = start_feature(&worker, &mut started, Feature::Backup).await;
+            assert_busy();
+
+            // Odd display revisions keep the same network anchor. Observe a
+            // fresh snapshot after both old replies have left the backend.
+            old_check.respond().await;
+            old_backup.respond().await;
+            host.generation.store(3, Ordering::Release);
+            wait_for_snapshot(&worker, "3").await;
+            assert_busy();
+            check.respond().await;
+            backup.respond().await;
+            wait_for_view(&worker, |state| {
+                state.netcheck != NetcheckState::Running
+                    && state.backup_export != BackupExportState::Saving
+            })
+            .await;
+            {
+                let state = worker.state.lock().unwrap();
+                assert!(matches!(
+                    &state.netcheck,
+                    NetcheckState::Ready(report) if report.summary_zh == "Netcheck on 2"
+                ));
+                assert_eq!(
+                    state.backup_export,
+                    BackupExportState::Failed("Backup on 2".into())
+                );
+            }
+
+            let old_verify = start_feature(&worker, &mut started, Feature::Verification).await;
+            assert!(worker.state.lock().unwrap().recovery_verification_running);
+            host.generation.store(4, Ordering::Release);
+            wait_for_snapshot(&worker, "4").await;
+            assert_idle(&worker);
+            let verify = start_feature(&worker, &mut started, Feature::Verification).await;
+            old_verify.respond().await;
+            host.generation.store(5, Ordering::Release);
+            wait_for_snapshot(&worker, "5").await;
+            {
+                let state = worker.state.lock().unwrap();
+                assert!(state.recovery_verification_running);
+                assert!(state.recovery_verification.is_none());
+            }
+            verify.respond().await;
+            wait_for_view(&worker, |state| !state.recovery_verification_running).await;
+            {
+                let state = worker.state.lock().unwrap();
+                let outcome = state.recovery_verification.as_ref().unwrap();
+                assert!(outcome.ok);
+                assert_eq!(outcome.message, "Verification on 4");
+            }
+
+            let _held = start_feature(&worker, &mut started, Feature::Backup).await;
+            let (done, closed) = oneshot::channel();
+            worker.sender.send(Action::Quit(done)).unwrap();
+            closed.await.unwrap().unwrap();
+            assert_idle(&worker);
+        })
+        .await
+        .expect("feature requests and quit must not wait for obsolete control replies");
+        stop.await;
     }
 }

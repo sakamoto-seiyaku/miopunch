@@ -60,6 +60,19 @@ impl<A: Command> CommandLoop<A> {
         self.epoch
     }
 
+    // Feature waiters share the ticket sequence, but do not occupy write slots.
+    pub(super) fn issue_ticket(&mut self) -> Ticket {
+        self.sequence += 1;
+        Ticket {
+            epoch: self.epoch,
+            id: self.sequence,
+        }
+    }
+
+    pub(super) fn can_publish(&self, ticket: Ticket) -> bool {
+        self.accepting && ticket.epoch == self.epoch
+    }
+
     pub(super) fn idle(&self) -> bool {
         self.running.is_empty() && self.queue.is_empty()
     }
@@ -100,11 +113,7 @@ impl<A: Command> CommandLoop<A> {
                 _ => {}
             }
             let (class, action) = self.queue.remove(index)?;
-            self.sequence += 1;
-            let ticket = Ticket {
-                epoch: self.epoch,
-                id: self.sequence,
-            };
+            let ticket = self.issue_ticket();
             self.running.push((ticket, class));
             return Some(Dispatch::Start(ticket, action));
         }
@@ -112,7 +121,7 @@ impl<A: Command> CommandLoop<A> {
     }
 
     pub(super) fn complete<T>(&mut self, ticket: Ticket, outcome: T) -> Option<T> {
-        if !self.accepting || ticket.epoch != self.epoch {
+        if !self.can_publish(ticket) {
             return None;
         }
         let index = self.running.iter().position(|(id, _)| *id == ticket)?;

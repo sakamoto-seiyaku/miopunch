@@ -602,6 +602,88 @@ const DEFAULT_POOL: &str = "100.64.0.0/10";
 const L1_PORTS: (u16, u16) = (24_001, 24_002);
 const L1_RETURN: (u16, u16) = (L1_PORTS.1, L1_PORTS.0);
 
+// Keep the transport driver on this thread: it cannot drain the pressure
+// datagrams between the VN poll and the desktop sender's wakeup.
+#[tokio::test]
+async fn desktop_preempts_pending_vn_without_replay_on_the_member_connection() {
+    with_nodes(Admission::Member, async |a, b| {
+        let mesh = Mesh::start(a, b, false).await;
+        let (src, dst) = mesh.ready(DEFAULT_POOL).await;
+        mesh.l1_allow().await;
+        let connection = ping_connection(a, b).await;
+        let peer = b.address().id;
+        let packet = |payload: &[u8]| udp4(src.v4, dst.v4, L1_PORTS, payload);
+        deliver(&mesh.a_tun, &mesh.b_tun, &packet(b"before pressure")).await;
+
+        let mut input = [0u8; 24];
+        input[..4].copy_from_slice(b"DI\x01\x00");
+        input[11] = 1; // focus
+        input[15] = 1; // sequence
+        let pointer = miocube_native::desktop_stream::PointerDatagram {
+            session_id: 1,
+            motion_seq: 1,
+            x: 12,
+            y: 34,
+        }
+        .encode();
+
+        // A whole frame, then the first of four fragments. A missing fragment
+        // alone prevents delivery, so also count individual QUIC admissions.
+        for (old_payload, remaining) in [(300, 0), (1252, 3)] {
+            let sent = a.observe_test_vn_send(peer, 340).unwrap();
+            let stats = a
+                .test_vn_preemption(peer, vec![input.to_vec(), pointer.to_vec()])
+                .expect("mounted member writer");
+            let before = stats();
+            mesh.a_tun
+                .inject_outbound(packet(&vec![0xaa; old_payload]))
+                .unwrap();
+            let ((), during) = tokio::join!(
+                within(PACKET, "desktop admission and VN drain", async {
+                    loop {
+                        let now = stats();
+                        if now.high_priority_sent == before.high_priority_sent + 2
+                            && now.normal_queued_packets == 0
+                        {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }),
+                ping_connection(a, b)
+            );
+            assert_eq!(during, connection);
+            assert_eq!(sent(), remaining);
+            let drained = stats();
+            assert_eq!(drained.normal_queued_bytes, 0);
+            assert_eq!(
+                drained.normal_dropped_for_priority,
+                before.normal_dropped_for_priority + 1
+            );
+            assert_eq!(
+                drained.normal_dropped_queue_full,
+                before.normal_dropped_queue_full
+            );
+
+            let fresh = packet(&[0xbb; 1252]);
+            deliver(&mesh.a_tun, &mesh.b_tun, &fresh).await;
+            no_packet(&mesh.b_tun, "preempted VN packet replayed").await;
+            assert_eq!(sent(), remaining + 4);
+            let after = stats();
+            assert_eq!(
+                (after.normal_queued_packets, after.normal_queued_bytes),
+                (0, 0)
+            );
+            assert_eq!(
+                after.normal_dropped_for_priority,
+                drained.normal_dropped_for_priority
+            );
+            assert_eq!(ping_connection(a, b).await, connection);
+        }
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l1_mesh_tun_default_deny_stateful_return_and_mtu_1280() {
     with_nodes(Admission::Member, async |a, b| {
@@ -1306,7 +1388,9 @@ async fn l3_original_socket_survives_idle_and_half_close_until_its_state_deadlin
         assert_eq!(result.data, b"R");
         assert_eq!((result.seq, result.ack), (flow.ack, flow.seq));
         flow.ack = flow.ack.wrapping_add(1);
-        flow.send(TCP_ACK, &[]);
+        // A pure ACK only queues a TUN packet. Carry the ACK for R on a
+        // keepalive so the bridge confirms it before LAN EOF can race it.
+        flow.keepalive(&[]).await;
         lan.shutdown().await.unwrap();
         let fin = flow.receive().await;
         assert_eq!((fin.flags, fin.seq), (TCP_FIN | TCP_ACK, flow.ack));

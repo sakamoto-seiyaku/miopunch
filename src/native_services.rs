@@ -3,7 +3,7 @@ mod policy_commit;
 
 pub use policy_commit::ApplyPending;
 pub(crate) use policy_commit::LocalPolicyEdit;
-use policy_commit::{PolicyCommit, PolicyImage};
+use policy_commit::{FileDeclaration, PolicyCommit, PolicyImage, PolicyWrite};
 
 use crate::virtual_network::NativeVirtualNetwork;
 use crate::{
@@ -27,10 +27,43 @@ use tokio::sync::{Mutex, Notify};
 /// One writer per runtime. Reserve it before the node and service ledger;
 /// readers and management-only revocations can run during staged file I/O.
 pub(crate) struct PolicyCommits {
-    writer: Mutex<()>,
+    writer: Arc<Mutex<()>>,
+    // Disable drains without waiting for the writer. Fence its intent against
+    // an enable that already finished NativeFiles' generation check.
+    receive_generation: std::sync::Mutex<u64>,
     node: Arc<Mutex<NativeNetwork>>,
     services: Arc<Mutex<NativeServices>>,
     files: Arc<NativeFiles>,
+}
+
+/// An admitted deny or management correction must survive rejection of
+/// another record in the same batch. Report that error only after saving.
+struct PreparedPolicy<T> {
+    next: Option<ServiceAccess>,
+    outcome: Result<T, ClientError>,
+}
+
+/// Directory setup succeeded, but authorization has not been published yet.
+/// Cancellation must not leave a configured receiver for background sync to
+/// advertise. Transfer the reservation with the drain so it cannot undo a
+/// subsequent enable.
+struct PendingReceiver<'a> {
+    files: &'a Arc<NativeFiles>,
+    writer: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for PendingReceiver<'_> {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            let files = self.files.clone();
+            self.files.track_job(tokio::spawn(async move {
+                if files.configured_enabled() {
+                    files.disable().await;
+                }
+                drop(writer);
+            }));
+        }
+    }
 }
 
 impl PolicyCommits {
@@ -40,36 +73,20 @@ impl PolicyCommits {
         files: &Arc<NativeFiles>,
     ) -> Self {
         Self {
-            writer: Mutex::new(()),
+            writer: Arc::new(Mutex::new(())),
+            receive_generation: Default::default(),
             node: node.clone(),
             services: services.clone(),
             files: files.clone(),
         }
     }
 
-    async fn begin(
-        &self,
-    ) -> (
-        tokio::sync::MutexGuard<'_, ()>,
-        tokio::sync::MutexGuard<'_, NativeNetwork>,
-    ) {
-        let writer = self.writer.lock().await;
-        (writer, self.node.lock().await)
-    }
-
-    // Validate against the locked revision and keep it through publication.
-    // Never wait for replication or OS reconciliation inside this boundary.
     async fn commit<T>(
         &self,
-        edit: impl AsyncFnOnce(
-            &mut NativeServices,
-            &mut NativeNetwork,
-            &Arc<NativeFiles>,
-        ) -> Result<T, ClientError>,
+        edit: impl AsyncFnOnce(PolicyWrite<'_>) -> Result<T, ClientError>,
     ) -> Result<T, ClientError> {
-        let (_writer, mut node) = self.begin().await;
-        let mut services = self.services.lock().await;
-        edit(&mut services, &mut node, &self.files).await
+        let _writer = self.writer.lock().await;
+        edit(PolicyWrite::lock(self).await).await
     }
 
     fn publish_access(
@@ -210,12 +227,12 @@ impl PolicyCommits {
             .await
     }
 
-    async fn commit_remote(
+    async fn prepare_remote(
         services: &mut NativeServices,
         node: &mut NativeNetwork,
         files: &Arc<NativeFiles>,
         bundle: ServiceBundle,
-    ) -> Result<(), ClientError> {
+    ) -> Result<PreparedPolicy<()>, ClientError> {
         // A rejected accompanying service head must never withhold a valid
         // management correction or the emergency revocations admitted with it.
         let current = services.snapshot(node).await?;
@@ -229,60 +246,53 @@ impl PolicyCommits {
                 return Err(error.into());
             }
         }
-        // This authority change is already durable even if publishing the
-        // separate service file fails. Enforce it with the old saved policy.
         let mut access = ServiceAccess {
             local: node.node_key.verifying_key(),
             auth,
             ledger,
         };
         let receipts = access.add_provider_receipts(&node.node_key);
-        if services.image.records != access.ledger.records() {
-            if let Err(error) = PolicyCommit::save(services, node, files, Some(access), None) {
-                if !additions.is_empty() {
-                    services.refresh_access(node, files).await?;
-                }
-                return Err(error);
+        let next = if services.image.records != access.ledger.records() {
+            if !additions.is_empty() {
+                // Management has committed. Enforce it even if staging is
+                // cancelled, fails, or loses to another revocation.
+                services.refresh_access(node, files).await?;
             }
-            services.notify_service_sync();
+            Some(access)
         } else {
             Self::publish_access(services, node, files, access);
-        }
-        receipts?;
-        if let Some(error) = result.policy_error {
-            return Err(error.into());
-        }
-        Ok(())
+            None
+        };
+        let outcome = receipts.map_err(ClientError::from).and_then(|_| {
+            result
+                .policy_error
+                .map_or(Ok(()), |error| Err(error.into()))
+        });
+        Ok(PreparedPolicy { next, outcome })
     }
 
-    fn accept(
-        services: &mut NativeServices,
+    fn prepare_record(
         node: &NativeNetwork,
-        files: &Arc<NativeFiles>,
+        access: &ServiceAccess,
         bytes: Vec<u8>,
-        authored: bool,
-    ) -> Result<(), ClientError> {
-        let access = services.access_shared(node)?;
+    ) -> Result<(ServiceAccess, Result<bool, ClientError>), ClientError> {
         let ledger = access.ledger.merge(node.anchor, &access.auth, &[bytes])?;
         let mut next = ServiceAccess {
             local: access.local,
             auth: access.auth.clone(),
             ledger,
         };
-        let receipts = next.add_provider_receipts(&node.node_key);
-        PolicyCommit::save(services, node, files, Some(next), None)?;
-        if receipts? || authored {
-            services.notify_service_sync();
-        }
-        Ok(())
+        let receipts = next
+            .add_provider_receipts(&node.node_key)
+            .map_err(ClientError::from);
+        Ok((next, receipts))
     }
 
-    fn apply_locked(
-        services: &mut NativeServices,
+    fn prepare_apply(
+        services: &NativeServices,
         node: &NativeNetwork,
-        files: &Arc<NativeFiles>,
         mut command: ServiceAction,
-    ) -> Result<Hash, ClientError> {
+    ) -> Result<PreparedPolicy<Hash>, ClientError> {
         let access = services.access_shared(node)?;
         if let ServiceAction::Declare {
             provider,
@@ -312,20 +322,25 @@ impl PolicyCommits {
                 && (previous.capable, previous.enabled) == (*capable, *enabled)
                 && access.declaration_is_current(&previous)
             {
-                return Ok(previous.revision);
+                return Ok(PreparedPolicy {
+                    next: None,
+                    outcome: Ok(previous.revision),
+                });
             }
         }
         let bytes = access
             .ledger
             .author(node.anchor, &access.auth, &node.node_key, command)?;
         let id = Hash::digest(&bytes);
-        Self::accept(services, node, files, bytes, true)?;
-        Ok(id)
+        let (next, receipts) = Self::prepare_record(node, &access, bytes)?;
+        Ok(PreparedPolicy {
+            next: Some(next),
+            outcome: receipts.map(|_| id),
+        })
     }
 
     pub(crate) async fn apply(&self, action: ServiceAction) -> Result<Hash, ClientError> {
-        self.commit(async |services, node, files| Self::apply_locked(services, node, files, action))
-            .await
+        self.commit(async |tx| Ok(tx.apply(action).await?.1)).await
     }
 
     fn prepare_declaration(
@@ -352,23 +367,41 @@ impl PolicyCommits {
         input: &crate::native_desktop_input::NativeDesktopInput,
         enabled: Option<bool>,
     ) -> Result<(), ClientError> {
-        self.commit(async |services, node, files| {
-            let Some(enabled) = enabled else {
-                return services
-                    .declare_desktop_input(node, files, input.capability())
-                    .await;
+        self.commit(async |tx| {
+            let access = tx.access()?;
+            let (capable, active) = match enabled {
+                Some(active) => {
+                    if !access.member(access.local) {
+                        return Err("desktop input requires membership".into());
+                    }
+                    (true, active)
+                }
+                None => {
+                    let capability = input.capability();
+                    if !capability.0
+                        && access
+                            .ledger
+                            .declaration(access.local, Service::DesktopInput)
+                            .is_none()
+                    {
+                        return Ok(());
+                    }
+                    capability
+                }
             };
-            let access = services.access_shared(node)?;
-            if !access.member(access.local) {
-                return Err("desktop input requires membership".into());
-            }
-            let switch = input.prepare_switch(enabled)?;
-            let next =
-                Self::prepare_declaration(services, node, Service::DesktopInput, true, enabled)?;
+            let next = Self::prepare_declaration(
+                &tx.services,
+                &tx.node,
+                Service::DesktopInput,
+                capable,
+                active,
+            )?;
             let signed = next.is_some();
-            PolicyCommit::save(services, node, files, next, Some(switch))?;
+            let tx = tx
+                .save_input(next, input, enabled, (capable, active))
+                .await?;
             if signed {
-                services.notify_service_sync();
+                tx.services.notify_service_sync();
             }
             Ok(())
         })
@@ -380,9 +413,12 @@ impl PolicyCommits {
         &self,
         prepare: impl FnOnce() -> Result<Option<LocalPolicyEdit<'a>>, ClientError>,
     ) -> Result<(), ClientError> {
-        let (_writer, node) = self.begin().await;
-        let mut services = self.services.lock().await;
-        PolicyCommit::save(&mut services, &node, &self.files, None, prepare()?)
+        let _writer = self.writer.lock().await;
+        let mut tx = PolicyWrite::lock(self).await;
+        if let Some(local) = prepare()? {
+            tx.save_fenced(None, local)?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn commit_virtual_network<'a, T>(
@@ -395,15 +431,29 @@ impl PolicyCommits {
         prepare_local: impl FnOnce(&T, Option<Hash>) -> Result<Option<LocalPolicyEdit<'a>>, ClientError>,
     ) -> Result<(T, Option<Hash>), ClientError> {
         let (value, revision) = self
-            .commit(async |services, node, files| {
-                let access = services.access_shared(node)?;
-                vn.require_policy_editor(node, &access, services.guest.is_some())?;
-                let (actions, value) = edit(node, &access)?;
-                let (next, revision) = Self::sign_virtual_network(node, &access, actions)?;
-                let local = prepare_local(&value, revision)?;
-                PolicyCommit::save(services, node, files, next, local)?;
+            .commit(async |mut tx| {
+                let access = tx.access()?;
+                vn.require_policy_editor(&tx.node, &access, tx.services.guest.is_some())?;
+                let (actions, value) = edit(&tx.node, &access)?;
+                let (next, revision) = Self::sign_virtual_network(&tx.node, &access, actions)?;
+                // A local pin owns a synchronous host fence. Never suspend
+                // holding it: revocation also needs that host during publish.
+                let pending = match prepare_local(&value, revision)? {
+                    Some(local) => {
+                        tx.save_fenced(next, local)?;
+                        None
+                    }
+                    None => next,
+                };
+                if let Some(next) = pending {
+                    tx = tx
+                        .save_checked(next, |tx| {
+                            vn.require_policy_editor(&tx.node, &access, tx.services.guest.is_some())
+                        })
+                        .await?;
+                }
                 if revision.is_some() {
-                    services.notify_service_sync();
+                    tx.services.notify_service_sync();
                     vn.notify_signed_edit();
                 }
                 Ok((value, revision))
@@ -511,31 +561,57 @@ impl PolicyCommits {
         edit: impl FnOnce(&mut ServeConfig) -> Result<(), ClientError>,
     ) -> Result<(), ClientError> {
         let (changed, directory_sync, declaration) = self
-            .commit(async |services, node, files| {
-                let access = services.access_shared(node)?;
+            .commit(async |mut tx| {
+                let access = tx.access()?;
                 if !access.member(access.local) {
                     return Err("forward provider requires membership".into());
                 }
-                let changed = forwarding.apply_serve_config(|current| {
+                // Snapshot under the host fence, but do not change admission
+                // until both the host config and policy have been rechecked.
+                let mut candidate = None;
+                forwarding.apply_serve_config(|current| {
                     let mut next = current.clone();
                     edit(&mut next)?;
-                    if &next == current {
-                        return Ok(None);
+                    if &next != current {
+                        candidate = Some((current.clone(), next));
                     }
-                    crate::native_files::replace_private_contents(
-                        &node.directory.join(ServeConfig::FILE),
-                        &serde_json::to_vec(&next)?,
-                    )?;
-                    Ok(Some(next))
+                    Ok(None)
                 })?;
-                // serve.json is authoritative at rename. Keep revocations in
-                // force even if directory sync or the signed projection fails.
-                let directory_sync = if changed {
-                    crate::native_files::sync_directory(&node.directory)
+                let changed = candidate.is_some();
+                let directory_sync = if let Some((before, next)) = candidate {
+                    let policy = tx.policy;
+                    let directory = tx.node.directory.clone();
+                    let path = directory.join(ServeConfig::FILE);
+                    drop(tx);
+                    let (file, next) = tokio::task::spawn_blocking(move || {
+                        let file = crate::native_files::PrivateReplacement::stage(
+                            &path,
+                            &serde_json::to_vec(&next)?,
+                        )?;
+                        Ok::<_, ClientError>((file, next))
+                    })
+                    .await??;
+                    tx = PolicyWrite::lock(policy).await;
+                    tx.require_current(&access)?;
+                    forwarding.apply_serve_config(|current| {
+                        if current != &before {
+                            return Err(
+                                "forwarding configuration changed during preparation".into()
+                            );
+                        }
+                        file.replace()?;
+                        Ok(Some(next))
+                    })?;
+                    // serve.json is authoritative at rename. Keep revocations
+                    // in force even if syncing or signing the projection fails.
+                    drop(tx);
+                    let synced = crate::native_files::sync_directory(&directory);
+                    tx = PolicyWrite::lock(policy).await;
+                    synced
                 } else {
                     Ok(())
                 };
-                let declaration = services.declare_forwarding(node, files).await;
+                let declaration = tx.declare_forwarding().await.map(drop);
                 Ok((changed, directory_sync, declaration))
             })
             .await?;
@@ -563,73 +639,83 @@ impl PolicyCommits {
         enabled: bool,
         apply: impl FnOnce(),
     ) -> Result<(), ClientError> {
-        self.commit(async |services, node, files| {
-            if let Some(next) =
-                Self::prepare_declaration(services, node, Service::Clipboard, capable, enabled)?
-            {
-                PolicyCommit::save(services, node, files, Some(next), None)?;
+        self.commit(async |mut tx| {
+            if let Some(next) = Self::prepare_declaration(
+                &tx.services,
+                &tx.node,
+                Service::Clipboard,
+                capable,
+                enabled,
+            )? {
+                tx = tx.save(next).await?;
             }
             apply();
             // The host can change even if the signed declaration did not.
-            services.notify_service_sync();
+            tx.services.notify_service_sync();
             Ok(())
         })
         .await
     }
 
     pub(crate) async fn refresh_external_file_receiver(&self) -> Result<(), ClientError> {
-        self.commit(async |services, node, files| {
-            if let Some(enabled) = files.external_receive_enabled() {
-                services.declare_files(node, files, enabled).await?;
-            }
-            Ok(())
-        })
-        .await
+        self.commit(async |tx| tx.declare_files(FileDeclaration::External).await.map(drop))
+            .await
     }
 
     pub(crate) async fn enable_file_receiver(
         &self,
         directory: crate::native_file_transfer::ReceiveDirectory,
     ) -> Result<(), ClientError> {
-        let (_writer, node) = self.begin().await;
-        self.services
-            .lock()
-            .await
-            .refresh_file_access(&node, &self.files)
-            .await?;
-        // A host storage backend may wait on the companion. Do not pin the
-        // service ledger across that call or while rolling the receiver back.
-        self.files.enable(directory).await?;
-        let result = {
-            let mut services = self.services.lock().await;
-            let result = services.declare_files(&node, &self.files, true).await;
-            if result.is_ok() {
-                services.notify_service_sync();
-            }
-            result
+        let writer = self.writer.clone().lock_owned().await;
+        let generation = *self.receive_generation.lock().unwrap();
+        let base = {
+            let mut tx = PolicyWrite::lock(self).await;
+            tx.services.require_verified_policy()?;
+            tx.services
+                .refresh_file_access(&tx.node, &self.files)
+                .await?;
+            tx.access()?
         };
-        if result.is_err() {
+
+        // Exactly one directory operation. NativeFiles checks its generation
+        // across the RPC; a later disable must also win during policy staging.
+        if *self.receive_generation.lock().unwrap() != generation {
+            return Err("file receiver superseded during preparation".into());
+        }
+        self.files.enable(directory).await?;
+        let mut pending = PendingReceiver {
+            files: &self.files,
+            writer: Some(writer),
+        };
+        let result = async {
+            let tx = PolicyWrite::lock(self).await;
+            tx.require_current(&base)?;
+            tx.declare_files(FileDeclaration::Enable(generation))
+                .await?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() && self.files.configured_enabled() {
             self.files.disable().await;
         }
+        drop(pending.writer.take());
         result
     }
 
+    pub(crate) fn invalidate_file_receiver(&self) {
+        *self.receive_generation.lock().unwrap() += 1;
+    }
+
     pub(crate) async fn disable_file_receiver(&self) -> Result<(), ClientError> {
+        self.invalidate_file_receiver();
         self.files.disable().await;
-        self.commit(async |services, node, files| {
-            // Draining a receiver must not hold ledger locks. A concurrent
-            // enable may already have published a newer receiver declaration.
-            if !files.configured_enabled() {
-                services.declare_files(node, files, false).await?;
-            }
-            services.notify_service_sync();
-            Ok(())
-        })
-        .await
+        self.commit(async |tx| tx.declare_files(FileDeclaration::Disable).await.map(drop))
+            .await
     }
 
     pub(crate) async fn file_receiver_closed(&self) -> Result<(), ClientError> {
-        self.commit(async |services, node, files| services.declare_files(node, files, false).await)
+        self.invalidate_file_receiver();
+        self.commit(async |tx| tx.declare_files(FileDeclaration::Closed).await.map(drop))
             .await
     }
 }
@@ -728,17 +814,22 @@ impl NativeServices {
         })
     }
 
-    async fn refresh_file_access(
-        &mut self,
-        node: &NativeNetwork,
-        files: &Arc<NativeFiles>,
-    ) -> Result<(), ClientError> {
+    fn require_file_access(&self, node: &NativeNetwork) -> Result<Arc<ServiceAccess>, ClientError> {
         let access = self.access_shared(node)?;
         if node.admission_stage() != crate::manual_admission::AdmissionStage::Complete
             && access.guest_pairs().is_empty()
         {
             return Err("membership required".into());
         }
+        Ok(access)
+    }
+
+    async fn refresh_file_access(
+        &mut self,
+        node: &NativeNetwork,
+        files: &Arc<NativeFiles>,
+    ) -> Result<(), ClientError> {
+        let access = self.require_file_access(node)?;
         PolicyCommits::publish_access(self, node, files, access.as_ref().clone());
         Ok(())
     }
@@ -902,127 +993,6 @@ impl NativeServices {
         ))
     }
 
-    async fn declare_forwarding(
-        &mut self,
-        node: &NativeNetwork,
-        files: &Arc<NativeFiles>,
-    ) -> Result<(), ClientError> {
-        let forwarding = self.forwarding.as_ref().and_then(std::sync::Weak::upgrade);
-        let Some(forwarding) = forwarding else {
-            return Ok(());
-        };
-        let access = self.access_shared(node)?;
-        for protocol in [Protocol::Tcp, Protocol::Udp] {
-            let service = protocol.service();
-            let enabled = forwarding.provider_enabled(protocol);
-            if let Some(change) = access
-                .declaration_change(service, true, enabled)
-                .or_else(|| access.refresh_declaration(service, true, enabled))
-            {
-                self.apply(node, files, change).await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn refresh_local_declarations(
-        &mut self,
-        node: &NativeNetwork,
-        files: &Arc<NativeFiles>,
-    ) -> Result<(), ClientError> {
-        use std::sync::Weak;
-
-        // Also repairs the declaration if a shutdown interrupted publication
-        // after the private configuration was committed.
-        self.declare_forwarding(node, files).await?;
-        let clipboard = self.clipboard.as_ref().and_then(Weak::upgrade);
-        let clipboard_enabled = clipboard
-            .as_ref()
-            .is_some_and(|clipboard| clipboard.status().enabled);
-        let probed_read = clipboard
-            .as_ref()
-            .and_then(|clipboard| clipboard.probed_capability())
-            .map(|capability| capability.read);
-        if let Some(capable) = probed_read {
-            // A companion can come and go without changing membership or the
-            // saved enable setting. Publish its live availability in full sync.
-            self.declare_clipboard(node, files, capable, capable && clipboard_enabled)
-                .await?;
-        }
-        let access = self.access_shared(node)?;
-        if !access.has_stale_local_declarations() {
-            return Ok(());
-        }
-        let (clipboard_capable, clipboard_enabled) = match probed_read {
-            Some(capable) => (capable, capable && clipboard_enabled),
-            None => (
-                clipboard_enabled || crate::system_clipboard::current_capability().await.read,
-                clipboard_enabled,
-            ),
-        };
-        let web_enabled = self
-            .web
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .is_some_and(|web| web.provider_enabled());
-        let (terminal_capable, terminal_enabled) = self
-            .terminal
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .map_or((false, false), |terminal| terminal.provider_capability());
-        let (input_capable, input_enabled) = self
-            .desktop_input
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .map_or((false, false), |input| input.capability());
-        let declarations = [
-            (Service::Files, true, files.enabled()),
-            (Service::Clipboard, clipboard_capable, clipboard_enabled),
-            (Service::Web, web_enabled, web_enabled),
-            (Service::Terminal, terminal_capable, terminal_enabled),
-            (Service::DesktopInput, input_capable, input_enabled),
-        ];
-        for (service, capable, enabled) in declarations {
-            if let Some(change) = access.refresh_declaration(service, capable, enabled) {
-                self.apply(node, files, change).await?;
-            }
-        }
-        let enabled = self
-            .desktop_stream
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .is_some_and(|stream| stream.persisted_enabled());
-        if let Some(change) = access.refresh_declaration(Service::DesktopStream, enabled, enabled) {
-            self.apply(node, files, change).await?;
-        }
-        Ok(())
-    }
-
-    async fn merge_member_sync(
-        &mut self,
-        node: &mut NativeNetwork,
-        files: &Arc<NativeFiles>,
-        sync: MemberSync,
-    ) -> Result<(), ClientError> {
-        let mode = sync.mode();
-        self.merge(node, files, sync.bundle).await?;
-        if mode == MemberSyncMode::Management {
-            return Ok(());
-        }
-        let members = node.store.nodes();
-        node.update_device_names(|names| {
-            names.merge_members(&members, sync.device_names);
-            Ok(())
-        })?;
-        if let Some(vn) = self
-            .virtual_network
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-        {
-            vn.update_device_names(&node.device_naming.names);
-        }
-        Ok(())
-    }
     pub async fn access(&self, node: &NativeNetwork) -> Result<ServiceAccess, ClientError> {
         Ok(self.access_shared(node)?.as_ref().clone())
     }
@@ -1073,15 +1043,29 @@ impl NativeServices {
         Ok((self.access_shared(node)?, scope))
     }
 
-    // Startup and the web/terminal hosts already own the node and ledger.
-    // Use the same commit path without recursively acquiring either lock.
+    // Startup and callers holding borrowed node/ledger references cannot
+    // release their caller's guards. Use the same atomic replacement here.
+    fn commit_locked<T>(
+        &mut self,
+        node: &NativeNetwork,
+        files: &Arc<NativeFiles>,
+        edit: PreparedPolicy<T>,
+    ) -> Result<T, ClientError> {
+        if let Some(next) = edit.next {
+            PolicyCommit::save_locked(self, node, files, next)?;
+            self.notify_service_sync();
+        }
+        edit.outcome
+    }
+
     pub(crate) async fn apply(
         &mut self,
         node: &NativeNetwork,
         files: &Arc<NativeFiles>,
         action: ServiceAction,
     ) -> Result<Hash, ClientError> {
-        PolicyCommits::apply_locked(self, node, files, action)
+        let edit = PolicyCommits::prepare_apply(self, node, action)?;
+        self.commit_locked(node, files, edit)
     }
 
     pub(crate) async fn merge(
@@ -1090,7 +1074,167 @@ impl NativeServices {
         files: &Arc<NativeFiles>,
         bundle: ServiceBundle,
     ) -> Result<(), ClientError> {
-        PolicyCommits::commit_remote(self, node, files, bundle).await
+        let edit = PolicyCommits::prepare_remote(self, node, files, bundle).await?;
+        self.commit_locked(node, files, edit)
+    }
+}
+
+impl PolicyWrite<'_> {
+    async fn commit_prepared<T>(
+        mut self,
+        edit: PreparedPolicy<T>,
+    ) -> Result<(Self, T), ClientError> {
+        if let Some(next) = edit.next {
+            self = self.save(next).await?;
+            self.services.notify_service_sync();
+        }
+        Ok((self, edit.outcome?))
+    }
+
+    async fn apply(self, action: ServiceAction) -> Result<(Self, Hash), ClientError> {
+        let edit = PolicyCommits::prepare_apply(&self.services, &self.node, action)?;
+        self.commit_prepared(edit).await
+    }
+
+    async fn merge(mut self, bundle: ServiceBundle) -> Result<Self, ClientError> {
+        let edit = PolicyCommits::prepare_remote(
+            &mut self.services,
+            &mut self.node,
+            &self.policy.files,
+            bundle,
+        )
+        .await?;
+        let (tx, ()) = self.commit_prepared(edit).await?;
+        Ok(tx)
+    }
+
+    async fn declare_forwarding(mut self) -> Result<Self, ClientError> {
+        let forwarding = self
+            .services
+            .forwarding
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        let Some(forwarding) = forwarding else {
+            return Ok(self);
+        };
+        let access = self.access()?;
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            let service = protocol.service();
+            let enabled = forwarding.provider_enabled(protocol);
+            if let Some(change) = access
+                .declaration_change(service, true, enabled)
+                .or_else(|| access.refresh_declaration(service, true, enabled))
+            {
+                self = self.apply(change).await?.0;
+            }
+        }
+        Ok(self)
+    }
+
+    async fn refresh_local_declarations(mut self) -> Result<Self, ClientError> {
+        use std::sync::Weak;
+
+        // Also repairs the declaration if a shutdown interrupted publication
+        // after the private configuration was committed.
+        self = self.declare_forwarding().await?;
+        let clipboard = self.services.clipboard.as_ref().and_then(Weak::upgrade);
+        let clipboard_enabled = clipboard
+            .as_ref()
+            .is_some_and(|clipboard| clipboard.status().enabled);
+        let probed_read = clipboard
+            .as_ref()
+            .and_then(|clipboard| clipboard.probed_capability())
+            .map(|capability| capability.read);
+        if let Some(capable) = probed_read
+            && self.services.guest.is_none()
+            && let Some(change) = self.access()?.declaration_change(
+                Service::Clipboard,
+                capable,
+                capable && clipboard_enabled,
+            )
+        {
+            // A companion can come and go without changing membership or the
+            // saved enable setting. Publish its live availability in full sync.
+            self = self.apply(change).await?.0;
+        }
+        let access = self.access()?;
+        if !access.has_stale_local_declarations() {
+            return Ok(self);
+        }
+        let (clipboard_capable, clipboard_enabled) = match probed_read {
+            Some(capable) => (capable, capable && clipboard_enabled),
+            None if clipboard_enabled => (true, true),
+            None => {
+                let policy = self.policy;
+                drop(self);
+                let capability = crate::system_clipboard::current_capability().await;
+                self = Self::lock(policy).await;
+                self.require_current(&access)?;
+                (capability.read, false)
+            }
+        };
+        let web_enabled = self
+            .services
+            .web
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|web| web.provider_enabled());
+        let (terminal_capable, terminal_enabled) = self
+            .services
+            .terminal
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or((false, false), |terminal| terminal.provider_capability());
+        let (input_capable, input_enabled) = self
+            .services
+            .desktop_input
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or((false, false), |input| input.capability());
+        self = self.declare_files(FileDeclaration::RefreshStale).await?;
+        let declarations = [
+            (Service::Clipboard, clipboard_capable, clipboard_enabled),
+            (Service::Web, web_enabled, web_enabled),
+            (Service::Terminal, terminal_capable, terminal_enabled),
+            (Service::DesktopInput, input_capable, input_enabled),
+        ];
+        for (service, capable, enabled) in declarations {
+            if let Some(change) = access.refresh_declaration(service, capable, enabled) {
+                self = self.apply(change).await?.0;
+            }
+        }
+        let enabled = self
+            .services
+            .desktop_stream
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|stream| stream.persisted_enabled());
+        if let Some(change) = access.refresh_declaration(Service::DesktopStream, enabled, enabled) {
+            self = self.apply(change).await?.0;
+        }
+        Ok(self)
+    }
+
+    async fn merge_member_sync(mut self, sync: MemberSync) -> Result<Self, ClientError> {
+        let mode = sync.mode();
+        self = self.merge(sync.bundle).await?;
+        if mode == MemberSyncMode::Management {
+            return Ok(self);
+        }
+        let members = self.node.store.nodes();
+        self.node.update_device_names(|names| {
+            names.merge_members(&members, sync.device_names);
+            Ok(())
+        })?;
+        if let Some(vn) = self
+            .services
+            .virtual_network
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            vn.update_device_names(&self.node.device_naming.names);
+        }
+        Ok(self)
     }
 }
 
@@ -1126,13 +1270,13 @@ pub(crate) async fn serve_policy(
         .await??;
         let mode = remote.mode();
         let response = policy
-            .commit(async |services, node, files| {
-                require_current_member_sync_access(node, &admitted)?;
-                services.merge_member_sync(node, files, remote).await?;
+            .commit(async |mut tx| {
+                require_current_member_sync_access(&tx.node, &admitted)?;
+                tx = tx.merge_member_sync(remote).await?;
                 if mode == MemberSyncMode::Full {
-                    services.refresh_local_declarations(node, files).await?;
+                    tx = tx.refresh_local_declarations().await?;
                 }
-                services.member_sync(node, mode).await
+                tx.services.member_sync(&tx.node, mode).await
             })
             .await?;
         tokio::time::timeout_at(deadline, async {
@@ -1222,15 +1366,15 @@ pub(crate) async fn sync_member(
     commits: &tokio_util::task::TaskTracker,
 ) -> Result<(), ClientError> {
     let (snapshot, admitted, known) = policy
-        .commit(async |services, node, files| {
-            let admitted = member_sync_admission(node, connection)?;
+        .commit(async |mut tx| {
+            let admitted = member_sync_admission(&tx.node, connection)?;
             if mode == MemberSyncMode::Full {
-                services.refresh_local_declarations(node, files).await?;
+                tx = tx.refresh_local_declarations().await?;
             }
             Ok((
-                services.member_sync(node, mode).await?,
+                tx.services.member_sync(&tx.node, mode).await?,
                 admitted,
-                node.store.authorization().clone(),
+                tx.node.store.authorization().clone(),
             ))
         })
         .await?;
@@ -1243,9 +1387,9 @@ pub(crate) async fn sync_member(
     )
     .await??;
     policy
-        .commit(async |services, node, files| {
-            require_current_member_sync_access(node, &admitted)?;
-            services.merge_member_sync(node, files, remote).await
+        .commit(async |tx| {
+            require_current_member_sync_access(&tx.node, &admitted)?;
+            tx.merge_member_sync(remote).await.map(drop)
         })
         .await
 }
@@ -1263,15 +1407,15 @@ pub(crate) async fn serve_guest(
         match request {
             GuestRequest::Redeem { invitation, token } => {
                 let bundle = policy
-                    .commit(async |state, node, files| {
-                        let access = state.access_shared(node)?;
+                    .commit(async |mut tx| {
+                        let access = tx.access()?;
                         let status = access
                             .ledger
                             .guests()
                             .into_iter()
                             .find(|g| g.invitation == invitation)
                             .ok_or("unknown guest invitation")?;
-                        if status.issuer != node.node_key.verifying_key() {
+                        if status.issuer != access.local {
                             return Err("wrong guest redemption node".into());
                         }
                         if access.ledger.redeem(
@@ -1281,18 +1425,15 @@ pub(crate) async fn serve_guest(
                             &access.auth,
                             crate::service_policy::now(),
                         )? {
-                            state
-                                .apply(
-                                    node,
-                                    files,
-                                    ServiceAction::BindGuest {
-                                        invitation,
-                                        guest: peer,
-                                    },
-                                )
-                                .await?;
+                            tx = tx
+                                .apply(ServiceAction::BindGuest {
+                                    invitation,
+                                    guest: peer,
+                                })
+                                .await?
+                                .0;
                         }
-                        state.snapshot(node).await
+                        tx.services.snapshot(&tx.node).await
                     })
                     .await?;
                 bundle.send_guest_history(&exchange, invitation).await?;
@@ -1302,8 +1443,15 @@ pub(crate) async fn serve_guest(
                     return Err("invalid guest exit".into());
                 }
                 policy
-                    .commit(async |state, node, files| {
-                        PolicyCommits::accept(state, node, files, record, false)
+                    .commit(async |tx| {
+                        let access = tx.access()?;
+                        let (next, receipts) =
+                            PolicyCommits::prepare_record(&tx.node, &access, record)?;
+                        let tx = tx.save(next).await?;
+                        if receipts? {
+                            tx.services.notify_service_sync();
+                        }
+                        Ok(())
                     })
                     .await?;
                 write_guest(&exchange, &json!({"saved_locally":true})).await?;
@@ -1523,33 +1671,30 @@ impl crate::native_client::NativeClient {
         let token: [u8; 32] = rand::random();
         let (anchor, record) = client_runtime
             .policy
-            .commit(async |state, node, files| {
-                let access = state.access_shared(node)?;
+            .commit(async |tx| {
+                let access = tx.access()?;
                 let provider_id = VerifyingKey::from_bytes(provider.id.as_bytes())?;
                 if !access.ledger.rule(provider_id, service).rule.guests {
                     return Err("guest sharing disabled by effective rule".into());
                 }
-                let id = state
-                    .apply(
-                        node,
-                        files,
-                        ServiceAction::InviteGuest {
-                            provider: provider_id,
-                            service,
-                            token_hash: Hash::digest(token),
-                            created,
-                            expires,
-                        },
-                    )
+                let (tx, id) = tx
+                    .apply(ServiceAction::InviteGuest {
+                        provider: provider_id,
+                        service,
+                        token_hash: Hash::digest(token),
+                        created,
+                        expires,
+                    })
                     .await?;
-                let record = state
+                let record = tx
+                    .services
                     .image
                     .records
                     .iter()
                     .find(|r| Hash::digest(r) == id)
                     .ok_or("guest record was not saved")?
                     .clone();
-                Ok((node.anchor, record))
+                Ok((tx.node.anchor, record))
             })
             .await?;
         let (issuer, bootstrap) = client_runtime.resources.invitation_contact()?;
@@ -1606,9 +1751,9 @@ impl crate::native_client::NativeClient {
             exchange.finish_send().await?;
             client_runtime
                 .policy
-                .commit(async |state, node, files| {
-                    state.merge(node, files, bundle).await?;
-                    let access = state.access_shared(node)?;
+                .commit(async |tx| {
+                    let tx = tx.merge(bundle).await?;
+                    let access = tx.access()?;
                     if !access.ledger.guest_access(
                         VerifyingKey::from_bytes(invitation.provider.id.as_bytes())?,
                         invitation.details()?.service,
@@ -1647,8 +1792,8 @@ impl crate::native_client::NativeClient {
             .ok_or("not a guest")?;
         let record = client_runtime
             .policy
-            .commit(async |state, node, files| {
-                let access = state.access_shared(node)?;
+            .commit(async |mut tx| {
+                let access = tx.access()?;
                 let ended = access
                     .ledger
                     .guests()
@@ -1656,18 +1801,14 @@ impl crate::native_client::NativeClient {
                     .find(|g| g.invitation == invitation.id())
                     .is_some_and(|g| g.ended);
                 if !ended {
-                    state
-                        .apply(
-                            node,
-                            files,
-                            ServiceAction::EndGuest {
-                                invitation: invitation.id(),
-                            },
-                        )
-                        .await?;
+                    tx = tx
+                        .apply(ServiceAction::EndGuest {
+                            invitation: invitation.id(),
+                        })
+                        .await?
+                        .0;
                 }
-                state
-                    .access_shared(node)?
+                tx.access()?
                     .ledger
                     .guest_end_record(invitation.id())
                     .ok_or_else(|| "guest exit record missing".into())
@@ -1778,11 +1919,11 @@ impl crate::native_client::NativeClient {
         runtime.require_ready()?;
         runtime
             .policy
-            .commit(async |services, node, files| {
-                if services.guest.is_some() {
+            .commit(async |tx| {
+                if tx.services.guest.is_some() {
                     return Err("a guest cannot edit local service rules".into());
                 }
-                let access = services.access_shared(node)?;
+                let access = tx.access()?;
                 let current = access.ledger.rule(access.local, service);
                 let mut rule = current.rule;
                 if service == Service::DesktopInput {
@@ -1792,18 +1933,13 @@ impl crate::native_client::NativeClient {
                     rule.guests = false;
                 }
                 rule.set_peer_allowed(peer, allowed);
-                services
-                    .apply(
-                        node,
-                        files,
-                        ServiceAction::SetRule {
-                            provider: access.local,
-                            service,
-                            previous: current.revision,
-                            rule,
-                        },
-                    )
-                    .await?;
+                tx.apply(ServiceAction::SetRule {
+                    provider: access.local,
+                    service,
+                    previous: current.revision,
+                    rule,
+                })
+                .await?;
                 Ok(())
             })
             .await
@@ -1889,21 +2025,10 @@ mod projection_tests {
     #[tokio::test]
     async fn file_policy_publishes_only_after_save_and_uses_the_staged_writer() {
         let directory = tempfile::tempdir().unwrap();
-        let node = NativeNetwork::create(directory.path().join("node"))
-            .await
-            .unwrap();
-        let services = Arc::new(Mutex::new(NativeServices::load(&node).await.unwrap()));
-        let files = Arc::new(
-            NativeFiles::open(
-                node.admission_gate().clone(),
-                crate::business_channel::ChannelContext::new(Default::default()).unwrap(),
-                &node.directory,
-                None,
-            )
-            .unwrap(),
-        );
-        let node = Arc::new(Mutex::new(node));
-        let policy = PolicyCommits::new(&node, &services, &files);
+        let peer = SigningKey::generate().verifying_key();
+        let (policy, _) = stream_policy(directory.path(), &[peer]).await;
+        let services = &policy.services;
+        let files = &policy.files;
         policy
             .enable_file_receiver(crate::native_file_transfer::ReceiveDirectory::Fixed(
                 directory.path().join("inbox"),
@@ -1927,19 +2052,30 @@ mod projection_tests {
         );
 
         services.lock().await.path = path.clone();
-        let staged = policy.writer.lock().await;
-        {
-            let disable = policy.file_receiver_closed();
-            tokio::pin!(disable);
-            tokio::select! {
-                biased;
-                result = &mut disable => panic!("bypassed staged writer: {result:?}"),
-                _ = std::future::ready(()) => {}
-            }
-            assert!(node.try_lock().is_ok(), "writer wait must not pin the node");
-            drop(staged);
-            disable.await.unwrap();
-        }
+        let staged = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        services.lock().await.fault = CommitFault::Staged(staged.clone(), resume.clone());
+        let revoke = async {
+            staged.notified().await;
+            assert!(files.enabled(), "staging must not publish the declaration");
+            read_and_revoke(&policy, peer).await;
+            resume.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(policy.file_receiver_closed(), revoke)
+        })
+        .await
+        .expect("policy staging blocked revocation");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("changed during preparation")
+        );
+        assert_eq!(PolicyImage::read(&path).unwrap().records, before);
+        assert!(files.enabled());
+
+        policy.file_receiver_closed().await.unwrap();
         assert_eq!(
             PolicyImage::read(&path).unwrap().records.len(),
             before.len() + 1
@@ -1950,8 +2086,187 @@ mod projection_tests {
             "the live receiver already sees the saved declaration"
         );
         files.close().await;
-        drop(policy);
-        Arc::into_inner(node).unwrap().into_inner().close().await;
+        Arc::into_inner(policy.node)
+            .unwrap()
+            .into_inner()
+            .close()
+            .await;
+    }
+
+    async fn read_and_revoke(policy: &PolicyCommits, peer: VerifyingKey) {
+        assert!(policy.writer.try_lock().is_err(), "lost writer reservation");
+        {
+            let node = policy.node.try_lock().expect("preparation pinned the node");
+            let services = policy
+                .services
+                .try_lock()
+                .expect("preparation pinned the ledger");
+            let (access, _) = services.status_access(&node).unwrap();
+            assert!(access.member(peer));
+        }
+        policy
+            .update_membership(async |node| {
+                member_record(node, peer, true).await;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let node = policy.node.lock().await;
+        assert!(
+            !policy
+                .services
+                .lock()
+                .await
+                .access_shared(&node)
+                .unwrap()
+                .member(peer)
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_policy_staging_does_not_pin_a_grant_over_member_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = SigningKey::generate().verifying_key();
+        let (policy, _) = stream_policy(dir.path(), &[peer]).await;
+        let staged = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let grant = {
+            let node = policy.node.lock().await;
+            let mut services = policy.services.lock().await;
+            services.fault = CommitFault::Staged(staged.clone(), resume.clone());
+            let access = services.access_shared(&node).unwrap();
+            let mut rule = ServiceRule::default();
+            rule.set_peer_allowed(peer, true);
+            ServiceAction::SetRule {
+                provider: access.local,
+                service: Service::Files,
+                previous: None,
+                rule,
+            }
+        };
+        let revoke = async {
+            staged.notified().await;
+            read_and_revoke(&policy, peer).await;
+            resume.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(policy.apply(grant), revoke)
+        })
+        .await
+        .expect("ordinary policy staging blocked revocation");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("changed during preparation")
+        );
+        assert!(policy.services.lock().await.image.records.is_empty());
+        let node = Arc::into_inner(policy.node).unwrap().into_inner();
+        let saved = NativeServices::load(&node).await.unwrap();
+        let access = saved.access_shared(&node).unwrap();
+        assert!(!access.member(peer));
+        assert!(access.ledger.records().is_empty());
+        node.close().await;
+    }
+
+    #[tokio::test]
+    async fn set_receive_dir_allows_revocation_and_never_replays_a_stale_enable() {
+        use crate::windows_service::collab_files::TestFileSession;
+
+        let dir = tempfile::tempdir().unwrap();
+        let peer = SigningKey::generate().verifying_key();
+        let (policy, _) = stream_policy(dir.path(), &[peer]).await;
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let (hub, session) = TestFileSession::paused_receiver(
+            dir.path().to_owned(),
+            entered.clone(),
+            resume.clone(),
+        )
+        .await;
+        policy
+            .files
+            .set_external_backend(hub.into_native_file_transfer_backend());
+        let target = dir.path().join("inbox");
+        std::fs::create_dir(&target).unwrap();
+        let enable = policy.enable_file_receiver(
+            crate::native_file_transfer::ReceiveDirectory::Fixed(target.clone()),
+        );
+        let revoke = async {
+            entered.notified().await;
+            assert!(!policy.files.configured_enabled());
+            read_and_revoke(&policy, peer).await;
+            // A replay would need a second companion reply.
+            resume.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(enable, revoke)
+        })
+        .await
+        .expect("SetReceiveDir blocked revocation or was replayed");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("changed during preparation")
+        );
+        assert_eq!(hub.receive_dir().unwrap(), Some(target));
+        assert!(!policy.files.configured_enabled());
+        session.stop().await;
+        policy.files.close().await;
+        let node = Arc::into_inner(policy.node).unwrap().into_inner();
+        let saved = NativeServices::load(&node).await.unwrap();
+        let access = saved.access_shared(&node).unwrap();
+        assert!(!access.member(peer));
+        assert!(
+            access
+                .ledger
+                .declaration(access.local, Service::Files)
+                .is_none()
+        );
+        node.close().await;
+    }
+
+    #[tokio::test]
+    async fn disable_supersedes_an_enable_after_directory_setup_before_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let (policy, _) = stream_policy(dir.path(), &[]).await;
+        let staged = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        policy.services.lock().await.fault = CommitFault::Staged(staged.clone(), resume.clone());
+        let enable = policy.enable_file_receiver(
+            crate::native_file_transfer::ReceiveDirectory::Fixed(dir.path().join("inbox")),
+        );
+        let disable = async {
+            staged.notified().await;
+            assert!(policy.files.configured_enabled());
+            let disable = policy.disable_file_receiver();
+            tokio::pin!(disable);
+            assert!(futures_util::poll!(disable.as_mut()).is_pending());
+            assert!(!policy.files.configured_enabled());
+            resume.notify_one();
+            disable.await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(enable, disable)
+        })
+        .await
+        .expect("disable could not invalidate a staged enable");
+        assert!(result.unwrap_err().to_string().contains("superseded"));
+        assert!(!policy.files.enabled());
+        policy.files.close().await;
+        let node = Arc::into_inner(policy.node).unwrap().into_inner();
+        let saved = NativeServices::load(&node).await.unwrap();
+        let access = saved.access_shared(&node).unwrap();
+        assert_eq!(access.ledger.records().len(), 1);
+        assert!(
+            !access
+                .ledger
+                .declaration(access.local, Service::Files)
+                .unwrap()
+                .enabled
+        );
+        node.close().await;
     }
 
     #[tokio::test]
@@ -2421,7 +2736,7 @@ mod projection_tests {
             bundle
         };
         let error = policy
-            .commit(async |services, node, files| services.merge(node, files, bundle).await)
+            .commit(async |tx| tx.merge(bundle).await.map(drop))
             .await
             .unwrap_err();
         assert_eq!(

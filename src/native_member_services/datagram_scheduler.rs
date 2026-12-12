@@ -72,7 +72,7 @@ impl DatagramSink for iroh::endpoint::Connection {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SchedulerStats {
+pub struct SchedulerStats {
     pub high_priority_sent: u64,
     pub high_priority_dropped: u64,
     pub normal_sent: u64,
@@ -107,6 +107,12 @@ enum ScheduledFrame {
     Normal(NormalFrame, CancellationToken),
 }
 
+#[cfg(feature = "miocube-test-hooks")]
+struct TestPressure {
+    sender: ServiceDatagramSender,
+    desktop: Vec<Vec<u8>>,
+}
+
 #[derive(Default)]
 struct Queue {
     high: VecDeque<Bytes>,
@@ -118,6 +124,8 @@ struct Queue {
     test_budget: Option<usize>,
     #[cfg(any(test, feature = "miocube-test-hooks"))]
     observed_sends: std::collections::HashMap<std::any::TypeId, u64>,
+    #[cfg(feature = "miocube-test-hooks")]
+    test_pressure: Option<TestPressure>,
     normal_generation: u64,
     next_tag: u64,
     admitted: VecDeque<(u64, SendTag)>,
@@ -411,13 +419,37 @@ impl DatagramScheduler {
         removed
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "miocube-test-hooks")]
+    pub(crate) fn test_pressure_next_normal(&self, desktop: Vec<Vec<u8>>) {
+        let sender = self.lease().sender(1).expect("live desktop sender");
+        self.0.writer.queue.lock().unwrap().test_pressure = Some(TestPressure { sender, desktop });
+    }
+
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
     pub(crate) fn stats(&self) -> SchedulerStats {
         self.0.writer.queue.lock().unwrap().stats.clone()
     }
 }
 
 impl Writer {
+    // Scheduler wire tags start at one. Use zero only for disposable pressure
+    // traffic, never for a VN packet or an entry in the recall ledger.
+    #[cfg(feature = "miocube-test-hooks")]
+    fn test_fill_normal_transport(&self, size: usize) -> Option<TestPressure> {
+        use futures_util::FutureExt;
+
+        let pressure = self.queue.lock().unwrap().test_pressure.take()?;
+        let filler = Bytes::from(vec![0; size]);
+        for _ in 0..65_536 {
+            match self.sink.send_normal(filler.clone(), 0).now_or_never() {
+                Some(Ok(())) => {}
+                Some(Err(error)) => panic!("normal transport failed: {error}"),
+                None => return Some(pressure),
+            }
+        }
+        panic!("normal transport never backpressured");
+    }
+
     fn is_closed(&self) -> bool {
         self.shutdown.is_cancelled() || self.sink.is_closed()
     }
@@ -455,8 +487,9 @@ impl Writer {
                 }
                 Some(ScheduledFrame::Normal(frame, cancel)) => {
                     let wire_tag = frame.wire_tag;
-                    let mut send = self.sink.send_normal(frame.bytes.clone(), wire_tag);
-                    let mut frame = Some(frame);
+                    #[cfg(feature = "miocube-test-hooks")]
+                    let mut pressure = self.test_fill_normal_transport(frame.bytes.len());
+                    let mut send = self.sink.send_normal(frame.bytes, wire_tag);
                     loop {
                         tokio::select! {
                             biased;
@@ -497,18 +530,30 @@ impl Writer {
                                         Poll::Ready(())
                                     }
                                     Poll::Pending if !queue.high.is_empty() => {
-                                        // Give normal traffic a poll at the burst boundary, but never let
-                                        // a stalled low-priority frame hold up high-priority traffic.
-                                        let mut retry = frame.take().expect("preempted normal send");
-                                        retry.generation = queue.in_flight.take().unwrap().generation;
-                                        queue.normal.push_front(retry);
+                                        // Drop this wait, never retry it. Only the last fragment
+                                        // releases the shared packet slot.
+                                        queue.finish_normal().expect("preempted normal send");
+                                        queue.stats.normal_dropped_for_priority += 1;
                                         Poll::Ready(())
                                     }
-                                    Poll::Pending => Poll::Pending,
+                                    Poll::Pending => {
+                                        #[cfg(feature = "miocube-test-hooks")]
+                                        if let Some(test) = &mut pressure {
+                                            drop(queue);
+                                            for bytes in test.desktop.drain(..) {
+                                                test.sender.send(&bytes).expect("enqueue desktop datagram");
+                                            }
+                                        }
+                                        Poll::Pending
+                                    }
                                 }
                             }) => break,
                             _ = self.high_ready.notified() => {}
                         }
+                    }
+                    #[cfg(feature = "miocube-test-hooks")]
+                    if pressure.is_some() {
+                        self.sink.purge_normal(0);
                     }
                 }
             }
@@ -710,28 +755,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backpressured_normal_does_not_hold_up_desktop_datagrams() {
-        let (writer, cancel, mut attempts) = fixture();
-        assert!(writer.enqueue_normal(vec![frame(b"VN stalled")], "office"));
-        let (bytes, mut stalled) = next(&mut attempts).await;
-        assert_eq!(bytes, frame(b"VN stalled"));
+    async fn desktop_preemption_drops_only_the_stalled_frame_and_settles_its_charge() {
+        for fragmented in [false, true] {
+            let (writer, cancel, mut attempts) = fixture();
+            let mut packet = vec![frame(b"VN stalled")];
+            if fragmented {
+                packet.push(frame(b"VN tail"));
+            }
+            assert!(writer.enqueue_normal(packet, "office"));
+            let (bytes, stalled) = next(&mut attempts).await;
+            assert_eq!(bytes, frame(b"VN stalled"));
+            assert!(writer.enqueue_normal(vec![frame(b"VN next")], "office"));
 
-        writer.enqueue_high_priority(frame(b"DI")).unwrap();
-        writer.enqueue_high_priority(frame(b"DS")).unwrap();
-        for expected in [b"DI", b"DS"] {
+            writer.enqueue_high_priority(frame(b"DI")).unwrap();
+            writer.enqueue_high_priority(frame(b"DS")).unwrap();
+            for expected in [b"DI", b"DS"] {
+                let (bytes, complete) = next(&mut attempts).await;
+                assert_eq!(bytes, frame(expected));
+                assert!(stalled.is_closed());
+                let stats = writer.stats();
+                assert_eq!(stats.normal_dropped_for_priority, 1);
+                assert_eq!(stats.normal_queued_packets, 1 + usize::from(fragmented));
+                let tail_bytes = if fragmented { b"VN tail".len() } else { 0 };
+                assert_eq!(stats.normal_queued_bytes, tail_bytes + b"VN next".len());
+                complete.send(()).unwrap();
+            }
+            if fragmented {
+                let (bytes, complete) = next(&mut attempts).await;
+                assert_eq!(bytes, frame(b"VN tail"));
+                complete.send(()).unwrap();
+            }
             let (bytes, complete) = next(&mut attempts).await;
-            assert_eq!(bytes, frame(expected));
+            assert_eq!(bytes, frame(b"VN next"));
+            assert_eq!(writer.stats().normal_queued_packets, 1);
             complete.send(()).unwrap();
+            // Fence the final admission before inspecting the empty queue.
+            writer.enqueue_high_priority(frame(b"gate")).unwrap();
+            assert_eq!(next(&mut attempts).await.0, frame(b"gate"));
+            assert_eq!(
+                writer.stats(),
+                SchedulerStats {
+                    high_priority_sent: 2,
+                    normal_sent: 1 + u64::from(fragmented),
+                    normal_dropped_for_priority: 1,
+                    ..SchedulerStats::default()
+                }
+            );
+            cancel.cancel();
         }
-        timeout(Duration::from_secs(2), stalled.closed())
-            .await
-            .unwrap();
-        let (bytes, complete) = next(&mut attempts).await;
-        assert_eq!(bytes, frame(b"VN stalled"));
-        assert_eq!(writer.stats().normal_queued_packets, 1);
-        complete.send(()).unwrap();
-        assert_eq!(writer.stats().normal_dropped_for_priority, 0);
-        cancel.cancel();
     }
 
     #[tokio::test]

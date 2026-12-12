@@ -693,6 +693,7 @@ struct Attachment {
     _client: ValidatedPipeClient,
     _capabilities: Vec<String>,
     receive_dir: Mutex<ReceiveDirectoryState>,
+    directory_edit: tokio::sync::Mutex<()>,
     link: Option<Arc<FileLink>>,
 }
 
@@ -724,8 +725,11 @@ impl ServiceFileDataHub {
         }
     }
 
-    fn notify_service_sync(&self) {
+    fn notify_service_sync(&self, invalidate_receiver: bool) {
         if let Some(client) = self.client.lock().unwrap().upgrade() {
+            if invalidate_receiver {
+                client.runtime().policy.invalidate_file_receiver();
+            }
             client.notify_service_sync();
         }
     }
@@ -779,6 +783,7 @@ impl ServiceFileDataHub {
                 path: receive_dir,
                 chosen,
             }),
+            directory_edit: Default::default(),
             link,
         }));
         let old_link = old.as_ref().and_then(|attachment| attachment.link.as_ref());
@@ -787,7 +792,7 @@ impl ServiceFileDataHub {
         }
         drop(active);
         if has_link || old_link.is_some() {
-            self.notify_service_sync();
+            self.notify_service_sync(true);
         }
         Ok(())
     }
@@ -807,7 +812,7 @@ impl ServiceFileDataHub {
         }
         drop(active);
         if link.is_some() {
-            self.notify_service_sync();
+            self.notify_service_sync(true);
         }
         true
     }
@@ -852,7 +857,17 @@ impl ServiceFileDataHub {
         &self,
         path: Option<PathBuf>,
     ) -> Result<Option<PathBuf>, IpcError> {
+        self.update_receive_dir(path, false).await
+    }
+
+    async fn update_receive_dir(
+        &self,
+        path: Option<PathBuf>,
+        enabling: bool,
+    ) -> Result<Option<PathBuf>, IpcError> {
         let active = self.current()?;
+        // Keep companion edits and their metadata replies in the same order.
+        let _edit = active.directory_edit.lock().await;
         let link = active
             .link
             .as_ref()
@@ -865,11 +880,23 @@ impl ServiceFileDataHub {
         {
             FileDataControl::ReceiveDirSet { path } => {
                 let path = path.map(PathBuf::from);
-                *active.receive_dir.lock().unwrap() = ReceiveDirectoryState {
-                    path: path.clone(),
-                    chosen,
-                };
-                self.notify_service_sync();
+                {
+                    let current = self.attachment.lock().unwrap();
+                    if !current
+                        .as_ref()
+                        .is_some_and(|now| Arc::ptr_eq(now, &active))
+                        || link.cancel.is_cancelled()
+                    {
+                        return Err(IpcError::NoInteractiveCompanion);
+                    }
+                    *active.receive_dir.lock().unwrap() = ReceiveDirectoryState {
+                        path: path.clone(),
+                        chosen,
+                    };
+                }
+                // A separate folder edit supersedes an in-flight enable. Its
+                // own SetReceiveDir reply belongs to that enable, however.
+                self.notify_service_sync(!enabling);
                 Ok(path)
             }
             _ => Err(protocol("expected a receive-directory response")),
@@ -1479,7 +1506,7 @@ impl ExternalFileTransferBackend for NativeFileDataBackend {
     fn set_receive_directory(&self, directory: Option<PathBuf>) -> FileBackendCall<'_, PathBuf> {
         Box::pin(async move {
             self.0
-                .set_receive_dir(directory)
+                .update_receive_dir(directory, true)
                 .await
                 .map_err(backend_error)?
                 .ok_or_else(|| invalid("companion did not return a receive directory"))
@@ -3578,6 +3605,8 @@ struct PartialTask {
 pub struct LocalFsFileStorageBackend {
     receive_dir: Arc<Mutex<ReceiveDirectoryState>>,
     receive_preference: Option<PathBuf>,
+    #[cfg(test)]
+    pause_receive_dir: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     partials: Mutex<HashMap<String, PartialTask>>,
     sources: Arc<ShareSources>,
 }
@@ -3595,6 +3624,8 @@ impl LocalFsFileStorageBackend {
                 chosen,
             })),
             receive_preference: None,
+            #[cfg(test)]
+            pause_receive_dir: None,
             partials: Mutex::default(),
             sources: Arc::default(),
         }
@@ -3653,6 +3684,11 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
         path: Option<&'a Path>,
     ) -> FileStorageCall<'a, Option<PathBuf>> {
         Box::pin(async move {
+            #[cfg(test)]
+            if let Some((entered, resume)) = &self.pause_receive_dir {
+                entered.notify_one();
+                resume.notified().await;
+            }
             let path = path.map(Path::to_owned);
             let state = self.receive_dir.clone();
             let preference = self.receive_preference.clone();
@@ -4979,6 +5015,9 @@ mod storage_fs {
 }
 
 #[cfg(test)]
+pub(crate) use tests::Session as TestFileSession;
+
+#[cfg(test)]
 mod tests {
     use super::super::leases::LeaseRegistry;
     use super::*;
@@ -4988,7 +5027,7 @@ mod tests {
     const PEER: &str = "test-peer";
     const WAIT: Duration = Duration::from_secs(10);
 
-    struct Session {
+    pub(crate) struct Session {
         id: ConnectionId,
         shutdown: CancellationToken,
         service: JoinHandle<Result<(), IpcError>>,
@@ -4996,6 +5035,18 @@ mod tests {
     }
 
     impl Session {
+        pub(crate) async fn paused_receiver(
+            directory: PathBuf,
+            entered: Arc<tokio::sync::Notify>,
+            resume: Arc<tokio::sync::Notify>,
+        ) -> (Arc<ServiceFileDataHub>, Self) {
+            let hub = Arc::new(ServiceFileDataHub::new());
+            let mut storage = LocalFsFileStorageBackend::new(Some(directory));
+            storage.pause_receive_dir = Some((entered, resume));
+            let session = Self::start(&hub, &LeaseRegistry::new(), Arc::new(storage)).await;
+            (hub, session)
+        }
+
         async fn start(
             hub: &Arc<ServiceFileDataHub>,
             registry: &LeaseRegistry,
@@ -5040,7 +5091,7 @@ mod tests {
             }
         }
 
-        async fn stop(self) {
+        pub(crate) async fn stop(self) {
             self.shutdown.cancel();
             tokio::time::timeout(WAIT, async {
                 for task in [self.service, self.companion] {

@@ -41,7 +41,17 @@ pub(super) fn android_send_file(peer: String, message: Signal<String>) {
         message,
         "请选择要发送的文件。",
         "已提交文件发送任务。",
-        crate::android_bridge::send_picked_file(peer),
+        crate::android_bridge::send_picked_file(crate::shares::FilePick::Send(peer)),
+    );
+}
+
+#[cfg(all(target_os = "android", feature = "host-runtime"))]
+pub(super) fn android_reselect_file(task: String, message: Signal<String>) {
+    run_android_action(
+        message,
+        "请重新选择原文件。",
+        "已提交原任务的续传请求。",
+        crate::android_bridge::send_picked_file(crate::shares::FilePick::Reselect(task)),
     );
 }
 

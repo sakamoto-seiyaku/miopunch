@@ -1,27 +1,17 @@
 //! Pending ordinary-member contacts owned by the host's existing maintenance loop.
-use std::{
-    collections::{BTreeSet, HashMap},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use iroh::{EndpointAddr, EndpointId};
 use tokio::{
-    task::{Id as TaskId, JoinSet},
+    task::{AbortHandle, JoinSet},
     time::Instant,
 };
 
-use crate::{
-    admission_gate::AdmissionGate,
-    maintenance_policy::MEMBER_BUILD_LIMIT,
-    resources::{ContactClass, ResourceEndpoint},
-};
+use crate::{admission_gate::AdmissionGate, resources::ResourceEndpoint};
 
 pub(crate) struct MemberStandby {
-    tasks: JoinSet<EndpointId>,
-    task_peers: HashMap<TaskId, EndpointId>,
-    pending: BTreeSet<EndpointId>,
-    last: Option<EndpointId>,
+    tasks: JoinSet<()>,
+    pending: HashMap<EndpointId, AbortHandle>,
     next: Option<Instant>,
 }
 
@@ -29,9 +19,7 @@ impl MemberStandby {
     pub(crate) fn new(resources: &ResourceEndpoint) -> Self {
         Self {
             tasks: JoinSet::new(),
-            task_peers: HashMap::new(),
-            pending: BTreeSet::new(),
-            last: None,
+            pending: HashMap::new(),
             next: resources.member_fusion.as_ref().map(|_| Instant::now()),
         }
     }
@@ -49,29 +37,25 @@ impl MemberStandby {
     }
 
     pub(crate) async fn completed(&mut self) {
-        match self.tasks.join_next_with_id().await {
-            Some(Ok((task_id, id))) => {
-                self.task_peers.remove(&task_id);
-                self.pending.remove(&id);
-            }
+        let id = match self.tasks.join_next_with_id().await {
+            Some(Ok((id, ()))) => id,
             Some(Err(error)) => {
-                if let Some(id) = self.task_peers.remove(&error.id()) {
-                    self.pending.remove(&id);
-                }
                 if error.is_panic() {
                     eprintln!("MEMBER_STANDBY_TASK_PANICKED error={error}");
                 }
+                error.id()
             }
             None => {
-                self.task_peers.clear();
                 self.pending.clear();
+                return;
             }
-        }
+        };
+        // A cancelled task may finish after a replacement was scheduled.
+        self.pending.retain(|_, handle| handle.id() != id);
     }
 
     pub(crate) async fn stop(&mut self) {
         self.tasks.shutdown().await;
-        self.task_peers.clear();
         self.pending.clear();
     }
 
@@ -86,70 +70,34 @@ impl MemberStandby {
         if policy.standby_member_limit == Some(0) {
             return;
         }
-        let live_fused: BTreeSet<EndpointId> = gate
+        let eligible = gate.member_contact_peers().into_iter().collect();
+        let live_fused = gate
             .live_member_connections()
             .into_iter()
             .filter(|connection| connection.alpn() == crate::native_network::FUSED_MEMBER_ALPN)
             .map(|connection| connection.remote_id())
             .collect();
-        let chosen = self.select_candidates(
-            gate.member_contact_peers(),
-            &live_fused,
-            policy.standby_member_limit,
-            |id| resources.contact_ready(id, ContactClass::Standby),
-        );
-        for id in chosen {
-            self.pending.insert(id);
+        let (cancel, ready) = resources.reserve_standby(&eligible, &live_fused);
+        for id in cancel {
+            if let Some(handle) = self.pending.remove(&id) {
+                handle.abort();
+            }
+        }
+        let timeout = Duration::from_millis(policy.contact_timeout_ms);
+        for attempt in ready {
+            let id = attempt.peer();
             let resources = resources.clone();
             let handle = self.tasks.spawn(async move {
-                let deadline = Instant::now()
-                    + Duration::from_millis(resources.maintenance_policy().contact_timeout_ms);
+                let deadline = Instant::now() + timeout;
                 if let Err(error) = resources
-                    .connect_member_background(EndpointAddr::new(id), deadline)
+                    .connect_reserved_member(attempt, EndpointAddr::new(id), deadline)
                     .await
                 {
                     eprintln!("MEMBER_STANDBY_CONTACT_FAILED peer={id} error={error}");
                 }
-                id
             });
-            self.task_peers.insert(handle.id(), id);
+            self.pending.insert(id, handle);
         }
-    }
-
-    fn select_candidates(
-        &mut self,
-        mut peers: Vec<EndpointId>,
-        live_fused: &BTreeSet<EndpointId>,
-        standby_limit: Option<usize>,
-        mut contact_ready: impl FnMut(EndpointId) -> bool,
-    ) -> Vec<EndpointId> {
-        let mut remaining_slots = standby_limit.map(|limit| {
-            let occupied = live_fused.union(&self.pending).count();
-            limit.saturating_sub(occupied)
-        });
-        if remaining_slots == Some(0) {
-            return Vec::new();
-        }
-        peers.sort();
-        peers.dedup();
-        peers.sort_by_key(|id| (self.last.is_some_and(|last| *id <= last), *id));
-        let mut chosen = Vec::new();
-        for id in peers {
-            if self.pending.len() + chosen.len() >= MEMBER_BUILD_LIMIT
-                || remaining_slots == Some(0)
-            {
-                break;
-            }
-            if self.pending.contains(&id) || live_fused.contains(&id) || !contact_ready(id) {
-                continue;
-            }
-            self.last = Some(id);
-            chosen.push(id);
-            if let Some(slots) = &mut remaining_slots {
-                *slots = slots.saturating_sub(1);
-            }
-        }
-        chosen
     }
 }
 
@@ -161,27 +109,22 @@ mod tests {
     async fn panicked_and_aborted_standby_tasks_clear_pending_state() {
         let mut standby = MemberStandby {
             tasks: JoinSet::new(),
-            task_peers: HashMap::new(),
-            pending: BTreeSet::new(),
-            last: None,
+            pending: HashMap::new(),
             next: None,
         };
         let peer_a = iroh::SecretKey::from_bytes(&[1; 32]).public();
         let peer_b = iroh::SecretKey::from_bytes(&[2; 32]).public();
 
-        standby.pending.insert(peer_a);
         let panic_handle = standby.tasks.spawn(async move {
             panic!("simulated standby panic for {peer_a}");
         });
-        standby.task_peers.insert(panic_handle.id(), peer_a);
+        standby.pending.insert(peer_a, panic_handle);
 
-        standby.pending.insert(peer_b);
         let abort_handle = standby.tasks.spawn(async move {
             std::future::pending::<()>().await;
-            peer_b
         });
-        standby.task_peers.insert(abort_handle.id(), peer_b);
         abort_handle.abort();
+        standby.pending.insert(peer_b, abort_handle);
 
         assert_eq!(standby.len(), 2);
         standby.completed().await;
@@ -189,56 +132,6 @@ mod tests {
         standby.completed().await;
         assert_eq!(standby.len(), 0);
         assert!(standby.pending.is_empty());
-        assert!(standby.task_peers.is_empty());
-    }
-
-    #[test]
-    fn standby_scheduler_stops_dialing_when_positive_pool_limit_is_full() {
-        let mut standby = MemberStandby {
-            tasks: JoinSet::new(),
-            task_peers: HashMap::new(),
-            pending: BTreeSet::new(),
-            last: None,
-            next: None,
-        };
-        let p1 = iroh::SecretKey::from_bytes(&[11; 32]).public();
-        let p2 = iroh::SecretKey::from_bytes(&[12; 32]).public();
-        let p3 = iroh::SecretKey::from_bytes(&[13; 32]).public();
-        let p4 = iroh::SecretKey::from_bytes(&[14; 32]).public();
-        let peers = vec![p1, p2, p3, p4];
-
-        // Limit 0 never dials.
-        assert!(
-            standby
-                .select_candidates(peers.clone(), &BTreeSet::new(), Some(0), |_| true)
-                .is_empty()
-        );
-
-        // Limit 2 with 2 live fused peers is already full: no new background dials.
-        let full_live = BTreeSet::from([p1, p2]);
-        assert!(
-            standby
-                .select_candidates(peers.clone(), &full_live, Some(2), |_| true)
-                .is_empty()
-        );
-
-        // Limit 2 with 1 live peer and 1 pending dial is also full.
-        let partial_live = BTreeSet::from([p1]);
-        standby.pending.insert(p2);
-        assert!(
-            standby
-                .select_candidates(peers.clone(), &partial_live, Some(2), |_| true)
-                .is_empty()
-        );
-
-        // When pending finishes and leaves 1 free slot under limit 2, only 1 new peer is chosen.
-        standby.pending.clear();
-        let chosen = standby.select_candidates(peers.clone(), &partial_live, Some(2), |_| true);
-        assert_eq!(chosen.len(), 1);
-        assert!(!partial_live.contains(&chosen[0]));
-
-        // Unlimited (None) remains bounded only by MEMBER_BUILD_LIMIT and available peers.
-        let unlimited = standby.select_candidates(peers, &BTreeSet::new(), None, |_| true);
-        assert_eq!(unlimited.len(), 4.min(MEMBER_BUILD_LIMIT));
+        assert!(standby.tasks.is_empty());
     }
 }

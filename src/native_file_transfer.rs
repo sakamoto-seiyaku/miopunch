@@ -1529,8 +1529,14 @@ impl CompanionTreeUpload {
     }
 }
 
-enum SendReplacement {
+pub(crate) enum SendRecovery {
+    CheckResult,
+    Original,
     Path(PathBuf),
+    Staged {
+        size: u64,
+        source: Box<dyn FileSource + Send>,
+    },
     Companion {
         descriptor: DragFile,
         source: Arc<dyn DragSource>,
@@ -1542,6 +1548,19 @@ struct RetainedSend {
     offer: FileOffer,
     source: Option<PreparedSource>,
     commit_possible: bool,
+}
+
+impl RetainedSend {
+    fn needs_source(&self) -> bool {
+        self.source.is_none() && self.original.path.is_none()
+    }
+
+    fn check_selection(&self, size: u64, tree_entries: Option<u64>) -> Result<(), FileError> {
+        if size != self.offer.size || tree_entries != self.offer.tree_entries {
+            return Err(FileError::IntegrityMismatch);
+        }
+        Ok(())
+    }
 }
 
 fn owned_source(source: Outgoing<impl FileSource + Send + 'static>) -> OwnedSource {
@@ -1651,17 +1670,15 @@ impl NativeFiles {
                 journal::Record::Send {
                     checkpoint, source, ..
                 } => {
-                    let identity = &checkpoint.identity;
-                    paused_sends.insert(
-                        identity.offer.id.clone(),
-                        RetainedSend {
-                            original: source.clone(),
-                            offer: identity.offer.clone(),
-                            source: None,
-                            commit_possible: checkpoint.commit_possible,
-                        },
-                    );
-                    (None, source.path.is_none())
+                    let retained = RetainedSend {
+                        original: source.clone(),
+                        offer: checkpoint.identity.offer.clone(),
+                        source: None,
+                        commit_possible: checkpoint.commit_possible,
+                    };
+                    let source_required = retained.needs_source();
+                    paused_sends.insert(retained.offer.id.clone(), retained);
+                    (None, source_required)
                 }
                 journal::Record::Receive { location, .. } => {
                     (Some(location.path().to_owned()), false)
@@ -2507,34 +2524,18 @@ impl NativeFiles {
         selected_destination: bool,
     ) -> Result<FileReceipt, FileError> {
         let work = async {
-            let (source, offer, path, blake3) = match source {
-                SendSource::Local { path, source } => {
-                    let mut source = owned_source(source);
-                    let offer = self
-                        .prepare_offer(task, &mut source, selected_destination)
-                        .await?;
-                    (
-                        PreparedSource::Local(source),
-                        offer,
-                        path.map(journal::StoredPath),
-                        None,
-                    )
-                }
+            let (mut source, path) = match source {
+                SendSource::Local { path, source } => (
+                    PreparedSource::Local(owned_source(source)),
+                    path.map(journal::StoredPath),
+                ),
                 SendSource::Companion(source) => {
-                    let tree_entries = source.tree_entries;
-                    let (prepared, sha256, blake3) =
-                        self.prepare_companion_source(task, source).await?;
-                    let offer = FileOffer {
-                        id: task.id.clone(),
-                        name: task.name.clone(),
-                        size: task.size,
-                        tree_entries,
-                        selected_destination,
-                        sha256,
-                    };
-                    (prepared, offer, None, blake3)
+                    (self.open_companion_source(task, source).await?, None)
                 }
             };
+            let (offer, blake3) = self
+                .prepare_offer(task, &mut source, selected_destination)
+                .await?;
             Ok(RetainedSend {
                 original: journal::Source {
                     address,
@@ -2555,26 +2556,40 @@ impl NativeFiles {
     async fn prepare_offer(
         &self,
         task: &FileTaskStatus,
-        source: &mut OwnedSource,
+        source: &mut PreparedSource,
         selected_destination: bool,
-    ) -> Result<FileOffer, FileError> {
-        let (tree_entries, sha256) = match source {
-            Outgoing::File(file) => (None, file_transfer::source_digest(file, task.size).await?),
-            Outgoing::Directory(tree) => {
+    ) -> Result<(FileOffer, Option<[u8; 32]>), FileError> {
+        let (tree_entries, sha256, blake3) = match source {
+            PreparedSource::Local(Outgoing::File(file)) => (
+                None,
+                file_transfer::source_digest(file, task.size).await?,
+                None,
+            ),
+            PreparedSource::Local(Outgoing::Directory(tree)) => {
                 if !self.member_pair(&task.peer) {
                     return Err(FileError::Rejected);
                 }
-                (Some(tree.count()), tree.prepare().await?)
+                (Some(tree.count()), tree.prepare().await?, None)
+            }
+            PreparedSource::CompanionFile(file) => {
+                let (sha, blake3) = companion_file_digests(file.as_mut(), task.size).await?;
+                (None, sha, Some(blake3))
+            }
+            PreparedSource::CompanionTree(tree) => {
+                (Some(tree.entries.len() as u64), tree.digest().await?, None)
             }
         };
-        Ok(FileOffer {
-            selected_destination,
-            tree_entries,
-            id: task.id.clone(),
-            name: task.name.clone(),
-            size: task.size,
-            sha256,
-        })
+        Ok((
+            FileOffer {
+                selected_destination,
+                tree_entries,
+                id: task.id.clone(),
+                name: task.name.clone(),
+                size: task.size,
+                sha256,
+            },
+            blake3,
+        ))
     }
 
     async fn send_prepared(
@@ -2677,62 +2692,121 @@ impl NativeFiles {
         Ok(id)
     }
 
-    async fn prepare_companion_source(
+    async fn open_companion_source(
         &self,
         task: &FileTaskStatus,
         source: CompanionSource,
-    ) -> Result<(PreparedSource, String, Option<[u8; 32]>), FileError> {
+    ) -> Result<PreparedSource, FileError> {
         if let Some(count) = source.tree_entries {
             if !self.member_pair(&task.peer) {
                 return Err(FileError::Rejected);
             }
-            let mut upload =
+            let upload =
                 CompanionTreeUpload::prepare(source.reader, source.index, count, task.size).await?;
-            let digest = upload.digest().await?;
-            Ok((PreparedSource::CompanionTree(upload), digest, None))
+            Ok(PreparedSource::CompanionTree(upload))
         } else {
-            let mut file = source.reader.open(source.index, None, task.size);
-            let (sha, blake3) = companion_file_digests(file.as_mut(), task.size).await?;
-            Ok((PreparedSource::CompanionFile(file), sha, Some(blake3)))
+            Ok(PreparedSource::CompanionFile(source.reader.open(
+                source.index,
+                None,
+                task.size,
+            )))
         }
     }
 
-    pub(crate) fn continue_companion_send(
-        self: &Arc<Self>,
-        resources: Arc<ResourceEndpoint>,
-        task: &str,
-        descriptor: DragFile,
-        source: Arc<dyn DragSource>,
+    async fn recover_source(
+        &self,
+        task: &FileTaskStatus,
+        retained: &mut RetainedSend,
+        recovery: SendRecovery,
     ) -> Result<(), FileError> {
-        self.continue_send_from(
-            resources,
-            task,
-            Some(SendReplacement::Companion { descriptor, source }),
-            false,
-        )
+        let recovery = match recovery {
+            SendRecovery::Original if retained.source.is_none() => {
+                let path = retained
+                    .original
+                    .path
+                    .as_ref()
+                    .ok_or(FileError::SourceFailed)?;
+                SendRecovery::Path(path.0.clone())
+            }
+            other => other,
+        };
+        // Keep the old source and journal binding intact until the whole offer matches.
+        let mut candidate = match recovery {
+            SendRecovery::CheckResult => unreachable!("receipt checks never resume an upload"),
+            SendRecovery::Original => None,
+            SendRecovery::Companion { descriptor, source } => {
+                retained.check_selection(descriptor.size, descriptor.tree_entries)?;
+                let source = CompanionSource {
+                    reader: source,
+                    index: 0,
+                    tree_entries: descriptor.tree_entries,
+                };
+                Some((None, self.open_companion_source(task, source).await?))
+            }
+            SendRecovery::Staged { size, source } => {
+                retained.check_selection(size, None)?;
+                Some((None, PreparedSource::Local(Outgoing::File(source))))
+            }
+            SendRecovery::Path(path) => {
+                if self.has_external_backend() {
+                    // A bare user path cannot stand in for a Conn #4 approval.
+                    return Err(FileError::SourceFailed);
+                }
+                let (path, size, source) = if retained.offer.tree_entries.is_some() {
+                    let root = tokio::task::spawn_blocking(move || Root::select(path))
+                        .await
+                        .map_err(|_| FileError::SourceFailed)?
+                        .map_err(|_| FileError::SourceFailed)?;
+                    (
+                        root.path,
+                        root.size,
+                        root.source.map_err(|_| FileError::SourceFailed)?,
+                    )
+                } else {
+                    let file = FileSelection::open(path)
+                        .await
+                        .map_err(|_| FileError::SourceFailed)?;
+                    (file.path, file.size, Outgoing::File(file.source))
+                };
+                let tree_entries = match &source {
+                    Outgoing::File(_) => None,
+                    Outgoing::Directory(tree) => Some(tree.count()),
+                };
+                retained.check_selection(size, tree_entries)?;
+                Some((
+                    Some(journal::StoredPath(path)),
+                    PreparedSource::Local(owned_source(source)),
+                ))
+            }
+        };
+        let source = match &mut candidate {
+            Some((_, source)) => source,
+            None => retained.source.as_mut().ok_or(FileError::SourceFailed)?,
+        };
+        let (offer, blake3) = self
+            .prepare_offer(task, source, retained.offer.selected_destination)
+            .await?;
+        if offer != retained.offer
+            || retained
+                .original
+                .blake3
+                .is_some_and(|expected| Some(expected) != blake3)
+        {
+            return Err(FileError::IntegrityMismatch);
+        }
+        if let Some((path, source)) = candidate {
+            retained.original.path = path;
+            retained.original.blake3 = blake3;
+            retained.source = Some(source);
+        }
+        Ok(())
     }
 
-    pub fn continue_send(
+    pub(crate) fn continue_send(
         self: &Arc<Self>,
         resources: Arc<ResourceEndpoint>,
         id: &str,
-        replacement: Option<PathBuf>,
-        check_only: bool,
-    ) -> Result<(), FileError> {
-        self.continue_send_from(
-            resources,
-            id,
-            replacement.map(SendReplacement::Path),
-            check_only,
-        )
-    }
-
-    fn continue_send_from(
-        self: &Arc<Self>,
-        resources: Arc<ResourceEndpoint>,
-        id: &str,
-        replacement: Option<SendReplacement>,
-        check_only: bool,
+        recovery: SendRecovery,
     ) -> Result<(), FileError> {
         let status = self.tasks.status_for(id).ok_or(FileError::UnknownTask)?;
         self.check_send(&status.peer)?;
@@ -2758,7 +2832,7 @@ impl NativeFiles {
                         &retained.offer,
                         crate::connection_budget::DEFAULT,
                         retained.commit_possible,
-                        check_only,
+                        matches!(recovery, SendRecovery::CheckResult),
                         &cancel,
                         |deadline| {
                             service.open_file_for(
@@ -2795,6 +2869,9 @@ impl NativeFiles {
                         retained.commit_possible = false;
                         service.tasks.update(&id, |status| {
                             status.can_check_saved = false;
+                            if retained.needs_source() {
+                                status.error = Some(FileError::SourceFailed);
+                            }
                         });
                         Some(FileError::Paused)
                     }
@@ -2823,127 +2900,9 @@ impl NativeFiles {
                     return;
                 }
             }
-            let checked = async {
-                let replacement = match replacement {
-                    Some(SendReplacement::Companion { descriptor, source }) => {
-                        if descriptor.size != status.size
-                            || descriptor.tree_entries != retained.offer.tree_entries
-                        {
-                            return Err(FileError::IntegrityMismatch);
-                        }
-                        let (prepared, digest, blake3) = service
-                            .prepare_companion_source(
-                                &status,
-                                CompanionSource {
-                                    reader: source,
-                                    index: 0,
-                                    tree_entries: descriptor.tree_entries,
-                                },
-                            )
-                            .await?;
-                        if digest != retained.offer.sha256
-                            || retained
-                                .original
-                                .blake3
-                                .is_some_and(|expected| Some(expected) != blake3)
-                        {
-                            return Err(FileError::IntegrityMismatch);
-                        }
-                        retained.original.blake3 = blake3;
-                        retained.original.path = None;
-                        retained.source = Some(prepared);
-                        return Ok(());
-                    }
-                    Some(SendReplacement::Path(path)) => Some(path),
-                    None => None,
-                };
-                let path = match (replacement, retained.source.is_none()) {
-                    (Some(path), _) => Some(path),
-                    (None, true) => Some(
-                        retained
-                            .original
-                            .path
-                            .as_ref()
-                            .ok_or(FileError::SourceFailed)?
-                            .0
-                            .clone(),
-                    ),
-                    (None, false) => None,
-                };
-                let mut opened = if let Some(path) = path {
-                    if service.has_external_backend() {
-                        // A bare user path cannot stand in for a Conn #4 approval.
-                        return Err(FileError::SourceFailed);
-                    }
-                    let (path, size, source) = if retained.offer.tree_entries.is_some() {
-                        let root = tokio::task::spawn_blocking(move || Root::select(path))
-                            .await
-                            .map_err(|_| FileError::SourceFailed)?
-                            .map_err(|_| FileError::SourceFailed)?;
-                        (
-                            root.path,
-                            root.size,
-                            owned_source(root.source.map_err(|_| FileError::SourceFailed)?),
-                        )
-                    } else {
-                        let file = FileSelection::open(path)
-                            .await
-                            .map_err(|_| FileError::SourceFailed)?;
-                        (
-                            file.path,
-                            file.size,
-                            owned_source(Outgoing::File(file.source)),
-                        )
-                    };
-                    if size != status.size {
-                        return Err(FileError::IntegrityMismatch);
-                    }
-                    Some((path, PreparedSource::Local(source)))
-                } else {
-                    None
-                };
-                let source = match &mut opened {
-                    Some((_, source)) => source,
-                    None => retained.source.as_mut().ok_or(FileError::SourceFailed)?,
-                };
-                let offer = match source {
-                    PreparedSource::Local(source) => {
-                        service
-                            .prepare_offer(&status, source, retained.offer.selected_destination)
-                            .await?
-                    }
-                    PreparedSource::CompanionFile(source) => {
-                        let (sha256, blake3) =
-                            companion_file_digests(source.as_mut(), status.size).await?;
-                        if retained
-                            .original
-                            .blake3
-                            .is_some_and(|expected| expected != blake3)
-                        {
-                            return Err(FileError::IntegrityMismatch);
-                        }
-                        FileOffer {
-                            sha256,
-                            ..retained.offer.clone()
-                        }
-                    }
-                    PreparedSource::CompanionTree(source) => FileOffer {
-                        sha256: source.digest().await?,
-                        ..retained.offer.clone()
-                    },
-                };
-                if offer != retained.offer {
-                    return Err(FileError::IntegrityMismatch);
-                }
-                if let Some((path, source)) = opened {
-                    retained.original.path = Some(journal::StoredPath(path));
-                    retained.source = Some(source);
-                }
-                Ok(())
-            };
             let checked = tokio::select! { biased;
                 _ = cancel.cancelled() => Err(service.tasks.stop_reason(&id)),
-                result = checked => result,
+                result = service.recover_source(&status, &mut retained, recovery) => result,
             };
             let result = match checked {
                 Ok(()) => {

@@ -1,6 +1,6 @@
 use std::{
     net::Ipv4Addr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -9,7 +9,7 @@ use std::{
 };
 
 use miocube_native::{
-    file_transfer::{FileError, FileState, FileTaskStatus},
+    file_transfer::{FileError, FileFuture, FileSource, FileState, FileTaskStatus},
     manual_admission::AdmissionStage,
     native_client::{FileReceiveFolder, NativeClient, OwnedFileSelection},
     native_network::NativeNetwork,
@@ -557,9 +557,89 @@ async fn mid_transfer_receive_folder_switch_keeps_inflight_in_original_and_route
     relay.shutdown().await.unwrap();
 }
 
+// Like a SAF selection, the readable object owns the temporary file. Only the
+// test observes its path; the sender receives no path it could reopen.
+struct StagedSource {
+    file: tempfile::NamedTempFile,
+    read: Arc<AtomicBool>,
+}
+
+impl StagedSource {
+    fn new(root: &Path, bytes: &[u8]) -> Self {
+        let mut file = tempfile::NamedTempFile::new_in(root).unwrap();
+        std::io::Write::write_all(file.as_file_mut(), bytes).unwrap();
+        Self {
+            file,
+            read: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl FileSource for StagedSource {
+    fn read_at(&mut self, offset: u64, length: usize) -> FileFuture<'_, Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        Box::pin(async move {
+            self.read.store(true, Ordering::Release);
+            let file = self.file.as_file_mut();
+            let mut bytes = vec![0; length];
+            file.seek(SeekFrom::Start(offset))
+                .and_then(|_| file.read_exact(&mut bytes))
+                .map_err(|_| FileError::SourceFailed)?;
+            Ok(bytes)
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestartSource {
+    OriginalPath,
+    ReselectPath,
+    Staged,
+}
+
+impl RestartSource {
+    async fn reselect(self, pair: &FilePair, id: &str, bytes: &[u8]) -> Option<PathBuf> {
+        match self {
+            Self::OriginalPath => unreachable!("the original path needs no replacement"),
+            Self::ReselectPath => {
+                let path = pair.root.path().join("resume-me.bin");
+                std::fs::write(&path, bytes).unwrap();
+                pair.consumer()
+                    .continue_file_from_path(id, path)
+                    .await
+                    .unwrap();
+                None
+            }
+            Self::Staged => {
+                let source = StagedSource::new(pair.root.path(), bytes);
+                let path = source.file.path().to_owned();
+                pair.consumer()
+                    .continue_file_from_source(id, bytes.len() as u64, source)
+                    .await
+                    .unwrap();
+                Some(path)
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn outage_pause_never_auto_resumes_across_reconnect_or_restart_and_manual_continue_completes()
 {
+    restart_and_resume(RestartSource::OriginalPath).await;
+}
+
+#[tokio::test]
+async fn restart_reselect_path_preserves_task_and_partial_after_mismatch() {
+    restart_and_resume(RestartSource::ReselectPath).await;
+}
+
+#[tokio::test]
+async fn restart_reselect_staged_source_preserves_task_and_partial_after_mismatch() {
+    restart_and_resume(RestartSource::Staged).await;
+}
+
+async fn restart_and_resume(source: RestartSource) {
     let relay = spawn_relay().await;
     let proxy = SwitchableRelay::start(relay.http_addr().unwrap(), 768 * 1024).await;
     let mut pair = FilePair::start(proxy.url.clone(), 1_200).await;
@@ -568,10 +648,26 @@ async fn outage_pause_never_auto_resumes_across_reconnect_or_restart_and_manual_
     std::fs::create_dir(&src_dir).unwrap();
     let file_path = src_dir.join("resume-me.bin");
     let payload = pattern_bytes(3 * 1024 * 1024, 43);
-    std::fs::write(&file_path, &payload).unwrap();
-
-    let ids = submit_and_first_task(pair.consumer(), pair.target.id, vec![file_path]).await;
-    let id = ids[0].clone();
+    let (id, original) = if source == RestartSource::Staged {
+        let staged = StagedSource::new(&src_dir, &payload);
+        let path = staged.file.path().to_owned();
+        let id = pair
+            .consumer()
+            .start_file(
+                pair.target.id,
+                "resume-me.bin".into(),
+                payload.len() as u64,
+                staged,
+            )
+            .await
+            .unwrap();
+        (id, path)
+    } else {
+        std::fs::write(&file_path, &payload).unwrap();
+        let ids =
+            submit_and_first_task(pair.consumer(), pair.target.id, vec![file_path.clone()]).await;
+        (ids[0].clone(), file_path)
+    };
 
     // Wait until receiver has durable progress > 256 KiB and < full size, then cut relay.
     wait_for(
@@ -634,8 +730,12 @@ async fn outage_pause_never_auto_resumes_across_reconnect_or_restart_and_manual_
     );
 
     // Close and reopen BOTH nodes and prove NO auto-resume happens across restart!
+    assert!(original.exists());
     pair.restart_provider().await;
     pair.restart_consumer().await;
+    if source == RestartSource::ReselectPath {
+        std::fs::remove_file(&original).unwrap();
+    }
     pair.provider().enable_preferred_files().await.unwrap();
     pair.consumer()
         .sync_services(pair.target.clone())
@@ -653,8 +753,63 @@ async fn outage_pause_never_auto_resumes_across_reconnect_or_restart_and_manual_
     );
     let durable_offset = after_restart_recv.bytes;
 
-    // Now sender manually triggers Continue!
-    pair.consumer().continue_file(&id).await.unwrap();
+    let replacement = if source == RestartSource::OriginalPath {
+        pair.consumer().continue_file(&id).await.unwrap();
+        None
+    } else {
+        assert!(!original.exists());
+        if source == RestartSource::Staged {
+            assert_eq!(after_restart_send.error, Some(FileError::SourceFailed));
+        } else {
+            pair.consumer().continue_file(&id).await.unwrap();
+            wait_for(
+                Duration::from_secs(20),
+                "missing original needs reselection",
+                || {
+                    task_for(pair.consumer(), &id).is_some_and(|t| {
+                        t.state == FileState::Paused && t.error == Some(FileError::SourceFailed)
+                    })
+                },
+                || format!("{:?}", task_for(pair.consumer(), &id)),
+            )
+            .await;
+        }
+        assert!(!after_restart_send.can_check_saved);
+
+        // A matching prefix with extra bytes must fail the size check. Changing
+        // only an already-saved byte must fail the full digest check.
+        let mut oversized = payload.clone();
+        oversized.push(0);
+        let mut changed_prefix = payload.clone();
+        changed_prefix[0] ^= 1;
+        for wrong in [oversized, changed_prefix] {
+            let rejected = source.reselect(&pair, &id, &wrong).await;
+            wait_for(
+                Duration::from_secs(20),
+                "wrong replacement rejected",
+                || {
+                    task_for(pair.consumer(), &id).is_some_and(|t| {
+                        t.state == FileState::Paused
+                            && t.error == Some(FileError::IntegrityMismatch)
+                    })
+                },
+                || format!("{:?}", task_for(pair.consumer(), &id)),
+            )
+            .await;
+            if let Some(path) = rejected {
+                assert!(!path.exists(), "rejected staging file must be released");
+            }
+            let send = task_for(pair.consumer(), &id).unwrap();
+            assert_eq!(send.bytes, after_restart_send.bytes);
+            assert_eq!(send.resumed_bytes, after_restart_send.resumed_bytes);
+            assert!(send.receipt.is_none());
+            let recv = task_for(pair.provider(), &id).unwrap();
+            assert_eq!(recv.state, FileState::Paused);
+            assert_eq!(recv.bytes, durable_offset);
+            assert!(pair.provider().saved_file_path(&id).await.is_err());
+        }
+        source.reselect(&pair, &id, &payload).await
+    };
     wait_for(
         Duration::from_secs(30),
         "manual continue complete",
@@ -674,10 +829,13 @@ async fn outage_pause_never_auto_resumes_across_reconnect_or_restart_and_manual_
 
     let final_send = task_for(pair.consumer(), &id).unwrap();
     let final_recv = task_for(pair.provider(), &id).unwrap();
-    assert!(
-        final_send.resumed_bytes >= durable_offset,
-        "manual continue must resume from receiver durable offset: send={final_send:?}, durable={durable_offset}"
-    );
+    if let Some(path) = replacement {
+        assert!(!path.exists(), "completed staging file must be released");
+    }
+    assert_eq!(pair.consumer().file_tasks().len(), 1);
+    assert_eq!(pair.provider().file_tasks().len(), 1);
+    assert_eq!(final_send.resumed_bytes, durable_offset);
+    assert_eq!(final_recv.resumed_bytes, durable_offset);
     assert_eq!(final_send.receipt, final_recv.receipt);
     assert!(final_send.receipt.is_some());
     let saved = pair.provider().saved_file_path(&id).await.unwrap();
@@ -691,6 +849,17 @@ async fn outage_pause_never_auto_resumes_across_reconnect_or_restart_and_manual_
 #[cfg(feature = "nat-lab-test-hooks")]
 #[tokio::test]
 async fn cancelled_saved_result_check_survives_reopen_without_the_source() {
+    recover_saved_receipt(false).await;
+}
+
+#[cfg(feature = "nat-lab-test-hooks")]
+#[tokio::test]
+async fn staged_reselection_recovers_saved_receipt_without_reading_replacement() {
+    recover_saved_receipt(true).await;
+}
+
+#[cfg(feature = "nat-lab-test-hooks")]
+async fn recover_saved_receipt(reselect: bool) {
     use miocube_native::file_transfer::TestReply;
 
     let relay = spawn_relay().await;
@@ -763,7 +932,18 @@ async fn cancelled_saved_result_check_survives_reopen_without_the_source() {
     assert!(restored.can_check_saved && restored.receipt.is_none());
     assert_eq!(restored.bytes, stopped.bytes);
     assert_eq!(restored.resumed_bytes, stopped.resumed_bytes);
-    pair.consumer().check_file_result(&id).await.unwrap();
+    let probe = if reselect {
+        let staged = StagedSource::new(pair.root.path(), b"wrong data");
+        let probe = (staged.file.path().to_owned(), staged.read.clone());
+        pair.consumer()
+            .continue_file_from_source(&id, restored.size, staged)
+            .await
+            .unwrap();
+        Some(probe)
+    } else {
+        pair.consumer().check_file_result(&id).await.unwrap();
+        None
+    };
     wait_for(
         Duration::from_secs(20),
         "manual check recovered original receipt",
@@ -776,6 +956,10 @@ async fn cancelled_saved_result_check_survives_reopen_without_the_source() {
         Some(receipt)
     );
     assert!(!record.try_exists().unwrap());
+    if let Some((path, read)) = probe {
+        assert!(!read.load(Ordering::Acquire));
+        assert!(!path.exists());
+    }
     assert_eq!(std::fs::read_dir(&pair.inbox).unwrap().count(), 1);
 
     pair.close().await;

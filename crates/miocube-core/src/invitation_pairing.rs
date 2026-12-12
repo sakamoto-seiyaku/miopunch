@@ -27,6 +27,7 @@ const MAX_DELIVERY: usize = MAX_INVITATION_BYTES * 2;
 #[serde(deny_unknown_fields)]
 pub struct PairingInfo {
     version: u32,
+    #[serde(with = "crate::client_invitation::contact_addr")]
     pub(crate) address: EndpointAddr,
     capability: [u8; 32],
     pub(crate) bootstrap: BootstrapContact,
@@ -336,6 +337,14 @@ mod tests {
         let address = EndpointAddr::new(iroh::SecretKey::generate().public());
         let small = PairingInfo::new(address.clone(), BootstrapContact::default());
         let encoded = small.encode().unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            json["address"],
+            serde_json::json!({
+                "node": hex::encode(address.id.as_bytes()),
+                "relays": [], "ips": [], "custom": []
+            })
+        );
         assert!(PairingInfo::decode(&encoded).is_ok());
         assert!(PairingInfo::decode(small.text().unwrap().as_bytes()).is_ok());
 

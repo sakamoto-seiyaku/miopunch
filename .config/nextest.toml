@@ -3,3 +3,17 @@ fail-fast = false
 retries = 0
 status-level = "fail"
 slow-timeout = { period = "60s", terminate-after = 10 }
+
+# Start the two large histories and the real-time waits before shorter cases.
+[[profile.default.overrides]]
+filter = '''
+test(long_history_rotation_resumes_durable_originals_after_disconnect_and_reopen)
+| test(precode_delivery_crosses_the_record_page_limit_without_truncating_history)
+| test(rotation_confirmation_outlives_sixty_seconds)
+| test(confirmed_rotation_can_commit_after_more_than_sixty_seconds)
+'''
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'test(paged_rotation_tests) | test(paged_history_tests) | test(file_transfer_lifecycle)'
+priority = 90

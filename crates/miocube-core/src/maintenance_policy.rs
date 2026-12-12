@@ -150,6 +150,358 @@ where
     Option::<usize>::deserialize(value).map(Some)
 }
 
+/// Standby decisions use elapsed time supplied by the host. A dial is a
+/// reservation, not a task: the host starts and cancels its own waiters.
+pub mod standby {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        ops::Bound::{Excluded, Unbounded},
+        time::Duration,
+    };
+
+    #[derive(Clone, Copy)]
+    pub struct RetryPolicy {
+        pub base: Duration,
+        pub cap: Duration,
+        pub back_off_on_disconnect: bool,
+    }
+
+    impl RetryPolicy {
+        // Native retries a lost session at the next exploration tick.
+        pub const NATIVE: Self = Self {
+            base: Duration::from_secs(1),
+            cap: Duration::from_secs(32),
+            back_off_on_disconnect: false,
+        };
+
+        pub fn browser(path_retry_base_ms: u64) -> Self {
+            Self {
+                base: Duration::from_millis(path_retry_base_ms),
+                cap: Duration::from_secs(60),
+                back_off_on_disconnect: true,
+            }
+        }
+
+        fn initial_delay(self) -> Duration {
+            self.base.min(self.cap)
+        }
+
+        fn after_failure(self, delay: Duration, now: Duration) -> State {
+            State::Retry {
+                at: now.saturating_add(delay),
+                next_delay: delay.saturating_mul(2).min(self.cap),
+            }
+        }
+    }
+
+    /// The serial distinguishes a cancelled waiter from a new dial of the
+    /// same member, even across a change of network scope.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct Dial<P> {
+        pub peer: P,
+        serial: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    enum State {
+        Dialing { serial: u64, delay: Duration },
+        Live,
+        Retry { at: Duration, next_delay: Duration },
+    }
+
+    pub struct Schedule<P> {
+        peers: BTreeMap<P, State>,
+        last: Option<P>,
+        serial: u64,
+        limit: Option<usize>,
+        builds: usize,
+        retry: RetryPolicy,
+    }
+
+    impl<P: Copy + Ord> Schedule<P> {
+        pub fn new(limit: Option<usize>, builds: usize, retry: RetryPolicy) -> Self {
+            Self {
+                peers: BTreeMap::new(),
+                last: None,
+                serial: 0,
+                limit,
+                builds,
+                retry,
+            }
+        }
+
+        pub fn clear(&mut self) {
+            self.peers.clear();
+            self.last = None;
+        }
+
+        /// Reconcile even between exploration ticks. Retire revoked owners
+        /// and let a live inbound session preempt its outbound waiter.
+        pub fn reconcile(
+            &mut self,
+            eligible: &BTreeSet<P>,
+            connected: &BTreeSet<P>,
+            now: Duration,
+        ) -> Vec<P> {
+            let mut cancel = Vec::new();
+            let retry = self.retry;
+            self.peers.retain(|peer, state| {
+                let allowed = eligible.contains(peer);
+                let live = connected.contains(peer);
+                if matches!(state, State::Dialing { .. }) && (!allowed || live) {
+                    cancel.push(*peer);
+                }
+                if allowed && !live && matches!(state, State::Live) {
+                    if !retry.back_off_on_disconnect {
+                        return false;
+                    }
+                    *state = retry.after_failure(retry.initial_delay(), now);
+                }
+                allowed
+            });
+            for &peer in connected.intersection(eligible) {
+                self.peers.insert(peer, State::Live);
+            }
+            cancel
+        }
+
+        /// Reserve in sorted round-robin order. Live and dialing are disjoint
+        /// states of a single member, so an inbound win costs just one slot.
+        pub fn start_ready(&mut self, eligible: &BTreeSet<P>, now: Duration) -> Vec<Dial<P>> {
+            let mut slots = self.limit.unwrap_or(usize::MAX);
+            let mut builds = self.builds;
+            for state in self.peers.values() {
+                match state {
+                    State::Dialing { .. } => builds = builds.saturating_sub(1),
+                    State::Live => {}
+                    State::Retry { .. } => continue,
+                }
+                slots = slots.saturating_sub(1);
+            }
+            let mut ready = Vec::new();
+            let after = self.last.map_or(Unbounded, Excluded);
+            let first = eligible.range((after, Unbounded));
+            let wrap = self
+                .last
+                .into_iter()
+                .flat_map(|last| eligible.range(..=last));
+            for &peer in first.chain(wrap) {
+                if ready.len() == slots.min(builds) {
+                    break;
+                }
+                if !matches!(self.peers.get(&peer), Some(State::Live))
+                    && let Some(dial) = self.start_requested(peer, now)
+                {
+                    ready.push(dial);
+                    self.last = Some(peer);
+                }
+            }
+            ready
+        }
+
+        fn ready_delay(&self, peer: P, now: Duration) -> Option<Duration> {
+            match self.peers.get(&peer) {
+                None | Some(State::Live) => Some(self.retry.initial_delay()),
+                Some(State::Retry { at, next_delay }) if now >= *at => Some(*next_delay),
+                _ => None,
+            }
+        }
+
+        pub fn contact_ready(&self, peer: P, now: Duration) -> bool {
+            self.ready_delay(peer, now).is_some()
+        }
+
+        /// A host-requested background acquisition shares the in-flight and
+        /// retry guard, but may reuse a live session even with standby disabled.
+        pub fn start_requested(&mut self, peer: P, now: Duration) -> Option<Dial<P>> {
+            let delay = self.ready_delay(peer, now)?;
+            self.serial += 1;
+            let serial = self.serial;
+            self.peers.insert(peer, State::Dialing { serial, delay });
+            Some(Dial { peer, serial })
+        }
+
+        /// Returns false for a late result from an already retired owner.
+        pub fn finished(&mut self, dial: Dial<P>, connected: bool, now: Duration) -> bool {
+            if let Some(State::Dialing { serial, delay }) = self.peers.get(&dial.peer).copied()
+                && serial == dial.serial
+            {
+                let state = if connected {
+                    State::Live
+                } else {
+                    self.retry.after_failure(delay, now)
+                };
+                self.peers.insert(dial.peer, state);
+                true
+            } else {
+                false
+            }
+        }
+
+        /// Dropping an unfinished wait is not a failed contact.
+        pub fn cancelled(&mut self, dial: Dial<P>) {
+            if let Some(State::Dialing { serial, delay }) = self.peers.get(&dial.peer).copied()
+                && serial == dial.serial
+            {
+                self.peers.insert(
+                    dial.peer,
+                    State::Retry {
+                        at: Duration::ZERO,
+                        next_delay: delay,
+                    },
+                );
+            }
+        }
+
+        /// Fresh contact evidence resets backoff, never an in-flight owner.
+        pub fn reset_retry(&mut self, peer: P) {
+            match self.peers.get_mut(&peer) {
+                Some(State::Retry { .. }) => {
+                    self.peers.remove(&peer);
+                }
+                Some(State::Dialing { delay, .. }) => *delay = self.retry.initial_delay(),
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn idle_budget_and_concurrent_build_limit_are_independent() {
+            let peers = (0..66).collect();
+            for (limit, expected) in [(None, 66usize), (Some(64), 64), (Some(0), 0)] {
+                let mut schedule = Schedule::new(limit, 8, RetryPolicy::NATIVE);
+                let mut live = 0;
+                loop {
+                    let ready = schedule.start_ready(&peers, Duration::ZERO);
+                    assert_eq!(ready.len(), (expected - live).min(8));
+                    if ready.is_empty() {
+                        break;
+                    }
+                    assert!(schedule.start_ready(&peers, Duration::ZERO).is_empty());
+                    live += ready.len();
+                    for dial in ready {
+                        assert!(schedule.finished(dial, true, Duration::ZERO));
+                    }
+                }
+                assert_eq!(live, expected);
+            }
+        }
+
+        #[test]
+        fn inbound_win_releases_a_build_but_still_occupies_one_member_slot() {
+            let peers = [1, 2, 3, 4].into();
+            let now = Duration::ZERO;
+            let mut schedule = Schedule::new(Some(2), 2, RetryPolicy::NATIVE);
+            let first = schedule.start_ready(&peers, now);
+            assert_eq!(first.len(), 2);
+            assert_eq!([first[0].peer, first[1].peer], [1, 2]);
+            assert_eq!(schedule.reconcile(&peers, &[1].into(), now), [1]);
+            assert!(!schedule.finished(first[0], false, now));
+
+            // One free build, but one live member and one pending fill the pool.
+            assert!(schedule.start_ready(&peers, now).is_empty());
+            schedule.finished(first[1], false, now);
+            let ready = schedule.start_ready(&peers, now);
+            assert_eq!(ready.len(), 1);
+            assert_eq!(ready[0].peer, 3);
+            schedule.finished(ready[0], true, now);
+            assert!(schedule.start_ready(&peers, now).is_empty());
+            schedule.reconcile(&peers, &[1, 3, 4].into(), now);
+            let later = Duration::from_secs(2);
+            assert!(schedule.start_ready(&peers, later).is_empty());
+        }
+
+        #[test]
+        fn cursor_survives_member_changes_and_wraps_past_due_retries() {
+            let mut schedule = Schedule::new(Some(1), 2, RetryPolicy::NATIVE);
+            let mut peers = [2, 4].into();
+            let empty = BTreeSet::new();
+            for (tick, expected) in [2, 4, 1, 3, 4].into_iter().enumerate() {
+                let now = Duration::from_secs(tick as u64);
+                schedule.reconcile(&peers, &empty, now);
+                let ready = schedule.start_ready(&peers, now);
+                assert_eq!(ready.len(), 1);
+                assert_eq!(ready[0].peer, expected);
+                schedule.finished(ready[0], false, now);
+                if tick == 1 {
+                    peers = [1, 3, 4].into();
+                }
+            }
+        }
+
+        #[test]
+        fn failures_double_to_the_host_cap_and_success_resets_the_delay() {
+            for (policy, delays) in [
+                (RetryPolicy::NATIVE, [1, 2, 4, 8, 16, 32, 32]),
+                (RetryPolicy::browser(20_000), [20, 40, 60, 60, 60, 60, 60]),
+            ] {
+                let mut schedule = Schedule::new(None, 1, policy);
+                let peers = [1].into();
+                let mut now = Duration::ZERO;
+                for delay in delays {
+                    let dial = schedule.start_ready(&peers, now)[0];
+                    schedule.finished(dial, false, now);
+                    now += Duration::from_secs(delay);
+                    let early = now - Duration::from_millis(1);
+                    assert!(schedule.start_ready(&peers, early).is_empty());
+                }
+                let dial = schedule.start_ready(&peers, now)[0];
+                schedule.finished(dial, true, now);
+                schedule.reconcile(&peers, &BTreeSet::new(), now);
+                if policy.back_off_on_disconnect {
+                    let early = now + policy.base - Duration::from_millis(1);
+                    assert!(schedule.start_ready(&peers, early).is_empty());
+                    now += policy.base;
+                }
+                assert_eq!(schedule.start_ready(&peers, now)[0].peer, 1);
+            }
+        }
+
+        #[test]
+        fn revocation_and_reopen_retire_old_waiters_and_forget_retry_and_live_state() {
+            let mut schedule = Schedule::new(None, 3, RetryPolicy::browser(5_000));
+            let peers = [1, 2, 3].into();
+            let now = Duration::ZERO;
+            let old = schedule.start_ready(&peers, now);
+            schedule.finished(old[0], true, now);
+            schedule.finished(old[1], false, now);
+            assert_eq!(schedule.reconcile(&BTreeSet::new(), &[1].into(), now), [3]);
+            let current = schedule.start_ready(&peers, now);
+            assert_eq!(current.len(), 3);
+            assert!(!schedule.finished(old[2], false, now));
+            assert!(schedule.finished(current[2], true, now));
+
+            schedule.clear();
+            let reopened = schedule.start_ready(&peers, now);
+            assert_eq!(reopened.len(), 3);
+            schedule.cancelled(current[0]);
+            assert!(schedule.finished(reopened[0], true, now));
+        }
+
+        #[test]
+        fn requested_contacts_share_retry_and_cancellation_without_enabling_standby() {
+            let mut schedule = Schedule::new(Some(0), 1, RetryPolicy::NATIVE);
+            let now = Duration::ZERO;
+            let first = schedule.start_requested(1, now).unwrap();
+            schedule.reset_retry(1);
+            assert!(schedule.start_requested(1, now).is_none());
+            schedule.cancelled(first);
+            let retry = schedule.start_requested(1, now).unwrap();
+            schedule.finished(retry, false, now);
+            assert!(!schedule.contact_ready(1, now));
+            assert!(schedule.start_requested(1, now).is_none());
+            schedule.reset_retry(1);
+            assert!(schedule.contact_ready(1, now));
+            assert!(schedule.start_ready(&[1].into(), now).is_empty());
+            assert!(schedule.start_requested(1, now).is_some());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

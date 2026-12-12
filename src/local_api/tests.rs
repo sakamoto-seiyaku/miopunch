@@ -2257,6 +2257,153 @@ async fn shutdown_drains_disconnected_lifecycle_work_before_retiring_the_node() 
 }
 
 #[tokio::test]
+async fn guest_invites_keep_each_grant_and_note_scoped_to_one_service() {
+    use crate::service_policy::{GuestInvitation, Service, ServiceRule, now};
+    use LocalApiGuestOutcome::{Issued, Rejected};
+
+    let profile = tempfile::tempdir().unwrap();
+    let node_dir = profile.path().join("node");
+    let (client, _) = native_fixture(profile.path()).await;
+    let provider = client.status().await.node.node_id;
+    for service in [Service::Files, Service::Clipboard] {
+        client
+            .set_service_rule(
+                provider,
+                service,
+                None,
+                ServiceRule {
+                    guests: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let server = LocalApiServer::new_with_client(
+        client.clone(),
+        profile.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    );
+    let request = |services: &[&str]| Request::InviteGuest {
+        alias: Some("  Visiting laptop  ".into()),
+        services: services.iter().map(|s| s.to_string()).collect(),
+        ttl_secs: 300,
+    };
+    let before = now();
+    let check = |issued: &LocalApiGuestInvitation, service: Service| {
+        let invite = GuestInvitation::decode(issued.invitation_text.as_str().as_bytes()).unwrap();
+        let details = invite.details().unwrap();
+        assert_eq!(details.service, service);
+        assert_eq!(details.provider, provider);
+        assert_eq!(invite.id().to_string(), issued.guest_id);
+        assert_eq!(details.expires * 1000, issued.expires_at_unix_ms);
+        assert!((before + 300..=now() + 300).contains(&details.expires));
+        let encoded = String::from_utf8(invite.encode().unwrap()).unwrap();
+        assert!(!encoded.contains("Visiting laptop"));
+    };
+
+    let Response::GuestInvitations { outcomes } = server
+        .handle_request(&context(Operator), request(&["files"]))
+        .await
+    else {
+        panic!("expected a guest invitation")
+    };
+    let [Issued(single)] = outcomes.as_slice() else {
+        panic!("unexpected results: {outcomes:?}")
+    };
+    check(single, Service::Files);
+    let guests = host_features::list_host_guests(&client, &node_dir)
+        .await
+        .unwrap();
+    assert_eq!(guests.len(), 1);
+    assert_eq!(guests[0].id.to_string(), single.guest_id);
+    assert_eq!(guests[0].alias.as_deref(), Some("Visiting laptop"));
+    assert_eq!(guests[0].expires_at_unix_ms, single.expires_at_unix_ms);
+
+    let Response::GuestInvitations { outcomes } = server
+        .handle_request(
+            &context(Operator),
+            request(&["terminal", "files", "files", "clipboard"]),
+        )
+        .await
+    else {
+        panic!("expected individual results")
+    };
+    let [denied, Issued(files), duplicate, Issued(clipboard)] = outcomes.as_slice() else {
+        panic!("unexpected results: {outcomes:?}")
+    };
+    assert!(
+        matches!(denied, Rejected { service, code: Code::PermissionDenied, message }
+        if service == "terminal" && message == "guest sharing disabled by effective rule")
+    );
+    assert!(
+        matches!(duplicate, Rejected { service, code: Code::InvalidArgument, message }
+        if service == "files" && message.contains("duplicate"))
+    );
+    check(files, Service::Files);
+    check(clipboard, Service::Clipboard);
+    assert_ne!(files.guest_id, clipboard.guest_id);
+    assert_ne!(single.guest_id, files.guest_id);
+    let guests = host_features::list_host_guests(&client, &node_dir)
+        .await
+        .unwrap();
+    assert_eq!(guests.len(), 3);
+    for issued in [single, files, clipboard] {
+        let guest = guests
+            .iter()
+            .find(|g| g.id.to_string() == issued.guest_id)
+            .unwrap();
+        assert_eq!(guest.service.as_str(), issued.service);
+        assert_eq!(guest.alias.as_deref(), Some("Visiting laptop"));
+        assert_eq!(guest.expires_at_unix_ms, issued.expires_at_unix_ms);
+        assert!(!guest.ended && guest.node.is_none() && guest.expires_at_unix_ms > now() * 1000);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn guest_note_save_failure_revokes_the_new_grant() {
+    use crate::service_policy::{Service, ServiceRule};
+
+    let profile = tempfile::tempdir().unwrap();
+    let (client, _) = native_fixture(profile.path()).await;
+    client
+        .set_service_rule(
+            client.status().await.node.node_id,
+            Service::Files,
+            None,
+            ServiceRule {
+                guests: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // A regular file cannot hold inventory notes, even for a privileged test runner.
+    let blocked = profile.path().join("not-a-directory");
+    fs::write(&blocked, b"").unwrap();
+    let result = host_features::call(
+        client.clone(),
+        &blocked,
+        UserControlRequest::CreateGuestInvitation {
+            alias: Some("Visiting laptop".into()),
+            services: vec!["files".into()],
+            ttl_secs: 300,
+        },
+    )
+    .await;
+    assert!(matches!(result, Err(Failure(Code::Internal, message))
+        if message == "could not save the inventory note"));
+    let guests = host_features::list_host_guests(&client, &profile.path().join("node"))
+        .await
+        .unwrap();
+    assert_eq!(guests.len(), 1);
+    assert!(guests[0].ended);
+}
+
+#[tokio::test]
 async fn confirmed_localapi_leave_ends_a_guest_grant() {
     use crate::{
         forwarding::Protocol,

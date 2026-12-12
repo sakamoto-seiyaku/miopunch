@@ -5,6 +5,8 @@ use super::{
     VnPolicySnapshot, VnProto,
 };
 use crate::native_member_services::datagram_scheduler::DatagramScheduler;
+#[cfg(feature = "miocube-test-hooks")]
+use crate::native_member_services::datagram_scheduler::SchedulerStats;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct VnSendTag {
@@ -52,6 +54,24 @@ impl RevocationScope {
     }
 }
 
+#[cfg(feature = "miocube-test-hooks")]
+impl crate::native_client::NativeClient {
+    /// Fill the mounted writer's normal transport before the next VN send.
+    /// Desktop traffic is injected only after that send itself returns Pending.
+    #[doc(hidden)]
+    pub fn test_vn_preemption(
+        &self,
+        peer: iroh::EndpointId,
+        desktop: Vec<Vec<u8>>,
+    ) -> Option<impl Fn() -> SchedulerStats + use<>> {
+        let runtime = self.runtime();
+        let peers = runtime.virtual_network.peers.read().unwrap();
+        let scheduler = peers.get(&peer)?.scheduler.clone();
+        scheduler.test_pressure_next_normal(desktop);
+        Some(move || scheduler.stats())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,16 +112,31 @@ mod tests {
             ..offer(lost)
         };
 
-        // First two tags have reached the transport. The next packet has one
-        // fragment blocked on admission and another still in the VN queue.
-        assert!(writer.enqueue_normal(vec![frame(b"VN 1")], offer(lost)));
+        // Preempt the final fragment. The admitted prefix must remain
+        // recallable by tag when the offer is withdrawn later.
+        assert!(writer.enqueue_normal(vec![frame(b"VN 1"), frame(b"last")], offer(lost)));
+        assert_eq!(next(&mut attempts).await.0, frame(b"VN 1"));
+        let (last, stalled) = next(&mut attempts).await;
+        assert_eq!(last, frame(b"last"));
+        writer.enqueue_high_priority(frame(b"DS")).unwrap();
+        let (bytes, desktop) = next(&mut attempts).await;
+        assert_eq!(bytes, frame(b"DS"));
+        assert!(stalled.is_closed());
+        let stats = writer.stats();
+        assert_eq!(stats.normal_dropped_for_priority, 1);
+        assert_eq!(
+            (stats.normal_queued_packets, stats.normal_queued_bytes),
+            (0, 0)
+        );
+        assert!(recalled.lock().unwrap().is_empty());
+
+        // This time withdrawal wins while a fragment is blocked.
         assert!(writer.enqueue_normal(vec![frame(b"VN 2")], offer(kept)));
         assert!(writer.enqueue_normal(vec![frame(b"blocked"), frame(b"tail")], offer(lost)));
         assert!(writer.enqueue_normal(vec![frame(b"sibling")], offer(kept)));
         assert!(writer.enqueue_normal(vec![frame(b"L1")], l1.clone()));
-        for expected in [frame(b"VN 1"), frame(b"VN 2")] {
-            assert_eq!(next(&mut attempts).await.0, expected);
-        }
+        desktop.send(()).unwrap();
+        assert_eq!(next(&mut attempts).await.0, frame(b"VN 2"));
         let (blocked, mut pending) = next(&mut attempts).await;
         assert_eq!(blocked, frame(b"blocked"));
         writer.enqueue_high_priority(frame(b"DI")).unwrap();
@@ -109,6 +144,7 @@ mod tests {
         assert_eq!(*recalled.lock().unwrap(), vec![1]);
         assert_eq!(writer.stats().normal_cancelled_inflight, 1);
         assert_eq!(writer.stats().normal_purged_revoked, 1);
+        assert_eq!(writer.stats().normal_dropped_for_priority, 1);
         timeout(Duration::from_secs(2), pending.closed())
             .await
             .unwrap();
