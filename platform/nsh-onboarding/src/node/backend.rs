@@ -37,7 +37,7 @@ use miocube_native::{
 #[cfg(any(windows, test))]
 use miocube_native::{
     native_client::{LinkThroughputFailure, LinkThroughputResult},
-    windows_service::user_bridge::UserBridgeCancellationToken as StopToken,
+    windows_service::user_bridge::{UserBridgeCancellationToken as StopToken, require_control_ack},
 };
 #[cfg(any(windows, test))]
 use miocube_types::links::LinkThroughputMode;
@@ -76,6 +76,7 @@ mod standalone_api;
 pub(crate) struct ActiveHandle {
     client: std::sync::Weak<NativeClient>,
     control: Option<Arc<UserControlClient>>,
+    input_revision: u64,
     pub(super) runtime: Option<tokio::runtime::Handle>,
 }
 
@@ -83,29 +84,48 @@ pub(crate) struct ActiveHandle {
 impl Worker {
     pub(crate) fn force_release_desktop_input(&self) -> Option<crate::desktop_input::ViewState> {
         // Reclaim must not wait behind a layout save or another network action.
-        let (service_control, runtime) = {
-            let active = self.active_client.lock().unwrap();
-            // The close path takes this same lock before consuming the native client.
-            if let Some(client) = active.client.upgrade() {
-                client.force_release_desktop_input();
-                let mut snapshot = self.state.lock().unwrap();
-                snapshot
-                    .desktop_input
-                    .refresh_status(client.desktop_input_status());
-                return Some(snapshot.desktop_input.clone());
-            }
-            (active.control.clone(), active.runtime.clone())
-        };
-        if let (Some(control), Some(handle)) = (service_control, runtime) {
-            if !control.try_force_release_desktop_input() {
-                handle.spawn(async move {
-                    let _ = control.force_release_desktop_input().await;
-                });
-            }
-            let snapshot = self.state.lock().unwrap();
+        let mut active = self.active_client.lock().unwrap();
+        // The close path takes this same lock before consuming the native client.
+        if let Some(client) = active.client.upgrade() {
+            client.force_release_desktop_input();
+            let mut snapshot = self.state.lock().unwrap();
+            snapshot
+                .desktop_input
+                .refresh_status(client.desktop_input_status());
             return Some(snapshot.desktop_input.clone());
         }
-        None
+        let control = active.control.clone()?;
+        let handle = active.runtime.clone()?;
+        active.input_revision += 1;
+        if !control.try_force_release_desktop_input() {
+            let revision = active.input_revision;
+            let current = self.active_client.clone();
+            let state = self.state.clone();
+            handle.spawn(async move {
+                let result = control.force_release_desktop_input().await;
+                let mut active = current.lock().unwrap();
+                if active.input_revision != revision
+                    || !active
+                        .control
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c, &control))
+                {
+                    return;
+                }
+                // Discard any snapshot taken while the fallback was waiting.
+                active.input_revision += 1;
+                if let Err(error) = result
+                    && let Some(error) =
+                        diagnostics::record_error(format!("未能确认键鼠已归还：{error}"))
+                {
+                    let mut state = state.lock().unwrap();
+                    state.message = error.text.clone();
+                    state.last_error = Some(error);
+                }
+            });
+        }
+        // Enqueue is not an acknowledgement. Only the service poll changes ownership.
+        Some(self.state.lock().unwrap().desktop_input.clone())
     }
 }
 
@@ -288,11 +308,18 @@ impl NodeBackend<'_> {
         &self,
         action: crate::desktop_input::Action,
     ) -> Result<(), ClientError> {
+        let release = matches!(action, crate::desktop_input::Action::ForceRelease);
         match self {
             Self::Standalone(client) => action.run(client).await,
             Self::Service(control) => action.run_via_service(*control).await,
         }
-        .map_err(|error| crate::desktop_input::settings_error(&error).into())
+        .map_err(|error| {
+            if release {
+                format!("未能确认键鼠已归还：{error}").into()
+            } else {
+                crate::desktop_input::settings_error(&error).into()
+            }
+        })
     }
 }
 
@@ -355,7 +382,10 @@ impl crate::desktop_input::Action {
                 }
             }
             Self::ForceRelease => {
-                let _ = client.try_force_release_desktop_input();
+                let response = client
+                    .call(UserControlRequest::ForceReleaseDesktopInput)
+                    .await?;
+                require_control_ack(response)?;
                 Ok(())
             }
             Self::Arrange { peer, edge, offset } => {
@@ -958,6 +988,8 @@ pub(super) type SnapshotResponse =
 pub(super) struct SnapshotPoll {
     request: Option<Pin<Box<dyn Future<Output = SnapshotResponse> + Send>>>,
     stale: bool,
+    #[cfg(windows)]
+    input_revision: u64,
     #[cfg(any(windows, test))]
     links_seq: u64,
 }
@@ -1346,6 +1378,10 @@ impl Controller {
     // decides whether to allow exit. Retire its other waiters there too.
     pub(super) fn retire_waiters(&mut self) -> FeatureJobs {
         self.poll.request = None;
+        #[cfg(windows)]
+        {
+            self.active_client.lock().unwrap().input_revision += 1;
+        }
         let retired = std::mem::take(&mut self.features);
         self.change(|state| {
             state.netcheck = NetcheckState::Idle;
@@ -3534,6 +3570,10 @@ impl Controller {
             self.poll.links_seq = self.links.next_seq().await;
         }
         self.poll.stale = false;
+        #[cfg(windows)]
+        {
+            self.poll.input_revision = self.active_client.lock().unwrap().input_revision;
+        }
         let provider = self
             .state
             .lock()
@@ -3570,6 +3610,9 @@ impl Controller {
     pub(super) async fn finish_poll(&mut self, response: SnapshotResponse) {
         self.poll.request = None;
         let stale = self.poll.stale;
+        #[cfg(windows)]
+        let stale =
+            stale || self.poll.input_revision != self.active_client.lock().unwrap().input_revision;
         let (snapshot, virtual_network) = match response {
             Ok(_) | Err(IpcError::Timeout(_)) if stale => {
                 self.start_poll().await;

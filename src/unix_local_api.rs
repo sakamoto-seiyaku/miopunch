@@ -640,6 +640,12 @@ pub async fn connect_unix_socket(socket_path: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(socket_path).await
 }
 
+#[cfg(feature = "miocube-test-hooks")]
+#[doc(hidden)]
+pub fn test_fail_directory_sync(path: &Path) -> impl Drop {
+    crate::native_files::faults::Fault::DirectorySync.inject(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1301,7 +1307,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flat_and_nested_paused_profiles_stay_down() {
+    async fn flat_and_nested_daemons_reconcile_pause_failures_before_replying() {
+        use crate::native_files::faults::Fault;
+        use miocube_types::host_ipc::LocalApiAdminAction;
+
+        async fn assert_stage(caller: &mut UnixStream, expected: LocalApiStage) {
+            let LocalApiResponse::Status { snapshot } =
+                connect_and_call(caller, LocalApiRequest::Status)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected daemon status");
+            };
+            assert_eq!(snapshot.access_tier, LocalApiAccessTier::Admin);
+            assert_eq!(snapshot.stage, expected);
+        }
+
+        let export = || LocalApiRequest::AdminAction {
+            action: LocalApiAdminAction::ReplacementExport {
+                passphrase: "test-passphrase".to_owned().into(),
+            },
+        };
         for nested in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let data = temp.path().join("data");
@@ -1311,13 +1337,59 @@ mod tests {
             } else {
                 data.clone()
             };
-            ready_node(&profile)
-                .await
-                .prepare_node_replacement(temp.path().join("backup"), "test-passphrase")
-                .await
-                .unwrap();
+            ready_node(&profile).await.close().await.unwrap();
+            let config = daemon_config(&data);
+            let shutdown = CancellationToken::new();
+            let daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
+            let mut caller = wait_for_socket(&config.socket_path).await;
+            assert_stage(&mut caller, LocalApiStage::Running).await;
             let marker = profile.join("replacement.source");
+            let before = Fault::Publish.inject(&marker);
+            assert!(matches!(
+                connect_and_call(&mut caller, export()).await.unwrap(),
+                LocalApiResponse::Error {
+                    code: LocalApiErrorCode::Conflict,
+                    ..
+                }
+            ));
+            assert!(!marker.try_exists().unwrap());
+            assert_stage(&mut caller, LocalApiStage::Running).await;
+            drop(before);
+
+            let flush = Fault::DirectorySync.inject(&profile);
+            let unreadable = nested.then(|| Fault::ReadPause.inject(&marker));
+            let failure = connect_and_call(&mut caller, export()).await.unwrap();
+            let diagnostic = if nested {
+                "could not verify the replacement source pause"
+            } else {
+                "durability could not be confirmed"
+            };
+            assert!(
+                matches!(
+                    failure,
+                    LocalApiResponse::Error { code: LocalApiErrorCode::Internal, ref message }
+                        if message.contains(diagnostic)
+                ),
+                "{failure:?}"
+            );
             let pause = fs::read(&marker).unwrap();
+            assert_stage(&mut caller, LocalApiStage::Down).await;
+            drop(flush);
+            if nested {
+                // Directory sync is healthy again, but the marker still cannot be read.
+                assert!(matches!(
+                    connect_and_call(&mut caller, export()).await.unwrap(),
+                    LocalApiResponse::Error {
+                        code: LocalApiErrorCode::Internal,
+                        ..
+                    }
+                ));
+                assert_stage(&mut caller, LocalApiStage::Down).await;
+            }
+            drop(unreadable);
+            drop(caller);
+            shutdown.cancel();
+            daemon.await.unwrap().unwrap();
             assert_startup(&data, &profile, LocalApiStage::Down).await;
             assert_eq!(fs::read(&marker).unwrap(), pause);
         }

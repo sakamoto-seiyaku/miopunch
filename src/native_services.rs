@@ -155,6 +155,10 @@ impl PolicyCommits {
         {
             stream.enforce_access(&access);
         }
+        // A bad local invitation must not prevent enforcement of a committed deny.
+        if let Err(error) = services.observe_guest(node, &access) {
+            tracing::warn!(%error, "could not sample local guest status");
+        }
         files.update_access(access);
         services.published_access = Some(published);
     }
@@ -214,6 +218,9 @@ impl PolicyCommits {
         let mut services = self.services.lock().await;
         if services.access_refresh_due(&node) {
             services.refresh_access(&node, &self.files).await?;
+        } else {
+            // Unredeemed invitations have a deadline but no bound access to revoke.
+            services.local_guest_status(&node)?;
         }
         Ok(())
     }
@@ -1036,11 +1043,27 @@ impl NativeServices {
         &self,
         node: &NativeNetwork,
     ) -> Result<Option<LocalGuestStatus>, ClientError> {
-        let Some(invitation) = &self.guest else {
+        if self.guest.is_none() {
             return Ok(None);
-        };
+        }
         let access = self.access_shared(node)?;
-        Ok(Some(access.local_guest_status(invitation)?))
+        self.observe_guest(node, &access)
+    }
+
+    fn observe_guest(
+        &self,
+        node: &NativeNetwork,
+        access: &ServiceAccess,
+    ) -> Result<Option<LocalGuestStatus>, ClientError> {
+        let guest = self
+            .guest
+            .as_ref()
+            .map(|invitation| access.local_guest_status(invitation))
+            .transpose()?;
+        node.store
+            .changes
+            .publish_membership(false, guest.as_ref().map(|status| status.phase));
+        Ok(guest)
     }
 
     fn status_access(
@@ -1491,6 +1514,12 @@ pub(crate) struct LocalServiceState {
     pub active: bool,
 }
 
+/// Virtual networking has its own policy, outside the provider ACL.
+pub(crate) enum ActiveLocalService {
+    Provider(Service),
+    VirtualNetwork,
+}
+
 pub(crate) struct LocalServiceSnapshot {
     pub access: Arc<ServiceAccess>,
     states: BTreeMap<Service, LocalServiceState>,
@@ -1677,7 +1706,7 @@ impl crate::native_client::NativeClient {
             return Err("guest deadline must be in the future".into());
         }
         let token: [u8; 32] = rand::random();
-        let (anchor, record) = client_runtime
+        client_runtime
             .policy
             .commit(async |tx| {
                 let access = tx.access()?;
@@ -1685,37 +1714,36 @@ impl crate::native_client::NativeClient {
                 if !access.ledger.rule(provider_id, service).rule.guests {
                     return Err("guest sharing disabled by effective rule".into());
                 }
-                let (tx, id) = tx
-                    .apply(ServiceAction::InviteGuest {
+                let record = access.ledger.author(
+                    tx.node.anchor,
+                    &access.auth,
+                    &tx.node.node_key,
+                    ServiceAction::InviteGuest {
                         provider: provider_id,
                         service,
                         token_hash: Hash::digest(token),
                         created,
                         expires,
-                    })
-                    .await?;
-                let record = tx
-                    .services
-                    .image
-                    .records
-                    .iter()
-                    .find(|r| Hash::digest(r) == id)
-                    .ok_or("guest record was not saved")?
-                    .clone();
-                Ok((tx.node.anchor, record))
+                    },
+                )?;
+                let (issuer, bootstrap) = client_runtime.resources.invitation_contact()?;
+                let invitation = GuestInvitation {
+                    anchor: tx.node.anchor,
+                    issuer,
+                    provider,
+                    bootstrap,
+                    record,
+                    token,
+                };
+                let _link = zeroize::Zeroizing::new(invitation.text()?);
+                let (next, receipts) =
+                    PolicyCommits::prepare_record(&tx.node, &access, invitation.record.clone())?;
+                receipts?;
+                let tx = tx.save(next).await?;
+                tx.services.notify_service_sync();
+                Ok(invitation)
             })
-            .await?;
-        let (issuer, bootstrap) = client_runtime.resources.invitation_contact()?;
-        let invitation = GuestInvitation {
-            anchor,
-            issuer,
-            provider,
-            bootstrap,
-            record,
-            token,
-        };
-        invitation.encode()?;
-        Ok(invitation)
+            .await
     }
     pub async fn redeem_guest(&self) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
@@ -1881,16 +1909,20 @@ impl crate::native_client::NativeClient {
         })
     }
 
-    // The status inventory only needs live providers, not the signed ACL.
-    pub(crate) async fn active_local_services(&self) -> Vec<Service> {
+    pub(crate) async fn active_local_services(&self) -> Vec<ActiveLocalService> {
         let runtime = self.runtime();
         let guest_service = runtime.services.lock().await.guest_service;
-        runtime
+        let mut active: Vec<_> = runtime
             .provider_states(guest_service, true, cfg!(windows))
             .await
             .into_iter()
-            .filter_map(|(service, state)| state.active.then_some(service))
-            .collect()
+            .filter(|(_, state)| state.active)
+            .map(|(service, _)| ActiveLocalService::Provider(service))
+            .collect();
+        if runtime.virtual_network.is_running() {
+            active.push(ActiveLocalService::VirtualNetwork);
+        }
+        active
     }
 
     pub async fn service_status(&self) -> Result<Value, ClientError> {

@@ -718,6 +718,8 @@ pub struct LocalApiStatusDto {
     pub access_tier: LocalApiAccessTier,
     pub operator: Option<String>,
     pub alias: Option<String>,
+    /// Live local data planes. `virtual_network` follows route status `running`,
+    /// not the saved `enabled` preference. This list grants no access.
     pub active_services: Vec<String>,
     pub pending_actions: Vec<LocalApiPendingAction>,
 }
@@ -728,6 +730,7 @@ pub struct LocalApiPeerDto {
     pub alias: Option<String>,
     pub role: MemberRoleDto,
     pub online: bool,
+    /// Services the peer declares capable and enabled, not a live check or an access grant.
     pub active_services: Vec<String>,
 }
 

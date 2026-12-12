@@ -1464,8 +1464,10 @@ async fn assert_serve_configuration(
 #[tokio::test]
 async fn acl_switches_and_host_activity_describe_the_same_providers() {
     use crate::{
-        clipboard::ClipboardCapability, forwarding::Protocol,
+        clipboard::ClipboardCapability,
+        forwarding::Protocol,
         native_file_transfer::ReceiveDirectory,
+        virtual_network::tun::{InMemoryTun, TunConfig, TunDriver},
     };
 
     let profile = tempfile::tempdir().unwrap();
@@ -1544,15 +1546,76 @@ async fn acl_switches_and_host_activity_describe_the_same_providers() {
             assert_eq!(switch.peer_rules.get(&peer), Some(&true));
         }
     }
-    assert_eq!(
-        commands::active_services(&native)
+    let assert_activity = async |running: bool| {
+        let Response::Status { snapshot } = server.handle_request(&admin, Request::Status).await
+        else {
+            panic!("expected local status");
+        };
+        let Response::VirtualNetworkStatus { status } = server
+            .handle_request(&admin, Request::VirtualNetworkStatus)
             .await
-            .iter()
-            .map(String::as_str)
-            .filter(|s| *s != "virtual_network")
-            .collect::<Vec<_>>(),
-        vec!["web"]
+        else {
+            panic!("expected route status");
+        };
+        assert!(status.enabled);
+        assert_eq!(status.running, running);
+        let mut expected = vec!["web"];
+        if status.running {
+            expected.push("virtual_network");
+        }
+        assert_eq!(snapshot.active_services, expected);
+        status.unsupported_reason
+    };
+    let enable = async || {
+        server
+            .handle_request(&admin, Request::SetVirtualNetworkEnabled { enabled: true })
+            .await
+    };
+
+    let (closed, _) = InMemoryTun::new(TunConfig::default());
+    closed.close().await.unwrap();
+    native
+        .install_test_virtual_network_tun(Arc::new(closed), false)
+        .await;
+    assert!(matches!(
+        enable().await,
+        Response::Error {
+            code: Code::Internal,
+            ..
+        }
+    ));
+    assert!(
+        assert_activity(false)
+            .await
+            .is_some_and(|reason| !reason.is_empty())
     );
+
+    // Only the explicit retry should apply the saved preference.
+    let (driver, _) = InMemoryTun::new(TunConfig::default());
+    let driver = Arc::new(driver);
+    runtime
+        .virtual_network
+        .stage_test_tun_for_retry(driver.clone());
+    assert!(
+        assert_activity(false)
+            .await
+            .unwrap()
+            .contains("MioCube TUN is closed")
+    );
+    assert!(matches!(
+        enable().await,
+        Response::VirtualNetworkStatus { status } if status.running
+    ));
+    assert_eq!(assert_activity(true).await, None);
+
+    driver.close().await.unwrap();
+    let _ = assert_activity(false).await;
+    let (replacement, _) = InMemoryTun::new(TunConfig::default());
+    native
+        .install_test_virtual_network_tun(Arc::new(replacement), false)
+        .await;
+    assert_eq!(assert_activity(true).await, None);
+
     let old: AclServiceSummary = serde_json::from_value(serde_json::json!({
         "service": "files", "supported": true, "enabled": true, "peer_rules": {}
     }))
@@ -2677,14 +2740,36 @@ async fn shutdown_drains_disconnected_lifecycle_work_before_retiring_the_node() 
 }
 
 #[tokio::test]
-async fn guest_invites_keep_each_grant_and_note_scoped_to_one_service() {
-    use crate::service_policy::{GuestInvitation, Service, ServiceRule, now};
+async fn unencodable_invitations_leave_no_grants_after_reopen() -> Result<(), ClientError> {
+    use crate::{
+        client_invitation::ClientInvitation,
+        resources::{Resource, ResourceConfig, ResourceTable, ResourceUse},
+        service_policy::{GuestInvitation, Service, ServiceRule, now},
+    };
     use LocalApiGuestOutcome::{Issued, Rejected};
+    use p2panda_core::Hash;
 
-    let profile = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir()?;
     let node_dir = profile.path().join("node");
-    let (client, _) = native_fixture(profile.path()).await;
-    let provider = client.status().await.node.node_id;
+    let bind = Ipv4Addr::LOCALHOST;
+    let mut config = ResourceConfig::with_defaults(ResourceTable {
+        revision: 2,
+        resources: (20001..=20017)
+            .map(|port| Resource {
+                url: format!("http://127.0.0.1:{port}/"),
+                uses: [ResourceUse::DataRelay].into(),
+                limitation: "loopback invitation fixture".into(),
+            })
+            .collect(),
+    });
+    assert_eq!(config.relay_map(ResourceUse::DataRelay)?.len(), 17);
+    let client =
+        Arc::new(NativeClient::create_with_resources(&node_dir, bind, config.clone()).await?);
+    client.export_recovery_card(Some("test-passphrase")).await?;
+    client.acknowledge_recovery_saved().await?;
+    let status = client.status().await;
+    assert!(status.member_ready());
+    let provider = status.node.node_id;
     for service in [Service::Files, Service::Clipboard] {
         client
             .set_service_rule(
@@ -2696,33 +2781,76 @@ async fn guest_invites_keep_each_grant_and_note_scoped_to_one_service() {
                     ..Default::default()
                 },
             )
-            .await
-            .unwrap();
+            .await?;
     }
-    let server = LocalApiServer::new_with_client(
-        client.clone(),
-        profile.path().to_owned(),
-        LocalApiHostMode::Standalone,
-        None,
-        LeaseRegistry::new(),
-    );
+    let serve = |client| {
+        LocalApiServer::new_with_client(
+            client,
+            profile.path().to_owned(),
+            LocalApiHostMode::Standalone,
+            None,
+            LeaseRegistry::new(),
+        )
+    };
+    let precode_request = || Request::InvitePrecode {
+        max_uses: 1,
+        ttl_secs: 600,
+    };
     let request = |services: &[&str]| Request::InviteGuest {
         alias: Some("  Visiting laptop  ".into()),
         services: services.iter().map(|s| s.to_string()).collect(),
         ttl_secs: 300,
     };
-    let before = now();
-    let check = |issued: &LocalApiGuestInvitation, service: Service| {
-        let invite = GuestInvitation::decode(issued.invitation_text.as_str().as_bytes()).unwrap();
-        let details = invite.details().unwrap();
-        assert_eq!(details.service, service);
-        assert_eq!(details.provider, provider);
-        assert_eq!(invite.id().to_string(), issued.guest_id);
-        assert_eq!(details.expires * 1000, issued.expires_at_unix_ms);
-        assert!((before + 300..=now() + 300).contains(&details.expires));
-        let encoded = String::from_utf8(invite.encode().unwrap()).unwrap();
-        assert!(!encoded.contains("Visiting laptop"));
+    let server = serve(client.clone());
+    let initial = host_features::read_host_features(&client, &node_dir, false, false).await;
+    assert!(initial.precodes.as_ref().unwrap().is_empty());
+    assert!(initial.guests.as_ref().unwrap().is_empty());
+    assert!(matches!(
+        server.handle_request(&context(Operator), precode_request()).await,
+        Response::Error { code: Code::Internal, message } if message == "could not issue the precode"
+    ));
+    let Response::GuestInvitations { outcomes } = server
+        .handle_request(&context(Operator), request(&["files"]))
+        .await
+    else {
+        panic!("expected a per-service rejection")
     };
+    assert!(matches!(
+        outcomes.as_slice(),
+        [Rejected { service, code: Code::Internal, message }]
+            if service == "files" && message == "could not issue the guest invitation"
+    ));
+    server.shutdown().await;
+    drop(client);
+
+    let reopened = NativeClient::open(&node_dir, bind).await?;
+    let after = host_features::read_host_features(&reopened, &node_dir, false, false).await;
+    assert_eq!(after.precodes, initial.precodes);
+    assert_eq!(after.guests, initial.guests);
+    config.defaults.resources.truncate(16);
+    reopened
+        .runtime()
+        .node
+        .lock()
+        .await
+        .save_resource_configuration(&config)?;
+    reopened.close().await?;
+
+    let client = Arc::new(NativeClient::open(&node_dir, bind).await?);
+    let server = serve(client.clone());
+    let before = now();
+    let Response::Invitation { invitation_text } = server
+        .handle_request(&context(Operator), precode_request())
+        .await
+    else {
+        panic!("expected a precode invitation")
+    };
+    assert!(invitation_text.as_str().starts_with("miocube://invite/"));
+    let invitation = ClientInvitation::decode(invitation_text.as_str().as_bytes())?;
+    assert_eq!(invitation.bootstrap().relays.len(), 16);
+    let token = invitation.precode_bytes()?.unwrap();
+    let precode_id = DigestId::from_bytes(*Hash::digest(&token[96..]).as_bytes());
+    assert_eq!(client.precode_uses(&invitation).await?, 0);
 
     let Response::GuestInvitations { outcomes } = server
         .handle_request(&context(Operator), request(&["files"]))
@@ -2733,14 +2861,13 @@ async fn guest_invites_keep_each_grant_and_note_scoped_to_one_service() {
     let [Issued(single)] = outcomes.as_slice() else {
         panic!("unexpected results: {outcomes:?}")
     };
-    check(single, Service::Files);
-    let guests = host_features::list_host_guests(&client, &node_dir)
-        .await
-        .unwrap();
+    let pending = host_features::read_host_features(&client, &node_dir, false, false).await;
+    let guests = pending.guests.unwrap();
     assert_eq!(guests.len(), 1);
     assert_eq!(guests[0].id.to_string(), single.guest_id);
     assert_eq!(guests[0].alias.as_deref(), Some("Visiting laptop"));
     assert_eq!(guests[0].expires_at_unix_ms, single.expires_at_unix_ms);
+    assert!(!guests[0].active && !guests[0].ended && guests[0].node.is_none());
 
     let Response::GuestInvitations { outcomes } = server
         .handle_request(
@@ -2762,25 +2889,84 @@ async fn guest_invites_keep_each_grant_and_note_scoped_to_one_service() {
         matches!(duplicate, Rejected { service, code: Code::InvalidArgument, message }
         if service == "files" && message.contains("duplicate"))
     );
-    check(files, Service::Files);
-    check(clipboard, Service::Clipboard);
+    let issued_at_latest = now();
     assert_ne!(files.guest_id, clipboard.guest_id);
     assert_ne!(single.guest_id, files.guest_id);
-    let guests = host_features::list_host_guests(&client, &node_dir)
-        .await
-        .unwrap();
+    assert_ne!(single.guest_id, clipboard.guest_id);
+
+    // Recipients use direct loopback rather than dialing the relay hints.
+    config.replacement = Some(Vec::new());
+    let member = NativeClient::join_with_resources(
+        profile.path().join("member"),
+        &invitation,
+        bind,
+        config.clone(),
+    )
+    .await?;
+    assert_eq!(
+        member.request_admission(&invitation).await?,
+        AdmissionStage::Complete
+    );
+    member.close().await?;
+
+    let mut bindings = Vec::new();
+    for (name, issued, service) in [
+        ("single", single, Service::Files),
+        ("files", files, Service::Files),
+        ("clipboard", clipboard, Service::Clipboard),
+    ] {
+        let text = issued.invitation_text.as_str();
+        assert!(text.starts_with("miocube://guest/"));
+        let link = GuestInvitation::decode(text.as_bytes())?;
+        assert_eq!(link.bootstrap.relays.len(), 16);
+        let details = link.details()?;
+        assert_eq!(details.service, service);
+        assert_eq!(details.provider, provider);
+        assert_eq!(link.id().to_string(), issued.guest_id);
+        assert_eq!(details.expires * 1000, issued.expires_at_unix_ms);
+        assert!((before + 300..=issued_at_latest + 300).contains(&details.expires));
+        assert!(!String::from_utf8(link.encode()?)?.contains("Visiting laptop"));
+
+        let guest = NativeClient::join_guest_with_resources(
+            profile.path().join(name),
+            &link,
+            bind,
+            config.clone(),
+        )
+        .await?;
+        guest.redeem_guest().await?;
+        let node = NodeId::from_bytes(*guest.status().await.node.node_id.as_bytes());
+        bindings.push((issued, node));
+        guest.close().await?;
+    }
+
+    let inventory = host_features::read_host_features(&client, &node_dir, false, false).await;
+    let precodes = inventory.precodes.unwrap();
+    assert_eq!(precodes.len(), 1);
+    let code = &precodes[0];
+    assert_eq!(code.id, precode_id);
+    assert_eq!(code.redeemer, NodeId::from_bytes(*provider.as_bytes()));
+    assert!((before + 600..=issued_at_latest + 600).contains(&(code.expires_at_unix_ms / 1000)));
+    assert_eq!(code.max_uses, Some(1));
+    assert_eq!(code.saved_uses, Some(1));
+    assert!(code.count_trusted);
+    assert_eq!(code.state, PrecodeState::Exhausted);
+    let guests = inventory.guests.unwrap();
     assert_eq!(guests.len(), 3);
-    for issued in [single, files, clipboard] {
+    for (issued, node) in bindings {
         let guest = guests
             .iter()
             .find(|g| g.id.to_string() == issued.guest_id)
             .unwrap();
+        assert_ne!(guest.id, code.id);
         assert_eq!(guest.service.as_str(), issued.service);
         assert_eq!(guest.alias.as_deref(), Some("Visiting laptop"));
         assert_eq!(guest.expires_at_unix_ms, issued.expires_at_unix_ms);
-        assert!(!guest.ended && guest.node.is_none() && guest.expires_at_unix_ms > now() * 1000);
+        assert_eq!(guest.node, Some(node));
+        assert!(guest.active && !guest.ended && guest.expires_at_unix_ms > now() * 1000);
     }
     server.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -2919,12 +3105,12 @@ async fn localapi_and_native_snapshots_follow_guest_grants_across_leave_expiry_a
         )
         .await
         .unwrap();
-    for (name, terminal, ttl) in [
-        ("guest", GuestPhase::Ended, 180),
-        ("short", GuestPhase::Expired, 15),
-    ] {
+    let exercise = async |name: &str, initial: GuestPhase, terminal: GuestPhase| {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::time::{Instant, timeout, timeout_at};
+
         let path = dir.path().join(name);
-        let expires = now() + ttl;
+        let expires = now() + 15;
         let invitation = issuer
             .issue_service_guest(issuer.address(), Service::TcpForward, expires)
             .await
@@ -2941,26 +3127,28 @@ async fn localapi_and_native_snapshots_follow_guest_grants_across_leave_expiry_a
         );
         let server = serve(&path, &guest).await;
         check(&server, &guest, Some(GuestPhase::Pending)).await;
-        tokio::time::timeout(Duration::from_secs(15), guest.redeem_guest())
-            .await
-            .unwrap()
-            .unwrap();
-        check(&server, &guest, Some(GuestPhase::Active)).await;
+        if initial == GuestPhase::Active {
+            timeout(Duration::from_secs(15), guest.redeem_guest())
+                .await
+                .unwrap()
+                .unwrap();
+            check(&server, &guest, Some(initial)).await;
 
-        let policy = guest
-            .service_rule_status(Service::TcpForward)
-            .await
-            .unwrap();
-        assert_eq!(policy.provider, invitation.details().unwrap().provider);
-        assert!(policy.rule.guests);
-        assert!(guest.service_rule_status(Service::Files).await.is_err());
-        for service in [Service::TcpForward, Service::Files] {
-            assert!(
-                guest
-                    .set_local_service_peer_rule(service, policy.provider, true)
-                    .await
-                    .is_err()
-            );
+            let policy = guest
+                .service_rule_status(Service::TcpForward)
+                .await
+                .unwrap();
+            assert_eq!(policy.provider, invitation.details().unwrap().provider);
+            assert!(policy.rule.guests);
+            assert!(guest.service_rule_status(Service::Files).await.is_err());
+            for service in [Service::TcpForward, Service::Files] {
+                assert!(
+                    guest
+                        .set_local_service_peer_rule(service, policy.provider, true)
+                        .await
+                        .is_err()
+                );
+            }
         }
 
         if terminal == GuestPhase::Ended {
@@ -2974,26 +3162,58 @@ async fn localapi_and_native_snapshots_follow_guest_grants_across_leave_expiry_a
                 },
             ));
             check(&server, &guest, Some(GuestPhase::Active)).await;
-            assert!(matches!(
-                tokio::time::timeout(
-                    Duration::from_secs(15),
-                    server.handle_request(&context(Admin), Request::LeaveNetwork { confirm: true })
-                )
-                .await
-                .unwrap(),
-                Response::Ok,
-            ));
-        } else {
-            let deadline = std::time::UNIX_EPOCH + Duration::from_secs(expires);
-            tokio::time::sleep(
-                deadline
-                    .duration_since(std::time::SystemTime::now())
-                    .unwrap_or_default(),
-            )
-            .await;
         }
-        check(&server, &guest, Some(terminal)).await;
-        server.shutdown().await;
+
+        let before = guest.state_snapshot().await.unwrap();
+        let status = before.guest.as_ref().unwrap();
+        assert_eq!(status.phase, initial);
+        assert_eq!(status.scope.expires, expires);
+        let two_ticks = Duration::from_secs(2);
+        let after = {
+            let mut next = Box::pin(guest.observe_state(before.cursor));
+            assert!(futures_util::poll!(&mut next).is_pending());
+            let deadline = Instant::now()
+                + (UNIX_EPOCH + Duration::from_secs(expires))
+                    .duration_since(SystemTime::now())
+                    .expect("guest expired before observation");
+            let until = if terminal == GuestPhase::Ended {
+                assert!(matches!(
+                    timeout_at(
+                        deadline,
+                        server.handle_request(
+                            &context(Admin),
+                            Request::LeaveNetwork { confirm: true }
+                        )
+                    )
+                    .await
+                    .unwrap(),
+                    Response::Ok,
+                ));
+                deadline
+            } else {
+                deadline + two_ticks
+            };
+            // No status reads or writes to drive an idle expiry.
+            let after = timeout_at(until, next).await.unwrap().unwrap();
+            assert!(Instant::now() <= until, "{name} observation arrived late");
+            assert_eq!(now() >= expires, terminal == GuestPhase::Expired);
+            assert_eq!(after.cursor, before.cursor.wrapping_add(1));
+            assert_eq!(after.guest.as_ref().unwrap().phase, terminal);
+
+            // Keep the same waiter across quiet ticks, the original deadline
+            // of a locally ended grant, and shutdown of this generation.
+            let mut quiet = Box::pin(guest.observe_state(after.cursor));
+            let quiet_until = deadline.max(Instant::now()) + two_ticks;
+            assert!(timeout_at(quiet_until, &mut quiet).await.is_err());
+            check(&server, &guest, Some(terminal)).await;
+            assert!(futures_util::poll!(&mut quiet).is_pending());
+            server.shutdown().await;
+            let Err(closed) = timeout(two_ticks, quiet).await.unwrap() else {
+                panic!("{name} published another snapshot on shutdown");
+            };
+            assert_eq!(closed.to_string(), "client closed");
+            after
+        };
         drop(guest);
 
         let reopened = Arc::new(
@@ -3002,8 +3222,20 @@ async fn localapi_and_native_snapshots_follow_guest_grants_across_leave_expiry_a
                 .unwrap(),
         );
         let server = serve(&path, &reopened).await;
+        let fresh = reopened.state_snapshot().await.unwrap();
+        assert_ne!(fresh.cursor, after.cursor);
+        assert_eq!(fresh.status.node.node_id, before.status.node.node_id);
+        assert_eq!(fresh.guest.unwrap().phase, terminal);
         check(&server, &reopened, Some(terminal)).await;
         server.shutdown().await;
+    };
+    {
+        use GuestPhase::{Active, Ended, Expired, Pending};
+        tokio::join!(
+            Box::pin(exercise("pending", Pending, Expired)),
+            Box::pin(exercise("active", Active, Expired)),
+            Box::pin(exercise("guest", Active, Ended)),
+        );
     }
 
     let path = dir.path().join("applicant");

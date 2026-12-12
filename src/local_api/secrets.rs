@@ -1,10 +1,9 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{
-    native_network::NativeNetwork,
-    node_backup::{NodeBackup, PortableNode, PortableSettings, ReplacementPackage, SourceRuntime},
+    native_node_replacement::{PauseRejected, portable_settings, read_or_default},
+    node_backup::{NodeBackup, PortableNode, ReplacementPackage},
     recovery_card::{PlaintextPaperConfirmation, RecoveryCard},
 };
 
@@ -147,43 +146,6 @@ pub(super) async fn acknowledge_recovery_saved(client: &NativeClient) -> ApiResu
     Ok(Response::Ok)
 }
 
-#[derive(Serialize, Deserialize)]
-struct ReplacementPause {
-    package: ReplacementPackage,
-    settings: PortableSettings,
-}
-
-fn read_default<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, ClientError> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(T::default()),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn settings(
-    node: &NativeNetwork,
-    contact: crate::client_invitation::BootstrapContact,
-) -> Result<PortableSettings, ClientError> {
-    let mut settings: PortableSettings =
-        read_default::<Option<PortableSettings>>(&node.directory.join("replacement.settings"))?
-            .unwrap_or(PortableSettings {
-                source: SourceRuntime::Native,
-                native: None,
-                browser: None,
-                contact: Default::default(),
-                path_selection: Default::default(),
-                maintenance: serde_json::Value::Null,
-            });
-    let config = node.resource_configuration()?;
-    settings.source = SourceRuntime::Native;
-    settings.native = Some(serde_json::to_value(&config)?);
-    settings.contact = contact;
-    settings.path_selection = config.path_selection.clone();
-    settings.maintenance = serde_json::to_value(&config.maintenance)?;
-    Ok(settings)
-}
-
 fn encode_archive(text: &str) -> ApiResult<LocalApiSecret> {
     if text.len() > ARCHIVE_LIMIT {
         return Err(error(
@@ -237,7 +199,7 @@ async fn encrypted_backup(
                     }
                 });
                 let recovery_save: serde_json::Value =
-                    read_default(&node.directory.join("client.recovery-save"))?;
+                    read_or_default(&node.directory.join("client.recovery-save"))?;
                 Ok::<_, ClientError>(NodeBackup {
                     package: ReplacementPackage::new(local, node.anchor),
                     node: PortableNode {
@@ -259,13 +221,13 @@ async fn encrypted_backup(
                         complete_invitation: crate::client_contact::load_invitation(&node)?,
                         services: bundle.services,
                         guest: services.guest.clone(),
-                        operations: read_default(&node.directory.join("device.operations"))?,
-                        custody: read_default(&node.directory.join("credential.custody"))?,
+                        operations: read_or_default(&node.directory.join("device.operations"))?,
+                        custody: read_or_default(&node.directory.join("credential.custody"))?,
                         recovery,
                         recoveries,
                         admission,
                         native_rotation,
-                        settings: settings(&node, contact)?,
+                        settings: portable_settings(&node, contact)?,
                     },
                 })
             })
@@ -396,68 +358,24 @@ impl LocalApiServer {
         let worker = reserve_worker()?;
         let dir = match self.active().await {
             Ok(active) => {
-                let identity = Identity::from(&active.client.status().await);
-                // This is the SDK's durable source-pause format. The LocalAPI
-                // may not own the last Arc of a pre-opened client, so reserve
-                // the source and explicitly retire its runtime before using
-                // the SDK's paused-export entry point.
-                let migration = active.client.migration.transition.lock().await;
-                if active.client.migration_progress().is_some_and(|p| {
-                    if p.switched {
-                        matches!(
-                            p.source_exit,
-                            crate::native_client::SourceExit::NotStarted
-                                | crate::native_client::SourceExit::PendingDelivery { .. }
-                        )
-                    } else {
-                        !p.preparation_ended()
-                    }
-                }) {
-                    return Err(error(
-                        Code::Conflict,
-                        "network migration still requires the source",
-                    ));
-                }
-                let runtime = active.client.runtime();
-                runtime
-                    .require_ready()
-                    .map_err(failed("source is not ready for replacement"))?;
-                let dir = {
-                    let node = runtime.node.lock().await;
-                    node.store.ensure_admissions_open().await.map_err(|_| {
-                        error(Code::Conflict, "admissions are not ready for replacement")
-                    })?;
-                    let (_, contact) = runtime.resources.invitation_contact().map_err(|_| {
-                        error(Code::Internal, "could not snapshot the source contact")
-                    })?;
-                    let pause = ReplacementPause {
-                        package: ReplacementPackage::new(node.status().node_id, node.anchor),
-                        settings: settings(&node, contact)
-                            .map_err(failed("could not snapshot the source configuration"))?,
+                let pause = active.client.pause_for_replacement().await.map_err(|err| {
+                    let code = match err {
+                        PauseRejected::Migration
+                        | PauseRejected::Admissions(_)
+                        | PauseRejected::Absent(_) => Code::Conflict,
+                        PauseRejected::NotReady(_) | PauseRejected::Snapshot(_) => Code::Internal,
                     };
-                    let encoded = serde_json::to_vec(&pause)
-                        .map_err(|_| error(Code::Internal, "could not encode replacement state"))?;
-                    let marker = node.directory.join("replacement.source");
-                    tokio::task::spawn_blocking(move || {
-                        crate::native_files::write_private_new_atomic(&marker, &encoded)
-                    })
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .ok_or_else(|| {
-                        error(
-                            Code::Conflict,
-                            "could not persist the replacement source pause",
-                        )
-                    })?;
-                    node.directory.clone()
-                };
+                    error(code, err.to_string())
+                })?;
                 self.take_running().await?;
-                drop(migration);
+                let identity = Identity::from(&active.client.status().await);
+                // Release the migration lock before joining its worker. A host
+                // can retain an Arc, so stop the runtime even on uncertain I/O.
+                let source = pause.into_source();
                 let retired = retire(&active.client).await;
                 self.state.write().await.node = Node::Down(Some(identity));
                 retired.map_err(failed("could not completely stop the replacement source"))?;
-                dir
+                source.map_err(|err| error(Code::Internal, err.to_string()))?
             }
             Err(_) if !matches!(self.state.read().await.node, Node::Down(_)) => {
                 return Err(error(Code::NotRunning, "there is no replacement source"));

@@ -108,7 +108,90 @@ async function trySecondTab(page) {
   });
 }
 
+// Independent stores keep the unredeemed, redeemed and ended invitations
+// live across the same deadline. Only the installed WASM service tick runs.
+async function guestLifecycle(browser, configuration) {
+  const contexts = [];
+  async function openNodePage() {
+    const context = await browser.newContext();
+    contexts.push(context);
+    const page = await context.newPage();
+    await load({ page });
+    return page;
+  }
+  try {
+    const issuer = await openNodePage();
+    const cases = ['pending', 'active', 'ended'];
+    const guests = await Promise.all(cases.map(openNodePage));
+    const config = JSON.stringify(configuration);
+    const invitations = await issuer.evaluate(async ([config, count]) => {
+      const node = window.node = await window.api.BrowserNetwork.create(config);
+      await node.export_paper_recovery_card(true);
+      await node.acknowledge_recovery_saved();
+      const rule = { members: false, guests: true, allowed: [], denied: [] };
+      await node.set_service_rule(node.id(), 'tcp_forward', undefined, JSON.stringify(rule));
+      const provider = JSON.stringify({ id: node.id(), addrs: [] });
+      const expires = BigInt(Math.floor(Date.now() / 1000) + 15);
+      const tickets = [];
+      for (let i = 0; i < count; i++)
+        tickets.push(await node.issue_service_guest(provider, 'tcp_forward', expires));
+      return tickets;
+    }, [config, cases.length]);
+    await Promise.all(guests.map((page, i) => page.evaluate(async ([config, ticket, scenario]) => {
+      const { BrowserNetwork } = window.api;
+      const node = await BrowserNetwork.join_guest(config, ticket);
+      const pending = scenario === 'pending';
+      const end = scenario === 'ended';
+      if (!pending) await node.redeem_guest();
+      const { scope } = JSON.parse(node.guest_status());
+      const deadline = scope.expires * 1000;
+      const before = JSON.parse(node.state_snapshot());
+      if (document.hidden || scope.service !== 'tcp_forward' ||
+          before.status.stage !== (pending ? 'GuestPending' : 'GuestActive'))
+        throw new Error(scenario + ': invalid foreground guest projection');
+
+      const next = node.observe_state(before.cursor);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(scenario + ': expired before subscription');
+      const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+      const twoTicks = 2000;
+      const transition = end ? Promise.all([next, node.end_guest()]).then(([wire]) => wire) : next;
+      const wire = await Promise.race([
+        transition,
+        delay(remaining + (end ? 0 : twoTicks)),
+      ]);
+      const terminal = end ? 'GuestEnded' : 'GuestExpired';
+      const observedAt = Date.now();
+      const timely = end ? observedAt < deadline : observedAt >= deadline && observedAt <= deadline + twoTicks;
+      if (!wire || document.hidden || !timely)
+        throw new Error(scenario + ': missed guest observation deadline');
+      const after = JSON.parse(wire);
+      if (after.status.stage !== terminal || BigInt(after.cursor) !== BigInt.asUintN(64, BigInt(before.cursor) + 1n))
+        throw new Error(scenario + ': expected one terminal cursor change');
+
+      const quiet = node.observe_state(after.cursor).then(() => 'changed', String);
+      const until = Math.max(Date.now(), deadline) + twoTicks;
+      if (await Promise.race([quiet, delay(until - Date.now())]) !== undefined)
+        throw new Error(scenario + ': unchanged tick woke the observer');
+      await node.close();
+      if (await Promise.race([quiet, delay(twoTicks)]) !== 'browser node disconnected')
+        throw new Error(scenario + ': close did not cancel the pending observer');
+      node.free();
+      const reopened = await BrowserNetwork.start(config);
+      const fresh = JSON.parse(reopened.state_snapshot());
+      if (fresh.status.id !== before.status.id || fresh.status.stage !== terminal || fresh.cursor === after.cursor)
+        throw new Error(scenario + ': reopened guest lost its terminal phase or reused its cursor');
+      await reopened.close();
+      reopened.free();
+    }, [config, invitations[i], cases[i]])));
+    await closeOwner(issuer);
+  } finally {
+    await Promise.all(contexts.map(context => context.close()));
+  }
+}
+
 async function pageLifecycle({context, page}, configuration) {
+  await guestLifecycle(context.browser(), configuration);
   const other = await context.newPage();
   try {
     await loadFileHost(other);

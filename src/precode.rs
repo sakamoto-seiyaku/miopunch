@@ -64,6 +64,18 @@ impl NativeNetwork {
         expires_unix_seconds: u64,
         max_uses: Option<u64>,
     ) -> Result<Precode, ManualAdmissionError> {
+        self.issue_precode_with(expires_unix_seconds, max_uses, Ok)
+            .await
+    }
+
+    /// Prepare the caller's deliverable from the exact token we will insert.
+    /// A rejected contact or encoding must leave no redemption authority.
+    pub(crate) async fn issue_precode_with<T, E: From<ManualAdmissionError>>(
+        &mut self,
+        expires_unix_seconds: u64,
+        max_uses: Option<u64>,
+        prepare: impl FnOnce(Precode) -> Result<T, E>,
+    ) -> Result<T, E> {
         self.recover_admission_state().await?;
         let invitation = self.manual_invitation()?;
         let expires: i64 = expires_unix_seconds
@@ -74,7 +86,7 @@ impl NativeNetwork {
             .transpose()
             .map_err(|_| ManualAdmissionError::Rejected)?;
         if expires <= now()? || max_uses == Some(0) {
-            return Err(ManualAdmissionError::Rejected);
+            return Err(ManualAdmissionError::Rejected.into());
         }
         let origin = self
             .store
@@ -84,6 +96,7 @@ impl NativeNetwork {
             invitation,
             token: rand::random(),
         };
+        let result = prepare(code)?;
         sqlx::query("INSERT INTO precodes(token, origin, expires, max_uses) VALUES(?,?,?,?)")
             .bind(code.token.as_slice())
             .bind(origin.as_bytes().as_slice())
@@ -91,8 +104,9 @@ impl NativeNetwork {
             .bind(max_uses)
             .execute(&self.store.pool)
             .await
-            .map_err(StoreError::from)?;
-        Ok(code)
+            .map_err(StoreError::from)
+            .map_err(ManualAdmissionError::from)?;
+        Ok(result)
     }
 
     fn own_precode(&self, code: &Precode) -> Result<(), ManualAdmissionError> {
@@ -279,7 +293,9 @@ impl NativeNetwork {
             return Err(ManualAdmissionError::Rejected);
         }
         let deadline = crate::manual_admission::admission_deadline(connection);
-        let result = self.request_admission_inner(connection, Some(code.token), deadline).await;
+        let result = self
+            .request_admission_inner(connection, Some(code.token), deadline)
+            .await;
         if result.is_err() {
             connection.close(0u32.into(), b"precode admission ended");
         }

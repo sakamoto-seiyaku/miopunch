@@ -179,7 +179,7 @@ try {
   const active = await requests(restored);
   assert.equal(active.length, capacity);
   assert(active.every(row => !row.rejected && !row.approved));
-  await assert.rejects(call(restored, 'issue_precode', expire(), 1n), /no admission slot/);
+  await assert.rejects(call(restored, 'precode_invitation', expire(), 1n), /no admission slot/);
   // Observe the provider's reason as well as the applicant-side failure:
   // a connectivity failure must not pass the full-budget assertion.
   await restored.evaluate(() => {
@@ -187,11 +187,30 @@ try {
   });
   await assert.rejects(call(pressure, 'request_join', false));
   assert.match(await restored.evaluate(() => window.result), /no admission slot/);
+  await call(restored, 'close');
+  await start(restored, 'start');
   assert.deepEqual(await requests(restored), active);
+  assert.equal(await call(restored, 'precode_usage', seeded(0)), 0n);
+  await call(restored, 'revoke_precode', seeded(0));
+  const link = await call(restored, 'precode_invitation', expire(), 1n);
+  const prefix = 'miocube://invite/';
+  assert(link.startsWith(prefix));
+  const { precode } = JSON.parse(Buffer.from(link.slice(prefix.length), 'base64url').toString());
+  await assert.rejects(call(restored, 'precode_usage', seeded(0)));
+  assert.equal(await call(restored, 'precode_usage', precode), 0n);
+
+  // Delivery slots are independent of code slots.
   await call(restored, 'reject_admission', active[0].applicant, active[0].request);
   assert.equal(await call(pressure, 'request_join', false), 'AwaitingApproval');
-  assert.equal((await requests(restored))[0].request, active[1].request);
-  for (const page of [restored, member, pressure]) await call(page, 'close');
+  const deliveries = await requests(restored);
+  assert.equal(deliveries[0].request, active[1].request);
+  const last = deliveries.at(-1);
+  await call(restored, 'reject_admission', last.applicant, last.request);
+  const recipient = await profile();
+  await start(recipient, 'join', link);
+  assert.equal(await call(recipient, 'request_join', false), 'Complete');
+  assert.equal(await call(restored, 'precode_usage', precode), 1n);
+  for (const page of [restored, member, pressure, recipient]) await call(page, 'close');
   console.log('MioCube: terminal eviction, restored DONE and active capacity verified');
 } finally {
   await browser.close();

@@ -42,13 +42,14 @@ use crate::{
         agent_bridge::{AgentBridgeHub, ServiceSasDispatcher, run_stream_suspension_coordinator},
         config::ServiceConfig,
         ipc::{
-            AuthenticatedCompanion, CliPrivilegeTier, ValidatedPipeClient, classify_cli_privilege,
+            AuthenticatedCompanion, CliPrivilegeTier, IpcError, ValidatedPipeClient,
+            classify_cli_privilege,
         },
         leases::LeaseRegistry,
         user_bridge::{
-            ProxiedViewerAudio, ProxiedViewerInput, ProxiedViewerSession, ProxiedViewerVideo,
-            RouteSampler, UserBridgeHub, UserControlBackend, UserControlClient, UserViewerClient,
-            UserViewerOpenFailure, UserViewerSessionOpener,
+            ControlAckError, ProxiedViewerAudio, ProxiedViewerInput, ProxiedViewerSession,
+            ProxiedViewerVideo, RouteSampler, UserBridgeHub, UserControlBackend, UserControlClient,
+            UserViewerClient, UserViewerOpenFailure, UserViewerSessionOpener,
         },
         user_protocol::{
             DesktopStreamHostStatusDto, LinkThroughputStopReasonDto, MemberLinksDto, MemberPingDto,
@@ -607,21 +608,6 @@ async fn conn1_privilege_tiers_reject_before_dispatch() {
             );
         }
 
-        let before = backend.force_release_count.load(Ordering::Acquire);
-        let response = client.call(ForceReleaseDesktopInput).await.unwrap();
-        if tier == ReadOnlyUser {
-            assert!(
-                matches!(response, UserControlResponse::CodedError { code, .. } if code == "permission_denied")
-            );
-            assert_eq!(backend.force_release_count.load(Ordering::Acquire), before);
-        } else {
-            assert!(matches!(response, UserControlResponse::Ok));
-            assert_eq!(
-                backend.force_release_count.load(Ordering::Acquire),
-                before + 1
-            );
-        }
-
         client.disconnect();
         cancel.cancel();
         task.await.unwrap();
@@ -690,6 +676,11 @@ async fn conn1_reloads_the_operator_policy_on_an_existing_connection() {
     std::fs::remove_file(settings).unwrap();
     assert_ui_tier(&client, LocalApiAccessTier::ReadOnly).await;
     assert!(matches!(
+        client.force_release_desktop_input().await,
+        Err(ControlAckError::Rejected { code, .. }) if code == "permission_denied"
+    ));
+    assert_eq!(backend.force_release_count.load(Ordering::Acquire), 0);
+    assert!(matches!(
         client
             .call(UserControlRequest::SuspendDesktopAppsForTrayExit)
             .await
@@ -712,6 +703,8 @@ async fn conn1_reloads_the_operator_policy_on_an_existing_connection() {
     assert_eq!(backend.request_count.load(Ordering::Acquire), 3);
     std::fs::write(path, serde_json::to_vec(SID).unwrap()).unwrap();
     assert_ui_tier(&client, LocalApiAccessTier::Operator).await;
+    client.force_release_desktop_input().await.unwrap();
+    assert_eq!(backend.force_release_count.load(Ordering::Acquire), 1);
     assert!(matches!(
         client.call(UserControlRequest::PauseNetwork).await.unwrap(),
         UserControlResponse::Ok
@@ -2506,7 +2499,7 @@ async fn viewer_track_controls_survive_inbox_pressure_and_close_waits_for_receip
 }
 
 #[tokio::test]
-async fn control_client_cancelled_call_cleans_up_pending_and_urgent_force_release_works() {
+async fn conn1_cancelled_calls_restore_capacity_while_the_host_is_still_busy() {
     struct BlockingControlBackend {
         started: Arc<tokio::sync::Notify>,
         release_gate: Arc<tokio::sync::Notify>,
@@ -2578,33 +2571,137 @@ async fn control_client_cancelled_call_cleans_up_pending_and_urgent_force_releas
         .await
         .expect("connect Conn #1");
 
-    // 1. Start a blocking RPC, then cancel/timeout the caller future; pending map must clean up immediately!
-    let cancelled_call = tokio::time::timeout(
-        Duration::from_millis(80),
-        client.call(UserControlRequest::PingMember {
-            peer: "peer-block".to_owned(),
-        }),
-    )
-    .await;
-    assert!(cancelled_call.is_err(), "blocking RPC should time out");
-    assert_eq!(
-        client.pending_count(),
-        0,
-        "dropped/timed-out RPC future must remove its pending map entry via RAII guard"
-    );
-
-    // 2. While the blocking RPC is still running on the server, urgent ForceReleaseDesktopInput
-    //    must bypass and complete immediately!
-    tokio::time::timeout(Duration::from_secs(2), client.force_release_desktop_input())
-        .await
-        .expect("urgent force release timeout")
-        .expect("urgent force release ok");
+    // Drop each normal call only after dispatch. None of the host tasks can
+    // finish, but the client must admit another ordinary call after a full batch.
+    for _ in 0..super::user_protocol::MAX_PENDING_USER_RPCS {
+        tokio::select! {
+            result = client.call(UserControlRequest::PingMember {
+                peer: "peer-block".to_owned(),
+            }) => panic!("blocked request finished early: {result:?}"),
+            _ = started.notified() => {}
+        }
+    }
+    client.force_release_desktop_input().await.unwrap();
     assert_eq!(backend.force_release_count.load(Ordering::Acquire), 1);
+    assert!(matches!(
+        client
+            .call(UserControlRequest::GetDiagnosticsSnapshot)
+            .await
+            .unwrap(),
+        UserControlResponse::DiagnosticsSnapshot { .. }
+    ));
 
     release_gate.notify_waiters();
     client.disconnect();
     cancel.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn conn1_urgent_deadline_includes_queue_admission_and_late_ok_is_ignored() {
+    use super::{
+        ipc::{
+            ControlMessage, FrameReader, IPC_VERSION, PipeRole, WRITE_TIMEOUT,
+            write_control_with_timeout, write_json_frame_with_timeout,
+        },
+        user_protocol::UserControlEnvelope,
+    };
+
+    // Smaller than one envelope: once the peer stops reading, one request
+    // occupies the writer and the next 16 fill the urgent FIFO.
+    let (io, mut wire) = tokio::io::duplex(16);
+    let mut reader = FrameReader::new();
+    let (client, ()) = tokio::join!(UserControlClient::connect_stream(io, 7302, 1), async {
+        assert!(matches!(
+            reader.read_control(&mut wire).await.unwrap(),
+            ControlMessage::Hello {
+                role: PipeRole::UserCompanion,
+                ..
+            }
+        ));
+        write_control_with_timeout(
+            &mut wire,
+            &ControlMessage::Welcome {
+                service_name: "MioCubeUrgentTest".into(),
+                service_pid: std::process::id(),
+                active_console_session: Some(1),
+                protocol_version: IPC_VERSION,
+            },
+            WRITE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    });
+    let client = client.unwrap();
+    let first = client.force_release_desktop_input();
+    tokio::pin!(first);
+    let old = tokio::select! {
+        result = &mut first => panic!("missing reply: {result:?}"),
+        frame = reader.read_raw_frame(&mut wire) => {
+            serde_json::from_slice::<UserControlEnvelope>(&frame.unwrap().1).unwrap()
+        }
+    };
+    assert!(matches!(
+        old.request,
+        UserControlRequest::ForceReleaseDesktopInput
+    ));
+    for _ in 0..16 {
+        assert!(client.try_force_release_desktop_input());
+    }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !client.try_force_release_desktop_input() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("writer must take one envelope");
+    assert!(!client.try_force_release_desktop_input());
+
+    let started = tokio::time::Instant::now();
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(2500),
+        client.force_release_desktop_input(),
+    )
+    .await
+    .expect("the urgent deadline must expire before the pipe write timeout");
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    for result in [blocked, first.await] {
+        assert!(matches!(
+            result,
+            Err(ControlAckError::Ipc(IpcError::Timeout(_)))
+        ));
+    }
+
+    for _ in 0..17 {
+        reader.read_raw_frame(&mut wire).await.unwrap();
+    }
+    let (fresh, ()) = tokio::join!(client.force_release_desktop_input(), async {
+        let frame = reader.read_raw_frame(&mut wire).await.unwrap();
+        let next: UserControlEnvelope = serde_json::from_slice(&frame.1).unwrap();
+        assert_ne!(next.request_id, old.request_id);
+        for (request_id, result) in [
+            (old.request_id, UserControlResponse::Ok),
+            (
+                next.request_id,
+                UserControlResponse::Error {
+                    message: "release refused".into(),
+                },
+            ),
+        ] {
+            write_json_frame_with_timeout(
+                &mut wire,
+                &UserControlServerMessage::Response { request_id, result },
+                WRITE_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        }
+    });
+    assert!(matches!(
+        fresh,
+        Err(ControlAckError::Failed(message)) if message == "release refused"
+    ));
+    client.disconnect();
 }
 
 #[tokio::test]

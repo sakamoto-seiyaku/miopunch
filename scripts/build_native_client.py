@@ -6,103 +6,24 @@ the caller before the batch. Every listed input must still match before Cargo.
 Windows cross-builds use the host mingw-w64 + lld toolchain directly.
 """
 import argparse
-import hashlib
 import json
-import os
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
-import tarfile
 import tempfile
-import time
-import tomllib
 import zipfile
 
-from cargo_cache import ROOT, build_environment, cache_lease, cargo_command, disk_state
-from pin_artifact import pin_artifact
-
-RUSTC_VERSION = "rustc 1.98.1 "
+from cargo_cache import ROOT, build_environment
+import frozen_build
+from pin_artifact import pin_artifact, sha256
 
 
 def input_paths():
-    """Conservatively freeze all local source/assets, not just selected .rs files.
-
-    This also catches newly added modules, include_bytes assets and vendored
-    build inputs before Cargo can observe a different graph. Cargo's offline
-    locked registry graph remains governed by Cargo.lock checksums.
-    """
-    names = {"Cargo.toml", "Cargo.lock", ".cargo/config.toml",
-             "scripts/build_native_client.py", "scripts/cargo_cache.py", "scripts/pin_artifact.py"}
-    # Cargo reads workspace member manifests even when only the native package
-    # is selected. Browser source is not part of this native compilation.
-    manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
-    for member in manifest.get("workspace", {}).get("members", []):
-        for directory in ROOT.glob(member):
-            path = directory / "Cargo.toml"
-            if not path.is_file():
-                raise RuntimeError(f"workspace manifest missing: {path}")
-            names.add(path.relative_to(ROOT).as_posix())
-    for directory in [
-        ROOT / "src", ROOT / "crates", ROOT / "vendor",
-        ROOT / "platform/windows-media/src", ROOT / "platform/windows-media/examples",
-    ]:
-        for path in directory.rglob("*"):
-            relative = path.relative_to(ROOT)
-            if path.is_file() and not {".git", "target", "__pycache__"}.intersection(relative.parts):
-                names.add(relative.as_posix())
-    for name in ["build.rs", "rust-toolchain", "rust-toolchain.toml"]:
-        if (ROOT / name).exists():
-            names.add(name)
-    return names
+    return frozen_build.input_paths(ROOT)
 
 
 def validate_inputs(expected):
-    required = input_paths()
-    missing = sorted(required - expected.keys())
-    if missing:
-        raise RuntimeError("frozen graph omits local source/build inputs: " + ", ".join(missing))
-    for name, digest in expected.items():
-        path = (ROOT / name).resolve()
-        if not path.is_relative_to(ROOT) or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            raise RuntimeError(f"source precondition failed: {name}")
-
-
-def capture_depfiles(artifacts, output, expected, top):
-    """Retain selected compiler dependency evidence without copying the cache."""
-    paths = set()
-    for artifact in artifacts:
-        for filename in artifact["filenames"]:
-            path = Path(filename)
-            candidate = path.with_name(path.stem.removeprefix("lib") + ".d")
-            if candidate.is_file():
-                paths.add(candidate)
-    if top.is_file():
-        paths.add(top)
-    if not paths:
-        raise RuntimeError("graph emitted no selected dependency information")
-    selected, depfiles = {}, {}
-    for path in sorted(paths):
-        relative = path.relative_to(ROOT / "target")
-        destination = output / "depfiles" / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        content = path.read_bytes()
-        destination.write_bytes(content)
-        depfiles[str(relative)] = hashlib.sha256(content).hexdigest()
-        for line in content.decode().replace("\\\n", "").splitlines():
-            if ": " not in line:
-                continue
-            for name in shlex.split(line.split(": ", 1)[1]):
-                source = Path(name)
-                if not source.is_absolute():
-                    source = ROOT / source
-                source = source.resolve()
-                if source.is_relative_to(ROOT) and not source.is_relative_to(ROOT / "target"):
-                    name = source.relative_to(ROOT).as_posix()
-                    if name not in expected or hashlib.sha256(source.read_bytes()).hexdigest() != expected[name]:
-                        raise RuntimeError("selected compiler input was not frozen: " + name)
-                    selected[name] = expected[name]
-    return {"depfiles": depfiles, "selectedRepositoryInputs": selected}
+    frozen_build.validate_inputs(ROOT, expected, input_paths())
 
 
 def require_mingw_toolchain():
@@ -137,87 +58,67 @@ def main():
     expected = json.loads(args.inputs.read_text())
     validate_inputs(expected)
     toolchain = subprocess.check_output(["rtk", "proxy", "rustc", "-Vv"], text=True)
-    if not toolchain.startswith(RUSTC_VERSION):
+    if not toolchain.startswith(frozen_build.RUSTC_VERSION):
         raise RuntimeError("native client graph requires the declared rustc 1.98.1 toolchain")
     if args.validate_only:
         print(json.dumps({"validatedInputs": len(expected), "toolchain": toolchain, "cargoInvoked": False}))
         return
-    args.output.mkdir(parents=True, exist_ok=False)
-    (args.output / "inputs.json").write_text(json.dumps(expected, indent=2) + "\n")
-    with tarfile.open(args.output / "source.tar.gz", "w:gz") as archive:
-        for path_name in sorted(expected):
-            archive.add(ROOT / path_name, arcname=path_name)
     target = ROOT / "target"
-    environment = build_environment(target)
     report = {"platform": args.platform, "binary": name, "profile": "dev", "features": [],
-              "toolchain": toolchain,
-              "exit": None}
-    try:
-        with cache_lease(target) as before:
-            validate_inputs(expected)
-            report["diskBefore"] = before
-            arguments = ["build", "--locked", "--offline", *selection, "--jobs", "2"]
-            binary = target / "debug" / artifact
-            if args.platform == "windows":
-                require_mingw_toolchain()
-                environment.update(
-                    CC_x86_64_pc_windows_gnu="x86_64-w64-mingw32-gcc",
-                    AR_x86_64_pc_windows_gnu="x86_64-w64-mingw32-ar",
-                    RC_x86_64_pc_windows_gnu="x86_64-w64-mingw32-windres",
-                )
-                arguments += ["--target", "x86_64-pc-windows-gnu"]
-                binary = target / "x86_64-pc-windows-gnu/debug" / artifact.with_suffix(".exe")
-                report["compilerToolchain"] = "host-mingw-w64"
-            command = cargo_command(arguments, target)
-            report["command"] = command
-            started = time.monotonic()
-            with (args.output / "cargo.jsonl").open("w") as out, (args.output / "cargo.stderr.log").open("w") as err:
-                result = subprocess.run(command, cwd=ROOT, env=environment, stdout=out, stderr=err)
-            report.update(exit=result.returncode, seconds=time.monotonic() - started)
-            artifacts = [json.loads(line) for line in (args.output / "cargo.jsonl").read_text().splitlines()]
-            artifacts = [entry for entry in artifacts if entry.get("reason") == "compiler-artifact"]
-            report.update(freshArtifacts=sum(entry["fresh"] for entry in artifacts),
-                          rebuiltArtifacts=sum(not entry["fresh"] for entry in artifacts))
-            if result.returncode:
-                raise RuntimeError("Cargo failed; inspect raw logs before retrying")
-            validate_inputs(expected)
-            dependencies = capture_depfiles(artifacts, args.output, expected, binary.with_suffix(".d"))
-            (args.output / "selected-dependency-inputs.json").write_text(json.dumps(dependencies, indent=2) + "\n")
-            report.update(selectedRepositoryInputCount=len(dependencies["selectedRepositoryInputs"]),
-                          selectedDepfileCount=len(dependencies["depfiles"]))
-            pins = ROOT / ".artifacts" / "runs" / args.output.name
-            if args.platform == "windows" and name == "miocube-windows-stream":
-                # The experiment ships one exact deployment executable. Keep
-                # compiler DWARF in Cargo's cache, not the shared pin store.
-                with tempfile.TemporaryDirectory(dir=args.output) as directory:
-                    deployment = Path(directory) / binary.name
-                    archive = deployment.with_suffix(".zip")
-                    strip = ["rtk", "proxy", "llvm-strip", "--strip-all",
-                             "-o", str(deployment), str(binary)]
-                    subprocess.run(strip, check=True)
-                    entry = zipfile.ZipInfo(binary.name)
-                    entry.compress_type = zipfile.ZIP_DEFLATED
-                    with zipfile.ZipFile(archive, "w") as bundle, deployment.open("rb") as source:
-                        with bundle.open(entry, "w") as compressed:
-                            shutil.copyfileobj(source, compressed)
-                    report["deploymentCommand"] = strip
-                    report["deploymentExecutableSha256"] = hashlib.sha256(deployment.read_bytes()).hexdigest()
-                    report["pin"] = pin_artifact(archive, pins / archive.name)
-                    report["sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
-            else:
-                report["pin"] = pin_artifact(binary, pins / binary.name)
-                report["sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
-            if args.pin_library:
-                library = next(Path(name) for entry in artifacts if entry["target"]["name"] == "miocube_native"
-                               for name in entry["filenames"] if name.endswith(".rlib"))
-                library_pin = args.output.resolve() / "sdk" / "libmiocube_native.rlib"
-                report["sdkLibrary"] = {"pin": pin_artifact(library, library_pin),
-                                        "sha256": hashlib.sha256(library.read_bytes()).hexdigest()}
-            report["diskAfter"] = disk_state(target)
-    finally:
-        (args.output / "build.json").write_text(json.dumps(report, indent=2, default=str) + "\n")
-    print(json.dumps(report, indent=2, default=str))
+              "toolchain": toolchain}
+    with frozen_build.frozen_receipt(ROOT, args.output, expected, report):
+        validate_inputs(expected)
+        environment = build_environment(target)
+        arguments = ["build", "--locked", "--offline", *selection, "--jobs", "2"]
+        binary = target / "debug" / artifact
+        if args.platform == "windows":
+            require_mingw_toolchain()
+            environment.update(
+                CC_x86_64_pc_windows_gnu="x86_64-w64-mingw32-gcc",
+                AR_x86_64_pc_windows_gnu="x86_64-w64-mingw32-ar",
+                RC_x86_64_pc_windows_gnu="x86_64-w64-mingw32-windres",
+            )
+            arguments += ["--target", "x86_64-pc-windows-gnu"]
+            binary = target / "x86_64-pc-windows-gnu/debug" / artifact.with_suffix(".exe")
+            report["compilerToolchain"] = "host-mingw-w64"
+        artifacts = frozen_build.run_cargo(ROOT, args.output, arguments, environment, report)
+        validate_inputs(expected)
+        frozen_build.capture_depfiles(ROOT, artifacts, args.output, expected, binary.with_suffix(".d"), report)
+        pins = ROOT / ".artifacts" / "runs" / args.output.name
+        if args.platform == "windows" and name == "miocube-windows-stream":
+            # The experiment ships one exact deployment executable. Keep
+            # compiler DWARF in Cargo's cache, not the shared pin store.
+            with tempfile.TemporaryDirectory(dir=args.output) as directory:
+                deployment = Path(directory) / binary.name
+                archive = deployment.with_suffix(".zip")
+                strip = ["rtk", "proxy", "llvm-strip", "--strip-all",
+                         "-o", str(deployment), str(binary)]
+                subprocess.run(strip, check=True)
+                entry = zipfile.ZipInfo(binary.name)
+                entry.compress_type = zipfile.ZIP_DEFLATED
+                with zipfile.ZipFile(archive, "w") as bundle, deployment.open("rb") as source:
+                    with bundle.open(entry, "w") as compressed:
+                        shutil.copyfileobj(source, compressed)
+                report["deploymentCommand"] = strip
+                report["deploymentExecutableSha256"] = sha256(deployment)
+                report["sha256"] = sha256(archive)
+                report["pin"] = pin_artifact(archive, pins / archive.name)
+        else:
+            report["sha256"] = sha256(binary)
+            report["pin"] = pin_artifact(binary, pins / binary.name)
+        if args.pin_library:
+            library = next((Path(path) for entry in artifacts if entry["target"]["name"] == "miocube_native"
+                            for path in entry["filenames"] if path.endswith(".rlib")), None)
+            if library is None:
+                raise RuntimeError("Cargo emitted no miocube_native SDK library")
+            library_pin = args.output.resolve() / "sdk" / "libmiocube_native.rlib"
+            report["sdkLibrary"] = {"sha256": sha256(library),
+                                    "pin": pin_artifact(library, library_pin)}
+        frozen_build.verify_pin(report["pin"], report["sha256"])
+        if args.pin_library:
+            frozen_build.verify_pin(report["sdkLibrary"]["pin"], report["sdkLibrary"]["sha256"])
+    return report["exit"]
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

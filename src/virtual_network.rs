@@ -2801,6 +2801,10 @@ impl NativeVirtualNetwork {
                 .is_some_and(|tun| !tun.cancel.is_cancelled() && tun.driver.is_active())
     }
 
+    pub(crate) fn is_running(&self) -> bool {
+        self.data_plane_running(&self.state.lock().unwrap())
+    }
+
     pub fn status(&self) -> VirtualNetworkStatusDto {
         let mut state = self.state.lock().unwrap();
         let online = self.ready_offers(&state);
@@ -3088,6 +3092,15 @@ impl NativeVirtualNetwork {
         let peers = self.peers.read().unwrap();
         let scheduler = &peers.get(&peer)?.scheduler;
         Some(scheduler.observe_test_send::<VnSendTag>(budget))
+    }
+
+    /// Make the next open possible without clearing the failure or triggering a retry.
+    #[cfg(test)]
+    pub(crate) fn stage_test_tun_for_retry(&self, driver: Arc<tun::InMemoryTun>) {
+        let mut state = self.state.lock().unwrap();
+        assert!(state.running.is_none() && state.last_error.is_some());
+        state.exits.use_memory(driver.interfaces(), false);
+        state.test_tun = Some(driver);
     }
 
     #[cfg(any(test, feature = "miocube-test-hooks"))]

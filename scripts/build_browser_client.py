@@ -10,7 +10,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 
@@ -22,11 +21,11 @@ from cargo_cache import (
     cache_lease,
     cargo_artifacts,
     cargo_command,
-    disk_state,
     ensure_worktree_allowed,
     summarize_failure_tail,
 )
 
+import frozen_build
 from pin_artifact import create_artifact_directory, pin_artifact
 
 WASM_BINDGEN_VERSION = "0.2.129"
@@ -51,28 +50,18 @@ def sha(path):
 
 
 def input_paths():
-    from build_native_client import input_paths as native_inputs
-
-    names = native_inputs() | {"scripts/build_browser_client.py"}
+    names = frozen_build.input_paths(ROOT) | {"scripts/build_browser_client.py"}
     names.update(path.relative_to(ROOT).as_posix()
                  for path in (ROOT / "browser-probe/src").rglob("*") if path.is_file())
     return names
 
 
 def validate(expected, bindgen, bindgen_sha):
-    from build_native_client import RUSTC_VERSION
-
-    omitted = input_paths() - expected.keys()
-    if omitted:
-        raise RuntimeError("frozen browser graph omits inputs: " + ", ".join(sorted(omitted)))
-    for name, digest in expected.items():
-        path = (ROOT / name).resolve()
-        if not path.is_relative_to(ROOT) or sha(path) != digest:
-            raise RuntimeError("source precondition failed: " + name)
+    frozen_build.validate_inputs(ROOT, expected, input_paths())
     if sha(bindgen) != bindgen_sha:
         raise RuntimeError("wasm-bindgen pin changed")
     toolchain = subprocess.check_output(["rtk", "proxy", "rustc", "-Vv"], text=True)
-    if not toolchain.startswith(RUSTC_VERSION):
+    if not toolchain.startswith(frozen_build.RUSTC_VERSION):
         raise RuntimeError("browser graph requires the declared rustc 1.98.1")
     version = subprocess.check_output(["rtk", "proxy", str(bindgen), "--version"], text=True).strip()
     if version != "wasm-bindgen 0.2.129":
@@ -92,67 +81,33 @@ def build_frozen(args):
     if not output.is_relative_to(ROOT / ".artifacts/runs"):
         raise RuntimeError("browser receipts and pins require the persistent shared artifact filesystem")
     target = ROOT / "target"
-    report = {"platform": "wasm32-unknown-unknown", "profile": "dev", "features": ["rtc-probe"],
-              "toolchain": toolchain, "bindgen": version, "bindgenSHA256": args.wasm_bindgen_sha,
-              "exit": 1}
-    with ExitStack() as active:
-        create_artifact_directory(output, active, store=ROOT / ".artifacts")
-        return frozen_build(args, output, target, report, expected, bindgen)
-
-
-def frozen_build(args, output, target, report, expected, bindgen):
-    from build_native_client import capture_depfiles
-
-    try:
-        (output / "inputs.json").write_text(json.dumps(expected, indent=2) + "\n")
-        with tarfile.open(output / "source.tar.gz", "w:gz") as archive:
-            for name in sorted(expected):
-                archive.add(ROOT / name, arcname=name)
-        with cache_lease(target) as before:
-            validate(expected, bindgen, args.wasm_bindgen_sha)
-            report["diskBefore"] = before
-            arguments = ["build", "--locked", "--offline", "-p", "miocube-browser",
-                         "--target", "wasm32-unknown-unknown", "--features", "rtc-probe", "--lib", "--jobs", "2"]
-            command = cargo_command(arguments, target)
-            report["command"] = command
-            started = time.monotonic()
-            with (output / "cargo.jsonl").open("w") as stdout, (output / "cargo.stderr.log").open("w") as stderr:
-                result = subprocess.run(command, cwd=ROOT, env=build_environment(target), stdout=stdout, stderr=stderr)
-            report.update(cargoExit=result.returncode, exit=result.returncode or 1,
-                          seconds=time.monotonic() - started)
-            artifacts = list(cargo_artifacts(output / "cargo.jsonl"))
-            report.update(freshArtifacts=sum(entry["fresh"] for entry in artifacts),
-                          rebuiltArtifacts=sum(not entry["fresh"] for entry in artifacts))
-            if result.returncode:
-                raise RuntimeError("Cargo failed; retained raw logs must be inspected before another build")
-            validate(expected, bindgen, args.wasm_bindgen_sha)
-            dependencies = capture_depfiles(artifacts, output, expected, target / "wasm32-unknown-unknown/debug/miocube_browser.d")
-            (output / "selected-dependency-inputs.json").write_text(json.dumps(dependencies, indent=2) + "\n")
-            report.update(selectedRepositoryInputCount=len(dependencies["selectedRepositoryInputs"]),
-                          selectedDepfileCount=len(dependencies["depfiles"]))
-            wasm = target / "wasm32-unknown-unknown/debug/miocube_browser.wasm"
-            report["compiledPin"] = pin_artifact(wasm, output / "compiled.wasm")
-            generated = output / "generated"
-            binding = ["rtk", "proxy", str(bindgen), "--target", "web", "--out-dir", str(generated), str(output / "compiled.wasm")]
-            with (output / "bindgen.stdout.log").open("w") as stdout, (output / "bindgen.stderr.log").open("w") as stderr:
-                result = subprocess.run(binding, cwd=ROOT, stdout=stdout, stderr=stderr)
-            report.update(bindgenCommand=binding, bindgenExit=result.returncode)
-            if result.returncode:
-                report["exit"] = result.returncode
-                raise RuntimeError("wasm-bindgen failed; inspect retained raw logs")
-            validate(expected, bindgen, args.wasm_bindgen_sha)
-            report.update(package_checksums(generated, FROZEN_STEM))
-            for name in report["artifacts"]:
-                pin_artifact(generated / name, output / "pkg" / name)
-            verify_package(output / "pkg", report, FROZEN_STEM)
-            report["sourceFrozenDuringBuild"] = True
-            report["diskAfter"] = disk_state(target)
-        report["exit"] = 0
-    except (OSError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, ValueError, KeyError) as error:
-        report["reason"] = str(error)
-    finally:
-        (output / "build.json").write_text(json.dumps(report, indent=2, default=str) + "\n")
-    print(json.dumps(report, indent=2, default=str))
+    report = {"platform": WASM_TARGET, "profile": "dev", "features": list(DELIVERY_FEATURES),
+              "toolchain": toolchain, "bindgen": version, "bindgenSHA256": args.wasm_bindgen_sha}
+    with frozen_build.frozen_receipt(ROOT, output, expected, report):
+        validate(expected, bindgen, args.wasm_bindgen_sha)
+        arguments = ["build", "--locked", "--offline", "-p", "miocube-browser",
+                     "--target", WASM_TARGET, "--features", ",".join(DELIVERY_FEATURES), "--lib", "--jobs", "2"]
+        artifacts = frozen_build.run_cargo(ROOT, output, arguments, build_environment(target), report)
+        validate(expected, bindgen, args.wasm_bindgen_sha)
+        wasm = target / WASM_TARGET / "debug" / f"{WASM_STEM}.wasm"
+        frozen_build.capture_depfiles(ROOT, artifacts, output, expected, wasm.with_suffix(".d"), report)
+        report["compiledSHA256"] = sha(wasm)
+        report["compiledPin"] = pin_artifact(wasm, output / "compiled.wasm")
+        generated = output / "generated"
+        binding = ["rtk", "proxy", str(bindgen), "--target", "web", "--out-dir", str(generated), str(output / "compiled.wasm")]
+        with (output / "bindgen.stdout.log").open("w") as stdout, (output / "bindgen.stderr.log").open("w") as stderr:
+            result = subprocess.run(binding, cwd=ROOT, stdout=stdout, stderr=stderr)
+        report.update(bindgenCommand=binding, bindgenExit=result.returncode)
+        if result.returncode:
+            report["exit"] = result.returncode
+            raise RuntimeError("wasm-bindgen failed; inspect retained raw logs")
+        validate(expected, bindgen, args.wasm_bindgen_sha)
+        report.update(package_checksums(generated, FROZEN_STEM))
+        for name in report["artifacts"]:
+            pin_artifact(generated / name, output / "pkg" / name)
+        verify_package(output / "pkg", report, FROZEN_STEM)
+        frozen_build.verify_pin(report["compiledPin"], report["compiledSHA256"])
+        report["sourceFrozenDuringBuild"] = True
     return report["exit"]
 
 
@@ -160,7 +115,8 @@ def workspace_digest(bindgen, version, features=DELIVERY_FEATURES):
     def unreadable(error):
         raise error
 
-    paths = [".cargo/config.toml", "Cargo.toml", "Cargo.lock", "browser-probe/Cargo.toml"]
+    paths = [".cargo/config.toml", "Cargo.toml", "Cargo.lock", "browser-probe/Cargo.toml",
+             *frozen_build.HOST_BUILD_INPUTS]
     for directory in ("crates", "src", "browser-probe/src", "vendor"):
         if directory == "crates" and not (ROOT / directory).exists():
             continue

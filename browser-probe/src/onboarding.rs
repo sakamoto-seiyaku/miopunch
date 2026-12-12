@@ -208,8 +208,9 @@ impl BrowserNetwork {
     }
 
     pub fn invitation(&self) -> Result<String, JsValue> {
-        self.administrator()?;
-        self.full_invitation(None)?.text().map_err(error)
+        let saved = self.gate.service_snapshot()?;
+        saved.administrator()?;
+        self.invitation_text(saved.own_invitation()?, None)
     }
 
     pub async fn precode_invitation(
@@ -217,12 +218,10 @@ impl BrowserNetwork {
         expires_unix_seconds: u64,
         max_uses: Option<u64>,
     ) -> Result<String, JsValue> {
-        let code: [u8; 128] =
-            hex::decode(self.issue_precode(expires_unix_seconds, max_uses).await?)
-                .map_err(error)?
-                .try_into()
-                .map_err(|_| rejected())?;
-        self.full_invitation(Some(code))?.text().map_err(error)
+        self.issue_precode_with(expires_unix_seconds, max_uses, |code| {
+            self.invitation_text(code[..96].try_into().unwrap(), Some(code))
+        })
+        .await
     }
 
     /// Continue the saved full invitation. Authorization-only is useful for a
@@ -484,14 +483,14 @@ impl BrowserNetwork {
             },
         )
     }
-    fn full_invitation(&self, precode: Option<[u8; 128]>) -> Result<ClientInvitation, JsValue> {
+    fn invitation_text(
+        &self,
+        material: [u8; 96],
+        precode: Option<[u8; 128]>,
+    ) -> Result<String, JsValue> {
         let (address, bootstrap) = self.contact();
-        ClientInvitation::new(
-            self.own_invitation()?.try_into().map_err(|_| rejected())?,
-            address,
-            precode,
-            bootstrap,
-        )
-        .map_err(error)
+        ClientInvitation::new(material, address, precode, bootstrap)
+            .and_then(|invitation| invitation.text())
+            .map_err(error)
     }
 }

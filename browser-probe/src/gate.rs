@@ -1,5 +1,7 @@
 //! Installed browser authorization, session qualification and commit publication.
 use super::*;
+use crate::service_policy::LocalGuestStatus;
+use crate::state_observation::{StateChanges, StateCursor};
 use miocube_core::membership_view::{MembershipFacts, MembershipView, ViewScope};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,8 +23,7 @@ struct GateState {
     control_sessions: std::collections::BTreeMap<usize, BrowserControlSession>,
     qualification_revision: Arc<std::sync::atomic::AtomicU64>,
     qualification_updates: Option<n0_watcher::Watchable<u64>>,
-    changes: crate::state_observation::StateChanges,
-    published_guest: Option<GuestPhase>,
+    changes: StateChanges,
     installed_raw: Option<Arc<str>>,
     other_state_bytes: usize,
     version_is_snapshot: bool,
@@ -50,15 +51,10 @@ struct GateState {
     rtc_cleanup_observers: usize,
 }
 
-impl GateState {
-    // Expiry changes the projection without changing the signed snapshot.
-    // A commit that also changes the phase still publishes only one cursor.
-    fn publish_membership(&mut self, revision_changed: bool, guest: Option<GuestPhase>) {
-        if revision_changed || self.published_guest != guest {
-            self.published_guest = guest;
-            self.changes.publish();
-        }
-    }
+pub(super) struct MembershipRead {
+    pub(super) saved: Arc<SavedNode>,
+    pub(super) guest: Option<LocalGuestStatus>,
+    cursor: u64,
 }
 
 #[derive(Clone)]
@@ -132,15 +128,27 @@ impl std::fmt::Debug for BrowserGate {
     }
 }
 impl BrowserGate {
+    pub(super) fn read_membership(&self) -> Result<MembershipRead, JsValue> {
+        let state = self.0.lock().unwrap();
+        let saved = state.saved.clone().ok_or_else(rejected)?;
+        // A read can cross the deadline before the next refresh tick.
+        let guest = saved.local_guest_status()?;
+        state
+            .changes
+            .publish_membership(false, guest.as_ref().map(|status| status.phase));
+        Ok(MembershipRead {
+            saved,
+            guest,
+            cursor: state.changes.cursor(),
+        })
+    }
+
     pub(super) fn state_snapshot(&self, pairing: bool, running: bool) -> Result<String, JsValue> {
-        let (saved, cursor, guest) = {
-            let mut state = self.0.lock().unwrap();
-            let saved = state.saved.clone().ok_or_else(rejected)?;
-            // A read can cross the deadline before the next refresh tick.
-            let guest = saved.guest_phase();
-            state.publish_membership(false, guest);
-            (saved, state.changes.cursor(), guest)
-        };
+        let MembershipRead {
+            saved,
+            guest,
+            cursor,
+        } = self.read_membership()?;
         let auth = saved.management_view()?;
         let members = auth.as_ref().map(|auth| auth.nodes()).unwrap_or_default();
         let local = saved.identity();
@@ -156,7 +164,7 @@ impl BrowserGate {
                 members: &members,
                 pending_admissions,
                 admission_display_names: &saved.device_naming.names,
-                stage: saved.stage_facts(auth.as_deref(), guest),
+                stage: saved.stage_facts(auth.as_deref(), guest.map(|status| status.phase)),
             },
             if saved.host_transition(pairing).is_some() {
                 ViewScope::Members
@@ -433,7 +441,8 @@ impl BrowserGate {
         if changed {
             gate.saved = Some(Arc::new(saved.clone()));
         }
-        gate.publish_membership(changed, saved.guest_phase());
+        gate.changes
+            .publish_membership(changed, saved.guest_phase());
     }
     fn control_permitted(
         saved: &SavedNode,
@@ -1858,7 +1867,7 @@ impl BrowserGate {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    pub(super) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+    pub(super) fn subscribe(&self) -> tokio::sync::watch::Receiver<StateCursor> {
         self.0.lock().unwrap().changes.subscribe()
     }
 
@@ -1871,7 +1880,7 @@ impl BrowserGate {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => false,
-            changed = updates.wait_for(|cursor| *cursor != after) => changed.is_ok(),
+            changed = updates.wait_for(|cursor| cursor.revision != after) => changed.is_ok(),
         }
     }
 
@@ -2242,24 +2251,6 @@ mod tests {
     }
 
     #[test]
-    fn expiry_publishes_once_without_a_saved_revision() {
-        let mut state = GateState::default();
-        let initial = state.changes.cursor();
-        state.publish_membership(true, Some(GuestPhase::Active));
-        let active = state.changes.cursor();
-        assert_eq!(active, initial.wrapping_add(1));
-        state.publish_membership(false, Some(GuestPhase::Active));
-        assert_eq!(state.changes.cursor(), active);
-
-        state.publish_membership(false, Some(GuestPhase::Expired));
-        let expired = state.changes.cursor();
-        assert_eq!(expired, active.wrapping_add(1));
-        state.publish_membership(false, Some(GuestPhase::Expired));
-        state.publish_membership(false, Some(GuestPhase::Expired));
-        assert_eq!(state.changes.cursor(), expired);
-    }
-
-    #[test]
     fn close_cancels_pending_observation_even_if_a_tick_is_ready() {
         let gate = BrowserGate::default();
         let stop = CancellationToken::new();
@@ -2267,10 +2258,7 @@ mod tests {
         let mut wait = std::pin::pin!(gate.wait_for_change(after, &stop));
         assert_eq!(wait.as_mut().now_or_never(), None);
         stop.cancel();
-        gate.0
-            .lock()
-            .unwrap()
-            .publish_membership(false, Some(GuestPhase::Expired));
+        gate.0.lock().unwrap().changes.publish();
         assert_eq!(wait.now_or_never(), Some(false));
     }
 }

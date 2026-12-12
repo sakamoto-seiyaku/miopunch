@@ -56,6 +56,7 @@ use crate::{
     precode::Precode,
     resources::{ContactClass, ResourceEndpoint},
     service_policy::LocalGuestStatus,
+    state_observation::StateCursor,
     virtual_network::{SubnetOfferTarget, VirtualNetworkRuleTarget},
 };
 
@@ -528,7 +529,7 @@ impl NativeClient {
         })
     }
 
-    pub(crate) fn state_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+    pub(crate) fn state_changes(&self) -> tokio::sync::watch::Receiver<StateCursor> {
         self.migration.changes.subscribe()
     }
 
@@ -538,7 +539,7 @@ impl NativeClient {
         tokio::select! {
             biased;
             _ = self.migration.cancel.cancelled() => return Err("client closed".into()),
-            changed = updates.wait_for(|cursor| *cursor != after) => { changed?; }
+            changed = updates.wait_for(|cursor| cursor.revision != after) => { changed?; }
         }
         self.state_snapshot().await
     }
@@ -2215,19 +2216,22 @@ impl NativeClient {
     ) -> Result<ClientInvitation, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
-        let code = client_runtime
+        client_runtime
             .node
             .lock()
             .await
-            .issue_precode(expires, max_uses)
-            .await?;
-        let (address, bootstrap) = client_runtime.resources.invitation_contact()?;
-        Ok(ClientInvitation::new(
-            code.invitation().encode(),
-            address,
-            Some(code.encode()),
-            bootstrap,
-        )?)
+            .issue_precode_with(expires, max_uses, |code| {
+                let (address, bootstrap) = client_runtime.resources.invitation_contact()?;
+                let invitation = ClientInvitation::new(
+                    code.invitation().encode(),
+                    address,
+                    Some(code.encode()),
+                    bootstrap,
+                )?;
+                let _link = zeroize::Zeroizing::new(invitation.text()?);
+                Ok(invitation)
+            })
+            .await
     }
     /// Revoke future redemptions of this node's precode using the issued invitation.
     /// Existing membership and committed admissions remain independent of the code.

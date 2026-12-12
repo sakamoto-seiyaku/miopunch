@@ -259,17 +259,20 @@ async fn retry_migrated_export_over_uds(
 ) {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use miocube_native::{
+        client_host::HostLease,
         local_api::connect_and_call,
         node_backup::{NodeBackup, ReplacementPackage},
+        resources::ResourceConfig,
         unix_local_api::{
             CancellationToken, UnixDaemonConfig, connect_unix_socket, run_unix_daemon,
+            test_fail_directory_sync,
         },
     };
     use miocube_types::host_ipc::{
         LocalApiAccessTier, LocalApiAdminAction as Action, LocalApiAdminResult as ResultDto,
         LocalApiErrorCode, LocalApiRequest as Request, LocalApiResponse as Response, LocalApiStage,
     };
-    use std::fs;
+    use std::{fs, io, net::TcpListener};
 
     async fn assert_down(caller: &mut tokio::net::UnixStream) {
         let Response::Status { snapshot } =
@@ -323,11 +326,66 @@ async fn retry_migrated_export_over_uds(
         Some(miocube_types::NodeId::from_bytes(*id.as_bytes()))
     );
 
-    // The target has no genesis credential. Block the optional recovery-state
-    // read in the offline snapshot, after the durable pause and runtime stop.
     let target = profile.join("migration-target");
-    let blocker = target.join("client.recovery-save");
-    fs::create_dir(&blocker).unwrap();
+    let marker = target.join("replacement.source");
+    let address = ResourceConfig::load(&target.join("resources.json"))
+        .unwrap()
+        .tcp_listen
+        .unwrap();
+    let online = connect_and_call(
+        &mut caller,
+        Request::BackupExport {
+            passphrase: PASSPHRASE.to_owned().into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(online, Response::Backup { bytes_b64 } if !bytes_b64.is_empty()));
+    assert!(!marker.try_exists().unwrap());
+    assert!(matches!(
+        connect_and_call(&mut caller, Request::Status).await.unwrap(),
+        Response::Status { snapshot } if snapshot.stage == LocalApiStage::Running
+    ));
+    assert_eq!(
+        TcpListener::bind(address).unwrap_err().kind(),
+        io::ErrorKind::AddrInUse
+    );
+
+    // Fail the active directory's flush after no-overwrite publication.
+    // An error response carries no archive for the CLI to save.
+    let flush = test_fail_directory_sync(&target);
+    let failure = connect_and_call(&mut caller, export()).await.unwrap();
+    assert!(
+        matches!(
+            failure,
+            Response::Error { code: LocalApiErrorCode::Internal, ref message }
+                if message.contains("durability could not be confirmed")
+        ),
+        "{failure:?}"
+    );
+    let pause = fs::read(&marker).unwrap();
+    let state: serde_json::Value = serde_json::from_slice(&pause).unwrap();
+    let package: ReplacementPackage = serde_json::from_value(state["package"].clone()).unwrap();
+    assert_eq!(package.identity, id);
+    assert_eq!(package.network, destination);
+    assert!(!profile.join("replacement.source").exists());
+    assert_down(&mut caller).await;
+    assert!(HostLease::acquire(profile).is_err());
+    // The runtime really released its listener. Reserve it through restart
+    // and retry: a second active endpoint could not bind this address.
+    let _listener = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match TcpListener::bind(address) {
+                Ok(listener) => break listener,
+                Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("could not reserve the retired listener: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("replacement did not retire the running endpoint");
     let failure = connect_and_call(&mut caller, export()).await.unwrap();
     assert!(
         matches!(
@@ -337,21 +395,16 @@ async fn retry_migrated_export_over_uds(
         ),
         "{failure:?}"
     );
-    let marker = target.join("replacement.source");
-    let pause = fs::read(&marker).unwrap();
-    let state: serde_json::Value = serde_json::from_slice(&pause).unwrap();
-    let package: ReplacementPackage = serde_json::from_value(state["package"].clone()).unwrap();
-    assert_eq!(package.identity, id);
-    assert_eq!(package.network, destination);
-    assert!(!profile.join("replacement.source").exists());
+    assert_eq!(fs::read(&marker).unwrap(), pause);
     assert_down(&mut caller).await;
     drop(caller);
     shutdown.cancel();
     daemon.await.unwrap().unwrap();
-    fs::remove_dir(blocker).unwrap();
 
     let (shutdown, daemon, mut caller) = start().await;
     assert_down(&mut caller).await;
+    assert!(HostLease::acquire(profile).is_err());
+    drop(flush);
     assert!(matches!(
         connect_and_call(&mut caller, Request::Up).await.unwrap(),
         Response::Error {
@@ -370,6 +423,7 @@ async fn retry_migrated_export_over_uds(
     let bytes = STANDARD.decode(bytes_b64.as_bytes()).unwrap();
     let backup =
         NodeBackup::import_encrypted(std::str::from_utf8(&bytes).unwrap(), PASSPHRASE).unwrap();
+    assert_eq!(backup.package.id, package.id);
     assert_eq!(backup.package, package);
     assert_eq!(backup.node.identity(), id);
     assert_eq!(backup.node.network, destination);

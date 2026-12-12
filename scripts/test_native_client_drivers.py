@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Regression checks for the build preflight and independent owned cleanup."""
 import contextlib
-import hashlib
 import io
 import json
 from pathlib import Path
@@ -11,8 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_native_client as build
 from check_native_client import Runner
+from test_browser_delivery import copy_build_scripts, copy_shared_inputs, digest, frozen_cli
 
 
 class BuildPreflight(unittest.TestCase):
@@ -20,9 +21,12 @@ class BuildPreflight(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="m112-preflight-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name) / "repo"
+        copy_shared_inputs(self.root)
+        copy_build_scripts(self.root)
         names = ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "src/lib.rs",
                  "src/native_client.rs", "src/bin/miocube-client.rs",
                  "scripts/build_native_client.py", "scripts/cargo_cache.py", "scripts/pin_artifact.py",
+                 "scripts/frozen_build.py", "scripts/linux-mold-linker.sh", "scripts/windows-lld-linker.sh",
                  "browser-probe/Cargo.toml",
                  "vendor/sdk/Cargo.toml", "vendor/sdk/build.rs", "vendor/sdk/src/lib.rs",
                  "vendor/sdk/data/protocol.bin"]
@@ -30,11 +34,12 @@ class BuildPreflight(unittest.TestCase):
         for name in names:
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b"frozen fixture\n")
-            self.expected[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+            if not path.exists():
+                path.write_bytes(b"# frozen fixture\n")
+            self.expected[name] = digest(path.read_bytes())
         manifest = self.root / "Cargo.toml"
         manifest.write_text('[workspace]\nmembers = ["browser-probe"]\n')
-        self.expected["Cargo.toml"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        self.expected["Cargo.toml"] = digest(manifest.read_bytes())
         self.inputs = Path(self.temporary.name) / "inputs.json"
         self.output = Path(self.temporary.name) / "receipt"
         self.root_patch = patch.object(build, "ROOT", self.root)
@@ -45,18 +50,21 @@ class BuildPreflight(unittest.TestCase):
         self.inputs.write_text(json.dumps(self.expected))
         args = ["build_native_client.py", "--platform", "linux", "--inputs", str(self.inputs),
                 "--output", str(self.output), "--validate-only"]
-        with patch.object(sys, "argv", args), patch.object(build, "cache_lease", side_effect=AssertionError("Cargo lease invoked")), \
+        with patch.object(sys, "argv", args), patch.object(build.frozen_build, "cache_lease", side_effect=AssertionError("Cargo lease invoked")), \
                 patch.object(build.subprocess, "check_output", return_value="rustc 1.98.1 test\n"), \
                 contextlib.redirect_stdout(io.StringIO()) as stdout:
             build.main()
         return json.loads(stdout.getvalue())
 
     def test_complete_graph_validates_without_compiling_or_creating_receipt(self):
+        self.assertEqual(build.input_paths(), self.expected.keys())
         self.assertFalse(self.run_preflight()["cargoInvoked"])
         self.assertFalse(self.output.exists())
 
     def test_omitted_sdk_source_or_asset_rejected_before_cargo(self):
-        for name in ["src/lib.rs", "vendor/sdk/src/lib.rs", "vendor/sdk/data/protocol.bin", ".cargo/config.toml", "browser-probe/Cargo.toml"]:
+        for name in ["src/lib.rs", "vendor/sdk/src/lib.rs", "vendor/sdk/data/protocol.bin", ".cargo/config.toml",
+                     "browser-probe/Cargo.toml", "scripts/frozen_build.py", "scripts/linux-mold-linker.sh",
+                     "scripts/windows-lld-linker.sh"]:
             digest = self.expected.pop(name)
             with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "omits"):
                 self.run_preflight()
@@ -74,6 +82,45 @@ class BuildPreflight(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Cargo.lock"):
             self.run_preflight()
         self.assertFalse(self.output.exists())
+
+    def frozen(self, **options):
+        self.inputs.write_text(json.dumps(self.expected))
+        return frozen_cli(self, "build_native_client", self.output, "--platform", "linux",
+                          "--inputs", self.inputs, "--pin-library", **options)
+
+    def test_linker_drift_rejected_before_cargo(self):
+        for name in ("scripts/linux-mold-linker.sh", "scripts/windows-lld-linker.sh"):
+            with self.subTest(name=name):
+                path = self.root / name
+                original = path.read_bytes()
+                path.write_bytes(b"# changed linker\n")
+                self.frozen(preflight_error=f"source precondition failed: {name}")
+                path.write_bytes(original)
+
+    def test_post_build_validation_failure(self):
+        self.frozen(failure="validation", error="source precondition failed: Cargo.lock")
+
+    def test_executable_pin_failure(self):
+        self.frozen(failure="full:miocube-client", error="store budget exceeded")
+
+    def test_sdk_pin_failure_after_executable_pin(self):
+        report = self.frozen(failure="full:libmiocube_native.rlib", error="store budget exceeded")
+        self.assertEqual(Path(report["pin"]).read_bytes(), b"native executable")
+
+    def test_executable_readback_failure(self):
+        self.frozen(failure="corrupt:miocube-client", error="pin checksum mismatch")
+
+    def test_sdk_readback_failure(self):
+        self.frozen(failure="corrupt:libmiocube_native.rlib", error="pin checksum mismatch")
+
+    def test_lease_exit_failure(self):
+        self.frozen(failure="lease", error="lease exit failed")
+
+    def test_successful_build_pins_executable_and_requested_sdk(self):
+        report = self.frozen()
+        for pin, expected in ((report, b"native executable"), (report["sdkLibrary"], b"native SDK")):
+            self.assertEqual(Path(pin["pin"]).read_bytes(), expected)
+            self.assertEqual(pin["sha256"], digest(expected))
 
 
 class CleanupIsolation(unittest.TestCase):

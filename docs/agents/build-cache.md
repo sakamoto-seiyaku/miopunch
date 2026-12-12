@@ -195,6 +195,27 @@ are unchanged. Where a frozen consumer verifies source or artifact identity,
 keep the required hashes with the original receipt; do not rehash inputs or add
 a new receipt layer for routine checks.
 
+## Frozen client builds
+
+For `--inputs`, capture the repository-relative paths returned by the selected
+driver's `input_paths()` and their SHA-256 digests before the batch. Both
+`scripts/build_native_client.py` and `scripts/build_browser_client.py` use the
+shared inventory in `scripts/frozen_build.py`. It includes that module,
+`.cargo/config.toml`, `scripts/linux-mold-linker.sh` and
+`scripts/windows-lld-linker.sh`. Missing or changed inputs stop the build
+before Cargo. The incremental browser stamp tracks the shared module and
+Linux host linker, not the Windows cross-linker. Refresh a stale stamp with
+`scripts/build_browser_client.py --if-needed` using the intended profile and features.
+
+Use the frozen `build.json` only when `exit` is 0. `cargoExit` records Cargo
+alone (null if no result was obtained). The final status also requires
+post-build input and dependency checks, successful pinning, independent
+readback and a clean Cargo lease exit. Native checks the executable or
+deployment archive and, with `--pin-library`, the SDK library. Browser checks
+`compiledPin` against `compiledSHA256` and verifies the entire pinned
+wasm-bindgen package against its manifest. A failed receipt can list partial
+outputs; inspect its `reason` and retained logs before retrying.
+
 ## Native toolchain ABI boundary
 
 Containerized Linux builders (such as the now-retired Ubuntu 24.04/WebKitGTK

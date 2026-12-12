@@ -2,7 +2,8 @@
 //! ledger. A successful control reply follows the real snapshot transaction.
 use super::*;
 use crate::service_policy::{
-    GuestInvitation, Service, ServiceAccess, ServiceAction, ServiceLedger, ServiceRule,
+    GuestInvitation, LocalGuestStatus, Service, ServiceAccess, ServiceAction, ServiceLedger,
+    ServiceRule,
 };
 use crate::service_protocol::{
     GuestRequest, MemberSync, MemberSyncMembership, MemberSyncMode, ServiceBundle,
@@ -66,13 +67,21 @@ impl SavedNode {
                 .any(|(id, _)| id == peer.as_bytes())
         })
     }
+    pub(super) fn local_guest_status(&self) -> Result<Option<LocalGuestStatus>, JsValue> {
+        self.guest
+            .as_ref()
+            .map(|invitation| {
+                self.service_access()?
+                    .local_guest_status(invitation)
+                    .map_err(error)
+            })
+            .transpose()
+    }
     pub(super) fn guest_phase(&self) -> Option<GuestPhase> {
-        self.guest.as_ref().map(|invitation| {
-            self.service_access()
-                .ok()
-                .and_then(|access| access.local_guest_status(invitation).ok())
-                .map_or(GuestPhase::Pending, |status| status.phase)
-        })
+        match self.local_guest_status() {
+            Ok(guest) => guest.map(|status| status.phase),
+            Err(_) => Some(GuestPhase::Pending),
+        }
     }
     fn with_service_record(&self, bytes: Vec<u8>) -> Result<Self, JsValue> {
         let access = self.service_access()?;
@@ -1045,15 +1054,11 @@ impl BrowserNetwork {
         Ok(status.to_string())
     }
     pub fn guest_status(&self) -> Result<String, JsValue> {
-        let saved = self.gate.service_snapshot()?;
-        match &saved.guest {
-            Some(invitation) => Ok(saved
-                .service_access()?
-                .guest_status(invitation)
-                .map_err(error)?
-                .to_string()),
-            None => Ok("null".into()),
-        }
+        Ok(self
+            .gate
+            .read_membership()?
+            .guest
+            .map_or_else(|| "null".into(), |guest| guest.to_json().to_string()))
     }
     pub async fn set_service_rule(
         &mut self,

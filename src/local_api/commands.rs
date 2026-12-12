@@ -750,10 +750,6 @@ pub(super) fn resolve_peer(peers: &[LocalApiPeerDto], selector: &str) -> ApiResu
     }
 }
 
-fn service_name(service: Service) -> &'static str {
-    acl_service(service).as_str()
-}
-
 fn parse_service(name: &str) -> ApiResult<Service> {
     ACL_SERVICES
         .into_iter()
@@ -762,16 +758,17 @@ fn parse_service(name: &str) -> ApiResult<Service> {
 }
 
 pub(super) async fn active_services(client: &NativeClient) -> Vec<String> {
-    let mut services: Vec<_> = client
+    use crate::native_services::ActiveLocalService;
+
+    client
         .active_local_services()
         .await
         .into_iter()
-        .map(|service| service_name(service).to_owned())
-        .collect();
-    if client.virtual_network_status().await.enabled {
-        services.push("virtual_network".to_owned());
-    }
-    services
+        .map(|service| match service {
+            ActiveLocalService::Provider(service) => acl_service(service).as_str().to_owned(),
+            ActiveLocalService::VirtualNetwork => "virtual_network".to_owned(),
+        })
+        .collect()
 }
 
 async fn local_virtual_network(

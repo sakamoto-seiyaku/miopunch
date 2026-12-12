@@ -1,10 +1,11 @@
 """Exercise the actual stamp, browser host and harness entry points without building Rust."""
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
 import fcntl
 import hashlib
 import io
 import json
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -51,7 +52,13 @@ def generate(pkg, stem):
     write(pkg / "snippets/sdk/src/storage.js", b"export function storage() {}\n")
 
 
+def copy_shared_inputs(root):
+    for name in ("scripts/linux-mold-linker.sh", "scripts/windows-lld-linker.sh", "scripts/frozen_build.py"):
+        write(root / name, (ROOT / name).read_bytes())
+
+
 def browser_workspace(test, root):
+    copy_shared_inputs(root)
     for name in (".cargo/config.toml", "Cargo.toml", "Cargo.lock", "browser-probe/Cargo.toml",
                  "src/lib.rs", "browser-probe/src/lib.rs", "vendor/sdk/Cargo.toml"):
         write(root / name, b"# fixture\n")
@@ -72,14 +79,103 @@ def stamp_package(pkg, bindgen, features=builder.DELIVERY_FEATURES):
     return stamp
 
 
+def copy_build_scripts(root):
+    # Import the drivers, cache and store from the isolated workspace in the child.
+    for name in ("build_browser_client", "build_native_client", "cargo_cache", "pin_artifact",
+                 "package_browser_host", "test_browser_delivery"):
+        path = Path("scripts") / f"{name}.py"
+        write(root / path, (ROOT / path).read_bytes())
+
+
+def exercise_frozen():
+    """Run the actual __main__ with controlled tool output and a real local pin store."""
+    import frozen_build
+    import pin_artifact
+
+    assert ROOT == Path.cwd()
+    failure = sys.argv.pop(1)
+    script = sys.argv.pop(1)
+    state = {"freeBytes": cache.MIN_FREE, "cacheBytes": 0}
+    store_pin = pin_artifact.pin_artifact
+
+    def version(command, **kwargs):
+        if command == ["rtk", "proxy", "rustc", "-Vv"]:
+            return "rustc 1.98.1 fixture\n"
+        assert command == ["rtk", "proxy", str(builder.WASM_BINDGEN), "--version"]
+        return "wasm-bindgen 0.2.129\n"
+
+    def compile_or_bind(command, *, stdout, **kwargs):
+        if command[:3] == ["rtk", "proxy", "cargo"]:
+            target = ROOT / "target"
+            if builder.WASM_TARGET in command:
+                binary = target / builder.WASM_TARGET / "debug/miocube_browser.wasm"
+                write(binary, b"compiled wasm")
+            else:
+                binary = target / "debug/miocube-client"
+                write(binary, b"native executable")
+                binary.chmod(0o755)
+                library = target / "debug/deps/libmiocube_native-fixture.rlib"
+                write(library, b"native SDK")
+                print(json.dumps(dict(reason="compiler-artifact", fresh=True, target={"name": "miocube_native"},
+                                      filenames=[str(library)])), file=stdout)
+            binary.with_suffix(".d").write_text(f"{binary}: src/lib.rs\n")
+            print(json.dumps(dict(reason="compiler-artifact", fresh=False, target={"name": binary.stem},
+                                  filenames=[str(binary)])), file=stdout)
+            if failure == "validation":
+                (ROOT / "Cargo.lock").write_text("changed during build")
+        else:
+            assert command[:3] == ["rtk", "proxy", str(builder.WASM_BINDGEN)]
+            assert Path(command[-1]).is_file()
+            generate(Path(command[command.index("--out-dir") + 1]), "compiled")
+        return subprocess.CompletedProcess(command, 0)
+
+    def pin(source, destination):
+        limits = {"max_bytes": 0} if failure == f"full:{destination.name}" else {}
+        path = store_pin(source, destination, min_free=0, **limits)
+        if failure == f"corrupt:{destination.name}":
+            path.unlink()  # Never write through the store hardlink.
+            path.write_bytes(b"wrong pin")
+        return path
+
+    @contextmanager
+    def lease(target):
+        with cache.cache_lease(target) as before:
+            yield before
+        if failure == "lease":
+            raise RuntimeError("lease exit failed")
+
+    with patch.object(subprocess, "check_output", version), patch.object(subprocess, "run", compile_or_bind), \
+            patch.object(cache, "fast_disk_state", return_value=state), \
+            patch.object(frozen_build, "disk_state", return_value=state), \
+            patch.object(frozen_build, "cache_lease", lease), patch.object(pin_artifact, "pin_artifact", pin):
+        runpy.run_path(script, run_name="__main__")
+
+
+def frozen_cli(test, script, output, *args, failure="", error=None, preflight_error=None):
+    child = "import sys; sys.path.insert(0, 'scripts'); from test_browser_delivery import exercise_frozen; exercise_frozen()"
+    result = subprocess.run([sys.executable, "-B", "-c", child, failure, f"scripts/{script}.py",
+                             "--output", output, *args], cwd=test.root, capture_output=True, text=True)
+    test.assertEqual(result.returncode, 1 if error or preflight_error else 0, result.stdout + result.stderr)
+    if preflight_error:
+        test.assertIn(preflight_error, result.stderr + result.stdout)
+        test.assertFalse(output.exists())
+        test.assertFalse((test.root / "target").exists())
+        return
+    report = json.loads((output / "build.json").read_bytes())
+    test.assertEqual(report, json.loads(result.stdout))
+    test.assertEqual(report["cargoExit"], 0)
+    test.assertEqual(report["exit"], result.returncode)
+    if error:
+        test.assertIn(error, report["reason"])
+    return report
+
+
 class BrowserDeliveryTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
-        # The scripts locate both the workspace and the pin store relative to __file__.
-        for name in ("scripts/build_browser_client.py", "scripts/package_browser_host.py",
-                     "scripts/cargo_cache.py", "scripts/pin_artifact.py",
-                     "browser-probe/harness/wasm-package.mjs"):
-            write(self.root / name, (ROOT / name).read_bytes())
+        copy_build_scripts(self.root)
+        harness = "browser-probe/harness/wasm-package.mjs"
+        write(self.root / harness, (ROOT / harness).read_bytes())
         shutil.copytree(ROOT / "platform/browser", self.root / "platform/browser")
         self.bindgen = browser_workspace(self, self.root)
         self.pkg = self.root / "incremental"
@@ -89,17 +185,19 @@ class BrowserDeliveryTests(unittest.TestCase):
     def stamp(self, features=builder.DELIVERY_FEATURES):
         return stamp_package(self.pkg, self.bindgen, features)
 
-    def frozen(self, features=("rtc-probe",)):
-        receipt = self.root / "frozen/build.json"
-        pkg = receipt.parent / "pkg"
-        generate(pkg, "compiled")
-        files = inventory(pkg)
-        receipt.write_text(json.dumps(dict(exit=0, bindgenExit=0, features=features,
-                                           artifacts=files, packageSHA256=package_digest(files))))
-        selected = {"src/lib.rs": digest((self.root / "src/lib.rs").read_bytes())}
-        receipt.with_name("selected-dependency-inputs.json").write_text(
-            json.dumps({"selectedRepositoryInputs": selected}))
-        return receipt
+    def freeze_inputs(self):
+        names = builder.input_paths()
+        self.assertTrue({"scripts/frozen_build.py", "scripts/linux-mold-linker.sh",
+                         "scripts/windows-lld-linker.sh"} <= names)
+        inputs = self.root / "inputs.json"
+        inputs.write_text(json.dumps({name: digest((self.root / name).read_bytes()) for name in names}))
+        return inputs
+
+    def frozen(self, inputs=None, **options):
+        output = self.root / ".artifacts/runs/frozen"
+        frozen_cli(self, "build_browser_client", output, "--inputs", inputs or self.freeze_inputs(),
+                   "--wasm-bindgen-sha", digest(self.bindgen.read_bytes()), **options)
+        return output / "build.json"
 
     def cli(self, script, *args, error=None):
         result = subprocess.run([sys.executable, "-B", f"scripts/{script}.py", *args],
@@ -114,6 +212,34 @@ class BrowserDeliveryTests(unittest.TestCase):
         result = self.cli("build_browser_client", "--check-stamp", "--pkg", self.pkg, *args, error=error)
         self.assertEqual(result["fresh"], error is None)
         return result
+
+    def test_build_inputs_invalidate_frozen_build_and_applicable_stamp(self):
+        inputs = self.freeze_inputs()
+        self.stamp()
+        self.check()
+        for name in ("linux-mold-linker.sh", "windows-lld-linker.sh", "frozen_build.py"):
+            with self.subTest(name=name):
+                path = self.root / "scripts" / name
+                original = path.read_bytes()
+                path.write_bytes(original + b"\n# changed\n")
+                self.frozen(inputs, preflight_error=f"source precondition failed: scripts/{name}")
+                self.check(error=None if name == "windows-lld-linker.sh" else "workspace source")
+                path.write_bytes(original)
+
+    def test_frozen_post_build_validation_failure(self):
+        self.frozen(failure="validation", error="source precondition failed: Cargo.lock")
+
+    def test_frozen_compiled_pin_failure(self):
+        self.frozen(failure="full:compiled.wasm", error="store budget exceeded")
+
+    def test_frozen_compiled_readback_failure(self):
+        self.frozen(failure="corrupt:compiled.wasm", error="pin checksum mismatch")
+
+    def test_frozen_package_readback_failure(self):
+        self.frozen(failure="corrupt:compiled.d.ts", error="checksum mismatch: compiled.d.ts")
+
+    def test_frozen_lease_exit_failure(self):
+        self.frozen(failure="lease", error="lease exit failed")
 
     def package(self, receipt=None, error=None):
         source = ("--wasm-receipt", receipt) if receipt else ("--pkg", self.pkg, "--release")
@@ -197,6 +323,7 @@ class BrowserDeliveryTests(unittest.TestCase):
         extra.write_bytes(b"extra")
         self.package(receipt, error=extra.name)
         extra.unlink()
+        (pkg / "compiled.d.ts").unlink()
         (pkg / "compiled.d.ts").write_bytes(b"changed")
         self.package(receipt, error="compiled.d.ts")
 
@@ -204,7 +331,9 @@ class BrowserDeliveryTests(unittest.TestCase):
         self.stamp(builder.PROBE_DEMO_FEATURES)
         self.check("--probe-demo")
         self.package(error="probe-demo")
-        self.package(self.frozen(builder.PROBE_DEMO_FEATURES), error="probe-demo")
+        receipt = self.frozen()
+        receipt.write_text(json.dumps(json.loads(receipt.read_bytes()) | {"features": builder.PROBE_DEMO_FEATURES}))
+        self.package(receipt, error="probe-demo")
         (self.pkg / "miocube_browser.js").write_bytes(b"export class BrowserNode {}")
         self.stamp()
         self.package(error="BrowserNode")
@@ -248,7 +377,13 @@ class BrowserDeliveryTests(unittest.TestCase):
 
     def test_frozen_delivery_preserves_bindgen_entries(self):
         receipt = self.frozen()
+        report = json.loads(receipt.read_bytes())
+        self.assertEqual(report["bindgenExit"], 0)
+        self.assertEqual(Path(report["compiledPin"]).read_bytes(), b"compiled wasm")
+        self.assertEqual(report["compiledSHA256"], digest(b"compiled wasm"))
         files = inventory(receipt.parent / "pkg")
+        self.assertEqual(files, report["artifacts"])
+        self.assertEqual(package_digest(files), report["packageSHA256"])
         self.assert_delivery(self.package(receipt), files, "compiled")
 
     def assert_corrupt_output_rejected(self):

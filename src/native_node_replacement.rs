@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{self, Read},
     net::Ipv4Addr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::Ordering,
 };
 
@@ -22,11 +22,12 @@ use crate::{
     encrypted_envelope,
     management_auth::NetworkAnchor,
     native_client::{ClientError, NativeClient},
+    native_files::{PrivateReplacement, sync_directory},
     native_migration::{active_node_directory, marker_present},
     native_network::{CredentialFile, NativeNetwork},
     node_backup::{
         MAX_NODE_BACKUP_FILE_LEN, NodeBackup, PortableNode, PortableSettings, ReplacementPackage,
-        ReplacementReceipt, RestoredNode,
+        ReplacementReceipt, RestoredNode, SourceRuntime,
     },
     resources::{Resource, ResourceConfig, ResourceUse},
     service_protocol::ServiceBundle,
@@ -49,10 +50,82 @@ fn read_pause(source: &Path) -> Result<Option<SourcePause>, ClientError> {
     if !marker_present(&path)? {
         return Ok(None);
     }
+    #[cfg(all(test, unix))]
+    crate::native_files::faults::Fault::ReadPause.check(&path)?;
     let pause: SourcePause = serde_json::from_slice(&fs::read(path)?)?;
     pause.package.verify()?;
     pause.settings.contact.validate()?;
     Ok(Some(pause))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PauseRejected {
+    #[error("network migration still requires the source")]
+    Migration,
+    #[error("admissions are not ready for replacement")]
+    Admissions(#[source] ClientError),
+    #[error("source is not ready for replacement")]
+    NotReady(#[source] ClientError),
+    #[error("could not snapshot the replacement source")]
+    Snapshot(#[from] ClientError),
+    #[error("could not publish the replacement source pause")]
+    Absent(#[source] io::Error),
+}
+
+/// Both errors require retirement. Neither permits exporting the archive.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PauseUnconfirmed {
+    #[error("replacement source pause is visible but durability could not be confirmed")]
+    Published(#[source] io::Error),
+    #[error("could not verify the replacement source pause; inspect the source before retrying")]
+    Unknown(#[source] ClientError),
+}
+
+/// Keep migration excluded until the host has taken its running generation.
+#[must_use]
+pub(crate) struct PauseTransition<'a> {
+    _migration: tokio::sync::MutexGuard<'a, ()>,
+    outcome: Result<PathBuf, PauseUnconfirmed>,
+}
+
+impl PauseTransition<'_> {
+    pub(crate) fn into_source(self) -> Result<PathBuf, PauseUnconfirmed> {
+        self.outcome
+    }
+}
+
+enum Publication {
+    Durable,
+    Absent(io::Error),
+    Unconfirmed(PauseUnconfirmed),
+}
+
+fn publish_pause(source: &Path, pause: &SourcePause) -> Publication {
+    let publication = serde_json::to_vec(pause)
+        .map_err(io::Error::other)
+        .and_then(|bytes| PrivateReplacement::stage(&source.join(SOURCE), &bytes))
+        .and_then(PrivateReplacement::publish_new);
+    let (published, error) = match publication {
+        Ok(()) => match sync_directory(source) {
+            Ok(()) => return Publication::Durable,
+            Err(error) => (true, error),
+        },
+        Err(error) => (false, error),
+    };
+    // Even a failed no-overwrite publication may find a prior pause. Only
+    // confirmed absence *before* publication lets the host keep running.
+    let reason = match read_pause(source) {
+        Ok(None) if !published => return Publication::Absent(error),
+        Ok(Some(saved)) if saved.package == pause.package => {
+            return Publication::Unconfirmed(PauseUnconfirmed::Published(error));
+        }
+        Ok(None) => "published pause disappeared".to_owned(),
+        Ok(Some(_)) => "different replacement package".to_owned(),
+        Err(read) => read.to_string(),
+    };
+    Publication::Unconfirmed(PauseUnconfirmed::Unknown(
+        format!("pause publication failed ({error}); readback: {reason}").into(),
+    ))
 }
 
 fn anchor_bytes(network: NetworkAnchor) -> Vec<u8> {
@@ -156,6 +229,9 @@ async fn export_paused(
         return Err("replacement source is already retired".into());
     }
     let pause = read_pause(source)?.ok_or("missing replacement source pause")?;
+    // A visible marker may be the result of a failed directory flush. Never
+    // start a snapshot until this attempt has made the pause durable.
+    sync_directory(source)?;
     let node = NativeNetwork::open_migration_context(source).await?;
     let result = async {
         if node.status().node_id != pause.package.identity || node.anchor != pause.package.network {
@@ -204,7 +280,7 @@ async fn export_paused(
     result
 }
 
-fn read_or_default<T: serde::de::DeserializeOwned + Default>(
+pub(crate) fn read_or_default<T: serde::de::DeserializeOwned + Default>(
     path: &Path,
 ) -> Result<T, ClientError> {
     match std::fs::read(path) {
@@ -214,7 +290,69 @@ fn read_or_default<T: serde::de::DeserializeOwned + Default>(
     }
 }
 
+pub(crate) fn portable_settings(
+    node: &NativeNetwork,
+    contact: crate::client_invitation::BootstrapContact,
+) -> Result<PortableSettings, ClientError> {
+    let saved = read_or_default::<Option<PortableSettings>>(&node.directory.join(SETTINGS))?;
+    let config = node.resource_configuration()?;
+    Ok(PortableSettings {
+        source: SourceRuntime::Native,
+        native: Some(serde_json::to_value(&config)?),
+        browser: saved.and_then(|settings| settings.browser),
+        contact,
+        path_selection: config.path_selection.clone(),
+        maintenance: serde_json::to_value(&config.maintenance)?,
+    })
+}
+
 impl NativeClient {
+    /// Rejection leaves the running generation with its host. Every returned
+    /// transition must be retired, even if its export source is unconfirmed.
+    pub(crate) async fn pause_for_replacement(&self) -> Result<PauseTransition<'_>, PauseRejected> {
+        let migration = self.migration.transition.lock().await;
+        if self.migration_progress().is_some_and(|progress| {
+            if progress.switched {
+                matches!(
+                    progress.source_exit,
+                    crate::native_client::SourceExit::NotStarted
+                        | crate::native_client::SourceExit::PendingDelivery { .. }
+                )
+            } else {
+                !progress.preparation_ended()
+            }
+        }) {
+            return Err(PauseRejected::Migration);
+        }
+        let runtime = self.runtime();
+        runtime.require_ready().map_err(PauseRejected::NotReady)?;
+        let node = runtime.node.lock().await;
+        node.store
+            .ensure_admissions_open()
+            .await
+            .map_err(|error| PauseRejected::Admissions(error.into()))?;
+        let (_, contact) = runtime
+            .resources
+            .invitation_contact()
+            .map_err(ClientError::from)?;
+        let pause = SourcePause {
+            package: ReplacementPackage::new(node.status().node_id, node.anchor),
+            settings: portable_settings(&node, contact)?,
+        };
+        let source = node.directory.clone();
+        let publication = tokio::task::spawn_blocking(move || publish_pause(&source, &pause)).await;
+        let outcome = match publication {
+            Ok(Publication::Absent(error)) => return Err(PauseRejected::Absent(error)),
+            Ok(Publication::Durable) => Ok(node.directory.clone()),
+            Ok(Publication::Unconfirmed(error)) => Err(error),
+            Err(error) => Err(PauseUnconfirmed::Unknown(error.into())),
+        };
+        Ok(PauseTransition {
+            _migration: migration,
+            outcome,
+        })
+    }
+
     /// Pause this source, join all services/endpoints, then export one coherent
     /// logical snapshot. This consumes the running host and publishes no Leave.
     pub async fn prepare_node_replacement(
@@ -225,62 +363,18 @@ impl NativeClient {
         let destination = destination.as_ref();
         let prepared = async {
             encrypted_envelope::validate_passphrase(passphrase)?;
-            let _transition = self.migration.transition.lock().await;
-            if self.migration_progress().is_some_and(|progress| {
-                if progress.switched {
-                    matches!(
-                        progress.source_exit,
-                        crate::native_client::SourceExit::NotStarted
-                            | crate::native_client::SourceExit::PendingDelivery { .. }
-                    )
-                } else {
-                    !progress.preparation_ended()
-                }
-            }) {
-                return Err("network migration still requires this client".into());
-            }
-            let client_runtime = self.runtime();
-            client_runtime.require_ready()?;
             if destination.symlink_metadata().is_ok() {
                 return Err("backup destination already exists".into());
             }
-            let node = client_runtime.node.lock().await;
-            node.store.ensure_admissions_open().await?;
-            let mut settings: PortableSettings =
-                read_or_default::<Option<PortableSettings>>(&node.directory.join(SETTINGS))?
-                    .unwrap_or(PortableSettings {
-                        source: crate::node_backup::SourceRuntime::Native,
-                        native: None,
-                        browser: None,
-                        contact: Default::default(),
-                        path_selection: Default::default(),
-                        maintenance: Value::Null,
-                    });
-            let config = node.resource_configuration()?;
-            settings.source = crate::node_backup::SourceRuntime::Native;
-            settings.native = Some(serde_json::to_value(&config)?);
-            settings.contact = client_runtime.resources.invitation_contact()?.1;
-            settings.path_selection = config.path_selection.clone();
-            settings.maintenance = serde_json::to_value(&config.maintenance)?;
-            let pause = SourcePause {
-                package: ReplacementPackage::new(node.status().node_id, node.anchor),
-                settings,
-            };
-            crate::native_files::write_private_atomic(
-                &node.directory.join(SOURCE),
-                &serde_json::to_vec(&pause)?,
-            )?;
-            Ok::<_, ClientError>((node.directory.clone(), pause))
+            Ok::<_, ClientError>(self.pause_for_replacement().await?.into_source()?)
         }
         .await;
         // A failed close/export leaves a paused, retained source. Neither side
         // is unconditionally reopened after a partial handoff.
         let closed = self.close().await;
-        let (source, pause) = prepared?;
+        let source = prepared?;
         closed?;
-        let result = export_paused(&source, destination, passphrase).await?;
-        debug_assert_eq!(result["package"]["id"], pause.package.id.to_string());
-        Ok(result)
+        export_paused(&source, destination, passphrase).await
     }
 
     /// Resume only the export of an already stopped source, without running
@@ -1090,7 +1184,6 @@ async fn import_native(backup: &NodeBackup, target: &Path) -> Result<NativeNetwo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node_backup::SourceRuntime;
 
     const RELAY: &str = "https://data.example/";
 

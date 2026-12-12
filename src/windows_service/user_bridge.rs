@@ -108,6 +108,7 @@ use miocube_types::host_ipc::{
 };
 
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const CONTROL_URGENT_TIMEOUT: Duration = Duration::from_secs(2);
 const RECOVERY_EXPORT_UPGRADE_REQUIRED: &str =
     "upgrade_required: 请更新 MioCube 用户界面和后台服务以导出加密恢复卡。";
 const VIEWER_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -5559,28 +5560,44 @@ impl ViewerProxyEgress {
 // Client Side: UserControlClient (Conn #1) & UserViewerClient (Conn #2)
 // =============================================================================
 
-/// RAII drop guard ensuring cancelled/dropped RPC futures NEVER leak pending
-/// reply entries in `UserControlClient::pending`.
-struct PendingRequestGuard {
+type ControlWaiters = Mutex<HashMap<u64, oneshot::Sender<UserControlResponse>>>;
+
+/// Retire the ID on cancellation or timeout. The reader may already have
+/// removed it, but a late reply can never be routed to a different request.
+struct PendingRequest<'a> {
     request_id: u64,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<UserControlResponse>>>>,
-    armed: bool,
+    pending: &'a ControlWaiters,
 }
 
-impl PendingRequestGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.request_id);
     }
 }
 
-impl Drop for PendingRequestGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.request_id);
+/// A host refusal is a valid reply, not a broken pipe or malformed frame.
+#[derive(Debug, thiserror::Error)]
+pub enum ControlAckError {
+    #[error(transparent)]
+    Ipc(#[from] IpcError),
+    #[error("{code}: {message}")]
+    Rejected { code: String, message: String },
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// Only an explicit Ok acknowledges an input operation on Conn #1.
+pub fn require_control_ack(response: UserControlResponse) -> Result<(), ControlAckError> {
+    match response {
+        UserControlResponse::Ok => Ok(()),
+        UserControlResponse::CodedError { code, message } => {
+            Err(ControlAckError::Rejected { code, message })
         }
+        UserControlResponse::Error { message } => Err(ControlAckError::Failed(message)),
+        _ => Err(IpcError::ProtocolViolation("expected control acknowledgement".into()).into()),
     }
 }
 
@@ -5648,7 +5665,7 @@ pub struct UserControlClient {
     next_id: Arc<AtomicU64>,
     urgent_tx: mpsc::Sender<UserControlEnvelope>,
     tx: mpsc::Sender<UserControlEnvelope>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<UserControlResponse>>>>,
+    pending: Arc<ControlWaiters>,
     events: Arc<ThroughputEvents>,
     closed: Arc<AtomicBool>,
     cancel: CancellationToken,
@@ -5749,8 +5766,7 @@ impl UserControlClient {
         let (urgent_tx, mut urgent_rx) =
             mpsc::channel::<UserControlEnvelope>(CONTROL_URGENT_CAPACITY);
         let (tx, mut rx) = mpsc::channel::<UserControlEnvelope>(MAX_PENDING_USER_RPCS);
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<UserControlResponse>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(ControlWaiters::default());
         let events = Arc::new(ThroughputEvents::default());
         let closed = Arc::new(AtomicBool::new(false));
         let cancel = CancellationToken::new();
@@ -5890,11 +5906,6 @@ impl UserControlClient {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// Returns the number of currently pending in-flight RPC waiters (diagnostic/test helper).
-    pub fn pending_count(&self) -> usize {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
-    }
-
     /// Register before Start. A closed receiver without a finish means the
     /// control connection was lost.
     pub fn subscribe_throughput(
@@ -5934,59 +5945,23 @@ impl UserControlClient {
             .is_ok()
     }
 
-    /// Async emergency desktop-input release over the dedicated urgent lane.
-    pub async fn force_release_desktop_input(&self) -> Result<(), IpcError> {
-        if self.is_closed() {
-            return Err(IpcError::Io(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "user control pipe is closed",
-            )));
-        }
-        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        {
-            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            map.insert(request_id, reply_tx);
-        }
-        let mut guard = PendingRequestGuard {
-            request_id,
-            pending: Arc::clone(&self.pending),
-            armed: true,
-        };
-        self.urgent_tx
-            .send(UserControlEnvelope {
-                request_id,
-                request: UserControlRequest::ForceReleaseDesktopInput,
-            })
-            .await
-            .map_err(|_| {
-                IpcError::Io(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "user control urgent lane closed",
-                ))
-            })?;
-        match tokio::time::timeout(Duration::from_secs(2), reply_rx).await {
-            Ok(Ok(UserControlResponse::Ok)) => {
-                guard.disarm();
-                Ok(())
-            }
-            Ok(Ok(UserControlResponse::Error { message })) => {
-                guard.disarm();
-                Err(IpcError::ProtocolViolation(message))
-            }
-            Ok(Ok(_)) => {
-                guard.disarm();
-                Ok(())
-            }
-            Ok(Err(_)) => Err(IpcError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "user control pipe disconnected before urgent release response",
-            ))),
-            Err(_) => Err(IpcError::Timeout("urgent force release response")),
-        }
+    /// Unlike `try_force_release_desktop_input`, require the host's acknowledgement.
+    pub async fn force_release_desktop_input(&self) -> Result<(), ControlAckError> {
+        let response = self
+            .call(UserControlRequest::ForceReleaseDesktopInput)
+            .await?;
+        require_control_ack(response)
     }
 
     pub async fn call(&self, request: UserControlRequest) -> Result<UserControlResponse, IpcError> {
+        self.exchange(request, tokio::time::Instant::now()).await
+    }
+
+    async fn exchange(
+        &self,
+        request: UserControlRequest,
+        started: tokio::time::Instant,
+    ) -> Result<UserControlResponse, IpcError> {
         if matches!(request, UserControlRequest::ExportRecoveryCard { .. })
             && !self.encrypted_recovery_export
         {
@@ -5994,91 +5969,84 @@ impl UserControlClient {
                 RECOVERY_EXPORT_UPGRADE_REQUIRED.to_owned(),
             ));
         }
-        if self.is_closed() {
-            return Err(IpcError::Io(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "user control pipe is closed",
-            )));
-        }
-        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        {
-            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if map.len() >= MAX_PENDING_USER_RPCS {
-                return Err(IpcError::Io(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "too many pending user control RPCs",
-                )));
-            }
-            map.insert(request_id, reply_tx);
-        }
-        // RAII guard guarantees pending entry removal even if this future is
-        // cancelled/dropped while awaiting outbound queue capacity or response.
-        let mut guard = PendingRequestGuard {
-            request_id,
-            pending: Arc::clone(&self.pending),
-            armed: true,
+        let urgent = matches!(request, UserControlRequest::ForceReleaseDesktopInput);
+        let (lane, budget, operation) = if urgent {
+            (
+                &self.urgent_tx,
+                CONTROL_URGENT_TIMEOUT,
+                "urgent force release",
+            )
+        } else {
+            (&self.tx, CONTROL_RPC_TIMEOUT, "user control RPC")
         };
-        if self
-            .tx
-            .send(UserControlEnvelope {
+        tokio::time::timeout_at(started + budget, async {
+            // Wait for admission before allocating a waiter. Once admitted, publish
+            // the ID before the writer can see the envelope.
+            let permit = lane.reserve().await.map_err(|_| {
+                IpcError::Io(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "user control pipe writer closed",
+                ))
+            })?;
+            let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let (reply_tx, reply_rx) = oneshot::channel();
+            {
+                let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if self.is_closed() {
+                    return Err(IpcError::Io(io::ErrorKind::BrokenPipe.into()));
+                }
+                if !urgent && map.len() >= MAX_PENDING_USER_RPCS {
+                    return Err(IpcError::Io(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "too many pending user control RPCs",
+                    )));
+                }
+                map.insert(request_id, reply_tx);
+            }
+            let _pending = PendingRequest {
+                request_id,
+                pending: &self.pending,
+            };
+            permit.send(UserControlEnvelope {
                 request_id,
                 request,
+            });
+            reply_rx.await.map_err(|_| {
+                IpcError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "user control pipe disconnected before response",
+                ))
             })
-            .await
-            .is_err()
-        {
-            return Err(IpcError::Io(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "user control pipe writer closed",
-            )));
-        }
-        match tokio::time::timeout(CONTROL_RPC_TIMEOUT, reply_rx).await {
-            Ok(Ok(response)) => {
-                guard.disarm();
-                Ok(response)
-            }
-            Ok(Err(_)) => Err(IpcError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "user control pipe disconnected before response",
-            ))),
-            Err(_) => Err(IpcError::Timeout("user control RPC response")),
-        }
+        })
+        .await
+        .map_err(|_| IpcError::Timeout(operation))?
     }
 
     #[cfg(any(windows, test))]
     pub(crate) async fn acquire_viewer_input(
         &self,
         peer: [u8; 32],
-    ) -> Result<ViewerInputLease, IpcError> {
-        let release = self.tx.clone().reserve_owned().await.map_err(|_| {
-            IpcError::Io(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "control pipe closed",
-            ))
-        })?;
+    ) -> Result<ViewerInputLease, ControlAckError> {
+        let started = tokio::time::Instant::now();
+        let release = tokio::time::timeout_at(
+            started + CONTROL_RPC_TIMEOUT,
+            self.tx.clone().reserve_owned(),
+        )
+        .await
+        .map_err(|_| IpcError::Timeout("viewer input release reservation"))?
+        .map_err(|_| IpcError::Io(io::ErrorKind::BrokenPipe.into()))?;
         // The reserved release request ID also identifies this window on Conn #1.
         let token = self.next_id.fetch_add(1, Ordering::Relaxed);
         let lease = ViewerInputLease {
             token,
             release: Some(release),
         };
-        match self
-            .call(UserControlRequest::AcquireViewerInput {
-                peer: miocube_types::NodeId::from_bytes(peer),
-                token,
-            })
-            .await?
-        {
-            UserControlResponse::Ok => Ok(lease),
-            UserControlResponse::Error { message }
-            | UserControlResponse::CodedError { message, .. } => {
-                Err(IpcError::ProtocolViolation(message))
-            }
-            _ => Err(IpcError::ProtocolViolation(
-                "expected viewer input suspension acknowledgement".into(),
-            )),
-        }
+        let request = UserControlRequest::AcquireViewerInput {
+            peer: miocube_types::NodeId::from_bytes(peer),
+            token,
+        };
+        require_control_ack(self.exchange(request, started).await?)?;
+        Ok(lease)
     }
 
     /// A sibling pipe is scoped to this exact Conn #1 session.

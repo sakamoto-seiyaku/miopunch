@@ -671,21 +671,20 @@ impl SavedNode {
         }
     }
 
-    fn membership_stage(&self) -> MembershipStage {
+    fn membership_stage(&self, guest: Option<GuestPhase>) -> MembershipStage {
         let auth = self.management_view().ok().flatten();
-        self.stage_facts(auth.as_deref(), self.guest_phase())
-            .stage()
+        self.stage_facts(auth.as_deref(), guest).stage()
     }
 
     fn active_stage(&self) -> Option<MembershipStage> {
         self.host_transition(false)
             .is_none()
-            .then(|| self.membership_stage())
+            .then(|| self.membership_stage(self.guest_phase()))
     }
 
     fn stage(&self) -> &'static str {
         self.host_transition(false)
-            .unwrap_or_else(|| self.membership_stage().client_label())
+            .unwrap_or_else(|| self.membership_stage(self.guest_phase()).client_label())
     }
 
     fn public_status(
@@ -1270,13 +1269,16 @@ impl BrowserNetwork {
         self.endpoint.id().to_string()
     }
     pub fn status(&self) -> String {
-        let current = self.gate.service_snapshot();
-        let saved = current.as_deref().unwrap_or(&self.saved);
+        let current = self.gate.read_membership();
+        let (saved, guest) = match &current {
+            Ok(read) => (read.saved.as_ref(), read.guest.as_ref().map(|g| g.phase)),
+            Err(_) => (&self.saved, self.saved.guest_phase()),
+        };
         saved
             .public_status(
                 self.pairing.is_some(),
                 self.lease.is_some(),
-                saved.membership_stage(),
+                saved.membership_stage(guest),
             )
             .to_string()
     }

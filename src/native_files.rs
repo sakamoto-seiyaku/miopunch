@@ -287,19 +287,10 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Same-directory no-overwrite creation of a fully flushed private file.
-/// Write or sync failures leave no partial target behind so retries succeed.
+/// A directory sync error can leave the complete target visible.
 pub(crate) fn write_private_new_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = private_file_parent(path);
-    let temporary = parent.join(format!(".mio-{:032x}", rand::random::<u128>()));
-    let file = create_private_file(&temporary)?;
-    let result = (|| {
-        // Drop the file before publishing on Windows.
-        write_private_contents(file, bytes)?;
-        publish_file(&temporary, path)
-    })();
-    let _ = std::fs::remove_file(&temporary);
-    result?;
-    sync_directory(parent)
+    PrivateReplacement::stage(path, bytes)?.publish_new()?;
+    sync_directory(private_file_parent(path))
 }
 
 /// Same-directory replacement of a fully flushed private file. Only a file
@@ -349,6 +340,13 @@ impl PrivateReplacement {
     pub(crate) fn replace(self) -> io::Result<()> {
         replace_file(&self.temporary, &self.target)
     }
+
+    /// Publish without overwriting. The caller still owes a directory sync.
+    pub(crate) fn publish_new(self) -> io::Result<()> {
+        #[cfg(all(test, unix))]
+        faults::Fault::Publish.check(&self.target)?;
+        publish_file(&self.temporary, &self.target)
+    }
 }
 
 impl Drop for PrivateReplacement {
@@ -359,7 +357,51 @@ impl Drop for PrivateReplacement {
 
 #[cfg(not(windows))]
 pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(all(unix, any(test, feature = "miocube-test-hooks")))]
+    faults::Fault::DirectorySync.check(path)?;
     std::fs::File::open(path)?.sync_all()
+}
+
+#[cfg(all(unix, any(test, feature = "miocube-test-hooks")))]
+pub(crate) mod faults {
+    use super::*;
+    use std::{collections::BTreeSet, sync::Mutex};
+
+    // Blocking workers can run on different threads. Scope each failure to
+    // the exact operation and path, and keep it armed across offline retries.
+    static ACTIVE: Mutex<BTreeSet<(Fault, PathBuf)>> = Mutex::new(BTreeSet::new());
+
+    #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+    pub enum Fault {
+        DirectorySync,
+        #[cfg(test)]
+        Publish,
+        #[cfg(test)]
+        ReadPause,
+    }
+
+    pub struct Guard(Fault, PathBuf);
+
+    impl Fault {
+        pub fn inject(self, path: &Path) -> Guard {
+            let key = (self, path.to_owned());
+            assert!(ACTIVE.lock().unwrap().insert(key.clone()));
+            Guard(key.0, key.1)
+        }
+
+        pub(crate) fn check(self, path: &Path) -> io::Result<()> {
+            if ACTIVE.lock().unwrap().contains(&(self, path.to_owned())) {
+                return Err(io::Error::other("injected filesystem fault"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE.lock().unwrap().remove(&(self.0, self.1.clone()));
+        }
+    }
 }
 
 #[cfg(windows)]

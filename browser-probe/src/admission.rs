@@ -440,32 +440,7 @@ impl BrowserNetwork {
         expires_unix_seconds: u64,
         max_uses: Option<u64>,
     ) -> Result<String, JsValue> {
-        self.gate
-            .update_saved(|saved| {
-                saved.admissions_open()?;
-                let auth = saved.administrator()?;
-                let now = now()?;
-                if !crate::precode_policy::valid_limits(expires_unix_seconds, max_uses, now) {
-                    return Err(rejected());
-                }
-                let origin = auth
-                    .administrator_authorization_origin(saved.identity())
-                    .ok_or_else(rejected)?;
-                let token: [u8; 32] = rand::random();
-                let mut code = saved.own_invitation()?;
-                code.extend_from_slice(&token);
-                saved.codes.push(Code {
-                    token,
-                    origin,
-                    expires: expires_unix_seconds,
-                    limit: max_uses,
-                    used: 0,
-                    revoked: false,
-                    stopped: false,
-                });
-                saved.trim_admission_results(now)?;
-                Ok(hex::encode(code))
-            })
+        self.issue_precode_with(expires_unix_seconds, max_uses, |code| Ok(hex::encode(code)))
             .await
     }
 
@@ -525,8 +500,41 @@ impl BrowserNetwork {
         self.gate.service_snapshot()?.administrator()
     }
 
-    pub(super) fn own_invitation(&self) -> Result<Vec<u8>, JsValue> {
-        self.gate.service_snapshot()?.own_invitation()
+    pub(super) async fn issue_precode_with(
+        &self,
+        expires: u64,
+        limit: Option<u64>,
+        prepare: impl FnOnce([u8; 128]) -> Result<String, JsValue>,
+    ) -> Result<String, JsValue> {
+        self.gate
+            .update_saved(|saved| {
+                saved.admissions_open()?;
+                let auth = saved.administrator()?;
+                let now = now()?;
+                if !crate::precode_policy::valid_limits(expires, limit, now) {
+                    return Err(rejected());
+                }
+                let origin = auth
+                    .administrator_authorization_origin(saved.identity())
+                    .ok_or_else(rejected)?;
+                let token: [u8; 32] = rand::random();
+                let mut code = [0; 128];
+                code[..96].copy_from_slice(&saved.own_invitation()?);
+                code[96..].copy_from_slice(&token);
+                let result = prepare(code)?;
+                saved.codes.push(Code {
+                    token,
+                    origin,
+                    expires,
+                    limit,
+                    used: 0,
+                    revoked: false,
+                    stopped: false,
+                });
+                saved.trim_admission_results(now)?;
+                Ok(result)
+            })
+            .await
     }
 }
 
@@ -590,11 +598,12 @@ impl SavedNode {
         Ok(auth)
     }
 
-    fn own_invitation(&self) -> Result<Vec<u8>, JsValue> {
+    pub(super) fn own_invitation(&self) -> Result<[u8; 96], JsValue> {
         let anchor = self.invitation()?.anchor;
-        let mut bytes = anchor.root.as_bytes().to_vec();
-        bytes.extend_from_slice(anchor.genesis.as_bytes());
-        bytes.extend_from_slice(self.identity().as_bytes());
+        let mut bytes = [0; 96];
+        bytes[..32].copy_from_slice(anchor.root.as_bytes());
+        bytes[32..64].copy_from_slice(anchor.genesis.as_bytes());
+        bytes[64..].copy_from_slice(self.identity().as_bytes());
         Ok(bytes)
     }
 

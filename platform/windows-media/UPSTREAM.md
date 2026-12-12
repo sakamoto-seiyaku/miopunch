@@ -169,7 +169,10 @@ for the failed and corrected hardware probe receipts.
 
 ## Build and independent readback
 
-Build and pin with the repository's Windows compiler and shared Cargo cache:
+Capture the native driver's full input list before building. The shared
+`scripts/frozen_build.py` inventory includes itself and both linkers configured
+in `.cargo/config.toml`: `scripts/linux-mold-linker.sh` for host tools and
+`scripts/windows-lld-linker.sh` for Windows outputs.
 
 ```sh
 rtk proxy env PYTHONPATH=scripts python3 -c \
@@ -180,7 +183,9 @@ rtk proxy python3 scripts/build_native_client.py --platform windows \
   --output /tmp/miocube-capture-build
 ```
 
-Use the `pin` from the generated build receipt. In an interactive Windows
+Use `pin` from `/tmp/miocube-capture-build/build.json` only if `exit` is 0.
+`cargoExit: 0` alone does not establish that the probe was pinned and read
+back successfully or that the Cargo lease closed cleanly. In an interactive Windows
 session with only the intended test scene visible, run `capture_probe.exe desktop.bmp`.
 The file contains the actual primary desktop; the log identifies adapter,
 LUID, dimensions and last-present QPC. Compilation is not a hardware or desktop
