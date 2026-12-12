@@ -227,12 +227,17 @@ impl AdmissionGate {
         guests: Vec<([u8; 32], u64)>,
         denied: HashSet<[u8; 32]>,
     ) {
-        assert!(crate::clipboard::CLIPBOARD_ALPNS.contains(&alpn) || matches!(
-            alpn,
-            crate::file_transfer::FILE_ALPN
-                | crate::forwarding::TCP_ALPN | crate::forwarding::UDP_ALPN | crate::web::WEB_ALPN
-                | crate::terminal::TERMINAL_ALPN
-        ));
+        assert!(
+            crate::clipboard::CLIPBOARD_ALPNS.contains(&alpn)
+                || matches!(
+                    alpn,
+                    crate::file_transfer::FILE_ALPN
+                        | crate::forwarding::TCP_ALPN
+                        | crate::forwarding::UDP_ALPN
+                        | crate::web::WEB_ALPN
+                        | crate::terminal::TERMINAL_ALPN
+                )
+        );
         let mut state = self.state.lock().expect("admission policy lock");
         let service = ScopedService {
             guests: guests.into_iter().collect(),
@@ -453,8 +458,9 @@ impl AdmissionGate {
             removed.difference(&state.policy.removed).copied().collect();
         let local_removed = newly_removed.contains(&state.policy.local_id);
         state.sessions.retain(|_, session| {
-            !local_removed && (!newly_removed.contains(&session.peer)
-                || !session.client && session.alpn == crate::device_protocol::DEPARTURE_ALPN)
+            !local_removed
+                && (!newly_removed.contains(&session.peer)
+                    || !session.client && session.alpn == crate::device_protocol::DEPARTURE_ALPN)
         });
         state.policy.removed = removed;
         let policy = state.policy.clone();
@@ -556,7 +562,9 @@ impl AdmissionGate {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn departure_contact_allowed(&self, peer: EndpointId) -> bool {
         let state = self.state.lock().expect("admission policy lock");
-        state.policy.departure_contact_allowed(peer.as_bytes(), true)
+        state
+            .policy
+            .departure_contact_allowed(peer.as_bytes(), true)
     }
 
     /// A complete frame can outlive the connection that delivered it. Recheck
@@ -585,7 +593,10 @@ impl AdmissionGate {
         {
             return Vec::new();
         }
-        state.policy.members.iter()
+        state
+            .policy
+            .members
+            .iter()
             .filter(|id| **id != state.policy.local_id && !state.policy.removed.contains(*id))
             .filter_map(|id| EndpointId::from_bytes(id).ok())
             .collect()
@@ -604,13 +615,21 @@ impl AdmissionGate {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn scoped_guest_contact_allowed(&self, peer: EndpointId, alpn: &[u8]) -> bool {
-        self.state.lock().expect("admission policy lock").policy.service_guest(alpn, peer.as_bytes())
+        self.state
+            .lock()
+            .expect("admission policy lock")
+            .policy
+            .service_guest(alpn, peer.as_bytes())
     }
 
     pub(crate) fn live_member_connections(&self) -> Vec<Connection> {
         let state = self.state.lock().expect("admission policy lock");
-        state.sessions.values()
-            .filter(|session| session.scope == ProtocolScope::Member && session.valid(&state.policy))
+        state
+            .sessions
+            .values()
+            .filter(|session| {
+                session.scope == ProtocolScope::Member && session.valid(&state.policy)
+            })
             .filter_map(|session| session.business.as_ref()?.upgrade())
             .filter(|connection| connection.close_reason().is_none())
             .collect()
@@ -839,7 +858,10 @@ impl AdmissionGate {
                     .await
                     .map_err(|_| ErrorKind::InvalidInput)?;
                     if generation == policy.scope.secret_generation() {
-                        policy.secret.clone().map(|secret| (policy.scope.clone(), secret))
+                        policy
+                            .secret
+                            .clone()
+                            .map(|secret| (policy.scope.clone(), secret))
                     } else {
                         policy
                             .staged
@@ -1000,37 +1022,18 @@ impl AdmissionGate {
         };
         let qualification = self.path_qualification(connection).ok_or_else(rejected)?;
         let permit = loop {
-            if !qualification.is_current() {
+            if !qualification.is_current() || !self.allows(connection, ProtocolScope::Member) {
                 return Err(rejected());
             }
-            let allowed = self.allowed_data_carriers();
-            let path = connection
-                .paths()
-                .iter()
-                .filter(|path| {
-                    permits(path.remote_addr())
-                        && match path.remote_addr() {
-                            iroh::TransportAddr::Custom(address) => allowed.contains(&address.id()),
-                            _ => true,
-                        }
-                })
-                .max_by_key(|path| path.is_selected())
-                .map(|path| path.id())
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::NotConnected,
-                        "no permitted member data path",
-                    )
-                })?;
-            match connection.qualify_data_path(path, allowed).await {
+            match connection
+                .qualify_permitted_data_path(self.allowed_data_carriers(), &permits)
+                .await
+            {
                 Ok(permit) => break permit,
-                // The peer may retire the bootstrap after establishing another
-                // path on this connection. Select again and require a fresh
-                // acknowledgement on the replacement under the same admission.
-                Err(error) if error.get_ref().is_some_and(|e| e.is::<noq_proto::ClosedPath>())
-                    && connection.close_reason().is_none()
-                    && connection.paths().get(path).is_none() => continue,
-                Err(error) => return Err(error),
+                // Stay inside the original bounded attempt and recheck the
+                // same admission revision before probing a replacement.
+                Err(error) if error.is_retired() => continue,
+                Err(error) => return Err(error.into()),
             }
         };
         let gate = self.clone();

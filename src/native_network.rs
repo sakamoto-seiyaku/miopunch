@@ -263,8 +263,6 @@ pub struct NativeNetwork {
     pub(crate) directory: PathBuf,
     pub(crate) device_naming: DeviceNaming,
     pub(crate) replacement_ready: bool,
-    pub(crate) external_file_backend:
-        Option<Arc<dyn crate::native_file_transfer::ExternalFileTransferBackend>>,
     udp: Arc<NatConnector>,
     control_udp_rounds: Arc<OnceLock<RoundState>>,
     #[cfg(feature = "miopunch-test-hooks")]
@@ -726,7 +724,6 @@ impl NativeNetwork {
                 directory: path.to_path_buf(),
                 device_naming,
                 replacement_ready: true,
-                external_file_backend: None,
                 udp: Arc::new(udp),
                 control_udp_rounds: Arc::default(),
                 #[cfg(feature = "miopunch-test-hooks")]
@@ -820,10 +817,6 @@ impl NativeNetwork {
     }
 
     pub(crate) fn copy_local_device_name_from(&mut self, source: &Self) -> std::io::Result<()> {
-        // The migration handoff must carry the host storage authority to the
-        // replacement runtime before that runtime opens its file journal.
-        self.external_file_backend
-            .clone_from(&source.external_file_backend);
         let local = self.node_key.verifying_key();
         if self.device_naming.names.record(local) == source.device_naming.names.record(local)
             && self.device_naming.has_alias() == source.device_naming.has_alias()
@@ -1806,7 +1799,9 @@ async fn prepare_node_backup(
         let Some(name) = name.to_str() else { continue };
         if name
             .strip_prefix("rotation.material.")
-            .is_some_and(|suffix| suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+            .is_some_and(|suffix| {
+                suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            })
         {
             write_private(&staging.join(name), &fs::read(entry.path())?)?;
         }

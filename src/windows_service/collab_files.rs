@@ -2122,7 +2122,8 @@ impl CompanionFileDataClient {
         receive_dir: Option<PathBuf>,
         shutdown: CancellationToken,
     ) -> Result<(), IpcError> {
-        use super::{config, ipc, scm, user_bridge};
+        use super::{config, ipc, user_bridge};
+        use ipc::ServicePipeConnectError;
 
         // The user pipe suffix is the validated SCM name, not a peer-supplied PID.
         let service_name = pipe_name
@@ -2136,21 +2137,18 @@ impl CompanionFileDataClient {
                 .ok_or_else(|| {
                     IpcError::UnauthorizedClient("Conn #4 requires a user session".into())
                 })?;
-            let status = scm::query_service_process_status(service_name);
-            let pid = status.service_pid().ok_or_else(|| {
-                IpcError::UnauthorizedClient("MioCube service is not running".into())
-            })?;
-            let mut pipe = ipc::connect_authenticated_service_pipe_with_retry(
-                pipe_name,
-                pid,
-                Duration::from_secs(3),
-            )
-            .await?;
-            if scm::query_service_process_status(service_name).service_pid() != Some(pid) {
-                return Err(IpcError::UnauthorizedClient(
-                    "MioCube service changed during Conn #4 connect".into(),
-                ));
-            }
+            let (mut pipe, _) =
+                ipc::connect_verified_service_pipe(service_name, pipe_name, Duration::from_secs(3))
+                    .await
+                    .map_err(|error| match error {
+                        ServicePipeConnectError::NotRunning(_) => {
+                            IpcError::UnauthorizedClient("MioCube service is not running".into())
+                        }
+                        ServicePipeConnectError::Pipe(err) => err,
+                        ServicePipeConnectError::Changed { .. } => IpcError::UnauthorizedClient(
+                            "MioCube service changed during Conn #4 connect".into(),
+                        ),
+                    })?;
             ipc::write_control_with_timeout(
                 &mut pipe,
                 &ControlMessage::Hello {
@@ -3869,34 +3867,26 @@ impl CompanionFileStorageBackend for LocalFsFileStorageBackend {
                 verify_tree_inventory(&tree, &objects, &cancel)?;
                 // NTFS needs the verification handle closed before the DELETE open.
                 drop(tree);
-                let units = if cfg!(windows) {
-                    NameUnits::Utf16
-                } else {
-                    NameUnits::Bytes
-                };
-                for candidate in saved_names(&name, MAX_BASENAME, units).take(10_000) {
-                    if cancel.is_cancelled() {
-                        return Err(stream_closed());
-                    }
-                    if storage_fs::destination_exists(&anchor, &candidate)? {
-                        continue;
-                    }
-                    write_publication_intent(
-                        &parent,
-                        &PublicationIntent {
-                            original_name: name.clone(),
-                            candidate: candidate.clone(),
-                            key,
-                            tree: true,
-                        },
-                    )?;
-                    match storage_fs::publish_directory(&parent, "tree", &anchor, &candidate, key) {
-                        Ok(()) => return Ok(root.join(candidate)),
-                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-                        Err(error) => return Err(error),
-                    }
-                }
-                Err(io::ErrorKind::AlreadyExists.into())
+                let saved = publish_at_first_free_name(
+                    &name,
+                    &cancel,
+                    |candidate| storage_fs::destination_exists(&anchor, candidate),
+                    |candidate| {
+                        write_publication_intent(
+                            &parent,
+                            &PublicationIntent {
+                                original_name: name.clone(),
+                                candidate: candidate.to_owned(),
+                                key,
+                                tree: true,
+                            },
+                        )
+                    },
+                    |candidate| {
+                        storage_fs::publish_directory(&parent, "tree", &anchor, candidate, key)
+                    },
+                )?;
+                Ok(root.join(saved))
             })
             .await?;
             Ok(saved)
@@ -4449,34 +4439,56 @@ fn publish_partial(
     let (name, dirs) = parts.split_last().unwrap();
     let parent = destination_parent(&anchor, dirs, true)?;
     let staging = walk_dirs(&anchor, &[PARTIAL_DIR, task], false)?;
+    let saved = publish_at_first_free_name(
+        name,
+        cancel,
+        |candidate| storage_fs::destination_exists(&parent, candidate),
+        |candidate| {
+            // Only managed, single-basename receives use the peer receipt journal.
+            if dirs.is_empty() {
+                write_publication_intent(
+                    &staging,
+                    &PublicationIntent {
+                        original_name: (*name).to_owned(),
+                        candidate: candidate.to_owned(),
+                        key: plan.key,
+                        tree: false,
+                    },
+                )?;
+            }
+            Ok(())
+        },
+        |candidate| storage_fs::publish(&source, &part, &file, &parent, candidate),
+    )?;
+    Ok(root.join(relative).with_file_name(saved))
+}
+
+fn publish_at_first_free_name(
+    name: &str,
+    cancel: &CancellationToken,
+    mut exists: impl FnMut(&str) -> io::Result<bool>,
+    mut record_intent: impl FnMut(&str) -> io::Result<()>,
+    mut publish: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<String> {
     let units = if cfg!(windows) {
         NameUnits::Utf16
     } else {
         NameUnits::Bytes
     };
-    for candidate in saved_names(name, MAX_BASENAME, units).take(10_000) {
-        if storage_fs::destination_exists(&parent, &candidate)? {
+    for candidate in saved_names(name, MAX_BASENAME, units) {
+        if cancel.is_cancelled() {
+            return Err(stream_closed());
+        }
+        if exists(&candidate)? {
             continue;
         }
         if cancel.is_cancelled() {
             return Err(stream_closed());
         }
-        // Managed receives use a single basename. Nested direct storage callers
-        // still publish safely, but do not participate in the peer receipt journal.
-        if dirs.is_empty() {
-            write_publication_intent(
-                &staging,
-                &PublicationIntent {
-                    original_name: (*name).to_owned(),
-                    candidate: candidate.clone(),
-                    key: plan.key,
-                    tree: false,
-                },
-            )?;
-        }
-        match storage_fs::publish(&source, &part, &file, &parent, &candidate) {
-            Ok(()) => return Ok(root.join(relative).with_file_name(candidate)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        record_intent(&candidate)?;
+        match publish(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     }
@@ -5078,6 +5090,52 @@ mod tests {
         );
         storage.release_share(&share);
         assert_eq!(storage.sources.0.lock().unwrap().submitted.len(), 1);
+    }
+
+    #[test]
+    fn publication_selects_first_free_name_after_ten_thousand_collisions() {
+        let mut probes = 0;
+        let mut intents = Vec::new();
+        let saved = publish_at_first_free_name(
+            "report.pdf",
+            &CancellationToken::new(),
+            |_| {
+                probes += 1;
+                Ok(probes < 10_000)
+            },
+            |candidate| {
+                intents.push(candidate.to_owned());
+                Ok(())
+            },
+            |candidate| match candidate {
+                // Another receiver claimed this candidate after the probe.
+                "report (10000).pdf" => Err(io::ErrorKind::AlreadyExists.into()),
+                "report (10001).pdf" => Ok(()),
+                _ => panic!("unexpected publication attempt: {candidate}"),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved, "report (10001).pdf");
+        assert_eq!(probes, 10_001);
+        assert_eq!(intents, ["report (10000).pdf", "report (10001).pdf"]);
+    }
+
+    #[test]
+    fn cancellation_after_occupied_name_stops_before_next_probe() {
+        let cancel = CancellationToken::new();
+        let error = publish_at_first_free_name(
+            "report.pdf",
+            &cancel,
+            |candidate| {
+                assert_eq!(candidate, "report.pdf");
+                cancel.cancel();
+                Ok(true)
+            },
+            |_| panic!("occupied name must not be journaled"),
+            |_| panic!("occupied name must not be published"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[tokio::test]

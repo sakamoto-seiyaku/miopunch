@@ -13,12 +13,14 @@ static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiPreferences {
     pub close_to_tray: bool,
+    pub developer_debug: bool,
 }
 
 impl Default for UiPreferences {
     fn default() -> Self {
         Self {
             close_to_tray: crate::DEFAULT_CLOSE_TO_TRAY,
+            developer_debug: false,
         }
     }
 }
@@ -27,6 +29,7 @@ impl UiPreferences {
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "close_to_tray": self.close_to_tray,
+            "developer_debug": self.developer_debug,
         })
     }
 
@@ -37,6 +40,9 @@ impl UiPreferences {
             close_to_tray: value["close_to_tray"]
                 .as_bool()
                 .unwrap_or(defaults.close_to_tray),
+            developer_debug: value["developer_debug"]
+                .as_bool()
+                .unwrap_or(defaults.developer_debug),
         }
     }
 }
@@ -50,6 +56,16 @@ impl UiPreferencesStore {
     /// `path` is a preferences file in the UI user's profile, not a node data path.
     pub fn new(path: PathBuf) -> Self {
         Self { path }
+    }
+
+    pub fn for_current_user() -> Option<Self> {
+        let path = nsh_core::element::data_dir().map(|dir| dir.join(FILE_NAME));
+        #[cfg(windows)]
+        let path = path.or_else(default_user_prefs_path);
+        #[cfg(target_os = "android")]
+        let path =
+            path.or_else(|| crate::android_bridge::app_data_dir().map(|d| d.join(FILE_NAME)));
+        path.map(Self::new)
     }
 
     pub fn load(&self) -> UiPreferences {
@@ -112,13 +128,13 @@ pub fn default_user_prefs_path() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    struct TestProfile(PathBuf);
+    pub(crate) struct TestProfile(PathBuf);
 
     impl TestProfile {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             loop {
                 let path = std::env::temp_dir().join(format!(
                     "miocube-ui-prefs-{}-{}",
@@ -133,7 +149,7 @@ mod tests {
             }
         }
 
-        fn store(&self) -> UiPreferencesStore {
+        pub(crate) fn store(&self) -> UiPreferencesStore {
             UiPreferencesStore::new(self.0.join(FILE_NAME))
         }
     }
@@ -149,6 +165,7 @@ mod tests {
         let profile = TestProfile::new();
         let prefs = profile.store().load();
         assert!(prefs.close_to_tray);
+        assert!(!prefs.developer_debug);
     }
 
     #[test]
@@ -156,13 +173,19 @@ mod tests {
         let profile = TestProfile::new();
         let store = UiPreferencesStore::new(profile.0.join("config").join(FILE_NAME));
         for close_to_tray in [false, true] {
-            let prefs = UiPreferences { close_to_tray };
+            let prefs = UiPreferences {
+                close_to_tray,
+                developer_debug: !close_to_tray,
+            };
             store.save(&prefs).unwrap();
             let saved = fs::read_to_string(&store.path).unwrap();
             assert!(saved.ends_with('\n'));
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&saved).unwrap(),
-                serde_json::json!({ "close_to_tray": close_to_tray }),
+                serde_json::json!({
+                    "close_to_tray": close_to_tray,
+                    "developer_debug": !close_to_tray,
+                }),
             );
             assert_eq!(UiPreferencesStore::new(store.path.clone()).load(), prefs);
         }
@@ -186,11 +209,17 @@ mod tests {
         for (json, close_to_tray) in [
             (r#"{"appearance":"unknown","close_to_tray":false}"#, false),
             (r#"{"appearance":"dark","close_to_tray":false}"#, false),
-            (r#"{"appearance":"system","close_to_tray":"false","future":1}"#, true),
+            (
+                r#"{"appearance":"system","close_to_tray":"false","future":1}"#,
+                true,
+            ),
             (r#"{"appearance":"light"}"#, true),
+            (r#"{"developer_debug":"true","close_to_tray":false}"#, false),
         ] {
             fs::write(&store.path, json).unwrap();
-            assert_eq!(store.load(), UiPreferences { close_to_tray });
+            let prefs = store.load();
+            assert_eq!(prefs.close_to_tray, close_to_tray);
+            assert!(!prefs.developer_debug);
         }
     }
 }

@@ -1601,7 +1601,7 @@ async fn restricted_contact_qualifies_its_original_with_enhanced_ipv6() {
         let mut left = NativeNetwork::create(directory.path().join("left")).await.unwrap();
         let right = join(&mut left, &directory.path().join("right")).await;
         let nodes=[left,right];
-        let signaling = MemberSignalingFixture::new().await;
+        let signaling = crate::common::MemberSignalingFixture::new().await;
         let mut observers=JoinSet::new();
         let received=Arc::new(AtomicUsize::new(0));
         let resources = observe_ipv6_stun(&mut observers, received.clone()).await;

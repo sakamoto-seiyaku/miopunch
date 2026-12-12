@@ -1038,6 +1038,13 @@ pub(crate) trait DragSource: Send + Sync {
     fn manifest(&self, index: usize, count: u64) -> FileFuture<'_, Vec<DragEntry>>;
 }
 
+/// A root in a companion-owned selection. Only the reader can open its contents.
+struct CompanionSource {
+    reader: Arc<dyn DragSource>,
+    index: usize,
+    tree_entries: Option<u64>,
+}
+
 /// Companion-only source. Keep a file handle or directory root plus object
 /// identities; a later index lookup cannot retarget the original selection.
 #[cfg(any(windows, test))]
@@ -1158,24 +1165,20 @@ impl InteractiveDragTree {
         let mut total = 0u64;
         while let Some((parent, depth)) = directories.pop_front() {
             let directory = tree.directory(parent)?;
-            for name in tree_fs::names(&directory)? {
+            let remaining = file_transfer::MAX_TREE_ENTRIES - tree.entries.len() as u64;
+            for name in tree_fs::names_bounded(&directory, remaining)? {
                 if cancel.is_cancelled() {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         FileError::Cancelled,
                     ));
                 }
-                if tree.entries.len() as u64 == file_transfer::MAX_TREE_ENTRIES {
-                    return Err(io::Error::other("drag tree exceeds the entry limit"));
-                }
                 let child = tree_fs::open_child(&directory, &name)?;
                 let metadata = child.metadata()?;
                 tree_fs::check_object(&metadata)?;
                 let (size, key) = if metadata.is_dir() {
-                    if depth == file_transfer::MAX_TREE_DEPTH {
-                        return Err(io::Error::other("drag tree exceeds the depth limit"));
-                    }
-                    directories.push_back((tree.entries.len() + 1, depth + 1));
+                    let depth = tree_fs::child_directory_depth(depth)?;
+                    directories.push_back((tree.entries.len() + 1, depth));
                     (None, DragEntryKey::Directory(file_identity(&child)?))
                 } else {
                     let size = metadata.len();
@@ -1299,6 +1302,14 @@ impl<S: FileSource + Send> FileUpload for Outgoing<S> {
 }
 
 type OwnedSource = Outgoing<Box<dyn FileSource + Send>>;
+
+enum SendSource<S = NativeSource> {
+    Local {
+        path: Option<PathBuf>,
+        source: Outgoing<S>,
+    },
+    Companion(CompanionSource),
+}
 
 enum PreparedSource {
     Local(OwnedSource),
@@ -1710,7 +1721,7 @@ impl NativeFiles {
             journal,
         })
     }
-    pub fn update_access(self: &Arc<Self>, access: crate::service_policy::ServiceAccess) {
+    pub(crate) fn update_access(self: &Arc<Self>, access: crate::service_policy::ServiceAccess) {
         {
             let mut slot = self.access.lock().unwrap();
             let incoming_version = (access.auth.headers().len(), access.ledger.records().len());
@@ -1749,11 +1760,14 @@ impl NativeFiles {
         })
     }
 
-    fn retained_receive_access(&self, target: &file_transfer::TaskIdentity) -> bool {
-        target.peer.parse().is_ok_and(|peer| {
+    fn retained_receive_access(&self, peer: &str, guest_grant: Option<Hash>) -> bool {
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        peer.parse().is_ok_and(|peer| {
             self.access.lock().unwrap().as_ref().is_some_and(|access| {
                 access.can_receive(peer)
-                    && match target.guest_grant {
+                    && match guest_grant {
                         Some(grant) => access.permits_file_guest(peer, grant),
                         None => access.member(access.local) && access.member(peer),
                     }
@@ -2029,20 +2043,28 @@ impl NativeFiles {
     pub async fn clear_receive(
         self: &Arc<Self>,
         id: &str,
-        peer: Option<&str>,
+        original: Option<&file_transfer::TaskIdentity>,
     ) -> Result<(), FileError> {
         let (done, result) = tokio::sync::oneshot::channel();
         let service = self.clone();
         let id = id.to_owned();
-        let peer = peer.map(str::to_owned);
+        let original = original.cloned();
         self.track_job(tokio::spawn(async move {
-            let _ = done.send(service.remove_receive(&id, peer.as_deref()).await);
+            let _ = done.send(service.remove_receive(&id, original.as_ref()).await);
         }));
         result.await.map_err(|_| FileError::Interrupted)?
     }
 
-    async fn remove_receive(&self, id: &str, peer: Option<&str>) -> Result<(), FileError> {
-        let removal = self.tasks.begin_removal(id, peer, true)?;
+    async fn remove_receive(
+        &self,
+        id: &str,
+        original: Option<&file_transfer::TaskIdentity>,
+    ) -> Result<(), FileError> {
+        let removal = self.tasks.begin_receive_removal(id, original)?;
+        if original.is_some_and(|task| !self.retained_receive_access(&task.peer, task.guest_grant))
+        {
+            return Err(FileError::AccessRevoked);
+        }
         let partial = self.partials.lock().await.remove(id);
         // Keep the reservation until storage and deletion intent settle.
         let outcome = async {
@@ -2165,7 +2187,10 @@ impl NativeFiles {
             }
         }
         for task in self.tasks.paused_receives() {
-            if let Err(error) = self.recover_companion_receipt(&task.offer.id).await {
+            if let Err(error) = self
+                .recover_companion_receipt(&task.offer, &task.peer, task.guest_grant)
+                .await
+            {
                 tracing::debug!(task = %task.offer.id, ?error, "companion publication reconciliation deferred");
             }
         }
@@ -2176,16 +2201,27 @@ impl NativeFiles {
         }
     }
 
-    async fn recover_companion_receipt(&self, id: &str) -> Result<(), FileError> {
+    async fn recover_companion_receipt(
+        &self,
+        offer: &FileOffer,
+        peer: &str,
+        guest_grant: Option<Hash>,
+    ) -> Result<(), FileError> {
+        let id = &offer.id;
         let Some(backend) = self.external_backend() else {
             return Ok(());
         };
         let Some((checkpoint, directory)) = self.journal.completed_companion_checkpoint(id) else {
             return Ok(());
         };
+        let original = &checkpoint.identity;
+        if original.offer != *offer || original.peer != peer || original.guest_grant != guest_grant
+        {
+            return Ok(());
+        }
         // Exclude peer resume and manual cleanup while the companion checks the
         // object identity pinned in its pre-rename publication intent.
-        let _reservation = self.tasks.begin_removal(id, None, true)?;
+        let _reservation = self.tasks.begin_receive_removal(id, Some(original))?;
         if let Some(path) = backend
             .lookup_published(&checkpoint.identity.offer, &directory)
             .await
@@ -2222,6 +2258,15 @@ impl NativeFiles {
         }
     }
 
+    fn forget_cleared(&self, original: &file_transfer::TaskIdentity) {
+        let state = self
+            .journal
+            .cleanup(&original.offer, &original.peer, original.guest_grant);
+        if matches!(state, file_transfer::ReceiveCleanup::Cleared) {
+            let _ = self.journal.forget_cleared(&original.offer.id);
+        }
+    }
+
     pub(crate) async fn reconcile_receives(self: &Arc<Self>, resources: &Arc<ResourceEndpoint>) {
         use futures_util::{StreamExt, stream};
         let tasks = self
@@ -2240,26 +2285,24 @@ impl NativeFiles {
                 let Ok(target) = original.peer.parse() else {
                     return;
                 };
-                if !self.retained_receive_access(&original) {
-                    return;
-                }
                 let task = &original.offer.id;
-                if file_transfer::sender_released(&original, Duration::from_secs(8), |deadline| {
-                    self.open_file_for(
-                        resources.clone(),
-                        EndpointAddr::new(target),
-                        deadline,
-                        Purpose::CheckSender,
-                        FileScope::Original(original.guest_grant),
-                    )
-                })
-                .await
-                    && self.retained_receive_access(&original)
-                {
-                    if cleared || self.clear_receive(task, Some(&original.peer)).await.is_ok() {
-                        let _ = self.journal.forget_cleared(task);
-                    }
-                }
+                let released =
+                    file_transfer::sender_released(&original, Duration::from_secs(8), |deadline| {
+                        self.open_file_for(
+                            resources.clone(),
+                            EndpointAddr::new(target),
+                            deadline,
+                            Purpose::CheckSender,
+                            FileScope::Original(original.guest_grant),
+                        )
+                    });
+                file_transfer::reconcile_retained_receive(
+                    || self.retained_receive_access(&original.peer, original.guest_grant),
+                    released,
+                    (!cleared).then_some(self.clear_receive(task, Some(&original))),
+                    async { self.forget_cleared(&original) },
+                )
+                .await;
             })
             .await;
     }
@@ -2269,13 +2312,8 @@ impl NativeFiles {
     }
 
     fn stop_task(self: &Arc<Self>, id: &str, reason: FileError) -> Result<bool, FileError> {
-        let requested = self.tasks.stop(id, reason)?;
-        if requested
-            && self
-                .tasks
-                .status_for(id)
-                .is_some_and(|status| status.direction == "receive")
-        {
+        let action = self.tasks.stop_for_host(id, reason)?;
+        if action == file_transfer::FileStop::DiscardPartial {
             let service = self.clone();
             let id = id.to_owned();
             self.track_job(tokio::spawn(async move {
@@ -2292,7 +2330,7 @@ impl NativeFiles {
                 }
             }));
         }
-        Ok(requested)
+        Ok(action != file_transfer::FileStop::Unchanged)
     }
 
     pub(crate) async fn expire_partials(&self) {
@@ -2415,13 +2453,12 @@ impl NativeFiles {
             let result = service
                 .send_registered(
                     resources,
-                    journal::Source {
-                        address,
-                        path: path.map(journal::StoredPath),
-                        blake3: None,
-                    },
+                    address,
                     &task,
-                    Outgoing::File(source),
+                    SendSource::Local {
+                        path,
+                        source: Outgoing::File(source),
+                    },
                     cancel,
                     false,
                 )
@@ -2465,21 +2502,49 @@ impl NativeFiles {
     async fn send_registered(
         self: &Arc<Self>,
         resources: Arc<ResourceEndpoint>,
-        original: journal::Source,
+        address: EndpointAddr,
         task: &FileTaskStatus,
-        source: Outgoing<impl FileSource + Send + 'static>,
-        cancel: tokio_util::sync::CancellationToken,
+        source: SendSource<impl FileSource + Send + 'static>,
+        cancel: CancellationToken,
         selected_destination: bool,
     ) -> Result<FileReceipt, FileError> {
-        let mut source = owned_source(source);
         let work = async {
-            let offer = self
-                .prepare_offer(task, &mut source, selected_destination)
-                .await?;
+            let (source, offer, path, blake3) = match source {
+                SendSource::Local { path, source } => {
+                    let mut source = owned_source(source);
+                    let offer = self
+                        .prepare_offer(task, &mut source, selected_destination)
+                        .await?;
+                    (
+                        PreparedSource::Local(source),
+                        offer,
+                        path.map(journal::StoredPath),
+                        None,
+                    )
+                }
+                SendSource::Companion(source) => {
+                    let tree_entries = source.tree_entries;
+                    let (prepared, sha256, blake3) =
+                        self.prepare_companion_source(task, source).await?;
+                    let offer = FileOffer {
+                        id: task.id.clone(),
+                        name: task.name.clone(),
+                        size: task.size,
+                        tree_entries,
+                        selected_destination,
+                        sha256,
+                    };
+                    (prepared, offer, None, blake3)
+                }
+            };
             Ok(RetainedSend {
-                original,
+                original: journal::Source {
+                    address,
+                    path,
+                    blake3,
+                },
                 offer,
-                source: Some(PreparedSource::Local(source)),
+                source: Some(source),
                 commit_possible: false,
             })
         };
@@ -2549,7 +2614,7 @@ impl NativeFiles {
                 Some(&journal),
             );
             tokio::select! { biased;
-                _ = cancel.cancelled() => Err(self.tasks.stop_reason(&id)),
+                _ = cancel.cancelled() => Err(self.tasks.send_stop_reason(&id, journal.commit_possible.load(Ordering::Acquire))),
                 result = work => result,
             }
         };
@@ -2595,41 +2660,20 @@ impl NativeFiles {
         let cancel = self.begin_send(&task)?;
         let service = self.clone();
         self.track_job(tokio::spawn(async move {
-            let prepare = async {
-                let (prepared, sha256, blake3) = service
-                    .prepare_companion_source(&task, &descriptor, source)
-                    .await?;
-                Ok(RetainedSend {
-                    original: journal::Source {
-                        address,
-                        path: None,
-                        blake3,
-                    },
-                    offer: FileOffer {
-                        id: task.id.clone(),
-                        name: task.name.clone(),
-                        size: task.size,
+            let result = service
+                .send_registered(
+                    resources,
+                    address,
+                    &task,
+                    SendSource::<NativeSource>::Companion(CompanionSource {
+                        reader: source,
+                        index: 0,
                         tree_entries: descriptor.tree_entries,
-                        selected_destination: false,
-                        sha256,
-                    },
-                    source: Some(prepared),
-                    commit_possible: false,
-                })
-            };
-            let prepared = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(service.tasks.stop_reason(&task.id)),
-                result = prepare => result,
-            };
-            let result = match prepared {
-                Ok(retained) => {
-                    service
-                        .send_prepared(resources, retained, cancel, false)
-                        .await
-                }
-                Err(error) => Err(error),
-            };
+                    }),
+                    cancel,
+                    false,
+                )
+                .await;
             service.tasks.finish(&task.id, &result);
         }));
         Ok(id)
@@ -2638,21 +2682,18 @@ impl NativeFiles {
     async fn prepare_companion_source(
         &self,
         task: &FileTaskStatus,
-        descriptor: &DragFile,
-        source: Arc<dyn DragSource>,
+        source: CompanionSource,
     ) -> Result<(PreparedSource, String, Option<[u8; 32]>), FileError> {
-        if descriptor.size != task.size || descriptor.tree_entries.is_some() != task.directory {
-            return Err(FileError::IntegrityMismatch);
-        }
-        if let Some(count) = descriptor.tree_entries {
+        if let Some(count) = source.tree_entries {
             if !self.member_pair(&task.peer) {
                 return Err(FileError::Rejected);
             }
-            let mut upload = CompanionTreeUpload::prepare(source, 0, count, task.size).await?;
+            let mut upload =
+                CompanionTreeUpload::prepare(source.reader, source.index, count, task.size).await?;
             let digest = upload.digest().await?;
             Ok((PreparedSource::CompanionTree(upload), digest, None))
         } else {
-            let mut file = source.open(0, None, task.size);
+            let mut file = source.reader.open(source.index, None, task.size);
             let (sha, blake3) = companion_file_digests(file.as_mut(), task.size).await?;
             Ok((PreparedSource::CompanionFile(file), sha, Some(blake3)))
         }
@@ -2713,24 +2754,26 @@ impl NativeFiles {
         self.track_job(tokio::spawn(async move {
             let id = status.id.clone();
             {
-                let check = file_transfer::check_saved_before_resume(
-                    &retained.offer,
-                    crate::connection_budget::DEFAULT,
-                    |deadline| {
-                        service.open_file_for(
-                            resources.clone(),
-                            retained.original.address.clone(),
-                            deadline,
-                            Purpose::Transfer,
-                            service.tasks.send_scope(&id),
-                        )
-                    },
-                );
-                let outcome = tokio::select! { biased;
-                    _ = cancel.cancelled() => file_transfer::ContinueFrom::Unconfirmed,
-                    outcome = check => outcome,
-                };
-                match outcome {
+                let outcome = service
+                    .tasks
+                    .check_saved_before_resume(
+                        &retained.offer,
+                        crate::connection_budget::DEFAULT,
+                        retained.commit_possible,
+                        check_only,
+                        &cancel,
+                        |deadline| {
+                            service.open_file_for(
+                                resources.clone(),
+                                retained.original.address.clone(),
+                                deadline,
+                                Purpose::Transfer,
+                                service.tasks.send_scope(&id),
+                            )
+                        },
+                    )
+                    .await;
+                let keep = match outcome {
                     file_transfer::ContinueFrom::Settled(result) => {
                         let result = service.journal.remove(&id).and(result);
                         if let Some(status) =
@@ -2742,91 +2785,65 @@ impl NativeFiles {
                         }
                         return;
                     }
+                    file_transfer::ContinueFrom::Unconfirmed => Some(FileError::ResultUnconfirmed),
                     file_transfer::ContinueFrom::RestartRequired => {
-                        service.tasks.update(&id, |task| {
-                            task.error = Some(FileError::RestartRequired);
-                            task.can_check_saved = false;
+                        service.tasks.update(&id, |status| {
+                            status.error = Some(FileError::RestartRequired);
+                            status.can_check_saved = false;
                         });
-                        service
-                            .paused_sends
-                            .lock()
-                            .unwrap()
-                            .insert(id.clone(), retained);
-                        if let Some(status) = service.tasks.finish_with(
-                            &id,
-                            &Err(FileError::Paused),
-                            FileTaskStatus::clone,
-                        ) {
-                            service.shares.update_task(status);
-                        }
-                        return;
-                    }
-                    file_transfer::ContinueFrom::Unconfirmed
-                        if cancel.is_cancelled() && !service.stopped.load(Ordering::Acquire) =>
-                    {
-                        let reason = service.tasks.stop_reason(&id);
-                        let result = service.journal.remove(&id).and(Err(reason));
-                        if let Some(status) =
-                            service
-                                .tasks
-                                .finish_with(&id, &result, FileTaskStatus::clone)
-                        {
-                            service.shares.update_task(status);
-                        }
-                        return;
-                    }
-                    file_transfer::ContinueFrom::Unconfirmed
-                        if retained.commit_possible || check_only =>
-                    {
-                        service
-                            .tasks
-                            .update(&id, |task| task.error = Some(FileError::ResultUnconfirmed));
-                        service
-                            .paused_sends
-                            .lock()
-                            .unwrap()
-                            .insert(id.clone(), retained);
-                        if let Some(status) = service.tasks.finish_with(
-                            &id,
-                            &Err(FileError::Paused),
-                            FileTaskStatus::clone,
-                        ) {
-                            service.shares.update_task(status);
-                        }
-                        return;
+                        Some(FileError::Paused)
                     }
                     file_transfer::ContinueFrom::Partial => {
                         retained.commit_possible = false;
+                        service.tasks.update(&id, |status| {
+                            status.can_check_saved = false;
+                        });
+                        Some(FileError::Paused)
+                    }
+                    file_transfer::ContinueFrom::Resume => {
+                        retained.commit_possible = false;
+                        service.tasks.update(&id, |status| {
+                            status.can_check_saved = false;
+                            status.state = file_transfer::FileState::Preparing;
+                        });
+                        None
+                    }
+                };
+                if let Some(reason) = keep {
+                    service
+                        .paused_sends
+                        .lock()
+                        .unwrap()
+                        .insert(id.clone(), retained);
+                    if let Some(status) =
                         service
                             .tasks
-                            .update(&id, |task| task.can_check_saved = false);
-                        if check_only {
-                            service
-                                .paused_sends
-                                .lock()
-                                .unwrap()
-                                .insert(id.clone(), retained);
-                            if let Some(status) = service.tasks.finish_with(
-                                &id,
-                                &Err(FileError::Paused),
-                                FileTaskStatus::clone,
-                            ) {
-                                service.shares.update_task(status);
-                            }
-                            return;
-                        }
+                            .finish_with(&id, &Err(reason), FileTaskStatus::clone)
+                    {
+                        service.shares.update_task(status);
                     }
-                    file_transfer::ContinueFrom::Unconfirmed => {}
+                    return;
                 }
             }
             let checked = async {
                 let replacement = match replacement {
                     Some(SendReplacement::Companion { descriptor, source }) => {
+                        if descriptor.size != status.size
+                            || descriptor.tree_entries != retained.offer.tree_entries
+                        {
+                            return Err(FileError::IntegrityMismatch);
+                        }
                         let (prepared, digest, blake3) = service
-                            .prepare_companion_source(&status, &descriptor, source)
+                            .prepare_companion_source(
+                                &status,
+                                CompanionSource {
+                                    reader: source,
+                                    index: 0,
+                                    tree_entries: descriptor.tree_entries,
+                                },
+                            )
                             .await?;
-                        if descriptor.tree_entries != retained.offer.tree_entries
-                            || digest != retained.offer.sha256
+                        if digest != retained.offer.sha256
                             || retained
                                 .original
                                 .blake3
@@ -3379,78 +3396,6 @@ impl NativeFiles {
         })
     }
 
-    #[cfg(any(windows, test))]
-    pub(crate) async fn send_companion_drop_item(
-        self: &Arc<Self>,
-        resources: Arc<ResourceEndpoint>,
-        address: EndpointAddr,
-        descriptor: &DragFile,
-        source: Arc<dyn DragSource>,
-        index: usize,
-    ) -> Result<FileReceipt, FileError> {
-        let mut task = FileTaskStatus::new(
-            descriptor.id.clone(),
-            "send",
-            address.id.to_string(),
-            descriptor.name.clone(),
-            descriptor.size,
-        );
-        task.directory = descriptor.tree_entries.is_some();
-        let cancel = self.begin_send(&task)?;
-        let result = if let Some(count) = descriptor.tree_entries {
-            let prepare = async {
-                if !self.member_pair(&task.peer) {
-                    return Err(FileError::Rejected);
-                }
-                let mut upload =
-                    CompanionTreeUpload::prepare(source, index, count, task.size).await?;
-                let offer = FileOffer {
-                    selected_destination: true,
-                    tree_entries: Some(count),
-                    id: task.id.clone(),
-                    name: task.name.clone(),
-                    size: task.size,
-                    sha256: upload.digest().await?,
-                };
-                Ok(RetainedSend {
-                    original: journal::Source {
-                        address,
-                        path: None,
-                        blake3: None,
-                    },
-                    offer,
-                    source: Some(PreparedSource::CompanionTree(upload)),
-                    commit_possible: false,
-                })
-            };
-            let prepared = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(self.tasks.stop_reason(&task.id)),
-                result = prepare => result,
-            };
-            match prepared {
-                Ok(retained) => self.send_prepared(resources, retained, cancel, false).await,
-                Err(reason) => Err(reason),
-            }
-        } else {
-            self.send_registered(
-                resources,
-                journal::Source {
-                    address,
-                    path: None,
-                    blake3: None,
-                },
-                &task,
-                Outgoing::File(source.open(index, None, descriptor.size)),
-                cancel,
-                true,
-            )
-            .await
-        };
-        self.tasks.finish(&task.id, &result);
-        result
-    }
-
     async fn reject_receive(&self, offer: &FileOffer, peer: &str, reason: FileError) {
         let partial = self.partials.lock().await.get(&offer.id).cloned();
         if let Some(partial) = partial {
@@ -3578,6 +3523,38 @@ impl NativeFiles {
         }
     }
 
+    async fn answer_receive_request<'a>(
+        &self,
+        request: &'a FileRequest,
+        stream: &mut file_transfer::FileStream,
+        peer: &str,
+        guest_grant: Option<Hash>,
+    ) -> Option<file_transfer::ReceiveOffer<'a>> {
+        request
+            .transfer_or_answer(
+                stream,
+                &self.tasks,
+                peer,
+                guest_grant,
+                || {
+                    if !self.enabled() {
+                        Err(FileError::ServiceDisabled)
+                    } else if self.retained_receive_access(peer, guest_grant) {
+                        Ok(())
+                    } else {
+                        Err(FileError::Rejected)
+                    }
+                },
+                |offer| async move {
+                    let _ = self
+                        .recover_companion_receipt(offer, peer, guest_grant)
+                        .await;
+                    self.journal.cleanup(offer, peer, guest_grant)
+                },
+            )
+            .await
+    }
+
     async fn receive_operation(
         self: &Arc<Self>,
         peer: String,
@@ -3604,53 +3581,14 @@ impl NativeFiles {
             wait_for_sender(&connection).await;
             return;
         };
-        let follow_up = match &request {
-            FileRequest::FollowUp(
-                file_transfer::FileFollowUp::Resume { offer }
-                | file_transfer::FileFollowUp::CheckResult { offer },
-            ) => Some(offer),
-            _ => None,
-        };
-        let enabled = self.enabled();
-        let permitted = enabled
-            && self.permits(&peer, true)
-            && guest_grant.is_none_or(|grant| self.permits_guest_files(&peer, grant));
-        if self.has_external_backend()
-            && permitted
-            && let Some(offer) = follow_up
-            && self
-                .tasks
-                .status_for(&offer.id)
-                .is_some_and(|task| task.peer == peer)
-        {
-            let _ = self.recover_companion_receipt(&offer.id).await;
-        }
-        let Some(request) = request
-            .transfer_or_answer(
-                &mut stream,
-                &self.tasks,
-                &peer,
-                permitted,
-                guest_grant,
-                |offer| self.journal.cleanup(offer, &peer, guest_grant),
-            )
+        let Some(request) = self
+            .answer_receive_request(&request, &mut stream, &peer, guest_grant)
             .await
         else {
             wait_for_sender(&connection).await;
             return;
         };
-        let offer = &request.offer;
-        if !permitted {
-            let reason = if enabled {
-                FileError::Rejected
-            } else {
-                FileError::ServiceDisabled
-            };
-            let _ = stream.write_control(&Reply::Failed { reason }).await;
-            let _ = stream.finish();
-            wait_for_sender(&connection).await;
-            return;
-        }
+        let offer = request.offer;
         if !offer.selected_destination
             && let Some(backend) = self.external_backend()
             && let Err(error) = backend.receive_directory()
@@ -3661,14 +3599,13 @@ impl NativeFiles {
             wait_for_sender(&connection).await;
             return;
         }
-        let needs_approval = enabled
-            && peer.parse().ok().is_some_and(|peer| {
-                self.access
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|access| !access.member(peer) && access.can_receive(peer))
-            });
+        let needs_approval = peer.parse().ok().is_some_and(|peer| {
+            self.access
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|access| !access.member(peer) && access.can_receive(peer))
+        });
         if offer.tree_entries.is_some() && (!self.member_pair(&peer) || offer.sha256.is_empty()) {
             let _ = stream
                 .write_control(&Reply::Failed {
@@ -3679,35 +3616,20 @@ impl NativeFiles {
             wait_for_sender(&connection).await;
             return;
         }
-        let mut reservation = match request.reserve(&self.tasks, &peer, needs_approval) {
+        let reservation = match request
+            .begin_preparation(&self.tasks, &peer, needs_approval, &connection, |reason| {
+                self.reject_receive(offer, &peer, reason)
+            })
+            .await
+        {
             Ok(reservation) => reservation,
-            Err(reason) => {
-                let _ = stream.write_control(&Reply::Failed { reason }).await;
+            Err(reply) => {
+                let _ = stream.write_control(&reply).await;
                 let _ = stream.finish();
                 wait_for_sender(&connection).await;
                 return;
             }
         };
-        if let Err(reason) = reservation.await_approval(&connection).await {
-            if reason == FileError::Interrupted && request.retained_only() {
-                if let Some(cancel_reason) = reservation.try_release_retained_interrupted() {
-                    self.reject_receive(offer, &peer, cancel_reason).await;
-                }
-            } else {
-                self.reject_receive(offer, &peer, reason).await;
-            }
-            let _ = stream.write_control(&Reply::Failed { reason }).await;
-            let _ = stream.finish();
-            wait_for_sender(&connection).await;
-            return;
-        }
-        if let Some(receipt) = reservation.completed_receipt() {
-            let _ = stream.write_control(&Reply::Saved { receipt }).await;
-            let _ = stream.finish();
-            wait_for_sender(&connection).await;
-            return;
-        }
-        reservation.preparing();
         let partial = match self
             .prepare(offer, &peer, &reservation.token(), request.retained_only())
             .await
@@ -3832,6 +3754,380 @@ fn file_contact_error(error: crate::native_client::ClientError) -> FileError {
 }
 
 #[cfg(test)]
+mod guest_resume_tests {
+    use super::*;
+    use crate::{
+        data_stream::DataStream,
+        native_client::{ClientError, NativeClient},
+        resources::{LanDiscovery, Resource, ResourceConfig, ResourceUse},
+        service_policy::{GuestInvitation, Service, ServiceRule, now},
+    };
+    use serde_json::{Value, json};
+    use std::{net::Ipv4Addr, process::Stdio};
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader, Lines},
+        process::{Child, ChildStdout, Command},
+        time::{sleep, timeout},
+    };
+
+    type TestResult<T = ()> = Result<T, ClientError>;
+
+    // Drive the existing Chromium host over its private controller pipe. Only
+    // the UI commands differ; both receivers see identical guest wire traffic.
+    struct Browser {
+        child: Child,
+        output: Lines<BufReader<ChildStdout>>,
+    }
+
+    impl Browser {
+        async fn launch(profile: &Path) -> TestResult<Self> {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let mut child = Command::new("node")
+                .arg(root.join("browser-probe/harness/client-onboarding.mjs"))
+                .arg(root.join("browser-probe/pkg"))
+                .arg(std::env::var("PLAYWRIGHT_CHROMIUM_EXECUTABLE")?)
+                .arg(profile)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            let output = BufReader::new(child.stdout.take().unwrap()).lines();
+            let mut browser = Self { child, output };
+            assert_eq!(browser.message().await?["event"], "ready");
+            browser.call("open", json!([])).await?;
+            Ok(browser)
+        }
+
+        async fn message(&mut self) -> TestResult<Value> {
+            let line = timeout(Duration::from_secs(30), self.output.next_line())
+                .await??
+                .ok_or("Chromium harness exited")?;
+            Ok(serde_json::from_str(&line)?)
+        }
+
+        async fn call(&mut self, op: &str, args: Value) -> TestResult<Value> {
+            let actor = if op == "close" { "runner" } else { "receiver" };
+            let command = json!({"id":1, "actor":actor, "op":op, "args":args});
+            let input = self.child.stdin.as_mut().unwrap();
+            input.write_all(command.to_string().as_bytes()).await?;
+            input.write_all(b"\n").await?;
+            let reply = self.message().await?;
+            assert_eq!(reply["ok"], true, "{op}: {}", reply["privateError"]);
+            Ok(reply["result"].clone())
+        }
+    }
+
+    enum Receiver {
+        Native(NativeClient),
+        Browser(Browser),
+    }
+
+    impl Receiver {
+        async fn wait(&mut self, id: &str, state: &str, bytes: u64) -> TestResult {
+            timeout(Duration::from_secs(15), async {
+                loop {
+                    let tasks = match self {
+                        Self::Native(node) => json!(node.file_tasks()),
+                        Self::Browser(browser) => {
+                            browser.call("file_status", json!([])).await?["tasks"].clone()
+                        }
+                    };
+                    if tasks
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|t| t["id"] == id && t["state"] == state && t["bytes"] == bytes)
+                    {
+                        return Ok(());
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await?
+        }
+
+        async fn decide(&mut self, action: &str, id: &str) -> TestResult {
+            let changed = match self {
+                Self::Native(node) => match action {
+                    "approve_file" => node.approve_file(id)?,
+                    "reject_file" => node.reject_file(id)?,
+                    "cancel_file" => node.cancel_file(id)?,
+                    _ => unreachable!(),
+                },
+                Self::Browser(browser) => browser.call(action, json!([id])).await? == true,
+            };
+            assert!(changed);
+            Ok(())
+        }
+    }
+
+    async fn request(
+        guest: &NativeClient,
+        invitation: &GuestInvitation,
+        request: &impl Serialize,
+    ) -> TestResult<(iroh::endpoint::Connection, DataStream)> {
+        let connection = guest
+            .runtime()
+            .resources
+            .connect(invitation.provider.clone(), file_transfer::FILE_ALPN)
+            .await?;
+        let mut stream = DataStream::open(&connection).await?;
+        let grant = invitation.id();
+        file_transfer::open_guest_files(
+            &mut stream,
+            Some(grant),
+            FileScope::Original(Some(grant)),
+            |id| id == grant,
+        )
+        .await?;
+        stream.write_control(request).await?;
+        Ok((connection, stream))
+    }
+
+    async fn exercise(
+        receiver: &mut Receiver,
+        guest: &NativeClient,
+        invitation: &GuestInvitation,
+    ) -> TestResult {
+        for (index, action) in ["approve_file", "cancel_file", "reject_file"]
+            .into_iter()
+            .enumerate()
+        {
+            let offer = FileOffer {
+                id: format!("{index:032x}"),
+                name: format!("guest-{index}.txt"),
+                size: 6,
+                sha256: hex::encode(Sha256::digest(b"abcdef")),
+                tree_entries: None,
+                selected_destination: false,
+            };
+            let id = &offer.id;
+            let resume = file_transfer::FileFollowUp::Resume {
+                offer: offer.clone(),
+            };
+            let (first, mut stream) = request(guest, invitation, &offer).await?;
+            receiver.wait(id, "awaiting_approval", 0).await?;
+            receiver.decide("approve_file", id).await?;
+            assert!(matches!(
+                stream.read_control().await?,
+                Reply::Ready { offset: 0 }
+            ));
+            stream.write_chunk(b"abc").await?;
+            receiver.wait(id, "transferring", 3).await?;
+            // The real receiver may check the sender's retention between manual
+            // attempts. Keep the matching guest task in the sender's task table.
+            guest.runtime().files.tasks.restore(
+                &file_transfer::TaskRecord::<(), (), ()>::Send {
+                    checkpoint: file_transfer::SendCheckpoint {
+                        identity: file_transfer::TaskIdentity {
+                            offer: offer.clone(),
+                            peer: invitation.provider.id.to_string(),
+                            attempts: 1,
+                            guest_grant: Some(invitation.id()),
+                        },
+                        bytes: 3,
+                        resumed: 0,
+                        commit_possible: false,
+                    },
+                    source: (),
+                },
+                None,
+                false,
+            )?;
+            first.close(0u32.into(), b"transfer interrupted");
+            receiver.wait(id, "paused", 3).await?;
+
+            let (retry, _stream) = request(guest, invitation, &resume).await?;
+            receiver.wait(id, "awaiting_approval", 3).await?;
+            retry.close(0u32.into(), b"approval interrupted");
+            receiver.wait(id, "paused", 3).await?;
+
+            let staging = match receiver {
+                Receiver::Native(node) => {
+                    let path = node
+                        .file_tasks()
+                        .into_iter()
+                        .find(|t| t.id == *id)
+                        .unwrap()
+                        .local_path
+                        .unwrap();
+                    assert_eq!(std::fs::read(&path)?, b"abc");
+                    Some(path)
+                }
+                Receiver::Browser(browser) => {
+                    assert_eq!(browser.call("file_partial_size", json!([id])).await?, 3);
+                    None
+                }
+            };
+            let (retry, mut stream) = request(guest, invitation, &resume).await?;
+            receiver.wait(id, "awaiting_approval", 3).await?;
+            receiver.decide(action, id).await?;
+            if action != "approve_file" {
+                let (state, expected) = if action == "cancel_file" {
+                    ("cancelled", FileError::Cancelled)
+                } else {
+                    ("failed", FileError::Rejected)
+                };
+                assert!(
+                    matches!(stream.read_control().await?, Reply::Failed { reason } if reason == expected)
+                );
+                receiver.wait(id, state, 3).await?;
+                match receiver {
+                    Receiver::Native(_) => assert!(!staging.unwrap().try_exists()?),
+                    Receiver::Browser(browser) => {
+                        let names = browser.call("file_list", json!([])).await?;
+                        let partial = format!(".partial-{id}");
+                        assert!(
+                            !names
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|name| name.as_str() == Some(partial.as_str()))
+                        );
+                    }
+                }
+                retry.close(0u32.into(), b"done");
+                continue;
+            }
+
+            assert!(matches!(
+                stream.read_control().await?,
+                Reply::Ready { offset: 3 }
+            ));
+            stream.write_chunk(b"def").await?;
+            stream.write_chunk(&[]).await?;
+            stream.finish()?;
+            let Reply::Saved { receipt } = stream.read_control().await? else {
+                panic!("missing receipt for resumed file");
+            };
+            assert_eq!(receipt.sha256, offer.sha256);
+            receiver.wait(id, "complete", 6).await?;
+            // Let the receiver finish draining this stream and release its owner.
+            timeout(Duration::from_secs(10), retry.closed()).await?;
+            let (replay, mut stream) = request(guest, invitation, &resume).await?;
+            assert!(
+                matches!(stream.read_control().await?, Reply::Saved { receipt: saved } if saved == receipt)
+            );
+            replay.close(0u32.into(), b"done");
+            match receiver {
+                Receiver::Native(node) => {
+                    let task = node.file_tasks().into_iter().find(|t| t.id == *id).unwrap();
+                    assert_eq!(
+                        std::fs::read(task.saved_receive_path().unwrap())?,
+                        b"abcdef"
+                    );
+                }
+                Receiver::Browser(browser) => {
+                    let file = browser
+                        .call("file_hash", json!([receipt.saved_name, false]))
+                        .await?;
+                    assert_eq!(file["size"], 6);
+                    assert_eq!(file["sha256"], offer.sha256);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn run(browser: bool) -> TestResult {
+        let root = tempfile::tempdir()?;
+        let mut server = iroh_relay::server::ServerConfig::default();
+        server.relay = Some(iroh_relay::server::RelayConfig::new((
+            Ipv4Addr::LOCALHOST,
+            0,
+        )));
+        let relay = iroh_relay::server::Server::spawn(server).await?;
+        let url = relay.http_url().unwrap().to_string();
+        let config = ResourceConfig {
+            replacement: Some(vec![Resource {
+                url: url.clone(),
+                uses: [ResourceUse::DataRelay].into(),
+                limitation: "loopback fixture".into(),
+            }]),
+            lan_discovery: LanDiscovery::Disabled,
+            ..Default::default()
+        };
+        let rule = ServiceRule {
+            guests: true,
+            ..Default::default()
+        };
+        let expires = now() + 300;
+        let (mut receiver, invitation) = if browser {
+            let mut host = Browser::launch(&root.path().join("profiles")).await?;
+            let config = json!({"relays":[url],"rtc_enabled":false}).to_string();
+            let status = host.call("start", json!(["create", config])).await?;
+            let peer = status["id"].as_str().unwrap();
+            let address = EndpointAddr::new(peer.parse()?).with_relay_url(url.parse()?);
+            host.call("export_paper_recovery_card", json!([true]))
+                .await?;
+            host.call("acknowledge_recovery_saved", json!([])).await?;
+            host.call("enable_files", json!([])).await?;
+            host.call(
+                "set_service_rule",
+                json!([peer, "files", null, serde_json::to_string(&rule)?]),
+            )
+            .await?;
+            // WebAssembly i64 arguments accept decimal strings over the JSON pipe.
+            let invite = host
+                .call(
+                    "issue_guest",
+                    json!([serde_json::to_string(&address)?, expires.to_string()]),
+                )
+                .await?;
+            (
+                Receiver::Browser(host),
+                GuestInvitation::decode(invite.as_str().unwrap().as_bytes())?,
+            )
+        } else {
+            let node = NativeClient::create_with_resources(
+                root.path().join("provider"),
+                Ipv4Addr::LOCALHOST,
+                config.clone(),
+            )
+            .await?;
+            node.export_recovery_card(Some("test-passphrase")).await?;
+            node.acknowledge_recovery_saved().await?;
+            let directory = root.path().join("received");
+            std::fs::create_dir(&directory)?;
+            node.enable_files(&directory).await?;
+            node.set_service_rule(node.status().await.node.node_id, Service::Files, None, rule)
+                .await?;
+            let invitation = node.issue_guest(node.address(), expires).await?;
+            (Receiver::Native(node), invitation)
+        };
+        let guest = NativeClient::join_guest_with_resources(
+            root.path().join("guest"),
+            &invitation,
+            Ipv4Addr::LOCALHOST,
+            config,
+        )
+        .await?;
+        guest.redeem_guest().await?;
+        exercise(&mut receiver, &guest, &invitation).await?;
+        guest.close().await?;
+        match receiver {
+            Receiver::Native(node) => node.close().await?,
+            Receiver::Browser(mut host) => {
+                host.call("close", json!([])).await?;
+                assert!(host.child.wait().await?.success());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_guest_resume_after_approval_disconnect() -> TestResult {
+        run(false).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires current browser-probe/pkg, Playwright and PLAYWRIGHT_CHROMIUM_EXECUTABLE"]
+    async fn chromium_guest_resume_after_approval_disconnect() -> TestResult {
+        run(true).await
+    }
+}
+
+#[cfg(test)]
 mod storage_tests {
     use super::*;
 
@@ -3886,6 +4182,51 @@ mod storage_tests {
             next_entry: 1,
             current_offset: None,
         }
+    }
+
+    #[test]
+    fn abandon_removes_an_unconfirmed_sender_checkpoint_across_reopen() {
+        let profile = tempfile::tempdir().unwrap();
+        let id = "00000000000000000000000000000001";
+        let original = checkpoint(id, "sent.txt", b"saved");
+        let address = EndpointAddr::new(original.identity.peer.parse().unwrap());
+        journal::Journal::open(profile.path())
+            .unwrap()
+            .write(journal::Record::Send {
+                checkpoint: file_transfer::SendCheckpoint {
+                    identity: original.identity,
+                    bytes: 5,
+                    resumed: 2,
+                    commit_possible: true,
+                },
+                source: journal::Source {
+                    address,
+                    path: None,
+                    blake3: None,
+                },
+            })
+            .unwrap();
+        let open = || {
+            NativeFiles::open(
+                test_gate(),
+                ChannelContext::new(Default::default()).unwrap(),
+                profile.path(),
+                None,
+            )
+            .unwrap()
+        };
+        let files = open();
+        let restored = files.tasks.status_for(id).unwrap();
+        assert_eq!(restored.state, file_transfer::FileState::ResultUnconfirmed);
+        assert!(restored.can_check_saved);
+        assert_eq!((restored.bytes, restored.resumed_bytes), (5, 2));
+        assert_eq!(files.check_send(&restored.peer), Err(FileError::Rejected));
+
+        files.abandon(id).unwrap();
+        assert!(files.tasks.status_for(id).is_none());
+        assert!(!files.paused_sends.lock().unwrap().contains_key(id));
+        drop(files);
+        assert!(open().tasks.status_for(id).is_none());
     }
 
     #[tokio::test]
@@ -4007,6 +4348,137 @@ mod storage_tests {
     }
 
     #[tokio::test]
+    async fn revoked_peer_cannot_read_receipt_recovered_by_pending_companion_lookup()
+    -> Result<(), crate::native_client::ClientError> {
+        use crate::{
+            native_network::NativeNetwork,
+            native_services::{NativeServices, PolicyCommits},
+            service_policy::{Service, ServiceAction, ServiceRule},
+        };
+
+        // Pause only the companion's answer. Recovery, authorization and the
+        // reply below use the same journal and receiver path as a peer request.
+        struct Publication {
+            directory: PathBuf,
+            release: CancellationToken,
+        }
+        impl ExternalFileTransferBackend for Publication {
+            fn attachment_id(&self) -> Option<u64> {
+                Some(1)
+            }
+            fn receive_directory(&self) -> io::Result<Option<PathBuf>> {
+                Ok(Some(self.directory.clone()))
+            }
+            fn set_receive_directory(
+                &self,
+                directory: Option<PathBuf>,
+            ) -> FileBackendCall<'_, PathBuf> {
+                Box::pin(async move { Ok(directory.unwrap()) })
+            }
+            fn lookup_published<'a>(
+                &'a self,
+                offer: &'a FileOffer,
+                directory: &'a Path,
+            ) -> FileBackendCall<'a, Option<PathBuf>> {
+                Box::pin(async move {
+                    self.release.cancelled().await;
+                    let path = directory.join(&offer.name);
+                    Ok(path.try_exists()?.then_some(path))
+                })
+            }
+            fn accept_inbound<'a>(
+                &'a self,
+                _: &'a FileOffer,
+                _: &'a str,
+            ) -> FileBackendCall<'a, ReceiveBody> {
+                unreachable!("result lookup must not open a sink")
+            }
+            fn cleanup_partial<'a>(&'a self, _: &'a str) -> FileBackendCall<'a, ()> {
+                unreachable!("result lookup must not discard a partial")
+            }
+            fn open_approved_send_stream<'a>(
+                &'a self,
+                _: &'a str,
+                _: u32,
+                _: Option<u64>,
+                _: &'a Path,
+                _: u64,
+            ) -> FileBackendCall<'a, (u64, SendBody)> {
+                unreachable!("result lookup must not open a source")
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let node = NativeNetwork::create(root.path().join("node")).await?;
+        let member = node.node_key.verifying_key();
+        let peer = member.to_string();
+        let mut checkpoint = checkpoint("00000000000000000000000000000001", "saved.txt", b"saved");
+        checkpoint.identity.peer.clone_from(&peer);
+        let offer = checkpoint.identity.offer.clone();
+        let receipt = checkpoint.receipt(offer.name.clone());
+        let directory = root.path().join("received");
+        std::fs::create_dir(&directory)?;
+        std::fs::write(directory.join(&offer.name), b"saved")?;
+        journal::Journal::open(&node.directory)?.write(journal::Record::Receive {
+            checkpoint,
+            location: journal::Location::Companion {
+                directory: journal::StoredPath(directory.clone()),
+            },
+        })?;
+        let release = CancellationToken::new();
+        let files = Arc::new(NativeFiles::open_with_backend(
+            node.admission_gate().clone(),
+            ChannelContext::new(Default::default())?,
+            &node.directory,
+            None,
+            Some(Arc::new(Publication {
+                directory: directory.clone(),
+                release: release.clone(),
+            })),
+        )?);
+        files.enable(ReceiveDirectory::Fixed(directory)).await?;
+        let services = Arc::new(tokio::sync::Mutex::new(NativeServices::load(&node).await?));
+        let node = Arc::new(tokio::sync::Mutex::new(node));
+        let policy = PolicyCommits::new(&node, &services, &files);
+        policy.refresh_external_file_receiver().await?;
+        assert!(files.enabled());
+        let rule = |allowed, previous| {
+            let mut rule = ServiceRule::default();
+            rule.set_peer_allowed(member, allowed);
+            ServiceAction::SetRule {
+                provider: member,
+                service: Service::Files,
+                previous,
+                rule,
+            }
+        };
+        let revision = policy.apply(rule(true, None)).await?;
+
+        let request = FileRequest::FollowUp(file_transfer::FileFollowUp::CheckResult { offer });
+        let (stream, mut reply, _) = crate::data_stream::DataStream::local(4096);
+        let mut stream = file_transfer::FileStream::from_data(stream);
+        let mut answer = Box::pin(files.answer_receive_request(&request, &mut stream, &peer, None));
+        assert!(futures_util::poll!(answer.as_mut()).is_pending());
+        policy.apply(rule(false, Some(revision))).await?;
+        assert!(files.enabled());
+        release.cancel();
+        assert!(answer.await.is_none());
+        let mut bytes = vec![0; reply.read_u32().await? as usize];
+        reply.read_exact(&mut bytes).await?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes)?,
+            serde_json::json!({"type": "unknown"})
+        );
+        assert_eq!(
+            files.tasks.status_for(&receipt.id).unwrap().receipt,
+            Some(receipt)
+        );
+        drop(policy);
+        Arc::into_inner(node).unwrap().into_inner().close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn manual_continue_checks_the_original_saved_object_and_prefix() {
         use sha2::{Digest, Sha256};
 
@@ -4066,14 +4538,14 @@ mod storage_tests {
     #[tokio::test]
     async fn update_access_rejects_stale_snapshot_from_overwriting_revocation() {
         use crate::native_network::NativeNetwork;
-        use crate::native_services::NativeServices;
+        use crate::native_services::{NativeServices, PolicyCommits};
         use crate::service_policy::{Service, ServiceAction};
 
         let dir = tempfile::tempdir().unwrap();
         let node = NativeNetwork::create(dir.path().join("node"))
             .await
             .unwrap();
-        let mut services = NativeServices::load(&node).await.unwrap();
+        let services = NativeServices::load(&node).await.unwrap();
         let files = Arc::new(
             NativeFiles::open(
                 node.admission_gate().clone(),
@@ -4086,23 +4558,20 @@ mod storage_tests {
         let stale = services.access(&node).await.unwrap();
         assert_eq!(stale.ledger.records().len(), 0);
 
-        services
-            .apply(
-                &node,
-                &files,
-                ServiceAction::Declare {
-                    provider: node.node_key.verifying_key(),
-                    service: Service::Files,
-                    previous: None,
-                    capable: true,
-                    enabled: true,
-                },
-            )
+        let provider = node.node_key.verifying_key();
+        let node = Arc::new(tokio::sync::Mutex::new(node));
+        let services = Arc::new(tokio::sync::Mutex::new(services));
+        let policy = PolicyCommits::new(&node, &services, &files);
+        policy
+            .apply(ServiceAction::Declare {
+                provider,
+                service: Service::Files,
+                previous: None,
+                capable: true,
+                enabled: true,
+            })
             .await
             .unwrap();
-        let newer = services.access(&node).await.unwrap();
-        assert_eq!(newer.ledger.records().len(), 1);
-        files.update_access(newer);
         files.update_access(stale);
 
         let guard = files.access.lock().unwrap();
@@ -4113,7 +4582,8 @@ mod storage_tests {
             "stale snapshot must never overwrite newer revocation/policy state"
         );
         drop(guard);
-        node.close().await;
+        drop(policy);
+        Arc::into_inner(node).unwrap().into_inner().close().await;
     }
 
     #[tokio::test]

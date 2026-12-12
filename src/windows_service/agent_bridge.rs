@@ -163,6 +163,17 @@ struct StreamReadyInfo {
     topology: DisplayTopology,
 }
 
+struct ReadyAgentStream {
+    stream_id: u64,
+    ready: StreamReadyInfo,
+    egress: PriorityEgressTx,
+    bridge_cancel: CancellationToken,
+    frames_rx: mpsc::Receiver<io::Result<HostStreamItem>>,
+    controls_rx: mpsc::Receiver<HostControlItem>,
+    control_task: tokio::task::JoinHandle<()>,
+    audio: Arc<AudioInbox<AgentAudioControl>>,
+}
+
 #[derive(Clone)]
 struct PendingStreamReconfigure {
     reconfigure_epoch: u64,
@@ -1502,6 +1513,131 @@ impl AgentBridgeHub {
         false
     }
 
+    /// Registers a stream and waits for the Agent's StreamReady before handing
+    /// its channels to the consumer. Cancellation while waiting is a clean exit.
+    async fn start_stream(
+        &self,
+        codec: Codec,
+        mut initial_settings: StreamSettings,
+        parent: CancellationToken,
+    ) -> io::Result<Option<ReadyAgentStream>> {
+        let Some((agent_generation, egress)) = self.active_egress_with_generation() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Windows Desktop Agent is not connected",
+            ));
+        };
+
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        initial_settings.codec = codec;
+
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (frames_tx, frames_rx) =
+            mpsc::channel::<io::Result<HostStreamItem>>(STREAM_FRAME_BUFFER + 1);
+        let failure_tx = frames_tx
+            .clone()
+            .try_reserve_owned()
+            .expect("new stream channel");
+        let (controls_tx, controls_rx) = mpsc::channel(STREAM_CONTROL_BUFFER);
+        let (displays_tx, displays_rx) = watch::channel(None);
+        let cursor_slot = CoalescedCursorSlot::new();
+        let session_scope = SessionScope { stream_id };
+        let audio = Arc::new(AudioInbox::new(
+            session_scope,
+            0,
+            STREAM_AUDIO_BUFFER,
+            STREAM_CONTROL_BUFFER,
+        ));
+        let bridge_cancel = parent.child_token();
+
+        {
+            let mut slot = self.active_stream.lock().unwrap();
+            if let Some(previous) = slot.take() {
+                previous.cancel.cancel();
+            }
+            *slot = Some(ActiveStreamBridge {
+                session: session_scope,
+                agent_generation,
+                ready_tx: Some(ready_tx),
+                frames_tx,
+                failure_tx: Some(failure_tx),
+                displays_tx,
+                cursor_slot: Arc::clone(&cursor_slot),
+                audio: Arc::clone(&audio),
+                media: MediaReceiver::new(MediaWire::Agent, session_scope, EpochScope::default()),
+                pending_reconfigure: None,
+                cancel: bridge_cancel.clone(),
+            });
+        }
+
+        if !self.send_stream_start_serialized(&egress, stream_id, initial_settings) {
+            self.cleanup_stream(stream_id);
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Desktop Agent egress closed before StreamStart",
+            ));
+        }
+
+        let ready = tokio::select! {
+            biased;
+            res = tokio::time::timeout(STREAM_START_TIMEOUT, ready_rx) => {
+                match res {
+                    Ok(Ok(Ok(info))) => info,
+                    Ok(Ok(Err(err))) => {
+                        egress.send_p0_control(ControlMessage::StreamStop { stream_id });
+                        self.cleanup_stream(stream_id);
+                        return Err(err);
+                    }
+                    Ok(Err(_)) => {
+                        self.cleanup_stream(stream_id);
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "Desktop Agent disconnected before StreamReady",
+                        ));
+                    }
+                    Err(_) => {
+                        egress.send_p0_control(ControlMessage::StreamStop { stream_id });
+                        self.cleanup_stream(stream_id);
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Desktop Agent timed out waiting for StreamReady",
+                        ));
+                    }
+                }
+            }
+            _ = bridge_cancel.cancelled() => {
+                egress.send_p0_control(ControlMessage::StreamStop { stream_id });
+                self.cleanup_stream(stream_id);
+                return Ok(None);
+            }
+        };
+
+        let control_task = tokio::spawn(pump_reliable_controls(
+            displays_rx,
+            cursor_slot,
+            controls_tx,
+            bridge_cancel.child_token(),
+        ));
+
+        Ok(Some(ReadyAgentStream {
+            stream_id,
+            ready,
+            egress,
+            bridge_cancel,
+            frames_rx,
+            controls_rx,
+            control_task,
+            audio,
+        }))
+    }
+
+    fn cleanup_stream(&self, stream_id: u64) {
+        let mut slot = self.active_stream.lock().unwrap();
+        if let Some(stream) = slot.take_if(|stream| stream.session.stream_id == stream_id) {
+            stream.cancel.cancel();
+        }
+    }
+
     fn fail_stream_for_generation(&self, generation: u64, reason: &str) {
         let mut slot = self.active_stream.lock().unwrap();
         if let Some(stream) = slot.as_mut()
@@ -1565,115 +1701,24 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
         mut session: HostSession,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {
-            let Some((agent_generation, egress)) = self.hub.active_egress_with_generation() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "Windows Desktop Agent is not connected",
-                ));
-            };
-
-            let stream_id = self.hub.next_stream_id.fetch_add(1, Ordering::Relaxed);
-            let mut initial_settings = session.initial_settings();
-            initial_settings.codec = codec;
-
-            let (ready_tx, ready_rx) = oneshot::channel();
-            let (frames_tx, frames_rx) =
-                mpsc::channel::<io::Result<HostStreamItem>>(STREAM_FRAME_BUFFER + 1);
-            let failure_tx = frames_tx
-                .clone()
-                .try_reserve_owned()
-                .expect("new stream channel");
-            let (controls_tx, controls_rx) =
-                mpsc::channel::<HostControlItem>(STREAM_CONTROL_BUFFER);
-            let (displays_tx, displays_rx) = watch::channel(None);
-            let cursor_slot = CoalescedCursorSlot::new();
-            let session_scope = SessionScope { stream_id };
-            let audio = Arc::new(AudioInbox::new(
-                session_scope,
-                0,
-                STREAM_AUDIO_BUFFER,
-                STREAM_CONTROL_BUFFER,
-            ));
-            let bridge_cancel = session.cancellation().child_token();
-
-            {
-                let mut slot = self.hub.active_stream.lock().unwrap();
-                if let Some(previous) = slot.take() {
-                    previous.cancel.cancel();
-                }
-                *slot = Some(ActiveStreamBridge {
-                    session: session_scope,
-                    agent_generation,
-                    ready_tx: Some(ready_tx),
-                    frames_tx,
-                    failure_tx: Some(failure_tx),
-                    displays_tx,
-                    cursor_slot: Arc::clone(&cursor_slot),
-                    audio: Arc::clone(&audio),
-                    media: MediaReceiver::new(
-                        MediaWire::Agent,
-                        session_scope,
-                        EpochScope::default(),
-                    ),
-                    pending_reconfigure: None,
-                    cancel: bridge_cancel.clone(),
-                });
-            }
-
-            if !self
+            let Some(ReadyAgentStream {
+                stream_id,
+                ready,
+                egress,
+                bridge_cancel,
+                frames_rx,
+                controls_rx,
+                control_task,
+                audio,
+            }) = self
                 .hub
-                .send_stream_start_serialized(&egress, stream_id, initial_settings)
-            {
-                self.cleanup_stream(stream_id);
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "Desktop Agent egress closed before StreamStart",
-                ));
-            }
-
-            let ready = tokio::select! {
-                biased;
-                res = tokio::time::timeout(STREAM_START_TIMEOUT, ready_rx) => {
-                    match res {
-                        Ok(Ok(Ok(info))) => info,
-                        Ok(Ok(Err(err))) => {
-                            egress.send_p0_control(ControlMessage::StreamStop { stream_id });
-                            self.cleanup_stream(stream_id);
-                            return Err(err);
-                        }
-                        Ok(Err(_)) => {
-                            self.cleanup_stream(stream_id);
-                            return Err(io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                "Desktop Agent disconnected before StreamReady",
-                            ));
-                        }
-                        Err(_) => {
-                            egress.send_p0_control(ControlMessage::StreamStop { stream_id });
-                            self.cleanup_stream(stream_id);
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "Desktop Agent timed out waiting for StreamReady",
-                            ));
-                        }
-                    }
-                }
-                _ = bridge_cancel.cancelled() => {
-                    egress.send_p0_control(ControlMessage::StreamStop { stream_id });
-                    self.cleanup_stream(stream_id);
-                    return Ok(());
-                }
+                .start_stream(codec, session.initial_settings(), session.cancellation())
+                .await?
+            else {
+                return Ok(());
             };
-
             session.set_displays(ready.topology);
             session.set_initial_audio_state(AudioHostState::Unavailable, false);
-
-            let control_task = tokio::spawn(pump_reliable_controls(
-                displays_rx,
-                cursor_slot,
-                controls_tx,
-                bridge_cancel.child_token(),
-            ));
 
             let mut audio_sender = session.audio_sender();
             let audio_cancel = bridge_cancel.child_token();
@@ -1861,24 +1906,12 @@ impl DesktopStreamHost for AgentDesktopStreamHost {
                 input_generation: final_gen,
             });
             egress.send_p0_control(ControlMessage::StreamStop { stream_id });
-            self.cleanup_stream(stream_id);
+            self.hub.cleanup_stream(stream_id);
             let _ = control_task.await;
             let _ = audio_task.await;
             let _ = pump_task.await;
             result
         })
-    }
-}
-
-impl AgentDesktopStreamHost {
-    fn cleanup_stream(&self, stream_id: u64) {
-        let mut slot = self.hub.active_stream.lock().unwrap();
-        if slot
-            .as_ref()
-            .is_some_and(|s| s.session.stream_id == stream_id)
-        {
-            slot.take();
-        }
     }
 }
 
@@ -2282,58 +2315,6 @@ pub(crate) async fn run_stream_suspension_coordinator(
     }
 }
 
-/// Probes whether `node_dir` already contains persisted MioCube node state.
-///
-/// Returns:
-/// - `Ok(false)` ONLY when `node_dir` does not exist (`NotFound`) or is a
-///   readable directory containing none of the persisted node-state markers.
-/// - `Ok(true)` when any persisted node-state marker exists.
-/// - `Err(io::Error)` on real filesystem failures (e.g., `PermissionDenied`,
-///   broken path, or non-directory at `node_dir`) so callers never silently
-///   collapse an unreadable initialized node into "fresh un-onboarded".
-#[cfg(any(windows, test))]
-pub(crate) fn probe_initialized_node_state(node_dir: &std::path::Path) -> io::Result<bool> {
-    let meta = match std::fs::metadata(node_dir) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    if !meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("node state path '{}' is not a directory", node_dir.display()),
-        ));
-    }
-    const NODE_STATE_MARKERS: &[&str] = &[
-        "node.key",
-        "network.anchor",
-        "management.sqlite",
-        // Legacy / compatibility marker names
-        "anchor",
-        "management.db",
-        "identity.key",
-        "migration.invitation",
-        "migration.managed",
-        "migration.restart",
-        "replacement.source",
-        "replacement.retired",
-    ];
-    for name in NODE_STATE_MARKERS {
-        if node_dir.join(name).try_exists()? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Returns `true` when `node_dir` already contains persisted MioCube node state.
-/// Prefer [`probe_initialized_node_state`] whenever filesystem errors must be
-/// propagated rather than collapsed.
-#[cfg(any(windows, test))]
-pub(crate) fn has_initialized_node_state(node_dir: &std::path::Path) -> bool {
-    probe_initialized_node_state(node_dir).unwrap_or(false)
-}
-
 /// Bounded backoff schedule used when retrying recoverable Session 0
 /// `NativeClient` open failures (`HostLease` contention or transient startup errors).
 #[cfg(any(windows, test))]
@@ -2358,6 +2339,8 @@ pub(crate) fn unattended_open_retry_delay(attempt: usize) -> Duration {
 #[cfg(any(windows, test))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum UnattendedOpenError {
+    #[cfg(windows)]
+    InspectFailed(String),
     /// Another process temporarily holds the directory's `HostLease`.
     LeaseContention {
         node_dir: std::path::PathBuf,
@@ -2375,6 +2358,8 @@ impl UnattendedOpenError {
     /// Classifies whether this failure should be retried with bounded backoff.
     pub(crate) fn is_retryable(&self) -> bool {
         match self {
+            #[cfg(windows)]
+            Self::InspectFailed(_) => true,
             Self::LeaseContention { .. } | Self::OpenFailed { .. } => true,
         }
     }
@@ -2384,6 +2369,10 @@ impl UnattendedOpenError {
 impl std::fmt::Display for UnattendedOpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(windows)]
+            Self::InspectFailed(detail) => {
+                write!(f, "could not inspect Session 0 node state: {detail}")
+            }
             Self::LeaseContention { node_dir, detail } => write!(
                 f,
                 "Session 0 HostLease contention at '{}': {detail}",
@@ -2491,9 +2480,8 @@ impl ServiceClientCoordinator {
     /// - Returns `Ok(false)` ONLY when no initialized node state exists on disk
     ///   (fresh installation awaiting onboarding).
     /// - Returns `Ok(true)` when the node is opened and subsystems are attached.
-    /// - Returns `Err(UnattendedOpenError)` when initialized node state exists
-    ///   but `HostLease::acquire` or `NativeClient::open` fails, retaining the
-    ///   error text on this coordinator rather than silently collapsing to idle.
+    /// - Returns `Err(UnattendedOpenError)` if inspection, lease acquisition or
+    ///   opening fails, retaining the error rather than silently going idle.
     pub(crate) async fn try_open_unattended(
         &mut self,
         data_dir: &std::path::Path,
@@ -2503,17 +2491,9 @@ impl ServiceClientCoordinator {
             return Ok(true);
         }
 
-        let nested = data_dir.join("node");
-        let probe = match std::fs::metadata(&nested) {
-            Ok(_) => probe_initialized_node_state(&nested).map(|exists| (nested.clone(), exists)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                probe_initialized_node_state(data_dir)
-                    .map(|exists| (data_dir.to_path_buf(), exists))
-            }
-            Err(error) => Err(error),
-        };
-        let node_dir = match probe {
-            Ok((node_dir, false)) => {
+        use super::config::{NodeDirectory, resolve_node_directory};
+        let node_dir = match resolve_node_directory(data_dir) {
+            Ok(NodeDirectory::Fresh { node_dir }) => {
                 self.last_open_error = None;
                 info!(
                     data_dir = %data_dir.display(),
@@ -2522,12 +2502,9 @@ impl ServiceClientCoordinator {
                 );
                 return Ok(false);
             }
-            Ok((node_dir, true)) => node_dir,
+            Ok(NodeDirectory::Existing { node_dir }) => node_dir,
             Err(err) => {
-                let open_err = UnattendedOpenError::OpenFailed {
-                    node_dir: nested,
-                    detail: format!("failed to inspect node state directory: {err}"),
-                };
+                let open_err = UnattendedOpenError::InspectFailed(err.to_string());
                 self.last_open_error = Some(open_err.to_string());
                 warn!(
                     data_dir = %data_dir.display(),
@@ -2769,74 +2746,26 @@ impl AgentBridgeHub {
     pub(crate) async fn open_test_stream(
         self: &Arc<Self>,
         codec: Codec,
-        mut settings: StreamSettings,
+        settings: StreamSettings,
     ) -> io::Result<TestStreamHandle> {
-        settings.codec = codec;
-        let Some((generation, egress)) = self.active_egress_with_generation() else {
+        let Some(ReadyAgentStream {
+            stream_id,
+            ready,
+            egress,
+            bridge_cancel,
+            frames_rx: video_rx,
+            controls_rx: control_rx,
+            audio,
+            ..
+        }) = self
+            .start_stream(codec, settings, CancellationToken::new())
+            .await?
+        else {
             return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "Windows Desktop Agent is not connected",
+                io::ErrorKind::Interrupted,
+                "stream cancelled",
             ));
         };
-        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        let (ready_tx, ready_rx) = oneshot::channel();
-        let (frames_tx, video_rx) = mpsc::channel(STREAM_FRAME_BUFFER + 1);
-        let failure_tx = frames_tx
-            .clone()
-            .try_reserve_owned()
-            .expect("new stream channel");
-        let (controls_tx, control_rx) = mpsc::channel(STREAM_CONTROL_BUFFER);
-        let (displays_tx, displays_rx) = watch::channel(None);
-        let cursor_slot = CoalescedCursorSlot::new();
-        let session_scope = SessionScope { stream_id };
-        let audio = Arc::new(AudioInbox::new(
-            session_scope,
-            0,
-            STREAM_AUDIO_BUFFER,
-            STREAM_CONTROL_BUFFER,
-        ));
-        let bridge_cancel = CancellationToken::new();
-
-        {
-            let mut slot = self.active_stream.lock().unwrap();
-            if let Some(prev) = slot.replace(ActiveStreamBridge {
-                session: session_scope,
-                agent_generation: generation,
-                ready_tx: Some(ready_tx),
-                frames_tx,
-                failure_tx: Some(failure_tx),
-                displays_tx,
-                cursor_slot: Arc::clone(&cursor_slot),
-                audio: Arc::clone(&audio),
-                media: MediaReceiver::new(MediaWire::Agent, session_scope, EpochScope::default()),
-                pending_reconfigure: None,
-                cancel: bridge_cancel.clone(),
-            }) {
-                prev.cancel.cancel();
-            }
-        }
-
-        if !self.send_stream_start_serialized(&egress, stream_id, settings) {
-            self.cleanup_stream(stream_id);
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "failed to send StreamStart",
-            ));
-        }
-
-        let ready = tokio::time::timeout(Duration::from_secs(5), ready_rx)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "StreamReady timeout"))?
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::BrokenPipe, "Agent dropped before ready")
-            })??;
-
-        tokio::spawn(pump_reliable_controls(
-            displays_rx,
-            cursor_slot,
-            controls_tx,
-            bridge_cancel.child_token(),
-        ));
 
         let (test_audio_tx, test_audio_rx) = mpsc::channel(STREAM_AUDIO_BUFFER);
         let audio_cancel = bridge_cancel.child_token();
@@ -2882,18 +2811,6 @@ impl AgentBridgeHub {
             egress,
             hub: Arc::clone(self),
         })
-    }
-
-    pub(crate) fn cleanup_stream(&self, stream_id: u64) {
-        let mut slot = self.active_stream.lock().unwrap();
-        if slot
-            .as_ref()
-            .is_some_and(|s| s.session.stream_id == stream_id)
-        {
-            if let Some(prev) = slot.take() {
-                prev.cancel.cancel();
-            }
-        }
     }
 }
 
@@ -3046,38 +2963,16 @@ mod generation_state_tests {
     }
 
     #[test]
-    fn unattended_node_state_detection_and_backoff_distinguish_uninitialized_from_open_errors() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let missing = temp.path().join("does-not-exist");
-        assert!(!has_initialized_node_state(&missing));
-
-        let empty = temp.path().join("empty-node");
-        std::fs::create_dir_all(&empty).expect("mkdir");
-        assert!(!has_initialized_node_state(&empty));
-        // A leftover HostLease lock file alone is not an initialized node.
-        std::fs::write(empty.join("host.lock"), b"1234").expect("write lock");
-        assert!(!has_initialized_node_state(&empty));
-
-        // Persisted node identity or management DB marks the directory as initialized.
-        let with_key = temp.path().join("with-key");
-        std::fs::create_dir_all(&with_key).expect("mkdir");
-        std::fs::write(with_key.join("node.key"), b"key").expect("write key");
-        assert!(has_initialized_node_state(&with_key));
-
-        let with_db = temp.path().join("with-db");
-        std::fs::create_dir_all(&with_db).expect("mkdir");
-        std::fs::write(with_db.join("management.db"), b"db").expect("write db");
-        assert!(has_initialized_node_state(&with_db));
-
+    fn unattended_open_failures_retry_with_bounded_backoff() {
         let lease_err = UnattendedOpenError::LeaseContention {
-            node_dir: with_key.clone(),
+            node_dir: "node".into(),
             detail: "already locked".to_owned(),
         };
         assert!(lease_err.is_retryable());
         assert!(lease_err.to_string().contains("HostLease contention"));
 
         let open_err = UnattendedOpenError::OpenFailed {
-            node_dir: with_db.clone(),
+            node_dir: "node".into(),
             detail: "transient io".to_owned(),
         };
         assert!(open_err.is_retryable());
@@ -3088,31 +2983,6 @@ mod generation_state_tests {
         assert_eq!(unattended_open_retry_delay(1), Duration::from_secs(2));
         assert_eq!(unattended_open_retry_delay(5), Duration::from_secs(30));
         assert_eq!(unattended_open_retry_delay(99), Duration::from_secs(30));
-    }
-
-    #[test]
-    fn probe_initialized_node_state_detects_real_markers_and_propagates_fs_errors() {
-        let temp = tempfile::tempdir().expect("tempdir");
-
-        // Real network.anchor and management.sqlite markers from native_network.rs.
-        let with_anchor = temp.path().join("with-anchor");
-        std::fs::create_dir_all(&with_anchor).expect("mkdir");
-        std::fs::write(with_anchor.join("network.anchor"), b"anchor").expect("write anchor");
-        assert_eq!(probe_initialized_node_state(&with_anchor).unwrap(), true);
-
-        let with_sqlite = temp.path().join("with-sqlite");
-        std::fs::create_dir_all(&with_sqlite).expect("mkdir");
-        std::fs::write(with_sqlite.join("management.sqlite"), b"sqlite").expect("write sqlite");
-        assert_eq!(probe_initialized_node_state(&with_sqlite).unwrap(), true);
-
-        // Non-directory at node_dir must return Err rather than silently Ok(false).
-        let not_a_dir = temp.path().join("not-a-dir");
-        std::fs::write(&not_a_dir, b"corrupt").expect("write file");
-        assert!(probe_initialized_node_state(&not_a_dir).is_err());
-
-        // Missing path cleanly returns Ok(false).
-        let missing = temp.path().join("missing-node-dir");
-        assert_eq!(probe_initialized_node_state(&missing).unwrap(), false);
     }
 
     #[tokio::test]
@@ -3130,7 +3000,9 @@ mod generation_state_tests {
                 cancel: CancellationToken::new(),
             });
         }
-        hub.desktop_input.focus_generation.store(5, Ordering::Release);
+        hub.desktop_input
+            .focus_generation
+            .store(5, Ordering::Release);
 
         let host = hub.desktop_input_host();
         let esc_down = Input::Key {

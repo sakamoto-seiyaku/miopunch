@@ -5,9 +5,9 @@ use miocube_types::host_ipc::{
     LocalApiEnvelope, LocalApiEvent, LocalApiRequest, LocalApiResponse, LocalApiServerMessage,
     LocalApiStreamSpec,
 };
-use miopunch_native_probe::windows_service::{
-    BinaryChannelKind, FrameKind, FrameReader, IpcError, WRITE_TIMEOUT,
-    ipc::{write_binary_frame_with_timeout, write_json_frame_with_timeout},
+use miopunch_native_probe::local_frame::{
+    BinaryChannelKind, BinaryFrame, FrameFault, FrameKind, FrameReader, WRITE_TIMEOUT,
+    write_binary_frame_with_timeout, write_json_frame_with_timeout,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
 use zeroize::Zeroizing;
@@ -98,17 +98,16 @@ impl Endpoint {
 mod windows {
     use std::{
         fmt::Write as _,
-        io::Cursor,
         mem::{MaybeUninit, size_of},
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        path::{Component, Path},
+        path::Path,
         time::Duration,
     };
 
-    use miocube_core::file_transfer::source_digest;
     use miocube_types::host_ipc::{DEFAULT_SERVICE_NAME, sanitize_pipe_component};
-    use miopunch_native_probe::windows_service::{
-        ipc::connect_authenticated_service_pipe_with_retry, scm::try_query_service_process_status,
+    use miopunch_native_probe::{
+        connect_authenticated_service_pipe_with_retry,
+        windows_service::scm::try_query_service_process_status,
     };
     use windows_sys::Win32::{
         Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE},
@@ -127,7 +126,6 @@ mod windows {
     };
 
     use super::*;
-    use crate::file_stream::SeekSource;
 
     const PIPE_PREFIX: &str = r"\\.\pipe\";
 
@@ -168,7 +166,7 @@ mod windows {
                         "select a standalone --data-dir or a managed --service-name, not both",
                     ));
                 }
-                let profile = profile_name(dir).await?;
+                let profile = profile_name(dir)?;
                 let sid = current_user_sid()
                     .map_err(|error| CliError::io(error, "read Windows user SID"))?;
                 let name = format!("{PIPE_PREFIX}{STANDALONE_PREFIX}{sid}.{profile}");
@@ -196,7 +194,7 @@ mod windows {
         connect_authenticated_service_pipe_with_retry(pipe_name, pid, CONNECT_TIMEOUT)
             .await
             .map_err(|error| match error {
-                IpcError::Io(error) => connect_error(pipe_name, error),
+                FrameFault::Io(error) => connect_error(pipe_name, error),
                 other => ipc_error(other),
             })
     }
@@ -276,9 +274,7 @@ mod windows {
         Ok(())
     }
 
-    // Same profile key as the standalone Windows launcher: basename followed by
-    // the first 12 hex digits of SHA-256 over the normalized UTF-8 path.
-    async fn profile_name(path: &Path) -> Result<String> {
+    fn profile_name(path: &Path) -> Result<String> {
         let path =
             std::path::absolute(path).map_err(|error| CliError::io(error, "resolve --data-dir"))?;
         let basename = path
@@ -287,31 +283,18 @@ mod windows {
             .filter(|name| !name.trim().is_empty())
             .ok_or_else(|| CliError::usage("--data-dir needs a valid profile name"))?;
         let basename = sanitize_pipe_component(basename);
-        let mut root = String::new();
-        let mut segments = Vec::new();
-        for component in path.components() {
-            match component {
-                Component::Prefix(prefix) => {
-                    let prefix = prefix.as_os_str().to_string_lossy().replace('\\', "/");
-                    root.push_str(prefix.strip_prefix("//?/").unwrap_or(&prefix));
-                }
-                Component::RootDir => root.push('/'),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    segments.pop();
-                }
-                Component::Normal(segment) => segments.push(segment.to_string_lossy()),
-            }
-        }
-        root.push_str(&segments.join("/"));
-        let normalized = root.to_lowercase();
-        let digest = source_digest(
-            &mut SeekSource(Cursor::new(normalized.as_bytes())),
-            normalized.len() as u64,
-        )
-        .await
-        .map_err(|error| CliError::failed(format!("compute standalone profile key: {error}")))?;
-        Ok(format!("{basename}-{}", &digest[..12]))
+        Ok(miocube_types::profile_key::profile_key_for_path(
+            &path, &basename, true,
+        ))
+    }
+
+    #[test]
+    fn data_dir_matches_the_hosts_validated_profile_key() {
+        // Keep this legacy key in sync with the validate_data_dir fixture in the host.
+        assert_eq!(
+            profile_name(Path::new(r"c:\USERS\alice\.\unused\..\Work-1")).unwrap(),
+            "Work-1-da51904d4141"
+        );
     }
 
     // GetCurrentProcessToken is a pseudo-handle and must not be closed.
@@ -374,9 +357,9 @@ mod windows {
 #[cfg(windows)]
 pub(crate) use windows::current_user_sid;
 
-fn ipc_error(error: IpcError) -> CliError {
+fn ipc_error(error: FrameFault) -> CliError {
     match error {
-        IpcError::Io(error)
+        FrameFault::Io(error)
             if matches!(
                 error.kind(),
                 io::ErrorKind::UnexpectedEof
@@ -386,8 +369,8 @@ fn ipc_error(error: IpcError) -> CliError {
         {
             CliError::new(Exit::Unavailable, format!("LocalAPI disconnected: {error}"))
         }
-        IpcError::Io(error) => CliError::io(error, "LocalAPI"),
-        IpcError::UnauthorizedClient(message) => CliError::new(Exit::PermissionDenied, message),
+        FrameFault::Io(error) => CliError::io(error, "LocalAPI"),
+        FrameFault::UnauthorizedClient(message) => CliError::new(Exit::PermissionDenied, message),
         other => CliError::failed(format!("LocalAPI: {other}")),
     }
 }
@@ -517,20 +500,21 @@ impl<R: AsyncRead + Unpin> StreamReader<R> {
     // FrameReader retains partially read frames when selected alongside input/resize.
     pub async fn next(&mut self) -> Result<StreamFrame> {
         loop {
-            let (kind, mut payload) = self
+            let (kind, payload) = self
                 .frames
                 .read_raw_frame(&mut self.reader)
                 .await
                 .map_err(ipc_error)?;
             match kind {
-                FrameKind::BinaryPayload
-                    if payload.first() == Some(&(BinaryChannelKind::LocalApiStream as u8)) =>
-                {
-                    payload.remove(0);
-                    return Ok(StreamFrame::Data(payload));
-                }
                 FrameKind::BinaryPayload => {
-                    return Err(CliError::failed("unexpected LocalAPI binary channel"));
+                    let Ok(BinaryFrame {
+                        channel: BinaryChannelKind::LocalApiStream,
+                        payload,
+                    }) = BinaryFrame::decode(payload)
+                    else {
+                        return Err(CliError::failed("unexpected LocalAPI binary channel"));
+                    };
+                    return Ok(StreamFrame::Data(payload));
                 }
                 FrameKind::ControlJson => match decode_message(payload)? {
                     LocalApiServerMessage::Response { result, .. } => {
@@ -605,5 +589,56 @@ impl<W: AsyncWrite + Unpin> StreamWriter<W> {
         let id = self.next_request;
         self.next_request += 1;
         send_request(&mut self.writer, id, request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::OsStr, path::Path, time::Duration};
+
+    use clap::Parser;
+    use tokio::time::timeout;
+
+    use super::Endpoint;
+    use crate::Cli;
+
+    fn endpoint_for(dir: &Path) -> Endpoint {
+        Cli::try_parse_from([
+            OsStr::new("miocube"),
+            OsStr::new("--data-dir"),
+            dir.as_os_str(),
+            OsStr::new("status"),
+        ])
+        .unwrap()
+        .endpoint
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn data_dir_connects_to_the_localapi_socket_inside_the_profile() {
+        let dir = crate::tests::Scratch::new();
+        let listener = tokio::net::UnixListener::bind(dir.path().join("localapi.sock")).unwrap();
+        let _client = endpoint_for(dir.path()).connect().await.unwrap();
+        let _accepted = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn data_dir_connects_to_the_standalone_hosts_profile_pipe() {
+        use miopunch_native_probe::windows_service::scm::StandaloneCliPipe;
+
+        let parent = format!("miocube-cli-test-{}", std::process::id());
+        let relative = Path::new(&parent).join("Work-1");
+        let host_path = std::env::current_dir().unwrap().join(&relative);
+        let key = miocube_types::profile_key::profile_key_for_path(&host_path, "Work-1", true);
+        let mut listener = StandaloneCliPipe::bind(Some(&key)).unwrap();
+        let _client = endpoint_for(&relative).connect().await.unwrap();
+        let _accepted = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

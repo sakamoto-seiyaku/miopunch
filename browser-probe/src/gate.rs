@@ -291,7 +291,8 @@ impl BrowserGate {
         if changed {
             // The installed resource policy, not RelayMap or learned
             // candidates, owns permission at the relay actor's send boundary.
-            let mut origins: BTreeSet<_> = Self::permitted_relay_origins(saved).into_iter().collect();
+            let mut origins: BTreeSet<_> =
+                Self::permitted_relay_origins(saved).into_iter().collect();
             if let Some(inactive) = saved.migration_relay_node() {
                 origins.extend(Self::permitted_relay_origins(inactive));
             }
@@ -603,7 +604,9 @@ impl BrowserGate {
         let Some(resources) = saved.resources.as_ref() else {
             return Vec::new();
         };
-        resources.allowed_relays().unwrap_or_default()
+        resources
+            .allowed_relays()
+            .unwrap_or_default()
             .iter()
             .filter_map(|url| origin(url.as_str()).ok())
             .collect()
@@ -616,7 +619,6 @@ impl BrowserGate {
         report: serde_json::Value,
     ) {
         let mut gate = self.0.lock().unwrap();
-        // The existing admission proof bound is 32 concurrent member Ms.
         // Closed diagnostics must not grow with a long-running page's retries.
         if gate.member_reports.len() >= 32 {
             let live: std::collections::BTreeSet<_> = gate
@@ -757,7 +759,7 @@ impl BrowserGate {
         iroh::TransportAddr,
         serde_json::Value,
     )> {
-        use crate::member_path_protocol::RelayValidation;
+        use crate::member_path_protocol::{RelayValidation, pack_relay_offer};
         let mut local_candidate_count: Option<usize> = None;
         let mut remote_candidate_count: Option<usize> = None;
         let mut mutually_allowed_count: Option<usize> = None;
@@ -777,13 +779,7 @@ impl BrowserGate {
         let allowed = Self::permitted_relay_origins(&saved);
         let permits =
             |url: &RelayUrl| origin(url.as_str()).is_ok_and(|value| allowed.contains(&value));
-        let local: Vec<RelayUrl> = connection
-            .addr()
-            .relay_urls()
-            .filter(|url| permits(url))
-            .take(4)
-            .cloned()
-            .collect();
+        let local = pack_relay_offer(connection.addr().relay_urls().filter(|url| permits(url)))?;
         local_candidate_count = Some(local.len());
         self.remember_relay_check(connection, "begin", serde_json::json!({"localCandidateCount":local_candidate_count,"storageGateCheckPassed":storage_gate_checked}));
         let exchange = RelayValidation::begin(connection, local).await?;
@@ -791,12 +787,11 @@ impl BrowserGate {
         mutually_allowed_count = Some(exchange.candidates.iter().filter(|url| permits(url)).count());
         self.remember_relay_check(connection, "exchange", serde_json::json!({"localCandidateCount":local_candidate_count,"remoteCandidateCount":remote_candidate_count,"mutuallyAllowedCount":mutually_allowed_count,"storageGateCheckPassed":storage_gate_checked}));
         let stream_id = exchange.stream_id.clone();
-        let remote = exchange.candidates.iter().find(|url| permits(url)).cloned();
         let mut opening = None;
         let mut fresh = None;
         // Keep the fresh proof until both peers finish their validation.
         let validation = async {
-            let remote = remote.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "no mutually permitted relay"))?;
+            let remote = exchange.select_relay(permits)?;
             let started = n0_future::time::Instant::now();
             let wall_time=js_sys::Date::now();
             let started_utc_ms=(wall_time.is_finite()&&wall_time>=0.0).then_some(wall_time as u128);
@@ -994,9 +989,8 @@ impl BrowserGate {
             .retain(|_, source| source.original.is_open());
         let stable = connection.stable_id();
         if !gate.rtc_qualifications.contains_key(&stable) {
-            if gate.rtc_qualifications.len() >= 32 {
-                return Err(error("too many concurrent proved member paths"));
-            }
+            // At most one source per admitted connection. Independent control
+            // sessions are already bounded at admission.
             let current = gate
                 .qualification_revision
                 .load(std::sync::atomic::Ordering::Acquire);
@@ -1433,8 +1427,8 @@ impl BrowserGate {
         gate.proofs.retain(BootstrapProof::is_live);
         gate.control_sessions
             .retain(|_, session| session.connection.is_open());
-        // Each live session owns at most one proof. Reserve its slot before
-        // publishing either entry, independently of long-lived fused members.
+        // Independent control sessions must reserve a slot before publishing
+        // their proof. Fused standby retention is enforced after handoff.
         if gate.control_sessions.contains_key(&connection.stable_id())
             || !crate::standby_schedule::has_gate_slot(
                 gate.control_sessions
@@ -1805,7 +1799,11 @@ impl BrowserGate {
     }
 
     pub(super) fn live_fused_members(&self) -> std::collections::BTreeSet<iroh::EndpointId> {
-        self.0.lock().unwrap().connections.iter()
+        self.0
+            .lock()
+            .unwrap()
+            .connections
+            .iter()
             .filter_map(|weak| weak.upgrade())
             .filter(|connection| {
                 connection.alpn() == member_services::FUSED_MEMBER_ALPN

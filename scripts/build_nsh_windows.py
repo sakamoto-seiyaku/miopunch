@@ -26,6 +26,11 @@ from cargo_cache import (
     summarize_failure_tail,
 )
 from pin_artifact import create_artifact_directory, pin_artifact, sha256
+from prepare_windows_wintun import (
+    WINTUN_DLL_SHA256,
+    WINTUN_LICENSE_SHA256,
+    ensure_wintun_runtime,
+)
 
 DEFAULT_JOBS = max(1, min(os.cpu_count() or 4, 6))
 WINDOWS_TARGET = "x86_64-pc-windows-gnu"
@@ -103,7 +108,7 @@ def media_runtime_files():
     ]
 
 
-def pin_nsh_bundle(mode, exe, cli, shell_dll, runtime):
+def pin_nsh_bundle(mode, exe, cli, shell_dll, runtime, wintun):
     """Pin one deployable layout under the shared build lease."""
     bundle = ARTIFACTS / "runs" / f"win-nsh-{mode}-{time.time_ns()}-{os.getpid()}"
     with ExitStack() as active:
@@ -114,6 +119,11 @@ def pin_nsh_bundle(mode, exe, cli, shell_dll, runtime):
                     pin_artifact(binary, bundle / binary.name)
             for source, relative in runtime:
                 pin_artifact(source, bundle / "media-runtime" / relative)
+            for name, expected in (("wintun.dll", WINTUN_DLL_SHA256),
+                                   ("WINTUN-LICENSE.txt", WINTUN_LICENSE_SHA256)):
+                pinned = pin_artifact(wintun / name, bundle / name)
+                if sha256(pinned) != expected:
+                    raise RuntimeError(f"bundled Wintun file fails integrity verification: {name}")
         except (OSError, RuntimeError, ValueError):
             shutil.rmtree(bundle)
             raise
@@ -149,11 +159,14 @@ def build(args, target, output):
         "shareShellDll": None,
         "bundle": None,
         "cliBinary": None,
+        "wintunDll": None,
+        "wintunDllSha256": None,
         "phases": {},
         "receipt": str(output / "receipt.json"),
     }
     last_phase = "cargo"
     try:
+        wintun = ensure_wintun_runtime(ROOT) if subcommand == "build" else None
         require_mingw_tools()
         env = build_environment(target)
         with cache_lease(target, max_cache=max_cache) as before:
@@ -180,10 +193,12 @@ def build(args, target, output):
                     shell_dll = exe.with_name("miocube_share_shell.dll")
             if code == 0 and subcommand == "build":
                 last_phase = "bundle"
-                bundle = pin_nsh_bundle(args.mode, exe, cli, shell_dll, runtime)
+                bundle = pin_nsh_bundle(args.mode, exe, cli, shell_dll, runtime, wintun)
                 receipt["bundle"] = str(bundle)
                 receipt["binary"] = str(bundle / exe.name)
                 receipt["cliBinary"] = str(bundle / cli.name)
+                receipt["wintunDll"] = str(bundle / "wintun.dll")
+                receipt["wintunDllSha256"] = WINTUN_DLL_SHA256
                 if shell_dll is not None:
                     receipt["shareShellDll"] = str(bundle / shell_dll.name)
             receipt["diskAfter"] = disk_state(target)

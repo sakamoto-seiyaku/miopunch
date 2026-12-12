@@ -10,17 +10,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use iroh::{RelayConfig, RelayMap, RelayUrl};
+use miocube_core::resource_origin::ResourceOrigin;
+pub use miocube_core::resource_origin::ResourceUse;
 use p2panda_core::{Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-pub enum ResourceUse {
-    Observation,
-    Lookup,
-    Signaling,
-    DataRelay,
-}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Resource {
@@ -207,23 +201,27 @@ impl ResourceConfig {
     }
 
     pub fn allows(&self, url: &str, usage: ResourceUse) -> bool {
-        let Some(origin) = resource_origin(url) else {
+        let Some(origin) = ResourceOrigin::native(url) else {
             return false;
         };
+        self.permits_use(&origin, usage)
+            && self.configured_resources().iter().any(|resource| {
+                ResourceOrigin::native(&resource.url)
+                    .is_some_and(|grant| grant.grants(&resource.uses, &origin, usage))
+            })
+    }
+
+    fn configured_resources(&self) -> &[Resource] {
+        self.replacement
+            .as_ref()
+            .unwrap_or(&self.defaults.resources)
+    }
+
+    fn permits_use(&self, origin: &ResourceOrigin, usage: ResourceUse) -> bool {
         !self.disabled_uses.contains(&usage)
-            && !self
-                .disabled
-                .iter()
-                .any(|(disabled, purpose)| *purpose == usage && same_contact_origin(disabled, url))
-            && self
-                .replacement
-                .as_ref()
-                .unwrap_or(&self.defaults.resources)
-                .iter()
-                .any(|resource| {
-                    resource_origin(&resource.url).as_ref() == Some(&origin)
-                        && resource.uses.contains(&usage)
-                })
+            && !self.disabled.iter().any(|(url, purpose)| {
+                ResourceOrigin::native(url).is_some_and(|deny| deny.denies(*purpose, origin, usage))
+            })
     }
 
     /// Freeze the same startup consent as `allows`, without reparsing the
@@ -231,42 +229,24 @@ impl ResourceConfig {
     pub(crate) fn prepare_resource_permission(
         &self,
     ) -> impl Fn(&RelayUrl, ResourceUse) -> bool + Send + Sync + use<> {
-        let allowed: Vec<(RelayUrl, BTreeSet<ResourceUse>)> = self
-            .replacement
-            .as_ref()
-            .unwrap_or(&self.defaults.resources)
+        let allowed: Vec<_> = self
+            .configured_resources()
             .iter()
             .filter_map(|resource| {
-                let url = resource.url.parse().ok()?;
-                let uses = resource
+                let origin = ResourceOrigin::native(&resource.url)?;
+                let uses: BTreeSet<_> = resource
                     .uses
                     .iter()
                     .copied()
-                    .filter(|usage| self.allows(&resource.url, *usage))
-                    .collect::<BTreeSet<_>>();
-                (!uses.is_empty()).then_some((url, uses))
+                    .filter(|usage| self.permits_use(&origin, *usage))
+                    .collect();
+                (!uses.is_empty()).then_some((origin, uses))
             })
             .collect();
         move |url, usage| {
-            if !url.username().is_empty() || url.password().is_some() {
-                return false;
-            }
-            let Some(host) = url.host_str().map(|host| host.trim_end_matches('.')) else {
-                return false;
-            };
-            if host.is_empty() {
-                return false;
-            }
-            allowed.iter().any(|(origin, uses)| {
-                uses.contains(&usage)
-                    && origin.scheme() == url.scheme()
-                    && origin.port() == url.port()
-                    && origin.host_str().is_some_and(|allowed_host| {
-                        allowed_host
-                            .trim_end_matches('.')
-                            .eq_ignore_ascii_case(host)
-                    })
-            })
+            allowed
+                .iter()
+                .any(|(grant, uses)| grant.grants_relay(uses, url, usage))
         }
     }
 
@@ -517,6 +497,32 @@ impl ResourceConfig {
                 .is_ok_and(|addr| !self.disabled_tcp_addresses.contains(&addr))
     }
 
+    fn allows_data_path(
+        &self,
+        path: &iroh::TransportAddr,
+        relay: Option<&crate::shared_member_relay::MemberRelay>,
+    ) -> bool {
+        match path {
+            iroh::TransportAddr::Ip(_) => !self.udp_direct_disabled,
+            iroh::TransportAddr::Relay(url) => {
+                self.allows(url.as_str(), ResourceUse::DataRelay)
+            }
+            iroh::TransportAddr::Custom(address) => {
+                if address.id() == crate::member_transport::DATA_TRANSPORT_ID
+                    && let Some(relay) = relay
+                {
+                    return relay.permits_address(address);
+                }
+                matches!(
+                    address.id(),
+                    crate::tcp_transport::DATA_TRANSPORT_ID
+                        | crate::member_transport::DATA_TRANSPORT_ID
+                ) && self.allows_custom(address)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn allows_member_data_relay(&self) -> bool {
         !self.member_data_relay_disabled && !self.disabled_uses.contains(&ResourceUse::DataRelay)
     }
@@ -534,38 +540,13 @@ impl ResourceConfig {
 /// Resource identity is the service origin, not an input URL's spelling or
 /// fixed protocol path. A DNS absolute-name suffix also names the same service.
 pub(crate) fn resource_origin(value: &str) -> Option<String> {
-    let parsed: RelayUrl = value.parse().ok()?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    let mut normalized = std::ops::Deref::deref(&parsed).clone();
-    let host = normalized
-        .host_str()?
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    normalized.set_host(Some(&host)).ok()?;
-    normalized.set_path("/");
-    normalized.set_query(None);
-    normalized.set_fragment(None);
-    Some(normalized.to_string())
+    ResourceOrigin::native(value).map(|origin| origin.to_string())
 }
 
 fn same_contact_origin(left: &str, right: &str) -> bool {
-    fn origin(value: &str) -> Option<String> {
-        let normalized = resource_origin(value)?;
-        let parsed: RelayUrl = normalized.parse().ok()?;
-        let mut url = std::ops::Deref::deref(&parsed).clone();
-        if url.port().is_none() {
-            let port = match url.scheme() {
-                "stun" | "stun+tcp" => 3478,
-                _ => return Some(normalized),
-            };
-            url.set_port(Some(port)).ok()?;
-        }
-        Some(url.to_string())
-    }
-    // A denial also covers the implicit spelling of an observer's default port.
-    origin(left).is_some_and(|left| origin(right).as_ref() == Some(&left))
+    ResourceOrigin::native(left).is_some_and(|left| {
+        ResourceOrigin::native(right).is_some_and(|right| left.same_contact(&right))
+    })
 }
 
 #[derive(Default)]
@@ -725,12 +706,8 @@ impl<T> Default for ContactObservationQueue<T> {
 }
 
 impl<T: Send + 'static> ContactObservationQueue<T> {
-    fn enqueue_with<F, Fut>(
-        self: &std::sync::Arc<Self>,
-        peer: iroh::EndpointId,
-        item: T,
-        run: F,
-    ) where
+    fn enqueue_with<F, Fut>(self: &std::sync::Arc<Self>, peer: iroh::EndpointId, item: T, run: F)
+    where
         F: Fn(T) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -791,7 +768,7 @@ type MemberSessionInstaller =
 /// path maintenance remain in the original iroh engine, not a parallel loop.
 pub struct ResourceEndpoint {
     endpoint: iroh::endpoint::RestrictedEndpoint,
-    config: ResourceConfig,
+    config: std::sync::Arc<ResourceConfig>,
     timeout: Duration,
     backoff: ContactStates,
     pub(crate) contacts: iroh::address_lookup::memory::MemoryLookup,
@@ -935,7 +912,7 @@ impl ResourceEndpoint {
             .expect("the SDK default contact budget is positive");
         Self {
             endpoint,
-            config,
+            config: config.into(),
             timeout: crate::connection_budget::DEFAULT,
             backoff: Default::default(),
             contacts: iroh::address_lookup::memory::MemoryLookup::new(),
@@ -1110,7 +1087,7 @@ impl ResourceEndpoint {
                 .as_ref()
                 .is_some_and(|native| native.udp_available()),
         )
-        .with_resources(self.config.clone())
+        .with_resources((*self.config).clone())
         .with_relay(relay_allowed);
         let coordinator = if let Some(native) = &self.native {
             coordinator.with_native(native.clone())
@@ -1215,43 +1192,29 @@ impl ResourceEndpoint {
     /// Candidate eligibility for an existing member data connection. Unknown
     /// custom/signaling carriers are never promoted by the repair coordinator.
     pub(crate) fn allows_data_path(&self, path: &iroh::TransportAddr) -> bool {
-        match path {
-            iroh::TransportAddr::Ip(_) => !self.config.udp_direct_disabled,
-            iroh::TransportAddr::Relay(url) => {
-                self.config.allows(url.as_str(), ResourceUse::DataRelay)
-            }
-            iroh::TransportAddr::Custom(address) => {
-                if address.id() == crate::member_transport::DATA_TRANSPORT_ID
-                    && let Some(relay) = &self.member_relay
-                {
-                    return relay.transport.permits_address(address);
-                }
-                matches!(
-                    address.id(),
-                    crate::tcp_transport::DATA_TRANSPORT_ID
-                        | crate::member_transport::DATA_TRANSPORT_ID
-                ) && self.config.allows_custom(address)
-            }
-            _ => false,
-        }
+        self.config.allows_data_path(path, self.member_relay.as_ref().map(|r| &r.transport))
     }
 
+    /// Observers may outlive their client. Retain its policy and live relay
+    /// registrations without keeping the endpoint itself open.
     pub(crate) fn member_path_classifier(
         &self,
-    ) -> impl Fn(&iroh::TransportAddr) -> Option<crate::path_selection::MemberPathKind> + '_ {
+    ) -> impl Fn(&iroh::TransportAddr) -> Option<crate::path_selection::MemberPathKind> + use<> {
         #[cfg(feature = "rtc-probe")]
         let rtc = self.rtc.is_some();
         #[cfg(not(feature = "rtc-probe"))]
         let rtc = false;
         let carriers = crate::path_selection::CarrierClasses::native(rtc);
+        let config = self.config.clone();
+        let relay = self.member_relay.as_ref().map(|r| r.transport.clone());
         move |path| {
             let allowed = match path {
                 iroh::TransportAddr::Custom(address)
                     if address.id() != crate::member_transport::DATA_TRANSPORT_ID =>
                 {
-                    self.config.allows_custom(address)
+                    config.allows_custom(address)
                 }
-                _ => self.allows_data_path(path),
+                _ => config.allows_data_path(path, relay.as_ref()),
             };
             allowed.then(|| carriers.classify(path)).flatten()
         }

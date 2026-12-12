@@ -1,0 +1,326 @@
+package org.miocube.onboarding
+
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.os.Handler
+import android.os.Looper
+import java.lang.ref.WeakReference
+import java.nio.ByteBuffer
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONObject
+
+internal sealed interface HostStart {
+    data object Started : HostStart
+    data object AlreadyRunning : HostStart
+    data object MissingIdentity : HostStart
+    data class Failed(val detail: String) : HostStart
+}
+
+internal sealed interface HostStop {
+    data object AlreadyStopped : HostStop
+    data object Released : HostStop
+    data class Failed(val detail: String) : HostStop
+}
+
+object NativeAndroidBridge {
+    private val initLock = Any()
+    private var libraryLoaded = false
+    @Volatile private var appContext: Context? = null
+    private val main = Handler(Looper.getMainLooper())
+    private val workbenches = mutableSetOf<MioCubeAppActivity>()
+    private var activeActivity = WeakReference<Activity>(null)
+    private var resumed = WeakReference<Activity>(null)
+    private var latestClipboardGeneration = 0L
+    internal var clipboardSessionGeneration = 0L
+        private set
+
+    internal fun loadLibrary() = synchronized(initLock) {
+        if (!libraryLoaded) {
+            System.loadLibrary("nsh")
+            libraryLoaded = true
+        }
+    }
+
+    fun initAppContext(context: Context) {
+        if (appContext != null) return
+        val app = context.applicationContext
+        loadLibrary()
+        synchronized(initLock) {
+            if (appContext == null) {
+                nativeInitAppContext(app, app.filesDir.absolutePath)
+                appContext = app
+            }
+        }
+    }
+
+    // Activity tracking and all UI callbacks run on the main looper.
+    internal fun registerWorkbench(activity: MioCubeAppActivity) {
+        workbenches.add(activity)
+    }
+
+    internal fun unregisterWorkbench(activity: MioCubeAppActivity) {
+        workbenches.remove(activity)
+    }
+
+    internal fun attachResumed(activity: Activity) {
+        resumed = WeakReference(activity)
+    }
+
+    internal fun detachResumed(activity: Activity) {
+        if (resumed.get() === activity) resumed.clear()
+    }
+
+    private fun resumedActivity(): Activity? = resumed.get()?.takeIf {
+        !it.isFinishing && !it.isDestroyed
+    } ?: focusedActivity()
+
+    internal fun attach(activity: Activity) {
+        activeActivity = WeakReference(activity)
+    }
+
+    internal fun detach(activity: Activity) {
+        if (activeActivity.get() === activity) activeActivity.clear()
+    }
+
+    internal fun focusedActivity(): Activity? = activeActivity.get()?.takeIf {
+        it.hasWindowFocus() && !it.isFinishing && !it.isDestroyed
+    }
+
+    // Init takes the Android files directory. Start takes the selected profile (parent of node/).
+    @JvmStatic external fun nativeInitAppContext(application: Context, dataDir: String)
+    @JvmStatic private external fun nativeStartHost(dataDir: String): String?
+    @JvmStatic private external fun nativeStopHost(byUser: Boolean): String?
+    @JvmStatic external fun nativeIsHostRunning(): Boolean
+    @JvmStatic external fun nativeHostStopping()
+    @JvmStatic external fun nativeHostStoppedByUser()
+    @JvmStatic external fun nativeIsHostStopRequested(): Boolean
+    @JvmStatic external fun nativeReportHostFailure(detail: String)
+    @JvmStatic external fun nativeOnNetworkChanged(inventoryJson: String?)
+
+    // Only the tag is framed; the diagnostic after the first colon is returned verbatim.
+    internal fun startHost(profile: String): HostStart {
+        val reply = checkNotNull(nativeStartHost(profile)) { "Missing host start result" }
+        return when {
+            reply == "started" -> HostStart.Started
+            reply == "alreadyRunning" -> HostStart.AlreadyRunning
+            reply == "missingIdentity" -> HostStart.MissingIdentity
+            reply.startsWith("startFailed:") -> HostStart.Failed(reply.substringAfter(':'))
+            else -> error("Invalid host start result")
+        }
+    }
+
+    internal fun stopHost(byUser: Boolean): HostStop {
+        val reply = checkNotNull(nativeStopHost(byUser)) { "Missing host stop result" }
+        return when {
+            reply == "alreadyStopped" -> HostStop.AlreadyStopped
+            reply == "released" -> HostStop.Released
+            reply.startsWith("stopFailed:") -> HostStop.Failed(reply.substringAfter(':'))
+            else -> error("Invalid host stop result")
+        }
+    }
+
+    @JvmStatic external fun nativeIsVpnMember(): Boolean
+    @JvmStatic external fun nativeOnVpnRevoked(leaseGeneration: Long)
+    @JvmStatic external fun nativeOnVpnDestroyed(leaseGeneration: Long)
+    @JvmStatic external fun nativeDisableVpn(leaseGeneration: Long)
+    @JvmStatic external fun nativeOnVpnConsentResult(granted: Boolean)
+    @JvmStatic external fun nativeOnClipboardChanged(sessionGeneration: Long)
+    @JvmStatic private external fun nativeIsClipboardSessionCurrent(sessionGeneration: Long): Boolean
+
+    @JvmStatic fun setClipboardSession(generation: Long, active: Boolean) {
+        main.post {
+            if (generation <= 0 || generation < latestClipboardGeneration) return@post
+            if (active && !nativeIsClipboardSessionCurrent(generation)) return@post
+            latestClipboardGeneration = generation
+            clipboardSessionGeneration = if (active) generation else 0
+            (resumed.get() as? MioCubeAppActivity)?.updateClipboardListener()
+        }
+    }
+
+    internal fun canUseClipboard(generation: Long): Boolean =
+        generation > 0 && clipboardSessionGeneration == generation &&
+            resumed.get() === focusedActivity() && focusedActivity() != null &&
+            nativeIsClipboardSessionCurrent(generation)
+
+
+    private val consent = Executors.newSingleThreadExecutor { Thread(it, "miocube-vpn-consent") }
+
+    internal fun deliverVpnConsent(granted: Boolean) {
+        consent.execute { nativeOnVpnConsentResult(granted) }
+    }
+
+    @JvmStatic fun isVpnPrepared(): Boolean =
+        appContext?.let(MioCubeVpnService::isPrepared) ?: false
+
+    @JvmStatic fun requestVpnConsent(): Boolean {
+        if (appContext == null) return false
+        // Check the live node before the Activity can even call prepare(). Never wait on the UI.
+        consent.execute {
+            if (!nativeIsVpnMember()) {
+                nativeOnVpnConsentResult(false)
+                return@execute
+            }
+            val posted = main.post {
+                if ((resumedActivity() as? MioCubeAppActivity)?.requestVpnConsent() != true) deliverVpnConsent(false)
+            }
+            if (!posted) nativeOnVpnConsentResult(false)
+        }
+        return true
+    }
+
+    @JvmStatic fun reconfigureVpn(
+        generation: Long, mtu: Int, ipv4: String?, ipv6: String?, routesJson: String,
+        pool: String?, sessionName: String,
+    ): Int = appContext?.let {
+        MioCubeVpnService.reconfigure(it, generation, mtu, ipv4, ipv6, routesJson, pool, sessionName)
+    } ?: -1
+
+    @JvmStatic fun closeVpn(generation: Long): Boolean = MioCubeVpnService.close(generation)
+
+    @JvmStatic fun readNetworkInventoryJson(): String =
+        MioCubeVpnService.readNetworkInventoryJson(checkNotNull(appContext))
+
+    @JvmStatic fun writeSecretClipboardText(text: String): Boolean =
+        onMain(false) { AndroidClipboardBridge.writeSecretText(text) }
+
+    @JvmStatic fun ensureHostStarted(): Boolean = onMain(false, finishIfStarted = true) {
+        val context = appContext ?: return@onMain false
+        if (!HostService.start(context)) return@onMain false
+        workbenches.forEach { it.bindToHost() }
+        true
+    }
+    @JvmStatic fun requestHostStop(): Boolean = appContext?.let { HostService.stop(it) } ?: false
+    @JvmStatic fun autoStartOnBoot(): Boolean = BootReceiver.autoStart(checkNotNull(appContext))
+    @JvmStatic fun setAutoStartOnBoot(enabled: Boolean): Boolean =
+        BootReceiver.setAutoStart(checkNotNull(appContext), enabled)
+
+    // outMeta: epoch, sequence, captureUs, flags, codec, width, height, payload length.
+    @JvmStatic external fun nativeStreamPollEvent(sessionHandle: Long, payloadBuffer: ByteBuffer, outMeta: LongArray): Int
+    @JvmStatic external fun nativeStreamReportPresented(sessionHandle: Long, epoch: Long, sequence: Long)
+    @JvmStatic external fun nativeStreamRequestKeyframe(sessionHandle: Long, epoch: Long, reason: Int)
+    @JvmStatic external fun nativeStreamSendPointer(sessionHandle: Long, normX: Int, normY: Int, reliable: Boolean)
+    @JvmStatic external fun nativeStreamSendMouseButton(sessionHandle: Long, button: Int, down: Boolean, normX: Int, normY: Int)
+    @JvmStatic external fun nativeStreamSendWheel(sessionHandle: Long, deltaX: Int, deltaY: Int)
+    @JvmStatic external fun nativeStreamSendKey(sessionHandle: Long, hidUsage: Int, down: Boolean)
+    @JvmStatic external fun nativeStreamReleaseInput(sessionHandle: Long)
+    @JvmStatic external fun nativeStreamClose(sessionHandle: Long)
+    @JvmStatic external fun nativeStreamLastError(sessionHandle: Long): String?
+
+    @JvmStatic external fun nativeDeliverPickedFile(
+        requestId: Long,
+        stagingPath: String?,
+        displayName: String?,
+        error: String?,
+    )
+
+    @JvmStatic
+    fun openStreamViewer(sessionHandle: Long, peerLabel: String, codec: Int, width: Int, height: Int): Boolean =
+        onMain(false) {
+            val activity = resumedActivity() as? MioCubeAppActivity ?: return@onMain false
+            if (sessionHandle == 0L || codec !in 1..2 || width !in 2..3840 || height !in 2..2160) return@onMain false
+            try {
+                activity.startActivity(
+                    Intent(activity, StreamViewerActivity::class.java)
+                        .putExtra(StreamViewerActivity.EXTRA_HANDLE, sessionHandle)
+                        .putExtra(StreamViewerActivity.EXTRA_PEER, peerLabel)
+                        .putExtra(StreamViewerActivity.EXTRA_CODEC, codec)
+                        .putExtra(StreamViewerActivity.EXTRA_WIDTH, width)
+                        .putExtra(StreamViewerActivity.EXTRA_HEIGHT, height),
+                )
+                true
+            } catch (_: RuntimeException) {
+                false
+            }
+        }
+
+    @JvmStatic fun readClipboardSnapshot(generation: Long): String {
+        val unavailable = JSONObject().put("state", "unreadable").put("reason", "unfocused").toString()
+        return onMain(unavailable) {
+            if (!canUseClipboard(generation)) unavailable
+            else AndroidClipboardBridge.readSnapshot(checkNotNull(focusedActivity()), generation)
+        }
+    }
+
+    @JvmStatic fun writeRemoteClipboard(generation: Long, text: String, expectedItemId: String?): String {
+        val deferred = """{"state":"deferred_unfocused"}"""
+        return onMain(deferred, finishIfStarted = true) {
+            if (!canUseClipboard(generation)) deferred
+            else AndroidClipboardBridge.writeRemoteIfUnchanged(
+                checkNotNull(focusedActivity()), generation, text, expectedItemId,
+            )
+        }
+    }
+
+    @JvmStatic external fun isExportShutdownRequested(): Boolean
+
+    @JvmStatic fun downloadsExport(operation: String, requestJson: String): String {
+        return try {
+            val context = checkNotNull(appContext)
+            val request = JSONObject(requestJson)
+            when (operation) {
+                "reserve" -> AndroidFileBridge.reserveDownload(
+                    context, request.getString("transfer_id"), request.getString("display_name"),
+                    request.getString("mime_type"),
+                )
+                "copy" -> AndroidFileBridge.copyDownload(
+                    context, request.getString("pending_uri"), request.getString("staging_path"),
+                    request.getLong("expected_bytes"),
+                )
+                "publish" -> AndroidFileBridge.publishDownload(context, request.getString("pending_uri"))
+                "cleanup" -> AndroidFileBridge.cleanupPendingDownload(context, request.getString("pending_uri"))
+                "reconcile" -> AndroidFileBridge.reconcilePendingDownloads(
+                    context, request.getJSONArray("kept_pending_uris"),
+                )
+                else -> error("Invalid Downloads operation")
+            }
+        } catch (failure: Exception) {
+            JSONObject().put("ok", false).put("error", failure.javaClass.simpleName).toString()
+        }
+    }
+
+    @JvmStatic
+    fun requestPickFileForSend(requestId: Long): Boolean = onMain(false) {
+        (resumedActivity() as? MioCubeAppActivity)?.pickFileForSend(requestId) ?: false
+    }
+
+    private fun <T> onMain(unavailable: T, finishIfStarted: Boolean = false, action: () -> T): T {
+        if (Looper.myLooper() == main.looper) return action()
+        val claimed = AtomicBoolean()
+        val task = FutureTask {
+            if (claimed.compareAndSet(false, true)) action() else unavailable
+        }
+        if (!main.post(task)) return unavailable
+        var interrupted = false
+        try {
+            try {
+                return task.get(2, TimeUnit.SECONDS)
+            } catch (_: TimeoutException) {
+                // Cancel only before the main operation begins; a running write
+                // must report its actual result, not a misleading timeout.
+            } catch (_: InterruptedException) {
+                interrupted = true
+            }
+            if (!finishIfStarted || claimed.compareAndSet(false, true)) {
+                task.cancel(false)
+                return unavailable
+            }
+            while (true) {
+                try {
+                    return task.get()
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        } catch (_: ExecutionException) {
+            return unavailable
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+}

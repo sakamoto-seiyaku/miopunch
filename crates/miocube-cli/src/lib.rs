@@ -10,16 +10,25 @@ mod tests;
 use std::{io, path::Path};
 
 use clap::Parser;
-use miocube_types::host_ipc::{
-    LocalApiAdminAction, LocalApiEvent, LocalApiRequest, LocalApiResponse, LocalApiStreamSpec,
+use miocube_core::virtual_network::ip_pool::Ipv4Cidr;
+use miocube_types::{
+    DigestId, VerifyingKeyId,
+    host_ipc::{
+        LocalApiAdminAction, LocalApiErrorCode, LocalApiEvent, LocalApiRequest, LocalApiResponse,
+        LocalApiStreamSpec,
+    },
+    virtual_network::{
+        PeerVirtualIpDto, SubnetOfferApproval, VirtualNetworkProto, VirtualNetworkRuleEffect,
+        VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
+    },
 };
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use cli::Cli;
 use cli::{
-    Acl, Admin, Backup, Command, Endpoint, FileCommand, ForwardAction, RecoveryCard, Rule, Serve,
-    Switch,
+    Acl, Admin, Backup, Command, Endpoint, FileCommand, ForwardAction, OfferSelection,
+    RecoveryCard, Route, RouteMode, Rule, Serve, SetArgs, Switch, VirtualAclTarget,
 };
 use file_stream::{
     Credential, MAX_CREDENTIAL_BYTES, Upload, encode_base64, export_credential, passphrase,
@@ -105,11 +114,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
         },
         Command::Pair { cancel: true, .. } => Request::PairCancel,
         Command::Pair { alias, .. } => Request::PairStart { alias },
-        Command::Set(args) => Request::SetConfig {
-            alias: args.alias,
-            operator: args.operator,
-            clear_operator: args.clear_operator,
-        },
+        Command::Set(args) => set_request(args, out)?,
         Command::Invite(args) if args.precode => Request::InvitePrecode {
             max_uses: args.uses.expect("--precode requires --uses"),
             ttl_secs: args.ttl.expect("--precode requires --ttl"),
@@ -256,6 +261,82 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
                 peer,
                 service,
                 allowed: matches!(rule, Rule::Allow),
+            },
+            Acl::Vnet { provider } => {
+                let peers = vnet_peer_snapshot(&endpoint, out, provider.as_deref()).await?;
+                Request::VirtualNetworkAcl {
+                    provider: provider
+                        .as_deref()
+                        .map(|name| vnet_peer(name, &peers))
+                        .transpose()?,
+                }
+            }
+            Acl::VnetSet { target, rule } => {
+                acl_rule_request(target, &rule, false, &endpoint, out).await?
+            }
+            Acl::SubnetSet { target, rule } => {
+                acl_rule_request(target, &rule, true, &endpoint, out).await?
+            }
+        },
+        Command::Route(action) => match action {
+            Route::Status => Request::VirtualNetworkStatus,
+            Route::Ls => {
+                let status = virtual_network_status(&endpoint, out).await?;
+                return out.subnet_routes(&status.routes).map(|()| Exit::Ok as i32);
+            }
+            Route::Advertise {
+                cidr,
+                site_route_id,
+                label,
+                backup_for,
+            } => Request::AdvertiseSubnetRoute {
+                prefix: cidr.to_string(),
+                route_id: site_route_id,
+                backup_for_route_id: backup_for,
+                label,
+            },
+            Route::Withdraw(selection) => Request::WithdrawSubnetRoute {
+                offer_id: route_offer_id(selection, &endpoint, out).await?,
+            },
+            Route::Approve {
+                selection,
+                route_id,
+                priority,
+            } => Request::ApproveSubnetRoute {
+                offer_id: route_offer_id(selection, &endpoint, out).await?,
+                approve_as_backup_for: route_id,
+                priority,
+            },
+            Route::Revoke { offer_id } => Request::RevokeSubnetRoute { offer_id },
+            Route::Accept {
+                route_id,
+                state,
+                off,
+                via6,
+                mode,
+                provider,
+            } => {
+                if provider.is_some() {
+                    return Err(CliError::usage(
+                        "LocalAPI cannot select a preferred provider; omit --provider",
+                    ));
+                }
+                let enabled = !off && !matches!(state, Some(Switch::Off));
+                if !enabled && (via6 || mode.is_some()) {
+                    return Err(CliError::usage(
+                        "cannot select a route mode when turning acceptance off",
+                    ));
+                }
+                Request::AcceptSubnetRoute {
+                    route_id,
+                    enabled,
+                    via6: via6 || matches!(mode, Some(RouteMode::Via6)),
+                }
+            }
+            Route::Unaccept { route_id } => Request::AcceptSubnetRoute {
+                route_id,
+                enabled: false,
+                via6: false,
             },
         },
         Command::Backup(action) => match action {
@@ -406,6 +487,271 @@ async fn rpc(
         out.event(event)
     })
     .await
+}
+
+async fn virtual_network_status(
+    endpoint: &Endpoint,
+    out: &mut Output<'_>,
+) -> Result<VirtualNetworkStatusDto> {
+    let mut interrupt = Interrupt::new()?;
+    let response = tokio::select! {
+        result = rpc(endpoint, LocalApiRequest::VirtualNetworkStatus, out) => result?,
+        _ = interrupt.wait() => return Err(interrupted()),
+    };
+    match response {
+        LocalApiResponse::VirtualNetworkStatus { status } => Ok(status),
+        _ => Err(CliError::failed(
+            "daemon did not return virtual network status",
+        )),
+    }
+}
+
+fn set_request(args: SetArgs, out: &mut Output<'_>) -> Result<LocalApiRequest> {
+    if let Some(state) = args.vnet {
+        return Ok(LocalApiRequest::SetVirtualNetworkEnabled {
+            enabled: matches!(state, Switch::On),
+        });
+    }
+    if let Some(pool) = args.vnet_pool {
+        out.notice("Changing the pools may briefly disconnect existing virtual IP connections.")?;
+        return Ok(LocalApiRequest::SetVirtualNetworkPool {
+            ipv4_cidr: pool.to_string(),
+            ula_prefix: args.vnet_ula.filter(|ula| !ula.is_empty()),
+        });
+    }
+    if args.claim_vip.is_some() || args.claim_vip6.is_some() {
+        return Err(CliError::usage(
+            "claim by salt using --vnet-claim-ipv4-salt or --vnet-claim-ipv6-salt",
+        ));
+    }
+    if args.vnet_claim_ipv4_salt.is_some() || args.vnet_claim_ipv6_salt.is_some() {
+        return Ok(LocalApiRequest::ClaimVirtualIp {
+            ipv4_salt: args.vnet_claim_ipv4_salt,
+            ipv6_salt: args.vnet_claim_ipv6_salt,
+        });
+    }
+    Ok(LocalApiRequest::SetConfig {
+        alias: args.alias,
+        operator: args.operator,
+        clear_operator: args.clear_operator,
+    })
+}
+
+async fn route_offer_id(
+    selection: OfferSelection,
+    endpoint: &Endpoint,
+    out: &mut Output<'_>,
+) -> Result<DigestId> {
+    if let Some(hex) = selection.offer.strip_prefix("offer:") {
+        let id = hex
+            .parse()
+            .map_err(|_| CliError::usage("expected offer:<64 hex digits>"))?;
+        if selection.provider.is_none() {
+            return Ok(id);
+        }
+    }
+    let status = virtual_network_status(endpoint, out).await?;
+    select_route_offer(&selection, &status)
+}
+
+fn select_route_offer(
+    selection: &OfferSelection,
+    status: &VirtualNetworkStatusDto,
+) -> Result<DigestId> {
+    let provider = selection
+        .provider
+        .as_deref()
+        .map(|name| vnet_peer(name, &status.peers))
+        .transpose()?;
+    let exact = selection.offer.strip_prefix("offer:");
+    let digest: Option<DigestId> = exact.unwrap_or(&selection.offer).parse().ok();
+    let mut matched = None;
+    for route in &status.routes {
+        for offer in &route.offers {
+            if offer.approval == SubnetOfferApproval::Withdrawn
+                || provider.is_some_and(|id| offer.provider != id)
+            {
+                continue;
+            }
+            let logical = offer.route_id.as_deref().unwrap_or(&route.route_id);
+            if digest != Some(offer.offer_id) && !(exact.is_none() && logical == selection.offer) {
+                continue;
+            }
+            if matched.is_some_and(|id| id != offer.offer_id) {
+                return Err(CliError::remote(
+                    LocalApiErrorCode::AmbiguousPeer,
+                    "ambiguous route offers; use offer:<digest> or --provider <PEER>".into(),
+                ));
+            }
+            matched = Some(offer.offer_id);
+        }
+    }
+    matched.ok_or_else(|| {
+        CliError::remote(
+            LocalApiErrorCode::NotFound,
+            "no matching route offer; check the route ID and provider".into(),
+        )
+    })
+}
+
+async fn vnet_peer_snapshot<'a>(
+    endpoint: &Endpoint,
+    out: &mut Output<'_>,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<PeerVirtualIpDto>> {
+    if names
+        .into_iter()
+        .any(|name| name.parse::<VerifyingKeyId>().is_err())
+    {
+        Ok(virtual_network_status(endpoint, out).await?.peers)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn vnet_peer(name: &str, peers: &[PeerVirtualIpDto]) -> Result<VerifyingKeyId> {
+    if let Ok(peer) = name.parse() {
+        return Ok(peer);
+    }
+    let mut matches = peers.iter().filter(|peer| peer.alias == name);
+    match (matches.next(), matches.next()) {
+        (Some(peer), None) => Ok(peer.peer),
+        (None, _) => Err(CliError::remote(
+            LocalApiErrorCode::NotFound,
+            format!("unknown virtual network peer {name:?}; use a signing-key ID"),
+        )),
+        _ => Err(CliError::remote(
+            LocalApiErrorCode::AmbiguousPeer,
+            format!("multiple virtual network peers match {name:?}; use a signing-key ID"),
+        )),
+    }
+}
+
+struct VirtualAclRule<'a> {
+    peer: &'a str,
+    subnet: Option<(&'a str, Option<Ipv4Cidr>)>,
+    selector: VirtualNetworkSelectorDto,
+    effect: VirtualNetworkRuleEffect,
+}
+
+fn parse_virtual_acl_rule(spec: &str, subnet: bool) -> Result<VirtualAclRule<'_>> {
+    let mut fields = spec.split(':');
+    let effect = match fields.next() {
+        Some("allow") => VirtualNetworkRuleEffect::Allow,
+        Some("deny") => VirtualNetworkRuleEffect::Deny,
+        _ => return Err(CliError::usage("--rule must start with allow: or deny:")),
+    };
+    let peer = fields
+        .next()
+        .filter(|peer| !peer.trim().is_empty())
+        .ok_or_else(|| CliError::usage("--rule requires a peer alias or signing-key ID"))?;
+    if peer == "all" {
+        return Err(CliError::usage(
+            "LocalAPI does not support all-peers ACL rules; specify one peer",
+        ));
+    }
+    let subnet = if subnet {
+        let route_id = fields
+            .next()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| CliError::usage("--rule requires a route ID"))?;
+        let prefix = match fields.next() {
+            Some("any") => None,
+            Some(prefix) => Some(
+                prefix
+                    .parse()
+                    .map_err(|_| CliError::usage("--rule subnet must be an IPv4 CIDR or any"))?,
+            ),
+            None => return Err(CliError::usage("--rule requires a subnet CIDR or any")),
+        };
+        Some((route_id, prefix))
+    } else {
+        None
+    };
+    let proto = match fields.next() {
+        Some("any") => None,
+        Some("tcp") => Some(VirtualNetworkProto::Tcp),
+        Some("udp") => Some(VirtualNetworkProto::Udp),
+        Some("icmp") => Some(VirtualNetworkProto::Icmp),
+        _ => {
+            return Err(CliError::usage(
+                "--rule protocol must be any, tcp, udp, or icmp",
+            ));
+        }
+    };
+    let (port_start, port_end) = match fields.next() {
+        None => (None, None),
+        Some(ports) => {
+            if !matches!(
+                proto,
+                Some(VirtualNetworkProto::Tcp | VirtualNetworkProto::Udp)
+            ) {
+                return Err(CliError::usage("--rule ports require tcp or udp"));
+            }
+            let (start, end) = ports.split_once('-').unwrap_or((ports, ports));
+            let invalid =
+                || CliError::usage("--rule ports must satisfy 1 <= start <= end <= 65535");
+            let start: u16 = start.parse().map_err(|_| invalid())?;
+            let end: u16 = end.parse().map_err(|_| invalid())?;
+            if start == 0 || start > end {
+                return Err(invalid());
+            }
+            (Some(start), Some(end))
+        }
+    };
+    if fields.next().is_some() {
+        return Err(CliError::usage("--rule has too many fields"));
+    }
+    Ok(VirtualAclRule {
+        peer,
+        subnet,
+        selector: VirtualNetworkSelectorDto {
+            proto,
+            port_start,
+            port_end,
+        },
+        effect,
+    })
+}
+
+async fn acl_rule_request(
+    target: VirtualAclTarget,
+    spec: &str,
+    subnet: bool,
+    endpoint: &Endpoint,
+    out: &mut Output<'_>,
+) -> Result<LocalApiRequest> {
+    let rule = parse_virtual_acl_rule(spec, subnet)?;
+    let peers = vnet_peer_snapshot(
+        endpoint,
+        out,
+        target.provider.as_deref().into_iter().chain([rule.peer]),
+    )
+    .await?;
+    let provider = target
+        .provider
+        .as_deref()
+        .map(|name| vnet_peer(name, &peers))
+        .transpose()?;
+    let peer = vnet_peer(rule.peer, &peers)?;
+    let effect = (!target.clear).then_some(rule.effect);
+    let selector = rule.selector;
+    Ok(match rule.subnet {
+        None => LocalApiRequest::SetVirtualIpRule {
+            provider,
+            peer,
+            selector,
+            effect,
+        },
+        Some((route_id, prefix)) => LocalApiRequest::SetSubnetRule {
+            provider,
+            route_id: route_id.into(),
+            peer,
+            sub_prefix: prefix.map(|prefix| prefix.to_string()),
+            selector,
+            effect,
+        },
+    })
 }
 
 async fn export(

@@ -1,6 +1,8 @@
 //! MioCube's v3 outline icons. The 24-unit artwork stays sharp at 16 or 20 px.
 
-use std::{f32::consts::TAU, fmt::Write as _};
+use std::f32::consts::TAU;
+#[cfg(test)]
+use std::fmt::Write as _;
 
 use nsh_core::{
     Color, SvgPaint,
@@ -8,9 +10,11 @@ use nsh_core::{
     prelude::{Accessible, CanvasView, Painter, Styled, canvas, px},
 };
 
+// Tests exercise the complete artwork catalog, including glyphs not used by the current UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UiIcon {
     Devices,
+    #[cfg(test)]
     Laptop,
     Desktop,
     Mobile,
@@ -18,33 +22,50 @@ pub enum UiIcon {
     Network,
     Settings,
     Search,
+    #[cfg(test)]
     Plus,
     Check,
     Copy,
+    #[cfg(test)]
     Eye,
+    #[cfg(test)]
     EyeOff,
     Lock,
     Shield,
     File,
+    #[cfg(test)]
     Folder,
     Clipboard,
     Terminal,
     Monitor,
     Link,
+    #[cfg(test)]
     Activity,
     Refresh,
     Warning,
     Close,
+    #[cfg(test)]
     ChevronRight,
+    #[cfg(test)]
     ChevronDown,
+    #[cfg(test)]
     Power,
     Pause,
+    #[cfg(test)]
     Play,
+    #[cfg(test)]
     Trash,
+    #[cfg(any(
+        windows,
+        test,
+        all(not(target_os = "android"), not(feature = "host-runtime"))
+    ))]
     Upload,
+    #[cfg(test)]
     Download,
     Key,
     Server,
+    #[cfg(test)]
     Tablet,
     Cloud,
     Qr,
@@ -55,6 +76,7 @@ enum Shape {
     Path(&'static str),
     Rect([f32; 4], f32),
     Circle(f32, f32, f32),
+    #[cfg(test)]
     Triangle([[f32; 2]; 3]),
 }
 
@@ -77,6 +99,7 @@ impl Shape {
                 PathOp::Close,
             ]
             .into(),
+            #[cfg(test)]
             Self::Triangle([[x1, y1], [x2, y2], [x3, y3]]) => [
                 PathOp::MoveTo(c(x1), c(y1)),
                 PathOp::LineTo(c(x2), c(y2)),
@@ -87,6 +110,7 @@ impl Shape {
         }
     }
 
+    #[cfg(test)]
     fn write_svg(self, svg: &mut String) {
         let result = match self {
             Self::Path(data) => write!(svg, r#"<path d="{data}"/>"#),
@@ -121,6 +145,7 @@ fn artwork(icon: UiIcon) -> (f32, &'static [Shape]) {
             1.8,
             &[Rect([2.0, 3.0, 20.0, 14.0], 2.0), Path("M8 21h8M12 17v4")],
         ),
+        #[cfg(test)]
         UiIcon::Laptop => (
             1.8,
             &[Path(
@@ -152,6 +177,7 @@ fn artwork(icon: UiIcon) -> (f32, &'static [Shape]) {
             ],
         ),
         UiIcon::Search => (2.0, &[Circle(11.0, 11.0, 8.0), Path("m21 21-4.3-4.3")]),
+        #[cfg(test)]
         UiIcon::Plus => (2.0, &[Path("M12 5v14M5 12h14")]),
         UiIcon::Check => (2.0, &[Path("m5 12 4 4L19 6")]),
         UiIcon::Copy => (
@@ -161,6 +187,7 @@ fn artwork(icon: UiIcon) -> (f32, &'static [Shape]) {
                 Path("M16 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"),
             ],
         ),
+        #[cfg(test)]
         UiIcon::Eye => (
             1.8,
             &[
@@ -168,6 +195,7 @@ fn artwork(icon: UiIcon) -> (f32, &'static [Shape]) {
                 Circle(12.0, 12.0, 2.5),
             ],
         ),
+        #[cfg(test)]
         UiIcon::EyeOff => (
             1.8,
             &[Path(
@@ -187,6 +215,7 @@ fn artwork(icon: UiIcon) -> (f32, &'static [Shape]) {
                 "M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10Zm0 0v7h7M8 14h8m-8 3h6",
             )],
         ),
+        #[cfg(test)]
         UiIcon::Folder => (
             1.8,
             &[Path(
@@ -207,6 +236,7 @@ fn artwork(icon: UiIcon) -> (f32, &'static [Shape]) {
                 "m10 13 4-4M9 15l-1 1a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0m3 2 1-1a3.5 3.5 0 0 1 5 5l-4 4a3.5 3.5 0 0 1-5 0",
             )],
         ),
+        #[cfg(test)]
         UiIcon::Activity => (1.8, &[Path("M2 12h4l3-7 5 14 3-7h5")]),
         UiIcon::Refresh => (
             1.8,
@@ -221,23 +251,34 @@ fn artwork(icon: UiIcon) -> (f32, &'static [Shape]) {
             )],
         ),
         UiIcon::Close => (2.0, &[Path("m6 6 12 12M18 6 6 18")]),
+        #[cfg(test)]
         UiIcon::ChevronRight => (2.0, &[Path("m9 6 6 6-6 6")]),
+        #[cfg(test)]
         UiIcon::ChevronDown => (2.0, &[Path("m6 9 6 6 6-6")]),
+        #[cfg(test)]
         UiIcon::Power => (1.8, &[Path("M12 3v9M7 6.5a8 8 0 1 0 10 0")]),
         UiIcon::Pause => (2.0, &[Path("M9 5v14M15 5v14")]),
+        #[cfg(test)]
         UiIcon::Play => (2.0, &[Triangle([[6.0, 4.0], [20.0, 12.0], [6.0, 20.0]])]),
+        #[cfg(test)]
         UiIcon::Trash => (
             1.8,
             &[Path(
                 "M3 6h18M9 6V3h6v3M5 6l1 13a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-13m-9 4v7m4-7v7",
             )],
         ),
+        #[cfg(any(
+            windows,
+            test,
+            all(not(target_os = "android"), not(feature = "host-runtime"))
+        ))]
         UiIcon::Upload => (
             1.9,
             &[Path(
                 "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4m14-7-5-5-5 5m5-5v12",
             )],
         ),
+        #[cfg(test)]
         UiIcon::Download => (
             1.9,
             &[Path(
@@ -259,6 +300,7 @@ fn artwork(icon: UiIcon) -> (f32, &'static [Shape]) {
                 Path("M6 6.5h.01M6 17.5h.01"),
             ],
         ),
+        #[cfg(test)]
         UiIcon::Tablet => (
             1.8,
             &[Rect([4.0, 2.0, 16.0, 20.0], 2.5), Path("M12 18h.01")],
@@ -281,6 +323,7 @@ fn artwork(icon: UiIcon) -> (f32, &'static [Shape]) {
 
 /// Builds an outline SVG. Use `currentColor` to follow an enclosing control's
 /// text color, including its hover state. `Qr` is a glyph, not a scannable code.
+#[cfg(test)]
 pub fn svg_markup(icon: UiIcon, stroke_hex: &str) -> String {
     let (width, artwork) = artwork(icon);
     let mut shapes = String::new();

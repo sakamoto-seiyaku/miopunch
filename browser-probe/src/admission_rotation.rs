@@ -1,10 +1,11 @@
 //! IndexedDB adapter for the shared admission-secret rotation protocol.
 use super::*;
 use crate::admission_rotation_wire::{
-    ADMISSION_ROTATION_ALPN, PROPOSAL_DOMAIN,
-    Proposal, ROTATION_DELIVERY_ALPN, RotationExchange, RotationHistory, RotationProgress, RotationStage,
-    SavedRotation, Signed, decode, encode, retained_members, rotation_deadline, verify_ack, verify_completion,
-    send_history, verify_proposal, wire_io,
+    ADMISSION_ROTATION_ALPN, COMPLETION_QUERY, CommitConsent, CommitDecision, CompletionQuery,
+    PROPOSAL_DOMAIN, ProbeOutcome, Proposal, ROTATION_DELIVERY_ALPN, RotationExchange,
+    RotationHistory, RotationProgress, RotationStage, SavedRotation, Signed, TakeoverSearch,
+    decode, encode, retained_members, rotation_deadline, send_history, verify_ack,
+    verify_completion, verify_proposal, wire_io,
 };
 use crate::node_control_backup::{NativeRotationState, RetainedRotation, RetainedRotationMaterial};
 use crate::recovery_card::RecoveryCard;
@@ -15,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use tokio::sync::Notify;
 
-use crate::rotation_contract::{CommitConsent, can_resume, is_predecessor, next_generation};
 pub(super) use crate::rotation_contract::RotationState;
+use crate::rotation_contract::{is_predecessor, next_generation};
 
 impl RotationState {
     pub(super) fn from_portable(
@@ -219,8 +220,12 @@ impl SavedNode {
             return false;
         }
         if alpn == ADMISSION_ROTATION_ALPN {
-            self.rotation_member_pair(peer)
-        } else if client {
+            return self.rotation_member_pair(peer);
+        }
+        if self.rotation_member_pair(peer) {
+            return true; // Profile 3 checks the exact round before releasing history.
+        }
+        if client {
             VerifyingKey::from_bytes(peer.as_bytes())
                 .is_ok_and(|peer| self.pending_rotation_profile(peer).is_some())
         } else {
@@ -280,10 +285,14 @@ impl SavedNode {
         let mut acknowledged = Vec::new();
         for (key, signed) in &self.rotation.as_ref().unwrap().acknowledgements {
             let peer = verify_ack(signed, &rotation).map_err(error)?;
-            if key.as_bytes() != &peer { return Err(rejected()); }
+            if key.as_bytes() != &peer {
+                return Err(rejected());
+            }
             acknowledged.push(peer);
         }
-        Ok(Some(rotation.progress(&retained, acknowledged).map_err(error)?))
+        Ok(Some(
+            rotation.progress(&retained, acknowledged).map_err(error)?,
+        ))
     }
 
     fn genesis_key(&self, card: Option<&RecoveryCard>) -> Result<SigningKey, JsValue> {
@@ -306,6 +315,7 @@ impl SavedNode {
         &mut self,
         root: &SigningKey,
         expected: Option<[u8; 16]>,
+        search: Option<&TakeoverSearch>,
     ) -> Result<RotationProgress, JsValue> {
         let auth = self.rotation_auth()?;
         if self.stage() != "Complete" {
@@ -321,13 +331,21 @@ impl SavedNode {
                 if !is_predecessor(&current.proposal, self.generation) {
                     return Err(rejected());
                 }
-                if can_resume(
-                    &current.proposal,
+                if current.proposal.can_resume(
                     self.identity().as_bytes(),
                     &retained,
-                    self.rotation.as_ref().is_some_and(|state| state.staged.is_some()),
+                    self.rotation
+                        .as_ref()
+                        .is_some_and(|state| state.staged.is_some()),
                 ) {
                     return self.rotation_progress()?.ok_or_else(rejected);
+                }
+                if current.proposal.initiator != *self.identity().as_bytes() {
+                    let progress = self.rotation_progress()?.ok_or_else(rejected)?;
+                    search
+                        .ok_or_else(rejected)?
+                        .check_replacement(current, self.identity(), &progress.retained)
+                        .map_err(error)?;
                 }
             }
             (_, Some(_)) => return Err(rejected()),
@@ -391,7 +409,9 @@ impl SavedNode {
 
     fn current_rotation_initiator(&self, proposal: &Proposal) -> bool {
         self.management_view().ok().flatten().is_some_and(|auth| {
-            auth.nodes().iter().any(|(id, _)| id.as_bytes() == &proposal.initiator)
+            auth.nodes()
+                .iter()
+                .any(|(id, _)| id.as_bytes() == &proposal.initiator)
         })
     }
 
@@ -532,6 +552,16 @@ async fn receive_rotation(
     let profile = if connection.alpn() == ROTATION_DELIVERY_ALPN {
         let mut profile = [0; 1];
         exchange.read_fixed(&mut profile).await.map_err(error)?;
+        if profile[0] == COMPLETION_QUERY {
+            serve_completion_query(gate, &connection, &exchange, peer).await?;
+            // Let the requester consume the miss before the owner closes TLS.
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = connection.revocation_handle().closed() => {}
+                _ = sleep(deadline.saturating_duration_since(Instant::now())) => {}
+            }
+            return Ok(());
+        }
         let saved = gate.service_snapshot()?;
         if !saved.is_original_provider(profile[0], connection.remote_id()) {
             return Err(rejected());
@@ -553,11 +583,37 @@ async fn receive_rotation(
         None
     };
 
+    receive_payload(gate, &connection, &exchange, peer, profile, None).await?;
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        _ = connection.revocation_handle().closed() => {}
+        _ = sleep(deadline.saturating_duration_since(Instant::now())) => {}
+    }
+    Ok(())
+}
+
+async fn receive_payload(
+    gate: &BrowserGate,
+    connection: &ControlOwner,
+    exchange: &RotationExchange,
+    peer: VerifyingKey,
+    profile: Option<u8>,
+    queried: Option<[u8; 32]>,
+) -> Result<(), JsValue> {
+    let deadline = exchange.deadline;
     let offer =
         RotationHistory::decode(&exchange.read_frame().await.map_err(error)?).map_err(error)?;
     let (binding, expected, base_generation) = gate
         .update_saved(|saved| {
             let anchor = saved.invitation()?.anchor;
+            if let Some(binding) = queried {
+                gate.check_rotation_contact(saved, connection, peer, None)?;
+                offer.check_query_hit(anchor, binding).map_err(error)?;
+                let current = saved.current_rotation()?.ok_or_else(rejected)?;
+                if current.proposal_hash != binding {
+                    return Err(rejected());
+                }
+            }
             let proposal = verify_proposal(anchor, &offer.proposal).map_err(error)?;
             if !proposal.retained.contains(peer.as_bytes())
                 || !proposal.retained.contains(saved.identity().as_bytes())
@@ -577,7 +633,7 @@ async fn receive_rotation(
                 && saved.rotation_member_pair(connection.remote_id())
                 && saved.current_rotation_initiator(&proposal)
             {
-                gate.check_rotation_contact(saved, &connection, peer, profile)?;
+                gate.check_rotation_contact(saved, connection, peer, profile)?;
                 let existing = saved.current_rotation()?;
                 saved.install_rotation(offer.proposal.clone(), &proposal, existing)?;
             }
@@ -664,65 +720,78 @@ async fn receive_rotation(
     let signed = offer.proposal;
     let completion = offer.completion;
     let predecessor = offer.predecessor;
-    let pending = gate.update_saved(|saved| {
-        let proposal = verify_proposal(saved.invitation()?.anchor, &signed).map_err(error)?;
-        if !proposal.retained.contains(peer.as_bytes())
-            || !proposal.retained.contains(saved.identity().as_bytes())
-        {
-            return Err(rejected());
-        }
-        *saved = saved.with_verified_management_history(history, verified, binding.anchor)?;
-        if profile == Some(1) {
-            saved.adopt_rotation_grant()?;
-        }
-        gate.check_rotation_contact(saved, &connection, peer, profile)?;
+    let pending = gate
+        .update_saved(|saved| {
+            let proposal = verify_proposal(saved.invitation()?.anchor, &signed).map_err(error)?;
+            if !proposal.retained.contains(peer.as_bytes())
+                || !proposal.retained.contains(saved.identity().as_bytes())
+            {
+                return Err(rejected());
+            }
+            *saved = saved.with_verified_management_history(history, verified, binding.anchor)?;
+            if profile == Some(1) {
+                saved.adopt_rotation_grant()?;
+            }
+            gate.check_rotation_contact(saved, connection, peer, profile)?;
 
-        let existing = saved.current_rotation()?;
-        if let Some(completion) = completion {
-            if profile.is_some() {
+            let existing = saved.current_rotation()?;
+            if let Some(binding) = queried
+                && !existing
+                    .as_ref()
+                    .is_some_and(|r| r.proposal_hash == binding)
+            {
                 return Err(rejected());
             }
-            saved.complete_rotation(&signed, completion, None)?;
-            Ok(None)
-        } else {
-            if saved.generation < proposal.previous_generation
-                && existing.as_ref().is_some_and(|current| {
-                    saved
-                        .rotation
+            if let Some(completion) = completion {
+                if profile.is_some() {
+                    return Err(rejected());
+                }
+                saved.complete_rotation(&signed, completion, None)?;
+                Ok(None)
+            } else {
+                if saved.generation < proposal.previous_generation
+                    && existing.as_ref().is_some_and(|current| {
+                        saved
+                            .rotation
+                            .as_ref()
+                            .unwrap()
+                            .has_pending_generation(current, proposal.previous_generation)
+                    })
+                {
+                    let (precursor, decision) = predecessor.ok_or_else(rejected)?;
+                    saved.complete_rotation(
+                        &precursor,
+                        decision,
+                        Some(proposal.previous_generation),
+                    )?;
+                }
+                let current = saved.current_rotation()?;
+                if !saved.current_rotation_initiator(&proposal)
+                    || profile.is_none() && !is_predecessor(&proposal, saved.generation)
+                    || profile.is_some() && proposal.generation <= saved.generation
+                    || current
                         .as_ref()
-                        .unwrap()
-                        .has_pending_generation(current, proposal.previous_generation)
-                })
-            {
-                let (precursor, decision) = predecessor.ok_or_else(rejected)?;
-                saved.complete_rotation(&precursor, decision, Some(proposal.previous_generation))?;
+                        .is_some_and(|old| old.signed == signed && old.completion.is_some())
+                {
+                    return Err(rejected());
+                }
+                let rotation = SavedRotation::new(signed, proposal, None).map_err(error)?;
+                saved.install_rotation(rotation.signed.clone(), &rotation.proposal, current)?;
+                Ok(Some(rotation))
             }
-            let current = saved.current_rotation()?;
-            if !saved.current_rotation_initiator(&proposal)
-                || profile.is_none() && !is_predecessor(&proposal, saved.generation)
-                || profile.is_some() && proposal.generation <= saved.generation
-                || current.as_ref().is_some_and(|old| {
-                    old.signed == signed && old.completion.is_some()
-                })
-            {
-                return Err(rejected());
-            }
-            let rotation = SavedRotation::new(signed, proposal, None).map_err(error)?;
-            saved.install_rotation(rotation.signed.clone(), &rotation.proposal, current)?;
-            Ok(Some(rotation))
-        }
-    })
-    .await?;
+        })
+        .await?;
 
     if let Some(rotation) = pending {
         let mut bytes = [0; 32];
         exchange.read_fixed(&mut bytes).await.map_err(error)?;
-        let acks = gate.update_saved(|saved| {
-            is_same_rotation(saved, &rotation)?;
-            gate.check_rotation_contact(saved, &connection, peer, profile)?;
-            saved.save_rotation_material(bytes)
-        })
-        .await?;
+        let acks = gate
+            .update_saved(|saved| {
+                is_same_rotation(saved, &rotation)?;
+                gate.check_rotation_contact(saved, connection, peer, profile)?;
+                saved.save_rotation_material(bytes)
+            })
+            .await?;
         // The same strict transaction saved our staged key and signed ACK.
         exchange
             .write_frame(&encode(&acks).map_err(error)?)
@@ -738,12 +807,124 @@ async fn receive_rotation(
     }
     exchange.write_fixed(b"RCVD").await.map_err(error)?;
     exchange.finish_send().await.map_err(error)?;
-    tokio::select! {
-        _ = cancel.cancelled() => {}
-        _ = connection.revocation_handle().closed() => {}
-        _ = sleep(deadline.saturating_duration_since(Instant::now())) => {}
-    }
     Ok(())
+}
+
+async fn serve_completion_query(
+    gate: &BrowserGate,
+    connection: &ControlOwner,
+    wire: &RotationExchange,
+    peer: VerifyingKey,
+) -> Result<(), JsValue> {
+    let mut count = [0];
+    wire.read_fixed(&mut count).await.map_err(error)?;
+    CompletionQuery::count(usize::from(count[0])).map_err(error)?;
+    let mut proposals = vec![[0; 32]; usize::from(count[0])];
+    for proposal in &mut proposals {
+        wire.read_fixed(proposal).await.map_err(error)?;
+    }
+    let query = CompletionQuery::new(&proposals).map_err(error)?;
+    let saved = gate.installed().await?;
+    gate.check_rotation_contact(&saved, connection, peer, None)?;
+    let anchor = saved.invitation()?.anchor;
+    let active = saved
+        .rotation
+        .as_ref()
+        .map(|r| r.active_decision(anchor, saved.generation))
+        .transpose()
+        .map_err(error)?
+        .flatten();
+    let Some(rotation) = query.answer(active, anchor.root, peer).map_err(error)? else {
+        wire.write_fixed(&[0]).await.map_err(error)?;
+        return wire.finish_send().await.map_err(error);
+    };
+    let (scope, secret) = saved
+        .rotation_credential(saved.generation)
+        .ok_or_else(rejected)?;
+    wire.write_fixed(&[1]).await.map_err(error)?;
+    wire.write_fixed(&rotation.proposal_hash)
+        .await
+        .map_err(error)?;
+    let proof = crate::admission_proof::prove_server(connection, &scope, &secret)
+        .await
+        .map_err(error)?;
+    let current = gate.installed().await?;
+    gate.check_rotation_contact(&current, connection, peer, None)?;
+    let (scope, secret) = current
+        .rotation_credential(current.generation)
+        .ok_or_else(rejected)?;
+    if !proof.applies_to(connection, &scope)
+        || proof.credential_fingerprint() != &secret.fingerprint(&scope)
+        || !rotation
+            .proposal
+            .retained
+            .contains(current.identity().as_bytes())
+    {
+        return Err(rejected());
+    }
+    let predecessor = current
+        .rotation
+        .as_ref()
+        .filter(|r| r.proposal == rotation.signed)
+        .and_then(|r| r.predecessor.clone());
+    send_history(wire, &rotation, predecessor, &current.records.to_vec())
+        .await
+        .map_err(error)?;
+    finish_delivery(wire, true).await
+}
+
+async fn query_completion(
+    gate: &BrowserGate,
+    connection: &ControlOwner,
+    peer: VerifyingKey,
+    binding: [u8; 32],
+) -> Result<ProbeOutcome, JsValue> {
+    let proposals = [binding];
+    let query = CompletionQuery::new(&proposals).map_err(error)?;
+    gate.check_rotation_contact(gate.installed().await?.as_ref(), connection, peer, None)?;
+    let deadline = rotation_deadline(connection);
+    let wire = RotationExchange {
+        control: wire_io(deadline, connection.open_control_exchange())
+            .await
+            .map_err(error)?,
+        deadline,
+    };
+    wire.write_fixed(&query.header()).await.map_err(error)?;
+    wire.write_fixed(&binding).await.map_err(error)?;
+    let mut available = [0];
+    wire.read_fixed(&mut available).await.map_err(error)?;
+    if !CompletionQuery::available(available[0]).map_err(error)? {
+        return Ok(ProbeOutcome::Miss);
+    }
+    let mut selected = [0; 32];
+    wire.read_fixed(&mut selected).await.map_err(error)?;
+    query.check_binding(selected).map_err(error)?;
+    let saved = gate.installed().await?;
+    gate.check_rotation_contact(&saved, connection, peer, None)?;
+    let rotation = saved.current_rotation()?.ok_or_else(rejected)?;
+    let ack = saved
+        .rotation
+        .as_ref()
+        .and_then(|r| r.acknowledgements.get(&saved.identity()))
+        .ok_or_else(rejected)?;
+    if rotation.proposal_hash != selected
+        || verify_ack(ack, &rotation).map_err(error)? != *saved.identity().as_bytes()
+    {
+        return Err(rejected());
+    }
+    let (scope, secret) = saved
+        .rotation_credential(rotation.proposal.generation)
+        .ok_or_else(rejected)?;
+    let _proof = crate::admission_proof::prove_client(connection, &scope, &secret)
+        .await
+        .map_err(error)?;
+    receive_payload(gate, connection, &wire, peer, None, Some(selected)).await?;
+    let _ = n0_future::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        connection.revocation_handle().closed(),
+    )
+    .await;
+    Ok(ProbeOutcome::Adopted)
 }
 
 async fn send_rotation(
@@ -754,7 +935,11 @@ async fn send_rotation(
     let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes()).map_err(error)?;
     let saved = gate.installed().await?;
     let rotation = saved.current_rotation()?.ok_or_else(rejected)?;
-    if (rotation.proposal.id, rotation.proposal.generation, rotation.stage()) != expected
+    if (
+        rotation.proposal.id,
+        rotation.proposal.generation,
+        rotation.stage(),
+    ) != expected
         || !rotation.proposal.retained.contains(peer.as_bytes())
         || !rotation
             .proposal
@@ -807,9 +992,14 @@ async fn send_rotation(
         let current = gate.installed().await?;
         is_same_rotation(&current, &rotation)?;
         gate.check_rotation_contact(&current, connection, peer, profile)?;
-        (current.records.to_vec(), current.rotation.unwrap().predecessor)
+        (
+            current.records.to_vec(),
+            current.rotation.unwrap().predecessor,
+        )
     };
-    send_history(&wire, &rotation, predecessor, &history).await.map_err(error)?;
+    send_history(&wire, &rotation, predecessor, &history)
+        .await
+        .map_err(error)?;
     if rotation.completion.is_none() {
         let staged = {
             let (current, _write) = gate.write_node().await?;
@@ -829,7 +1019,8 @@ async fn send_rotation(
             let retained = saved.retained(saved.rotation_auth()?.as_ref())?;
             let receipts = crate::admission_rotation_wire::verify_delivery_acks(
                 &rotation, peer, &retained, ack, forwarded,
-            ).map_err(error)?;
+            )
+            .map_err(error)?;
             let state = saved.rotation.as_mut().unwrap();
             for (member, ack) in receipts {
                 if state
@@ -844,7 +1035,12 @@ async fn send_rotation(
             Ok(())
         })
         .await?;
-    } else {
+    }
+    finish_delivery(&wire, rotation.completion.is_some()).await
+}
+
+async fn finish_delivery(wire: &RotationExchange, completed: bool) -> Result<(), JsValue> {
+    if completed {
         let mut done = [0; 4];
         wire.read_fixed(&mut done).await.map_err(error)?;
         if &done != b"DONE" {
@@ -880,10 +1076,17 @@ impl SavedNode {
         }
         let current_members: BTreeSet<_> = auth.nodes().into_iter().map(|(id, _)| id).collect();
         let rotation = self.current_rotation()?.ok_or_else(rejected)?;
-        let peers = progress.recipients(&rotation, local,
-            |peer| current_members.contains(&peer),
-            |peer| !progress.acknowledged.contains(&peer) && self.pending_profile_for(&auth, peer).is_some(),
-        ).map_err(error)?;
+        let peers = progress
+            .recipients(
+                &rotation,
+                local,
+                |peer| current_members.contains(&peer),
+                |peer| {
+                    !progress.acknowledged.contains(&peer)
+                        && self.pending_profile_for(&auth, peer).is_some()
+                },
+            )
+            .map_err(error)?;
         Ok(Some((progress, peers)))
     }
 
@@ -899,25 +1102,18 @@ impl SavedNode {
         }
         let retained = self.retained(self.rotation_auth()?.as_ref())?;
         let state = self.rotation.as_ref().unwrap();
-        if !can_resume(&rotation.proposal, self.identity().as_bytes(), &retained, state.staged.is_some()) {
+        if rotation.proposal.initiator != *self.identity().as_bytes() || state.staged.is_none() {
             return Ok(false);
         }
-        let acknowledgements: Vec<_> = state
-            .acknowledgements
-            .iter()
-            .filter(|(member, _)| retained.contains(member.as_bytes()))
-            .map(|(_, ack)| ack.clone())
-            .collect();
-        if acknowledgements.len() != retained.len() {
-            return Ok(false);
-        }
-        let Some(signed) = confirmation
-            .decision(self.invitation()?.anchor, retained, acknowledgements)
+        match confirmation
+            .decide(&rotation, retained, state.acknowledgements.values())
             .map_err(error)?
-        else {
-            return Ok(false);
-        };
-        self.complete_rotation(&rotation.signed, signed, None)?;
+        {
+            CommitDecision::Waiting | CommitDecision::RetainedChanged => return Ok(false),
+            CommitDecision::Ready(signed) => {
+                self.complete_rotation(&rotation.signed, signed, None)?
+            }
+        }
         Ok(true)
     }
 }
@@ -936,7 +1132,8 @@ pub(super) struct RotationRuntime {
 
 impl RotationRuntime {
     fn authorize(&self, confirmation: CommitConsent) {
-        *self.confirmation.pending.borrow_mut() = Some(Rc::new(std::cell::RefCell::new(confirmation)));
+        *self.confirmation.pending.borrow_mut() =
+            Some(Rc::new(std::cell::RefCell::new(confirmation)));
         self.confirmation.ready.notify_one();
     }
 
@@ -1127,6 +1324,56 @@ impl BrowserNetwork {
 }
 
 impl BrowserNetwork {
+    async fn probe_takeover_peer(
+        &self,
+        peer: VerifyingKey,
+        proposal: [u8; 32],
+    ) -> Result<ProbeOutcome, JsValue> {
+        let id = EndpointId::from_bytes(peer.as_bytes()).map_err(error)?;
+        let address = self.gate.service_snapshot()?.service_address_for(id)?;
+        if address.addrs.is_empty() {
+            return Ok(ProbeOutcome::Unreachable);
+        }
+        let deadline = Instant::now() + self.caller_budget;
+        let open = async {
+            use iroh::endpoint::{ConnectWithOptsError, ConnectingError, ConnectionError};
+            let connecting = match self
+                .endpoint
+                .connect_control_with_opts(
+                    address,
+                    ROTATION_DELIVERY_ALPN,
+                    iroh::endpoint::ConnectOptions::new().with_caller_deadline(deadline),
+                )
+                .await
+            {
+                Ok(connecting) => connecting,
+                Err(
+                    ConnectWithOptsError::NoAddress { .. }
+                    | ConnectWithOptsError::AttemptTimedOut { .. },
+                ) => return Ok(None),
+                Err(cause) => return Err(error(cause)),
+            };
+            match connecting.await {
+                Ok(connection) => Ok(Some(Arc::new(connection).retain_control())),
+                Err(
+                    ConnectingError::AttemptTimedOut { .. }
+                    | ConnectingError::ConnectionError {
+                        source: ConnectionError::TimedOut,
+                        ..
+                    },
+                ) => Ok(None),
+                Err(cause) => Err(error(cause)),
+            }
+        };
+        let connection = match n0_future::time::timeout(self.caller_budget, open).await {
+            Ok(Ok(Some(connection))) => connection,
+            Ok(Err(cause)) => return Err(cause),
+            Err(_) | Ok(Ok(None)) => return Ok(ProbeOutcome::Unreachable),
+        };
+        let _close = RequestConnection(Some(connection.clone()));
+        query_completion(&self.gate, &connection, peer, proposal).await
+    }
+
     async fn activate_rotation_confirmation(
         &mut self,
         expected: Option<[u8; 16]>,
@@ -1137,25 +1384,87 @@ impl BrowserNetwork {
         self.require_device_ready()?;
         let card = recovery_card
             .as_deref()
-            .map(|card| onboarding::import_recovery_card(card, passphrase.as_deref(), paper_confirmed))
+            .map(|card| {
+                onboarding::import_recovery_card(card, passphrase.as_deref(), paper_confirmed)
+            })
             .transpose()?;
-        let (progress, confirmation) = self.gate.update_saved(|saved| {
-            if let Some(id) = expected {
-                let progress = saved.rotation_progress()?.ok_or_else(rejected)?;
-                if progress.id != id {
+        let mut search = None;
+        if let Some(id) = expected {
+            let saved = self.gate.installed().await?;
+            let progress = saved.rotation_progress()?.ok_or_else(rejected)?;
+            if progress.id != id {
+                return Err(rejected());
+            }
+            if progress.stage == RotationStage::Complete {
+                return Ok(progress.public_json().to_string());
+            }
+            if progress.initiator != saved.identity() {
+                saved.genesis_key(card.as_ref())?;
+                saved.rotation_auth()?;
+                let rotation = saved.current_rotation()?.ok_or_else(rejected)?;
+                if saved.stage() != "Complete"
+                    || rotation.proposal.previous_generation != saved.generation
+                {
                     return Err(rejected());
                 }
-                if progress.stage == RotationStage::Complete {
-                    return Ok((progress, None));
+                let mut lookup =
+                    TakeoverSearch::new(&rotation, saved.identity(), &progress.retained);
+                let proposal = lookup.binding();
+                use futures_util::{StreamExt, stream};
+                let network = &*self;
+                let mut probes =
+                    stream::iter(lookup.peers().to_vec())
+                        .map(|peer| async move {
+                            (peer, network.probe_takeover_peer(peer, proposal).await)
+                        })
+                        .buffer_unordered(4);
+                let mut failure = None;
+                while let Some((peer, result)) = probes.next().await {
+                    match result {
+                        Ok(outcome) => {
+                            if lookup.record(peer, outcome) {
+                                break;
+                            }
+                        }
+                        Err(cause) => failure = Some(cause),
+                    }
                 }
+                if let Some(cause) = failure
+                    && !self
+                        .gate
+                        .installed()
+                        .await?
+                        .rotation_progress()?
+                        .is_some_and(|p| p.id == id && p.stage == RotationStage::Complete)
+                {
+                    return Err(cause);
+                }
+                search = Some(lookup);
             }
-            let root = saved.genesis_key(card.as_ref())?;
-            let progress = saved.confirm_rotation(&root, expected)?;
-            let proposal = saved.current_rotation()?.ok_or_else(rejected)?.proposal_hash;
-            let consent = CommitConsent::new(saved.invitation()?.anchor, proposal, root)
-                .ok_or_else(rejected)?;
-            Ok((progress, Some(consent)))
-        }).await?;
+        }
+        let (progress, confirmation) = self
+            .gate
+            .update_saved(|saved| {
+                if let Some(id) = expected {
+                    let progress = saved.rotation_progress()?.ok_or_else(rejected)?;
+                    if progress.id != id {
+                        return Err(rejected());
+                    }
+                    if progress.stage == RotationStage::Complete {
+                        return Ok((progress, None));
+                    }
+                }
+                let root = saved.genesis_key(card.as_ref())?;
+                let progress = saved.confirm_rotation(&root, expected, search.as_ref())?;
+                let proposal = saved
+                    .current_rotation()?
+                    .ok_or_else(rejected)?
+                    .proposal_hash;
+                let consent = CommitConsent::new(saved.invitation()?.anchor, proposal, root)
+                    .ok_or_else(rejected)?;
+                Ok((progress, Some(consent)))
+            })
+            .await?;
         if let Some(confirmation) = confirmation {
             self.rotation.authorize(confirmation);
         }

@@ -2,12 +2,14 @@
 //! The scanned private capability authorizes this delivery; node IDs and route
 //! hints alone do not. It never grants membership or releases a network secret.
 use crate::{
-    client_invitation::{BootstrapContact, ClientInvitation, MAX_INVITATION_BYTES},
+    client_invitation::{
+        BootstrapContact, ClientInvitation, MAX_CONTACT_ADDRESSES, MAX_INVITATION_BYTES,
+    },
     control_protocol::{AuthenticatedControl, OwnedControl},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{
-    EndpointAddr,
+    EndpointAddr, TransportAddr,
     endpoint::{ControlExchange, ControlMessageFormat},
 };
 use ring::hmac;
@@ -38,10 +40,55 @@ impl PairingInfo {
             bootstrap,
         }
     }
+
+    /// Replace the routes with the longest encodable prefix of the caller's
+    /// ranked candidates (required relays first). The choice is independent
+    /// of the session's random capability; the returned info keeps that capability.
+    pub fn with_ranked_routes(
+        &self,
+        ranked: impl IntoIterator<Item = TransportAddr>,
+    ) -> io::Result<Self> {
+        let mut fitted = Self {
+            version: self.version,
+            address: EndpointAddr::new(self.receiver()),
+            capability: [u8::MAX; 32],
+            bootstrap: self.bootstrap.clone(),
+        };
+        fitted.validate()?;
+        let over_budget =
+            || io::Error::new(io::ErrorKind::InvalidInput, "pairing contact is too large");
+        let mut bytes = Vec::new();
+        if !fitted.encode_within_budget(&mut bytes)? {
+            return Err(over_budget());
+        }
+        for route in ranked {
+            if !fitted.address.addrs.insert(route.clone()) {
+                continue;
+            }
+            if fitted.address.addrs.len() > MAX_CONTACT_ADDRESSES
+                || !fitted.encode_within_budget(&mut bytes)?
+            {
+                if route.is_relay() {
+                    return Err(over_budget());
+                }
+                fitted.address.addrs.remove(&route);
+                break;
+            }
+        }
+        fitted.capability = self.capability;
+        Ok(fitted)
+    }
+
+    fn encode_within_budget(&self, bytes: &mut Vec<u8>) -> io::Result<bool> {
+        bytes.clear();
+        serde_json::to_writer(&mut *bytes, self).map_err(io::Error::other)?;
+        Ok(bytes.len() <= MAX_INVITATION_BYTES)
+    }
+
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         self.validate()?;
-        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
-        if bytes.len() > MAX_INVITATION_BYTES {
+        let mut bytes = Vec::new();
+        if !self.encode_within_budget(&mut bytes)? {
             return Err(rejected());
         }
         Ok(bytes)
@@ -77,11 +124,28 @@ impl PairingInfo {
     pub fn receiver(&self) -> iroh::EndpointId {
         self.address.id
     }
+    /// The ephemeral receiver key identifies this pairing session across refreshes.
+    pub fn session_id(&self) -> iroh::EndpointId {
+        self.receiver()
+    }
+
+    pub fn with_address(&self, address: EndpointAddr) -> io::Result<Self> {
+        if address.id != self.receiver() {
+            return Err(rejected());
+        }
+        let refreshed = Self {
+            address,
+            ..self.clone()
+        };
+        refreshed.validate()?;
+        Ok(refreshed)
+    }
+
     pub fn address(&self) -> &EndpointAddr {
         &self.address
     }
     fn validate(&self) -> io::Result<()> {
-        if self.version != 1 || self.address.addrs.len() > 32 {
+        if self.version != 1 || self.address.addrs.len() > MAX_CONTACT_ADDRESSES {
             return Err(rejected());
         }
         self.bootstrap.validate()
@@ -294,5 +358,53 @@ mod tests {
         );
         assert!(boundary.encode().is_err());
         assert!(boundary.text().is_err());
+    }
+
+    #[test]
+    fn ranked_routes_reserve_the_worst_case_capability_for_required_relays() {
+        let id = iroh::SecretKey::generate().public();
+        let relay = TransportAddr::Relay("https://relay.example/".parse().unwrap());
+        let addr = EndpointAddr::from_parts(id, [relay.clone()]);
+        let mut info = PairingInfo::new(
+            addr.clone(),
+            BootstrapContact {
+                relays: vec!["https://relay.example/".into()],
+            },
+        );
+        info.capability = [u8::MAX; 32];
+        let spare = MAX_INVITATION_BYTES - info.encode().unwrap().len();
+        info.bootstrap.relays[0].push_str(&"a".repeat(spare));
+        let fitted = info.with_ranked_routes([relay.clone()]).unwrap();
+        assert_eq!(fitted.encode().unwrap().len(), MAX_INVITATION_BYTES);
+
+        info.capability = [0; 32];
+        let refreshed = info.with_ranked_routes([relay.clone()]).unwrap();
+        let decoded = PairingInfo::decode(&refreshed.encode().unwrap()).unwrap();
+        assert_eq!(decoded.address(), &addr);
+        assert_eq!(decoded.capability, info.capability);
+
+        info.bootstrap.relays[0].push('a');
+        assert!(info.encode().is_ok());
+        let err = info.with_ranked_routes([relay]).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    #[test]
+    fn refresh_changes_only_addresses() {
+        let id = iroh::SecretKey::generate().public();
+        let old = PairingInfo::new(EndpointAddr::new(id), BootstrapContact { relays: vec![] });
+        let addr = EndpointAddr::new(id).with_ip_addr("192.0.2.1:8080".parse().unwrap());
+        let next = old.with_address(addr.clone()).unwrap();
+        assert_eq!(next.address(), &addr);
+        assert_eq!(old.session_id(), next.session_id());
+        assert_eq!(old.capability, next.capability);
+        assert!(
+            old.with_address(EndpointAddr::new(iroh::SecretKey::generate().public()))
+                .is_err()
+        );
     }
 }

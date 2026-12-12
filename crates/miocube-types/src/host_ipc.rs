@@ -36,7 +36,30 @@ use crate::{
     device::DeviceAction,
     files::{FileError, FileReceipt},
     links::{LinkThroughputMode, MemberPathKind},
+    virtual_network::{
+        SubnetRouteViewDto, VirtualNetworkAclSnapshotDto, VirtualNetworkRuleEffect,
+        VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
+    },
 };
+
+// Keep the wire value a CIDR string, even on targets without a network backend.
+fn optional_ula<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let Some(value) = Option::<String>::deserialize(input)?.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let valid = value.split_once('/').is_some_and(|(address, prefix)| {
+        prefix == "48"
+            && address
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok_and(|ip| ip.octets()[0] == 0xfd)
+    });
+    if !valid {
+        return Err(serde::de::Error::custom(
+            "expected an fd00::/8 ULA with prefix length 48",
+        ));
+    }
+    Ok(Some(value))
+}
 
 /// Maximum number of concurrent in-flight Control RPC requests per connection.
 pub const MAX_PENDING_USER_RPCS: usize = 64;
@@ -48,6 +71,10 @@ pub const USER_CONTROL_EVENT_CAPACITY: usize = 64;
 pub const USER_VIEWER_CONTROL_CAPACITY: usize = 64;
 pub const USER_VIEWER_AUDIO_CAPACITY: usize = 8;
 pub const USER_VIEWER_VIDEO_CAPACITY: usize = 2;
+
+/// Identifies the running node that rendered a recovery file, including across service restarts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryExportOrigin(pub [u8; 16]);
 
 /// Owned RPC secret. Debug output is redacted and every owned copy is wiped,
 /// including a request dropped while queued or during connection cancellation.
@@ -154,6 +181,7 @@ pub enum UserControlRequest {
         max_bytes: Option<usize>,
     },
 
+    SuspendDesktopAppsForTrayExit,
     PauseNetwork,
     ResumeNetwork,
     RunNetcheck,
@@ -246,7 +274,9 @@ pub enum UserControlRequest {
     ExportRecoveryCard {
         passphrase: RecoveryPassphrase,
     },
-    MarkRecoveryExported,
+    MarkRecoveryExported {
+        origin: RecoveryExportOrigin,
+    },
     AcknowledgeRecoverySaved,
     RetryAdmission,
 
@@ -367,6 +397,79 @@ pub enum UserControlRequest {
         scope: String,
         allowed: bool,
     },
+    // Virtual networking uses dedicated L1/L3 rules, not the application service ACL.
+    /// ReadOnly. Query the local virtual-network status.
+    VirtualNetworkStatus,
+    /// ReadOnly. None selects the local provider.
+    VirtualNetworkAcl {
+        provider: Option<VerifyingKeyId>,
+    },
+    /// Operator. Switch the local host's virtual network on or off.
+    SetVirtualNetworkEnabled {
+        enabled: bool,
+    },
+    /// Operator. Accept or stop accepting a route on the local host.
+    AcceptSubnetRoute {
+        route_id: String,
+        enabled: bool,
+        via6: bool,
+    },
+    /// Admin with genesis custody. Change the network-wide address pools.
+    SetVirtualNetworkPool {
+        ipv4_cidr: String,
+        /// None preserves the current ULA inside the policy write lock.
+        #[serde(
+            default,
+            rename = "ipv6_ula_cidr",
+            alias = "ula_prefix",
+            deserialize_with = "optional_ula"
+        )]
+        ula_prefix: Option<String>,
+    },
+    /// Operator for the local provider; Admin and network manage permission for a remote provider.
+    /// None selects the local provider; a missing effect clears the selector's rule.
+    SetVirtualIpRule {
+        provider: Option<VerifyingKeyId>,
+        peer: VerifyingKeyId,
+        selector: VirtualNetworkSelectorDto,
+        effect: Option<VirtualNetworkRuleEffect>,
+    },
+    /// Operator for the local provider; Admin and network manage permission for a remote provider.
+    /// None selects the local provider; a missing effect clears the selector's rule.
+    SetSubnetRule {
+        provider: Option<VerifyingKeyId>,
+        route_id: String,
+        peer: VerifyingKeyId,
+        sub_prefix: Option<String>,
+        selector: VirtualNetworkSelectorDto,
+        effect: Option<VirtualNetworkRuleEffect>,
+    },
+    /// Advertise a local subnet, optionally as a backup for an existing route.
+    AdvertiseSubnetRoute {
+        prefix: String,
+        /// Optional logical ID for a new site; never a request to join an existing site.
+        #[serde(default)]
+        route_id: Option<String>,
+        #[serde(default, rename = "backup_for", alias = "backup_for_route_id")]
+        backup_for_route_id: Option<String>,
+        label: Option<String>,
+    },
+    /// Withdraw a subnet offer.
+    WithdrawSubnetRoute {
+        offer_id: DigestId,
+    },
+    /// Approve an offer, optionally attaching it to an existing route.
+    ApproveSubnetRoute {
+        offer_id: DigestId,
+        /// Only the approver can confirm attachment to this existing route.
+        #[serde(default, rename = "route_id", alias = "approve_as_backup_for")]
+        approve_as_backup_for: Option<String>,
+        priority: Option<u16>,
+    },
+    /// Revoke approval of a subnet offer.
+    RevokeSubnetRoute {
+        offer_id: DigestId,
+    },
 }
 
 /// The result of one host request, independent of how the client reaches the host.
@@ -404,6 +507,7 @@ pub enum UserControlResponse {
     },
     RecoveryCard {
         card_text: String,
+        origin: RecoveryExportOrigin,
     },
     RedactedLog {
         text: String,
@@ -459,6 +563,24 @@ pub enum UserControlResponse {
         code: String,
         message: String,
     },
+    VirtualNetworkStatus {
+        /// The wire field avoids colliding with the response enum's `status` tag.
+        #[serde(rename = "network_status")]
+        status: VirtualNetworkStatusDto,
+    },
+    VirtualNetworkAcl {
+        snapshot: VirtualNetworkAclSnapshotDto,
+    },
+    SubnetRouteAcceptance {
+        route: SubnetRouteViewDto,
+    },
+    SubnetOfferCreated {
+        offer_id: DigestId,
+    },
+    SubnetRouteApproved {
+        route_id: String,
+        site_id: u32,
+    },
 }
 
 /// Service identities in the host ACL matrix. TCP and UDP are independent.
@@ -495,6 +617,10 @@ pub struct AclServiceSummary {
     pub service: AclService,
     pub supported: bool,
     pub enabled: bool,
+    /// Ready to serve, independently of the configured switch. Older hosts
+    /// did not report this observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
     /// Explicit entries only. Missing peers are denied by default.
     pub peer_rules: BTreeMap<NodeId, bool>,
 }
@@ -633,6 +759,9 @@ pub struct ServiceRuntimeSnapshot {
     /// Additive extension to ServiceUiSnapshot, without changing its struct literals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<HostFeaturesSnapshot>,
+    /// Effective local authority of the authenticated Conn #1 UI snapshot caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_access_tier: Option<LocalApiAccessTier>,
 }
 
 /// Sanitized diagnostics snapshot served by Session 0 Host Service.
@@ -684,6 +813,16 @@ pub enum ServiceNodeStage {
     RecoveryRequired,
     Ready,
     Paused,
+    Guest(GuestPhase),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestPhase {
+    Pending,
+    Active,
+    Ended,
+    Expired,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1323,6 +1462,85 @@ pub enum LocalApiRequest {
     StreamClose {
         stream_id: u64,
     },
+    // Virtual networking uses dedicated L1/L3 rules, not the application service ACL.
+    /// ReadOnly. Query the local virtual-network status.
+    VirtualNetworkStatus,
+    /// ReadOnly. None selects the local provider.
+    VirtualNetworkAcl {
+        provider: Option<VerifyingKeyId>,
+    },
+    /// Operator. Switch the local host's virtual network on or off.
+    SetVirtualNetworkEnabled {
+        enabled: bool,
+    },
+    /// Operator. Sign a claim for the selected local address families.
+    /// Returns the updated virtual-network status.
+    ClaimVirtualIp {
+        ipv4_salt: Option<u32>,
+        ipv6_salt: Option<u32>,
+    },
+    /// Operator. Accept or stop accepting a route on the local host.
+    AcceptSubnetRoute {
+        route_id: String,
+        enabled: bool,
+        via6: bool,
+    },
+    /// Admin with genesis custody. Change the network-wide address pools.
+    SetVirtualNetworkPool {
+        ipv4_cidr: String,
+        /// None preserves the current ULA inside the policy write lock.
+        #[serde(
+            default,
+            rename = "ipv6_ula_cidr",
+            alias = "ula_prefix",
+            deserialize_with = "optional_ula"
+        )]
+        ula_prefix: Option<String>,
+    },
+    /// Operator for the local provider; Admin and network manage permission for a remote provider.
+    /// None selects the local provider; a missing effect clears the selector's rule.
+    SetVirtualIpRule {
+        provider: Option<VerifyingKeyId>,
+        peer: VerifyingKeyId,
+        selector: VirtualNetworkSelectorDto,
+        effect: Option<VirtualNetworkRuleEffect>,
+    },
+    /// Operator for the local provider; Admin and network manage permission for a remote provider.
+    /// None selects the local provider; a missing effect clears the selector's rule.
+    SetSubnetRule {
+        provider: Option<VerifyingKeyId>,
+        route_id: String,
+        peer: VerifyingKeyId,
+        sub_prefix: Option<String>,
+        selector: VirtualNetworkSelectorDto,
+        effect: Option<VirtualNetworkRuleEffect>,
+    },
+    /// Advertise a local subnet, optionally as a backup for an existing route.
+    AdvertiseSubnetRoute {
+        prefix: String,
+        /// Optional logical ID for a new site; never a request to join an existing site.
+        #[serde(default)]
+        route_id: Option<String>,
+        #[serde(default, rename = "backup_for", alias = "backup_for_route_id")]
+        backup_for_route_id: Option<String>,
+        label: Option<String>,
+    },
+    /// Withdraw a subnet offer.
+    WithdrawSubnetRoute {
+        offer_id: DigestId,
+    },
+    /// Approve an offer, optionally attaching it to an existing route.
+    ApproveSubnetRoute {
+        offer_id: DigestId,
+        /// Only the approver can confirm attachment to this existing route.
+        #[serde(default, rename = "route_id", alias = "approve_as_backup_for")]
+        approve_as_backup_for: Option<String>,
+        priority: Option<u16>,
+    },
+    /// Revoke approval of a subnet offer.
+    RevokeSubnetRoute {
+        offer_id: DigestId,
+    },
 }
 
 impl std::fmt::Debug for LocalApiRequest {
@@ -1375,6 +1593,18 @@ impl std::fmt::Debug for LocalApiRequest {
             Self::OpenStream { .. } => "OpenStream",
             Self::StreamResize { .. } => "StreamResize",
             Self::StreamClose { .. } => "StreamClose",
+            Self::VirtualNetworkStatus => "VirtualNetworkStatus",
+            Self::VirtualNetworkAcl { .. } => "VirtualNetworkAcl",
+            Self::SetVirtualNetworkEnabled { .. } => "SetVirtualNetworkEnabled",
+            Self::ClaimVirtualIp { .. } => "ClaimVirtualIp",
+            Self::AcceptSubnetRoute { .. } => "AcceptSubnetRoute",
+            Self::SetVirtualNetworkPool { .. } => "SetVirtualNetworkPool",
+            Self::SetVirtualIpRule { .. } => "SetVirtualIpRule",
+            Self::SetSubnetRule { .. } => "SetSubnetRule",
+            Self::AdvertiseSubnetRoute { .. } => "AdvertiseSubnetRoute",
+            Self::WithdrawSubnetRoute { .. } => "WithdrawSubnetRoute",
+            Self::ApproveSubnetRoute { .. } => "ApproveSubnetRoute",
+            Self::RevokeSubnetRoute { .. } => "RevokeSubnetRoute",
         })
     }
 }
@@ -1587,6 +1817,24 @@ pub enum LocalApiResponse {
         code: LocalApiErrorCode,
         message: String,
     },
+    VirtualNetworkStatus {
+        /// The wire field avoids colliding with the response enum's `status` tag.
+        #[serde(rename = "network_status")]
+        status: VirtualNetworkStatusDto,
+    },
+    VirtualNetworkAcl {
+        snapshot: VirtualNetworkAclSnapshotDto,
+    },
+    SubnetRouteAcceptance {
+        route: SubnetRouteViewDto,
+    },
+    SubnetOfferCreated {
+        offer_id: DigestId,
+    },
+    SubnetRouteApproved {
+        route_id: String,
+        site_id: u32,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1795,6 +2043,98 @@ mod tests {
     use super::*;
 
     #[test]
+    fn virtual_network_requests_match_across_control_transports() {
+        let id = "01".repeat(32);
+        let offer = "02".repeat(32);
+        let selector = serde_json::json!({"proto": "udp", "port_start": 53, "port_end": 53});
+        let requests = vec![
+            serde_json::json!({"op": "virtual_network_status"}),
+            serde_json::json!({"op": "virtual_network_acl", "provider": null}),
+            serde_json::json!({"op": "set_virtual_network_enabled", "enabled": true}),
+            serde_json::json!({"op": "accept_subnet_route", "route_id": "r", "enabled": true, "via6": true}),
+            serde_json::json!({"op": "set_virtual_network_pool", "ipv4_cidr": "100.64.0.0/10", "ipv6_ula_cidr": "fd12:3456:789a::/48"}),
+            serde_json::json!({"op": "set_virtual_ip_rule", "provider": null, "peer": id, "selector": selector, "effect": null}),
+            serde_json::json!({"op": "set_subnet_rule", "provider": id, "route_id": "r", "peer": id, "sub_prefix": null, "selector": selector, "effect": "deny"}),
+            serde_json::json!({"op": "advertise_subnet_route", "prefix": "192.168.1.0/24", "route_id": "branch", "backup_for": null, "label": "Office"}),
+            serde_json::json!({"op": "advertise_subnet_route", "prefix": "192.168.1.0/24", "route_id": null, "backup_for": "branch", "label": null}),
+            serde_json::json!({"op": "withdraw_subnet_route", "offer_id": offer}),
+            serde_json::json!({"op": "approve_subnet_route", "offer_id": offer, "route_id": "r", "priority": 5}),
+            serde_json::json!({"op": "revoke_subnet_route", "offer_id": offer}),
+        ];
+        for json in requests {
+            let control: UserControlRequest = serde_json::from_value(json.clone()).unwrap();
+            let local: LocalApiRequest = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(serde_json::to_value(control).unwrap(), json);
+            assert_eq!(serde_json::to_value(&local).unwrap(), json);
+            assert!(!format!("{local:?}").contains(&id));
+        }
+    }
+
+    #[test]
+    fn local_claim_virtual_ip_has_optional_per_family_salts() {
+        let json = serde_json::json!({
+            "op": "claim_virtual_ip", "ipv4_salt": 42, "ipv6_salt": null
+        });
+        let request: LocalApiRequest = serde_json::from_value(json.clone()).unwrap();
+        assert!(matches!(
+            &request,
+            LocalApiRequest::ClaimVirtualIp {
+                ipv4_salt: Some(42),
+                ipv6_salt: None
+            }
+        ));
+        assert_eq!(format!("{request:?}"), "ClaimVirtualIp");
+        assert_eq!(serde_json::to_value(&request).unwrap(), json);
+
+        let ipv6: LocalApiRequest =
+            serde_json::from_str(r#"{"op":"claim_virtual_ip","ipv6_salt":0}"#).unwrap();
+        assert!(matches!(
+            &ipv6,
+            LocalApiRequest::ClaimVirtualIp {
+                ipv4_salt: None,
+                ipv6_salt: Some(0)
+            }
+        ));
+    }
+
+    #[test]
+    fn virtual_network_responses_match_across_control_transports() {
+        let id = "01".repeat(32);
+        let responses = vec![
+            serde_json::json!({"status": "virtual_network_status", "network_status": {
+                "supported": false, "unsupported_reason": "unsupported", "enabled": false,
+                "running": false, "interface_name": null, "mtu": 1280,
+                "pool": {"ipv4_cidr": "100.64.0.0/10", "ipv6_ula_cidr": "fd12:3456:789a::/48", "is_custom": false},
+                "local_ipv4": null, "local_ipv6": null, "local_conflict_unresolved": false,
+                "peers": [], "routes": [], "local_physical_subnets": [],
+                "active_conntrack_flows": 0, "active_snat_flows": 0,
+                "can_edit_pool": false, "can_manage_routes": false,
+                "overlay_probe_state": {"state": "checked"}, "pool_overlay_warnings": []
+            }}),
+            serde_json::json!({"status": "virtual_network_acl", "snapshot": {
+                "provider": id, "virtual_ip_rules": [], "subnet_rules": []
+            }}),
+            serde_json::json!({"status":"subnet_route_acceptance", "route": {
+                "route_id":"branch", "site_id":7, "prefix":"192.168.10.0/24", "via6_prefix":"fd01:0:0:4601:0:7::/96",
+                "label":null, "primary_provider":null, "active_provider":null, "offers":[],
+                "local_accepted":true, "accept_mode":"via6", "installed":false,
+                "blocked_reason":"local_overlap", "overlapping_local_subnets":["fd01::/48"],
+                "bare_ipv4_preflight":{"availability":"available"},
+                "via6_preflight":{"availability":"blocked", "blockers":[{"reason":"local_overlap","conflicts":["fd01::/48"]}]}
+            }}),
+            serde_json::json!({"status": "subnet_offer_created", "offer_id": id}),
+            serde_json::json!({"status": "subnet_route_approved", "route_id": "r", "site_id": 7}),
+            serde_json::json!({"status": "ok"}),
+        ];
+        for json in responses {
+            let control: UserControlResponse = serde_json::from_value(json.clone()).unwrap();
+            let local: LocalApiResponse = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(serde_json::to_value(control).unwrap(), json);
+            assert_eq!(serde_json::to_value(local).unwrap(), json);
+        }
+    }
+
+    #[test]
     fn recovery_saved_acknowledgement_has_no_payload() {
         let json = r#"{"op":"acknowledge_recovery_saved"}"#;
         let request: LocalApiRequest = serde_json::from_str(json).unwrap();
@@ -1894,14 +2234,20 @@ mod tests {
 
     #[test]
     fn recovery_export_wire_tags_are_distinct_and_passphrases_are_redacted() {
-        let legacy = serde_json::from_str::<UserControlRequest>(r#"{"op":"export_recovery_card"}"#)
-            .unwrap();
-        assert!(matches!(legacy, UserControlRequest::LegacyExportRecoveryCard { .. }));
+        let legacy =
+            serde_json::from_str::<UserControlRequest>(r#"{"op":"export_recovery_card"}"#).unwrap();
+        assert!(matches!(
+            legacy,
+            UserControlRequest::LegacyExportRecoveryCard { .. }
+        ));
         let intermediate = serde_json::from_str::<UserControlRequest>(
             r#"{"op":"export_recovery_card","passphrase":"should never be retransmitted"}"#,
         )
         .unwrap();
-        assert!(matches!(intermediate, UserControlRequest::LegacyExportRecoveryCard { .. }));
+        assert!(matches!(
+            intermediate,
+            UserControlRequest::LegacyExportRecoveryCard { .. }
+        ));
         assert_eq!(
             serde_json::to_string(&intermediate).unwrap(),
             r#"{"op":"export_recovery_card"}"#,
@@ -1915,7 +2261,9 @@ mod tests {
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains(r#""op":"export_encrypted_recovery_card""#));
         let decoded: UserControlRequest = serde_json::from_str(&json).unwrap();
-        assert!(matches!(decoded, UserControlRequest::ExportRecoveryCard { passphrase }
-            if passphrase == secret));
+        assert!(
+            matches!(decoded, UserControlRequest::ExportRecoveryCard { passphrase }
+            if passphrase == secret)
+        );
     }
 }

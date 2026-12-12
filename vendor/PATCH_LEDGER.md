@@ -12,7 +12,7 @@
 
 | `vendor/` 包 | 上游基线版本 | 旁路扩展模块（MioCube 自有文件） | 详细分包说明 |
 | :--- | :--- | :--- | :--- |
-| `iroh` | `1.6.0` | `src/endpoint_miocube.rs`、`src/connection_miocube.rs`、`src/endpoint/{restricted,member_fusion}*`、`src/endpoint/{nat_plan,nat_execution,nat_selector}.rs`、`src/socket/{binding_scope,miocube_ext,network,stun,transports_miocube}.rs`、`src/socket/transports/ip/pool.rs`、`src/socket/remote_map/remote_state/{connection_routing,member_udp,miocube_ext}.rs` | [UPSTREAM.md](iroh/UPSTREAM.md) · [PATCH_NOTES_ENDPOINT.md](iroh/PATCH_NOTES_ENDPOINT.md) · [PATCH_NOTES_SOCKET.md](iroh/src/socket/PATCH_NOTES_SOCKET.md) |
+| `iroh` | `1.6.0` | `src/endpoint_miocube.rs`、`src/connection_miocube.rs`、`src/endpoint/{restricted,member_fusion}*`、`src/endpoint/{nat_plan,nat_execution,nat_selector}.rs`、`src/net_report_qad.rs`、`src/socket/{binding_scope,miocube_ext,network,stun,transports_miocube}.rs`、`src/socket/transports/ip/pool.rs`、`src/socket/remote_map/remote_state/{connection_routing,member_udp,miocube_ext}.rs` | [UPSTREAM.md](iroh/UPSTREAM.md) · [PATCH_NOTES_ENDPOINT.md](iroh/PATCH_NOTES_ENDPOINT.md) · [PATCH_NOTES_SOCKET.md](iroh/src/socket/PATCH_NOTES_SOCKET.md) |
 | `iroh-relay` | `1.6.0` (`Relay v3`) | 无独立源码文件（13 个原文件 `+290 / -65`：BBRv3 QAD、`ObservationDialAddresses`、服务端注册屏障等） | [PATCH_NOTES.md](iroh-relay/PATCH_NOTES.md) |
 | `noq-proto` | `1.6.0` | `src/connection/miocube_ext.rs` (`MiocubeConnFields`)、`src/connection/client_hello.rs`、`src/connection/streams/credit.rs`、`src/packet_witness.rs` | [PATCH_NOTES.md](noq-proto/PATCH_NOTES.md) |
 | `noq` | `1.6.0` | `src/miocube_ext.rs` | [PATCH_NOTES.md](noq/PATCH_NOTES.md) |
@@ -30,7 +30,7 @@
 
 ### 1. `iroh` (`1.6.0`)
 
-> **当前薄钩子体量现状（待后续拆分）**：以 `vendor-upstream`（`055ab0b6`）为基线，`b5aac07a` 实测共修改 **29 个上游原文件**（27 个 `.rs` 源码文件 + `Cargo.toml` + `Cargo.toml.orig`），合计 **`+4,594 / -2,023`** 行；即使整体扣除 `src/socket/transports/relay.rs` 与 `src/socket/transports/relay/actor.rs`，其余 27 个文件仍有 **`+3,660 / -1,789`** 行，**尚未达到**蓝图分册 02 设定的 `< 1,100` 行薄钩子目标（QAD 调度、路由注册、路径状态等逻辑仍留在原文件中，待后续设计确认后继续外提）。以下完整登记全部 29 个修改的上游原文件：
+> **薄钩子体量基线**：以 `vendor-upstream`（`055ab0b6`）为基线，`b5aac07a` 实测共修改 **29 个上游原文件**（27 个 `.rs` 源码文件 + `Cargo.toml` + `Cargo.toml.orig`），合计 **`+4,594 / -2,023`** 行；即使整体扣除 `src/socket/transports/relay.rs` 与 `src/socket/transports/relay/actor.rs`，其余 27 个文件仍有 **`+3,660 / -1,789`** 行，**尚未达到**蓝图分册 02 设定的 `< 1,100` 行薄钩子目标（该版本的周期 QAD 调度尚在原文件中，R8-W6 拆分见下文；路由注册、路径状态等仍待收敛）。以下完整登记全部 29 个修改的上游原文件：
 
 - **清单与打包（2 个原文件）**：
   - `Cargo.toml`（`+2 / -4`）、`Cargo.toml.orig`（`+2 / -3`）：两份清单均将 `[lib] crate-type` 收敛为 `["lib"]`（避免 Windows 调试构建超出 PE 导出序号上限）并增加 `miopunch-test-hooks` 特性（转发至 `netwatch` / `noq`）；`Cargo.toml.orig` 并非未修改的上游原件。
@@ -39,6 +39,7 @@
   - `src/portmapper.rs`（`+22 / -2`）：增加 `PortmapperConfig::NatPmp` 仅 UDP NAT-PMP 模式、`Client: Clone` 及受限关闭等待 `Client::deactivate_and_wait`。
   - `src/tls.rs`（`+28 / -2`）、`src/tls/misc.rs`（`+1 / -1`）：提供 `make_{client,server}_config_with_early_data`（受限端点禁用 0-RTT/early-data）、服务端优先 ChaCha20 套件协商，以及 `RustlsTokenKey` 显式筛选 32 字节 AEAD 密钥长度的 TLS 1.3 套件。
 - **Endpoint、Connection、Hooks、QUIC 与路由注册（5 个原文件）**：
+  - **R8-W2**：[`src/endpoint/restricted.rs`](iroh/src/endpoint/restricted.rs) 在准入前记录 `ControlConnection::initial_carrier`，不拿后续选路替代初始联系载体。`ControlHandle::qualify_permitted_data_path` 在端点内选择获准路径并绑定地址确认；仅原连接存活且已观察的路径消失时报告退役。成员准入复核原资格后才能在同一截止时间内重选并取得新 ACK。地址改变、许可拒绝和连接关闭不触发重选；控制专用分支不交付业务句柄。
   - `src/endpoint.rs`（`+115 / -24`）、`src/endpoint/connection.rs`（`+96 / -40`）：挂载 `RestrictedEndpoint`（禁 TLS 0-RTT、准入前拦截业务流暴露）、`AttemptContext`（每次拨号独立的 bootstrap 路由、绝对截止时钟与取消令牌）与 `close-on-drop` 准入守卫，并委托扩展方法至 `src/endpoint_miocube.rs` / `src/connection_miocube.rs`。
   - `src/endpoint/hooks.rs`（`+16 / -2`）：新增默认方法 `EndpointHooks::before_connect_with_context`，经 `DynEndpointHooks` / `EndpointHooksList` 向钩子透传每次连接尝试上下文。
   - `src/endpoint/quic.rs`（`+31 / -1`）：增加 `with_active_connection_id_limit`、`with_congestion_control`（默认接管 `iroh_relay::quic::CongestionControl` BBRv3）及对应 builder 配置入口。
@@ -49,9 +50,11 @@
   - `src/address_lookup/dns.rs`（`+12 / -0`）：为 `DnsAddressLookupBuilder` 声明 `AddressLookupResource::Facility("dns://...")` 与受限访问能力。
   - `src/address_lookup/pkarr.rs`（`+164 / -35`）：公开 `PkarrRelayClient::builder`，支持注入显式 `RelayResourcePolicy`、原生端关闭 HTTP 重定向（`reqwest::redirect::Policy::none()`）、请求前执行 `check_resource_permission`（浏览器端带显式策略时直接拒绝 Fetch），并在 publisher/resolver 上声明受限访问。
   - **守护测试**：`iroh --lib`（`address_lookup::pkarr` / 资源策略单测）、`tests/management_it.rs`（`public_resources`）。
-- **Net Report 与 QAD 观测调度（3 个原文件）**：
-  - `src/net_report.rs`（`+478 / -167`）、`src/net_report/defaults.rs`（`+6 / -4`）、`src/net_report/reportgen.rs`（`+27 / -9`）：过滤已禁用 IP 协议族并在轮次截止期后跳过排队探测；增加 `QAD_PROBE_TIMEOUT = 8s`；`QadProbeReport` 记录实解析 `destination`，复用 `iroh_relay::quic::QuicClient` 并支持 `dial_addresses` 按 IPv4/IPv6 覆盖观测目标。
-  - **守护测试**：`iroh --lib`（`periodic_qad_respects_station_and_round_deadlines`、`qad_skips_disabled_family_but_keeps_dns_fallback_when_enabled`）、`tests/transport_it.rs`（`address_observation`、`network_maintenance`）。
+- **Net Report 与 QAD 观测调度（3 个原文件、1 个私有模块）**：
+  - **R8-W6**：`src/net_report.rs` 的 `Client::spawn_qad_probes` 通过私有 `qad_round::run` 委托给 [`src/net_report_qad.rs`](iroh/src/net_report_qad.rs)。仅原生端挂载；复用存活连接，按接口和端点传输筛选地址族。两族各自去重、各并发最多 5 站，按批次分配单站时间，共用 8 秒轮次期限。到期不再启动排队站点，取消时丢弃在途探测。
+  - 升级时保留 `src/net_report.rs` 的解析与拨号入口：按需 QAD 的 `observe_mapping_sample` 和 `src/socket/stun.rs` 共用同一份 `ObservationDestinations`，不沿用周期轮次的预算或截止时间。`src/net_report/defaults.rs` 定义 `QAD_PROBE_TIMEOUT`；`src/net_report/reportgen.rs` 记录实际 `destination`，按族优先使用 `dial_addresses`，缺省回退 DNS。
+  - 相对 `vendor-upstream`，`src/net_report.rs` 在 `b5aac07a` 为 `+478 / -167`，R8-W6 拆分后为 `+236 / -227`；`src/net_report/defaults.rs`（`+6 / -4`）与 `src/net_report/reportgen.rs`（`+27 / -9`）不变。
+  - **守护测试**：`iroh --lib` 的 `net_report::qad_round::tests`（`station_budget_tracks_waves_up_to_the_destination_limit`、`periodic_qad_respects_station_and_round_deadlines`、`qad_skips_disabled_family_but_keeps_dns_fallback_when_enabled`），`tests/transport_it.rs`（`address_observation`、`network_maintenance`）。
 - **Socket、指标、选路器与 RemoteMap / RemoteState（7 个原文件）**：
   - `src/socket.rs`（`+550 / -485`）、`src/socket/metrics.rs`（`+4 / -0`）、`src/socket/biased_rtt_path_selector.rs`（`+58 / -17`）：转发 `ActorMessage` 与网络代数更新至 `socket/miocube_ext.rs` 与旁路模块 `socket/network.rs`（`Addr::Relay` 不因 `network_change()` 误标受影响）；新增 `send_gso_batches`/`send_gso_datagrams` 指标；`BiasedRttPathSelector` 增加 `select_with_tier` / `select_with_tcp` 及 member-fusion 直连 `stream_paths` 选路。
   - `src/socket/remote_map.rs`（`+258 / -27`）：挂载原生 `udp_socket_pool` 与 `custom_route_senders` 自定义传输授权检查（`permits_custom_bootstrap`、`permits_custom_connection`、`custom_network_path_is_current`、`notify_custom_path_abandoned`），导出 `ConnectionPathSelector` 与 `MioCubeMessage`。
@@ -73,6 +76,8 @@
   - `src/client/tls.rs`、`src/server/testing.rs`、`src/test_utils.rs` 使用可控的本机测试地址；`Cargo.toml` / `Cargo.toml.orig` 不再声明未使用的 C ABI 动态库目标，避免超过 Windows PE 导出序号上限。
   - **守护测试**：`verify.py l1`（`iroh-relay --lib`，含 `quic::tests`、`client::tls::tests` 及 `server::clients::tests::immediate_eof_removes_the_registered_client`）；`verify.py l2`（`tests/transport_it.rs` 的 `address_observation`）。
 
+- **Relay / proxy 首跳**：`client::set_dial_ip_filter` 注入 netwatch 当前排除谓词；Happy Eyeballs 在解析、出队和 TCP connect 前复核候选。被拒地址不占拨号延迟，无新增依赖。
+
 ### 3. `noq-proto` (`1.6.0`) & `noq` (`1.6.0`)
 > **当前薄钩子体量现状（待后续拆分）**：`b5aac07a` 实测 `noq-proto/src/connection/mod.rs` 为 `+1,073 / -400`、`noq/src/connection.rs` 为 `+241 / -153`，仍分别高于蓝图分册 02 的 `~220` / `~65` 行目标（包含发送、路径与运行时集成逻辑，待后续与 `iroh` 一并评估继续外提）。
 
@@ -81,9 +86,13 @@
 - **`noq/src/connection.rs` & `noq/src/endpoint.rs`**：委托扩展 API 至 `noq/src/miocube_ext.rs`；`PathIo` 按绑定缓存阻塞批次并在重发前复核路径与业务数据权限；`endpoint.rs` 在 GRO 切分与无状态响应中透传 `LocalSocketId`。
   - **守护测试**：`noq --lib`（`src/tests.rs` 的 `stream_affinity_wakes_connection_driver`、`stream_affinity_pins_stream_to_path`）。
 
+- **可撤回的 VN DATAGRAM**：noq-proto 独立维护 High 与带 tag 的 Normal FIFO；Normal 最多占发送预算的一半，两队都有积压时最多连发 8 个 High。noq 和 iroh 透出 `send_normal_datagram_wait` 与 `purge_datagrams_by_tag`；撤回只影响本连接尚未组包的同 tag Normal 帧，同时释放容量并通知等待方。
+
 ### 4. `netwatch` (`0.20.3`)、`portmapper` (`0.20.3`)、`swarm-discovery` (`0.6.6`)
 - **`netwatch/src/{lib.rs,address_scope.rs,ip.rs,interfaces.rs}`**：`interfaces.rs` 为 `+115 / -13`（已达 `< 350` 行薄钩子目标），地址分类引擎已抽至旁路模块 `src/address_scope.rs`（`PrivateLan → Public → Overlay` 优先级、虚拟网桥和隧道识别）。`netwatch/src/interfaces/{linux.rs,linux/sane/snapshot.rs,netdev_impl.rs,wasm_browser.rs}` 统一接口快照入口；`netwatch/src/{netmon.rs,netmon/actor.rs,netmon/linux.rs}` 按快照更新接口状态；`netwatch/src/{udp.rs,udp/traversal.rs}` 保留 `UdpSocket::poll_send_datagram` 的逐包 TTL 和源地址控制。
   - **守护测试**：`verify.py l1`（`netwatch --lib` 的 `address_scope::tests` 与 `interfaces::netdev_impl` 的 `test_is_advertisable_v6`）。
+- **实际 UDP 出口**：netwatch 在提交前复核目的、源及系统路由所选接口（Linux RTM_GETROUTE / Windows GetBestRoute2）；iroh 主 socket、池化探测、显式源 STUN/重传和 QAD 共用排除策略。Pending 恢复后重新判定，单路径拒绝不关闭共享 endpoint。
+
 - **`portmapper/src/{lib.rs,current_mapping.rs,nat_pmp.rs}`**（合计 `+244 / -23`）：
   - `src/lib.rs`（`+81 / -5`）：保留 `Client::deactivate_and_wait` 受限同步释放等待；
   - `src/current_mapping.rs`（`+38 / -3`）：修复 `CurrentMapping::poll` 中 `waker.will_wake` 反转条件（`!waker.will_wake(cx.waker())`），确保映射变更始终唤醒最新轮询者；
@@ -113,3 +122,15 @@
   - `src/lib.rs`（`+64 / -23`）：修正 `PromiseState<T>` 的 `From` 转换（改用 `fulfilled_value`/`rejection_reason` 直接取值，使 JS `null`/`undefined` 不触发 `Option::unwrap()` panic），并在 TypedArray 复制路径（`raw_copy_to_ptr_with_len`、`copy_to`、`copy_to_uninit`、`to_vec`、`initialize_copy_destination`）中先零初始化目标区间再按 `self.subarray(0, len)` 复制，防止缩放或重叠复制暴露未初始化内存或越界；
   - `Cargo.toml`（`+1 / -1`）：新增 `miocube-browser-executor` 特性并移除 `[lib]` 下的 `test = false` 以重新启用库单元测试。
   - **守护入口**：`rtk proxy python3 scripts/cargo_cache.py run -- test --locked --offline -p js-sys --lib`（含 `typed_array_copy_tests`）；`rtk proxy python3 scripts/cargo_cache.py quick --wasm` 与 `cargo_cache.py gate`（覆盖 `browser-wasm` / `browser-wasm-rtc-probe`）；`browser-probe/examples/browser_executor.rs` 提供队列调度专用 WASM 探针（旧的 `scripts/check_browser_executor.mjs` 已移除）；`rtk proxy python3 scripts/verify.py l3 --only browser` 用 Headless Chromium 验证浏览器集成（不单独断言 `10 ms` 调度预算）。
+
+
+### netwatch — Android host interface inventory
+
+- `src/interfaces/linux.rs`, `src/interfaces/netdev_impl.rs`: accept an in-process
+  ConnectivityManager snapshot for state, default-route selection and local
+  address enumeration on Android. A published empty snapshot is authoritative
+  when disconnected; an unavailable snapshot restores the upstream probe.
+- The host publishes actual interface names, indices when available and unicast
+  address/prefix pairs, excluding its own VPN. State and its default interface
+  are derived from the same snapshot. Linux, Windows and macOS retain their
+  existing sources. No new dependencies.

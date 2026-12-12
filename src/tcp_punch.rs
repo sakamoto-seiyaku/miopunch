@@ -10,6 +10,16 @@ use iroh::{
         WeakControlConnection,
     },
 };
+use n0_watcher::Watcher;
+use netwatch::interfaces::{
+    is_excluded_virtual_ip, virtual_network_exclusion_epoch, watch_virtual_network_exclusion_epoch,
+};
+
+fn physical_observation(result: &crate::tcp_observation::TcpSocketObservation) -> bool {
+    [result.destination, result.local_addr, result.mapped]
+        .into_iter()
+        .all(|addr| !is_excluded_virtual_ip(addr.ip()))
+}
 
 const TCP_EXCHANGE_TAG_IPV4: u8 = 1;
 const TCP_EXCHANGE_TAG_IPV6: u8 = 2;
@@ -206,6 +216,7 @@ pub(crate) struct PreparedTcpPath {
     pub(crate) active: Option<ActiveTcpPath>,
     observation: crate::tcp_observation::TcpSocketObservation,
     generation: iroh::endpoint::ObservationValidity,
+    exclusion_epoch: u64,
     route: iroh_base::CustomAddr,
     original: WeakControlConnection,
     connection_id: usize,
@@ -265,6 +276,8 @@ impl PreparedTcpPath {
             || connection.close_reason().is_some()
             || !gate.allows_member_path_upgrade(connection)
             || !self.generation.is_current()
+            || self.exclusion_epoch != virtual_network_exclusion_epoch()
+            || !physical_observation(&self.observation)
             || connection.is_closed()
             || if self.physical_complete {
                 !self
@@ -748,10 +761,13 @@ impl TcpPunch {
                     ..
                 }
         );
+        let mut exclusions = watch_virtual_network_exclusion_epoch();
+        let exclusion_epoch = exclusions.get();
         let check = || {
             if connection.close_reason().is_some()
                 || exchange_control.close_reason().is_some()
                 || !gate.allows_member_path_upgrade(connection)
+                || virtual_network_exclusion_epoch() != exclusion_epoch
             {
                 Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -840,7 +856,11 @@ impl TcpPunch {
                 }
                 .await;
                 match sample {
-                    Ok(result) if result.is_fresh() && family.matches(result.mapped) => {
+                    Ok(result)
+                        if result.is_fresh()
+                            && family.matches(result.mapped)
+                            && physical_observation(&result) =>
+                    {
                         phase.finish("succeeded");
                         observation = Some(result);
                         break;
@@ -878,6 +898,7 @@ impl TcpPunch {
         let mut candidate = preface.to_vec();
         if let Some(result) = &observation
             && result.is_fresh()
+            && physical_observation(result)
         {
             candidate.push(1);
             match result.mapped.ip() {
@@ -894,6 +915,9 @@ impl TcpPunch {
             exchange.recv_message(format).await
         };
         let received = tokio::select! { biased;
+            _ = exclusions.updated() => {
+                return TcpExchangeOutcome::UnsynchronizedFailure(io::ErrorKind::Interrupted.into());
+            }
             _ = async {
                 while generation.is_current() {
                     connection.wait_network_generation_change(&generation).await;
@@ -935,6 +959,7 @@ impl TcpPunch {
         );
         let route = TcpTransport::address(remote);
         let allowed = self.resources.allows_custom(&route)
+            && !is_excluded_virtual_ip(remote.ip())
             && !remote.ip().is_unspecified()
             && !remote.ip().is_multicast()
             && remote.port() != 0;
@@ -1167,6 +1192,7 @@ impl TcpPunch {
         }
         if !generation.is_current()
             || connection.is_closed()
+            || virtual_network_exclusion_epoch() != exclusion_epoch
             || if has_physical {
                 !active
                     .as_ref()
@@ -1195,6 +1221,7 @@ impl TcpPunch {
             active,
             observation: observation.expect("validated retained TCP observation"),
             generation,
+            exclusion_epoch,
             route,
             original: connection.weak_handle(),
             connection_id: connection.stable_id(),

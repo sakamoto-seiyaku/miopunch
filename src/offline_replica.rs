@@ -4,25 +4,23 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::control_protocol::AuthenticatedControl;
-use futures_util::{SinkExt, StreamExt};
-use iroh::endpoint::{Connection, ControlExchange, ControlMessageFormat};
-use iroh_base::EndpointId;
+use iroh::endpoint::{Connection, ControlExchange};
 use p2panda_core::Hash;
-use p2panda_sync::protocols::LogSyncMessage;
 use thiserror::Error;
 
-use crate::admission_gate::ProtocolScope;
+use crate::admission_gate::{AdmissionGate, ProtocolScope};
+use crate::control_protocol::AuthenticatedControl;
 use crate::management_auth::NetworkAnchor;
-use crate::management_store::{ManagementRecord, StoreError};
+use crate::management_store::{ManagementRecord, ManagementStore, StoreError};
 use crate::native_network::NativeNetwork;
+pub use crate::replica_snapshot::ReplicaOutcome;
+use crate::replica_snapshot::{
+    ExchangeScope, ReplicaFault, ReplicaProgress, ReplicaStore, RetainedIds, VerifiedOriginal,
+    receive_snapshot,
+};
 
 pub const REPLICA_ALPN: &[u8] = crate::connection_coordinator::REPLICA_ALPN;
 const TIMEOUT: Duration = Duration::from_secs(20);
-use crate::replica_snapshot::{
-    MAX_BYTES, MAX_RECORDS, Manifest, Receipt, ReceivedHistory, ReplicaProgress, Snapshot,
-    codec_sink, codec_stream,
-};
 
 #[derive(Debug, Error)]
 pub enum ReplicaError {
@@ -43,26 +41,51 @@ impl From<crate::replica_snapshot::ExchangeError> for ReplicaError {
     }
 }
 
-/// Transport Done is separate from complete durable records and an applied
-/// authorization view. Every ID belongs to this source's frozen exchange,
-/// without claiming knowledge of other sources or globally latest state.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReplicaOutcome {
-    pub source: EndpointId,
-    pub scope: Vec<Hash>,
-    pub transport_done: bool,
-    pub saved: Vec<Hash>,
-    pub applied: Vec<Hash>,
-    /// Records received on this exchange, excluding already applied originals.
-    pub received: usize,
-    pub reused: usize,
-    pub completed_pages: usize,
+impl From<ReplicaFault<StoreError>> for ReplicaError {
+    fn from(error: ReplicaFault<StoreError>) -> Self {
+        match error {
+            ReplicaFault::Exchange(error) => error.into(),
+            ReplicaFault::Invalid(error) => Self::Store(StoreError::Auth(error)),
+            ReplicaFault::Store(error) => Self::Store(error),
+        }
+    }
 }
 
-impl ReplicaOutcome {
-    pub fn complete(&self) -> bool {
-        self.transport_done && self.scope == self.saved && self.scope == self.applied
+struct NativeReplicaStore<'a>(&'a mut ManagementStore);
+
+impl ReplicaStore for NativeReplicaStore<'_> {
+    type Error = StoreError;
+
+    async fn applied_record(&self, id: Hash) -> Result<Option<ManagementRecord>, StoreError> {
+        self.0.get_record(id).await
     }
+
+    async fn commit(&mut self, original: VerifiedOriginal) -> Result<(), StoreError> {
+        self.0.ingest_replica(original).await?;
+        self.0.apply_ready().await?;
+        self.0.publish_authorization();
+        Ok(())
+    }
+
+    async fn settle(&mut self) -> Result<RetainedIds, StoreError> {
+        self.0.apply_ready().await?;
+        self.0.publish_authorization();
+        self.0.retained_ids().await
+    }
+}
+
+fn replica_allowed(
+    gate: &AdmissionGate,
+    connection: &(impl AuthenticatedControl + ?Sized),
+) -> bool {
+    (connection.alpn() == REPLICA_ALPN && gate.allows(connection, ProtocolScope::Member))
+        || (connection.alpn() == crate::network_recovery::RECOVERY_REPLICA_ALPN
+            && gate.allows(connection, ProtocolScope::Bootstrap)
+            && !connection.paths().is_empty()
+            && connection
+                .paths()
+                .iter()
+                .all(|path| matches!(path.remote_addr(), iroh::TransportAddr::Ip(_))))
 }
 
 impl NativeNetwork {
@@ -82,17 +105,6 @@ impl NativeNetwork {
         observer: fn(crate::management_store::RecordCheckpoint),
     ) {
         self.store.set_checkpoint_observer(observer);
-    }
-
-    fn replica_allowed(&self, connection: &(impl AuthenticatedControl + ?Sized)) -> bool {
-        (connection.alpn() == REPLICA_ALPN && self.gate.allows(connection, ProtocolScope::Member))
-            || (connection.alpn() == crate::network_recovery::RECOVERY_REPLICA_ALPN
-                && self.gate.allows(connection, ProtocolScope::Bootstrap)
-                && !connection.paths().is_empty()
-                && connection
-                    .paths()
-                    .iter()
-                    .all(|path| matches!(path.remote_addr(), iroh::TransportAddr::Ip(_))))
     }
 
     /// Serve the complete locally applied control history, including original
@@ -170,137 +182,25 @@ impl NativeNetwork {
             TIMEOUT.min(deadline.saturating_duration_since(n0_future::time::Instant::now()))
         });
         let result = tokio::time::timeout(remaining, async {
-            if !self.replica_allowed(connection) {
+            if !replica_allowed(&self.gate, connection) {
                 return Err(ReplicaError::Rejected);
             }
             let exchange = connection
                 .open_control_exchange()
                 .await
                 .map_err(|_| ReplicaError::Transport)?;
-            // Preserve the existing lazy-open request and bounded manifest wire.
-            exchange
-                .send_message(ControlMessageFormat::Fixed { length: 4 }, b"REPL")
-                .await
-                .map_err(|_| ReplicaError::Transport)?;
-            let mut received = ReceivedHistory::default();
-            let mut progress = ReplicaProgress::default();
-            loop {
-                if !self.replica_allowed(connection) {
-                    return Err(ReplicaError::Rejected);
-                }
-                let bytes = exchange
-                    .recv_message(ControlMessageFormat::LengthPrefixed32 { maximum: MAX_BYTES })
-                    .await
-                    .map_err(message_error)?;
-                if bytes.is_empty() {
-                    return Err(ReplicaError::Rejected);
-                }
-                let mut manifest: Manifest = p2panda_core::cbor::decode_cbor_strict(bytes.as_slice())
-                    .map_err(|_| ReplicaError::Rejected)?;
-                let more = manifest.more;
-                if manifest.ids.len() > MAX_RECORDS {
-                    return Err(ReplicaError::Rejected);
-                }
-                let mut known_records = Vec::new();
-                let mut known_bytes = 0;
-                let mut saved = std::collections::BTreeSet::new();
-                for id in &manifest.ids {
-                    if let Some(record) = self.store.get_record(*id).await? {
-                        known_bytes += record.header().len() + record.body().map_or(0, <[u8]>::len);
-                        if known_bytes > MAX_BYTES {
-                            return Err(ReplicaError::Rejected);
-                        }
-                        saved.insert(*id);
-                        known_records.push(record);
-                    }
-                }
-                progress.reused += saved.len();
-                let (known, _) = Snapshot::from_records(self.anchor, &known_records)
-                    .map_err(|_| ReplicaError::Rejected)?;
-                let mut sink = codec_sink::<LogSyncMessage<[u8; 16]>>(&exchange, MAX_BYTES);
-                let mut stream = codec_stream::<LogSyncMessage<[u8; 16]>>(&exchange, MAX_BYTES);
-                {
-                    let mut records = manifest
-                        .receive(self.anchor, known, &mut sink, &mut stream)?;
-                    while let Some(record) = records.next().await? {
-                        if !self.replica_allowed(connection) {
-                            return Err(ReplicaError::Rejected);
-                        }
-                        let id = self.store.ingest(&record).await?;
-                        self.store.apply_ready().await?;
-                        self.refresh_authorization();
-                        saved.insert(id);
-                        progress.received += 1;
-                    }
-                }
-                let page = manifest.received(saved);
-                let page_saved = page.saved == page.scope;
-                progress.completed_pages += usize::from(page_saved);
-                received.append(page);
-                drop(sink);
-                drop(stream);
-                if !more {
-                    break;
-                }
-                if !self.replica_allowed(connection) {
-                    return Err(ReplicaError::Rejected);
-                }
-                // Only the final receipt describes the applied complete scope.
-                codec_sink::<Receipt>(&exchange, 64)
-                    .send(Receipt {
-                        records_saved: page_saved,
-                        view_applied: false,
-                    })
-                    .await
-                    .map_err(|_| ReplicaError::Transport)?;
-                if !page_saved {
-                    return Err(ReplicaError::Rejected);
-                }
-            }
-            self.store.apply_ready().await?;
-            self.refresh_authorization();
-            let mut applied = Vec::new();
-            let applied_ids = self.store.applied_ids().await?;
-            applied.extend(
-                received
-                    .scope
-                    .iter()
-                    .filter(|id| applied_ids.contains(id))
-                    .copied(),
-            );
-            let receipt = received.receipt(&applied);
-            let outcome = ReplicaOutcome {
-                source: connection.remote_id(),
-                saved: received.saved,
-                scope: received.scope,
-                transport_done: true,
-                applied,
-                received: progress.received,
-                reused: progress.reused,
-                completed_pages: progress.completed_pages,
-            };
-            if !self.replica_allowed(connection) {
-                return Err(ReplicaError::Rejected);
-            }
-            let mut receipt_sink = codec_sink::<Receipt>(&exchange, 64);
-            receipt_sink
-                .send(receipt)
-                .await
-                .map_err(|_| ReplicaError::Transport)?;
-            let mut acknowledgement = codec_stream::<Receipt>(&exchange, 64);
-            let ack = acknowledgement
-                .next()
-                .await
-                .ok_or(ReplicaError::Transport)?
-                .map_err(|_| ReplicaError::Transport)?;
-            if !ack.records_saved {
-                return Err(ReplicaError::Rejected);
-            }
-            exchange
-                .finish_send()
-                .await
-                .map_err(|_| ReplicaError::Transport)?;
-            Ok(outcome)
+            receive_snapshot(
+                &exchange,
+                &mut NativeReplicaStore(&mut self.store),
+                ExchangeScope {
+                    source: connection.remote_id(),
+                    anchor: self.anchor,
+                    allowed: || replica_allowed(&self.gate, connection),
+                },
+                &mut ReplicaProgress::default(),
+            )
+            .await
+            .map_err(ReplicaError::from)
         })
         .await
         .unwrap_or(Err(ReplicaError::Transport));
@@ -369,19 +269,8 @@ impl ReplicaProvider {
         )
         .await
     }
-    fn replica_allowed(&self, connection: &(impl AuthenticatedControl + ?Sized)) -> bool {
-        (connection.alpn() == REPLICA_ALPN && self.gate.allows(connection, ProtocolScope::Member))
-            || (connection.alpn() == crate::network_recovery::RECOVERY_REPLICA_ALPN
-                && self.gate.allows(connection, ProtocolScope::Bootstrap)
-                && !connection.paths().is_empty()
-                && connection
-                    .paths()
-                    .iter()
-                    .all(|path| matches!(path.remote_addr(), iroh::TransportAddr::Ip(_))))
-    }
-
     fn replica_provider_allowed(&self, connection: &(impl AuthenticatedControl + ?Sized)) -> bool {
-        self.replica_allowed(connection)
+        replica_allowed(&self.gate, connection)
             && (connection.alpn() != crate::network_recovery::RECOVERY_REPLICA_ALPN
                 || self.gate.allows_member_path_upgrade(connection))
     }
@@ -409,7 +298,9 @@ impl ReplicaProvider {
             };
             crate::replica_snapshot::send_snapshot(&exchange, self.anchor, records, || {
                 self.replica_provider_allowed(connection)
-            }).await.map_err(ReplicaError::from)
+            })
+            .await
+            .map_err(ReplicaError::from)
         })
         .await
         .unwrap_or(Err(ReplicaError::Transport));
@@ -417,14 +308,6 @@ impl ReplicaProvider {
             connection.close(0u32.into(), b"replica rejected");
         }
         result
-    }
-}
-
-fn message_error(error: std::io::Error) -> ReplicaError {
-    if error.kind() == std::io::ErrorKind::InvalidData {
-        ReplicaError::Rejected
-    } else {
-        ReplicaError::Transport
     }
 }
 
@@ -485,8 +368,8 @@ mod projection_tests {
         assert!(!Arc::ptr_eq(&original.records, &provider.records));
         assert_eq!(provider.records.last(), Some(&record));
         assert_eq!(original.records.len() + 1, provider.records.len());
-        let applied = node.store.applied_ids().await.unwrap();
-        assert!(applied.contains(&header.hash()));
+        let retained = node.store.retained_ids().await.unwrap();
+        assert!(retained.applied.contains(&header.hash()));
         assert_eq!(
             node.store.original_read_queries.load(Ordering::Relaxed),
             queries + 1

@@ -1,6 +1,39 @@
 //! MioCube-specific socket extensions.
 
 use super::*;
+use netwatch::interfaces::{
+    is_excluded_virtual_ip, virtual_network_exclusion_epoch, watch_virtual_network_exclusion_epoch,
+};
+
+#[cfg(not(wasm_browser))]
+pub(super) fn check_physical_udp(remote: SocketAddr, source: Option<IpAddr>) -> io::Result<()> {
+    if is_excluded_virtual_ip(remote.ip()) || source.is_some_and(is_excluded_virtual_ip) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "excluded virtual UDP address",
+        ));
+    }
+    Ok(())
+}
+
+fn filter_observation_report(report: &mut Report) {
+    if report
+        .global_v4
+        .is_some_and(|addr| is_excluded_virtual_ip((*addr.ip()).into()))
+    {
+        report.global_v4 = None;
+        report.udp_v4 = false;
+        report.mapping_varies_by_dest_ipv4 = None;
+    }
+    if report
+        .global_v6
+        .is_some_and(|addr| is_excluded_virtual_ip((*addr.ip()).into()))
+    {
+        report.global_v6 = None;
+        report.udp_v6 = false;
+        report.mapping_varies_by_dest_ipv6 = None;
+    }
+}
 
 impl Socket {
     /// Observe the real relay transport without keeping the shared sender locked.
@@ -16,27 +49,75 @@ impl Socket {
 
     #[cfg(not(wasm_browser))]
     pub(super) async fn send_udp_probe(&self, remote: SocketAddr) -> io::Result<()> {
+        check_physical_udp(remote, None)?;
         // The fixed bit is clear, so the peer's QUIC stack discards this packet.
         // It only opens a UDP mapping for a candidate approved over control.
         let mut sender = self.udp_probe_sender.lock().await;
+        let binding = sender
+            .ip_binding_for(None, remote)
+            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        let source =
+            crate::socket::binding_scope::BindingScope::route_binding(binding, remote)?.ip();
         let path = transports::FourTuple::Ip {
             remote,
-            local: None,
+            local: Some(source),
         };
         let packet = transports::Transmit {
             ecn: None,
             contents: b"\0MIOPUNCH27",
             segment_size: None,
         };
-        poll_fn(|cx| Pin::new(&mut *sender).poll_send(cx, &path, &packet)).await
+        poll_fn(|cx| {
+            check_physical_udp(remote, Some(source))?;
+            Pin::new(&mut *sender).poll_send(cx, &path, &packet)
+        })
+        .await
     }
 
-    pub(crate) fn watch_local_addrs(&self) -> LocalAddrsWatch {
-        self.local_addrs_watch.clone()
+    pub(crate) fn watch_local_addrs(&self) -> impl Watcher<Value = Vec<transports::Addr>> + use<> {
+        self.local_addrs_watch.clone().or(watch_virtual_network_exclusion_epoch()).map(|(mut addrs, _)| {
+            addrs.retain(|addr| !matches!(addr, transports::Addr::Ip(addr) if is_excluded_virtual_ip(addr.ip())));
+            addrs
+        })
     }
 
     pub(crate) fn udp_observation(&self) -> impl Watcher<Value = UdpObservation> + use<> {
-        self.udp_observation.watch()
+        self.udp_observation
+            .watch()
+            .or(watch_virtual_network_exclusion_epoch())
+            .map(|(state, _)| state.without_excluded_addresses())
+    }
+
+    #[cfg(feature = "unstable-net-report")]
+    pub(crate) fn published_net_report(&self) -> impl Watcher<Value = Option<Report>> + use<> {
+        self.net_report()
+            .or(watch_virtual_network_exclusion_epoch())
+            .map(|(mut report, _)| {
+                if let Some(report) = &mut report {
+                    filter_observation_report(report);
+                }
+                report
+            })
+    }
+
+    #[cfg(not(wasm_browser))]
+    fn publish_exclusion_filtered_lookup(&self) {
+        let addrs = self
+            .direct_addrs
+            .sockaddrs()
+            .filter(|addr| !is_excluded_virtual_ip(addr.ip()))
+            .map(iroh_base::TransportAddr::Ip)
+            .chain(self.my_relay().map(iroh_base::TransportAddr::Relay))
+            .collect();
+        let mut data = EndpointData::new(addrs);
+        data.set_user_data(
+            self.address_lookup_user_data
+                .read()
+                .expect("poisoned")
+                .clone(),
+        );
+        // An empty update still needs to withdraw a previously advertised IP.
+        self.address_lookup.publish(&data);
     }
 
     pub(super) fn publish_observation_unavailable(
@@ -72,7 +153,11 @@ impl Socket {
                 && validity.observed_generation == *generation
             {
                 let previous_count = addresses.len();
-                addresses.retain(|address| !families[usize::from(address.is_ipv6())]);
+                addresses.retain(|address| {
+                    !is_excluded_virtual_ip(address.ip())
+                        && !families[usize::from(address.is_ipv6())]
+                });
+                filter_observation_report(&mut report);
                 if !addresses.is_empty() {
                     if families[0] {
                         report.global_v4 = None;
@@ -130,6 +215,42 @@ impl Socket {
 
 impl EndpointInner {
     #[cfg(not(wasm_browser))]
+    pub(crate) fn start_virtual_exclusion_refresh(&self, mut epoch: u64) {
+        self.sock.publish_exclusion_filtered_lookup();
+        let socket = Arc::downgrade(&self.sock);
+        let mut exclusions = watch_virtual_network_exclusion_epoch();
+        let closed = self.sock.shutdown.at_close_start.clone();
+        let actor = self.actor_sender.clone();
+        task::spawn(async move {
+            loop {
+                let current = exclusions.get();
+                if current != epoch {
+                    epoch = current;
+                    let Some(sock) = socket.upgrade() else { return };
+                    sock.publish_exclusion_filtered_lookup();
+                    // Retire cached reflected evidence without waiting for a
+                    // report or an OS notification. Local candidates rebuild
+                    // using the actor's current interface and portmap state.
+                    if !matches!(sock.udp_observation.get(), UdpObservation::Disabled) {
+                        sock.publish_observation_unavailable(
+                            UdpObservation::Failed(UdpObservationFailure::NetworkChanged),
+                            UpdateReason::LinkChangeMajor,
+                            None,
+                        );
+                    }
+                    if actor.send(ActorMessage::DirectAddrRefresh).await.is_err() {
+                        return;
+                    }
+                }
+                tokio::select! {
+                    _ = closed.cancelled() => return,
+                    result = exclusions.updated() => if result.is_err() { return },
+                }
+            }
+        });
+    }
+
+    #[cfg(not(wasm_browser))]
     pub(crate) fn interface_state(&self) -> n0_watcher::Direct<netmon::State> {
         self.local_interfaces_watcher.clone()
     }
@@ -151,6 +272,7 @@ impl EndpointInner {
         crate::socket::binding_scope::BindingScope,
         ObservationValidity,
     )> {
+        check_physical_udp(remote, None)?;
         let sender = self
             .sock
             .udp_probe_sender
@@ -160,6 +282,7 @@ impl EndpointInner {
             .ip_binding_for(None, remote)
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
         let routed = crate::socket::binding_scope::BindingScope::route_binding(configured, remote)?;
+        check_physical_udp(remote, Some(routed.ip()))?;
         Ok((
             self.punching_scope(routed, false)?,
             self.binding_route_generation(routed, remote)?,
@@ -171,6 +294,7 @@ impl EndpointInner {
         &self,
         remote: SocketAddr,
     ) -> io::Result<SocketAddr> {
+        check_physical_udp(remote, None)?;
         let configured = self
             .sock
             .udp_probe_sender
@@ -178,7 +302,10 @@ impl EndpointInner {
             .await
             .ip_binding_for(None, remote)
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        crate::socket::binding_scope::BindingScope::route_binding(configured, remote)
+        let binding =
+            crate::socket::binding_scope::BindingScope::route_binding(configured, remote)?;
+        check_physical_udp(remote, Some(binding.ip()))?;
+        Ok(binding)
     }
 
     #[cfg(not(wasm_browser))]
@@ -187,6 +314,7 @@ impl EndpointInner {
         binding: SocketAddr,
         tcp: bool,
     ) -> io::Result<crate::socket::binding_scope::BindingScope> {
+        check_physical_udp(binding, None)?;
         crate::socket::binding_scope::BindingScope::for_binding(
             binding,
             tcp,
@@ -204,7 +332,7 @@ impl EndpointInner {
     ) -> bool {
         use iroh_base::TransportAddr;
         match remote {
-            TransportAddr::Ip(_) => true,
+            TransportAddr::Ip(addr) => !is_excluded_virtual_ip(addr.ip()),
             TransportAddr::Relay(url) => self
                 .static_config
                 .relay_resource_policy
@@ -376,6 +504,7 @@ impl EndpointInner {
         }
         let generation = *self.sock.observation_generation.lock().expect("poisoned");
         let network_generation = *self.sock.network_generation.lock().expect("poisoned");
+        let exclusion_epoch = virtual_network_exclusion_epoch();
         let observers: Vec<_> = observers
             .relays::<Vec<_>>()
             .into_iter()
@@ -394,7 +523,9 @@ impl EndpointInner {
             qad,
         );
         let check = || {
-            if *self.sock.network_generation.lock().expect("poisoned") != network_generation {
+            if virtual_network_exclusion_epoch() != exclusion_epoch
+                || *self.sock.network_generation.lock().expect("poisoned") != network_generation
+            {
                 return Err(io::Error::other(
                     "network changed during mapping observation",
                 ));
@@ -426,6 +557,13 @@ impl EndpointInner {
             result = observe => { let samples = result?; check()?; samples },
             result = invalidated => result?,
         };
+        let samples: Vec<_> = samples
+            .into_iter()
+            .filter(|sample| {
+                !is_excluded_virtual_ip(sample.destination.ip())
+                    && !is_excluded_virtual_ip(sample.mapped.ip())
+            })
+            .collect();
         let last = samples
             .last()
             .ok_or_else(|| io::Error::other("empty mapping observation"))?
@@ -439,6 +577,7 @@ impl EndpointInner {
                     .iter()
                     .chain(interfaces.local_addresses.loopback.iter())
                     .copied()
+                    .filter(|ip| !is_excluded_virtual_ip(*ip))
                     .collect()
             },
             samples: samples
@@ -792,10 +931,17 @@ impl EndpointInner {
         #[cfg(wasm_browser)] _local: Option<()>,
         keep_spare: bool,
     ) -> io::Result<Option<crate::endpoint::UdpCandidatePath>> {
+        if is_excluded_virtual_ip(addr.ip()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "excluded virtual UDP destination",
+            ));
+        }
         #[cfg(not(wasm_browser))]
         if local.is_some_and(|binding| {
             binding.local_addr.is_ipv6() != addr.is_ipv6()
                 || binding.local_addr.ip().is_unspecified()
+                || is_excluded_virtual_ip(binding.local_addr.ip())
                 || (binding.id.is_primary()
                     && !self.sock.ip_local_addrs().any(|addr| {
                         addr.is_ipv6() == binding.local_addr.is_ipv6()
@@ -1134,6 +1280,10 @@ impl UdpMappingSequence {
         Instant::now() < self.valid_until
             && self.validity.is_current()
             && self.is_current_generation()
+            && self.samples.iter().all(|sample| {
+                !is_excluded_virtual_ip(sample.destination.ip())
+                    && !is_excluded_virtual_ip(sample.mapped.ip())
+            })
     }
 
     /// Whether the socket/network generation that produced these samples is
@@ -1218,6 +1368,8 @@ impl ObservationValidity {
 
 impl UdpObservation {
     fn from_report(report: &Report, generation: Arc<Mutex<u64>>, observed_generation: u64) -> Self {
+        let mut report = report.clone();
+        filter_observation_report(&mut report);
         let addresses = report
             .global_v4
             .map(SocketAddr::V4)
@@ -1240,11 +1392,34 @@ impl UdpObservation {
         }
     }
 
+    fn without_excluded_addresses(mut self) -> Self {
+        if let Self::Fresh {
+            addresses,
+            mapping_varies_by_dest,
+            ..
+        } = &mut self
+        {
+            let count = addresses.len();
+            addresses.retain(|addr| !is_excluded_virtual_ip(addr.ip()));
+            if addresses.is_empty() {
+                return Self::Failed(UdpObservationFailure::NoObservedAddress);
+            }
+            if addresses.len() != count {
+                // This flag describes both families together. We cannot
+                // retain the original value after removing one family.
+                *mapping_varies_by_dest = None;
+            }
+        }
+        self
+    }
+
     /// Whether this result still contains a current candidate inside its validity window.
     /// Copies become invalid when a newer result or a network change supersedes them.
     pub fn is_fresh(&self) -> bool {
-        matches!(self, Self::Fresh { valid_until, validity, .. }
-            if std::time::Instant::now() < *valid_until && validity.is_current())
+        matches!(self, Self::Fresh { addresses, valid_until, validity, .. }
+            if std::time::Instant::now() < *valid_until && validity.is_current()
+                && !addresses.is_empty()
+                && addresses.iter().all(|addr| !is_excluded_virtual_ip(addr.ip())))
     }
 }
 
@@ -1412,13 +1587,20 @@ impl UdpTraversalLease {
                 } else {
                     &mut self.listener_rx[index - 1]
                 };
-                match rx.poll_recv(cx) {
-                    std::task::Poll::Ready(Some(packet)) => {
-                        self.recv_cursor = (index + 1) % count;
-                        return std::task::Poll::Ready(Some(packet));
+                loop {
+                    match rx.poll_recv(cx) {
+                        std::task::Poll::Ready(Some(packet))
+                            if check_physical_udp(packet.remote, Some(packet.local_addr.ip()))
+                                .is_ok() =>
+                        {
+                            self.recv_cursor = (index + 1) % count;
+                            return std::task::Poll::Ready(Some(packet));
+                        }
+                        std::task::Poll::Ready(Some(_)) => continue,
+                        std::task::Poll::Pending => pending = true,
+                        _ => {}
                     }
-                    std::task::Poll::Pending => pending = true,
-                    _ => {}
+                    break;
                 }
             }
             if pending {
@@ -1533,6 +1715,7 @@ impl UdpTraversalLease {
                 .filter(|s| s.is_live())
                 .map(|s| s.binding()),
         );
+        bindings.retain(|binding| !is_excluded_virtual_ip(binding.local_addr.ip()));
         bindings
     }
 
@@ -1659,6 +1842,7 @@ impl UdpTraversalSender {
         ttl: u8,
         check: &(dyn Fn() -> io::Result<()> + Sync),
     ) -> io::Result<bool> {
+        check_physical_udp(remote, self.source_ip)?;
         if self
             .source_ip
             .is_some_and(|source| source.is_ipv6() != remote.is_ipv6())
@@ -1686,7 +1870,7 @@ impl UdpTraversalSender {
                 crate::socket::binding_scope::BindingScope::route_binding(binding, remote)?.ip()
             }
         };
-        self.sources.lock().expect("round sources").insert(source);
+        check_physical_udp(remote, Some(source))?;
         poll_fn(|cx| {
             let live = self.live.lock().expect("traversal lease");
             if !*live {
@@ -1695,9 +1879,15 @@ impl UdpTraversalSender {
             if let Err(error) = check() {
                 return std::task::Poll::Ready(Err(error));
             }
+            check_physical_udp(remote, Some(source))?;
             // Drop holds the same lock, so a revoked lease cannot submit even
             // after waiting for actor authorization or socket readiness.
             let result = if self.local_socket_id.is_primary() {
+                let binding = sender
+                    .ip_binding_for(Some(source), remote)
+                    .ok_or(io::ErrorKind::AddrNotAvailable)?;
+                check_physical_udp(remote, Some(binding.ip()))?;
+                self.sources.lock().expect("round sources").insert(source);
                 sender.poll_send_probe_from(cx, remote, &bytes, ttl, Some(source))
             } else if let Some(socket) = self
                 .socket
@@ -1705,6 +1895,8 @@ impl UdpTraversalSender {
                 .get(self.local_socket_id)
                 .filter(|s| s.remote == self.remote && s.connection_id == self.connection_id)
             {
+                check_physical_udp(remote, Some(socket.binding().local_addr.ip()))?;
+                self.sources.lock().expect("round sources").insert(source);
                 socket.poll_probe(cx, remote, &bytes, ttl, Some(source))
             } else {
                 return std::task::Poll::Ready(Err(io::Error::other("UDP binding no longer live")));
@@ -1764,6 +1956,12 @@ impl Socket {
             let noq_meta = &mut metas[i];
             let recv_info = &recv_infos[i];
             let remote_addr = recv_info.remote();
+            if matches!(remote_addr, transports::Addr::Ip(remote)
+                if is_excluded_virtual_ip(remote.ip()) || noq_meta.dst_ip.is_some_and(is_excluded_virtual_ip))
+            {
+                noq_meta.len = 0;
+                continue;
+            }
             let datagram_count = if noq_meta.stride == 0 {
                 if noq_meta.len > 0 {
                     warn!(
@@ -1800,6 +1998,7 @@ impl Socket {
                 for bytes in bufs[i][..noq_meta.len].chunks(noq_meta.stride.max(1)) {
                     if let Some(binding) = recv_info.ip_binding
                         && binding.id.is_primary()
+                        && !is_excluded_virtual_ip(binding.local_addr.ip())
                     {
                         self.stun.receive(*remote, binding.local_addr, bytes);
                     }
@@ -1814,6 +2013,9 @@ impl Socket {
                             let Some(binding) = recv_info.ip_binding else {
                                 continue;
                             };
+                            if is_excluded_virtual_ip(binding.local_addr.ip()) {
+                                continue;
+                            }
                             let id = binding.id;
                             if let Some(tx) =
                                 registration.senders.lock().expect("round senders").get(&id)
@@ -2262,7 +2464,7 @@ impl Actor {
             .filter_map(|(addr, (typ, flags))| {
                 // Filter out deprecated IPs
                 let is_deprecated = flags.map(|f| f.deprecated).unwrap_or(false);
-                if is_deprecated {
+                if is_deprecated || netwatch::interfaces::is_excluded_virtual_ip(addr.ip()) {
                     return None;
                 }
                 Some(DirectAddr { addr, typ })
@@ -2332,6 +2534,7 @@ impl Actor {
         // link-local or benchmark address.
         for (bound, local) in local_addrs {
             if !bound.ip().is_unspecified()
+                && !netwatch::interfaces::is_excluded_virtual_ip(local.ip())
                 && (netwatch::interfaces::is_advertisable_ip(local.ip())
                     || local.ip().is_loopback())
                 && network::has_binding(&netmon_state, local.ip())
@@ -2348,6 +2551,7 @@ impl Actor {
         sampled: bool,
     ) {
         if let Some(ref mut r) = report {
+            filter_observation_report(r);
             self.sock.ipv6_reported.store(r.udp_v6, Ordering::Relaxed);
             if self.explicit_qad_servers {
                 // QAD endpoints are not eligible data relays.

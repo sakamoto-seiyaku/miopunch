@@ -28,7 +28,10 @@ static RESERVED_RECEIVER: Mutex<Option<ipc::Server>> = Mutex::new(None);
 /// entering NSH.
 pub fn prepare_launch(launch: &LaunchConfig) -> Result<bool, String> {
     let profile_name = launch.profile_name();
-    let data_dir = launch.profile.as_ref().map(|profile| profile.path.as_path());
+    let data_dir = launch
+        .profile
+        .as_ref()
+        .map(|profile| profile.path.as_path());
     let host_only = launch.host_only || launch.profile.is_some();
     if !launch.share_paths.is_empty() {
         let paths = normalize_share_paths(&launch.share_paths)?;

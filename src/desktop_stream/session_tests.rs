@@ -982,6 +982,17 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
         ),
         "expected epoch 3 IDR, got {ev3:?}"
     );
+    // A first frame alone does not reopen input, nor can a late Presented for epoch 2.
+    controls
+        .send(ViewerEvent::Presented {
+            media_epoch: 2,
+            sequence: 3,
+        })
+        .await
+        .unwrap();
+    controls.send(key1).await.unwrap();
+    controls.send(key1_up).await.unwrap();
+    assert_eq!(observation(&mut events).await, Observed::Input(key1_up));
     controls
         .send(ViewerEvent::Presented {
             media_epoch: 3,
@@ -1088,6 +1099,322 @@ async fn desktop_stream_resets_media_stream_on_backlog_and_keyframe_request_in_s
     assert_eq!(observation(&mut events).await, Observed::Released);
     viewer.close().await.unwrap();
     host.close().await.unwrap();
+}
+
+struct HeldVideoControls {
+    held: mpsc::Receiver<HostControl>,
+    forward: mpsc::Sender<HostControl>,
+    connection: MemberConnection,
+}
+
+/// Hold outgoing controls before the QUIC writer, leaving the video writer untouched.
+struct MediaFirstHost {
+    frames: Mutex<Option<mpsc::Receiver<io::Result<HostStreamItem>>>>,
+    gate: Mutex<Option<tokio::sync::oneshot::Sender<HeldVideoControls>>>,
+}
+
+impl DesktopStreamHost for MediaFirstHost {
+    fn serve(
+        &self,
+        codec: Codec,
+        mut session: HostSession,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        let frames = self.frames.lock().unwrap().take().unwrap();
+        let (forward, rx) = mpsc::channel(8);
+        let held = std::mem::replace(&mut session.control_out_rx, rx);
+        let gate = self.gate.lock().unwrap().take().unwrap();
+        assert!(
+            gate.send(HeldVideoControls {
+                held,
+                forward,
+                connection: session.connection.clone(),
+            })
+            .is_ok()
+        );
+        Box::pin(session.serve_hardware_stream(
+            codec.hardware_encoder_name(),
+            1920,
+            1080,
+            frames,
+            |_| Ok(()),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn replacement_video_before_settings_control_delivers_one_reset_and_the_entire_idr() {
+    let root = tempfile::tempdir().unwrap();
+    let config = local_test_config();
+    let host = NativeClient::create_with_resources(
+        root.path().join("host"),
+        Ipv4Addr::LOCALHOST,
+        config.clone(),
+    )
+    .await
+    .unwrap();
+    host.export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
+    host.acknowledge_recovery_saved().await.unwrap();
+    let viewer = admit(&host, &root.path().join("viewer"), config).await;
+    let viewer_key = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
+    let (items, frames) = mpsc::channel(2);
+    let (gate, gated) = tokio::sync::oneshot::channel();
+    host.set_desktop_stream_member_allowed(viewer_key, true)
+        .await
+        .unwrap();
+    host.set_desktop_stream_host_enabled(
+        true,
+        Some(Arc::new(MediaFirstHost {
+            frames: Mutex::new(Some(frames)),
+            gate: Mutex::new(Some(gate)),
+        })),
+    )
+    .await
+    .unwrap();
+
+    let idr = |sequence, codec| Frame {
+        sequence,
+        capture_us: sequence * 10_000,
+        random_access: true,
+        data: sample_keyframe(codec),
+    };
+    items
+        .send(Ok(HostStreamItem::Frame(idr(1, Codec::Av1))))
+        .await
+        .unwrap();
+    let mut view = viewer
+        .open_desktop_stream(host.address().id, Codec::Av1)
+        .await
+        .unwrap();
+    let HeldVideoControls {
+        mut held,
+        forward,
+        connection,
+    } = gated.await.unwrap();
+    assert_eq!(view.next().await.unwrap(), idr(1, Codec::Av1));
+
+    let first = idr(10, Codec::Hevc);
+    items
+        .send(Ok(HostStreamItem::Reconfigured {
+            codec: Codec::Hevc,
+            encoder_implementation: "hevc_nvenc".into(),
+            width: 1280,
+            height: 720,
+            first_frame: first.clone(),
+            topology: None,
+            on_epoch_switch: None,
+        }))
+        .await
+        .unwrap();
+    // The control writer cannot send the reset until we forward it below.
+    assert_eq!(
+        view.next_event().await.unwrap(),
+        ViewerMediaEvent::EpochReset {
+            media_epoch: 2,
+            reason: Some(MediaResetReason::SettingsChanged),
+            codec: Codec::Hevc,
+            backend: EncoderBackend::Nvenc,
+            width: 1280,
+            height: 720,
+        }
+    );
+    let reset = tokio::time::timeout(VIDEO_IDLE, async {
+        loop {
+            let msg = held.recv().await.unwrap();
+            if matches!(msg, HostControl::MediaReset { .. }) {
+                break msg;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        reset,
+        HostControl::MediaReset {
+            media_epoch: 2,
+            reason: MediaResetReason::SettingsChanged,
+            ..
+        }
+    ));
+    forward.send(reset).await.unwrap();
+    // A cursor record on the same ordered control stream witnesses delivery
+    // of the late reset. Neither it nor the IDR may be preceded by a second reset.
+    let cursor = CursorUpdate::new(false, None);
+    forward
+        .send(HostControl::cursor(cursor.clone()))
+        .await
+        .unwrap();
+    let mut events = [
+        view.next_event().await.unwrap(),
+        view.next_event().await.unwrap(),
+    ];
+    if matches!(events[0], ViewerMediaEvent::Cursor(_)) {
+        events.swap(0, 1);
+    }
+    assert_eq!(
+        events,
+        [
+            ViewerMediaEvent::Frame {
+                media_epoch: 2,
+                frame: first
+            },
+            ViewerMediaEvent::Cursor(cursor),
+        ]
+    );
+
+    // A media-only replacement starts directly with its IDR, without a reason
+    // tag or any control record. Reading the tag must not eat its length prefix.
+    let header = MediaHeader {
+        session_id: view.session_id(),
+        media_epoch: 3,
+        codec: Codec::Hevc,
+        backend: EncoderBackend::Nvenc,
+        width: 1280,
+        height: 720,
+    };
+    let mut bare = open_media_stream_cancellable(
+        &connection,
+        &header,
+        None,
+        &CancellationToken::new(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let first = idr(11, Codec::Hevc);
+    wire::write_media_frame(&mut bare.writer, &first)
+        .await
+        .unwrap();
+    assert!(matches!(
+        view.next_event().await.unwrap(),
+        ViewerMediaEvent::EpochReset {
+            media_epoch: 3,
+            reason: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        view.next_event().await.unwrap(),
+        ViewerMediaEvent::Frame {
+            media_epoch: 3,
+            frame: first
+        }
+    );
+    drop(bare);
+
+    drop(view);
+    drop(items);
+    viewer.close().await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn reconfigured_video_validates_before_reset_and_calls_back_only_after_enqueue() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let control = audio_session::HostControlSender::new(tx.clone());
+    let (motion_tx, _) = mpsc::channel(1);
+    let fence = MotionFence::new([0; 32], 42, motion_tx);
+    let keyframe_requested = AtomicBool::new(false);
+    let header = MediaHeader {
+        session_id: 42,
+        media_epoch: 2,
+        codec: Codec::Av1,
+        backend: EncoderBackend::Amf,
+        width: 1920,
+        height: 1080,
+    };
+    // The encoder supplies settings and a frame while we are waiting for an IDR.
+    fence.begin_reset(header.media_epoch);
+    let deadline = Some(Instant::now() + OPEN_TIMEOUT);
+    let encoder_status = Mutex::new(Some((header.codec, Some(header.backend))));
+    let mut video = VideoGeneration {
+        writer: None,
+        header,
+        reset_reason: None,
+        first_frame_deadline: deadline,
+        last_sequence: None,
+        fence: &fence,
+        release: &Notify::new(),
+        keyframe_requested: &keyframe_requested,
+        encoder_status: &encoder_status,
+        backlog: &BacklogSignal::default(),
+        control: &control,
+        cancel: &CancellationToken::new(),
+        done: &CancellationToken::new(),
+    };
+    let callbacks = Arc::new(AtomicU64::new(0));
+    let mut frame = Frame {
+        sequence: 10,
+        capture_us: 100_000,
+        random_access: false,
+        data: sample_keyframe(Codec::Hevc),
+    };
+    fn settings<'a>(frame: &'a Frame, callbacks: &Arc<AtomicU64>) -> VideoTransition<'a> {
+        let callbacks = callbacks.clone();
+        VideoTransition::UseFirstFrame {
+            codec: Codec::Hevc,
+            encoder_implementation: "hevc_nvenc",
+            width: 1280,
+            height: 720,
+            first_frame: frame,
+            on_epoch_switch: Some(Box::new(move || {
+                callbacks.fetch_add(1, Ordering::Relaxed);
+            })),
+        }
+    }
+
+    let err = video
+        .advance(settings(&frame, &callbacks))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(video.header, header);
+    assert_eq!(video.first_frame_deadline, deadline);
+    assert_eq!(
+        *encoder_status.lock().unwrap(),
+        Some((header.codec, Some(header.backend)))
+    );
+    assert_eq!(callbacks.load(Ordering::Relaxed), 0);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    frame.random_access = true;
+    tx.try_send(HostControl::KeepAlive).unwrap();
+    {
+        let switch = video.advance(settings(&frame, &callbacks));
+        tokio::pin!(switch);
+        tokio::select! {
+            biased;
+            result = &mut switch => panic!("full control queue accepted reset: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(callbacks.load(Ordering::Relaxed), 0);
+        assert_eq!(rx.try_recv().unwrap(), HostControl::KeepAlive);
+        assert!(switch.await.unwrap());
+    }
+    assert_eq!(callbacks.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        HostControl::MediaReset {
+            media_epoch: 3,
+            reason: MediaResetReason::SettingsChanged,
+            codec: Some(Codec::Hevc),
+            backend: Some(EncoderBackend::Nvenc),
+            width: Some(1280),
+            height: Some(720),
+        }
+    );
+    assert_eq!(video.first_frame_deadline, None);
+    assert!(!keyframe_requested.load(Ordering::Acquire));
+    assert!(!fence.mark_presented(3));
+
+    rx.close();
+    assert!(!video.advance(settings(&frame, &callbacks)).await.unwrap());
+    assert_eq!(callbacks.load(Ordering::Relaxed), 1);
 }
 
 struct NamedEncoderHost {

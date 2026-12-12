@@ -17,15 +17,23 @@ const SHARE_SLOT_RETRY: Duration = Duration::from_millis(100);
 
 use super::tree::{Outgoing, Root};
 #[cfg(any(windows, test))]
-use super::{DragFile, DragSelection};
-use super::{EndpointAddr, FileError, FileReceipt, FileTaskStatus, NativeFiles, ResourceEndpoint};
+use super::{CompanionSource, DragSelection, DragSource};
+use super::{
+    DragFile, EndpointAddr, FileError, FileReceipt, FileTaskStatus, NativeFiles, ResourceEndpoint,
+    SendSource,
+};
 use crate::{
     file_transfer::{FileState, TASK_HISTORY},
     native_client::ClientError,
 };
 
 /// The source objects behind one picker or drop result.
-pub struct OwnedFileSelection(Vec<Root>);
+pub struct OwnedFileSelection(Vec<SelectedFile>);
+
+struct SelectedFile {
+    descriptor: DragFile,
+    source: Result<SendSource, String>,
+}
 
 impl OwnedFileSelection {
     pub async fn open(paths: Vec<PathBuf>) -> Result<Self, ClientError> {
@@ -51,12 +59,47 @@ impl OwnedFileSelection {
                         "file selection cancelled",
                     ));
                 }
-                out.push(Root::select_cancellable(path, &cancelled)?);
+                let root = Root::select_cancellable(path, &cancelled)?;
+                out.push(SelectedFile {
+                    descriptor: DragFile {
+                        id: root.task_id,
+                        name: root.name,
+                        size: root.size,
+                        tree_entries: match &root.source {
+                            Ok(Outgoing::Directory(tree)) => Some(tree.count()),
+                            _ => None,
+                        },
+                        preview: None,
+                    },
+                    source: root.source.map(|source| SendSource::Local {
+                        path: Some(root.path),
+                        source,
+                    }),
+                });
             }
             Ok(out)
         })
         .await??;
         Ok(Self(roots))
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn from_companion(selection: DragSelection, reader: Arc<dyn DragSource>) -> Self {
+        Self(
+            selection
+                .items
+                .into_iter()
+                .enumerate()
+                .map(|(index, file)| SelectedFile {
+                    source: Ok(SendSource::Companion(CompanionSource {
+                        reader: reader.clone(),
+                        index,
+                        tree_entries: file.tree_entries,
+                    })),
+                    descriptor: file,
+                })
+                .collect(),
+        )
     }
 
     /// A system share can acknowledge handoff once all source handles are open.
@@ -72,25 +115,23 @@ impl OwnedFileSelection {
             .0
             .iter()
             .map(|root| {
-                let (tree_entries, preview) =
-                    match root.source.as_ref().map_err(|_| FileError::SourceFailed)? {
-                        Outgoing::File(_) => (None, None),
-                        Outgoing::Directory(tree) => (Some(tree.count()), tree.drag_preview()),
-                    };
-                Ok(DragFile {
-                    id: root.task_id.clone(),
-                    name: root.name.clone(),
-                    size: root.size,
-                    tree_entries,
-                    preview,
-                })
+                let source = root.source.as_ref().map_err(|_| FileError::SourceFailed)?;
+                let mut descriptor = root.descriptor.clone();
+                if let SendSource::Local {
+                    source: Outgoing::Directory(tree),
+                    ..
+                } = source
+                {
+                    descriptor.preview = tree.drag_preview();
+                }
+                Ok(descriptor)
             })
             .collect::<Result<Vec<_>, FileError>>()?;
         Ok(DragSelection { items })
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(|root| root.name.as_str())
+        self.0.iter().map(|root| root.descriptor.name.as_str())
     }
 }
 
@@ -285,7 +326,8 @@ impl NativeFiles {
                     .0
                     .first()
                     .expect("nonempty selection")
-                    .task_id
+                    .descriptor
+                    .id
                     .clone(),
                 hidden: Default::default(),
                 sender,
@@ -299,10 +341,10 @@ impl NativeFiles {
                     .enumerate()
                     .map(|(entry_id, file)| FileShareItem {
                         entry_id,
-                        task_id: file.task_id.clone(),
-                        name: file.name.clone(),
-                        size: file.size,
-                        directory: matches!(file.source, Ok(Outgoing::Directory(_))),
+                        task_id: file.descriptor.id.clone(),
+                        name: file.descriptor.name.clone(),
+                        size: file.descriptor.size,
+                        directory: file.descriptor.tree_entries.is_some(),
                         outcome: FileShareItemOutcome::Queued {
                             waiting_for_slot: false,
                         },
@@ -433,7 +475,7 @@ impl FileShare {
         resources: &Arc<ResourceEndpoint>,
         address: &EndpointAddr,
         entry_id: usize,
-        file: Root,
+        file: SelectedFile,
         selected_destination: bool,
     ) -> Result<FileReceipt, FileError> {
         let source = match file.source {
@@ -450,10 +492,15 @@ impl FileShare {
                 return Err(FileError::SourceFailed);
             }
         };
-        let task_id = file.task_id;
-        let mut task =
-            FileTaskStatus::new(task_id, "send", self.peer.clone(), file.name, file.size);
-        task.directory = matches!(source, Outgoing::Directory(_));
+        let descriptor = file.descriptor;
+        let mut task = FileTaskStatus::new(
+            descriptor.id,
+            "send",
+            self.peer.clone(),
+            descriptor.name,
+            descriptor.size,
+        );
+        task.directory = descriptor.tree_entries.is_some();
         let deadline = Instant::now() + SHARE_SLOT_WAIT;
         let cancel = loop {
             {
@@ -498,11 +545,7 @@ impl FileShare {
         let result = service
             .send_registered(
                 resources.clone(),
-                super::journal::Source {
-                    address: address.clone(),
-                    path: Some(super::journal::StoredPath(file.path)),
-                    blake3: None,
-                },
+                address.clone(),
                 &task,
                 source,
                 cancel,

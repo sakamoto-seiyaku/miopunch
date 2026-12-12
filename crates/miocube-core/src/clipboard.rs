@@ -34,7 +34,10 @@ pub const ENTRY_TTL: Duration = Duration::from_secs(120);
 pub const OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
 const LEGACY_HELLO_VERSION: u32 = 2;
 #[cfg(not(target_arch = "wasm32"))]
-pub const PASTE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Maximum time without new verified file progress in a committed paste.
+pub const PASTE_IDLE_TIMEOUT: Duration = Duration::from_secs(1_800);
+#[cfg(not(target_arch = "wasm32"))]
+pub const PASTE_TIMEOUT: Duration = PASTE_IDLE_TIMEOUT;
 #[cfg(not(target_arch = "wasm32"))]
 pub const PASTE_LEASE_TTL: Duration = Duration::from_secs(120);
 

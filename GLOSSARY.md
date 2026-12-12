@@ -42,6 +42,8 @@
 - **Migration preparation** validates the destination network while the source is active.
 - **Single active network** describes where the node runs ordinary services.
 - **Node migration** moves the same logical node to replacement hardware; adding another concurrent device creates another node.
+- **Node backup** (`NodeBackup`) is the portable backup of an existing node used for same-identity replacement.
+- **Encrypted envelope** is the passphrase-protected, purpose-bound format used for a node backup or genesis recovery card.
 
 ## Connections and services
 
@@ -60,6 +62,11 @@
 - **Business channel** is the authorized application’s ongoing read/write context, distinct from the transport streams that currently carry it. Acknowledging bytes on the channel does not confirm that a recipient has saved a file.
 - **Channel takeover position** (通道接管位置) marks how far the receiving business channel has accepted responsibility for delivering a continuous sequence of bytes, even if its current transport stream ends. The application may not have read those bytes yet.
 - **Application service** is a user-facing capability between nodes.
+- **Virtual networking** connects member devices and approved remote subnets through a layer-3 unicast overlay.
+- **L1 VIP** is a deterministic virtual IP address assigned to a member node within the network-wide pool.
+- **L3 subnet route** is a logical route to a provider's LAN subnet, separate from its access rules and individual provider offers.
+- **4via6** represents a site's IPv4 destination inside the network's ULA prefix to distinguish overlapping subnets.
+- **Route offer** is a particular provider's advertisement of a subnet route, subject to approval and local acceptance.
 - **Service capability declaration** advertises what a node can provide.
 - **Service-access policy** grants or limits actual access.
 - **Clipboard relay** advertises the source’s current entry for retrieval by authorized participants.
@@ -73,4 +80,12 @@
 - **Link information** is the local view of members, sessions and their paths.
 - **Browser client** is an independent network participant.
 - **Browser role parity** means platform limitations do not add a separate class of membership or authority.
+
+## Local host and operations
+
 - **Host service** (后台节点服务) is a machine-level background service that owns a device’s node identity, network connectivity and authorization independently of any graphical window or user login session.
+- **LocalAPI** is the typed local command, response and event interface to the running node, distinct from the member protocol.
+- **HostControl** is the NSH contract for calling the node host regardless of its process layout.
+- **Read-only caller** (`ReadOnly`) has limited local query and diagnostic access.
+- **Operator** (操作员, `Operator`) has delegated local authority for daily operations, not network administrator authority.
+- **Local administrator** (`Admin`) can manage local host privileges and invoke restricted host operations; network and genesis authority are checked separately.

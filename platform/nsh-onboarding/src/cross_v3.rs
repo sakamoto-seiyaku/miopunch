@@ -5,8 +5,11 @@ use nsh_core::Color;
 use nsh_core::prelude::*;
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
-use crate::ui_kit::{RADIUS_SM, UiPalette, tab_button};
-use crate::{Ui, clipboard};
+use crate::ui_kit::tab_button;
+use crate::{
+    Ui, clipboard,
+    ui_kit::{self, UiPalette},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CrossTab {
@@ -26,7 +29,7 @@ impl Default for CrossTab {
 
 #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
 pub(crate) fn render(ui: Ui, _: Signal<CrossTab>) -> AnyElement {
-    clipboard::panel(ui)
+    cross_page(ui, None, clipboard::panel(ui), UiPalette::light())
 }
 
 /// Render inside the shell's scrolling content. The shell owns the tab signal
@@ -42,14 +45,7 @@ pub(crate) fn render(ui: Ui, active_tab: Signal<CrossTab>) -> AnyElement {
         }
     });
 
-    let mut tabs = view()
-        .flex_row()
-        .role(AccessibilityRole::Tablist)
-        .self_start()
-        .gap(px(2.0))
-        .p(px(2.0))
-        .rounded(px(RADIUS_SM + 1.0))
-        .bg(p.bg_subtle);
+    let mut tabs = ui_kit::segmented_bar(p).role(AccessibilityRole::Tablist);
     for (tab, label) in [
         (CrossTab::Input, "键鼠共享"),
         (CrossTab::Clipboard, "剪贴板"),
@@ -69,28 +65,40 @@ pub(crate) fn render(ui: Ui, active_tab: Signal<CrossTab>) -> AnyElement {
         );
     }
 
+    let body = when(input_active, move || ui.desktop_input.render(ui))
+        .otherwise(move || clipboard::panel(ui))
+        .into_element();
+    cross_page(ui, Some(tabs), body, p)
+}
+
+fn cross_page(ui: Ui, seg: Option<View>, body: AnyElement, p: UiPalette) -> AnyElement {
     view()
         .w_full()
         .flex_col()
         .gap(px(14.0))
         .child(
+            ui_kit::page_header(
+                "跨屏",
+                Some("局域网与私有网多设备无缝协作".to_owned()),
+                seg,
+                p,
+            )
+            .sticky()
+            .top(px(0.0))
+            .mt(px(-18.0))
+            .mx(move || {
+                px(if ui.devices_home.width.get() < 780.0 {
+                    -14.0
+                } else {
+                    -28.0
+                })
+            }),
+        )
+        // Grow across the viewport; let the shell measure the full height of the tab.
+        .child(
             view()
                 .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    text("跨屏")
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_1),
-                )
-                .child(tabs),
-        )
-        .child(
-            when(input_active, move || ui.desktop_input.render(ui))
-                .otherwise(move || clipboard::panel(ui)),
+                .child(view().flex_1().min_h(px(0.0)).child(body)),
         )
         .into_element()
 }

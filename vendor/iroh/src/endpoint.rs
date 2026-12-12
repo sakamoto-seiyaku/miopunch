@@ -348,6 +348,8 @@ impl Builder {
             configured_addrs: self.configured_addrs,
         };
 
+        #[cfg(not(wasm_browser))]
+        let exclusion_epoch = netwatch::interfaces::virtual_network_exclusion_epoch();
         let inner = socket::EndpointInner::bind(sock_opts)
             .instrument(Span::current())
             .await?;
@@ -363,9 +365,28 @@ impl Builder {
 
         // Add Address Lookup mechanisms
         let address_lookup = ep.address_lookup().expect("just created the endpoint");
-        if let Some(filter) = self.addr_filter {
-            address_lookup.set_addr_filter(filter);
-        }
+        let filter = self.addr_filter.unwrap_or_else(AddrFilter::unfiltered);
+        address_lookup.set_addr_filter(AddrFilter::new(move |addrs| {
+            use std::borrow::Cow;
+            let allowed = |addr: &TransportAddr| {
+                !matches!(addr, TransportAddr::Ip(addr) if netwatch::interfaces::is_excluded_virtual_ip(addr.ip()))
+            };
+            let filtered = if addrs.iter().all(allowed) {
+                filter.apply(addrs)
+            } else {
+                let addrs = addrs.iter().filter(|addr| allowed(addr)).cloned().collect();
+                Cow::Owned(filter.apply(&addrs).into_owned())
+            };
+            if filtered.iter().all(allowed) {
+                filtered
+            } else {
+                Cow::Owned(filtered.iter().filter(|addr| allowed(addr)).cloned().collect())
+            }
+        }));
+        // The socket may already have cached its initial publication before
+        // the builder installed this filter. Refresh it before adding services.
+        #[cfg(not(wasm_browser))]
+        ep.inner.start_virtual_exclusion_refresh(exclusion_epoch);
         for create_service in self.address_lookup {
             let service = create_service.into_address_lookup(&ep)?;
             address_lookup.add_boxed(service);
@@ -1229,7 +1250,10 @@ impl Endpoint {
             return Err(e!(ConnectWithOptsError::EndpointClosed));
         }
 
-        let endpoint_addr: EndpointAddr = endpoint_addr.into();
+        let mut endpoint_addr: EndpointAddr = endpoint_addr.into();
+        endpoint_addr.addrs.retain(|addr| {
+            !matches!(addr, TransportAddr::Ip(addr) if netwatch::interfaces::is_excluded_virtual_ip(addr.ip()))
+        });
         let endpoint_id = endpoint_addr.id;
         let control_route = miocube_ext::control_route(self, &endpoint_addr, &options)?;
 
@@ -1433,15 +1457,21 @@ impl Endpoint {
         let watch_relay = self.inner.home_relay();
         let endpoint_id = self.id();
 
-        watch_addrs.or(watch_relay).map(move |(addrs, relays)| {
-            EndpointAddr::from_parts(
-                endpoint_id,
-                relays
-                    .into_iter()
-                    .map(TransportAddr::Relay)
-                    .chain(addrs.into_iter().map(|x| TransportAddr::Ip(x.addr))),
-            )
-        })
+        let exclusions = netwatch::interfaces::watch_virtual_network_exclusion_epoch();
+        watch_addrs
+            .or(watch_relay)
+            .or(exclusions)
+            .map(move |((addrs, relays), _)| {
+                EndpointAddr::from_parts(
+                    endpoint_id,
+                    relays.into_iter().map(TransportAddr::Relay).chain(
+                        addrs
+                            .into_iter()
+                            .filter(|x| !netwatch::interfaces::is_excluded_virtual_ip(x.addr.ip()))
+                            .map(|x| TransportAddr::Ip(x.addr)),
+                    ),
+                )
+            })
     }
 
     /// Returns a [`Watcher`] for the current [`EndpointAddr`] for this endpoint.
@@ -1599,7 +1629,7 @@ impl Endpoint {
     /// ```
     #[cfg(feature = "unstable-net-report")]
     pub fn net_report(&self) -> impl Watcher<Value = Option<NetReport>> + use<> {
-        self.inner.net_report()
+        self.inner.published_net_report()
     }
 
     /// Returns the local socket addresses on which the underlying sockets are bound.

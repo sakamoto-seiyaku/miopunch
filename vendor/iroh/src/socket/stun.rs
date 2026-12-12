@@ -684,7 +684,10 @@ impl EndpointInner {
                         let mut sender = self.sock.udp_probe_sender.lock().await;
                         let path = transports::FourTuple::Ip { remote: destination, local: source };
                         let packet = transports::Transmit { ecn: None, contents: &request, segment_size: None };
-                        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *sender).poll_send(cx, &path, &packet)).await?;
+                        std::future::poll_fn(|cx| {
+                            super::miocube_ext::check_physical_udp(destination, source)?;
+                            std::pin::Pin::new(&mut *sender).poll_send(cx, &path, &packet)
+                        }).await?;
                         if sends == 0 { on_work(); }
                         sends += 1;
                         eprintln!("STUN_UDP_SEND destination={destination} endpoint_binding={:?} attempt={sends} sent_to_kernel=true",

@@ -1,5 +1,8 @@
 //! Signed rotation statements and control framing shared by both SDK runtimes.
-use crate::{control_protocol::AuthenticatedControl, management_auth::NetworkAnchor};
+use crate::{
+    control_protocol::AuthenticatedControl,
+    management_auth::{GenesisConfirmation, NetworkAnchor},
+};
 use iroh::endpoint::{ControlExchange, ControlMessageFormat};
 use n0_future::time::{Duration, Instant, timeout};
 use p2panda_core::{Hash, Signature, SigningKey, VerifyingKey};
@@ -162,6 +165,18 @@ pub struct Proposal {
     pub fingerprint: [u8; 32],
 }
 
+impl Proposal {
+    fn covers_retained(&self, retained: &[[u8; 32]]) -> bool {
+        retained
+            .iter()
+            .all(|member| self.retained.binary_search(member).is_ok())
+    }
+
+    pub fn can_resume(&self, local: &[u8; 32], retained: &[[u8; 32]], staged: bool) -> bool {
+        self.initiator == *local && staged && self.covers_retained(retained)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Acknowledgement {
     pub proposal: [u8; 32],
@@ -250,6 +265,257 @@ impl SavedRotation {
     }
 }
 
+pub const COMPLETION_QUERY: u8 = 3;
+pub const MAX_QUERY_PROPOSALS: usize = 8;
+
+/// Profile 3 names exact signed proposals, never just generation numbers.
+pub struct CompletionQuery<'a>(&'a [[u8; 32]]);
+
+impl<'a> CompletionQuery<'a> {
+    pub fn count(count: usize) -> Result<u8, WireError> {
+        if (1..=MAX_QUERY_PROPOSALS).contains(&count) {
+            Ok(count as u8)
+        } else {
+            Err(WireError::Rejected)
+        }
+    }
+
+    pub fn new(proposals: &'a [[u8; 32]]) -> Result<Self, WireError> {
+        Self::count(proposals.len())?;
+        Ok(Self(proposals))
+    }
+
+    pub fn header(&self) -> [u8; 2] {
+        [COMPLETION_QUERY, self.0.len() as u8]
+    }
+
+    pub fn check_binding(&self, binding: [u8; 32]) -> Result<(), WireError> {
+        if self.0.contains(&binding) {
+            Ok(())
+        } else {
+            Err(WireError::Rejected)
+        }
+    }
+
+    /// The adapter supplies the saved round for its active proof generation.
+    /// No history or signed decision can be sent until that proof succeeds.
+    pub fn answer(
+        &self,
+        active: Option<SavedRotation>,
+        root: VerifyingKey,
+        requester: VerifyingKey,
+    ) -> Result<Option<SavedRotation>, WireError> {
+        let Some(rotation) = active.filter(|r| self.0.contains(&r.proposal_hash)) else {
+            return Ok(None);
+        };
+        let Some(signed) = &rotation.completion else {
+            return Ok(None);
+        };
+        let completion = verify_completion(&rotation, root, signed)?;
+        if !completion.retained.contains(requester.as_bytes()) {
+            return Err(WireError::Rejected);
+        }
+        Ok(Some(rotation))
+    }
+
+    pub fn available(byte: u8) -> Result<bool, WireError> {
+        match byte {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(WireError::Rejected),
+        }
+    }
+}
+
+pub enum ProbeOutcome {
+    Unreachable,
+    Miss,
+    Adopted,
+}
+
+/// A replacement needs a settled lookup for each still-relevant member.
+/// A failed exchange with a reachable member leaves that lookup unresolved.
+pub struct TakeoverSearch {
+    proposal: [u8; 32],
+    peers: Vec<VerifyingKey>,
+    settled: std::collections::BTreeSet<VerifyingKey>,
+    adopted: bool,
+}
+
+impl TakeoverSearch {
+    pub fn new(rotation: &SavedRotation, local: VerifyingKey, retained: &[VerifyingKey]) -> Self {
+        let mut peers: Vec<_> = retained
+            .iter()
+            .copied()
+            .filter(|peer| {
+                *peer != local
+                    && rotation
+                        .proposal
+                        .retained
+                        .binary_search(peer.as_bytes())
+                        .is_ok()
+            })
+            .collect();
+        peers.sort_by_key(|peer| (peer.as_bytes() != &rotation.proposal.initiator, *peer));
+        Self {
+            proposal: rotation.proposal_hash,
+            peers,
+            settled: Default::default(),
+            adopted: false,
+        }
+    }
+
+    pub fn binding(&self) -> [u8; 32] {
+        self.proposal
+    }
+
+    pub fn peers(&self) -> &[VerifyingKey] {
+        &self.peers
+    }
+
+    pub fn record(&mut self, peer: VerifyingKey, outcome: ProbeOutcome) -> bool {
+        match outcome {
+            ProbeOutcome::Adopted => self.adopted = true,
+            ProbeOutcome::Miss | ProbeOutcome::Unreachable => {
+                self.settled.insert(peer);
+            }
+        }
+        self.adopted
+    }
+
+    pub fn check_replacement(
+        &self,
+        rotation: &SavedRotation,
+        local: VerifyingKey,
+        retained: &[VerifyingKey],
+    ) -> Result<(), WireError> {
+        let current = Self::new(rotation, local, retained);
+        if rotation.completion.is_none()
+            && !self.adopted
+            && self.proposal == current.proposal
+            && self.peers == current.peers
+            && self.peers.iter().all(|peer| self.settled.contains(peer))
+        {
+            Ok(())
+        } else {
+            Err(WireError::Rejected)
+        }
+    }
+}
+
+/// One in-memory consent for the completion of a verified proposal. Keep it
+/// across storage failures; drop it once the signed decision is durable.
+pub struct CommitConsent {
+    anchor: NetworkAnchor,
+    proposal: [u8; 32],
+    state: ConsentState,
+}
+
+enum ConsentState {
+    Confirmed(Option<GenesisConfirmation>),
+    Signed {
+        retained: Vec<[u8; 32]>,
+        decision: Signed,
+    },
+}
+
+pub enum CommitDecision {
+    Waiting,
+    RetainedChanged,
+    Ready(Signed),
+}
+
+impl CommitConsent {
+    pub fn new(anchor: NetworkAnchor, proposal: [u8; 32], root: SigningKey) -> Option<Self> {
+        let confirmation = GenesisConfirmation::new(anchor, Hash::from_bytes(proposal), root)?;
+        Some(Self {
+            anchor,
+            proposal,
+            state: ConsentState::Confirmed(Some(confirmation)),
+        })
+    }
+
+    pub fn matches(&self, rotation: &SavedRotation) -> bool {
+        rotation.completion.is_none()
+            && self.proposal == rotation.proposal_hash
+            && rotation.proposal.network == *self.anchor.root.as_bytes()
+            && rotation.proposal.genesis == *self.anchor.genesis.as_bytes()
+            && !matches!(self.state, ConsentState::Confirmed(None))
+    }
+
+    /// Supply the current sorted membership from `retained_members` and the
+    /// receipts read from durable storage for this proposal.
+    /// No confirmation is spent waiting for members; no root key survives signing.
+    pub fn decide<'a>(
+        &mut self,
+        rotation: &SavedRotation,
+        retained: Vec<[u8; 32]>,
+        receipts: impl IntoIterator<Item = &'a Signed>,
+    ) -> Result<CommitDecision, WireError> {
+        if !self.matches(rotation) {
+            return Err(WireError::Rejected);
+        }
+        if retained
+            .binary_search(&rotation.proposal.initiator)
+            .is_err()
+        {
+            return Err(WireError::Rejected);
+        }
+        if !rotation.proposal.covers_retained(&retained) {
+            return Ok(CommitDecision::RetainedChanged);
+        }
+        if !ordered_members(&retained) {
+            return Err(WireError::Rejected);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut acknowledgements = Vec::new();
+        for receipt in receipts {
+            let member = verify_ack(receipt, rotation)?;
+            if retained.binary_search(&member).is_ok() {
+                if !seen.insert(member) {
+                    return Err(WireError::Rejected);
+                }
+                acknowledgements.push(receipt);
+            }
+        }
+        if acknowledgements.len() != retained.len() {
+            return Ok(CommitDecision::Waiting);
+        }
+
+        match &mut self.state {
+            ConsentState::Signed {
+                retained: signed_for,
+                decision,
+            } => {
+                if *signed_for == retained {
+                    Ok(CommitDecision::Ready(decision.clone()))
+                } else {
+                    Ok(CommitDecision::RetainedChanged)
+                }
+            }
+            ConsentState::Confirmed(confirmation) => {
+                let root = confirmation
+                    .take()
+                    .and_then(|consent| {
+                        consent.consume(self.anchor, Hash::from_bytes(rotation.proposal_hash))
+                    })
+                    .ok_or(WireError::Rejected)?;
+                let completion = Completion {
+                    proposal: rotation.proposal_hash,
+                    retained,
+                    acknowledgements: acknowledgements.into_iter().cloned().collect(),
+                };
+                let decision = Signed::sign(COMMIT_DOMAIN, &completion, &root)?;
+                self.state = ConsentState::Signed {
+                    retained: completion.retained,
+                    decision: decision.clone(),
+                };
+                Ok(CommitDecision::Ready(decision))
+            }
+        }
+    }
+}
+
 pub(crate) type HistoryFrame = (
     Signed,
     Option<Signed>,
@@ -297,6 +563,24 @@ impl RotationHistory {
             predecessor: frame.predecessor,
             inline: None,
         })
+    }
+
+    pub fn check_query_hit(
+        &self,
+        anchor: NetworkAnchor,
+        binding: [u8; 32],
+    ) -> Result<(), WireError> {
+        let proposal = verify_proposal(anchor, &self.proposal)?;
+        let rotation = SavedRotation::new(self.proposal.clone(), proposal, None)?;
+        if rotation.proposal_hash != binding {
+            return Err(WireError::Rejected);
+        }
+        verify_completion(
+            &rotation,
+            anchor.root,
+            self.completion.as_ref().ok_or(WireError::Rejected)?,
+        )?;
+        Ok(())
     }
 
     pub fn binding(
@@ -407,10 +691,7 @@ fn ordered_members(values: &[[u8; 32]]) -> bool {
         && values.windows(2).all(|pair| pair[0] < pair[1])
 }
 
-pub fn verify_proposal(
-    anchor: NetworkAnchor,
-    signed: &Signed,
-) -> Result<Proposal, WireError> {
+pub fn verify_proposal(anchor: NetworkAnchor, signed: &Signed) -> Result<Proposal, WireError> {
     let proposal: Proposal = signed.verify(PROPOSAL_DOMAIN, anchor.root)?;
     if proposal.network != *anchor.root.as_bytes()
         || proposal.genesis != *anchor.genesis.as_bytes()
@@ -459,14 +740,18 @@ pub fn verify_delivery_acks(
     if forwarded.len() > MAX_MEMBERS {
         return Err(WireError::Rejected);
     }
-    std::iter::once(direct).chain(forwarded).enumerate().map(|(index, signed)| {
-        let member = verify_ack(&signed, rotation)?;
-        if (index == 0 && &member != peer.as_bytes()) || !retained.contains(&member) {
-            return Err(WireError::Rejected);
-        }
-        let member = VerifyingKey::from_bytes(&member).map_err(|_| WireError::Rejected)?;
-        Ok((member, signed))
-    }).collect()
+    std::iter::once(direct)
+        .chain(forwarded)
+        .enumerate()
+        .map(|(index, signed)| {
+            let member = verify_ack(&signed, rotation)?;
+            if (index == 0 && &member != peer.as_bytes()) || !retained.contains(&member) {
+                return Err(WireError::Rejected);
+            }
+            let member = VerifyingKey::from_bytes(&member).map_err(|_| WireError::Rejected)?;
+            Ok((member, signed))
+        })
+        .collect()
 }
 
 pub fn verify_completion(
@@ -478,10 +763,7 @@ pub fn verify_completion(
     if completion.proposal != rotation.proposal_hash
         || !ordered_members(&completion.retained)
         || !completion.retained.contains(&rotation.proposal.initiator)
-        || completion
-            .retained
-            .iter()
-            .any(|member| rotation.proposal.retained.binary_search(member).is_err())
+        || !rotation.proposal.covers_retained(&completion.retained)
         || completion.acknowledgements.len() != completion.retained.len()
     {
         return Err(WireError::Rejected);
@@ -534,10 +816,7 @@ impl RotationExchange {
         wire_io(self.deadline, self.control.send_message(format, bytes)).await
     }
 
-    pub async fn read_fixed<const N: usize>(
-        &self,
-        bytes: &mut [u8; N],
-    ) -> Result<(), WireError> {
+    pub async fn read_fixed<const N: usize>(&self, bytes: &mut [u8; N]) -> Result<(), WireError> {
         let format = ControlMessageFormat::Fixed { length: N };
         let message = wire_io(self.deadline, self.control.recv_message(format)).await?;
         bytes.copy_from_slice(&message);
@@ -566,7 +845,222 @@ impl RotationExchange {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{decode, encode};
+    use super::*;
+
+    fn pending_round(
+        root: &SigningKey,
+        members: &[SigningKey],
+        id: u8,
+    ) -> (SavedRotation, CommitConsent) {
+        let anchor = NetworkAnchor {
+            root: root.verifying_key(),
+            genesis: Hash::from_bytes([3; 32]),
+        };
+        let mut retained: Vec<_> = members
+            .iter()
+            .map(|k| *k.verifying_key().as_bytes())
+            .collect();
+        retained.sort();
+        let proposal = Proposal {
+            network: *anchor.root.as_bytes(),
+            genesis: *anchor.genesis.as_bytes(),
+            id: [id; 16],
+            initiator: *members[0].verifying_key().as_bytes(),
+            previous_generation: 1,
+            generation: 2,
+            retained,
+            fingerprint: [4; 32],
+        };
+        let signed = Signed::sign(PROPOSAL_DOMAIN, &proposal, root).unwrap();
+        let verified = verify_proposal(anchor, &signed).unwrap();
+        let rotation = SavedRotation::new(signed, verified, None).unwrap();
+        let consent = CommitConsent::new(anchor, rotation.proposal_hash, root.clone()).unwrap();
+        (rotation, consent)
+    }
+
+    #[test]
+    fn completion_waits_then_retries_only_the_original_decision() {
+        let root = SigningKey::from_bytes(&[9; 32]);
+        let members = [
+            SigningKey::from_bytes(&[10; 32]),
+            SigningKey::from_bytes(&[11; 32]),
+        ];
+        let (mut rotation, mut consent) = pending_round(&root, &members, 1);
+        let retained = rotation.proposal.retained.clone();
+        let receipts = members.map(|key| rotation.sign_ack(&key).unwrap());
+        assert!(matches!(
+            consent
+                .decide(&rotation, retained.clone(), &receipts[..1])
+                .unwrap(),
+            CommitDecision::Waiting
+        ));
+        let CommitDecision::Ready(first) = consent
+            .decide(&rotation, retained.clone(), &receipts)
+            .unwrap()
+        else {
+            panic!("complete durable receipts must authorize signing")
+        };
+        let completion = verify_completion(&rotation, root.verifying_key(), &first).unwrap();
+        assert_eq!(completion.retained, retained);
+        assert!(completion.acknowledgements == receipts.as_slice());
+
+        // The adapter did not persist the decision. A smaller live set would
+        // yield another valid completion; this consent must never sign it.
+        assert!(matches!(
+            consent
+                .decide(&rotation, vec![rotation.proposal.initiator], &receipts)
+                .unwrap(),
+            CommitDecision::RetainedChanged
+        ));
+        // Reversing valid receipts would change the bytes if signed again.
+        let CommitDecision::Ready(retry) = consent
+            .decide(&rotation, retained.clone(), receipts.iter().rev())
+            .unwrap()
+        else {
+            panic!("the same live set may resubmit")
+        };
+        assert!(first == retry);
+        rotation.completion = Some(retry);
+        assert!(!consent.matches(&rotation));
+        assert!(consent.decide(&rotation, retained, &receipts).is_err());
+    }
+
+    #[test]
+    fn only_distinct_receipts_for_the_confirmed_round_cover_live_members() {
+        let root = SigningKey::from_bytes(&[9; 32]);
+        let members = [
+            SigningKey::from_bytes(&[10; 32]),
+            SigningKey::from_bytes(&[11; 32]),
+        ];
+        let (rotation, mut consent) = pending_round(&root, &members, 1);
+        let (other, _) = pending_round(&root, &members, 2);
+        let retained = rotation.proposal.retained.clone();
+        let first = rotation.sign_ack(&members[0]).unwrap();
+        let old = other.sign_ack(&members[1]).unwrap();
+        assert!(consent.decide(&other, retained.clone(), [&old]).is_err());
+        assert!(
+            consent
+                .decide(&rotation, retained.clone(), [&first, &old])
+                .is_err()
+        );
+        assert!(
+            consent
+                .decide(&rotation, retained.clone(), [&first, &first])
+                .is_err()
+        );
+        assert!(
+            consent
+                .decide(
+                    &rotation,
+                    vec![*members[1].verifying_key().as_bytes()],
+                    [&first]
+                )
+                .is_err()
+        );
+        let mut expanded = retained;
+        expanded.push(*SigningKey::from_bytes(&[12; 32]).verifying_key().as_bytes());
+        expanded.sort();
+        assert!(matches!(
+            consent.decide(&rotation, expanded, [&first]).unwrap(),
+            CommitDecision::RetainedChanged
+        ));
+
+        // Removal before signing stops requiring that member's durable receipt.
+        let live = vec![rotation.proposal.initiator];
+        let removed = rotation.sign_ack(&members[1]).unwrap();
+        let CommitDecision::Ready(signed) = consent
+            .decide(&rotation, live.clone(), [&first, &removed])
+            .unwrap()
+        else {
+            panic!("all current members acknowledged")
+        };
+        let completion = verify_completion(&rotation, root.verifying_key(), &signed).unwrap();
+        assert_eq!(completion.retained, live);
+        assert!(completion.acknowledgements == [first]);
+    }
+
+    #[test]
+    fn replacement_requires_a_lookup_for_this_exact_round_and_each_candidate() {
+        let root = SigningKey::generate();
+        let members = [
+            SigningKey::generate(),
+            SigningKey::generate(),
+            SigningKey::generate(),
+        ];
+        let [initiator, local, witness] = members.each_ref().map(SigningKey::verifying_key);
+        let retained = [local, witness, initiator];
+        let (round, _) = pending_round(&root, &members, 1);
+        let (other, _) = pending_round(&root, &members, 2);
+        let mut search = TakeoverSearch::new(&round, local, &retained);
+        assert_eq!(search.peers(), &[initiator, witness]);
+        assert!(!search.record(initiator, ProbeOutcome::Unreachable));
+        assert!(search.check_replacement(&round, local, &retained).is_err());
+        assert!(!search.record(witness, ProbeOutcome::Miss));
+        assert!(search.check_replacement(&round, local, &retained).is_ok());
+        assert!(search.check_replacement(&other, local, &retained).is_err());
+
+        let mut hit = TakeoverSearch::new(&round, local, &retained);
+        hit.record(initiator, ProbeOutcome::Miss);
+        assert!(hit.record(witness, ProbeOutcome::Adopted));
+        assert!(hit.check_replacement(&round, local, &retained).is_err());
+    }
+
+    #[test]
+    fn profile_three_only_answers_with_a_matching_signed_completion() {
+        let root = SigningKey::generate();
+        let members = [SigningKey::generate(), SigningKey::generate()];
+        let requester = members[1].verifying_key();
+        let (mut round, mut consent) = pending_round(&root, &members, 1);
+        let proposals = [[0; 32], round.proposal_hash];
+        let query = CompletionQuery::new(&proposals).unwrap();
+        assert_eq!(query.header(), [3, 2]);
+        assert!(CompletionQuery::new(&[]).is_err());
+        assert!(CompletionQuery::count(8).is_ok());
+        assert!(CompletionQuery::count(9).is_err());
+        assert!(!CompletionQuery::available(0).unwrap());
+        assert!(CompletionQuery::available(1).unwrap());
+        assert!(CompletionQuery::available(2).is_err());
+        assert!(query.check_binding([99; 32]).is_err());
+        let (pending, _) = pending_round(&root, &members, 1);
+        assert!(
+            query
+                .answer(Some(pending), root.verifying_key(), requester)
+                .unwrap()
+                .is_none()
+        );
+
+        let receipts = members
+            .each_ref()
+            .map(|member| round.sign_ack(member).unwrap());
+        let CommitDecision::Ready(signed) = consent
+            .decide(&round, round.proposal.retained.clone(), &receipts)
+            .unwrap()
+        else {
+            panic!("both members acknowledged");
+        };
+        let anchor = NetworkAnchor {
+            root: root.verifying_key(),
+            genesis: Hash::from_bytes([3; 32]),
+        };
+        let mut offer = RotationHistory {
+            proposal: round.signed.clone(),
+            completion: None,
+            inline: Some(vec![]),
+            predecessor: None,
+        };
+        assert!(offer.check_query_hit(anchor, round.proposal_hash).is_err());
+        offer.completion = Some(signed.clone());
+        assert!(offer.check_query_hit(anchor, round.proposal_hash).is_ok());
+        assert!(offer.check_query_hit(anchor, [0; 32]).is_err());
+        offer.completion.as_mut().unwrap().signature[0] ^= 1;
+        assert!(offer.check_query_hit(anchor, round.proposal_hash).is_err());
+        round.completion = Some(signed.clone());
+        let answer = query
+            .answer(Some(round), anchor.root, requester)
+            .unwrap()
+            .unwrap();
+        assert!(answer.completion == Some(signed));
+    }
 
     #[test]
     fn rotation_decoding_remains_canonical() {

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     io::{self, Write},
     sync::{
         Arc,
@@ -13,6 +14,11 @@ use miocube_types::{
     host_ipc::{
         LocalApiAdminResult, LocalApiErrorCode, LocalApiEvent, LocalApiResponse, LocalApiStage,
         MemberPingDto,
+    },
+    virtual_network::{
+        OverlayProbeState, SubnetAcceptMode, SubnetOfferApproval, SubnetRouteBlockReason,
+        SubnetRoutePreflightDto, SubnetRouteViewDto, VirtualNetworkAclSnapshotDto,
+        VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
     },
 };
 use serde::Serialize;
@@ -176,6 +182,19 @@ impl<'a> Output<'a> {
             }
             _ => Exit::Ok,
         })
+    }
+
+    pub fn subnet_routes(&mut self, routes: &[SubnetRouteViewDto]) -> Result<()> {
+        if self.json {
+            write_json_line(
+                self.stdout,
+                &json!({"status": "subnet_routes", "routes": routes}),
+            )?;
+        } else {
+            render_subnet_routes(self.stdout, routes)?;
+            self.stdout.flush()?;
+        }
+        Ok(())
     }
 
     pub fn event(&mut self, event: &LocalApiEvent) -> Result<()> {
@@ -443,6 +462,21 @@ fn opt(value: Option<impl std::fmt::Display>) -> String {
     value.map_or_else(|| "-".into(), |value| value.to_string())
 }
 
+fn terminal_text(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            escaped.extend(ch.escape_default());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    Cow::Owned(escaped)
+}
+
 fn network(id: &NetworkId) -> String {
     format!("{}/{}", id.root, id.genesis)
 }
@@ -466,7 +500,15 @@ fn table<const N: usize>(
     rows: impl IntoIterator<Item = [String; N]>,
     empty: &str,
 ) -> io::Result<()> {
-    let rows: Vec<_> = rows.into_iter().collect();
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|row| {
+            row.map(|cell| match terminal_text(&cell) {
+                Cow::Borrowed(_) => cell,
+                Cow::Owned(escaped) => escaped,
+            })
+        })
+        .collect();
     if rows.is_empty() {
         return writeln!(out, "{empty}");
     }
@@ -490,6 +532,272 @@ fn table<const N: usize>(
     Ok(())
 }
 
+fn route_state(route: &SubnetRouteViewDto) -> &'static str {
+    use SubnetRouteBlockReason as Blocked;
+
+    if route.installed {
+        "active"
+    } else if !route.offers.is_empty()
+        && route
+            .offers
+            .iter()
+            .all(|offer| offer.approval == SubnetOfferApproval::Withdrawn)
+    {
+        "withdrawn"
+    } else {
+        match route.blocked_reason {
+            Some(Blocked::LocalOverlap) => "blocked(local-overlap)",
+            Some(Blocked::RemoteOverlap) => "blocked(remote-overlap)",
+            Some(Blocked::SiteIdCollision) => "blocked(site-id-collision)",
+            Some(Blocked::Via6PrefixUnavailable) => "blocked(via6-prefix-unavailable)",
+            Some(Blocked::PoolOverlap) => "blocked(pool-overlap)",
+            Some(Blocked::PhysicalPrecedenceUnavailable) => {
+                "blocked(physical-precedence-unavailable)"
+            }
+            Some(Blocked::UnsupportedPlatform) => "blocked(unsupported-platform)",
+            Some(Blocked::NotApproved) => "pending-approval",
+            _ if !route.local_accepted => "not-accepted",
+            Some(Blocked::Disabled) => "blocked(disabled)",
+            None => "inactive",
+        }
+    }
+}
+
+fn preflight_summary(candidate: &SubnetRoutePreflightDto) -> String {
+    if candidate.is_available() {
+        return "available".into();
+    }
+    candidate
+        .blockers()
+        .iter()
+        .map(|blocker| {
+            let reason = label(blocker.reason);
+            if blocker.conflicts.is_empty() {
+                reason
+            } else {
+                format!("{reason} ({})", blocker.conflicts.join(", "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn render_subnet_routes(out: &mut dyn Write, routes: &[SubnetRouteViewDto]) -> io::Result<()> {
+    table(
+        out,
+        [
+            "ROUTE ID",
+            "CIDR",
+            "STATUS",
+            "MODE",
+            "BARE PREFLIGHT",
+            "4VIA6 PREFLIGHT",
+            "4VIA6 PREFIX",
+            "PRIMARY PROVIDER",
+            "ACTIVE PROVIDER",
+            "OFFERS",
+            "LABEL",
+        ],
+        routes.iter().map(|route| {
+            let mode = match route.accept_mode {
+                Some(SubnetAcceptMode::BareIpv4) => "bare",
+                Some(SubnetAcceptMode::Via6) => "via6",
+                None => "-",
+            };
+            [
+                route.route_id.clone(),
+                route.prefix.clone(),
+                route_state(route).into(),
+                mode.into(),
+                preflight_summary(&route.bare_ipv4_preflight),
+                preflight_summary(&route.via6_preflight),
+                opt((!route.via6_prefix.is_empty()).then_some(route.via6_prefix.as_str())),
+                opt(route.primary_provider),
+                opt(route.active_provider),
+                route.offers.len().to_string(),
+                opt(route.label.as_deref()),
+            ]
+        }),
+        "No subnet routes.",
+    )
+}
+
+fn render_virtual_network_status(
+    out: &mut dyn Write,
+    status: &VirtualNetworkStatusDto,
+) -> io::Result<()> {
+    writeln!(out, "Virtual Network:")?;
+    writeln!(
+        out,
+        "  Enabled: {}  Running: {}  Supported: {}",
+        status.enabled, status.running, status.supported,
+    )?;
+    if let Some(reason) = &status.unsupported_reason {
+        writeln!(out, "  Reason: {}", terminal_text(reason))?;
+    }
+    writeln!(
+        out,
+        "  TUN: {}  MTU: {}",
+        opt(status.interface_name.as_deref()),
+        status.mtu
+    )?;
+    writeln!(
+        out,
+        "  Local VIPs: IPv4 {}  IPv6 {}{}",
+        opt(status.local_ipv4.as_deref()),
+        opt(status.local_ipv6.as_deref()),
+        if status.local_conflict_unresolved {
+            " (unresolved conflict)"
+        } else {
+            ""
+        },
+    )?;
+    writeln!(
+        out,
+        "  Pools: {}  {} ({})",
+        status.pool.ipv4_cidr,
+        status.pool.ipv6_ula_cidr,
+        if status.pool.is_custom {
+            "custom"
+        } else {
+            "default"
+        },
+    )?;
+    match &status.overlay_probe_state {
+        OverlayProbeState::Checked => writeln!(out, "  Overlay probe: checked")?,
+        OverlayProbeState::Unavailable { reason } => writeln!(
+            out,
+            "  Overlay probe: unavailable ({})",
+            terminal_text(reason)
+        )?,
+    }
+    for warning in &status.pool_overlay_warnings {
+        writeln!(out, "  Pool warning: {}", terminal_text(warning))?;
+    }
+    writeln!(
+        out,
+        "  Guarantees physical route precedence: {}",
+        if status.guarantees_physical_precedence {
+            "yes"
+        } else {
+            "no"
+        },
+    )?;
+    if !status.local_physical_subnets.is_empty() {
+        writeln!(
+            out,
+            "  Local subnets: {}",
+            status.local_physical_subnets.join(", ")
+        )?;
+    }
+    writeln!(
+        out,
+        "  Flows: {} conntrack, {} SNAT  |  Edit pools: {}  Manage routes: {}",
+        status.active_conntrack_flows,
+        status.active_snat_flows,
+        status.can_edit_pool,
+        status.can_manage_routes,
+    )?;
+    writeln!(out, "\nPeer virtual IPs:")?;
+    table(
+        out,
+        ["ALIAS", "PEER", "IPV4", "IPV6", "STATE", "CONFLICT"],
+        status.peers.iter().map(|peer| {
+            [
+                peer.alias.clone(),
+                peer.peer.to_string(),
+                opt(peer.ipv4.as_deref()),
+                opt(peer.ipv6.as_deref()),
+                if peer.online { "online" } else { "offline" }.into(),
+                if peer.conflict_unresolved {
+                    "unresolved"
+                } else {
+                    "-"
+                }
+                .into(),
+            ]
+        }),
+        "No peer virtual IPs.",
+    )?;
+    writeln!(out, "\nSubnet routes:")?;
+    render_subnet_routes(out, &status.routes)?;
+    if status.routes.iter().any(|route| !route.offers.is_empty()) {
+        writeln!(out, "\nSubnet offers:")?;
+        table(
+            out,
+            [
+                "ROUTE ID",
+                "OFFER ID",
+                "PROVIDER",
+                "APPROVAL",
+                "PRIORITY",
+                "LABEL",
+                "BACKUP FOR",
+            ],
+            status.routes.iter().flat_map(|route| {
+                route.offers.iter().map(|offer| {
+                    [
+                        route.route_id.clone(),
+                        offer.offer_id.to_string(),
+                        offer.provider.to_string(),
+                        label(offer.approval),
+                        offer.priority.to_string(),
+                        opt(offer.label.as_deref()),
+                        opt(offer.backup_for_route_id.as_deref()),
+                    ]
+                })
+            }),
+            "No subnet offers.",
+        )?;
+    }
+    Ok(())
+}
+
+fn selector_ports(selector: &VirtualNetworkSelectorDto) -> String {
+    match (selector.port_start, selector.port_end) {
+        (Some(start), Some(end)) if start != end => format!("{start}-{end}"),
+        (Some(port), _) => port.to_string(),
+        _ => "any".into(),
+    }
+}
+
+fn render_virtual_network_acl(
+    out: &mut dyn Write,
+    snapshot: &VirtualNetworkAclSnapshotDto,
+) -> io::Result<()> {
+    writeln!(out, "Provider: {}", snapshot.provider)?;
+    writeln!(out, "\nL1 Virtual IP ACL:")?;
+    table(
+        out,
+        ["EFFECT", "PEER", "PROTO", "PORTS"],
+        snapshot.virtual_ip_rules.iter().map(|rule| {
+            [
+                label(rule.effect),
+                rule.peer.to_string(),
+                rule.selector.proto.map_or_else(|| "any".into(), label),
+                selector_ports(&rule.selector),
+            ]
+        }),
+        "No virtual IP rules.",
+    )?;
+    writeln!(out, "\nL3 Subnet ACL:")?;
+    table(
+        out,
+        ["EFFECT", "PEER", "ROUTE ID", "CIDR", "PROTO", "PORTS"],
+        snapshot.subnet_rules.iter().map(|rule| {
+            [
+                label(rule.effect),
+                rule.peer.to_string(),
+                rule.route_id.clone(),
+                rule.sub_prefix.as_deref().unwrap_or("any").into(),
+                rule.selector.proto.map_or_else(|| "any".into(), label),
+                selector_ports(&rule.selector),
+            ]
+        }),
+        "No subnet rules.",
+    )
+}
+
 fn render_response(
     out: &mut dyn Write,
     response: &LocalApiResponse,
@@ -506,7 +814,11 @@ fn render_response(
                 "Network:   {}",
                 opt(snapshot.network_id.as_ref().map(network))
             )?;
-            writeln!(out, "Alias:     {}", opt(snapshot.alias.as_deref()))?;
+            writeln!(
+                out,
+                "Alias:     {}",
+                terminal_text(snapshot.alias.as_deref().unwrap_or("-"))
+            )?;
             writeln!(out, "Host:      {}", label(snapshot.host_mode))?;
             writeln!(out, "Access:    {}", label(snapshot.access_tier))?;
             writeln!(out, "Operator:  {}", opt(snapshot.operator.as_deref()))?;
@@ -697,6 +1009,48 @@ fn render_response(
             }),
             "No service rules.",
         ),
+        LocalApiResponse::VirtualNetworkStatus { status } => {
+            render_virtual_network_status(out, status)
+        }
+        LocalApiResponse::VirtualNetworkAcl { snapshot } => {
+            render_virtual_network_acl(out, snapshot)
+        }
+        LocalApiResponse::SubnetRouteAcceptance { route } => {
+            writeln!(
+                out,
+                "{}: local_accepted={} installed={} blocked_reason={}",
+                terminal_text(&route.route_id),
+                route.local_accepted,
+                route.installed,
+                opt(route.blocked_reason.map(label))
+            )?;
+            writeln!(
+                out,
+                "Preflight: bare IPv4: {}; 4via6: {}",
+                terminal_text(&preflight_summary(&route.bare_ipv4_preflight)),
+                terminal_text(&preflight_summary(&route.via6_preflight))
+            )?;
+            if !route.local_accepted {
+                writeln!(out, "Local acceptance cancelled.")?;
+            } else if route.accept_mode == Some(SubnetAcceptMode::BareIpv4)
+                && !route.installed
+                && !route.bare_ipv4_preflight.is_available()
+                && route.via6_preflight.is_available()
+            {
+                writeln!(out, "Use --via6 to accept the IPv6-mapped route.")?;
+            }
+            Ok(())
+        }
+        LocalApiResponse::SubnetOfferCreated { offer_id } => {
+            writeln!(out, "Advertised subnet offer {offer_id}")
+        }
+        LocalApiResponse::SubnetRouteApproved { route_id, site_id } => {
+            writeln!(
+                out,
+                "Approved subnet route {} (site {site_id})",
+                terminal_text(route_id)
+            )
+        }
         LocalApiResponse::Serve { entries } => table(
             out,
             ["TARGET", "LABEL", "ALLOWED PEERS"],

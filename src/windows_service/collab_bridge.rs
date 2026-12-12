@@ -1674,26 +1674,20 @@ impl CollabClient {
         capabilities: Vec<String>,
         cancel: CancellationToken,
     ) -> Result<(Self, mpsc::Receiver<CollabControl>), IpcError> {
-        let status = super::scm::query_service_process_status(service_name);
-        let Some(expected_pid) = status.service_pid() else {
-            return Err(IpcError::UnauthorizedClient(format!(
-                "Windows service {service_name} is not active in SCM ({status:?}); refusing unauthenticated UserCollab pipe"
-            )));
-        };
+        use super::ipc::{ServicePipeConnectError, connect_verified_service_pipe};
 
-        let pipe = super::ipc::connect_authenticated_service_pipe_with_retry(
-            pipe_name,
-            expected_pid,
-            Duration::from_secs(3),
-        )
-        .await?;
-
-        let post_open_status = super::scm::query_service_process_status(service_name);
-        if post_open_status.service_pid() != Some(expected_pid) {
-            return Err(IpcError::UnauthorizedClient(format!(
-                "service PID changed during UserCollab connect (expected {expected_pid}, now {post_open_status:?})"
-            )));
-        }
+        let (pipe, _) =
+            connect_verified_service_pipe(service_name, pipe_name, Duration::from_secs(3))
+                .await
+                .map_err(|error| match error {
+                    ServicePipeConnectError::NotRunning(status) => IpcError::UnauthorizedClient(format!(
+                        "Windows service {service_name} is not active in SCM ({status:?}); refusing unauthenticated UserCollab pipe"
+                    )),
+                    ServicePipeConnectError::Pipe(err) => err,
+                    ServicePipeConnectError::Changed { expected_pid, status } => IpcError::UnauthorizedClient(format!(
+                        "service PID changed during UserCollab connect (expected {expected_pid}, now {status:?})"
+                    )),
+                })?;
 
         let session_id = super::user_bridge::current_windows_session_id().ok_or_else(|| {
             IpcError::UnauthorizedClient(

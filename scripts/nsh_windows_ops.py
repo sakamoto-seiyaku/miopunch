@@ -35,9 +35,14 @@ import zipfile
 
 from build_windows_media_backend import DEFAULT_RUNTIME_DIR, FFMPEG_DLLS, build as build_media_runtime
 from cargo_cache import ARTIFACTS, ROOT
+from prepare_windows_wintun import WINTUN_DLL_SHA256, WINTUN_LICENSE_SHA256
 from windows_interactive import OPTIONS as SSH_OPTIONS, quote as ps_quote
 
 REQUIRED_MEDIA_DLLS = ("miocube_ffmpeg_bridge.dll", *FFMPEG_DLLS)
+SERVICE_WINTUN_FILES = {
+    "wintun.dll": WINTUN_DLL_SHA256,
+    "WINTUN-LICENSE.txt": WINTUN_LICENSE_SHA256,
+}
 WSL_POWERSHELL = Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
 SKIP_WIN_USERS = {"Public", "Default", "Default User", "All Users"}
 DEFAULT_INSTALL_SUBPATH = r"AppData\Local\Temp\miocube-manual-live"
@@ -877,6 +882,176 @@ try {{
 
 SERVICE_NAME = "MioCubeHostService"
 
+# Each service operation runs in a dedicated one-shot PowerShell process. Directory
+# handles deny delete sharing for its lifetime (including SCM start and health check).
+_SERVICE_PATH_PS = r"""
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.ComponentModel;
+using System.Collections.Generic;
+using System.Security.AccessControl;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class MioInstallPath {
+    const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    const uint READ_CONTROL = 0x20000, READ_ATTRIBUTES = 0x80;
+    static readonly Dictionary<string, SafeFileHandle> dirs =
+        new Dictionary<string, SafeFileHandle>(StringComparer.OrdinalIgnoreCase);
+    public static readonly string Root = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+    [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern SafeFileHandle CreateFile(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
+    [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern uint GetFinalPathNameByHandle(SafeFileHandle h,StringBuilder path,uint size,uint flags);
+    [StructLayout(LayoutKind.Sequential)] struct Tag { public uint attributes, tag; }
+    [StructLayout(LayoutKind.Sequential)] struct Identity { public ulong volume, lo, hi; }
+    [DllImport("kernel32", SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int kind,out Tag data,uint size);
+    [DllImport("kernel32", SetLastError=true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle h,int kind,out Identity data,uint size);
+    [DllImport("advapi32")] static extern uint GetSecurityInfo(SafeFileHandle h,int kind,uint flags,
+        out IntPtr owner,out IntPtr group,out IntPtr dacl,out IntPtr sacl,out IntPtr descriptor);
+    [DllImport("advapi32")] static extern uint GetSecurityDescriptorLength(IntPtr descriptor);
+    [DllImport("kernel32")] static extern IntPtr LocalFree(IntPtr p);
+
+    static bool Trusted(string sid) {
+        return sid == "S-1-5-18" || sid == "S-1-5-32-544" ||
+            sid == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+    }
+    static void CheckAcl(SafeFileHandle h,string path,bool volumeRoot) {
+        IntPtr owner,group,dacl,sacl,sd;
+        uint err = GetSecurityInfo(h,1,5,out owner,out group,out dacl,out sacl,out sd);
+        if(err != 0) throw new Win32Exception((int)err,path);
+        try {
+            byte[] data = new byte[GetSecurityDescriptorLength(sd)];
+            Marshal.Copy(sd,data,0,data.Length);
+            var acl = new RawSecurityDescriptor(data,0);
+            if(acl.Owner == null || !Trusted(acl.Owner.Value) || dacl == IntPtr.Zero || acl.DiscretionaryAcl == null)
+                throw new IOException("Unprotected owner or DACL: " + path);
+            // DELETE_CHILD belongs to the parent, even if its child's DACL denies deletion.
+            // At the drive root creating unrelated names does not permit replacing Program Files.
+            int writes = 0x500d0140 | (volumeRoot ? 0 : 0x16);
+            foreach(GenericAce entry in acl.DiscretionaryAcl) {
+                if ((entry.AceFlags & AceFlags.InheritOnly) != 0) continue;
+                QualifiedAce ace = entry as QualifiedAce;
+                if(ace == null || (ace.AceQualifier == AceQualifier.AccessAllowed &&
+                    !Trusted(ace.SecurityIdentifier.Value) && (ace.AccessMask & writes) != 0))
+                    throw new IOException("Untrusted write or replacement permission: " + path);
+            }
+        } finally { LocalFree(sd); }
+    }
+
+    // Validate the unnormalised path before parsing it; reject aliases that Win32
+    // normalizes, alternate streams, UNC paths and relative components.
+    public static string Check(string path,bool directory,bool allowMissing) {
+        if (String.IsNullOrEmpty(Root) || !path.StartsWith(Root + "\\",StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Service path must be below known Program Files: " + path);
+        string drive = Path.GetPathRoot(Root);
+        string current = drive;
+        string[] parts = path.Substring(drive.Length).Split('\\');
+        for(int i = -1; i < parts.Length; ++i) {
+            if(i >= 0) {
+                string part = parts[i];
+                if(part.Length == 0 || part.EndsWith(".") || part.EndsWith(" ") ||
+                   part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                   System.Text.RegularExpressions.Regex.IsMatch(part,@"^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(\.|$)",
+                       System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                    throw new IOException("Unsafe install path component: " + part);
+                current = Path.Combine(current,part);
+            }
+            bool isDir = i != parts.Length-1 || directory;
+            SafeFileHandle h;
+            if(dirs.TryGetValue(current,out h)) {
+                if(!isDir) throw new IOException("Expected a file: " + current);
+                continue;
+            }
+            h = CreateFile(current,READ_CONTROL|READ_ATTRIBUTES,3,IntPtr.Zero,3,
+                FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,IntPtr.Zero);
+            if(h.IsInvalid) {
+                int err = Marshal.GetLastWin32Error();
+                h.Dispose();
+                if(allowMissing && (err == 2 || err == 3) && current.StartsWith(Root+"\\",StringComparison.OrdinalIgnoreCase))
+                    continue;
+                throw new Win32Exception(err,current);
+            }
+            try {
+                Tag tag;
+                if(!GetFileInformationByHandleEx(h,9,out tag,8)) throw new Win32Exception(Marshal.GetLastWin32Error(),current);
+                if((tag.attributes & 0x400) != 0 || ((tag.attributes & 0x10) != 0) != isDir)
+                    throw new IOException("Reparse point or wrong file type: " + current);
+                // A short-name alias must not select a second transaction journal
+                // for the same installation. Compare the normalized handle name.
+                if(i >= 0) {
+                    var name = new StringBuilder(32768);
+                    uint n = GetFinalPathNameByHandle(h,name,(uint)name.Capacity,0);
+                    if(n == 0) throw new Win32Exception(Marshal.GetLastWin32Error(),current);
+                    if(n >= name.Capacity || !String.Equals(name.ToString(),@"\\?\" + current,StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("Use the full installation path: " + current);
+                }
+                CheckAcl(h,current,i == -1);
+                if(isDir) { dirs.Add(current,h); h = null; }
+                else {
+                    Identity id;
+                    if(!GetFileInformationByHandleEx(h,18,out id,24)) throw new Win32Exception(Marshal.GetLastWin32Error(),current);
+                    return String.Format("{0:x16}:{1:x16}{2:x16}",id.volume,id.hi,id.lo);
+                }
+            } finally { if(h != null) h.Dispose(); }
+        }
+        return null;
+    }
+    public static void ReleaseTree(string path) {
+        foreach(string key in new List<string>(dirs.Keys))
+            if(key.Equals(path,StringComparison.OrdinalIgnoreCase) || key.StartsWith(path+"\\",StringComparison.OrdinalIgnoreCase)) {
+                dirs[key].Dispose(); dirs.Remove(key);
+            }
+    }
+}
+'@
+# Supply the DACL at creation, not after inheriting possibly unsafe child-only
+# permissions. Private journals/backups and published binaries have different readers.
+function New-MioDirectory([string]$path, [bool]$publicRead) {
+    $null = [MioInstallPath]::Check($path,$true,$true)
+    if (-not [IO.Directory]::Exists($path)) {
+        $parent = Split-Path -Parent $path
+        if (-not [IO.Directory]::Exists($parent)) { New-MioDirectory $parent $publicRead }
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $sddl = 'O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)'
+        if ($publicRead) { $sddl += '(A;OICI;GRGX;;;BU)' }
+        $acl.SetSecurityDescriptorSddlForm($sddl)
+        [IO.Directory]::CreateDirectory($path,$acl) | Out-Null
+    }
+    $null = [MioInstallPath]::Check($path,$true,$false)
+}
+function New-MioFile([string]$path, [bool]$publicRead) {
+    # Even an elevated account can have its individual SID as its default owner.
+    # Create files with their intended owner before journals or payloads are visible.
+    $acl = New-Object Security.AccessControl.FileSecurity
+    $sddl = 'O:BAG:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)'
+    if ($publicRead) { $sddl += '(A;;GRGX;;;BU)' }
+    $acl.SetSecurityDescriptorSddlForm($sddl)
+    [IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::Write,
+        [IO.FileShare]::None,65536,[IO.FileOptions]::None,$acl)
+}
+function Copy-MioFile([string]$source, [string]$destination) {
+    $outputFile = New-MioFile $destination $false
+    try {
+        $inputFile = [IO.File]::OpenRead($source)
+        try { $inputFile.CopyTo($outputFile) } finally { $inputFile.Dispose() }
+        $outputFile.Flush($true)
+    } finally { $outputFile.Dispose() }
+}
+function Assert-MioTree([string]$path) {
+    $null = [MioInstallPath]::Check($path,$true,$true)
+    if (-not [IO.Directory]::Exists($path)) { return }
+    foreach ($child in [IO.Directory]::EnumerateFileSystemEntries($path)) {
+        if ([IO.Directory]::Exists($child)) { Assert-MioTree $child }
+        else { $null = [MioInstallPath]::Check($child,$false,$false) }
+    }
+}
+"""
+
 _SERVICE_LOOKUP_PS = rf"""
 function Get-MioService {{
     Get-CimInstance Win32_Service -Filter "Name='{SERVICE_NAME}'" -ErrorAction Stop
@@ -887,11 +1062,13 @@ function Assert-MioServicePath($service) {{
     $command = $service.PathName.Trim()
     if ($command -match '^"([^"]+)"(?:\s|$)') {{
         $registered = $Matches[1]
-    }} elseif ($command -match '^(.*?\\MioCube-Onboarding\.exe)(?:\s|$)') {{
+    }} elseif ($command -match '^([^\s"]*?\\MioCube-Onboarding\.exe)(?:\s|$)') {{
         $registered = $Matches[1]
     }} else {{
         throw 'cannot identify the registered MioCube service executable'
     }}
+    $registeredId = [MioInstallPath]::Check($registered,$false,$false)
+    if ($registeredId -ne [MioInstallPath]::Check($exe,$false,$false)) {{ throw 'SCM file identity mismatch' }}
     if ($registered -notmatch '^(?:[A-Za-z]:\\|\\\\)' -or
         -not [IO.Path]::GetFullPath($registered).Equals($exe, [StringComparison]::OrdinalIgnoreCase)) {{
         throw 'installed service executable does not match the requested directory'
@@ -973,11 +1150,11 @@ function Get-MioServiceStatus([switch]$WaitForPipe) {
 """
 
 
-def _service_prefix_ps(install_dir: str | None) -> str:
-    directory = ps_quote(install_dir) if install_dir else "(Join-Path $env:ProgramFiles 'MioCube')"
-    return rf"""
-$ErrorActionPreference = 'Stop'
-$installDir = [IO.Path]::GetFullPath({directory})
+def _service_prefix_ps(install_dir: str | None, *, under_deploy_lock: bool = False) -> str:
+    directory = ps_quote(install_dir) if install_dir else "(Join-Path ([MioInstallPath]::Root) 'MioCube')"
+    return "$ErrorActionPreference = 'Stop'\n" + _SERVICE_PATH_PS + rf"""
+$installDir = {directory}
+{'' if under_deploy_lock else 'Assert-MioTree $installDir'}
 $exe = Join-Path $installDir 'MioCube-Onboarding.exe'
 $cli = Join-Path $installDir 'miocube.exe'
 """ + _SERVICE_LOOKUP_PS
@@ -1017,6 +1194,13 @@ def service_bundle_files(bundle_dir: Path) -> list[Path]:
     if not cli.is_file():
         raise FileNotFoundError(f"missing miocube.exe required for service readiness verification: {cli}")
     files = [binary, cli]
+    wintun_paths = {bundle_dir / name: digest for name, digest in SERVICE_WINTUN_FILES.items()}
+    for path, digest in wintun_paths.items():
+        if not path.is_file():
+            raise FileNotFoundError(f"incomplete Wintun service bundle: missing {path}")
+        if sha256_file(path) != digest:
+            raise ValueError(f"Wintun service bundle SHA-256 mismatch: {path}")
+        files.append(path)
     media = bundle_dir / "media-runtime"
     if media.is_dir():
         files.extend(sorted(item for item in media.iterdir() if item.is_file()))
@@ -1053,13 +1237,41 @@ function Stop-MioService {{
     if (-not $registered) {{ return }}
     Assert-MioServicePath $registered
     $current = Get-Service -Name '{SERVICE_NAME}' -ErrorAction Stop
+    $process = $null
     try {{
+        if ($registered.ProcessId) {{
+            $process = Get-Process -Id $registered.ProcessId -ErrorAction SilentlyContinue
+        }}
         if ($current.Status -ne 'Stopped') {{
             Stop-Service -InputObject $current -ErrorAction Stop
             $current.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
         }}
-    }} finally {{ $current.Dispose() }}
+        # Wintun remains mapped until the old process actually exits.
+        if ($process -and -not $process.WaitForExit(30000)) {{
+            throw 'MioCube service process did not exit after SCM stopped it'
+        }}
+    }} finally {{
+        if ($process) {{ $process.Dispose() }}
+        $current.Dispose()
+    }}
     $true
+}}
+
+function Get-MioStartup($service) {{
+    if (-not $service) {{ return $null }}
+    switch ($service.StartMode) {{
+        'Auto' {{ if ($service.DelayedAutoStart) {{ 'delayed-auto' }} else {{ 'auto' }} }}
+        'Manual' {{ 'demand' }}
+        'Disabled' {{ 'disabled' }}
+        default {{ throw "unexpected SCM start mode: $($service.StartMode)" }}
+    }}
+}}
+
+function Set-MioStartup([string]$mode) {{
+    & (Join-Path ([Environment]::SystemDirectory) 'sc.exe') config '{SERVICE_NAME}' start= $mode | Out-Null
+    if ($LASTEXITCODE -ne 0 -or (Get-MioStartup (Get-MioService)) -ne $mode) {{
+        throw "SCM did not apply start mode $mode"
+    }}
 }}
 
 function Restore-MioDeploy($journal) {{
@@ -1069,7 +1281,18 @@ function Restore-MioDeploy($journal) {{
     try {{
         if ($journal.hadService -or $journal.registrationAttempted) {{
             $quiescent = $false
-            $present = Stop-MioService
+            $registered = Get-MioService
+            $missingStoppedImage = $false
+            if ($registered) {{
+                # ReplaceFile may leave the destination missing on a filesystem
+                # error. Only a stopped original registration, still pointing at
+                # the journaled command, may enter file recovery in that state.
+                $missingStoppedImage = $journal.hadService -and $registered.State -eq 'Stopped' -and
+                    $registered.PathName -ceq $journal.command -and -not [IO.File]::Exists($exe)
+                if (-not $missingStoppedImage) {{ Assert-MioServicePath $registered }}
+                Set-MioStartup 'disabled'
+            }} elseif ($journal.hadService) {{ throw 'original SCM registration missing' }}
+            if ($missingStoppedImage) {{ $present = $true }} else {{ $present = Stop-MioService }}
             $quiescent = $true
             if ($present -and -not $journal.hadService) {{
                 $registrationPending = $true
@@ -1086,11 +1309,21 @@ function Restore-MioDeploy($journal) {{
     foreach ($item in $journal.changed) {{
         try {{
             if (-not $quiescent -or ($registrationPending -and $item.dest -ieq $exe)) {{ continue }}
-            if ($item.existed) {{ Copy-Item -LiteralPath $item.saved -Destination $item.dest -Force }}
+            if ($item.existed) {{
+                if ((Get-FileHash -LiteralPath $item.saved).Hash -ne $item.oldHash) {{ throw 'backup hash mismatch' }}
+                if ([IO.File]::Exists($item.original)) {{
+                    if ([MioInstallPath]::Check($item.original,$false,$false) -ne $item.oldId) {{ throw 'backup identity mismatch' }}
+                    if ([IO.File]::Exists($item.dest)) {{
+                        [IO.File]::Replace($item.original,$item.dest,[NullString]::Value)
+                    }} else {{ [IO.File]::Move($item.original,$item.dest) }}
+                }}
+                if ([MioInstallPath]::Check($item.dest,$false,$false) -ne $item.oldId -or
+                    (Get-FileHash -LiteralPath $item.dest).Hash -ne $item.oldHash) {{ throw 'restored file differs from original' }}
+            }}
             elseif (Test-Path -LiteralPath $item.dest) {{ Remove-Item -LiteralPath $item.dest -Force }}
         }} catch {{ $errors.Add("file $($item.dest): $_") }}
     }}
-    if ($journal.registry) {{
+    if ($journal.cold -and $journal.registry) {{
         try {{
             if ($quiescent -and (Test-Path -LiteralPath $stateDir)) {{ Remove-Item -LiteralPath $stateDir -Recurse -Force }}
         }} catch {{ $errors.Add("state directory: $_") }}
@@ -1113,20 +1346,30 @@ function Restore-MioDeploy($journal) {{
             }} catch {{ $errors.Add("registry $($entry.key) / $($entry.name): $_") }}
         }}
     }}
-    if ($journal.wasRunning -and $quiescent) {{
-        try {{
-            Start-Service -Name '{SERVICE_NAME}'
-            (Get-Service -Name '{SERVICE_NAME}').WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
-        }} catch {{ $errors.Add("restart: $_") }}
-    }}
     foreach ($dir in ($journal.createdDirs | Sort-Object Length -Descending)) {{
         try {{
             if ($quiescent -and -not $registrationPending -and (Test-Path -LiteralPath $dir)) {{
+                [MioInstallPath]::ReleaseTree($dir)
                 [IO.Directory]::Delete($dir)
             }}
         }} catch {{ $errors.Add("directory $dir : $_") }}
     }}
     if ($errors.Count) {{ throw ($errors -join '; ') }}
+    if ($journal.hadService) {{
+        $registered = Get-MioService
+        Assert-MioServicePath $registered
+        if ($registered.PathName -cne $journal.command -or $registered.StartName -ne $journal.account) {{
+            throw 'original SCM image or service account changed; backup retained'
+        }}
+        Set-MioStartup $journal.startMode
+        if ($journal.wasRunning) {{
+            if ($journal.startMode -eq 'disabled') {{ Set-MioStartup 'demand' }}
+            try {{
+                Start-Service -Name '{SERVICE_NAME}'
+                (Get-Service -Name '{SERVICE_NAME}').WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+            }} finally {{ if ($journal.startMode -eq 'disabled') {{ Set-MioStartup 'disabled' }} }}
+        }}
+    }}
 }}
 """
 
@@ -1145,6 +1388,19 @@ try {
     try { $locked = $deployLock.WaitOne(90000) }
     catch [Threading.AbandonedMutexException] { $locked = $true }
     if (-not $locked) { throw 'another service deploy or rollback is still active' }
+    if ($work.Equals($installDir,[StringComparison]::OrdinalIgnoreCase) -or
+        $installDir.StartsWith($work+'\',[StringComparison]::OrdinalIgnoreCase) -or
+        $work.StartsWith($installDir+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'installation overlaps transaction area' }
+    Assert-MioTree $installDir
+    Assert-MioTree $work
+    function Remove-MioTransaction {
+        # Detach the complete journal before recursive deletion. A crash during
+        # cleanup cannot present an incomplete backup as a recoverable install.
+        [MioInstallPath]::ReleaseTree($work)
+        $retired = $work + '.retired-' + [guid]::NewGuid().ToString('N')
+        [IO.Directory]::Move($work, $retired)
+        Remove-Item -LiteralPath $retired -Recurse -Force
+    }
 """
 _SERVICE_DEPLOY_UNLOCK_PS = """
 } finally {
@@ -1156,9 +1412,17 @@ _SERVICE_DEPLOY_UNLOCK_PS = """
 
 def _service_work_ps(work_name: str) -> str:
     # Store recovery outside the install directory: that directory may not exist yet.
-    return f"$work = Join-Path $env:ProgramFiles {ps_quote('MioCube' + work_name)}\n" + (
-        "$journalFile = Join-Path $work 'journal.xml'\n"
-    )
+    identity = ""
+    if work_name == ".deploy-service":
+        identity = """
+$keyHash = [Security.Cryptography.SHA256]::Create()
+try { $key = $keyHash.ComputeHash([Text.Encoding]::UTF8.GetBytes($installDir.ToUpperInvariant())) }
+finally { $keyHash.Dispose() }
+$work += '-' + [BitConverter]::ToString($key).Replace('-','')
+"""
+    return (f"$work = Join-Path ([MioInstallPath]::Root) {ps_quote('MioCube' + work_name)}\n"
+            + identity + "$journalFile = Join-Path $work 'journal.xml'\n")
+
 
 
 def finish_cold_service_host(
@@ -1166,8 +1430,7 @@ def finish_cold_service_host(
 ) -> None:
     restore = """
 if (-not (Test-Path -LiteralPath $journalFile -PathType Leaf)) {
-    # Under the deploy lock, no published journal means no install mutations began.
-    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+    if (Test-Path -LiteralPath $work) { throw "missing deployment journal; retained $work" }
     @{ finished = $false } | ConvertTo-Json -Compress
     return
 }
@@ -1182,9 +1445,9 @@ $journal = Import-Clixml -LiteralPath $journalFile
 if ($journal.installDir -ne $installDir -or $journal.phase -ne 'verified') { throw 'cold-install journal is not verified for this directory' }
 """
     run_service_powershell_json(
-        target, _service_prefix_ps(install_dir) + _COLD_INSTALL_PS + _SERVICE_ROLLBACK_PS
+        target, _service_prefix_ps(install_dir, under_deploy_lock=True) + _COLD_INSTALL_PS + _SERVICE_ROLLBACK_PS
         + _service_work_ps(".deploy-" + cold_run) + _SERVICE_DEPLOY_LOCK_PS + restore
-        + "Remove-Item -LiteralPath $work -Recurse -Force\n"
+        + "Remove-MioTransaction\n"
         + "@{ finished = $true } | ConvertTo-Json -Compress\n" + _SERVICE_DEPLOY_UNLOCK_PS,
         timeout=200,
     )
@@ -1193,23 +1456,51 @@ if ($journal.installDir -ne $installDir -or $journal.phase -ne 'verified') { thr
 def build_deploy_service_ps(
     install_dir: str | None, remote_zip: str, bundle_sha: str, work_name: str, *, cold: bool,
 ) -> str:
+    # These are fixed bundle names and hexadecimal digests, not user input.
+    wintun_hashes = "; ".join(
+        f"'{name}' = '{digest}'" for name, digest in SERVICE_WINTUN_FILES.items()
+    )
     return (
-        _service_prefix_ps(install_dir) + _SERVICE_STATUS_PS + _COLD_INSTALL_PS + _SERVICE_ROLLBACK_PS
+        _service_prefix_ps(install_dir, under_deploy_lock=True) + _SERVICE_STATUS_PS + _COLD_INSTALL_PS + _SERVICE_ROLLBACK_PS
         + _service_work_ps(work_name) + _SERVICE_DEPLOY_LOCK_PS + rf"""
-$programFiles = [IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\') + '\'
-if (-not $exe.StartsWith($programFiles, [StringComparison]::OrdinalIgnoreCase) -or
-    $exe -eq (Join-Path $env:ProgramFiles 'MioCube-Onboarding.exe')) {{ throw 'service install directory must be under Program Files' }}
 $zip = {ps_quote(remote_zip)}
-if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne {ps_quote(bundle_sha)}) {{ throw 'service bundle transfer integrity check failed' }}
+$cold = {'$true' if cold else '$false'}
+if (Test-Path -LiteralPath $work) {{
+    if ($cold) {{ throw "unfinished cold deployment at $work" }}
+    if (Test-Path -LiteralPath $journalFile -PathType Leaf) {{
+        $previous = Import-Clixml -LiteralPath $journalFile
+        if ($previous.installDir -ne $installDir -or $previous.cold) {{ throw "unexpected transaction at $work" }}
+        switch ($previous.phase) {{
+            'applying' {{ Restore-MioDeploy $previous }}
+            'verified' {{ }} # durable commit, cleanup was interrupted
+            'staging' {{ }}  # no install mutation yet
+            default {{ throw "unknown deployment phase at $work" }}
+        }}
+    }} else {{ throw "missing deployment journal; retained $work" }}
+    Remove-MioTransaction
+}}
 $service = Get-MioService
 Assert-MioServicePath $service
-$cold = {'$true' if cold else '$false'}
 if ($cold) {{ Assert-ColdFixture $service }}
-if (Test-Path -LiteralPath $work) {{ throw "deployment work directory already exists: $work" }}
+if ($service -and $service.State -notin @('Running','Stopped')) {{ throw 'service is transitioning; retry once settled' }}
 $staged = Join-Path $work 'staged'
 $backup = Join-Path $work 'backup'
+$wintunHashes = @{{ {wintun_hashes} }}
+function Assert-DeployWintun($directory) {{
+    foreach ($entry in $wintunHashes.GetEnumerator()) {{
+        $path = Join-Path $directory $entry.Key
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {{ throw "missing Wintun file: $path" }}
+        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.Value) {{
+            throw "Wintun SHA-256 mismatch: $path"
+        }}
+    }}
+}}
 $journal = @{{
     phase = 'staging'
+    cold = $cold
+    startMode = Get-MioStartup $service
+    command = $service.PathName
+    account = $service.StartName
     installDir = $installDir
     hadService = [bool]$service
     registrationAttempted = -not $service
@@ -1220,29 +1511,65 @@ $journal = @{{
 }}
 function Publish-DeployJournal {{
     $pendingJournal = $journalFile + '.new'
+    (New-MioFile $pendingJournal $false).Dispose()
     Export-Clixml -InputObject $journal -LiteralPath $pendingJournal -Depth 8
+    $flush = [IO.File]::Open($pendingJournal,'Open','ReadWrite','None')
+    try {{ $flush.Flush($true) }} finally {{ $flush.Dispose() }}
     if (Test-Path -LiteralPath $journalFile) {{ [IO.File]::Replace($pendingJournal, $journalFile, [NullString]::Value) }}
     else {{ [IO.File]::Move($pendingJournal, $journalFile) }}
 }}
 $keepWork = $false
 $verification = $null
 try {{
-    [IO.Directory]::CreateDirectory($work) | Out-Null
-    if ($cold) {{
-        Publish-DeployJournal
-        $keepWork = $true
-    }}
-    Expand-Archive -LiteralPath $zip -DestinationPath $staged
+    $new = $work + '.new-' + [guid]::NewGuid().ToString('N')
+    New-MioDirectory $new $false
+    $journalFile = Join-Path $new 'journal.xml'
+    Publish-DeployJournal
+    [MioInstallPath]::ReleaseTree($new)
+    [IO.Directory]::Move($new,$work)
+    $journalFile = Join-Path $work 'journal.xml'
+    Assert-MioTree $work
+    $keepWork = $true
+    $sealedZip = Join-Path $work 'package.zip'
+    Copy-MioFile $zip $sealedZip
+    if ((Get-FileHash -LiteralPath $sealedZip).Hash.ToLowerInvariant() -ne {ps_quote(bundle_sha)}) {{ throw 'service bundle transfer integrity check failed' }}
+    New-MioDirectory $staged $true
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $package = [IO.Compression.ZipFile]::OpenRead($sealedZip)
+    try {{
+        foreach ($entry in $package.Entries) {{
+            # The sender archives regular files with relative POSIX names.
+            if ($entry.FullName -match '(^/|/$|//|\\|:|(^|/)\.\.?(/|$))') {{ throw 'invalid service bundle entry' }}
+            $path = Join-Path $staged $entry.FullName.Replace('/','\')
+            New-MioDirectory (Split-Path -Parent $path) $true
+            $null = [MioInstallPath]::Check($path,$false,$true)
+            $file = New-MioFile $path $true
+            try {{
+                $inputFile = $entry.Open()
+                try {{ $inputFile.CopyTo($file) }} finally {{ $inputFile.Dispose() }}
+                $file.Flush($true)
+            }} finally {{ $file.Dispose() }}
+        }}
+    }} finally {{ $package.Dispose() }}
+    Assert-MioTree $staged
+    Assert-DeployWintun $staged
+    # Journal every extracted file, including the two root-level Wintun files.
     foreach ($file in Get-ChildItem -LiteralPath $staged -Recurse -File) {{
         $relative = $file.FullName.Substring($staged.Length).TrimStart('\')
         $dest = Join-Path $installDir $relative
         $saved = Join-Path $backup $relative
+        $oldId = [MioInstallPath]::Check($dest,$false,$true)
+        $oldHash = $null
         $existed = Test-Path -LiteralPath $dest -PathType Leaf
         if ($existed) {{
-            [IO.Directory]::CreateDirectory((Split-Path -Parent $saved)) | Out-Null
-            Copy-Item -LiteralPath $dest -Destination $saved -Force
+            New-MioDirectory (Split-Path -Parent $saved) $false
+            Copy-MioFile $dest $saved
+            $oldHash = (Get-FileHash -LiteralPath $dest).Hash
+            if ((Get-FileHash -LiteralPath $saved).Hash -ne $oldHash) {{ throw "invalid backup: $dest" }}
         }}
-        $null = $journal.changed.Add(@{{ source = $file.FullName; dest = $dest; saved = $saved; existed = $existed }})
+        $null = $journal.changed.Add(@{{ source = $file.FullName; dest = $dest; saved = $saved; existed = $existed
+            original = (Join-Path (Join-Path $work 'originals') $relative); oldHash = $oldHash; oldId = $oldId
+            newId = [MioInstallPath]::Check($file.FullName,$false,$false); newHash = (Get-FileHash -LiteralPath $file.FullName).Hash }})
         $parent = Split-Path -Parent $dest
         while (-not (Test-Path -LiteralPath $parent)) {{
             if ($journal.createdDirs -notcontains $parent) {{ $null = $journal.createdDirs.Add($parent) }}
@@ -1250,27 +1577,36 @@ try {{
         }}
     }}
     # All backups and rollback decisions are durable before touching the installed state.
-    if ($cold) {{
-        $journal.phase = 'applying'
-        Publish-DeployJournal
-    }}
+    $journal.phase = 'applying'
+    Publish-DeployJournal
     try {{
-        if ($journal.wasRunning) {{ Stop-MioService | Out-Null }}
+        if ($journal.hadService) {{ Set-MioStartup 'disabled' }}
+        if ($journal.hadService) {{ Stop-MioService | Out-Null }}
         foreach ($item in $journal.changed) {{
-            [IO.Directory]::CreateDirectory((Split-Path -Parent $item.dest)) | Out-Null
-            Copy-Item -LiteralPath $item.source -Destination $item.dest -Force
+            New-MioDirectory (Split-Path -Parent $item.dest) $true
+            if ($item.existed) {{
+                New-MioDirectory (Split-Path -Parent $item.original) $false
+                [IO.File]::Replace($item.source,$item.dest,$item.original)
+            }} else {{ [IO.File]::Move($item.source,$item.dest) }}
+            if ([MioInstallPath]::Check($item.dest,$false,$false) -ne $item.newId -or
+                (Get-FileHash -LiteralPath $item.dest).Hash -ne $item.newHash) {{ throw "installed identity or bytes differ: $($item.dest)" }}
         }}
+        Assert-DeployWintun $installDir
         if ($journal.registrationAttempted) {{
             Invoke-MioServiceRegistration '--install-service'
         }}
+        $registered = Get-MioService
+        if (-not $registered) {{ throw 'SCM registration missing after deployment' }}
+        Assert-MioServicePath $registered
+        if ($journal.hadService) {{ Set-MioStartup 'demand' }}
         Start-Service -Name '{SERVICE_NAME}'
         (Get-Service -Name '{SERVICE_NAME}').WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
         $verification = Get-MioServiceStatus -WaitForPipe
         if ($verification.service -ne 'Running') {{ throw 'SCM service stopped before readiness verification' }}
-        if ($cold) {{
-            $journal.phase = 'verified'
-            Publish-DeployJournal
-        }}
+        if ($journal.hadService) {{ Set-MioStartup $journal.startMode }}
+        $journal.phase = 'verified'
+        Publish-DeployJournal
+        $keepWork = $cold
     }} catch {{
         $failure = $_
         try {{
@@ -1284,10 +1620,22 @@ try {{
     }}
 }} finally {{
     if (-not $keepWork -and (Test-Path -LiteralPath $work)) {{
-        Remove-Item -LiteralPath $work -Recurse -Force
+        Remove-MioTransaction
     }}
 }}
-[ordered]@{{ installDir = $installDir; service = 'Running'; verification = $verification; journal = if ($cold) {{ $journalFile }} }} | ConvertTo-Json -Compress -Depth 20
+$tunProbeError = $null
+$tunEnabled = $null
+$tunRunning = $null
+try {{
+    $probe = Invoke-MioNativeCli $cli @('route','status','--service-name','{SERVICE_NAME}','--json') 4000
+    if ($probe.exit -ne 0) {{ throw "route status exited $($probe.exit)" }}
+    $network = (Read-MioNativeTerminal $probe.stdout).network_status
+    if ($null -eq $network.enabled -or $null -eq $network.running) {{ throw 'route status did not report driver state' }}
+    $tunEnabled = $network.enabled
+    $tunRunning = $network.running
+}} catch {{ $tunProbeError = $_.Exception.Message }}
+[ordered]@{{ installDir = $installDir; service = 'Running'; scmReady = $true; wintunFilesVerified = $true
+    tunEnabled = $tunEnabled; tunRunning = $tunRunning; tunProbeError = $tunProbeError; verification = $verification; journal = if ($cold) {{ $journalFile }} }} | ConvertTo-Json -Compress -Depth 20
 """ + _SERVICE_DEPLOY_UNLOCK_PS
     )
 
@@ -1320,7 +1668,7 @@ $zip = Join-Path $env:LOCALAPPDATA ('Temp\\miocube-stage-' + [guid]::NewGuid().T
                 if result.returncode:
                     raise RuntimeError(f"[{target.name}] scp failed: {result.stderr.strip()}")
             script = build_deploy_service_ps(
-                install_dir, remote_zip, sha256_file(archive), ".deploy-" + (cold_run or uuid.uuid4().hex),
+                install_dir, remote_zip, sha256_file(archive), ".deploy-" + cold_run if cold_run else ".deploy-service",
                 cold=cold_run is not None,
             )
             deployed = run_service_powershell_json(target, script, timeout=240)
@@ -2972,7 +3320,10 @@ def main(argv: list[str] | None = None) -> int:
         add_target_args(command)
     service_deploy = sub.add_parser("deploy-service", help="install or update a Windows service from a bundle")
     add_target_args(service_deploy)
-    service_deploy.add_argument("--bundle-dir", type=Path, required=True, help="directory containing service executable and optional miocube.exe and media-runtime")
+    service_deploy.add_argument(
+        "--bundle-dir", type=Path, required=True,
+        help="directory containing MioCube-Onboarding.exe, miocube.exe, optional media-runtime and the Wintun pair",
+    )
 
     start = sub.add_parser("start", help="launch MioCube-Onboarding.exe into interactive Console Session 1")
     add_target_args(start)

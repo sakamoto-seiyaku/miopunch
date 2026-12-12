@@ -1,6 +1,6 @@
 # Windows 宿主采用后台服务、高权限桌面代理与用户伴随进程分离
 
-2026-12-08。本决策**严格限定为 Windows 平台宿主架构**，用于解决 Windows 特有的 Session 0 隔离、Winlogon／UAC 安全桌面与 UIPI／MIC 权限边界问题，**不适用于也不强加给 Linux 桌面、Linux 无界面宿主、Android 或浏览器／PWA**。
+2026-12-08；2026-12-11 修订。本决策**严格限定为 Windows 平台宿主架构**，用于解决 Windows 特有的 Session 0 隔离、Winlogon／UAC 安全桌面与 UIPI／MIC 权限边界问题，**不适用于 Linux 或浏览器／PWA**；跨平台本地控制面另见 [ADR 0031](0031-unified-local-api-and-cross-platform-cli.md)。
 
 ## 背景与约束
 
@@ -23,8 +23,17 @@ Windows 服务模式采用单可执行文件（`MioCube-Onboarding.exe` 与同�
    - 专责需要交互式桌面与 `SYSTEM` 权限的能力：跨 `Default`／`Winlogon`／UAC 桌面动态执行 `OpenInputDesktop` + `SetThreadDesktop` 的无窗口无 Hook DXGI 采集与硬件编码、穿透管理员窗口／UAC／受控端锁屏的 `SendInput` 与低级键鼠 Hook、宿主机显示模式切换与还原、息屏唤醒（`PowerRequestDisplayRequired` + `SetThreadExecutionState` + 安全桌面相对输入，不含 S3/S4 WoL），以及宿主机系统音频回环与自动静音（已于 Windows 11 Build 26100 实机探针证实：Session 1 `SYSTEM` 代理可直接调用 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` + `IAudioEndpointVolume::SetMute(TRUE)` 采集交互用户音频并在静音下持续输出非静音 PCM，无需拆回用户进程；仅在排除播放端进程树时可由服务传入当前 User Companion PID 防嵌套回声）。
 3. **Session N 普通用户伴随进程（默认 UI / `--tray`，Medium IL）**：
    - 随用户登录静默自启到托盘，经 `PIPE_REJECT_REMOTE_CLIENTS` + `D:P(A;;GA;;;SY)(A;;0x0012019b;;;IU)` 命名管道接入后台服务（其中 `0x0012019b` 为 `FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES`，严格排除 `FILE_CREATE_PIPE_INSTANCE = 0x4`，防止普通用户抢注同名管道实例；服务端以 `GetNamedPipeClientSessionId` 校验客户端属于当前活动控制台会话，并在控制台切换或用户注销时立即撤销旧会话连接及租约），绝不创建第二个 QUIC 节点。
-   - 承载 NSH 图形界面、托盘、D3D11 串流观看窗口与 WASAPI 播放、用户观看偏好（`%APPDATA%`）、Explorer `--share` 管道（`\\.\pipe\MioCube.Share.<SID>`），以及**全部用户上下文协作能力**：剪贴板（`RelayHost` / `OleSetClipboard` / `IStream`）、跨屏文件拖放（`RegisterDragDrop` / `DoDragDrop` / `IShellWindows`）与用户文件收发落盘。
-   - 托盘「退出界面」仅关闭用户伴随进程，后台节点服务保持在线；无活跃用户伴随进程时，剪贴板、文件拖放与定向文件接收明确返回不可用／拒绝，不由 `SYSTEM` 代写用户磁盘。
+   - 承载 NSH 图形界面、托盘、D3D11 串流观看窗口与 WASAPI 播放、用户观看偏好（`%APPDATA%`）、Explorer `--share` 管道（`\\.\pipe\MioCube.Share.<SID>[.<profile>]`），以及**全部用户上下文协作能力**：剪贴板（`RelayHost` / `OleSetClipboard` / `IStream`）、跨屏文件拖放（`RegisterDragDrop` / `DoDragDrop` / `IShellWindows`）与用户文件收发落盘。
+   - 关窗入托盘保留全部桌面能力。托盘或设置页的「退出应用（仅保持底层连接）」在关闭伴随进程前，经 Conn #1 请求 `SuspendDesktopAppsForTrayExit`（Operator 或 Admin，无需 UAC），收到成功回执后才断开。服务立即终止活动串流、释放按键、还原显示模式与静音，停止跨屏键鼠捕获、路由和接收；剪贴板、跨屏拖放和定向收文件随伴随进程关闭而不可用，不由 `SYSTEM` 代写用户磁盘。
+   - 挂起意图仅保存在服务内存，不修改总开关、ACL 或网络连接。刷新、锁屏、注销和桌面切换不能恢复桌面宿主；新伴随进程附着 Conn #1 时按原配置恢复。服务或机器重启清除挂起意图。没有明确退出时，未登录或锁屏不会阻止桌面代理按既有授权提供无人值守串流及 Winlogon 解锁。
+
+## 状态目录与 IPC 隔离
+
+机器级状态目录默认 `%ProgramData%\MioCube`，以仅 `SYSTEM` 与 `Administrators` 的非继承 DACL 和用途绑定 Machine DPAPI 保护；拒绝就地修补不可信的旧目录。临时协作缓冲用受配额限制、私密 DACL 的 [`SpoolFile`](../specs/services/files.md#用户文件数据面与临时缓冲)，不把用户路径交给高权限服务执行。
+
+用户管道的四类连接按受验证的 `PipeRole` 隔离，角色、名称与三级鉴权以[宿主规范](../specs/client/hosts.md#windows-服务与四条用户连接)为准。Conn #1 控制不替代媒体、剪贴板／拖放或文件数据能力；Conn #3 不在 Session 0 调用 OLE，秘密剪贴板不参与同步；Conn #4 的用户路径 I/O 留在用户侧，断开保留半文件，无伴随进程明确拒收。Explorer 分享可启动伴随进程，文件规则见[文件任务](../specs/services/files.md)。独立 `PipeRole::Cli` 无须登录桌面即可查询；`ensure_service_query_status_dacl` 只给 `AU` 增加核对服务进程所需的 `SERVICE_QUERY_STATUS`，不授予管理服务的权限。
+
+桌面代理使用 `PerMonitorV2`；`media_mux` 分离音视频代际，详见 [ADR 0027](0027-parsec-aligned-desktop-stream-pipeline.md)。仅服务模式加载随包官方签名的 Wintun 0.14.1，见 [ADR 0029](0029-virtual-network-l1-tun-and-l3-subnet-routing.md)。
 
 ## 放弃的替代方案
 

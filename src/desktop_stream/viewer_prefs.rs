@@ -28,115 +28,12 @@ pub fn save_viewer_prefs(prefs: &ViewerPrefs, data_dir: &Path) -> io::Result<()>
 
 #[cfg(windows)]
 fn write_user_private_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::{
-        io::Write,
-        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        ptr::null_mut,
-    };
-    use windows_sys::Win32::{
-        Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
-        Security::{
-            ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, GetTokenInformation,
-            InitializeAcl, InitializeSecurityDescriptor, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
-            SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorControl,
-            SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER,
-            TokenUser,
-        },
-        Storage::FileSystem::{
-            CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
-            GetVolumeInformationByHandleW,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
+    use crate::native_files::account_private::{self, Lifetime};
+    use std::io::Write;
 
-    // The token's default owner can be a group. Use the actual account SID
-    // for both ownership and the sole ACE, without inheriting the directory ACL.
-    let mut token = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    const TOKEN_USER_WORDS: usize =
-        (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>());
-    let mut user = [0usize; TOKEN_USER_WORDS];
-    let mut returned = 0;
-    if unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            user.as_mut_ptr().cast(),
-            size_of_val(&user) as u32,
-            &mut returned,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    const ACL_WORDS: usize =
-        (size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() + SECURITY_MAX_SID_SIZE as usize)
-            .div_ceil(size_of::<u32>());
-    let mut acl = [0u32; ACL_WORDS];
-    let dacl = acl.as_mut_ptr().cast::<ACL>();
-    let mut descriptor = SECURITY_DESCRIPTOR::default();
-    let sd = (&raw mut descriptor).cast();
-    // The SID, DACL and descriptor buffers live until CreateFileW returns.
-    if unsafe {
-        InitializeAcl(dacl, size_of_val(&acl) as u32, ACL_REVISION) == 0
-            || AddAccessAllowedAce(dacl, ACL_REVISION, FILE_ALL_ACCESS, sid) == 0
-            || InitializeSecurityDescriptor(sd, 1) == 0
-            || SetSecurityDescriptorOwner(sd, sid, 0) == 0
-            || SetSecurityDescriptorDacl(sd, 1, dacl, 0) == 0
-            || SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0
-    } {
-        return Err(io::Error::last_os_error());
-    }
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd,
-        bInheritHandle: 0,
-    };
     let temporary = dir.join(format!(".mio-{:032x}", rand::random::<u128>()));
-    let name = crate::native_files::win32_wide_path(&temporary)?;
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            0,
-            &attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    let mut file = unsafe { fs::File::from_raw_handle(handle) };
+    let mut file = account_private::create(&temporary, Lifetime::Named)?;
     let result = (|| {
-        const FILE_PERSISTENT_ACLS: u32 = 0x8;
-        let mut flags = 0;
-        if unsafe {
-            GetVolumeInformationByHandleW(
-                handle,
-                null_mut(),
-                0,
-                null_mut(),
-                null_mut(),
-                &mut flags,
-                null_mut(),
-                0,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if flags & FILE_PERSISTENT_ACLS == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "viewer preferences volume does not enforce ACLs",
-            ));
-        }
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -328,6 +225,34 @@ mod tests {
         assert_eq!(entries[0], VIEWER_PREFS_FILE_NAME);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn viewer_prefs_replacement_is_account_private_and_failed_publish_keeps_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = ViewerPrefs::path_in(dir.path());
+        fs::write(&path, b"old preferences").unwrap();
+        save_viewer_prefs(&ViewerPrefs::default(), dir.path()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+
+        // Deny delete sharing so the next save reaches publication and cannot rename.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        crate::native_files::account_private::assert_private(&held);
+        let changed = ViewerPrefs {
+            vsync: false,
+            ..ViewerPrefs::default()
+        };
+        assert!(save_viewer_prefs(&changed, dir.path()).is_err());
+        drop(held);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn viewer_prefs_replaces_public_file_with_private_file_in_shared_directory() {
@@ -369,12 +294,19 @@ mod tests {
         assert_eq!(loaded.resolution_cap, EncodeResolutionCap::Original);
         assert_eq!(loaded.target_fps, TargetFps::Fps60);
         assert!(!loaded.hide_floating_button);
-        assert!(!loaded.immersive_keys, "older prefs files default to Immersive off");
-        assert!(!loaded.constant_fps, "older prefs files default to Constant FPS off");
+        assert!(
+            !loaded.immersive_keys,
+            "older prefs files default to Immersive off"
+        );
+        assert!(
+            !loaded.constant_fps,
+            "older prefs files default to Constant FPS off"
+        );
         assert_eq!(loaded.host_display_mode, HostDisplayMode::KeepHost);
 
         // Older files without `host_display_mode` keep loading with the default.
-        fs::write(&path, br#"{"codec": "h264", "hide_floating_button": true}"#).expect("write legacy");
+        fs::write(&path, br#"{"codec": "h264", "hide_floating_button": true}"#)
+            .expect("write legacy");
         let legacy = ViewerPrefs::load(dir.path());
         assert_eq!(legacy.codec, Codec::H264);
         assert_eq!(legacy.host_display_mode, HostDisplayMode::KeepHost);
@@ -548,7 +480,10 @@ mod tests {
         assert_eq!(rev, 1);
         assert!(!saved.audio_enabled);
         assert_eq!(store.current_with_rev(), (1, saved));
-        assert!(rx.has_changed().expect("subscriber notified on persisted write"));
+        assert!(
+            rx.has_changed()
+                .expect("subscriber notified on persisted write")
+        );
         assert_eq!(*rx.borrow_and_update(), (1, saved));
         assert_eq!(ViewerPrefs::load(&blocker), saved);
     }

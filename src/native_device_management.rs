@@ -11,8 +11,8 @@ use crate::{
     control_protocol::{AuthenticatedControl, ControlOwner},
     data_stream::DataStream,
     device_operation::{
-        DEVICE_ALPN, DEVICE_RESULT_ALPN, DeviceAction, DeviceApproval, DeviceOperation,
-        OperationJournal,
+        ApprovalContext, DEVICE_ALPN, DEVICE_RESULT_ALPN, DeviceAction, DeviceApproval,
+        DeviceOperation, OperationJournal,
     },
     device_protocol::{
         DEPARTURE_ALPN, DepartureDelivery, DeviceReply, DeviceRequest, REMOVAL_ALPN, RemovalNotice,
@@ -98,15 +98,14 @@ impl NativeClient {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         let node = client_runtime.node.lock().await;
-        let auth = client_runtime.services.lock().await.access(&node).await?.auth;
-        let operation =
-            DeviceOperation::propose(node.anchor, &auth, node.status().node_id, action, target)?;
+        let access = client_runtime.services.lock().await.access_shared(&node)?;
+        let operation = DeviceOperation::propose_from_access(node.anchor, &access, action, target)?;
         let mut journal = load(&node)?;
         journal.retain(operation.clone())?;
         save(&node, &journal)?;
         Ok(journal
             .get(operation.id)?
-            .view(node.node_key.verifying_key(), &auth))
+            .view(node.node_key.verifying_key(), &access.auth))
     }
 
     pub async fn device_operations(&self) -> Result<Value, ClientError> {
@@ -119,7 +118,8 @@ impl NativeClient {
     /// Confirm exactly this descriptor with this host's retained credential.
     /// A retry returns and installs the original result, never a new signature.
     pub async fn confirm_device_operation(&self, id: Hash) -> Result<Value, ClientError> {
-        self.confirm_device_operation_inner(id, None).await
+        self.commit_device_operation(id, ApprovalContext::ConfirmGenesis, None)
+            .await
     }
 
     /// Explicit offline fallback. The supplied card is used for this operation
@@ -129,12 +129,21 @@ impl NativeClient {
         id: Hash,
         card: &RecoveryCard,
     ) -> Result<Value, ClientError> {
-        self.confirm_device_operation_inner(id, Some(card)).await
+        self.commit_device_operation(id, ApprovalContext::ConfirmGenesis, Some(card))
+            .await
     }
 
-    async fn confirm_device_operation_inner(
+    /// Daily administrator removal or explicitly confirmed ordinary departure.
+    /// It does not read the genesis credential, even on its custodian.
+    pub async fn execute_device_operation(&self, id: Hash) -> Result<Value, ClientError> {
+        self.commit_device_operation(id, ApprovalContext::Daily, None)
+            .await
+    }
+
+    async fn commit_device_operation(
         &self,
         id: Hash,
+        context: ApprovalContext,
         card: Option<&RecoveryCard>,
     ) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
@@ -143,52 +152,9 @@ impl NativeClient {
         let mut services = client_runtime.services.lock().await;
         let access = services.access(&node).await?;
         let mut journal = load(&node)?;
-        let entry = journal.get(id)?;
-        let approval = if let Some(approval) = entry.confirmation()? {
-            approval.clone()
-        } else {
-            let operation = &entry.operation;
-            let root = if let Some(card) = card {
-                if card.anchor() != node.anchor {
-                    return Err("card belongs to another network".into());
-                }
-                SigningKey::from_bytes(&card.credential().0)
-            } else {
-                node.saved_genesis_credential()?.root
-            };
-            operation.approve(node.anchor, &access.auth, &root)?
-        };
+        let approval = node.device_approval(&journal, id, &access.auth, context, card)?;
         // Save the signature before application. A crash between these writes
         // resumes the same record rather than authoring a second decision.
-        journal.approve(approval.clone(), receipt_history(&node, &approval).await?)?;
-        save(&node, &journal)?;
-        install(&mut node, &mut services, &client_runtime.files, &approval).await?;
-        Ok(journal
-            .get(id)?
-            .view(node.node_key.verifying_key(), &node.store.authorization()))
-    }
-
-    /// Daily administrator removal or explicitly confirmed ordinary departure.
-    /// It does not read the genesis credential, even on its custodian.
-    pub async fn execute_device_operation(&self, id: Hash) -> Result<Value, ClientError> {
-        let client_runtime = self.runtime();
-        client_runtime.require_ready()?;
-        let mut node = client_runtime.node.lock().await;
-        let mut services = client_runtime.services.lock().await;
-        let access = services.access(&node).await?;
-        let mut journal = load(&node)?;
-        let entry = journal.get(id)?;
-        if entry.operation.description.initiator != node.status().node_id
-            || entry.operation.requires_genesis()
-        {
-            return Err("this operation requires its own genesis confirmation".into());
-        }
-        let approval = match &entry.approval {
-            Some(approval) => approval.clone(),
-            None => entry
-                .operation
-                .approve(node.anchor, &access.auth, &node.node_key)?,
-        };
         journal.approve(approval.clone(), receipt_history(&node, &approval).await?)?;
         save(&node, &journal)?;
         install(&mut node, &mut services, &client_runtime.files, &approval).await?;
@@ -214,9 +180,15 @@ impl NativeClient {
             {
                 return Err("only the initiating node can request this confirmation".into());
             }
-            (operation, client_runtime.services.lock().await.snapshot(&node).await?)
+            (
+                operation,
+                client_runtime.services.lock().await.snapshot(&node).await?,
+            )
         };
-        let connection = client_runtime.resources.connect(custodian, DEVICE_ALPN).await?;
+        let connection = client_runtime
+            .resources
+            .connect(custodian, DEVICE_ALPN)
+            .await?;
         let result = tokio::time::timeout(Duration::from_secs(60), async {
             let mut stream = DataStream::open(&connection).await?;
             write_exchange(
@@ -232,7 +204,9 @@ impl NativeClient {
             let history = ServiceBundle::read_verified(&mut stream, anchor).await?;
             let mut node = client_runtime.node.lock().await;
             let mut services = client_runtime.services.lock().await;
-            services.merge(&mut node, &client_runtime.files, history).await?;
+            services
+                .merge(&mut node, &client_runtime.files, history)
+                .await?;
             let mut journal = load(&node)?;
             if let Some(approval) = reply.approval {
                 approval.verify(&operation, node.anchor)?;
@@ -449,7 +423,9 @@ pub(crate) async fn commit_migration_departure(
             entry.is_local_leave(local) && entry.operation.check_current(node.anchor, &auth).is_ok()
         }) {
             Some(entry) => entry.operation.clone(),
-            None => DeviceOperation::propose(node.anchor, &auth, local, DeviceAction::Leave, local)?,
+            None => {
+                DeviceOperation::propose(node.anchor, &auth, local, DeviceAction::Leave, local)?
+            }
         };
         let approval = operation.approve(node.anchor, &auth, signer)?;
         journal.retain(operation)?;
@@ -457,7 +433,8 @@ pub(crate) async fn commit_migration_departure(
     };
     journal.approve(approval.clone(), receipt_history(node, &approval).await?)?;
     save(node, &journal)?;
-    node.ingest_management_record(&approval.record, None).await?;
+    node.ingest_management_record(&approval.record, None)
+        .await?;
     Ok(())
 }
 
@@ -507,7 +484,9 @@ async fn deliver_departure_in_scope(
         let source_gate = if migration {
             let config = node.resource_configuration()?;
             let contacts = crate::member_contacts::MemberContacts::open(
-                node.directory.clone(), node.gate.clone(), config,
+                node.directory.clone(),
+                node.gate.clone(),
+                config,
             )?;
             contacts.merge_departure(&mut address);
             Some(node.gate.clone())
@@ -519,11 +498,17 @@ async fn deliver_departure_in_scope(
     let target = address.id;
     let deadline = resources.contact_deadline();
     let (connection, attempt) = if let Some(gate) = source_gate {
-        let (delivery, attempt) = resources.connect_migration(address, DEPARTURE_ALPN, &gate, true).await?;
-        let control = delivery.control().map_err(|error| attempt.failed(error.to_string()))?;
+        let (delivery, attempt) = resources
+            .connect_migration(address, DEPARTURE_ALPN, &gate, true)
+            .await?;
+        let control = delivery
+            .control()
+            .map_err(|error| attempt.failed(error.to_string()))?;
         (control, attempt)
     } else {
-        resources.connect_control_attempt(address, DEPARTURE_ALPN, ContactClass::Background).await?
+        resources
+            .connect_control_attempt(address, DEPARTURE_ALPN, ContactClass::Background)
+            .await?
     };
     let receipt = tokio::time::timeout_at(deadline.into(), delivery.send(&connection)).await;
     connection.close(0u32.into(), b"departure delivery ended");
@@ -576,7 +561,10 @@ pub(crate) async fn serve_departure(
                 node.refresh_authorization();
                 let mut services = services.lock().await;
                 services.refresh_access(&node, files).await?;
-                if !delivery.approval.effect_current(&node.store.authorization()) {
+                if !delivery
+                    .approval
+                    .effect_current(&node.store.authorization())
+                {
                     return Err("departure decision did not apply".into());
                 }
             }
@@ -609,7 +597,11 @@ pub(crate) async fn serve_removal_notice(
             }
             let decision = node.store.authorization().removal_decision(grant, peer);
             if let Some(decision) = decision {
-                let records = node.store.applied_records().await?.iter()
+                let records = node
+                    .store
+                    .applied_records()
+                    .await?
+                    .iter()
                     .map(|record| (record.header().to_vec(), record.body().map(Vec::from)))
                     .collect();
                 Some(RemovalNotice::new(decision, &records)?)
@@ -620,7 +612,8 @@ pub(crate) async fn serve_removal_notice(
         write_guest(&exchange, &notice).await?;
         connection.revocation_handle().closed().await;
         Ok::<_, ClientError>(())
-    }).await;
+    })
+    .await;
     connection.close(0u32.into(), b"removal notice exchange ended");
     result?
 }
@@ -643,22 +636,31 @@ pub(crate) async fn receive_removal_notice(
         if !admitted || auth.known_removed(holder) {
             return Err("current membership required to request a removal notice".into());
         }
-        (local, auth.authorization_origin_at(local, &auth.tips(), false)
-            .ok_or("local membership grant unavailable")?)
+        (
+            local,
+            auth.authorization_origin_at(local, &auth.tips(), false)
+                .ok_or("local membership grant unavailable")?,
+        )
     };
     let deadline = resources.contact_deadline();
-    let timed_out = || std::io::Error::new(
-        std::io::ErrorKind::TimedOut, "removal notice peer temporarily unreachable",
-    );
+    let timed_out = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "removal notice peer temporarily unreachable",
+        )
+    };
     let contact = tokio::time::timeout_at(
-        deadline.into(), resources.connect_control_attempt(address, REMOVAL_ALPN, class),
-    ).await;
+        deadline.into(),
+        resources.connect_control_attempt(address, REMOVAL_ALPN, class),
+    )
+    .await;
     let (connection, attempt) = match contact {
         Ok(Ok(contact)) => contact,
         Ok(Err(error)) if n0_future::time::Instant::now() < deadline => return Err(error.into()),
         _ => return Err(timed_out().into()),
     };
-    let wire = tokio::time::timeout_at(deadline.into(), RemovalNotice::request(&connection, grant)).await;
+    let wire =
+        tokio::time::timeout_at(deadline.into(), RemovalNotice::request(&connection, grant)).await;
     connection.close(0u32.into(), b"removal notice exchange ended");
     let notice = match wire {
         Ok(Ok(notice)) => notice,
@@ -669,41 +671,54 @@ pub(crate) async fn receive_removal_notice(
         }
     };
     attempt.succeeded();
-    let Some(notice) = notice else { return Ok(false) };
+    let Some(notice) = notice else {
+        return Ok(false);
+    };
     // Once a proof arrives, shutdown and wire expiry cannot interrupt the
     // local transaction between durable commit and gate installation.
-    commits.spawn(async move {
-        let mut node = node.lock().await;
-        if node.store.known_removed(local) {
-            return Ok(true);
-        }
-        if node.admission_stage() != crate::manual_admission::AdmissionStage::Complete {
-            return Ok(false);
-        }
-        let records = {
-            let auth = node.store.authorization();
-            if auth.authorization_origin_at(local, &auth.tips(), false) != Some(grant) {
+    commits
+        .spawn(async move {
+            let mut node = node.lock().await;
+            if node.store.known_removed(local) {
+                return Ok(true);
+            }
+            if node.admission_stage() != crate::manual_admission::AdmissionStage::Complete {
                 return Ok(false);
             }
-            notice.verify(&auth, grant, local, holder)?
-        };
-        node.store.apply_batch(&records).await?;
-        node.refresh_authorization();
-        let mut services = services.lock().await;
-        services.refresh_access(&node, &files).await?;
-        Ok(true)
-    }).await?
+            let records = {
+                let auth = node.store.authorization();
+                if auth.authorization_origin_at(local, &auth.tips(), false) != Some(grant) {
+                    return Ok(false);
+                }
+                notice.verify(&auth, grant, local, holder)?
+            };
+            node.store.apply_batch(&records).await?;
+            node.refresh_authorization();
+            let mut services = services.lock().await;
+            services.refresh_access(&node, &files).await?;
+            Ok(true)
+        })
+        .await?
 }
 
 impl NativeClient {
     /// Retrieve a signed decision concerning this device's current grant.
     /// A contact failure leaves the saved grant unchanged.
-    pub async fn check_membership_removal(&self, address: EndpointAddr) -> Result<bool, ClientError> {
+    pub async fn check_membership_removal(
+        &self,
+        address: EndpointAddr,
+    ) -> Result<bool, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         receive_removal_notice(
-            client_runtime.node.clone(), client_runtime.services.clone(), client_runtime.files.clone(), &client_runtime.resources,
-            address, ContactClass::Foreground, &client_runtime.removal_commits,
-        ).await
+            client_runtime.node.clone(),
+            client_runtime.services.clone(),
+            client_runtime.files.clone(),
+            &client_runtime.resources,
+            address,
+            ContactClass::Foreground,
+            &client_runtime.removal_commits,
+        )
+        .await
     }
 }

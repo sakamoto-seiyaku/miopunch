@@ -14,14 +14,17 @@ use std::{
 };
 
 use futures_util::FutureExt;
-use iroh::endpoint::{Connection, ReadError};
+use iroh::endpoint::Connection;
 use n0_future::time::{Instant, sleep, timeout};
 use p2panda_core::Hash;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::data_stream::{CHUNK_BYTES, DataStream};
+use crate::{
+    data_stream::{CHUNK_BYTES, DataStream},
+    transport_flow::{FlowEnd, classify_connection_error, classify_error},
+};
 
 #[path = "file_transfer/channel.rs"]
 pub mod channel;
@@ -403,6 +406,27 @@ where
     )
 }
 
+/// Reconcile one paused receive (or just its remaining cleared record).
+/// Check the host's current authority and stop state on both sides of the probe.
+/// Skip `clear_partial` only for an already-cleared record. The host forgets
+/// that record durably before dropping its in-memory copy.
+pub async fn reconcile_retained_receive(
+    may_clean: impl Fn() -> bool,
+    released: impl Future<Output = bool>,
+    clear_partial: Option<impl Future<Output = Result<(), FileError>>>,
+    forget_cleared: impl Future<Output = ()>,
+) {
+    if !may_clean() || !released.await || !may_clean() {
+        return;
+    }
+    if let Some(clear) = clear_partial
+        && (clear.await.is_err() || !may_clean())
+    {
+        return;
+    }
+    forget_cleared.await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReceiveMode {
     Offer,
@@ -411,8 +435,17 @@ enum ReceiveMode {
     Direct,
 }
 
-pub struct ReceiveOffer {
-    pub offer: FileOffer,
+/// The host only schedules a separate partial cleanup when the stop was not
+/// already claimed by a waiting approval reservation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileStop {
+    Unchanged,
+    Signalled,
+    DiscardPartial,
+}
+
+pub struct ReceiveOffer<'a> {
+    pub offer: &'a FileOffer,
     mode: ReceiveMode,
     guest_grant: Option<Hash>,
 }
@@ -434,8 +467,7 @@ impl FileRequest {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub fn follow_up_offer(&self) -> Option<&FileOffer> {
+    fn follow_up_offer(&self) -> Option<&FileOffer> {
         match self {
             Self::FollowUp(
                 FileFollowUp::CheckResult { offer } | FileFollowUp::Resume { offer },
@@ -444,44 +476,43 @@ impl FileRequest {
         }
     }
 
-    /// Handle a lookup without entering the receive, approval or storage path.
-    pub async fn transfer_or_answer(
-        self,
+    /// Only an authorized follow-up needs storage facts. A lookup can suspend:
+    /// its result is not authority to disclose a receipt or resume a receive.
+    pub async fn transfer_or_answer<'a, F>(
+        &'a self,
         stream: &mut FileStream,
         tasks: &FileTasks,
         peer: &str,
-        permitted: bool,
         guest_grant: Option<Hash>,
-        cleanup: impl FnOnce(&FileOffer) -> ReceiveCleanup,
-    ) -> Option<ReceiveOffer> {
-        let (offer, mode) = match self {
-            Self::Offer(offer) => (offer, ReceiveMode::Offer),
+        authorize: impl Fn() -> Result<(), FileError>,
+        lookup: impl FnOnce(&'a FileOffer) -> F,
+    ) -> Option<ReceiveOffer<'a>>
+    where
+        F: Future<Output = ReceiveCleanup>,
+    {
+        let facts = match (authorize(), self.follow_up_offer()) {
+            (Ok(()), Some(offer)) if offer.validate().is_ok() => {
+                let cleanup = lookup(offer).await;
+                authorize().map(|()| cleanup)
+            }
+            (access, _) => access.map(|()| ReceiveCleanup::Untracked),
+        };
+        let (offer, mode, access) = match self {
+            Self::Offer(offer) => (offer, ReceiveMode::Offer, facts.map(|_| ())),
             Self::FollowUp(FileFollowUp::Resume { offer }) => {
-                if permitted {
-                    let reason = match cleanup(&offer) {
-                        ReceiveCleanup::Cleared => Some(FileError::RestartRequired),
-                        ReceiveCleanup::Clearing => Some(FileError::Busy),
-                        ReceiveCleanup::Untracked => None,
-                    };
-                    if let Some(reason) = reason {
-                        let _ = stream.write_control(&Reply::Failed { reason }).await;
-                        let _ = stream.finish();
-                        return None;
-                    }
-                }
-                (offer, ReceiveMode::Retained)
+                let access = facts.and_then(|cleanup| match cleanup {
+                    ReceiveCleanup::Cleared => Err(FileError::RestartRequired),
+                    ReceiveCleanup::Clearing => Err(FileError::Busy),
+                    ReceiveCleanup::Untracked => Ok(()),
+                });
+                (offer, ReceiveMode::Retained, access)
             }
             Self::FollowUp(FileFollowUp::CheckResult { offer }) => {
-                let outcome = if permitted {
-                    match cleanup(&offer) {
-                        ReceiveCleanup::Cleared => ReceiveResult::RestartRequired,
-                        ReceiveCleanup::Clearing => ReceiveResult::Pending,
-                        ReceiveCleanup::Untracked => {
-                            tasks.receive_result(&offer, peer, guest_grant)
-                        }
-                    }
-                } else {
-                    ReceiveResult::Unknown
+                let outcome = match facts {
+                    Err(_) => ReceiveResult::Unknown,
+                    Ok(ReceiveCleanup::Cleared) => ReceiveResult::RestartRequired,
+                    Ok(ReceiveCleanup::Clearing) => ReceiveResult::Pending,
+                    Ok(ReceiveCleanup::Untracked) => tasks.receive_result(offer, peer, guest_grant),
                 };
                 let _ = stream.write_control(&outcome).await;
                 let _ = stream.finish();
@@ -489,6 +520,11 @@ impl FileRequest {
             }
             Self::FollowUp(FileFollowUp::CheckSender { .. }) => return None,
         };
+        if let Err(reason) = access {
+            let _ = stream.write_control(&Reply::Failed { reason }).await;
+            let _ = stream.finish();
+            return None;
+        }
         Some(ReceiveOffer {
             offer,
             mode,
@@ -497,24 +533,34 @@ impl FileRequest {
     }
 }
 
-impl ReceiveOffer {
+impl ReceiveOffer<'_> {
     pub fn retained_only(&self) -> bool {
         self.mode == ReceiveMode::Retained
     }
 
-    pub fn reserve<'a>(
+    /// Returns the exclusive storage owner, or the final reply to send without
+    /// opening storage. The reservation joins any required cleanup first.
+    pub async fn begin_preparation<'a, F>(
         &self,
         tasks: &'a FileTasks,
         peer: &str,
         require_approval: bool,
-    ) -> Result<ReceiveReservation<'a>, FileError> {
-        tasks.reserve_receive(
-            &self.offer,
-            peer,
-            require_approval,
-            self.mode,
-            self.guest_grant,
-        )
+        connection: &impl FileTransport,
+        reject: impl FnOnce(FileError) -> F,
+    ) -> Result<ReceiveReservation<'a>, Reply>
+    where
+        F: Future<Output = ()>,
+    {
+        let reservation = tasks
+            .reserve_receive(
+                self.offer,
+                peer,
+                require_approval,
+                self.mode,
+                self.guest_grant,
+            )
+            .map_err(|reason| Reply::Failed { reason })?;
+        reservation.begin_preparation(connection, reject).await
     }
 }
 
@@ -786,19 +832,11 @@ impl<S: FileSink> PartialFile<S> {
 }
 
 pub fn wire(error: std::io::Error) -> FileError {
-    // A receiver can reset its reply after the sender has finished writing.
-    // That reset still carries the per-file stop cause on the read half.
-    if let Some(ReadError::Reset(code)) = error
-        .get_ref()
-        .and_then(|cause| cause.downcast_ref::<ReadError>())
-        && let Some(reason) = stop_error(code.into_inner())
-    {
-        return reason;
-    }
-    if error.kind() == std::io::ErrorKind::InvalidData {
-        FileError::InvalidFile
-    } else {
-        FileError::Interrupted
+    match classify_error(&error) {
+        FlowEnd::PeerStop(code) => stop_error(code).unwrap_or(FileError::Interrupted),
+        FlowEnd::AdmissionDenied => FileError::AccessRevoked,
+        _ if error.kind() == std::io::ErrorKind::InvalidData => FileError::InvalidFile,
+        _ => FileError::Interrupted,
     }
 }
 
@@ -1072,7 +1110,7 @@ where
     if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
         tasks.clear_transport(&offer.id);
         drop(owner);
-        return Err(tasks.stop_reason(&offer.id));
+        return Err(tasks.send_stop_reason(&offer.id, progress.commit_possible));
     }
     let stopped_before_commit = progress.failure_before_commit(cause);
     let interrupted = cause == FileError::Interrupted
@@ -1154,33 +1192,48 @@ where
     ReceiveResult::Unknown
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum ContinueFrom {
+    Resume,
     Partial,
     RestartRequired,
     Settled(Result<FileReceipt, FileError>),
     Unconfirmed,
 }
 
-pub async fn check_saved_before_resume<T, Open>(
+/// A local stop ends this wait; only the receiver can settle the remote outcome.
+fn after_result_check(
     offer: &FileOffer,
-    budget: Duration,
-    mut open: impl FnMut(Instant) -> Open,
-) -> ContinueFrom
-where
-    Open: Future<Output = Result<(SendStream<T>, FileStream), FileError>>,
-{
-    match lookup_result(&mut open, offer, Instant::now() + budget).await {
-        ReceiveResult::Saved { receipt } => match checked_receipt(offer, receipt) {
-            Ok(receipt) => ContinueFrom::Settled(Ok(receipt)),
-            Err(_) => ContinueFrom::Unconfirmed,
-        },
-        ReceiveResult::Resumable => ContinueFrom::Partial,
-        ReceiveResult::RestartRequired => ContinueFrom::RestartRequired,
-        ReceiveResult::Failed { reason } => match SendError::reply(reason) {
-            SendError::Failed(reason) => ContinueFrom::Settled(Err(reason)),
-            SendError::Unconfirmed(_) => ContinueFrom::Unconfirmed,
-        },
-        ReceiveResult::Unknown | ReceiveResult::Pending => ContinueFrom::Unconfirmed,
+    outcome: Result<ReceiveResult, FileError>,
+    commit_possible: bool,
+    check_only: bool,
+) -> ContinueFrom {
+    let stop = match outcome {
+        Ok(ReceiveResult::Saved { receipt }) => {
+            if let Ok(receipt) = checked_receipt(offer, receipt) {
+                return ContinueFrom::Settled(Ok(receipt));
+            }
+            None
+        }
+        Ok(ReceiveResult::Failed { reason }) => {
+            if let SendError::Failed(reason) = SendError::reply(reason) {
+                return ContinueFrom::Settled(Err(reason));
+            }
+            None
+        }
+        Ok(ReceiveResult::Resumable) if check_only => return ContinueFrom::Partial,
+        Ok(ReceiveResult::Resumable) => return ContinueFrom::Resume,
+        Ok(ReceiveResult::RestartRequired) => return ContinueFrom::RestartRequired,
+        Ok(ReceiveResult::Unknown | ReceiveResult::Pending) => None,
+        Err(reason) => Some(reason),
+    };
+    if commit_possible || check_only {
+        return ContinueFrom::Unconfirmed;
+    }
+    match stop {
+        Some(FileError::Interrupted) => ContinueFrom::Partial,
+        Some(reason) => ContinueFrom::Settled(Err(reason)),
+        None => ContinueFrom::Resume,
     }
 }
 
@@ -2113,30 +2166,53 @@ impl ReceiveReservation<'_> {
             .filter(|task| task.state == FileState::Complete)
             .and_then(|task| task.receipt)
     }
-    /// Atomically checks whether local cancellation raced in while releasing an
-    /// unstarted retained-only reservation after an approval interruption.
-    /// Returns `Some(stop_reason)` while keeping `receive_owner = true` if the
-    /// task was locally cancelled (so the caller runs `reject_receive` to exit
-    /// `Cancelling`); otherwise restores the retained state (`Paused`) and
-    /// releases ownership.
-    pub fn try_release_retained_interrupted(&mut self) -> Option<FileError> {
-        let mut entries = self.tasks.0.lock().unwrap();
-        let Some(entry) = entries.iter_mut().find(|e| e.status.id == self.id) else {
-            self.released = true;
-            return None;
+    /// Hand off the exclusive owner only when storage may be opened. An interrupted
+    /// resume releases it under the same lock as stop(); rejection keeps it across
+    /// asynchronous storage cleanup.
+    async fn begin_preparation<F: Future<Output = ()>>(
+        mut self,
+        connection: &impl FileTransport,
+        reject: impl FnOnce(FileError) -> F,
+    ) -> Result<Self, Reply> {
+        let approval = self.approval_result(connection).await;
+        let (cleanup, reply) = {
+            let mut entries = self.tasks.0.lock().unwrap();
+            let entry = entries
+                .iter_mut()
+                .find(|e| e.status.id == self.id)
+                .expect("reserved receive cannot be evicted");
+            if entry.status.state == FileState::Complete
+                && let Some(receipt) = &entry.status.receipt
+            {
+                return Err(Reply::Saved {
+                    receipt: receipt.clone(),
+                });
+            }
+            if entry.cancel.is_cancelled() {
+                let reason = entry.status.error.unwrap_or(FileError::Cancelled);
+                (reason, approval.err().unwrap_or(reason))
+            } else if let Err(reason) = approval {
+                if reason == FileError::Interrupted
+                    && let Some(previous) = self.retained
+                {
+                    if !entry.status.state.terminal() {
+                        entry.status.state = previous;
+                    }
+                    entry.receive_owner = false;
+                    self.released = true;
+                    return Err(Reply::Failed { reason });
+                }
+                (reason, reason)
+            } else {
+                entry.status.state = FileState::Preparing;
+                entry.touched = Instant::now();
+                self.preparation_started = true;
+                drop(entries);
+                return Ok(self);
+            }
         };
-        if entry.cancel.is_cancelled() {
-            return Some(entry.status.error.unwrap_or(FileError::Cancelled));
-        }
-        entry.receive_owner = false;
-        if !self.preparation_started
-            && !entry.status.state.terminal()
-            && let Some(retained) = self.retained
-        {
-            entry.status.state = retained;
-        }
-        self.released = true;
-        None
+        reject(cleanup).await;
+        Err(Reply::Failed { reason: reply })
     }
 
     pub async fn wait_for_approval(&self, connection: &Connection) -> Result<(), FileError> {
@@ -2144,21 +2220,8 @@ impl ReceiveReservation<'_> {
     }
 
     pub async fn await_approval(&self, connection: &impl FileTransport) -> Result<(), FileError> {
-        let Some(approval) = self.approval.as_ref() else {
-            return Ok(());
-        };
-        let result = n0_future::time::timeout(std::time::Duration::from_secs(60), async {
-            let decision = approval.ready.cancelled().fuse();
-            let cancelled = self.cancel.cancelled().fuse();
-            let closed = connection.closed().fuse();
-            futures_util::pin_mut!(decision, cancelled, closed);
-            futures_util::select_biased! {
-                _ = cancelled => Err(self.tasks.stop_reason(&self.id)),
-                _ = closed => Err(connection.peer_error().unwrap_or(FileError::Interrupted)),
-                _ = decision => if *approval.decision.lock().unwrap() == Some(true) { Ok(()) } else { Err(FileError::Rejected) },
-            }
-        }).await.unwrap_or(Err(FileError::Interrupted));
-        if result.is_ok() {
+        let result = self.approval_result(connection).await;
+        if self.approval.is_some() && result.is_ok() {
             self.tasks.update(&self.id, |task| {
                 if task.state != FileState::Complete {
                     task.state = FileState::Preparing;
@@ -2168,6 +2231,22 @@ impl ReceiveReservation<'_> {
         // The platform still owns this reservation and any retained partial.
         // It joins cleanup before an approval error becomes terminal.
         result
+    }
+    async fn approval_result(&self, connection: &impl FileTransport) -> Result<(), FileError> {
+        let Some(approval) = self.approval.as_ref() else {
+            return Ok(());
+        };
+        n0_future::time::timeout(std::time::Duration::from_secs(60), async {
+            let decision = approval.ready.cancelled().fuse();
+            let cancelled = self.cancel.cancelled().fuse();
+            let closed = connection.closed().fuse();
+            futures_util::pin_mut!(decision, cancelled, closed);
+            futures_util::select_biased! {
+                _ = cancelled => Err(self.tasks.stop_reason(&self.id)),
+                _ = closed => Err(connection.peer_error().unwrap_or(FileError::Interrupted)),
+                _ = decision => if *approval.decision.lock().unwrap() == Some(true) { Ok(()) } else { Err(FileError::Rejected) },
+            }
+        }).await.unwrap_or(Err(FileError::Interrupted))
     }
 }
 impl Drop for ReceiveReservation<'_> {
@@ -2243,14 +2322,37 @@ impl FileTasks {
         peer: Option<&str>,
         receive: bool,
     ) -> Result<TaskRemoval<'_>, FileError> {
+        self.reserve_removal(id, receive, |entry| {
+            peer.is_none_or(|peer| entry.status.peer == peer)
+        })
+    }
+
+    pub fn begin_receive_removal(
+        &self,
+        id: &str,
+        original: Option<&TaskIdentity>,
+    ) -> Result<TaskRemoval<'_>, FileError> {
+        self.reserve_removal(id, true, |entry| {
+            original.is_none_or(|task| {
+                entry.offer.as_ref() == Some(&task.offer)
+                    && entry.status.peer == task.peer
+                    && entry.guest_grant == task.guest_grant
+            })
+        })
+    }
+
+    fn reserve_removal(
+        &self,
+        id: &str,
+        receive: bool,
+        matches: impl Fn(&Entry) -> bool,
+    ) -> Result<TaskRemoval<'_>, FileError> {
         let mut entries = self.0.lock().unwrap();
         let direction = if receive { "receive" } else { "send" };
         let entry = entries
             .iter_mut()
             .find(|entry| {
-                entry.status.id == id
-                    && entry.status.direction == direction
-                    && peer.is_none_or(|peer| entry.status.peer == peer)
+                entry.status.id == id && entry.status.direction == direction && matches(entry)
             })
             .ok_or(FileError::UnknownTask)?;
         let eligible = if receive {
@@ -2417,6 +2519,7 @@ impl FileTasks {
                 status.resumed_bytes = checkpoint.resumed;
                 status.can_check_saved = checkpoint.commit_possible;
                 status.error = if checkpoint.commit_possible {
+                    status.state = FileState::ResultUnconfirmed;
                     Some(FileError::ResultUnconfirmed)
                 } else {
                     source_required.then_some(FileError::SourceFailed)
@@ -2498,6 +2601,30 @@ impl FileTasks {
     pub fn begin(&self, status: FileTaskStatus) -> Result<CancellationToken, FileError> {
         let mut entries = self.0.lock().unwrap();
         Self::insert(&mut entries, status, None, None, false)
+    }
+
+    pub async fn check_saved_before_resume<T, Open>(
+        &self,
+        offer: &FileOffer,
+        budget: Duration,
+        commit_possible: bool,
+        check_only: bool,
+        cancel: &CancellationToken,
+        mut open: impl FnMut(Instant) -> Open,
+    ) -> ContinueFrom
+    where
+        Open: Future<Output = Result<(SendStream<T>, FileStream), FileError>>,
+    {
+        self.update(&offer.id, |status| {
+            if status.state == FileState::Preparing {
+                status.state = FileState::CheckingResult;
+            }
+        });
+        let outcome = tokio::select! { biased;
+            _ = cancel.cancelled() => Err(self.stop_reason(&offer.id)),
+            outcome = lookup_result(&mut open, offer, Instant::now() + budget) => Ok(outcome),
+        };
+        after_result_check(offer, outcome, commit_possible, check_only)
     }
 
     pub fn begin_resume(&self, id: &str) -> Result<CancellationToken, FileError> {
@@ -2891,7 +3018,10 @@ impl FileTasks {
                 status.state = match error {
                     FileError::Cancelled => FileState::Cancelled,
                     FileError::NotSent => FileState::NotSent,
-                    FileError::ResultUnconfirmed => FileState::ResultUnconfirmed,
+                    FileError::ResultUnconfirmed => {
+                        status.can_check_saved = entry.retained_send;
+                        FileState::ResultUnconfirmed
+                    }
                     FileError::Paused => FileState::Paused,
                     _ => FileState::Failed,
                 };
@@ -2960,13 +3090,33 @@ impl FileTasks {
             .unwrap_or(FileError::Cancelled)
     }
 
+    /// Stopping the local wait is not evidence that the peer stopped before saving.
+    pub fn send_stop_reason(&self, id: &str, commit_possible: bool) -> FileError {
+        if commit_possible {
+            FileError::ResultUnconfirmed
+        } else {
+            self.stop_reason(id)
+        }
+    }
+
     pub fn stop(&self, id: &str, reason: FileError) -> Result<bool, FileError> {
+        Ok(self.stop_for_host(id, reason)? != FileStop::Unchanged)
+    }
+
+    pub fn stop_for_host(&self, id: &str, reason: FileError) -> Result<FileStop, FileError> {
         let mut entries = self.0.lock().unwrap();
         let entry = entries
             .iter_mut()
             .find(|entry| entry.status.id == id)
             .ok_or(FileError::UnknownTask)?;
         if entry.status.state.active() && !entry.cancel.is_cancelled() {
+            let action = if entry.status.direction == "receive"
+                && !(entry.receive_owner && entry.status.state == FileState::AwaitingApproval)
+            {
+                FileStop::DiscardPartial
+            } else {
+                FileStop::Signalled
+            };
             entry.status.error = Some(reason);
             entry.cancel.cancel();
             if let Some(connection) = &entry.connection {
@@ -2975,9 +3125,9 @@ impl FileTasks {
             // Cancellation is a request. The platform owner publishes the
             // terminal state only after its I/O and partial cleanup finish.
             entry.status.state = FileState::Cancelling;
-            return Ok(true);
+            return Ok(action);
         }
-        Ok(false)
+        Ok(FileStop::Unchanged)
     }
 
     /// Technical host control: interrupt only this task's current transport.
@@ -3024,14 +3174,14 @@ impl FileTasks {
 }
 
 pub fn peer_error(connection: &Connection) -> Option<FileError> {
-    let Some(iroh::endpoint::ConnectionError::ApplicationClosed(reason)) =
-        connection.close_reason()
+    let FlowEnd::ApplicationClosed { code, reason } =
+        classify_connection_error(&connection.close_reason()?)
     else {
         return None;
     };
     // Older dedicated file peers used code 1 and a textual cause.
-    if reason.error_code == 1u32.into() {
-        match reason.reason.as_ref() {
+    if code == 1 {
+        match reason.as_ref() {
             b"file access revoked" | b"browser active network changed" => {
                 return Some(FileError::AccessRevoked);
             }
@@ -3045,7 +3195,7 @@ pub fn peer_error(connection: &Connection) -> Option<FileError> {
             _ => {}
         }
     }
-    stop_error(reason.error_code.into_inner())
+    stop_error(code)
 }
 
 pub fn peer_cancelled(connection: &Connection) -> bool {
@@ -3277,6 +3427,277 @@ mod storage_tests {
     }
 
     #[tokio::test]
+    async fn retained_receive_checks_access_before_contact_and_after_release() {
+        use std::cell::Cell;
+
+        for (initial_access, revoked, stopped) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let access = Cell::new(initial_access);
+            let cancel = CancellationToken::new();
+            let contacted = Cell::new(false);
+            reconcile_retained_receive(
+                || access.get() && !cancel.is_cancelled(),
+                async {
+                    contacted.set(true);
+                    tokio::task::yield_now().await;
+                    if revoked {
+                        access.set(false);
+                    }
+                    if stopped {
+                        cancel.cancel();
+                    }
+                    true
+                },
+                Some(async { panic!("must keep the partial") }),
+                async { panic!("must keep the cleared record") },
+            )
+            .await;
+            assert_eq!(contacted.get(), initial_access);
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_or_timed_out_sender_keeps_partial_and_cleared_record() {
+        let task = TaskIdentity {
+            offer: offer(),
+            peer: "sender".into(),
+            attempts: 1,
+            guest_grant: None,
+        };
+        for offline in [true, false] {
+            let released = sender_released::<(), _>(&task, Duration::from_millis(10), |_| async {
+                if offline {
+                    Err(FileError::NotSent)
+                } else {
+                    std::future::pending().await
+                }
+            });
+            reconcile_retained_receive(
+                || true,
+                released,
+                Some(async { panic!("must keep the partial") }),
+                async { panic!("must keep the cleared record") },
+            )
+            .await;
+        }
+    }
+
+    #[test]
+    fn release_for_another_peer_offer_or_grant_cannot_claim_the_partial() {
+        let original = TaskIdentity {
+            offer: offer(),
+            peer: "sender".into(),
+            attempts: 1,
+            guest_grant: Some(Hash::digest(b"original")),
+        };
+        let tasks = FileTasks::default();
+        let record = TaskRecord::<(), (), ()>::Receive {
+            checkpoint: ReceiveCheckpoint {
+                identity: original.clone(),
+                offset: 0,
+                prefix: original.offer.sha256.clone(),
+                next_entry: 1,
+                current_offset: None,
+            },
+            location: (),
+        };
+        tasks.restore(&record, None, false).unwrap();
+        let mut other_peer = original.clone();
+        other_peer.peer = "other".into();
+        let mut other_offer = original.clone();
+        other_offer.offer.name = "other.txt".into();
+        let mut other_grant = original.clone();
+        other_grant.guest_grant = Some(Hash::digest(b"replacement"));
+        for stale in [other_peer, other_offer, other_grant] {
+            assert!(matches!(
+                tasks.begin_receive_removal(&original.offer.id, Some(&stale)),
+                Err(FileError::UnknownTask)
+            ));
+        }
+        assert!(
+            tasks
+                .begin_receive_removal(&original.offer.id, Some(&original))
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn released_receive_forgets_only_after_durable_cleanup() {
+        use std::cell::RefCell;
+
+        for clear_result in [Some(Err(FileError::SaveFailed)), Some(Ok(())), None] {
+            let steps = RefCell::new(Vec::new());
+            reconcile_retained_receive(
+                || true,
+                async {
+                    steps.borrow_mut().push("released");
+                    true
+                },
+                clear_result.map(|result| {
+                    let steps = &steps;
+                    async move {
+                        steps.borrow_mut().push("clear");
+                        result
+                    }
+                }),
+                async { steps.borrow_mut().push("forget") },
+            )
+            .await;
+            let expected: &[_] = match clear_result {
+                Some(Err(_)) => &["released", "clear"],
+                Some(Ok(())) => &["released", "clear", "forget"],
+                None => &["released", "forget"],
+            };
+            assert_eq!(steps.into_inner(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn follow_up_rechecks_authority_after_storage_before_answering() {
+        use std::cell::Cell;
+        use tokio::io::AsyncReadExt;
+
+        let offer = offer();
+        let guest_grant = Some(Hash::digest(b"original invitation"));
+        let tasks = FileTasks::default();
+        let receipt = FileReceipt {
+            id: offer.id.clone(),
+            size: offer.size,
+            sha256: offer.sha256.clone(),
+            saved_name: offer.name.clone(),
+        };
+        tasks
+            .restore(
+                &TaskRecord::<(), (), ()>::Saved {
+                    identity: TaskIdentity {
+                        offer: offer.clone(),
+                        peer: "guest".into(),
+                        attempts: 1,
+                        guest_grant,
+                    },
+                    receipt: receipt.clone(),
+                    location: (),
+                },
+                None,
+                false,
+            )
+            .unwrap();
+
+        for resume in [false, true] {
+            for denial in [
+                None,
+                Some(FileError::Rejected),
+                Some(FileError::ServiceDisabled),
+            ] {
+                let request = FileRequest::FollowUp(if resume {
+                    FileFollowUp::Resume {
+                        offer: offer.clone(),
+                    }
+                } else {
+                    FileFollowUp::CheckResult {
+                        offer: offer.clone(),
+                    }
+                });
+                let access = Cell::new(Ok(()));
+                let (release, waiting) = tokio::sync::oneshot::channel();
+                let (stream, mut reply, _) = DataStream::local(4096);
+                let mut stream = FileStream::from_data(stream);
+                let mut answer = Box::pin(request.transfer_or_answer(
+                    &mut stream,
+                    &tasks,
+                    "guest",
+                    guest_grant,
+                    || access.get(),
+                    |_| async {
+                        waiting.await.unwrap();
+                        ReceiveCleanup::Untracked
+                    },
+                ));
+                assert!(futures_util::poll!(answer.as_mut()).is_pending());
+                access.set(denial.map_or(Ok(()), Err));
+                release.send(()).unwrap();
+                let transfer = answer.await;
+                if resume && denial.is_none() {
+                    assert!(transfer.unwrap().retained_only());
+                    continue;
+                }
+                assert!(transfer.is_none());
+                let mut bytes = vec![0; reply.read_u32().await.unwrap() as usize];
+                reply.read_exact(&mut bytes).await.unwrap();
+                if resume {
+                    assert!(matches!(
+                        serde_json::from_slice::<Reply>(&bytes).unwrap(),
+                        Reply::Failed { reason } if Some(reason) == denial
+                    ));
+                } else {
+                    let result: ReceiveResult = serde_json::from_slice(&bytes).unwrap();
+                    if denial.is_some() {
+                        assert!(matches!(result, ReceiveResult::Unknown));
+                    } else {
+                        assert!(
+                            matches!(result, ReceiveResult::Saved { receipt: r } if r == receipt)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unresolved_check_retains_a_possible_commit_or_an_explicit_lookup() {
+        let offer = offer();
+        for (commit_possible, check_only) in [(true, false), (false, true), (true, true)] {
+            for outcome in [
+                Err(FileError::Cancelled),
+                Err(FileError::AccessRevoked),
+                Err(FileError::Interrupted),
+                Ok(ReceiveResult::Unknown),
+                Ok(ReceiveResult::Pending),
+            ] {
+                assert_eq!(
+                    after_result_check(&offer, outcome, commit_possible, check_only),
+                    ContinueFrom::Unconfirmed
+                );
+            }
+        }
+        assert_eq!(
+            after_result_check(&offer, Err(FileError::Cancelled), false, false),
+            ContinueFrom::Settled(Err(FileError::Cancelled))
+        );
+        assert_eq!(
+            after_result_check(&offer, Ok(ReceiveResult::Unknown), false, false),
+            ContinueFrom::Resume
+        );
+    }
+
+    #[test]
+    fn only_a_matching_receipt_completes_the_check() {
+        let offer = offer();
+        let receipt = FileReceipt {
+            id: offer.id.clone(),
+            size: offer.size,
+            sha256: offer.sha256.clone(),
+            saved_name: offer.name.clone(),
+        };
+        let check =
+            |receipt| after_result_check(&offer, Ok(ReceiveResult::Saved { receipt }), true, true);
+        assert_eq!(
+            check(receipt.clone()),
+            ContinueFrom::Settled(Ok(receipt.clone()))
+        );
+        assert_eq!(
+            check(FileReceipt {
+                id: "another-task".into(),
+                ..receipt
+            }),
+            ContinueFrom::Unconfirmed
+        );
+    }
+
+    #[tokio::test]
     async fn resume_result_lookup_keeps_unconfirmed_states() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for reason in [
@@ -3284,24 +3705,32 @@ mod storage_tests {
             FileError::ResultUnconfirmed,
             FileError::Rejected,
         ] {
-            let result =
-                check_saved_before_resume(&offer(), Duration::from_secs(1), |_| async move {
-                    let (stream, mut request, mut response) = DataStream::local(4096);
-                    tokio::spawn(async move {
-                        let mut received = Vec::new();
-                        request.read_to_end(&mut received).await.unwrap();
-                        let data = serde_json::to_vec(&ReceiveResult::Failed { reason }).unwrap();
-                        response
-                            .write_all(&(data.len() as u32).to_be_bytes())
-                            .await
-                            .unwrap();
-                        response.write_all(&data).await.unwrap();
-                    });
-                    Ok::<_, FileError>((
-                        SendStream::new((), None, |_| {}),
-                        FileStream::from_data(stream),
-                    ))
-                })
+            let result = FileTasks::default()
+                .check_saved_before_resume(
+                    &offer(),
+                    Duration::from_secs(1),
+                    true,
+                    false,
+                    &CancellationToken::new(),
+                    |_| async move {
+                        let (stream, mut request, mut response) = DataStream::local(4096);
+                        tokio::spawn(async move {
+                            let mut received = Vec::new();
+                            request.read_to_end(&mut received).await.unwrap();
+                            let data =
+                                serde_json::to_vec(&ReceiveResult::Failed { reason }).unwrap();
+                            response
+                                .write_all(&(data.len() as u32).to_be_bytes())
+                                .await
+                                .unwrap();
+                            response.write_all(&data).await.unwrap();
+                        });
+                        Ok::<_, FileError>((
+                            SendStream::new((), None, |_| {}),
+                            FileStream::from_data(stream),
+                        ))
+                    },
+                )
                 .await;
             if reason == FileError::Rejected {
                 assert!(matches!(
@@ -3669,51 +4098,108 @@ mod storage_tests {
         assert!(started.elapsed() < Duration::from_millis(500));
     }
 
-    #[test]
-    fn try_release_retained_interrupted_restores_paused_or_reports_local_cancel() {
-        let tasks = FileTasks::default();
-        let offer = offer();
-        // Seed a retained Paused receive entry.
+    #[tokio::test]
+    async fn interrupted_guest_resume_releases_or_holds_the_owner_for_racing_cancel() {
+        #[derive(Clone)]
+        struct Disconnect {
+            // Inject stop after the wait selects closed, before the release lock.
+            cancel: Option<(Arc<FileTasks>, String)>,
+        }
+        impl FileTransport for Disconnect {
+            fn status(&self) -> serde_json::Value {
+                serde_json::Value::Null
+            }
+            fn abort(&self, _: u32, _: &[u8]) {}
+            async fn closed(&self) {}
+            fn peer_error(&self) -> Option<FileError> {
+                if let Some((tasks, id)) = &self.cancel {
+                    assert_eq!(
+                        tasks.stop_for_host(id, FileError::Cancelled),
+                        Ok(FileStop::Signalled)
+                    );
+                }
+                None
+            }
+        }
+
+        let tasks = Arc::new(FileTasks::default());
+        let request = ReceiveOffer {
+            offer: &FileOffer {
+                size: 2,
+                sha256: hex::encode(Sha256::digest(b"ab")),
+                ..offer()
+            },
+            mode: ReceiveMode::Retained,
+            guest_grant: Some(Hash::digest(b"invitation")),
+        };
+        let id = &request.offer.id;
         let mut first = tasks
-            .reserve_receive(&offer, "peer", false, ReceiveMode::Direct, None)
+            .reserve_receive(
+                request.offer,
+                "guest",
+                false,
+                ReceiveMode::Offer,
+                request.guest_grant,
+            )
             .unwrap();
         first.preparing();
+        tasks.update(id, |task| {
+            task.state = FileState::Paused;
+            task.bytes = 1;
+        });
         drop(first);
-        tasks.update(&offer.id, |t| t.state = FileState::Paused);
 
-        // Case 1: Approval interrupted with no local cancel -> atomically restores Paused.
-        {
-            let mut reservation = tasks
-                .reserve_receive(&offer, "peer", true, ReceiveMode::Retained, None)
-                .unwrap();
-            assert_eq!(reservation.try_release_retained_interrupted(), None);
-        }
-        assert_eq!(
-            tasks.status_for(&offer.id).unwrap().state,
-            FileState::Paused
-        );
-
-        // Case 2: Local cancel raced in before release -> reports Cancelled and
-        // allows caller to clean up and exit Cancelling cleanly.
-        {
-            let mut reservation = tasks
-                .reserve_receive(&offer, "peer", true, ReceiveMode::Retained, None)
-                .unwrap();
-            assert!(tasks.cancel(&offer.id).is_ok());
+        for cancelling in [false, true] {
+            let connection = Disconnect {
+                cancel: cancelling.then(|| (tasks.clone(), id.clone())),
+            };
+            let cleanup = CancellationToken::new();
+            let release = &cleanup;
+            let tasks = tasks.as_ref();
+            let mut attempt = Box::pin(request.begin_preparation(
+                tasks,
+                "guest",
+                true,
+                &connection,
+                |reason| async move {
+                    assert!(cancelling);
+                    assert_eq!(reason, FileError::Cancelled);
+                    release.cancelled().await;
+                    tasks.fail_receive(id, reason);
+                },
+            ));
+            if cancelling {
+                assert!(futures_util::poll!(attempt.as_mut()).is_pending());
+                assert_eq!(tasks.status_for(id).unwrap().state, FileState::Cancelling);
+                assert!(matches!(
+                    tasks.reserve_receive(
+                        request.offer,
+                        "guest",
+                        true,
+                        request.mode,
+                        request.guest_grant
+                    ),
+                    Err(FileError::Busy)
+                ));
+                cleanup.cancel();
+            }
+            assert!(matches!(
+                attempt.await,
+                Err(Reply::Failed {
+                    reason: FileError::Interrupted
+                })
+            ));
+            let status = tasks.status_for(id).unwrap();
             assert_eq!(
-                tasks.status_for(&offer.id).unwrap().state,
-                FileState::Cancelling
+                status.state,
+                if cancelling {
+                    FileState::Cancelled
+                } else {
+                    FileState::Paused
+                }
             );
-            assert_eq!(
-                reservation.try_release_retained_interrupted(),
-                Some(FileError::Cancelled)
-            );
-            tasks.fail_receive(&offer.id, FileError::Cancelled);
+            assert_eq!(status.bytes, 1);
         }
-        assert_eq!(
-            tasks.status_for(&offer.id).unwrap().state,
-            FileState::Cancelled
-        );
     }
 
     #[test]
@@ -3788,14 +4274,15 @@ mod storage_tests {
                 None
             }
         }
-        tokio::time::timeout(
+        let reply = tokio::time::timeout(
             Duration::from_millis(200),
-            reservation.await_approval(&IdleTransport),
+            reservation.begin_preparation(&IdleTransport, |_| async {
+                panic!("a completed receive must not be cleaned up");
+            }),
         )
         .await
-        .expect("completed receive resume must not block for approval")
-        .unwrap();
-        drop(reservation);
+        .expect("completed receive resume must not block for approval");
+        assert!(matches!(reply, Err(Reply::Saved { receipt: saved }) if saved == receipt));
         assert_eq!(
             tasks.status_for(&offer.id).unwrap().state,
             FileState::Complete
@@ -3977,8 +4464,14 @@ mod storage_tests {
         peer_write.write_all(chunk).await.unwrap();
         peer_write.shutdown().await.unwrap();
 
-        let result = run_receive(&mut stream, &mut partial, &tasks, &ClosedMemberTransport, false)
-            .await;
+        let result = run_receive(
+            &mut stream,
+            &mut partial,
+            &tasks,
+            &ClosedMemberTransport,
+            false,
+        )
+        .await;
 
         assert_eq!(result, Err(FileError::Interrupted));
         let status = tasks.status_for(&offer.id).unwrap();

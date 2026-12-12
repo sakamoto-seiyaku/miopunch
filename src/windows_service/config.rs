@@ -2,6 +2,7 @@
 
 use std::{
     ffi::OsStr,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -40,6 +41,164 @@ pub struct ServiceConfig {
     /// Optional SID allowed to perform daily CLI writes from the active console logon.
     #[serde(default)]
     pub operator_sid: Option<String>,
+}
+
+/// Live source of an Operator grant. Admin authentication is independent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EffectiveOperator {
+    Delegated(String),
+    ExplicitlyCleared,
+    ConfigFallback(Option<String>),
+}
+
+impl EffectiveOperator {
+    pub fn sid(&self) -> Option<&str> {
+        match self {
+            Self::Delegated(sid) => Some(sid),
+            Self::ExplicitlyCleared => None,
+            Self::ConfigFallback(sid) => sid.as_deref(),
+        }
+    }
+}
+
+// Persisted records may be edited outside the CLI. Accept the SID syntax
+// understood by the Windows operator setter; never grant a malformed value.
+fn checked_sid(sid: String) -> Result<String, String> {
+    let invalid = || "invalid Windows operator SID".to_owned();
+    let mut fields = sid.split('-');
+    if !fields.next().is_some_and(|p| p.eq_ignore_ascii_case("S")) || fields.next() != Some("1") {
+        return Err(invalid());
+    }
+    let authority = fields.next().ok_or_else(invalid)?;
+    let value = match authority
+        .strip_prefix("0x")
+        .or_else(|| authority.strip_prefix("0X"))
+    {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => authority.parse(),
+    }
+    .map_err(|_| invalid())?;
+    if value >= 1u64 << 48 {
+        return Err(invalid());
+    }
+    let mut count = 0;
+    for field in fields {
+        if !field.bytes().all(|c| c.is_ascii_digit()) || field.parse::<u32>().is_err() {
+            return Err(invalid());
+        }
+        count += 1;
+    }
+    if !(1..=15).contains(&count) {
+        return Err(invalid());
+    }
+    Ok(sid)
+}
+
+/// Read for each Windows request; on error pass no Operator SID to token classification.
+pub fn resolve_effective_operator_sid(data_dir: &Path) -> Result<EffectiveOperator, String> {
+    match crate::local_api::LocalApiServer::load_operator(data_dir).map_err(|e| e.to_string())? {
+        Some(Some(sid)) => Ok(EffectiveOperator::Delegated(checked_sid(sid)?)),
+        Some(None) => Ok(EffectiveOperator::ExplicitlyCleared),
+        None => {
+            let path = data_dir.join("service-config.json");
+            let config = match std::fs::read(&path) {
+                Ok(bytes) => serde_json::from_slice::<ServiceConfig>(&bytes)
+                    .map_err(|e| format!("invalid {}: {e}", path.display()))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(EffectiveOperator::ConfigFallback(None));
+                }
+                Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+            };
+            Ok(EffectiveOperator::ConfigFallback(
+                config.operator_sid.map(checked_sid).transpose()?,
+            ))
+        }
+    }
+}
+
+/// Existing includes partial state: only an open or recovery may use that directory.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum NodeDirectory {
+    Fresh { node_dir: PathBuf },
+    Existing { node_dir: PathBuf },
+}
+
+/// Select the nested identity first, but never let an empty nested directory
+/// hide a flat identity. Probing neither creates directories nor follows links.
+pub(crate) fn resolve_node_directory(data_dir: &Path) -> io::Result<NodeDirectory> {
+    let nested = data_dir.join("node");
+    let flat_state = has_node_markers(data_dir)?;
+    if has_node_markers(&nested)? {
+        Ok(NodeDirectory::Existing { node_dir: nested })
+    } else if flat_state {
+        Ok(NodeDirectory::Existing {
+            node_dir: data_dir.to_owned(),
+        })
+    } else {
+        Ok(NodeDirectory::Fresh { node_dir: nested })
+    }
+}
+
+fn has_node_markers(dir: &Path) -> io::Result<bool> {
+    let inspect_error = |err: io::Error| {
+        io::Error::new(
+            err.kind(),
+            format!("cannot inspect '{}': {err}", dir.display()),
+        )
+    };
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("node state path '{}' is not a directory", dir.display()),
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(inspect_error(err)),
+    }
+
+    // Inspect names, not file contents: even a damaged marker is evidence
+    // of an identity. Service logs, config and the sibling HostLease are not.
+    const MARKERS: &[&str] = &[
+        "node.key",
+        "identity.key",
+        "network.anchor",
+        "anchor",
+        "management.db",
+        "management.sqlite",
+        "management.sqlite-wal",
+        "management.sqlite-shm",
+        "management.sqlite-journal",
+        "genesis.credential",
+        "admission.secret",
+        "admission.material",
+        "client.invitation",
+        "join.invitation",
+        "recovery.binding",
+        "client.recovery-save",
+        "device.operations",
+        "credential.custody",
+        "credential.custody-check",
+        "services.records",
+        "services.guest-invitation",
+        "resources.json",
+        "maintenance.contacts.json",
+        "device-names.json",
+        "migration-target",
+    ];
+    for entry in fs::read_dir(dir).map_err(inspect_error)? {
+        let name = entry.map_err(inspect_error)?.file_name();
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        if MARKERS.contains(&name.as_str())
+            || name.starts_with("migration.")
+            || name.starts_with("replacement.")
+            || name.starts_with("rotation.material.")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl Default for ServiceConfig {
@@ -102,26 +261,6 @@ impl ServiceConfig {
         )
     }
 
-    /// Canonical on-disk directory holding the service's single `NativeClient`
-    /// node identity. Both unattended startup (`ServiceClientCoordinator`) and
-    /// onboarding (`ServiceNodeHost`) resolve through this helper so a newly
-    /// onboarded service node always reopens cleanly across SCM restarts while
-    /// preserving any existing legacy flat identity directly under `data_dir`.
-    pub fn canonical_node_dir(data_dir: &Path) -> PathBuf {
-        let nested = data_dir.join("node");
-        if nested.exists() {
-            return nested;
-        }
-        let has_direct_identity = data_dir.join("node.key").is_file()
-            || data_dir.join("management.db").is_file()
-            || data_dir.join("identity.key").is_file();
-        if has_direct_identity {
-            data_dir.to_path_buf()
-        } else {
-            nested
-        }
-    }
-
     /// Deterministic local Named Pipe path for the Session N User companion.
     pub fn user_pipe_name(&self) -> String {
         format!(
@@ -174,15 +313,10 @@ impl ServiceConfig {
                 )
             },
         )?;
-        let path = self.settings_path();
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(format!("cannot read '{}': {err}", path.display())),
-        };
-        let settings: Self = serde_json::from_slice(&bytes)
-            .map_err(|err| format!("invalid service settings in '{}': {err}", path.display()))?;
-        self.operator_sid = settings.operator_sid;
+        // A corrupt delegation must not prevent startup or Admin token checks.
+        self.operator_sid = resolve_effective_operator_sid(&self.data_dir)
+            .ok()
+            .and_then(|operator| operator.sid().map(str::to_owned));
         Ok(())
     }
 
@@ -1082,8 +1216,8 @@ mod machine_data {
 
         #[test]
         fn trusted_only_inheritable_acl_can_be_normalized() {
-            let descriptor = Descriptor::from_sddl(w!("D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"))
-                .unwrap();
+            let descriptor =
+                Descriptor::from_sddl(w!("D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")).unwrap();
             check_trusted_dacl(descriptor.dacl().unwrap()).unwrap();
         }
 
@@ -1630,7 +1764,10 @@ mod tests {
             custom.user_pipe_name(),
             r"\\.\pipe\MioCube.User.MioCubeE2E_01"
         );
-        assert_eq!(custom.logs_dir(), PathBuf::from(r"C:\Temp\miocube-e2e").join("logs"));
+        assert_eq!(
+            custom.logs_dir(),
+            PathBuf::from(r"C:\Temp\miocube-e2e").join("logs")
+        );
     }
 
     #[test]
@@ -1671,10 +1808,37 @@ mod tests {
     }
 
     #[test]
+    fn resolves_live_operator_without_reviving_a_cleared_or_corrupt_record() {
+        use EffectiveOperator::*;
+        let dir = tempfile::tempdir().unwrap();
+        let resolve = || resolve_effective_operator_sid(dir.path());
+        let mut cfg = ServiceConfig::new(None, Some(dir.path().into())).unwrap();
+        assert_eq!(resolve().unwrap(), ConfigFallback(None));
+        cfg.operator_sid = Some("S-1-5-21-1-2-3-1001".into());
+        std::fs::write(cfg.settings_path(), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!(resolve().unwrap(), ConfigFallback(cfg.operator_sid.clone()));
+        let record = dir.path().join("localapi-operator.json");
+        std::fs::write(&record, br#""S-1-5-21-1-2-3-1002""#).unwrap();
+        assert_eq!(resolve().unwrap(), Delegated("S-1-5-21-1-2-3-1002".into()));
+        std::fs::write(&record, b"null").unwrap();
+        assert_eq!(resolve().unwrap(), ExplicitlyCleared);
+        std::fs::write(&record, br#""not-a-sid""#).unwrap();
+        assert!(resolve().is_err());
+        std::fs::write(&record, b"{").unwrap();
+        assert!(resolve().is_err());
+        std::fs::remove_file(record).unwrap();
+        std::fs::write(cfg.settings_path(), b"{").unwrap();
+        assert!(resolve().is_err());
+    }
+
+    #[test]
     fn validates_production_install_path_against_admin_allowlist() {
         let allowed = vec![
             ("ProgramFiles", PathBuf::from(r"C:\Program Files")),
-            ("ProgramFiles(x86)", PathBuf::from(r"C:\Program Files (x86)")),
+            (
+                "ProgramFiles(x86)",
+                PathBuf::from(r"C:\Program Files (x86)"),
+            ),
             ("SystemRoot", PathBuf::from(r"C:\Windows")),
         ];
 

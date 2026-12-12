@@ -5,13 +5,10 @@ use std::{
 };
 
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
-const MAX_FUSED_SESSIONS: usize = 32;
 const MAX_CONTROL_SESSIONS: usize = 32;
 
 pub(crate) fn retention_limit(configured: Option<usize>) -> usize {
-    configured
-        .unwrap_or(MAX_FUSED_SESSIONS)
-        .min(MAX_FUSED_SESSIONS)
+    configured.unwrap_or(usize::MAX)
 }
 
 pub(crate) fn has_gate_slot<'a>(
@@ -19,16 +16,10 @@ pub(crate) fn has_gate_slot<'a>(
     requested: &[u8],
 ) -> bool {
     use miocube_core::member_service::FUSED_MEMBER_ALPN;
-    let fused = requested == FUSED_MEMBER_ALPN;
-    let limit = if fused {
-        MAX_FUSED_SESSIONS
-    } else {
-        MAX_CONTROL_SESSIONS
-    };
-    existing
-        .filter(|&alpn| (alpn == FUSED_MEMBER_ALPN) == fused)
-        .count()
-        < limit
+    // The endpoint budgets idle fused members after handoff. Its retention
+    // limit is not an admission limit on foreground dials or active streams.
+    requested == FUSED_MEMBER_ALPN
+        || existing.filter(|&alpn| alpn != FUSED_MEMBER_ALPN).count() < MAX_CONTROL_SESSIONS
 }
 
 #[derive(Clone, Copy)]
@@ -155,15 +146,39 @@ mod tests {
     }
 
     #[test]
-    fn thirty_two_retained_members_leave_slots_for_lifecycle_handshakes() {
+    fn configured_budget_limits_idle_retention_and_standby_dials() {
+        let peers = (0..66).collect();
+        for (limit, retention, expected_dials) in
+            [(None, usize::MAX, 66), (Some(64), 64, 64), (Some(0), 0, 0)]
+        {
+            assert_eq!(retention_limit(limit), retention);
+            let mut schedule = Schedule::new(seconds(1), limit, 8);
+            let mut live = 0;
+            loop {
+                let ready = schedule.start_ready(&peers, seconds(0));
+                if ready.is_empty() {
+                    break;
+                }
+                live += ready.len();
+                for peer in ready {
+                    schedule.finished(peer, true, seconds(0));
+                }
+            }
+            assert_eq!(live, expected_dials);
+        }
+    }
+
+    #[test]
+    fn full_standby_does_not_reject_fusion_or_consume_control_slots() {
         use miocube_core::{
             admission_rotation_wire::{ADMISSION_ROTATION_ALPN, ROTATION_DELIVERY_ALPN},
-            connection_coordinator::{ADMISSION_RECEIPT_ALPN, ADMISSION_REQUEST_ALPN, REPLICA_ALPN},
+            connection_coordinator::{
+                ADMISSION_RECEIPT_ALPN, ADMISSION_REQUEST_ALPN, REPLICA_ALPN,
+            },
             member_service::FUSED_MEMBER_ALPN,
         };
-        let mut live = vec![FUSED_MEMBER_ALPN; retention_limit(None)];
-        assert_eq!(live.len(), 32);
-        assert!(!has_gate_slot(live.iter().copied(), FUSED_MEMBER_ALPN));
+        let mut live = vec![FUSED_MEMBER_ALPN; retention_limit(Some(64))];
+        assert!(has_gate_slot(live.iter().copied(), FUSED_MEMBER_ALPN));
         for alpn in [
             ADMISSION_REQUEST_ALPN,
             ADMISSION_RECEIPT_ALPN,
@@ -174,8 +189,11 @@ mod tests {
             assert!(has_gate_slot(live.iter().copied(), alpn));
             live.push(alpn);
         }
-        live.resize(64, REPLICA_ALPN);
+        live.resize(64 + 31, REPLICA_ALPN);
+        assert!(has_gate_slot(live.iter().copied(), REPLICA_ALPN));
+        live.push(REPLICA_ALPN);
         assert!(!has_gate_slot(live.iter().copied(), REPLICA_ALPN));
+        assert!(has_gate_slot(live.iter().copied(), FUSED_MEMBER_ALPN));
     }
 
     #[test]

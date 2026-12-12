@@ -24,9 +24,12 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | PingMember { .. }
         | ListGuests
         | GetRemoteProviderPolicies
-        | QueryRemoteProviderPolicies => ReadOnly,
+        | QueryRemoteProviderPolicies
+        | VirtualNetworkStatus
+        | VirtualNetworkAcl { .. } => ReadOnly,
 
-        PauseNetwork
+        SuspendDesktopAppsForTrayExit
+        | PauseNetwork
         | ResumeNetwork
         | SetLocalServiceEnabled { .. }
         | SetLocalServicePeerRule { .. }
@@ -69,7 +72,14 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | SetDesktopStreamHostMuteEnabled { .. }
         | CreateGuestInvitation { .. }
         | RevokeGuest { .. }
-        | SetRemoteProviderPolicy { .. } => Operator,
+        | SetRemoteProviderPolicy { .. }
+        | SetVirtualNetworkEnabled { .. }
+        | AcceptSubnetRoute { .. }
+        | AdvertiseSubnetRoute { .. }
+        | WithdrawSubnetRoute { .. }
+        // The dispatcher requires Admin if the provider is not this client.
+        | SetVirtualIpRule { .. }
+        | SetSubnetRule { .. } => Operator,
 
         PrepareEncryptedBackup { .. }
         | CreateTeam { .. }
@@ -78,19 +88,25 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | ManageDevice { .. }
         | LegacyExportRecoveryCard { .. }
         | ExportRecoveryCard { .. }
-        | MarkRecoveryExported
+        | MarkRecoveryExported { .. }
         | AcknowledgeRecoverySaved
         | RetryAdmission
         | StartLinkThroughput { .. }
-        | StopLinkThroughput { .. } => Admin,
+        | StopLinkThroughput { .. }
+        | SetVirtualNetworkPool { .. }
+        | ApproveSubnetRoute { .. }
+        | RevokeSubnetRoute { .. } => Admin,
     }
 }
 
 use crate::{
     desktop_input::{Arrangement, Placement},
     desktop_stream::DesktopStreamStatus,
-    manual_admission::{AdmissionRequest, AdmissionStage},
-    native_client::{FileReceiveFolder, FileShareItem, FileShareItemOutcome, FileShareStatus},
+    manual_admission::AdmissionRequest,
+    native_client::{
+        ClientStatus, FileReceiveFolder, FileShareItem, FileShareItemOutcome, FileShareStatus,
+        ManualJoinPhase,
+    },
     native_desktop_input::{DesktopDragStatus, DesktopInputStatus},
     native_link_throughput::{
         LinkThroughputFailure, LinkThroughputResult, LinkThroughputSample, LinkThroughputStopReason,
@@ -662,39 +678,152 @@ pub fn format_admission_request_id(request: &AdmissionRequest) -> String {
     hex::encode(request.request_id)
 }
 
-/// Maps `AdmissionStage` + flags into `ServiceNodeStage`.
-pub fn map_admission_stage(
-    admission: AdmissionStage,
-    manual_rejected: bool,
-    membership_ended: bool,
-    recovery_required: bool,
-    has_attempt: bool,
-) -> ServiceNodeStage {
-    if membership_ended {
+pub(super) fn map_admission_stage(status: &ClientStatus, holds_genesis: bool) -> ServiceNodeStage {
+    if status.membership_ended {
         return ServiceNodeStage::Left;
     }
-    if recovery_required {
+    let phase = status.manual_join_phase();
+    if phase == ManualJoinPhase::Complete && holds_genesis && !status.recovery_saved {
         return ServiceNodeStage::RecoveryRequired;
     }
-    if manual_rejected {
+    if status.manual_rejected {
         return ServiceNodeStage::Rejected;
     }
-    match admission {
-        AdmissionStage::Complete => ServiceNodeStage::Ready,
-        AdmissionStage::Approved | AdmissionStage::PendingMaterials => ServiceNodeStage::Joining,
-        AdmissionStage::AwaitingApproval => {
-            if has_attempt {
-                ServiceNodeStage::WaitingApproval
-            } else {
-                ServiceNodeStage::Contacting
-            }
-        }
+    match phase {
+        ManualJoinPhase::Contacting => ServiceNodeStage::Contacting,
+        ManualJoinPhase::AwaitingApproval => ServiceNodeStage::WaitingApproval,
+        ManualJoinPhase::Joining => ServiceNodeStage::Joining,
+        ManualJoinPhase::Complete => ServiceNodeStage::Ready,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_network_control_requests_require_the_expected_tier() {
+        use LocalApiAccessTier::{Admin, Operator, ReadOnly};
+        use UserControlRequest::*;
+        use miocube_types::{DigestId, VerifyingKeyId, virtual_network::VirtualNetworkSelectorDto};
+
+        let offer_id = DigestId::from_bytes([1; 32]);
+        let peer = VerifyingKeyId::from_bytes([2; 32]);
+        let selector = VirtualNetworkSelectorDto {
+            proto: None,
+            port_start: None,
+            port_end: None,
+        };
+        for (request, tier) in [
+            (VirtualNetworkStatus, ReadOnly),
+            (VirtualNetworkAcl { provider: None }, ReadOnly),
+            (SetVirtualNetworkEnabled { enabled: true }, Operator),
+            (
+                AcceptSubnetRoute {
+                    route_id: "lan".into(),
+                    enabled: true,
+                    via6: true,
+                },
+                Operator,
+            ),
+            (
+                AdvertiseSubnetRoute {
+                    prefix: "192.168.10.0/24".into(),
+                    route_id: None,
+                    backup_for_route_id: Some("branch".into()),
+                    label: None,
+                },
+                Operator,
+            ),
+            (WithdrawSubnetRoute { offer_id }, Operator),
+            // The common dispatcher checks whether explicit providers are local.
+            (
+                SetVirtualIpRule {
+                    provider: Some(peer),
+                    peer,
+                    selector: selector.clone(),
+                    effect: None,
+                },
+                Operator,
+            ),
+            (
+                SetSubnetRule {
+                    provider: Some(peer),
+                    route_id: "lan".into(),
+                    peer,
+                    sub_prefix: None,
+                    selector,
+                    effect: None,
+                },
+                Operator,
+            ),
+            (
+                SetVirtualNetworkPool {
+                    ipv4_cidr: "100.64.0.0/10".into(),
+                    ula_prefix: Some("fd12:3456:789a::/48".into()),
+                },
+                Admin,
+            ),
+            (
+                ApproveSubnetRoute {
+                    offer_id,
+                    approve_as_backup_for: Some("branch".into()),
+                    priority: None,
+                },
+                Admin,
+            ),
+            (RevokeSubnetRoute { offer_id }, Admin),
+        ] {
+            let wire = serde_json::to_value(&request).unwrap();
+            let decoded: UserControlRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), wire);
+            assert_eq!(required_control_tier(&decoded), tier, "{request:?}");
+        }
+    }
+
+    #[test]
+    fn both_pool_protocols_preserve_absent_or_blank_ula() {
+        use serde_json::{Value, json};
+        for prefix in [
+            None,
+            Some(Value::Null),
+            Some(json!("")),
+            Some(json!("fd01::/48")),
+        ] {
+            let mut wire = json!({"op":"set_virtual_network_pool", "ipv4_cidr":"100.64.0.0/10"});
+            if let Some(value) = prefix {
+                wire["ipv6_ula_cidr"] = value;
+            }
+            let expected = wire["ipv6_ula_cidr"].as_str().filter(|s| !s.is_empty());
+            let control: UserControlRequest = serde_json::from_value(wire.clone()).unwrap();
+            let local: LocalApiRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert!(
+                matches!(&control, UserControlRequest::SetVirtualNetworkPool { ula_prefix, .. } if ula_prefix.as_deref() == expected)
+            );
+            assert!(
+                matches!(&local, LocalApiRequest::SetVirtualNetworkPool { ula_prefix, .. } if ula_prefix.as_deref() == expected)
+            );
+        }
+        let bad = json!({"op":"set_virtual_network_pool","ipv4_cidr":"10.0.0.0/8","ula_prefix":"not a prefix"});
+        assert!(serde_json::from_value::<UserControlRequest>(bad.clone()).is_err());
+        assert!(serde_json::from_value::<LocalApiRequest>(bad).is_err());
+    }
+
+    #[test]
+    fn acceptance_response_round_trips_on_both_protocols() {
+        let wire = serde_json::json!({"status":"subnet_route_acceptance", "route": {
+            "route_id":"branch", "site_id":7, "prefix":"192.168.10.0/24", "via6_prefix":"fd01:0:0:4601:0:7::/96",
+            "label":null, "primary_provider":null, "active_provider":null, "offers":[],
+            "local_accepted":true, "accept_mode":"bare_ipv4", "installed":false,
+            "blocked_reason":"physical_precedence_unavailable", "overlapping_local_subnets":[],
+            "bare_ipv4_preflight":{"availability":"blocked","blockers":[{"reason":"physical_precedence_unavailable","conflicts":[]}]},
+            "via6_preflight":{"availability":"available"}
+        }});
+        let control: UserControlResponse = serde_json::from_value(wire.clone()).unwrap();
+        let local: LocalApiResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(control).unwrap(), wire);
+        assert_eq!(serde_json::to_value(local).unwrap(), wire);
+    }
 
     #[test]
     fn address_scope_labels_round_trip() {

@@ -1,11 +1,11 @@
 //! Shared trusted host operations; lifecycle ownership stays with the caller.
 use crate::{
     admission_rotation::RotationProgress,
-    forwarding::{Protocol, ServeRule, ServeWhitelist},
     manual_admission::AdmissionRequest,
     native_client::{
         ClientError, ClientInvitation, ClientStateSnapshot, ClientStatus, NativeClient,
     },
+    native_forwarding::ServeEdit,
 };
 use miocube_types::{DigestId, EndpointAddress, NodeId, VerifyingKeyId};
 use serde::Deserialize;
@@ -481,8 +481,12 @@ const MAX_PASSPHRASE_BYTES: usize = 4096;
 /// Read a passphrase from a local file, stripping only trailing CR/LF.
 pub fn read_password_file(path: &str) -> Result<Zeroizing<String>, ClientError> {
     const FILE_LIMIT: usize = MAX_PASSPHRASE_BYTES + 2;
-    let not_regular =
-        || io::Error::new(io::ErrorKind::InvalidInput, "password file must be a regular file");
+    let not_regular = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "password file must be a regular file",
+        )
+    };
     let too_large = || io::Error::new(io::ErrorKind::InvalidData, "password file is too large");
     let is_regular = |metadata: &fs::Metadata| {
         #[cfg(windows)]
@@ -504,8 +508,8 @@ pub fn read_password_file(path: &str) -> Result<Zeroizing<String>, ClientError> 
     // The path can change between the metadata check and open.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
         use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32);
     }
     #[cfg(windows)]
@@ -554,7 +558,10 @@ pub fn read_recovery_card(
 ) -> Result<crate::recovery_card::RecoveryCard, ClientError> {
     let passphrase = read_password_file(password_path.ok_or("password file required")?)?;
     let text = Zeroizing::new(std::fs::read_to_string(path)?);
-    Ok(crate::recovery_card::RecoveryCard::import(&text, Some(&passphrase))?)
+    Ok(crate::recovery_card::RecoveryCard::import(
+        &text,
+        Some(&passphrase),
+    )?)
 }
 
 async fn load_recovery_card(
@@ -575,50 +582,6 @@ async fn read_optional_recovery_card(
         return Ok(None);
     };
     Ok(Some(load_recovery_card(path, password_path).await?))
-}
-
-async fn enable_forwarding(
-    client: &NativeClient,
-    protocol: Protocol,
-    targets: Vec<std::net::SocketAddr>,
-    allowed_peers: Vec<VerifyingKeyId>,
-) -> Result<Value, ClientError> {
-    use std::collections::{BTreeMap, BTreeSet};
-
-    if targets.is_empty() || targets.len() > 32 {
-        return Err("invalid forwarding targets".into());
-    }
-    let peers = allowed_peers
-        .into_iter()
-        .map(crate::protocol_types::verifying_key)
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    let current = client.serve_whitelist();
-    let serve_protocol = protocol.into();
-    let (active, mut rules): (Vec<_>, Vec<_>) = current
-        .rules()
-        .iter()
-        .cloned()
-        .partition(|rule| rule.protocol == serve_protocol);
-    let mut active: BTreeMap<_, _> = active.into_iter().map(|rule| (rule.target, rule)).collect();
-    for target in targets.into_iter().collect::<BTreeSet<_>>() {
-        let mut rule = active.remove(&target).unwrap_or_else(|| {
-            ServeRule::new(
-                format!("{protocol:?}/{target}"),
-                target.to_string(),
-                target,
-                serve_protocol,
-            )
-        });
-        rule.enabled = true;
-        rule.allowed_peers.clone_from(&peers);
-        rules.push(rule);
-    }
-    client
-        .set_serve_whitelist(ServeWhitelist::try_from(rules)?)
-        .await?;
-    // Install the requested peer and target grants before opening the master
-    // switch, so a preceding disable cannot briefly re-enable old grants.
-    client.set_forwarding_master(protocol, true).await
 }
 
 fn admission_request_json(request: &AdmissionRequest, name: Option<&str>) -> Value {
@@ -897,7 +860,19 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             protocol,
             targets,
             allowed_peers,
-        } => enable_forwarding(client, protocol, targets, allowed_peers).await,
+        } => {
+            let peers = allowed_peers
+                .into_iter()
+                .map(verifying_key)
+                .collect::<Result<_, _>>()?;
+            client
+                .update_serve_config(ServeEdit::EnableTargets {
+                    protocol,
+                    targets,
+                    allowed_peers: Some(peers),
+                })
+                .await
+        }
         Command::ForwardDisable { protocol } => client.disable_forwarding(protocol).await,
         Command::ForwardStart {
             address,

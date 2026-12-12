@@ -28,6 +28,7 @@ use super::{
         AUDIO_SAMPLE_RATE, AdaptiveJitterBuffer, ClockDriftController, PlaybackVolume, PopMode,
         SilenceTracker, VolumeRamp,
     },
+    audio_session::AudioRenderHandoff,
     clamp_audio_volume_percent,
 };
 use crate::windows_service::user_bridge::ProxyAudioReceiver;
@@ -81,7 +82,6 @@ impl ViewerAudioSource {
     }
 }
 
-const AUDIO_EVENT_QUEUE_CAP: usize = 64;
 const OUTPUT_FIFO_MAX_SAMPLES: usize = 4 * AUDIO_FRAME_INTERLEAVED_SAMPLES;
 const WASAPI_WAIT_TIMEOUT: Duration = Duration::from_millis(10);
 const MUTED_IDLE_WAIT: Duration = Duration::from_millis(20);
@@ -125,49 +125,43 @@ impl ViewerAudioControls {
 }
 
 struct AudioEventQueue {
-    events: Mutex<VecDeque<(ViewerAudioEvent, u64)>>,
+    events: Mutex<AudioRenderHandoff>,
     notify: Condvar,
 }
 
 impl AudioEventQueue {
-    fn new() -> Self {
+    fn new(initial_epoch: u64) -> Self {
         Self {
-            events: Mutex::new(VecDeque::with_capacity(AUDIO_EVENT_QUEUE_CAP)),
+            events: Mutex::new(AudioRenderHandoff::new(initial_epoch)),
             notify: Condvar::new(),
         }
     }
 
-    fn push(&self, event: ViewerAudioEvent, arrival_us: u64) {
-        let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= AUDIO_EVENT_QUEUE_CAP {
-            // Never drop control events (`EpochReset` / `StateChanged`): prefer
-            // evicting the oldest `Frame` if the render thread briefly lags.
-            if let Some(idx) = guard
-                .iter()
-                .position(|(ev, _)| matches!(ev, ViewerAudioEvent::Frame { .. }))
-            {
-                guard.remove(idx);
-            } else {
-                guard.pop_front();
-            }
-        }
-        guard.push_back((event, arrival_us));
+    fn push(&self, event: ViewerAudioEvent, arrived_at: Instant) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(event, arrived_at);
         self.notify.notify_one();
     }
 
-    fn drain_into(&self, out: &mut Vec<(ViewerAudioEvent, u64)>) {
-        let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        out.extend(guard.drain(..));
+    fn drain_into(&self, out: &mut Vec<(ViewerAudioEvent, Instant)>) {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain_into(out);
     }
 
-    fn wait_timeout(&self, timeout: Duration) {
+    fn wait_timeout(&self, timeout: Duration, cancel: &CancellationToken) {
         let guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_empty() {
+        if guard.is_empty() && !cancel.is_cancelled() {
             let _ = self.notify.wait_timeout(guard, timeout);
         }
     }
 
     fn wake(&self) {
+        // Pair with the cancellation check under the lock before waiting.
+        let _guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
         self.notify.notify_all();
     }
 }
@@ -237,7 +231,7 @@ pub(super) fn spawn_viewer_audio(
     status.set_audio_state(initial_state, initial_host_muted);
     status.set_audio_playback_error(None);
 
-    let queue = Arc::new(AudioEventQueue::new());
+    let queue = Arc::new(AudioEventQueue::new(initial_epoch));
     let feeder_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let started_at = Instant::now();
 
@@ -292,8 +286,7 @@ pub(super) fn spawn_viewer_audio(
                     }
                 },
             };
-            let arrival_us = started_at.elapsed().as_micros() as u64;
-            feeder_queue.push(event, arrival_us);
+            feeder_queue.push(event, Instant::now());
         }
         feeder_queue.wake();
     });
@@ -455,7 +448,8 @@ fn run_viewer_audio_thread(
         // 1. Drain incoming network audio events (control + frames).
         pending.clear();
         queue.drain_into(&mut pending);
-        for (event, arrival_us) in pending.drain(..) {
+        for (event, arrived_at) in pending.drain(..) {
+            let arrival_us = arrived_at.duration_since(started_at).as_micros() as u64;
             if matches!(event, ViewerAudioEvent::EpochReset { .. }) {
                 if let Some(decoder) = pipeline.decoder.as_mut() {
                     decoder.reset();
@@ -524,25 +518,38 @@ fn run_viewer_audio_thread(
             }
             if last_metrics.elapsed() >= METRICS_REFRESH_INTERVAL {
                 last_metrics = Instant::now();
-                publish_audio_metrics(&mut telemetry, &jitter, &status, last_metrics, non_silent_frames);
+                publish_audio_metrics(
+                    &mut telemetry,
+                    &jitter,
+                    &status,
+                    last_metrics,
+                    non_silent_frames,
+                );
             }
             if !pipeline.is_ready() {
-                queue.wait_timeout(MUTED_IDLE_WAIT);
+                queue.wait_timeout(MUTED_IDLE_WAIT, &cancel);
                 continue;
             }
         }
 
         // 4. When viewer sound is fully muted, idle cleanly on the event queue
         //    (zero WASAPI chatter, zero stale PCM upon unmute).
-        let fully_muted = !enabled && !volume_ramp.is_ramping() && volume_ramp.current_gain() == 0.0;
+        let fully_muted =
+            !enabled && !volume_ramp.is_ramping() && volume_ramp.current_gain() == 0.0;
         if fully_muted {
             output_fifo.clear();
             last_render_progress = Instant::now();
             if last_metrics.elapsed() >= METRICS_REFRESH_INTERVAL {
                 last_metrics = Instant::now();
-                publish_audio_metrics(&mut telemetry, &jitter, &status, last_metrics, non_silent_frames);
+                publish_audio_metrics(
+                    &mut telemetry,
+                    &jitter,
+                    &status,
+                    last_metrics,
+                    non_silent_frames,
+                );
             }
-            queue.wait_timeout(MUTED_IDLE_WAIT);
+            queue.wait_timeout(MUTED_IDLE_WAIT, &cancel);
             continue;
         }
 
@@ -584,7 +591,13 @@ fn run_viewer_audio_thread(
             }
             if last_metrics.elapsed() >= METRICS_REFRESH_INTERVAL {
                 last_metrics = Instant::now();
-                publish_audio_metrics(&mut telemetry, &jitter, &status, last_metrics, non_silent_frames);
+                publish_audio_metrics(
+                    &mut telemetry,
+                    &jitter,
+                    &status,
+                    last_metrics,
+                    non_silent_frames,
+                );
             }
             continue;
         }
@@ -693,7 +706,13 @@ fn run_viewer_audio_thread(
 
         if hit_underrun || last_metrics.elapsed() >= METRICS_REFRESH_INTERVAL {
             last_metrics = Instant::now();
-            publish_audio_metrics(&mut telemetry, &jitter, &status, last_metrics, non_silent_frames);
+            publish_audio_metrics(
+                &mut telemetry,
+                &jitter,
+                &status,
+                last_metrics,
+                non_silent_frames,
+            );
         }
     }
 }

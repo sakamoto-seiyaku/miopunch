@@ -688,6 +688,101 @@ async fn outage_pause_never_auto_resumes_across_reconnect_or_restart_and_manual_
     relay.shutdown().await.unwrap();
 }
 
+#[cfg(feature = "nat-lab-test-hooks")]
+#[tokio::test]
+async fn cancelled_saved_result_check_survives_reopen_without_the_source() {
+    use miopunch_native_probe::file_transfer::TestReply;
+
+    let relay = spawn_relay().await;
+    let proxy = SwitchableRelay::start(relay.http_addr().unwrap(), 0).await;
+    let mut pair = FilePair::start(proxy.url.clone(), 1_200).await;
+    let name = "saved-without-reply.txt";
+    let source = pair.root.path().join(name);
+    std::fs::write(&source, b"saved once").unwrap();
+    pair.provider()
+        .test_drop_file_reply(name.into(), TestReply::HoldSaved);
+    let id = pair
+        .consumer()
+        .send_file(pair.target.clone(), &source)
+        .await
+        .unwrap();
+    wait_for(
+        Duration::from_secs(20),
+        "receiver published before replying",
+        || task_for(pair.provider(), &id).is_some_and(|t| t.state == FileState::Complete),
+        || format!("{:?}", task_for(pair.provider(), &id)),
+    )
+    .await;
+    let receipt = task_for(pair.provider(), &id).unwrap().receipt.unwrap();
+    proxy.cut();
+    assert!(pair.consumer().cancel_file(&id).unwrap());
+    wait_for(
+        Duration::from_secs(5),
+        "sender stopped waiting for first receipt",
+        || task_for(pair.consumer(), &id).is_some_and(|t| t.state == FileState::ResultUnconfirmed),
+        || format!("{:?}", task_for(pair.consumer(), &id)),
+    )
+    .await;
+
+    let record = pair
+        .root
+        .path()
+        .join("consumer/file-tasks-v1")
+        .join(format!("{id}.json"));
+    let checkpoint = std::fs::read(&record).unwrap();
+    pair.consumer().check_file_result(&id).await.unwrap();
+    wait_for(
+        Duration::from_secs(5),
+        "manual check in progress while relay is down",
+        || task_for(pair.consumer(), &id).is_some_and(|t| t.state == FileState::CheckingResult),
+        || format!("{:?}", task_for(pair.consumer(), &id)),
+    )
+    .await;
+    assert!(pair.consumer().cancel_file(&id).unwrap());
+    wait_for(
+        Duration::from_secs(5),
+        "only the manual check stopped",
+        || task_for(pair.consumer(), &id).is_some_and(|t| t.state == FileState::ResultUnconfirmed),
+        || format!("{:?}", task_for(pair.consumer(), &id)),
+    )
+    .await;
+    let stopped = task_for(pair.consumer(), &id).unwrap();
+    assert_eq!(stopped.error, Some(FileError::ResultUnconfirmed));
+    assert!(stopped.can_check_saved && stopped.receipt.is_none());
+    assert_eq!(std::fs::read(&record).unwrap(), checkpoint);
+
+    pair.restart_consumer().await;
+    std::fs::remove_file(source).unwrap();
+    proxy.restore();
+    pair.consumer()
+        .sync_services(pair.target.clone())
+        .await
+        .unwrap();
+    let restored = task_for(pair.consumer(), &id).unwrap();
+    assert_eq!(restored.state, FileState::ResultUnconfirmed);
+    assert!(restored.can_check_saved && restored.receipt.is_none());
+    assert_eq!(restored.bytes, stopped.bytes);
+    assert_eq!(restored.resumed_bytes, stopped.resumed_bytes);
+    pair.consumer().check_file_result(&id).await.unwrap();
+    wait_for(
+        Duration::from_secs(20),
+        "manual check recovered original receipt",
+        || task_for(pair.consumer(), &id).is_some_and(|t| t.state == FileState::Complete),
+        || format!("{:?}", task_for(pair.consumer(), &id)),
+    )
+    .await;
+    assert_eq!(
+        task_for(pair.consumer(), &id).unwrap().receipt,
+        Some(receipt)
+    );
+    assert!(!record.try_exists().unwrap());
+    assert_eq!(std::fs::read_dir(&pair.inbox).unwrap().count(), 1);
+
+    pair.close().await;
+    proxy.shutdown();
+    relay.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn clear_partial_and_abandon_persist_across_restart_and_signal_restart_required() {
     let relay = spawn_relay().await;
@@ -833,13 +928,47 @@ async fn clear_partial_and_abandon_persist_across_restart_and_signal_restart_req
         .expect("paused receive staging path");
     assert!(Path::new(&staging2).exists());
 
-    // Sender abandons immediately while offline.
+    // A check-only action on a partial checkpoint must not cancel the original send.
+    pair.consumer()
+        .check_file_result(&abandon_id)
+        .await
+        .unwrap();
+    wait_for(
+        Duration::from_secs(5),
+        "checking the offline partial",
+        || {
+            task_for(pair.consumer(), &abandon_id)
+                .is_some_and(|t| t.state == FileState::CheckingResult)
+        },
+        || format!("{:?}", task_for(pair.consumer(), &abandon_id)),
+    )
+    .await;
+    assert!(pair.consumer().cancel_file(&abandon_id).unwrap());
+    wait_for(
+        Duration::from_secs(5),
+        "check cancelled but task still retained",
+        || {
+            task_for(pair.consumer(), &abandon_id).is_some_and(|t| {
+                t.state == FileState::ResultUnconfirmed && t.can_check_saved && t.receipt.is_none()
+            })
+        },
+        || format!("{:?}", task_for(pair.consumer(), &abandon_id)),
+    )
+    .await;
+
+    // Only explicit abandonment releases the retained task while offline.
     pair.consumer().abandon_file(&abandon_id).unwrap();
     assert!(task_for(pair.consumer(), &abandon_id).is_none());
 
     // Restart sender -> still gone.
     pair.restart_consumer().await;
     assert!(task_for(pair.consumer(), &abandon_id).is_none());
+    assert_eq!(
+        task_for(pair.provider(), &abandon_id).unwrap().state,
+        FileState::Paused,
+        "offline abandonment is not a release confirmation"
+    );
+    assert!(staging2.exists());
 
     // Restore network and trigger receiver reconciliation (reopen provider or sync).
     proxy.set_rate(0);

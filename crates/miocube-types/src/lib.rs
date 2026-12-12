@@ -15,3 +15,5 @@ pub mod device;
 pub mod files;
 pub mod host_ipc;
 pub mod links;
+pub mod profile_key;
+pub mod virtual_network;

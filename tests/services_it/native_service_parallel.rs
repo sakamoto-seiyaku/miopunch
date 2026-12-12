@@ -50,7 +50,7 @@ async fn udp_first_reply_keeps_the_started_tcp_round() {
     .await
     .unwrap();
     let address = provider.address();
-    let tcp_gate = delayed_relay::RelayGate::new(provider.tcp_listen_addrs()[0]).await;
+    let tcp_gate = relay_gate::RelayGate::new(provider.tcp_listen_addrs()[0]).await;
     tcp_gate.hold_new();
     let tcp_candidate = iroh::TransportAddr::Custom(TcpTransport::address(tcp_gate.address));
     let direct = *address.ip_addrs().find(|addr| addr.is_ipv4()).unwrap();

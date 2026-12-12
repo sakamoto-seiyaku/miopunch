@@ -17,7 +17,8 @@ use crate::{
     ui_icons::UiIcon,
     ui_kit::{
         ButtonVariant, Tone, UiPalette, action_button, badge, card, copy_local_only_secret,
-        grouped_node_id, inline_note, short_node_id, surface_box, tab_button,
+        grouped_node_id, inline_note, link_button, segmented_bar, short_node_id, surface_box,
+        tab_button,
     },
 };
 
@@ -36,8 +37,7 @@ enum JoinMode {
     Guest,
 }
 
-const GUEST_ACCESS_GUIDANCE: &str =
-    "此工作台无法打开访客服务。请在支持访客访问的客户端中打开链接，或通过独立节点的 LocalAPI 兑换。";
+const GUEST_ACCESS_GUIDANCE: &str = "此工作台无法打开访客服务。请在支持访客访问的客户端中打开链接，或通过独立节点的 LocalAPI 兑换。";
 
 fn join_link_mode(link: &str) -> JoinMode {
     if is_guest_link(link) {
@@ -112,11 +112,10 @@ pub(super) fn onboarding_view(
                     .child(
                         card(p)
                             .w_full()
-                            .max_w(px(540.0))
-                            .rounded(px(16.0))
-                            .px(px(28.0))
-                            .py(px(26.0))
-                            .gap(px(14.0))
+                            .max_w(px(520.0))
+                            .rounded(px(14.0))
+                            .p(px(28.0))
+                            .gap(px(16.0))
                             .child(dynamic(move || {
                                 let (stage, reconnecting, member) = stage.get();
                                 let send = dispatch.clone();
@@ -124,7 +123,9 @@ pub(super) fn onboarding_view(
                                     return reconnect_card(send, p);
                                 }
                                 match stage {
-                                    Stage::New => welcome(state, alias, ui.delivered_join_link, send, qr, p),
+                                    Stage::New => {
+                                        welcome(state, alias, ui.delivered_join_link, send, qr, p)
+                                    }
                                     Stage::Recovery => recovery_required(state, send, p),
                                     Stage::Pairing => pairing(state, send, qr, p),
                                     Stage::Contacting | Stage::AwaitingApproval | Stage::Saving => {
@@ -171,18 +172,17 @@ fn welcome(
     let initial_link = delivered_link.get_untracked();
     let join = signal(initial_link.is_some());
     let mode = signal(
-        initial_link.as_deref().map_or(JoinMode::Invitation, join_link_mode),
+        initial_link
+            .as_deref()
+            .map_or(JoinMode::Invitation, join_link_mode),
     );
     let invite = signal(initial_link.unwrap_or_default());
     let disclose = signal(false);
     let tabs = move || {
-        button_row()
-            .p(px(2.0))
-            .rounded(px(7.0))
-            .bg(p.bg_subtle)
+        segmented_bar(p)
             .self_start()
             .child(tab_button(
-                "创建新网",
+                "创建新私有网",
                 !join.get(),
                 None,
                 move || join.set(false),
@@ -225,14 +225,17 @@ fn welcome(
                     }, p).self_start())
             }
         }))
-        .child(dynamic(move || action_button(
-            if disclose.get() { "收起默认权限说明" } else { "查看默认权限" },
-            ButtonVariant::Ghost, true, move || disclose.set(!disclose.get_untracked()), p,
-        ).self_start()))
+        .child(view()
+            .border_t_1().border_color(p.border).pt(px(12.0))
+            .flex_row().flex_wrap().items_center().justify_between().gap(px(8.0))
+            .child(dynamic(move || link_button(
+                if disclose.get() { "收起默认权限说明" } else { "查看默认权限" },
+                p.accent, p, move || disclose.set(!disclose.get_untracked()),
+            )))
+            .child(offline_verification(state, send, p)))
         .child(when(move || disclose.get(), move || inline_note(
             "加入私有网不会自动开启文件接收、剪贴板、键鼠或桌面共享。只有设备主人主动开启并授权后，其他设备才能使用。", Tone::Neutral, p,
         )))
-        .child(offline_verification(state, send, p))
         .into_element()
 }
 
@@ -629,7 +632,11 @@ fn exceptional(ui: Ui, stage: Stage, send: Dispatch, p: UiPalette) -> AnyElement
                     )
                     .self_start(),
                 )
-                .child(paused.get().then(|| crate::settings_v3::netcheck_panel(ui, ui.netcheck_expanded)))
+                .child(
+                    paused
+                        .get()
+                        .then(|| crate::settings_v3::netcheck_panel(ui, ui.netcheck_expanded)),
+                )
             })
         }
         Stage::Rejected => gallery_header(UiIcon::Warning, "加入申请未获批准", None, p)
@@ -861,7 +868,10 @@ pub(super) fn invitation_code(
             )
         }))
         .child(dynamic(move || {
-            copied.get().and_then(Result::err).map(|error| inline_note(error, Tone::Red, p))
+            copied
+                .get()
+                .and_then(Result::err)
+                .map(|error| inline_note(error, Tone::Red, p))
         }))
 }
 

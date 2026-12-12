@@ -1,3 +1,7 @@
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod android_bridge;
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod android_stream_viewer;
 mod clipboard;
 mod cross_v3;
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
@@ -13,7 +17,7 @@ pub use diagnostics::sanitize_diagnostic_text;
 mod file_picker;
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 pub mod launch;
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
+#[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
 mod links;
 mod network_v3;
 mod node;
@@ -21,11 +25,10 @@ mod onboarding_v3;
 mod recovery_v3;
 mod settings_v3;
 pub use node::{RuntimeMode, WorkerOptions, configure_worker_options};
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
+#[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
 mod shares;
 mod ui_icons;
 mod ui_kit;
-#[cfg(any(windows, test))]
 mod ui_preferences;
 #[cfg(test)]
 mod ui_refresh_tests;
@@ -37,7 +40,9 @@ pub(crate) use miocube_share_ipc as windows_share_ipc;
 use devices_v3::{DeviceDetailTab, DevicesHomeState, InboundFileOffer};
 use network_v3::NetworkTab;
 use node::{Action, Snapshot, Stage, Worker, worker};
-use nsh_base::{button, theme};
+use nsh_base::button;
+#[cfg(any(test, all(windows, feature = "host-runtime")))]
+use nsh_base::theme;
 use nsh_core::{
     Color,
     element::{self, AnyElement, ImageSrc, dynamic, next_url_scheme_open, when},
@@ -52,6 +57,7 @@ use ui_kit::{ButtonVariant, UiPalette, action_button, inline_note, modal_backdro
 pub const APP_ID: &str = "org.miocube.onboarding";
 const DEFAULT_CLOSE_TO_TRAY: bool = true;
 
+#[cfg(any(test, all(windows, feature = "host-runtime")))]
 fn control(label: impl IntoReactive<SharedString>, action: impl Fn() + 'static) -> AnyElement {
     button()
         .px_4()
@@ -119,7 +125,7 @@ pub(crate) struct Ui {
     overlay: Signal<Option<Overlay>>,
     close_to_tray: Signal<bool>,
     netcheck_expanded: Signal<bool>,
-    #[cfg(windows)]
+    developer_debug: Signal<bool>,
     preferences: Signal<Option<ui_preferences::UiPreferencesStore>>,
     #[cfg(windows)]
     external_share: Signal<Option<PendingExternalShare>>,
@@ -129,7 +135,7 @@ pub(crate) struct Ui {
     desktop_input: desktop_input::Panel,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     desktop_stream: desktop_stream::Panel,
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     links: links::Panel,
 }
 
@@ -148,12 +154,35 @@ enum Route {
     Network,
     Settings,
     Diagnostics,
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     Files(Option<String>),
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     Stream,
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     Links,
+}
+
+const NAVIGATION: [(&str, UiIcon, Route); 4] = [
+    ("设备", UiIcon::Devices, Route::Devices),
+    ("跨屏", UiIcon::CrossScreen, Route::Cross),
+    ("网络", UiIcon::Network, Route::Network),
+    ("设置", UiIcon::Settings, Route::Settings),
+];
+
+impl Route {
+    fn root(&self) -> Self {
+        match self {
+            Self::Device(_) => Self::Devices,
+            #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+            Self::Files(_) => Self::Devices,
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            Self::Stream => Self::Devices,
+            Self::Diagnostics => Self::Settings,
+            #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+            Self::Links => Self::Settings,
+            root => root.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -161,6 +190,26 @@ enum Overlay {
     AddOrShare,
     Invite,
     AlreadyJoined,
+}
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BackAction {
+    CloseOverlay,
+    Navigate(Route),
+    NetworkHome,
+}
+
+#[cfg(any(target_os = "android", test))]
+fn back_action(overlay: bool, route: &Route, network_tab: NetworkTab) -> Option<BackAction> {
+    if overlay {
+        return Some(BackAction::CloseOverlay);
+    }
+    match route {
+        route if *route != route.root() => Some(BackAction::Navigate(route.root())),
+        Route::Network if network_tab != NetworkTab::Members => Some(BackAction::NetworkHome),
+        _ => None,
+    }
 }
 
 fn confirms_entry(stage: &Stage) -> bool {
@@ -202,7 +251,7 @@ impl Ui {
             overlay: signal(None),
             close_to_tray: signal(DEFAULT_CLOSE_TO_TRAY),
             netcheck_expanded: signal(false),
-            #[cfg(windows)]
+            developer_debug: signal(false),
             preferences: signal(None),
             #[cfg(windows)]
             external_share: signal(None),
@@ -212,7 +261,7 @@ impl Ui {
             desktop_input: desktop_input::Panel::new(),
             #[cfg(any(windows, test, not(feature = "host-runtime")))]
             desktop_stream: desktop_stream::Panel::new(),
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
             links: links::Panel::new(),
         }
     }
@@ -301,7 +350,7 @@ impl Ui {
         });
     }
 
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     fn open_files(self, peer: Option<String>) {
         self.navigate(Route::Files(peer));
     }
@@ -316,6 +365,23 @@ impl Ui {
         Rc::new(move |action| self.send(action))
     }
 
+    #[cfg(all(target_os = "android", feature = "host-runtime"))]
+    fn device_actions(self) -> devices_v3::DeviceActions {
+        devices_v3::DeviceActions {
+            dispatch: self.dispatch(),
+            view_desktop: Some(Rc::new(move |id| {
+                let label = self
+                    .state
+                    .with_untracked(|state| peer_label(&state.devices, &id));
+                device_services_v3::android_watch_desktop(id, label, self.message);
+            })),
+            send_files: Some(Rc::new(move |id| {
+                device_services_v3::android_send_file(id, self.message);
+            })),
+        }
+    }
+
+    #[cfg(not(all(target_os = "android", feature = "host-runtime")))]
     fn device_actions(self) -> devices_v3::DeviceActions {
         devices_v3::DeviceActions {
             dispatch: self.dispatch(),
@@ -333,7 +399,8 @@ impl Ui {
     fn load_link(self, link: &str) {
         let link = normalize_link(link);
         if !valid_link(&link) {
-            self.message.set("请提供完整邀请链接、访客链接或配对码。".into());
+            self.message
+                .set("请提供完整邀请链接、访客链接或配对码。".into());
             return;
         }
         self.pending_deep_link.set(Some(link));
@@ -356,7 +423,8 @@ impl Ui {
             self.delivered_join_link.set(Some(link));
         } else if ready && !self.confirm_entry.get_untracked() {
             if is_guest_link(&link) {
-                self.message.set("本机已在私有网中。请在支持访客访问的客户端中打开访客链接。".into());
+                self.message
+                    .set("本机已在私有网中。请在支持访客访问的客户端中打开访客链接。".into());
             } else if join_link {
                 self.pairing_draft.set(String::new());
                 self.overlay.set(Some(Overlay::AlreadyJoined));
@@ -384,10 +452,20 @@ impl Ui {
         });
     }
 
+    fn shows_onboarding(self) -> bool {
+        #[cfg(target_os = "android")]
+        if self.state.with(|state| {
+            state.android_has_identity
+                && (matches!(state.stage, Stage::Down | Stage::Starting)
+                    || matches!(&state.android_host_state, node::AndroidHostState::Stopping))
+        }) {
+            return false;
+        }
+        self.confirm_entry.get() || self.state.with(onboarding_v3::needs_onboarding)
+    }
+
     fn screen_region(self) -> AnyElement {
-        let gallery = computed(move || {
-            self.confirm_entry.get() || self.state.with(onboarding_v3::needs_onboarding)
-        });
+        let gallery = computed(move || self.shows_onboarding());
         when(gallery, move || {
             onboarding_v3::onboarding_view(
                 self,
@@ -408,93 +486,204 @@ impl Ui {
         .into_element()
     }
 
-    fn workbench(self) -> AnyElement {
-        let p = UiPalette::light();
-        let routes = [
-            ("设备", UiIcon::Devices, Route::Devices),
-            ("跨屏", UiIcon::CrossScreen, Route::Cross),
-            ("网络", UiIcon::Network, Route::Network),
-            ("设置", UiIcon::Settings, Route::Settings),
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
-            ("文件传输", UiIcon::Folder, Route::Files(None)),
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
-            ("桌面串流", UiIcon::Monitor, Route::Stream),
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
-            ("链路信息", UiIcon::Link, Route::Links),
-        ];
-        let rail = routes.into_iter().enumerate().fold(
-            view().flex_col().gap(px(4.0)).p(px(5.0)),
-            |rail, (index, (label, icon, route))| {
+    fn render_rail(self, p: UiPalette) -> View {
+        let requests = computed(move || self.state.with(|s| s.requests.len()));
+        let rail = NAVIGATION.into_iter().fold(
+            view().flex_col().gap(px(4.0)),
+            |rail, (label, icon, route)| {
+                let network = route == Route::Network;
                 let target = route.clone();
-                let selected = move || {
-                    self.route.with(|active| match (active, &target) {
-                        (Route::Device(_), Route::Devices)
-                        | (Route::Diagnostics, Route::Settings) => true,
-                        #[cfg(any(windows, test, not(feature = "host-runtime")))]
-                        (Route::Files(_), Route::Files(_)) => true,
-                        _ => active == &target,
-                    })
-                };
-                rail.child((index == 4).then(|| view().h(px(1.0)).my_1().bg(p.border)))
-                    .child(
-                        button()
-                            .accessibility_label(Some(SharedString::from(label)))
-                            .selected(selected.clone())
-                            .on_press(move || self.navigate(route.clone()))
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .w_full()
-                            .h(px(48.0))
-                            .gap(px(3.0))
-                            .rounded(px(9.0))
-                            .bg({
-                                let selected = selected.clone();
-                                move || {
-                                    if selected() {
+                let selected = computed(move || self.route.with(Route::root) == target);
+                rail.child(
+                    button()
+                        .accessibility_label(Some(SharedString::from(label)))
+                        .selected(selected)
+                        .on_press(move || self.navigate(route.clone()))
+                        .relative()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .w_full()
+                        .h(px(54.0))
+                        .flex_shrink_0()
+                        .gap(px(4.0))
+                        .rounded(px(9.0))
+                        .bg(Color::TRANSPARENT)
+                        .text_color(p.text_2)
+                        .style_when(selected, |style| {
+                            style
+                                .bg(p.bg_card)
+                                .text_color(p.accent)
+                                .border_1()
+                                .border_color(p.border)
+                                .shadow([ui_kit::raised_pill(3.0)])
+                        })
+                        .hover(|style| {
+                            style
+                                .bg(move || {
+                                    if selected.get() {
                                         p.bg_card
                                     } else {
-                                        Color::TRANSPARENT
+                                        p.bg_hover
                                     }
-                                }
-                            })
-                            .text_color(move || if selected() { p.accent } else { p.text_2 })
-                            .hover(move |style| style.bg(p.bg_hover).text_color(p.text_1))
-                            .focus_visible(move |style| {
-                                style.outline(px(2.0)).outline_color(p.accent)
-                            })
-                            .child(icon_view(icon, 19.0, p.text_2).stroke_current())
-                            .child(text(label).text_size(px(11.0))),
-                    )
+                                })
+                                .text_color(
+                                    move || if selected.get() { p.accent } else { p.text_1 },
+                                )
+                        })
+                        .focus_visible(move |style| style.outline(px(2.0)).outline_color(p.accent))
+                        .child(icon_view(icon, 20.0, p.text_2).stroke_current())
+                        .child(text(label).text_size(px(11.0)))
+                        .child(network.then(|| {
+                            when(
+                                move || requests.get() > 0,
+                                move || {
+                                    view()
+                                        .absolute()
+                                        .top(px(4.0))
+                                        .right(px(7.0))
+                                        .min_w(px(16.0))
+                                        .h(px(16.0))
+                                        .px(px(4.0))
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_full()
+                                        .bg(p.red)
+                                        .child(
+                                            text(move || requests.get().to_string())
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(p.on_red),
+                                        )
+                                },
+                            )
+                        })),
+                )
             },
         );
-        let body = view()
-            .flex_row()
-            .flex_1()
+        let status = computed(move || {
+            self.state.with(|s| {
+                if s.network_paused {
+                    ("暂停", p.amber)
+                } else if devices_v3::host_ready(s) {
+                    ("在线", p.green)
+                } else {
+                    ("离线", p.red)
+                }
+            })
+        });
+        view()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(ui_kit::RAIL_WIDTH))
             .min_h(px(0.0))
-            .child(
-                scroll()
-                    .flex_shrink_0()
-                    .w(px(ui_kit::RAIL_WIDTH))
-                    .bg(p.bg_rail)
-                    .border_r_1()
-                    .border_r_color(p.border)
-                    .child(rail),
-            )
+            .bg(p.bg_rail)
+            .border_r_1()
+            .border_color(p.border)
+            .py(px(12.0))
+            .px(px(6.0))
+            .gap(px(4.0))
+            .child(scroll().min_h(px(0.0)).flex_1().child(rail))
             .child(
                 view()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .bg(p.bg_canvas)
-                    .child(diagnostics::strip(self))
-                    .child(dynamic(move || self.route_page(self.route.get(), p))),
-            );
+                    .self_center()
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(12.0))
+                    .bg(p.bg_card)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        view()
+                            .size(px(7.0))
+                            .rounded_full()
+                            .bg(move || status.get().1),
+                    )
+                    .child(
+                        text(move || status.get().0)
+                            .text_size(px(10.5))
+                            .text_color(p.text_2),
+                    ),
+            )
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn compact_navigation(self, p: UiPalette) -> View {
+        NAVIGATION.into_iter().fold(
+            view()
+                .flex_row()
+                .flex_shrink_0()
+                .bg(p.bg_rail)
+                .border_t_1()
+                .border_color(p.border),
+            |bar, (label, icon, route)| {
+                let target = route.clone();
+                let selected = computed(move || self.route.with(Route::root) == target);
+                bar.child(
+                    button()
+                        .accessibility_label(Some(SharedString::from(label)))
+                        .selected(selected)
+                        .on_press(move || self.navigate(route.clone()))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(ui_kit::touch_height(true, 0.0)))
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .text_color(move || if selected.get() { p.accent } else { p.text_2 })
+                        .style_when(selected, |style| style.bg(p.accent_soft))
+                        .child(icon_view(icon, 19.0, p.text_2).stroke_current())
+                        .child(text(label).text_size(px(11.0))),
+                )
+            },
+        )
+    }
+
+    fn workbench(self) -> AnyElement {
+        let p = UiPalette::light();
+        #[cfg(target_os = "android")]
+        let compact =
+            computed(move || ui_kit::compact_android(true, self.devices_home.width.get()));
+        #[cfg(target_os = "android")]
+        let rail = when(move || !compact.get(), move || self.render_rail(p));
+        #[cfg(not(target_os = "android"))]
+        let rail = self.render_rail(p);
+        let body = view().flex_row().flex_1().min_h(px(0.0)).child(rail).child(
+            view()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .bg(p.bg_canvas)
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_hidden()
+                        .child(dynamic(move || self.route_page(self.route.get(), p))),
+                )
+                .child(when(self.developer_debug, move || diagnostics::strip(self))),
+        );
         view()
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
             .child(body)
+            .child({
+                #[cfg(target_os = "android")]
+                {
+                    Some(when(compact, move || self.compact_navigation(p)).into_element())
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    None::<AnyElement>
+                }
+            })
             .child(dynamic(move || {
                 self.overlay
                     .get()
@@ -507,9 +696,19 @@ impl Ui {
         match route {
             Route::Devices => {
                 let inbound: Memo<Option<InboundFileOffer>> = computed(move || {
-                    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                    #[cfg(any(
+                        windows,
+                        target_os = "android",
+                        test,
+                        not(feature = "host-runtime")
+                    ))]
                     return self.state.with(|state| state.files.inbound_offer());
-                    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+                    #[cfg(not(any(
+                        windows,
+                        target_os = "android",
+                        test,
+                        not(feature = "host-runtime")
+                    )))]
                     None
                 });
                 devices_v3::devices_view(
@@ -519,9 +718,14 @@ impl Ui {
                     devices_v3::DevicesCallbacks {
                         actions: self.device_actions(),
                         open_detail: Rc::new(move |id, tab| self.open_detail(id, tab)),
-                        show_inbound_offer: Rc::new(move |_offer| {
-                            #[cfg(any(windows, test, not(feature = "host-runtime")))]
-                            self.open_files(Some(_offer.peer_id.clone()));
+                        #[cfg(any(
+                            windows,
+                            target_os = "android",
+                            test,
+                            not(feature = "host-runtime")
+                        ))]
+                        show_inbound_offer: Rc::new(move |offer| {
+                            self.open_files(Some(offer.peer_id.clone()))
                         }),
                         add_or_share: Some(Rc::new(move || {
                             self.overlay.set(Some(Overlay::AddOrShare))
@@ -537,9 +741,16 @@ impl Ui {
                 self.detail_tab,
                 device_detail_v3::DeviceDetailCallbacks {
                     actions: self.device_actions(),
+                    developer_debug: self.developer_debug,
+                    service_tools: Rc::new(move || self.service_tools(p)),
                     back: Rc::new(move || self.navigate(Route::Devices)),
                     files: Rc::new(move |_id, mode| {
-                        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                        #[cfg(any(
+                            windows,
+                            target_os = "android",
+                            test,
+                            not(feature = "host-runtime")
+                        ))]
                         if matches!(mode, device_detail_v3::DeviceDetailMode::Member) {
                             return shares::peer_files_view(self, _id);
                         }
@@ -549,9 +760,19 @@ impl Ui {
                     }),
                     diagnostics: Rc::new(move |_| diagnostics::diagnostics_panel(self)),
                     links: Rc::new(move |_id| {
-                        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                        #[cfg(any(
+                            windows,
+                            target_os = "android",
+                            test,
+                            not(feature = "host-runtime")
+                        ))]
                         return links::peer_links_view(self, _id.to_owned());
-                        #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+                        #[cfg(not(any(
+                            windows,
+                            target_os = "android",
+                            test,
+                            not(feature = "host-runtime")
+                        )))]
                         ui_kit::empty_state("链路信息不可用", "此宿主未提供链路探测。", p)
                             .into_element()
                     }),
@@ -567,20 +788,61 @@ impl Ui {
                 p,
             )),
             Route::Settings => self.scrolling_page(self.settings()),
-            Route::Diagnostics => self.scrolling_page(diagnostics::diagnostics_panel(self)),
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            Route::Diagnostics => {
+                self.subpage(Route::Settings, diagnostics::diagnostics_panel(self), p)
+            }
+            #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
             Route::Files(peer) => {
                 let panel = match peer {
                     Some(peer) => shares::peer_files_view(self, peer),
                     None => shares::panel(self),
                 };
-                self.scrolling_page(panel)
+                self.subpage(Route::Devices, panel, p)
             }
             #[cfg(any(windows, test, not(feature = "host-runtime")))]
-            Route::Stream => self.scrolling_page(self.desktop_stream.render(self)),
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
-            Route::Links => self.scrolling_page(self.links.render(self)),
+            Route::Stream => self.subpage(Route::Devices, self.desktop_stream.render(self), p),
+            #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+            Route::Links => self.subpage(Route::Settings, self.links.render(self), p),
         }
+    }
+
+    fn service_tools(self, p: UiPalette) -> View {
+        let tools = view().flex_row().flex_wrap().gap_2().text_color(p.text_2);
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        let tools = tools.child(ui_kit::action_button_sm(
+            "全部传输任务",
+            ButtonVariant::Secondary,
+            p,
+            move || self.open_files(None),
+        ));
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+        let tools = tools.child(ui_kit::action_button_sm(
+            "观看与串流设置",
+            ButtonVariant::Secondary,
+            p,
+            move || self.navigate(Route::Stream),
+        ));
+        tools
+    }
+
+    fn subpage(self, parent: Route, body: AnyElement, p: UiPalette) -> AnyElement {
+        let label = if parent == Route::Settings {
+            "← 返回设置"
+        } else {
+            "← 返回全部设备"
+        };
+        view()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(
+                view().bg(p.bg_card).px(px(24.0)).pt(px(8.0)).child(
+                    ui_kit::link_button(label, p.accent, p, move || self.navigate(parent.clone()))
+                        .self_start(),
+                ),
+            )
+            .child(self.scrolling_page(body))
+            .into_element()
     }
 
     fn scrolling_page(self, body: AnyElement) -> AnyElement {
@@ -676,19 +938,46 @@ impl Ui {
         )
     }
 
-    #[cfg(windows)]
-    fn set_close_to_tray(self, enabled: bool) {
+    fn load_preferences(self, store: Option<ui_preferences::UiPreferencesStore>, debug_env: bool) {
+        if let Some(store) = store {
+            let prefs = store.load();
+            self.close_to_tray.set(prefs.close_to_tray);
+            self.developer_debug.set(prefs.developer_debug || debug_env);
+            self.preferences.set(Some(store));
+        } else {
+            self.developer_debug.set(debug_env);
+        }
+    }
+
+    fn save_preference(self, update: impl FnOnce(&mut ui_preferences::UiPreferences)) -> bool {
         let Some(store) = self.preferences.get_untracked() else {
             self.message.set("应用设置目录不可用。".into());
-            return;
+            return false;
         };
-        let prefs = ui_preferences::UiPreferences { close_to_tray: enabled };
-        match store.save(&prefs) {
-            Ok(()) => self.close_to_tray.set(enabled),
-            Err(error) => self.message.set(format!(
-                "无法保存窗口设置：{}",
+        // Do not persist a process-only Debug override when saving the tray setting.
+        let mut prefs = store.load();
+        update(&mut prefs);
+        if let Err(error) = store.save(&prefs) {
+            self.message.set(format!(
+                "无法保存应用设置：{}",
                 sanitize_diagnostic_text(&error.to_string())
-            )),
+            ));
+            return false;
+        }
+        self.message.set(String::new());
+        true
+    }
+
+    fn set_developer_debug(self, enabled: bool) {
+        if self.save_preference(|prefs| prefs.developer_debug = enabled) {
+            self.developer_debug.set(enabled);
+        }
+    }
+
+    #[cfg(windows)]
+    fn set_close_to_tray(self, enabled: bool) {
+        if self.save_preference(|prefs| prefs.close_to_tray = enabled) {
+            self.close_to_tray.set(enabled);
         }
     }
 
@@ -696,6 +985,13 @@ impl Ui {
     fn close_interface(self) {
         if self.close_to_tray.get_untracked() {
             element::desktop::main_window().hide();
+        } else if self
+            .state
+            .with(|state| state.runtime_mode.is_service_attached())
+        {
+            // Closing the window without a tray icon detaches the UI; only the
+            // explicit Quit command suspends unattended access.
+            element::desktop::quit();
         } else {
             self.quit();
         }
@@ -704,6 +1000,10 @@ impl Ui {
     #[cfg(windows)]
     fn quit(self) {
         if self.quitting.get_untracked() {
+            return;
+        }
+        if let Some(reason) = self.state.with_untracked(Snapshot::desktop_exit_blocker) {
+            self.message.set(reason.into());
             return;
         }
         let (done, closed) = tokio::sync::oneshot::channel();
@@ -740,24 +1040,33 @@ fn normalize_link(link: &str) -> String {
 }
 
 fn valid_link(link: &str) -> bool {
-    ["miopunch://invite/", "miopunch://pair/", "miopunch://guest/"]
-        .iter()
-        .any(|prefix| {
-            link.strip_prefix(*prefix)
-                .is_some_and(|payload| !payload.is_empty())
-        })
+    [
+        "miopunch://invite/",
+        "miopunch://pair/",
+        "miopunch://guest/",
+    ]
+    .iter()
+    .any(|prefix| {
+        link.strip_prefix(*prefix)
+            .is_some_and(|payload| !payload.is_empty())
+    })
 }
 
 fn is_guest_link(link: &str) -> bool {
     ["miopunch://guest/", "miocube-onboarding://guest/"]
         .iter()
-        .any(|prefix| link.trim().strip_prefix(*prefix).is_some_and(|payload| !payload.is_empty()))
+        .any(|prefix| {
+            link.trim()
+                .strip_prefix(*prefix)
+                .is_some_and(|payload| !payload.is_empty())
+        })
 }
 
 fn short_id(value: &str) -> &str {
     value.get(..12).unwrap_or(value)
 }
 
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 fn name_and_short_id(id: &str, name: Option<&str>) -> String {
     let short = short_id(id);
     match name.filter(|name| *name != short) {
@@ -793,13 +1102,13 @@ pub fn App() -> impl IntoElement {
     {
         static STARTUP_CLEANUP: std::sync::Once = std::sync::Once::new();
         STARTUP_CLEANUP.call_once(|| {
-            if let Some(directory) = element::data_dir().or_else(platform_data) {
+            if let Some(directory) = default_data_dir() {
                 recovery_staging::cleanup_stale_staging_files(&directory);
             }
         });
     }
     #[cfg(feature = "host-runtime")]
-    let Some(base) = element::data_dir().or_else(platform_data) else {
+    let Some(base) = default_data_dir() else {
         return view().child(text("应用数据目录不可用。"));
     };
     #[cfg(feature = "host-runtime")]
@@ -807,28 +1116,61 @@ pub fn App() -> impl IntoElement {
     #[cfg(not(feature = "host-runtime"))]
     let worker = worker();
     let ui = Ui::new(worker, Snapshot::default());
+    #[cfg(target_os = "android")]
+    {
+        let wants_back = computed(move || {
+            !ui.shows_onboarding()
+                && back_action(
+                    ui.overlay.with(Option::is_some),
+                    &ui.route.get(),
+                    ui.network_tab.get(),
+                )
+                .is_some()
+        });
+        effect(move || {
+            if wants_back.get() {
+                element::on_back_press(move || {
+                    match back_action(
+                        ui.overlay.with_untracked(Option::is_some),
+                        &ui.route.get_untracked(),
+                        ui.network_tab.get_untracked(),
+                    ) {
+                        Some(BackAction::CloseOverlay) => ui.close_overlay(),
+                        Some(BackAction::Navigate(route)) => ui.navigate(route),
+                        Some(BackAction::NetworkHome) => ui.network_tab.set(NetworkTab::Members),
+                        None => return false,
+                    }
+                    true
+                });
+            }
+        });
+    }
     ui_kit::apply_v3_theme(false);
     effect(move || ui.devices_home.width.set(element::window().width.0));
     #[cfg(all(windows, feature = "host-runtime"))]
     if let Err(error) = windows_share::start_receiver(ui.worker.sender.clone()) {
         ui.message.set(error);
     }
+    ui.load_preferences(
+        ui_preferences::UiPreferencesStore::for_current_user(),
+        std::env::var("MIOCUBE_DEBUG_UI").as_deref() == Ok("1"),
+    );
     #[cfg(windows)]
     {
-        if let Some(path) = element::data_dir()
-            .map(|dir| dir.join("ui-preferences.json"))
-            .or_else(ui_preferences::default_user_prefs_path)
-        {
-            let store = ui_preferences::UiPreferencesStore::new(path);
-            ui.close_to_tray.set(store.load().close_to_tray);
-            ui.preferences.set(Some(store));
-        }
         keep_window_background(ui);
-        let background_controls = computed(move || {
-            ui.state
-                .with(|state| state.runtime_mode.background_service_controls())
+        let tray_state = computed(move || {
+            ui.state.with(|state| {
+                (
+                    state.runtime_mode.background_service_controls(),
+                    state.network_paused,
+                    state.desktop_exit_blocker().is_none(),
+                )
+            })
         });
-        effect(move || apply_tray_menu(ui, background_controls.get()));
+        effect(move || {
+            let (background_controls, paused, can_quit) = tray_state.get();
+            apply_tray_menu(ui, background_controls, paused, can_quit);
+        });
     }
     element::set_interval(Duration::from_millis(300), move || {
         let next = ui
@@ -846,7 +1188,10 @@ pub fn App() -> impl IntoElement {
     spawn(async move {
         loop {
             let url = next_url_scheme_open().await;
-            if url.starts_with("miocube-onboarding://") || is_guest_link(&url) {
+            if url.starts_with("miocube-onboarding://")
+                || url.starts_with("miopunch://")
+                || is_guest_link(&url)
+            {
                 ui.load_link(&url);
             }
         }
@@ -863,12 +1208,12 @@ pub fn App() -> impl IntoElement {
     });
     view()
         .flex_1()
+        .flex_col()
         .min_h(px(0.0))
         .p_safe_area()
         .bg(p.bg_canvas)
         .text_color(p.text_1)
         .text_size(px(13.5))
-        .child(ui.screen_region())
         .child(when(
             move || !feedback.with(String::is_empty),
             move || {
@@ -876,8 +1221,8 @@ pub fn App() -> impl IntoElement {
                     .flex_shrink_0()
                     .px(px(18.0))
                     .py(px(7.0))
-                    .border_t_1()
-                    .border_t_color(p.border)
+                    .border_b_1()
+                    .border_b_color(p.border)
                     .bg(p.bg_card)
                     .child(
                         text(move || sanitize_diagnostic_text(&feedback.get()))
@@ -885,25 +1230,36 @@ pub fn App() -> impl IntoElement {
                     )
             },
         ))
+        .child(ui.screen_region())
 }
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrayMenuAction {
     Open,
+    PauseNetwork,
+    ResumeNetwork,
     StartService,
     StopService,
     Quit,
 }
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
-pub fn tray_menu_descriptors(background_controls: bool) -> Vec<(&'static str, TrayMenuAction)> {
+pub fn tray_menu_descriptors(
+    background_controls: bool,
+    paused: bool,
+) -> Vec<(&'static str, TrayMenuAction)> {
     if background_controls {
         vec![
             ("打开 MioCube", TrayMenuAction::Open),
+            if paused {
+                ("恢复节点（重新连接）", TrayMenuAction::ResumeNetwork)
+            } else {
+                ("暂停节点（断开连接）", TrayMenuAction::PauseNetwork)
+            },
             ("启动后台服务（需要管理员）", TrayMenuAction::StartService),
             ("停止后台服务（需要管理员）", TrayMenuAction::StopService),
-            ("退出界面（保持后台服务运行）", TrayMenuAction::Quit),
+            ("退出应用（仅保持底层连接）", TrayMenuAction::Quit),
         ]
     } else {
         vec![
@@ -914,8 +1270,8 @@ pub fn tray_menu_descriptors(background_controls: bool) -> Vec<(&'static str, Tr
 }
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
-pub fn tray_menu_labels(background_controls: bool) -> Vec<&'static str> {
-    tray_menu_descriptors(background_controls)
+pub fn tray_menu_labels(background_controls: bool, paused: bool) -> Vec<&'static str> {
+    tray_menu_descriptors(background_controls, paused)
         .into_iter()
         .map(|(label, _)| label)
         .collect()
@@ -934,18 +1290,26 @@ fn keep_window_background(ui: Ui) {
 }
 
 #[cfg(windows)]
-fn apply_tray_menu(ui: Ui, background_controls: bool) {
+fn apply_tray_menu(ui: Ui, background_controls: bool, paused: bool, can_quit: bool) {
     use element::desktop::{MenuItem, main_window, set_tray, tray};
 
-    let items: Vec<MenuItem> = tray_menu_descriptors(background_controls)
+    let items: Vec<MenuItem> = tray_menu_descriptors(background_controls, paused)
         .into_iter()
         .map(|(label, action)| match action {
             TrayMenuAction::Open => MenuItem::new(label).on_select(|| main_window().focus()),
+            TrayMenuAction::PauseNetwork => {
+                MenuItem::new(label).on_select(move || ui.send(Action::PauseNetwork))
+            }
+            TrayMenuAction::ResumeNetwork => {
+                MenuItem::new(label).on_select(move || ui.send(Action::ResumeNetwork))
+            }
             TrayMenuAction::StartService => MenuItem::new(label)
                 .on_select(move || ui.send(crate::node::Action::ControlBackgroundService(true))),
             TrayMenuAction::StopService => MenuItem::new(label)
                 .on_select(move || ui.send(crate::node::Action::ControlBackgroundService(false))),
-            TrayMenuAction::Quit => MenuItem::new(label).on_select(move || ui.quit()),
+            TrayMenuAction::Quit => MenuItem::new(label)
+                .disabled(!can_quit)
+                .on_select(move || ui.quit()),
         })
         .collect();
     let tooltip = if background_controls {
@@ -995,15 +1359,43 @@ fn shell_path(path: &std::path::Path) -> PathBuf {
 }
 
 #[cfg(any(feature = "host-runtime", target_os = "android"))]
-fn platform_data() -> Option<PathBuf> {
+fn default_data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "android")]
-    return Some(PathBuf::from("/data/user/0/org.miocube.onboarding/files"));
+    {
+        if let Some(files) = android_bridge::app_data_dir() {
+            // Same profile selection as HostService.profileDirectory.
+            let profile = files.join("nsh").join(APP_ID);
+            return Some(
+                if !profile.join("node/node.key").is_file() && files.join("node/node.key").is_file()
+                {
+                    files.to_owned()
+                } else {
+                    profile
+                },
+            );
+        }
+        element::data_dir()
+    }
     #[cfg(not(target_os = "android"))]
-    std::env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join(APP_ID))
+    element::data_dir()
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join(APP_ID)))
 }
 
 pub fn root() -> element::Root {
-    element::Root::of::<App>().app_id(APP_ID)
+    element::Root::of::<App>()
+        .app_id(APP_ID)
+        .url_schemes(["miocube-onboarding", "miopunch"])
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn root_registers_deep_link_schemes() {
+        let root = super::root();
+        let schemes = root.url_schemes_ref();
+        assert!(schemes.iter().any(|scheme| scheme == "miocube-onboarding"));
+        assert!(schemes.iter().any(|scheme| scheme == "miopunch"));
+    }
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -1052,27 +1444,253 @@ pub(crate) mod recovery_staging {
     }
 }
 
+#[cfg(any(target_os = "android", all(test, feature = "host-runtime")))]
+mod recovery_document {
+    use super::{node::PreparedRecoveryFile, recovery_staging};
+    use std::{
+        io::Write,
+        path::{Path, PathBuf},
+    };
+    use tokio::sync::oneshot;
+
+    struct StagingPath(PathBuf);
+
+    impl Drop for StagingPath {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    pub(super) struct Document {
+        source: StagingPath,
+        claimed: bool,
+        #[cfg(target_os = "android")]
+        payload: String,
+        #[cfg(target_os = "android")]
+        source_verified: bool,
+        #[cfg(all(target_os = "android", feature = "host-runtime"))]
+        android_client: std::sync::Weak<miopunch_native_probe::native_client::NativeClient>,
+        #[cfg(target_os = "android")]
+        registration_error: Option<String>,
+        #[cfg(feature = "host-runtime")]
+        origin: miopunch_native_probe::native_client::RecoveryExportOrigin,
+        pub(super) receipt: oneshot::Sender<Result<(), String>>,
+    }
+
+    impl Document {
+        pub(super) fn stage(
+            directory: &Path,
+            file: PreparedRecoveryFile,
+            receipt: oneshot::Sender<Result<(), String>>,
+        ) -> Result<Self, String> {
+            #[cfg(feature = "host-runtime")]
+            let origin = match file.origin {
+                super::node::RecoveryFileOrigin::Standalone(origin) => origin,
+                #[cfg(any(not(target_os = "android"), test))]
+                super::node::RecoveryFileOrigin::Service { .. } => {
+                    return Err("系统文档保存需要本机节点。".into());
+                }
+            };
+            let path = recovery_staging::next_staging_path(directory);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut out = options.open(&path).map_err(|error| error.to_string())?;
+            let source = StagingPath(path);
+            let written = out.write_all(file.ciphertext.as_bytes());
+            drop(out);
+            written.map_err(|error| error.to_string())?;
+            Ok(Self {
+                source,
+                claimed: false,
+                #[cfg(target_os = "android")]
+                payload: file.ciphertext,
+                #[cfg(target_os = "android")]
+                source_verified: false,
+                #[cfg(all(target_os = "android", feature = "host-runtime"))]
+                android_client: file.android_client,
+                #[cfg(target_os = "android")]
+                registration_error: None,
+                #[cfg(feature = "host-runtime")]
+                origin,
+                receipt,
+            })
+        }
+
+        pub(super) fn key(&self) -> &str {
+            self.source.0.file_name().unwrap().to_str().unwrap()
+        }
+
+        #[cfg(all(test, feature = "host-runtime"))]
+        pub(super) async fn complete(
+            self,
+            saved: bool,
+            current: Option<&miopunch_native_probe::native_client::NativeClient>,
+        ) {
+            drop(self.source);
+            let result = if !saved {
+                Err("恢复卡尚未保存。".into())
+            } else if let Some(client) = current {
+                client
+                    .record_recovery_file_delivery(self.origin)
+                    .await
+                    .map_err(|error| error.to_string())
+            } else {
+                Err("节点已停止，未登记此次恢复卡导出。".into())
+            };
+            let _ = self.receipt.send(result);
+        }
+
+        #[cfg(all(target_os = "android", feature = "host-runtime"))]
+        fn current_origin(
+            &self,
+        ) -> Option<std::sync::Arc<miopunch_native_probe::native_client::NativeClient>> {
+            use super::android_bridge::{AndroidHostState, android_host_state, running_client};
+            let original = self.android_client.upgrade()?;
+            let current = running_client()?;
+            (android_host_state() == AndroidHostState::Running
+                && std::sync::Arc::ptr_eq(&original, &current))
+            .then_some(original)
+        }
+    }
+
+    pub(super) struct SaveSlot(Option<Document>);
+
+    impl SaveSlot {
+        pub(super) const fn new() -> Self {
+            Self(None)
+        }
+
+        pub(super) fn open(&mut self, document: Document) -> Result<(), String> {
+            if self.0.is_some() {
+                return Err("已有恢复卡保存窗口打开。".into());
+            }
+            self.0 = Some(document);
+            Ok(())
+        }
+
+        pub(super) fn claim(&mut self, key: &str) -> Option<&Path> {
+            let doc = self.0.as_mut().filter(|d| d.key() == key && !d.claimed)?;
+            doc.claimed = true;
+            Some(&doc.source.0)
+        }
+
+        pub(super) fn cancel_unclaimed(&mut self, key: &str) {
+            if self
+                .0
+                .as_ref()
+                .is_some_and(|d| d.key() == key && !d.claimed)
+            {
+                drop(self.0.take());
+            }
+        }
+
+        #[cfg(target_os = "android")]
+        pub(super) fn validate_source(&mut self, key: &str, bytes: &[u8]) -> bool {
+            let Some(doc) = self
+                .0
+                .as_mut()
+                .filter(|doc| doc.key() == key && doc.claimed)
+            else {
+                return false;
+            };
+            #[cfg(feature = "host-runtime")]
+            let current = doc.current_origin().is_some();
+            #[cfg(not(feature = "host-runtime"))]
+            let current = false;
+            doc.source_verified = current && !bytes.is_empty() && bytes == doc.payload.as_bytes();
+            doc.source_verified
+        }
+
+        #[cfg(target_os = "android")]
+        pub(super) fn fail(&mut self, key: &str, message: String) -> bool {
+            if !self.0.as_ref().is_some_and(|doc| doc.key() == key) {
+                return false;
+            }
+            let doc = self.0.take().expect("matching document");
+            let message = match doc.registration_error {
+                Some(error) => format!("{message} {error}"),
+                None => message,
+            };
+            let _ = doc.receipt.send(Err(message));
+            true
+        }
+
+        #[cfg(target_os = "android")]
+        pub(super) fn register_delivery(&mut self, key: &str) -> bool {
+            let Some(doc) = self
+                .0
+                .as_mut()
+                .filter(|doc| doc.key() == key && doc.claimed && doc.source_verified)
+            else {
+                return false;
+            };
+            #[cfg(feature = "host-runtime")]
+            let result = if let Some(client) = doc.current_origin() {
+                super::android_bridge::runtime()
+                    .block_on(client.record_recovery_file_delivery(doc.origin))
+                    .map_err(|error| super::sanitize_diagnostic_text(&error.to_string()))
+            } else {
+                Err("原节点已停止或更换。".to_owned())
+            };
+            #[cfg(not(feature = "host-runtime"))]
+            let result: Result<(), String> = Err("节点尚未打开。".into());
+            if let Err(error) = result {
+                doc.registration_error = Some(error);
+                return false;
+            }
+            let doc = self.completed(key).expect("matching verified document");
+            let _ = doc.receipt.send(Ok(()));
+            true
+        }
+
+        pub(super) fn completed(&mut self, key: &str) -> Option<Document> {
+            self.0.as_ref().filter(|d| d.key() == key && d.claimed)?;
+            self.0.take()
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 mod android {
-    use super::{Action, Signal, element, recovery_staging, recovery_v3::Dispatch, spawn};
-    use nsh_platform_android::jni::{
+    use super::{Signal, element, node::PreparedRecoveryFile, recovery_document, spawn};
+    use crate::android_bridge::{jni_boundary, jni_string, nullable_string};
+    use nsh::jni::{
         JNIEnv,
-        objects::{JByteArray, JClass},
-        sys::{jboolean, jint, jstring},
+        objects::{JByteArray, JClass, JString},
+        sys::{JNI_FALSE, jboolean, jint, jstring},
     };
     use std::sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     };
+    #[cfg(feature = "host-runtime")]
     use tokio::sync::oneshot;
 
     static REQUESTED: AtomicBool = AtomicBool::new(false);
     static VALUE: Mutex<Option<String>> = Mutex::new(None);
-    static SAVE_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
-    static SAVE_RESULT: Mutex<Option<oneshot::Sender<bool>>> = Mutex::new(None);
+    static SAVE: Mutex<recovery_document::SaveSlot> =
+        Mutex::new(recovery_document::SaveSlot::new());
+
+    // If the form closes during launch, release only a document the Activity
+    // hasn't claimed. After claim the JNI completion owns the entire operation.
+    #[cfg(feature = "host-runtime")]
+    struct Launch(String);
+    #[cfg(feature = "host-runtime")]
+    impl Drop for Launch {
+        fn drop(&mut self) {
+            SAVE.lock().unwrap().cancel_unclaimed(&self.0);
+        }
+    }
 
     pub(super) fn scan(error: Signal<String>) {
-        REQUESTED.store(true, Ordering::Release);
+        if REQUESTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
         spawn(async move {
             if !element::open_url("miocube-onboarding-scan://open").await {
                 REQUESTED.store(false, Ordering::Release);
@@ -1081,71 +1699,111 @@ mod android {
         });
     }
 
-    pub(super) async fn save_recovery_card(
-        send: Dispatch,
-        passphrase: miocube_types::host_ipc::LocalApiSecret,
-    ) -> Result<(), String> {
-        let directory = element::data_dir()
-            .or_else(super::platform_data)
-            .ok_or("无法打开应用文件目录。")?;
-        recovery_staging::remove_legacy_card(&directory);
-        let path = recovery_staging::next_staging_path(&directory);
-        let (done, written) = oneshot::channel();
-        send(Action::ExportRecovery {
-            path: path.clone(),
-            passphrase,
-            receipt: Some(done),
-        });
-        if !matches!(written.await, Ok(Ok(()))) {
-            let _ = std::fs::remove_file(path);
-            return Err("无法导出恢复卡。".into());
-        }
-
-        let (done, saved) = oneshot::channel();
-        *SAVE_RESULT.lock().expect("recovery export result") = Some(done);
-        *SAVE_PATH.lock().expect("recovery export path") = Some(path.clone());
-        if !element::open_url("miocube-onboarding-save://open").await {
-            SAVE_RESULT.lock().expect("recovery export result").take();
-            SAVE_PATH.lock().expect("recovery export path").take();
-            let _ = std::fs::remove_file(path);
+    #[cfg(feature = "host-runtime")]
+    pub(super) async fn save_recovery_card(file: PreparedRecoveryFile) -> Result<(), String> {
+        let directory = super::default_data_dir().ok_or("无法打开应用文件目录。")?;
+        let (receipt, result) = oneshot::channel();
+        let document = tokio::task::spawn_blocking(move || {
+            recovery_document::Document::stage(&directory, file, receipt)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        let key = document.key().to_owned();
+        SAVE.lock().unwrap().open(document)?;
+        let launch = Launch(key);
+        if !element::open_url(format!("miocube-onboarding-save://open/{}", launch.0)).await {
             return Err("无法打开系统保存窗口。".into());
         }
-        if matches!(saved.await, Ok(true)) {
-            Ok(())
-        } else {
-            Err("恢复卡尚未保存。".into())
-        }
+        let result = result.await.map_err(|_| "未收到恢复卡写入结果。")?;
+        drop(launch);
+        result
+    }
+
+    #[cfg(not(feature = "host-runtime"))]
+    pub(super) async fn save_recovery_card(_: PreparedRecoveryFile) -> Result<(), String> {
+        Err("节点尚未打开。".into())
     }
 
     #[unsafe(no_mangle)]
     extern "system" fn Java_org_miocube_onboarding_SaveActivity_requestedFile(
-        env: JNIEnv,
+        mut env: JNIEnv,
         _: JClass,
+        key: JString,
     ) -> jstring {
-        let Some(path) = SAVE_PATH.lock().expect("recovery export path").take() else {
-            return std::ptr::null_mut();
-        };
-        match env.new_string(path.to_string_lossy()) {
-            Ok(value) => value.into_raw(),
-            Err(_) => {
-                let _ = std::fs::remove_file(&path);
-                if let Some(done) = SAVE_RESULT.lock().expect("recovery export result").take() {
-                    let _ = done.send(false);
-                }
-                std::ptr::null_mut()
+        jni_boundary(&mut env, std::ptr::null_mut(), |env| {
+            let Some(key) = nullable_string(env, &key)? else {
+                return Ok(std::ptr::null_mut());
+            };
+            let mut slot = SAVE.lock().unwrap();
+            let Some(path) = slot.claim(&key) else {
+                return Ok(std::ptr::null_mut());
+            };
+            let value = jni_string(env, path.to_string_lossy());
+            if value.is_err() {
+                slot.fail(&key, "无法打开暂存恢复卡。".into());
             }
-        }
+            value
+        })
+    }
+
+    const MAX_CARD_BYTES: i32 = 1024 * 1024;
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_org_miocube_onboarding_SaveActivity_validateSource(
+        mut env: JNIEnv,
+        _: JClass,
+        key: JString,
+        source: JByteArray,
+    ) -> jboolean {
+        jni_boundary(&mut env, JNI_FALSE, |env| {
+            let Some(key) = nullable_string(env, &key)? else {
+                return Ok(JNI_FALSE);
+            };
+            if !(1..=MAX_CARD_BYTES).contains(&env.get_array_length(&source)?) {
+                return Ok(JNI_FALSE);
+            }
+            let bytes = env.convert_byte_array(&source)?;
+            Ok(SAVE.lock().unwrap().validate_source(&key, &bytes) as jboolean)
+        })
     }
 
     #[unsafe(no_mangle)]
     extern "system" fn Java_org_miocube_onboarding_SaveActivity_completed(
-        _: JNIEnv,
+        mut env: JNIEnv,
         _: JClass,
+        key: JString,
         saved: jboolean,
-    ) {
-        if let Some(done) = SAVE_RESULT.lock().expect("recovery export result").take() {
-            let _ = done.send(saved != 0);
-        }
+    ) -> jboolean {
+        jni_boundary(&mut env, JNI_FALSE, |env| {
+            let Some(key) = nullable_string(env, &key)? else {
+                return Ok(JNI_FALSE);
+            };
+            let mut slot = SAVE.lock().unwrap();
+            let result = if saved == JNI_FALSE {
+                slot.fail(&key, "恢复卡尚未保存。".into())
+            } else {
+                slot.register_delivery(&key)
+            };
+            Ok(result as jboolean)
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_org_miocube_onboarding_SaveActivity_failed(
+        mut env: JNIEnv,
+        _: JClass,
+        key: JString,
+        message: JString,
+    ) -> jboolean {
+        jni_boundary(&mut env, JNI_FALSE, |env| {
+            let Some(key) = nullable_string(env, &key)? else {
+                return Ok(JNI_FALSE);
+            };
+            let Some(message) = nullable_string(env, &message)? else {
+                return Ok(JNI_FALSE);
+            };
+            Ok(SAVE.lock().unwrap().fail(&key, message) as jboolean)
+        })
     }
 
     pub fn take() -> Option<String> {
@@ -1154,38 +1812,65 @@ mod android {
 
     #[unsafe(no_mangle)]
     extern "system" fn Java_org_miocube_onboarding_ScanActivity_requested(
-        _: JNIEnv,
+        mut env: JNIEnv,
         _: JClass,
     ) -> jboolean {
-        REQUESTED.swap(false, Ordering::AcqRel) as jboolean
+        jni_boundary(&mut env, JNI_FALSE, |_| {
+            Ok(REQUESTED.swap(false, Ordering::AcqRel) as jboolean)
+        })
     }
+
+    const MAX_QR_PIXELS: jint = 1280 * 720;
 
     #[unsafe(no_mangle)]
     extern "system" fn Java_org_miocube_onboarding_ScanActivity_decode(
-        env: JNIEnv,
+        mut env: JNIEnv,
         _: JClass,
-        image: JByteArray,
+        y_plane: JByteArray,
         width: jint,
         height: jint,
     ) -> jstring {
-        let result = env.convert_byte_array(&image).ok().and_then(|bytes| {
-            let (width, height) = (width as usize, height as usize);
-            super::decode_qr(width, height, bytes.get(..width.checked_mul(height)?)?)
-        });
-        let Some(code) = result else {
-            return std::ptr::null_mut();
-        };
-        if !super::valid_link(&super::normalize_link(&code)) {
-            return std::ptr::null_mut();
-        }
-        *VALUE.lock().expect("scanner result") = Some(code.clone());
-        env.new_string(code)
-            .map(|s| s.into_raw())
-            .unwrap_or_default()
+        jni_boundary(&mut env, std::ptr::null_mut(), |env| {
+            let Some(expected) = width
+                .checked_mul(height)
+                .filter(|n| width > 0 && height > 0 && (1..=MAX_QR_PIXELS).contains(n))
+            else {
+                return Ok(std::ptr::null_mut());
+            };
+            if env.get_array_length(&y_plane)? != expected {
+                return Ok(std::ptr::null_mut());
+            }
+            let bytes = env.convert_byte_array(&y_plane)?;
+            match super::decode_qr(width as usize, height as usize, &bytes) {
+                Some(code) if super::valid_link(&super::normalize_link(&code)) => {
+                    jni_string(env, code)
+                }
+                _ => Ok(std::ptr::null_mut()),
+            }
+        })
+    }
+
+    // Decode is side-effect-free. Only the Activity's current generation may deliver.
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_org_miocube_onboarding_ScanActivity_deliver(
+        mut env: JNIEnv,
+        _: JClass,
+        code: JString,
+    ) -> jboolean {
+        jni_boundary(&mut env, JNI_FALSE, |env| {
+            let Some(code) = nullable_string(env, &code)? else {
+                return Ok(JNI_FALSE);
+            };
+            if !super::valid_link(&super::normalize_link(&code)) {
+                return Ok(JNI_FALSE);
+            }
+            *VALUE.lock().expect("scanner result") = Some(code);
+            Ok(1)
+        })
     }
 }
 
 #[cfg(target_os = "android")]
-nsh_platform_android::ui_sets!(vec![nsh_base::registry()]);
+nsh::ui_sets!(vec![nsh_base::registry()]);
 #[cfg(target_os = "android")]
-nsh_platform_android::main!(root());
+nsh::main!(root());

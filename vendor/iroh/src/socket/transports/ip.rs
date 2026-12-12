@@ -341,6 +341,7 @@ impl IpSender {
         ttl: u8,
         source: Option<IpAddr>,
     ) -> Poll<io::Result<bool>> {
+        self.socket.check_physical_egress(remote, source)?;
         self.socket
             .poll_send_datagram_from(cx, remote, data, ttl, source)
     }

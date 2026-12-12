@@ -16,8 +16,11 @@ pub use ipnet::{Ipv4Net, Ipv6Net};
 use n0_future::time::Instant;
 
 pub use crate::address_scope::{
-    AddressScope, InterfaceKind, InterfaceSpec, LocalCandidate, classify_ip_scope,
-    is_advertisable_ip, socket_addr_scope_rank, sort_socket_addrs_by_scope,
+    AddressScope, InterfaceKind, InterfaceSpec, LocalCandidate, VirtualNetworkExclusionGuard,
+    VirtualNetworkExclusionSpec, classify_ip_scope, is_advertisable_ip,
+    is_excluded_virtual_interface, is_excluded_virtual_ip, register_virtual_network_exclusion,
+    socket_addr_scope_rank, sort_socket_addrs_by_scope, virtual_network_exclusion_epoch,
+    watch_virtual_network_exclusion_epoch,
 };
 use crate::ip::{LocalAddresses, is_link_local};
 

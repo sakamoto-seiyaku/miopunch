@@ -606,6 +606,7 @@ def gate_steps(with_windows=False, root=ROOT):
         rtc_probe_args.extend(["--test", name])
     steps = [
         ("workspace", ["check", "--locked", "--offline", "--workspace", "--tests"]),
+        ("miocube-cli", ["test", "--locked", "--offline", "-p", "miocube-cli", "--lib"]),
         ("rtc-probe", rtc_probe_args),
         ("rtc-probe-tools", ["check", "--locked", "--offline", "-p", "miopunch-native-tools",
                              "--features", "rtc-probe", "--bins", "--tests"]),

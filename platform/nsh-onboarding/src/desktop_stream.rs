@@ -21,7 +21,7 @@ use labels::{
 };
 use nsh_core::{
     Color,
-    element::{AnyElement, each, when},
+    element::{AnyElement, dynamic, each, when},
     prelude::*,
 };
 
@@ -30,11 +30,10 @@ use crate::{
     diagnostics::{DiagnosticError, ServiceDiagnostic, ServiceSlot},
     node,
     ui_icons::{UiIcon, icon_view},
-    ui_kit::{self, UiPalette},
+    ui_kit::{self, ButtonVariant, UiPalette},
 };
 
 const LIGHT: UiPalette = UiPalette::light();
-const STREAM_SUBTLE: Color = LIGHT.bg_subtle;
 const STREAM_BORDER: Color = LIGHT.border;
 const STREAM_TEXT: Color = LIGHT.text_1;
 const STREAM_MUTED: Color = LIGHT.text_2;
@@ -42,25 +41,58 @@ const STREAM_BLUE: Color = LIGHT.accent;
 const CAPSULE_BG: Color = LIGHT.stream_bg;
 const CAPSULE_TEXT: Color = LIGHT.stream_text;
 
-fn stream_card() -> View {
-    ui_kit::card(LIGHT)
-        .gap(px(13.0))
-        .p(px(16.0))
-        .rounded(px(10.0))
+// Keep the press target mounted when its selected state or label changes.
+fn preference_chip(
+    state: impl Fn() -> (String, bool) + 'static,
+    action: impl Fn() + Copy + 'static,
+) -> AnyElement {
+    let state = computed(state);
+    ui_kit::reactive_chip_toggle_button(
+        move || state.get().0.into(),
+        move || state.get().1,
+        false,
+        LIGHT,
+        action,
+    )
+    .into_element()
+}
+
+fn option_chip(
+    label: &'static str,
+    selected: impl Fn() -> bool + 'static,
+    action: impl Fn() + Copy + 'static,
+) -> AnyElement {
+    preference_chip(
+        move || {
+            let selected = selected();
+            (selected_label(label, selected), selected)
+        },
+        action,
+    )
+}
+
+fn option_row(label: &'static str) -> View {
+    ui_kit::row_item(LIGHT, true)
+        .justify_start()
+        .gap(px(6.0))
+        .py(px(6.0))
+        .child(text(label).text_color(LIGHT.text_2).text_size(px(12.0)))
 }
 
 // Keep the reactive text child as the button's name, as in the existing
 // controls: the automation contract includes its exact changing label.
 fn control(label: impl IntoReactive<SharedString>, action: impl Fn() + 'static) -> AnyElement {
     button()
-        .px(px(14.0))
-        .py(px(8.0))
-        .rounded(px(8.0))
+        .h(px(29.0))
+        .px(px(11.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(7.0))
         .border_1()
         .border_color(STREAM_BORDER)
-        .bg(STREAM_SUBTLE)
+        .bg(LIGHT.bg_card)
         .text_color(STREAM_TEXT)
-        .text_size(px(13.0))
+        .text_size(px(12.5))
         .hover(|style| {
             style
                 .bg(LIGHT.accent_soft)
@@ -79,12 +111,14 @@ fn session_control(
     action: impl Fn() + 'static,
 ) -> AnyElement {
     button()
-        .px(px(14.0))
-        .py(px(8.0))
-        .rounded(px(8.0))
+        .h(px(29.0))
+        .px(px(11.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(7.0))
         .bg(move || if is_open() { LIGHT.red } else { STREAM_BLUE })
         .text_color(CAPSULE_TEXT)
-        .text_size(px(13.0))
+        .text_size(px(12.5))
         .font_weight(FontWeight::MEDIUM)
         .active(|style| style.opacity(0.85))
         .focus_visible(|style| style.outline(px(2.0)).outline_color(STREAM_BLUE))
@@ -101,7 +135,7 @@ fn stream_heading(icon: UiIcon, title: &'static str) -> View {
         .child(icon_view(icon, 20.0, STREAM_BLUE))
         .child(
             text(title)
-                .text_size(px(17.0))
+                .text_size(px(14.5))
                 .font_weight(FontWeight::SEMIBOLD),
         )
 }
@@ -220,7 +254,7 @@ impl ViewState {
         self.playback = playback;
     }
 
-    fn media_line(&self) -> String {
+    fn media_line(&self, debug: bool) -> String {
         let phase = match self.playback.phase {
             ViewerPhase::Closed => "观看窗口未打开",
             ViewerPhase::Connecting => "正在连接",
@@ -230,6 +264,13 @@ impl ViewState {
             ViewerPhase::Switching => "正在切换 · 保留上一帧",
         };
         let mut line = phase.to_owned();
+        if !debug {
+            if let Some(audio) = format_viewer_audio_line(&self.playback, false) {
+                line.push_str(" · ");
+                line.push_str(&audio);
+            }
+            return line;
+        }
         if let Some(codec) = self.playback.codec {
             line.push_str(&format!(" · {}", codec.label()));
         }
@@ -272,7 +313,7 @@ impl ViewState {
         if self.playback.media_resets > 0 {
             line.push_str(&format!(" · 流重置 {}", self.playback.media_resets));
         }
-        if let Some(audio) = format_viewer_audio_line(&self.playback) {
+        if let Some(audio) = format_viewer_audio_line(&self.playback, true) {
             line.push_str(" · ");
             line.push_str(&audio);
         }
@@ -308,7 +349,7 @@ impl ViewState {
         ServiceDiagnostic {
             slot: ServiceSlot {
                 name: "桌面串流",
-                status: format!("{active} · {}", self.media_line()),
+                status: format!("{active} · {}", self.media_line(true)),
             },
             error: self.error.clone(),
         }
@@ -382,7 +423,7 @@ fn selected_label(base: &str, selected: bool) -> String {
     }
 }
 
-fn format_viewer_audio_line(playback: &ViewerStatus) -> Option<String> {
+fn format_viewer_audio_line(playback: &ViewerStatus, debug: bool) -> Option<String> {
     if playback.phase == ViewerPhase::Closed {
         return None;
     }
@@ -408,39 +449,9 @@ fn format_viewer_audio_line(playback: &ViewerStatus) -> Option<String> {
             } else {
                 "音频：系统采音".to_owned()
             });
-            if playback.audio_bitrate_kbps > 0 {
-                parts.push(format!("{} kbps", playback.audio_bitrate_kbps));
-            }
-            if playback.audio_buffer_ms > 0 {
-                parts.push(format!("缓冲 {} ms", playback.audio_buffer_ms));
-            }
-            if playback.audio_jitter_ms > 0 {
-                parts.push(format!("抖动 {} ms", playback.audio_jitter_ms));
-            }
-            if playback.audio_underruns > 0 {
-                parts.push(format!("欠载 {}", playback.audio_underruns));
-            }
-            if playback.audio_non_silent_frames > 0 {
-                parts.push(format!("解码帧 {}", playback.audio_non_silent_frames));
-            }
         }
         AudioHostState::EndpointLoopbackNoMute => {
             parts.push("音频：兼容回环（不静音本机）".to_owned());
-            if playback.audio_bitrate_kbps > 0 {
-                parts.push(format!("{} kbps", playback.audio_bitrate_kbps));
-            }
-            if playback.audio_buffer_ms > 0 {
-                parts.push(format!("缓冲 {} ms", playback.audio_buffer_ms));
-            }
-            if playback.audio_jitter_ms > 0 {
-                parts.push(format!("抖动 {} ms", playback.audio_jitter_ms));
-            }
-            if playback.audio_underruns > 0 {
-                parts.push(format!("欠载 {}", playback.audio_underruns));
-            }
-            if playback.audio_non_silent_frames > 0 {
-                parts.push(format!("解码帧 {}", playback.audio_non_silent_frames));
-            }
         }
         AudioHostState::Unavailable => {
             if playback.phase != ViewerPhase::Live {
@@ -449,6 +460,23 @@ fn format_viewer_audio_line(playback: &ViewerStatus) -> Option<String> {
             parts.push("音频：无输出设备（仅画面）".to_owned());
         }
         AudioHostState::DisabledByViewer => unreachable!(),
+    }
+    if debug && playback.audio_state != AudioHostState::Unavailable {
+        if playback.audio_bitrate_kbps > 0 {
+            parts.push(format!("{} kbps", playback.audio_bitrate_kbps));
+        }
+        if playback.audio_buffer_ms > 0 {
+            parts.push(format!("缓冲 {} ms", playback.audio_buffer_ms));
+        }
+        if playback.audio_jitter_ms > 0 {
+            parts.push(format!("抖动 {} ms", playback.audio_jitter_ms));
+        }
+        if playback.audio_underruns > 0 {
+            parts.push(format!("欠载 {}", playback.audio_underruns));
+        }
+        if playback.audio_non_silent_frames > 0 {
+            parts.push(format!("解码帧 {}", playback.audio_non_silent_frames));
+        }
     }
     Some(parts.join(" · "))
 }
@@ -559,15 +587,11 @@ impl Panel {
         };
 
         let codecs = [Codec::Av1, Codec::Hevc, Codec::H264].into_iter().fold(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(text("编码")),
+            option_row("编码"),
             |row, codec| {
-                row.child(control(
-                    move || selected_label(codec.label(), effective_prefs.get().codec == codec),
+                row.child(option_chip(
+                    codec.label(),
+                    move || effective_prefs.get().codec == codec,
                     move || apply_patch(ViewerPrefsPatch::Codec(codec)),
                 ))
             },
@@ -580,48 +604,24 @@ impl Panel {
             EncodeResolutionCap::P720,
         ]
         .into_iter()
-        .fold(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(text("分辨率上限")),
-            |row, cap| {
-                row.child(control(
-                    move || {
-                        selected_label(
-                            resolution_label(cap),
-                            effective_prefs.get().resolution_cap == cap,
-                        )
-                    },
-                    move || apply_patch(ViewerPrefsPatch::ResolutionCap(cap)),
-                ))
-            },
-        );
+        .fold(option_row("分辨率上限"), |row, cap| {
+            row.child(option_chip(
+                resolution_label(cap),
+                move || effective_prefs.get().resolution_cap == cap,
+                move || apply_patch(ViewerPrefsPatch::ResolutionCap(cap)),
+            ))
+        });
 
         // Host display resolution policy, independent of the encode cap above.
         let host_modes = [HostDisplayMode::KeepHost, HostDisplayMode::UseClient]
             .into_iter()
-            .fold(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(text("主机分辨率")),
-                |row, mode| {
-                    row.child(control(
-                        move || {
-                            selected_label(
-                                mode.label(),
-                                effective_prefs.get().host_display_mode == mode,
-                            )
-                        },
-                        move || apply_patch(ViewerPrefsPatch::HostDisplayMode(mode)),
-                    ))
-                },
-            );
+            .fold(option_row("主机分辨率"), |row, mode| {
+                row.child(option_chip(
+                    mode.label(),
+                    move || effective_prefs.get().host_display_mode == mode,
+                    move || apply_patch(ViewerPrefsPatch::HostDisplayMode(mode)),
+                ))
+            });
         let host_displays = computed(move || {
             ui.state
                 .with(|state| state.desktop_stream.playback.displays.displays.clone())
@@ -644,22 +644,13 @@ impl Panel {
 
         let frame_rates = [TargetFps::Fps30, TargetFps::Fps60, TargetFps::Fps120]
             .into_iter()
-            .fold(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(text("目标帧率")),
-                |row, fps| {
-                    row.child(control(
-                        move || {
-                            selected_label(fps_label(fps), effective_prefs.get().target_fps == fps)
-                        },
-                        move || apply_patch(ViewerPrefsPatch::TargetFps(fps)),
-                    ))
-                },
-            );
+            .fold(option_row("目标帧率"), |row, fps| {
+                row.child(option_chip(
+                    fps_label(fps),
+                    move || effective_prefs.get().target_fps == fps,
+                    move || apply_patch(ViewerPrefsPatch::TargetFps(fps)),
+                ))
+            });
 
         let bitrates = [
             MaxBitrate::Auto,
@@ -671,38 +662,27 @@ impl Panel {
             MaxBitrate::Mbps50,
         ]
         .into_iter()
-        .fold(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(text("码率上限")),
-            |row, bitrate| {
-                row.child(control(
-                    move || {
-                        selected_label(
-                            bitrate_label(bitrate),
-                            effective_prefs.get().max_bitrate == bitrate,
-                        )
-                    },
-                    move || apply_patch(ViewerPrefsPatch::MaxBitrate(bitrate)),
-                ))
-            },
-        );
+        .fold(option_row("码率上限"), |row, bitrate| {
+            row.child(option_chip(
+                bitrate_label(bitrate),
+                move || effective_prefs.get().max_bitrate == bitrate,
+                move || apply_patch(ViewerPrefsPatch::MaxBitrate(bitrate)),
+            ))
+        });
 
-        let toggles = view()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(control(
+        let toggles = ui_kit::row_item(LIGHT, false)
+            .justify_start()
+            .gap(px(6.0))
+            .py(px(6.0))
+            .child(preference_chip(
                 move || {
-                    if effective_prefs.get().vsync {
+                    let selected = effective_prefs.get().vsync;
+                    let label = if selected {
                         "垂直同步 · 已开启"
                     } else {
                         "垂直同步 · 已关闭"
-                    }
+                    };
+                    (label.to_owned(), selected)
                 },
                 move || {
                     apply_patch(ViewerPrefsPatch::Vsync(
@@ -710,13 +690,15 @@ impl Panel {
                     ));
                 },
             ))
-            .child(control(
+            .child(preference_chip(
                 move || {
-                    if effective_prefs.get().hide_floating_button {
+                    let selected = effective_prefs.get().hide_floating_button;
+                    let label = if selected {
                         "隐藏悬浮按钮 · 已开启"
                     } else {
                         "隐藏悬浮按钮 · 已关闭"
-                    }
+                    };
+                    (label.to_owned(), selected)
                 },
                 move || {
                     apply_patch(ViewerPrefsPatch::HideFloatingButton(
@@ -724,16 +706,22 @@ impl Panel {
                     ));
                 },
             ))
-            .child(control(
-                move || immersive_keys_label(effective_prefs.get().immersive_keys),
+            .child(preference_chip(
+                move || {
+                    let selected = effective_prefs.get().immersive_keys;
+                    (immersive_keys_label(selected).to_owned(), selected)
+                },
                 move || {
                     apply_patch(ViewerPrefsPatch::ImmersiveKeys(
                         !effective_prefs.get_untracked().immersive_keys,
                     ));
                 },
             ))
-            .child(control(
-                move || constant_fps_label(effective_prefs.get().constant_fps),
+            .child(preference_chip(
+                move || {
+                    let selected = effective_prefs.get().constant_fps;
+                    (constant_fps_label(selected).to_owned(), selected)
+                },
                 move || {
                     apply_patch(ViewerPrefsPatch::ConstantFps(
                         !effective_prefs.get_untracked().constant_fps,
@@ -742,32 +730,29 @@ impl Panel {
             ));
 
         let audio_controls = AUDIO_VOLUME_STEPS.into_iter().fold(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(text("音频"))
-                .child(control(
-                    move || viewer_sound_label(effective_prefs.get().audio_enabled),
-                    move || {
-                        apply_patch(ViewerPrefsPatch::AudioEnabled(
-                            !effective_prefs.get_untracked().audio_enabled,
-                        ));
-                    },
-                )),
+            option_row("音频").child(preference_chip(
+                move || {
+                    let selected = effective_prefs.get().audio_enabled;
+                    (viewer_sound_label(selected).to_owned(), selected)
+                },
+                move || {
+                    apply_patch(ViewerPrefsPatch::AudioEnabled(
+                        !effective_prefs.get_untracked().audio_enabled,
+                    ));
+                },
+            )),
             |row, percent| {
-                row.child(control(
-                    move || {
-                        selected_label(
-                            audio_volume_label(percent),
-                            effective_prefs.get().audio_volume_percent == percent,
-                        )
-                    },
+                row.child(option_chip(
+                    audio_volume_label(percent),
+                    move || effective_prefs.get().audio_volume_percent == percent,
                     move || apply_patch(ViewerPrefsPatch::AudioVolumePercent(percent)),
                 ))
             },
         );
+        let media = computed(move || {
+            ui.state
+                .with(|state| state.desktop_stream.media_line(ui.developer_debug.get()))
+        });
         let host_audio_line = computed(move || {
             ui.state.with(|state| {
                 state
@@ -782,44 +767,104 @@ impl Panel {
                 .with(|state| state.desktop_stream.ctrl_alt_del_line().unwrap_or_default())
         });
 
+        #[cfg(any(test, all(windows, feature = "host-runtime")))]
+        let log_action = Some(when(
+            move || ui.developer_debug.get() && crate::diagnostics::log_available(ui),
+            move || {
+                ui_kit::row_item(LIGHT, false)
+                    .border_t_1()
+                    .border_color(LIGHT.border)
+                    .justify_start()
+                    .child(control(
+                        move || {
+                            ui.state.with(|state| match state.links.log_access() {
+                                Some(crate::links::LogAccess::Redacted(_)) => "导出脱敏日志",
+                                _ => "打开本次日志",
+                            })
+                        },
+                        move || crate::diagnostics::open_log(ui),
+                    ))
+            },
+        ));
+        #[cfg(not(any(test, all(windows, feature = "host-runtime"))))]
+        let log_action = None::<AnyElement>;
+
         view()
             .flex_col()
             .gap(px(16.0))
             .child(
-                stream_card()
-                    .child(stream_heading(UiIcon::Shield, "被控端"))
-                    .child(control(
-                        move || {
-                            if host_enabled.get() {
-                                "允许远程串流本机 · 已开启"
-                            } else {
-                                "允许远程串流本机 · 已关闭"
-                            }
-                        },
-                        move || {
-                            ui.send(node::Action::DesktopStream(Action::HostEnabled(
-                                !host_enabled.get_untracked(),
-                            )));
-                        },
-                    ))
-                    .child(control(
-                        move || host_mute_label(host_mute.get()),
-                        move || {
-                            let revision = ui
-                                .state
-                                .with_untracked(|state| state.desktop_stream.host_mute_revision);
-                            let enabled = !host_mute.get_untracked();
-                            self.pending_host_mute.set(Some((revision, enabled)));
-                            ui.send(node::Action::DesktopStream(Action::UpdatePrefs(
-                                ViewerPrefsPatch::HostMuteEnabled(enabled),
-                            )));
-                        },
-                    ))
-                    .child(text(move || host_line.get()).text_color(STREAM_MUTED))
-                    .child(when(
-                        move || !host_audio_line.with(String::is_empty),
-                        move || text(move || host_audio_line.get()),
-                    ))
+                ui_kit::page_header(
+                    "桌面串流",
+                    Some("低延迟远程画面观看与被控授权".to_owned()),
+                    Some(view().child(dynamic(move || {
+                        ui_kit::badge(
+                            ui.state.with(|s| s.runtime_mode.badge_label()),
+                            ui_kit::Tone::Neutral,
+                            LIGHT,
+                        )
+                    }))),
+                    LIGHT,
+                )
+                .sticky()
+                .top(px(0.0))
+                .mt(px(-18.0))
+                .mx(move || {
+                    px(if ui.devices_home.width.get() < 780.0 {
+                        -14.0
+                    } else {
+                        -28.0
+                    })
+                }),
+            )
+            .child(
+                ui_kit::row_list(LIGHT)
+                    .child(
+                        ui_kit::row_item(LIGHT, true)
+                            .child(stream_heading(UiIcon::Shield, "被控端")),
+                    )
+                    .child(
+                        ui_kit::row_item(LIGHT, true)
+                            .justify_start()
+                            .gap(px(8.0))
+                            .child(control(
+                                move || {
+                                    if host_enabled.get() {
+                                        "允许远程串流本机 · 已开启"
+                                    } else {
+                                        "允许远程串流本机 · 已关闭"
+                                    }
+                                },
+                                move || {
+                                    ui.send(node::Action::DesktopStream(Action::HostEnabled(
+                                        !host_enabled.get_untracked(),
+                                    )));
+                                },
+                            ))
+                            .child(control(
+                                move || host_mute_label(host_mute.get()),
+                                move || {
+                                    let revision = ui.state.with_untracked(|state| {
+                                        state.desktop_stream.host_mute_revision
+                                    });
+                                    let enabled = !host_mute.get_untracked();
+                                    self.pending_host_mute.set(Some((revision, enabled)));
+                                    ui.send(node::Action::DesktopStream(Action::UpdatePrefs(
+                                        ViewerPrefsPatch::HostMuteEnabled(enabled),
+                                    )));
+                                },
+                            )),
+                    )
+                    .child(
+                        ui_kit::row_item(LIGHT, false)
+                            .justify_start()
+                            .text_size(px(12.0))
+                            .text_color(STREAM_MUTED)
+                            .child(text(move || host_line.get()).text_color(STREAM_MUTED))
+                            .child(when(
+                                move || !host_audio_line.with(String::is_empty),
+                                move || text(move || host_audio_line.get()),
+                            )),
+                    )
                     .child(each(
                         peers,
                         |peer| peer.id.clone(),
@@ -831,16 +876,9 @@ impl Panel {
                                     })
                                 })
                             });
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .px(px(12.0))
-                                .py(px(10.0))
-                                .rounded(px(8.0))
-                                .bg(STREAM_SUBTLE)
+                            ui_kit::row_item(LIGHT, false)
+                                .border_t_1()
+                                .border_color(LIGHT.border)
                                 .child(text(move || {
                                     peer.with(|peer| {
                                         crate::name_and_short_id(
@@ -869,158 +907,173 @@ impl Panel {
                     )),
             )
             .child(
-                stream_card()
-                    .child(stream_heading(UiIcon::Monitor, "观看端"))
-                    .child(when(
-                        move || open.get(),
-                        move || {
-                            view()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .px(px(14.0))
-                                .py(px(12.0))
-                                .rounded(px(10.0))
-                                .bg(CAPSULE_BG)
-                                .text_color(CAPSULE_TEXT)
-                                .child(
-                                    text(move || {
-                                        ui.state.with(|state| {
-                                            state
-                                                .desktop_stream
-                                                .viewing
-                                                .as_ref()
-                                                .map(|peer| crate::peer_label(&state.devices, peer))
-                                                .unwrap_or_default()
-                                        })
-                                    })
-                                    .font_weight(FontWeight::SEMIBOLD),
-                                )
-                                .child(text(move || {
-                                    ui.state.with(|state| state.desktop_stream.media_line())
-                                }))
-                                .child(
-                                    text(move || {
-                                        let prefs = effective_prefs.get();
-                                        format!(
-                                            "分辨率上限 {} · {}",
-                                            resolution_label(prefs.resolution_cap),
-                                            if prefs.constant_fps {
-                                                "恒定帧率"
-                                            } else {
-                                                "可变帧率"
-                                            },
-                                        )
-                                    })
-                                    .text_color(rgb(0xcbd5e1).to_packed()),
-                                )
-                                .into_element()
-                        },
-                    ))
-                    .child(when(
-                        move || !open.get(),
-                        move || {
-                            text(move || ui.state.with(|state| state.desktop_stream.media_line()))
-                                .text_color(STREAM_MUTED)
-                        },
-                    ))
-                    .child(when(
-                        move || !open.get(),
-                        move || {
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(each(
-                                    peers,
-                                    |peer| peer.id.clone(),
-                                    move |peer, _| {
-                                        control(
-                                            move || {
-                                                peer.with(|peer| {
-                                                    let name = crate::name_and_short_id(
-                                                        &peer.id,
-                                                        peer.display_name.as_deref(),
-                                                    );
-                                                    if current.with(|current| {
-                                                        current.as_ref() == Some(&peer.id)
-                                                    }) {
-                                                        format!("{name} · 已选")
-                                                    } else {
-                                                        name
-                                                    }
+                ui_kit::row_list(LIGHT)
+                    .child(
+                        ui_kit::row_item(LIGHT, true)
+                            .child(stream_heading(UiIcon::Monitor, "观看端")),
+                    )
+                    .child(
+                        view()
+                            .px(px(16.0))
+                            .py(px(10.0))
+                            .gap(px(8.0))
+                            .child(when(
+                                move || open.get(),
+                                move || {
+                                    view()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .px(px(14.0))
+                                        .py(px(12.0))
+                                        .rounded(px(10.0))
+                                        .bg(CAPSULE_BG)
+                                        .text_color(CAPSULE_TEXT)
+                                        .child(
+                                            text(move || {
+                                                ui.state.with(|state| {
+                                                    state
+                                                        .desktop_stream
+                                                        .viewing
+                                                        .as_ref()
+                                                        .map(|peer| {
+                                                            crate::peer_label(&state.devices, peer)
+                                                        })
+                                                        .unwrap_or_default()
                                                 })
-                                            },
-                                            move || {
-                                                self.peer.set(Some(
-                                                    peer.with_untracked(|peer| peer.id.clone()),
-                                                ))
-                                            },
+                                            })
+                                            .font_weight(FontWeight::SEMIBOLD),
                                         )
-                                    },
-                                ))
-                                .into_element()
-                        },
-                    ))
-                    .child(when(
-                        move || open.get(),
-                        || text("观看窗口：F11 切换全屏，Ctrl+Alt+~ 显示或收起控制条"),
-                    ))
-                    .child(when(
-                        move || open.get() || current.with(Option::is_some),
-                        move || {
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(session_control(
-                                    move || {
-                                        if open.get() {
-                                            "关闭观看窗口"
-                                        } else {
-                                            "打开观看窗口"
-                                        }
-                                    },
-                                    move || open.get(),
-                                    move || {
-                                        let action = if open.get_untracked() {
-                                            Action::Close
-                                        } else if !opening.get_untracked()
-                                            && let Some(peer) = current.get_untracked()
-                                        {
-                                            self.open_requested_at.set(Some(
-                                                ui.state.with_untracked(|state| {
-                                                    state.desktop_stream.open_requests
-                                                }),
-                                            ));
-                                            Action::Open(peer)
-                                        } else {
-                                            return;
-                                        };
-                                        ui.send(node::Action::DesktopStream(action));
-                                    },
-                                ))
-                                .child(when(
-                                    move || open.get(),
-                                    move || {
-                                        control(
-                                            || "发送 Ctrl+Alt+Del",
-                                            move || {
-                                                ui.send(node::Action::DesktopStream(
-                                                    Action::SendCtrlAltDel,
-                                                ));
-                                            },
+                                        .child(text(move || media.get()))
+                                        .child(
+                                            text(move || {
+                                                let prefs = effective_prefs.get();
+                                                format!(
+                                                    "分辨率上限 {} · {}",
+                                                    resolution_label(prefs.resolution_cap),
+                                                    if prefs.constant_fps {
+                                                        "恒定帧率"
+                                                    } else {
+                                                        "可变帧率"
+                                                    },
+                                                )
+                                            })
+                                            .text_color(rgb(0xcbd5e1).to_packed()),
                                         )
-                                    },
-                                ))
-                                .into_element()
-                        },
-                    ))
-                    .child(when(
-                        move || !ctrl_alt_del_feedback.with(String::is_empty),
-                        move || text(move || ctrl_alt_del_feedback.get()),
-                    ))
-                    .child(text("画质与显示").font_weight(FontWeight::SEMIBOLD))
+                                        .into_element()
+                                },
+                            ))
+                            .child(when(
+                                move || !open.get(),
+                                move || text(move || media.get()).text_color(STREAM_MUTED),
+                            ))
+                            .child(when(
+                                move || !open.get(),
+                                move || {
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(each(
+                                            peers,
+                                            |peer| peer.id.clone(),
+                                            move |peer, _| {
+                                                control(
+                                                    move || {
+                                                        peer.with(|peer| {
+                                                            let name = crate::name_and_short_id(
+                                                                &peer.id,
+                                                                peer.display_name.as_deref(),
+                                                            );
+                                                            if current.with(|current| {
+                                                                current.as_ref() == Some(&peer.id)
+                                                            }) {
+                                                                format!("{name} · 已选")
+                                                            } else {
+                                                                name
+                                                            }
+                                                        })
+                                                    },
+                                                    move || {
+                                                        self.peer.set(Some(peer.with_untracked(
+                                                            |peer| peer.id.clone(),
+                                                        )))
+                                                    },
+                                                )
+                                            },
+                                        ))
+                                        .into_element()
+                                },
+                            ))
+                            .child(when(
+                                move || open.get(),
+                                || text("观看窗口：F11 切换全屏，Ctrl+Alt+~ 显示或收起控制条"),
+                            ))
+                            .child(when(
+                                move || open.get() || current.with(Option::is_some),
+                                move || {
+                                    ui_kit::row_item(LIGHT, false)
+                                        .justify_start()
+                                        .px(px(0.0))
+                                        .py(px(0.0))
+                                        .gap(px(6.0))
+                                        .child(session_control(
+                                            move || {
+                                                if open.get() {
+                                                    "关闭观看窗口"
+                                                } else {
+                                                    "打开观看窗口"
+                                                }
+                                            },
+                                            move || open.get(),
+                                            move || {
+                                                let action = if open.get_untracked() {
+                                                    Action::Close
+                                                } else if !opening.get_untracked()
+                                                    && let Some(peer) = current.get_untracked()
+                                                {
+                                                    self.open_requested_at.set(Some(
+                                                        ui.state.with_untracked(|state| {
+                                                            state.desktop_stream.open_requests
+                                                        }),
+                                                    ));
+                                                    Action::Open(peer)
+                                                } else {
+                                                    return;
+                                                };
+                                                ui.send(node::Action::DesktopStream(action));
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || open.get(),
+                                            move || {
+                                                ui_kit::action_button_sm(
+                                                    "发送 Ctrl+Alt+Del",
+                                                    ButtonVariant::Secondary,
+                                                    LIGHT,
+                                                    move || {
+                                                        ui.send(node::Action::DesktopStream(
+                                                            Action::SendCtrlAltDel,
+                                                        ));
+                                                    },
+                                                )
+                                            },
+                                        ))
+                                        .into_element()
+                                },
+                            ))
+                            .child(when(
+                                move || !ctrl_alt_del_feedback.with(String::is_empty),
+                                move || text(move || ctrl_alt_del_feedback.get()),
+                            )),
+                    )
+                    .child(log_action),
+            )
+            .child(
+                ui_kit::row_list(LIGHT)
+                    .child(
+                        ui_kit::row_item(LIGHT, true)
+                            .child(text("画质与显示").font_weight(FontWeight::SEMIBOLD)),
+                    )
                     .child(codecs)
                     .child(resolutions)
                     .child(host_modes)
@@ -1031,22 +1084,22 @@ impl Panel {
                     .child(when(
                         move || host_displays.with(|displays| displays.len() > 1),
                         move || {
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(text("主机显示器 (Ctrl+Shift+D)"))
+                            option_row("主机显示器 (Ctrl+Shift+D)")
                                 .child(each(
                                     host_displays,
                                     |display| display.id,
                                     move |display, _| {
-                                        control(
+                                        preference_chip(
                                             move || {
                                                 display.with(|display| {
-                                                    selected_label(
-                                                        &display_label(display),
-                                                        active_display.get() == Some(display.id),
+                                                    let selected =
+                                                        active_display.get() == Some(display.id);
+                                                    (
+                                                        selected_label(
+                                                            &display_label(display),
+                                                            selected,
+                                                        ),
+                                                        selected,
                                                     )
                                                 })
                                             },
@@ -1435,6 +1488,7 @@ mod tests {
             }),
             with_local_member(initial),
         );
+        ui.developer_debug.set(true);
         let tick = std::cell::Cell::new(0);
         element::set_interval(Duration::from_secs(1), move || {
             tick.set(tick.get() + 1);
@@ -1493,10 +1547,14 @@ mod tests {
         let clock = Clock::manual(SystemTime::UNIX_EPOCH);
         let _clock = clock.enter();
         let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.), Points(960.)));
+        core.set_content_culling(false);
         core.mount_root(&Root::of::<StreamDuringRefresh>());
         let initial = core.commit().unwrap();
-        let [tab, cross, copy] = ["桌面串流", "跨屏", "复制诊断摘要"]
+        let [manage, cross, copy] = ["管理服务 ›", "跨屏", "复制诊断摘要"]
             .map(|label| find_press_node(&initial.items, label));
+        assert!(core.component_event(manage, EventKind::Press, &EventPayload::None));
+        let local = core.commit().unwrap();
+        let tab = find_press_node(&local.items, "观看与串流设置");
         assert!(core.component_event(tab, EventKind::Press, &EventPayload::None));
         let panel = core.commit().unwrap();
         let [

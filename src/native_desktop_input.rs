@@ -1,12 +1,15 @@
 pub use miocube_types::desktop_input::{DesktopInputEndReason, DesktopInputIssue};
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     io,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
+
+#[cfg(any(windows, test))]
+use std::collections::VecDeque;
 
 use iroh::EndpointAddr;
 use p2panda_core::VerifyingKey;
@@ -31,12 +34,9 @@ mod motion;
 mod perf;
 
 #[cfg(any(windows, test))]
-use crate::native_member_services::ServiceDatagramSender;
+use crate::native_file_transfer::{DestinationBinding, DragSource, DropDestinationStorage};
 #[cfg(any(windows, test))]
-use crate::{
-    file_transfer::{FileError, FileReceipt},
-    native_file_transfer::{DestinationBinding, DragSource, DropDestinationStorage},
-};
+use crate::native_member_services::ServiceDatagramSender;
 #[cfg(any(windows, test))]
 use motion::{DATAGRAM_BYTES, MotionTx};
 use motion::{DatagramInbox, MotionFence, MotionRx};
@@ -456,23 +456,6 @@ pub(crate) struct CompanionDragSelection {
     pub source: Arc<dyn DragSource>,
 }
 
-#[cfg(any(windows, test))]
-enum DragSourceSelection {
-    Local(OwnedFileSelection),
-    #[cfg_attr(not(windows), allow(dead_code))]
-    Companion(CompanionDragSelection),
-}
-
-#[cfg(any(windows, test))]
-impl DragSourceSelection {
-    fn descriptor(&self) -> Result<DragSelection, FileError> {
-        match self {
-            Self::Local(files) => files.drag_descriptor(),
-            Self::Companion(files) => Ok(files.descriptor.clone()),
-        }
-    }
-}
-
 // Focus generations start at one. Generation zero reports a local gesture
 // ending before there is a route, including over the Agent capture channel.
 #[cfg(windows)]
@@ -800,26 +783,17 @@ impl Drop for InboundStandby<'_> {
     }
 }
 
-struct ReleasedSelection<F = OwnedFileSelection> {
+struct ReleasedSelection {
     peer: VerifyingKey,
-    files: F,
+    files: OwnedFileSelection,
     released_at: Instant,
     holder: std::sync::Weak<()>,
 }
 
-impl<F> ReleasedSelection<F> {
+impl ReleasedSelection {
     fn held_or_recent(&self) -> bool {
         self.holder.strong_count() > 0 || self.released_at.elapsed() < Duration::from_secs(30)
     }
-}
-
-#[cfg(any(windows, test))]
-type DropResult = Result<FileReceipt, FileError>;
-
-#[cfg(any(windows, test))]
-struct CompanionDropResult {
-    peer: VerifyingKey,
-    outcome: tokio::sync::watch::Receiver<Option<DropResult>>,
 }
 
 #[cfg(any(windows, test))]
@@ -862,6 +836,7 @@ impl DragGesture {
 
 struct State {
     settings: Settings,
+    parked_host: Option<Arc<dyn DesktopHost>>,
     host: Option<Arc<dyn DesktopHost>>,
     #[cfg(any(windows, test))]
     drag_host: Option<Arc<dyn DesktopDragHost>>,
@@ -878,10 +853,6 @@ struct State {
     next_generation: u64,
     runtime: std::sync::Weak<crate::native_client::NativeClientRuntime>,
     released: BTreeMap<String, ReleasedSelection>,
-    #[cfg(any(windows, test))]
-    companion_released: BTreeMap<String, ReleasedSelection<CompanionDragSelection>>,
-    #[cfg(any(windows, test))]
-    companion_results: VecDeque<(String, CompanionDropResult)>,
     drop_error: Option<String>,
     last_reason: Option<DesktopInputEndReason>,
     standby: BTreeMap<VerifyingKey, Standby>,
@@ -954,6 +925,7 @@ impl NativeDesktopInput {
             path,
             state: Mutex::new(State {
                 settings,
+                parked_host: None,
                 host: None,
                 #[cfg(any(windows, test))]
                 drag_host: None,
@@ -970,10 +942,6 @@ impl NativeDesktopInput {
                 next_generation: 1,
                 runtime: Default::default(),
                 released: BTreeMap::new(),
-                #[cfg(any(windows, test))]
-                companion_released: BTreeMap::new(),
-                #[cfg(any(windows, test))]
-                companion_results: VecDeque::new(),
                 drop_error: None,
                 last_reason: None,
                 standby: BTreeMap::new(),
@@ -994,8 +962,19 @@ impl NativeDesktopInput {
 
     pub(crate) fn capability(&self) -> (bool, bool) {
         let state = self.state.lock().unwrap();
-        let capable = state.host.is_some();
+        let capable = state.host.is_some() || state.parked_host.is_some();
         (capable, capable && state.settings.enabled)
+    }
+
+    /// Host support, saved master switch, and live input availability.
+    pub(crate) fn provider_status(&self) -> (bool, bool, bool) {
+        let state = self.state.lock().unwrap();
+        let host = state.host.as_ref();
+        (
+            host.is_some() || state.parked_host.is_some(),
+            state.settings.enabled,
+            state.settings.enabled && host.is_some_and(|host| host.interactive()),
+        )
     }
 
     pub(crate) fn status(&self) -> DesktopInputStatus {
@@ -1010,8 +989,8 @@ impl NativeDesktopInput {
             display_sizes.insert(access.local, host.monitor_snapshot().to_vec());
         }
         DesktopInputStatus {
-            capable: host.is_some(),
-            enabled: host.is_some() && state.settings.enabled,
+            capable: host.is_some() || state.parked_host.is_some(),
+            enabled: (host.is_some() || state.parked_host.is_some()) && state.settings.enabled,
             available: host.is_some_and(|host| host.interactive()),
             drop_error: state.drop_error.clone(),
             last_reason: state.last_reason,
@@ -1208,10 +1187,6 @@ impl NativeDesktopInput {
         });
         state.released.retain(|_, file| access.can_send(file.peer));
         #[cfg(any(windows, test))]
-        state
-            .companion_released
-            .retain(|_, file| access.can_send(file.peer));
-        #[cfg(any(windows, test))]
         let revoked = {
             if state.armed_drag.as_ref().is_some_and(|armed| {
                 !desktop_declared(access, access.local)
@@ -1239,26 +1214,66 @@ impl NativeDesktopInput {
         }
     }
 
-    fn set_enabled(&self, enabled: bool) -> Result<(), ClientError> {
+    /// Park the host without changing its saved switch or restarting its workers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_suspended(&self, suspended: bool) {
+        let mut state = self.state.lock().unwrap();
+        if suspended && state.host.is_some() {
+            Self::end_focus_locked(&mut state, DesktopInputEndReason::Disabled);
+            for (_, link) in std::mem::take(&mut state.standby) {
+                link.cancel.cancel();
+            }
+            for (_, cancel) in std::mem::take(&mut state.inbound_standby) {
+                cancel.cancel();
+            }
+            #[cfg(any(windows, test))]
+            {
+                Self::clear_drag_edge_locked(&mut state);
+                if let Some(queue) = &state.captured {
+                    queue.clear();
+                }
+            }
+            state.released.clear();
+            let host = state.host.take().unwrap();
+            host.capture(false);
+            state.parked_host = Some(host);
+        } else if !suspended && let Some(host) = state.parked_host.take() {
+            host.capture(state.settings.enabled);
+            state.host = Some(host);
+        }
+    }
+
+    pub(crate) fn prepare_switch(
+        &self,
+        enabled: bool,
+    ) -> Result<crate::native_services::LocalPolicyEdit<'_>, ClientError> {
         let mut state = self.state.lock().unwrap();
         let host = state
             .host
-            .clone()
+            .as_ref()
+            .or(state.parked_host.as_ref())
+            .cloned()
             .ok_or("desktop input is unavailable on this host")?;
         let settings = Settings {
             enabled,
             layout: state.settings.layout.clone(),
         };
-        self.save(&mut state, settings)?;
-        if !enabled {
-            Self::end_focus_locked(&mut state, DesktopInputEndReason::Disabled);
-        }
-        host.capture(enabled);
-        #[cfg(any(windows, test))]
-        if !enabled && state.armed_drag.is_some() {
-            Self::clear_drag_edge_locked(&mut state);
-        }
-        Ok(())
+        Ok(crate::native_services::LocalPolicyEdit::new(
+            &self.path,
+            serde_json::to_vec(&settings)?,
+            move || {
+                state.settings = settings;
+                state.handoff_issue = None;
+                if !enabled {
+                    Self::end_focus_locked(&mut state, DesktopInputEndReason::Disabled);
+                }
+                host.capture(enabled && state.host.is_some());
+                #[cfg(any(windows, test))]
+                if !enabled && state.armed_drag.is_some() {
+                    Self::clear_drag_edge_locked(&mut state);
+                }
+            },
+        ))
     }
 
     fn save(&self, state: &mut State, settings: Settings) -> Result<(), ClientError> {
@@ -1277,6 +1292,7 @@ impl NativeDesktopInput {
         let mut state = self.state.lock().unwrap();
         Self::end_focus_locked(&mut state, DesktopInputEndReason::Closed);
         self.stop.cancel();
+        state.parked_host.take();
         state.released.clear();
         state.standby.clear();
         state.inbound_standby.clear();
@@ -1287,8 +1303,6 @@ impl NativeDesktopInput {
         {
             state.captured = None;
             state.drag_stream_adapter = None;
-            state.companion_released.clear();
-            state.companion_results.clear();
             if let Some(armed) = state.armed_drag.take() {
                 armed.cancel.cancel();
             }
@@ -1315,7 +1329,7 @@ impl NativeDesktopInput {
     ) -> Result<(), ClientError> {
         {
             let state = self.state.lock().unwrap();
-            if state.host.is_some() {
+            if state.host.is_some() || state.parked_host.is_some() {
                 return Ok(());
             }
             if self.stop.is_cancelled() {
@@ -1329,7 +1343,7 @@ impl NativeDesktopInput {
         self.install_with_hosts(runtime, captured, host.clone(), Some(host))
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn install_with_hosts(
         self: &Arc<Self>,
         runtime: &Arc<crate::native_client::NativeClientRuntime>,
@@ -1338,7 +1352,7 @@ impl NativeDesktopInput {
         drag_host: Option<Arc<dyn DesktopDragHost>>,
     ) -> Result<(), ClientError> {
         let mut state = self.state.lock().unwrap();
-        if state.host.is_some() {
+        if state.host.is_some() || state.parked_host.is_some() {
             return Ok(());
         }
         if self.stop.is_cancelled() {
@@ -1350,6 +1364,7 @@ impl NativeDesktopInput {
         state.drag_host = drag_host;
         state.captured = Some(captured.clone());
         self.tasks.lock().unwrap().extend([
+            #[cfg(windows)]
             tokio::spawn(Arc::clone(self).capture_loop(runtime.resources.clone(), captured)),
             tokio::spawn(Arc::clone(self).maintain_layout(Arc::downgrade(runtime))),
             tokio::spawn(Arc::clone(self).maintain_standby(runtime.resources.clone())),
@@ -1690,10 +1705,8 @@ impl NativeDesktopInput {
                 // Only the request to claim a release is time-bounded. File hashing
                 // and delivery run separately after that request takes the source.
                 state.released.retain(|_, f| f.held_or_recent());
-                #[cfg(any(windows, test))]
-                state.companion_released.retain(|_, f| f.held_or_recent());
                 state.access.as_ref().and_then(|access| {
-                    if !access.member(access.local) {
+                    if state.host.is_none() || !access.member(access.local) {
                         return None;
                     }
                     let layout = state.settings.layout.as_ref()?.clone();
@@ -2078,6 +2091,7 @@ impl NativeDesktopInput {
             if held && source.is_none() {
                 let mut state = self.state.lock().unwrap();
                 if !state.settings.enabled
+                    || state.host.is_none()
                     || state.focus.is_some()
                     || state.settings.layout.as_ref().map(SavedLayout::version)
                         != Some(layout.version())
@@ -2161,13 +2175,11 @@ impl NativeDesktopInput {
                         let Ok(file) = opened else {
                             continue;
                         };
-                        DragSourceSelection::Local(file)
+                        file
                     }
-                    FileDragSource::OpenedSelection(file) if !service_drag => {
-                        DragSourceSelection::Local(file)
-                    }
+                    FileDragSource::OpenedSelection(file) if !service_drag => file,
                     FileDragSource::Companion(file) if service_drag => {
-                        DragSourceSelection::Companion(file)
+                        OwnedFileSelection::from_companion(file.descriptor, file.source)
                     }
                     _ => continue,
                 };
@@ -2322,72 +2334,6 @@ impl NativeDesktopInput {
         Ok(result)
     }
 
-    #[cfg(any(windows, test))]
-    fn take_companion_drop(
-        &self,
-        peer: VerifyingKey,
-        address: EndpointAddr,
-        id: &str,
-    ) -> Option<tokio::sync::watch::Receiver<Option<DropResult>>> {
-        let mut state = self.state.lock().unwrap();
-        if !state
-            .companion_released
-            .get(id)
-            .is_some_and(|file| file.peer == peer && file.held_or_recent())
-        {
-            return None;
-        }
-        let runtime = state.runtime.upgrade()?;
-        if state.companion_results.len() >= crate::file_transfer::TASK_HISTORY {
-            let finished = state
-                .companion_results
-                .iter()
-                .position(|(_, result)| result.outcome.borrow().is_some())?;
-            state.companion_results.remove(finished);
-        }
-        let file = state.companion_released.remove(id)?.files;
-        let (done, outcome) = tokio::sync::watch::channel(None);
-        state.companion_results.push_back((
-            id.to_owned(),
-            CompanionDropResult {
-                peer,
-                outcome: outcome.clone(),
-            },
-        ));
-        let service = runtime.files.clone();
-        let resources = runtime.resources.clone();
-        service.clone().track_job(tokio::spawn(async move {
-            let mut result = Err(FileError::InvalidFile);
-            for (index, item) in file.descriptor.items.iter().enumerate() {
-                result = service
-                    .send_companion_drop_item(
-                        resources.clone(),
-                        address.clone(),
-                        item,
-                        file.source.clone(),
-                        index,
-                    )
-                    .await;
-                if result.is_err() {
-                    break;
-                }
-            }
-            done.send_replace(Some(result));
-        }));
-        Some(outcome)
-    }
-
-    #[cfg(any(windows, test))]
-    async fn await_companion_drop(
-        mut result: tokio::sync::watch::Receiver<Option<DropResult>>,
-    ) -> DropResult {
-        let outcome = result
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| FileError::Interrupted)?;
-        (*outcome).clone().expect("waited for the drop receipt")
-    }
-
     pub(crate) async fn receive(
         self: &Arc<Self>,
         transport: ServiceTransport,
@@ -2401,58 +2347,39 @@ impl NativeDesktopInput {
         let request = tokio::time::timeout(Duration::from_secs(4), stream.read_control()).await??;
         let response = match request {
             Request::TakeDroppedFile { id } => {
-                #[cfg(any(windows, test))]
-                if let Some(result) = self.take_companion_drop(peer, member_address(peer)?, &id) {
-                    stream
-                        .write_control(&Reply::DropFinished(
-                            Self::await_companion_drop(result).await,
-                        ))
-                        .await?;
-                    stream.finish()?;
-                    return Ok(());
-                }
-                let selection = {
+                let completion = {
                     let mut state = self.state.lock().unwrap();
                     if state
                         .released
                         .get(&id)
-                        .is_some_and(|f| f.peer == peer && f.held_or_recent())
+                        .is_some_and(|file| file.peer == peer && file.held_or_recent())
+                        && let Some(runtime) = state.runtime.upgrade()
                     {
-                        state.released.remove(&id).zip(state.runtime.upgrade())
+                        let group = crate::native_client::allocate_service_handle(
+                            &runtime.service_handles,
+                        )?;
+                        let address = member_address(peer)?;
+                        let source = state.released.remove(&id).expect("matched release");
+                        // Register before unlocking: a result query after the take
+                        // must see the Files group even if this stream is lost.
+                        Some(runtime.files.submit_drop(
+                            runtime.resources.clone(),
+                            address,
+                            group,
+                            source.files,
+                        ))
                     } else {
                         None
                     }
                 };
-                if let Some((source, runtime)) = selection {
-                    let address = member_address(peer)?;
-                    let group =
-                        crate::native_client::allocate_service_handle(&runtime.service_handles)?;
-                    let reply = runtime.files.submit_drop(
-                        runtime.resources.clone(),
-                        address,
-                        group,
-                        source.files,
-                    );
-                    drop(runtime);
-                    Reply::DropFinished(match reply {
-                        Ok(done) => done.wait().await,
-                        Err(error) => Err(error),
-                    })
-                } else {
-                    Reply::Rejected
+                match completion {
+                    Some(Ok(done)) => Reply::DropFinished(done.wait().await),
+                    Some(Err(error)) => Reply::DropFinished(Err(error)),
+                    None => Reply::Rejected,
                 }
             }
             Request::DiscardDroppedFile { id } => {
                 let mut state = self.state.lock().unwrap();
-                #[cfg(any(windows, test))]
-                if state
-                    .companion_released
-                    .get(&id)
-                    .is_some_and(|source| source.peer == peer)
-                {
-                    state.companion_released.remove(&id);
-                }
-
                 if state
                     .released
                     .get(&id)
@@ -2466,32 +2393,16 @@ impl NativeDesktopInput {
                 let holder = Arc::new(());
                 {
                     let mut state = self.state.lock().unwrap();
-                    #[cfg(any(windows, test))]
-                    let companion_holder = state
-                        .companion_released
+                    let selection = state
+                        .released
                         .get_mut(&id)
                         .filter(|file| {
                             file.peer == peer
                                 && file.holder.strong_count() == 0
                                 && file.held_or_recent()
                         })
-                        .map(|file| &mut file.holder);
-                    #[cfg(not(any(windows, test)))]
-                    let companion_holder: Option<&mut std::sync::Weak<()>> = None;
-                    if let Some(slot) = companion_holder {
-                        *slot = Arc::downgrade(&holder);
-                    } else {
-                        let selection = state
-                            .released
-                            .get_mut(&id)
-                            .filter(|file| {
-                                file.peer == peer
-                                    && file.holder.strong_count() == 0
-                                    && file.held_or_recent()
-                            })
-                            .ok_or("drop unavailable")?;
-                        selection.holder = Arc::downgrade(&holder);
-                    }
+                        .ok_or("drop unavailable")?;
+                    selection.holder = Arc::downgrade(&holder);
                 }
                 stream.write_control(&Reply::Holding).await?;
                 // EOF or peer loss releases this ownership. A successful Take
@@ -2505,26 +2416,6 @@ impl NativeDesktopInput {
                 return Ok(());
             }
             Request::DroppedFileResult { id } => {
-                #[cfg(any(windows, test))]
-                {
-                    let result = self
-                        .state
-                        .lock()
-                        .unwrap()
-                        .companion_results
-                        .iter()
-                        .find(|(task, result)| task == &id && result.peer == peer)
-                        .map(|(_, result)| result.outcome.clone());
-                    if let Some(result) = result {
-                        stream
-                            .write_control(&Reply::DropFinished(
-                                Self::await_companion_drop(result).await,
-                            ))
-                            .await?;
-                        stream.finish()?;
-                        return Ok(());
-                    }
-                }
                 let completion = self
                     .state
                     .lock()
@@ -2850,7 +2741,7 @@ async fn write_entry(
     Ok(())
 }
 
-fn member_pair(access: &ServiceAccess, peer: VerifyingKey) -> bool {
+pub(crate) fn member_pair(access: &ServiceAccess, peer: VerifyingKey) -> bool {
     peer != access.local && access.member(access.local) && access.member(peer)
 }
 
@@ -3064,7 +2955,7 @@ async fn prepare_focus(
         .filter(|crossing| crossing.target == peer);
     let edge = approach.edge.opposite();
     let transport = connect_transport(resources, peer).await?;
-    let datagrams = transport.datagram_sender(DATAGRAM_BYTES);
+    let datagrams = transport.datagrams(DATAGRAM_BYTES);
     let mut stream = transport.stream(true).await?;
     let exchange = async {
         write_entry(
@@ -3309,14 +3200,8 @@ impl Lease {
         captured: &CaptureQueue,
         file: Option<(OwnedFileSelection, CancellationToken)>,
     ) -> Result<(), ClientError> {
-        self.control_with_selection(
-            resources,
-            approach,
-            captured,
-            file.map(|(selection, live)| (DragSourceSelection::Local(selection), live)),
-            None,
-        )
-        .await
+        self.control_with_selection(resources, approach, captured, file, None)
+            .await
     }
 
     #[cfg(any(windows, test))]
@@ -3325,7 +3210,7 @@ impl Lease {
         resources: &ResourceEndpoint,
         mut approach: Approach,
         captured: &CaptureQueue,
-        mut file: Option<(DragSourceSelection, CancellationToken)>,
+        mut file: Option<(OwnedFileSelection, CancellationToken)>,
         arm: Option<CancellationToken>,
     ) -> Result<(), ClientError> {
         if file.is_some() {
@@ -3333,7 +3218,7 @@ impl Lease {
         }
         let descriptor = file
             .as_ref()
-            .map(|(file, _)| file.descriptor())
+            .map(|(file, _)| file.drag_descriptor())
             .transpose()?;
         let Some(point) = self.current_edge(&approach, file.is_some())? else {
             return Ok(());
@@ -3588,7 +3473,11 @@ impl Lease {
                 event = captured.recv() => event,
             };
             match next {
-                Capture::Event { generation, captured_at, input } if generation == self.generation => {
+                Capture::Event {
+                    generation,
+                    captured_at,
+                    input,
+                } if generation == self.generation => {
                     if matches!(input, Input::Motion(_)) {
                         motion.perf.raw_events += 1;
                     }
@@ -3609,7 +3498,9 @@ impl Lease {
                         let (delta, merged) = captured.drain_motion(generation, delta);
                         motion.perf.raw_events += merged;
                         motion.perf.coalesced_events += merged;
-                        motion.send_motion(&mut send, (focus, grant), delta, &self.stop.token).await?;
+                        motion
+                            .send_motion(&mut send, (focus, grant), delta, &self.stop.token)
+                            .await?;
                         continue;
                     }
                     if file.is_some()
@@ -3647,30 +3538,15 @@ impl Lease {
                             drag.cancel.cancel();
                         }
                         let id = descriptor.id().to_owned();
-                        match file {
-                            DragSourceSelection::Local(files) => {
-                                state.released.insert(
-                                    id.clone(),
-                                    ReleasedSelection {
-                                        peer: self.peer,
-                                        files,
-                                        released_at: Instant::now(),
-                                        holder: Default::default(),
-                                    },
-                                );
-                            }
-                            DragSourceSelection::Companion(files) => {
-                                state.companion_released.insert(
-                                    id.clone(),
-                                    ReleasedSelection {
-                                        peer: self.peer,
-                                        files,
-                                        released_at: Instant::now(),
-                                        holder: Default::default(),
-                                    },
-                                );
-                            }
-                        }
+                        state.released.insert(
+                            id.clone(),
+                            ReleasedSelection {
+                                peer: self.peer,
+                                files: file,
+                                released_at: Instant::now(),
+                                holder: Default::default(),
+                            },
+                        );
                         Some(id)
                     } else {
                         None
@@ -3683,7 +3559,6 @@ impl Lease {
                     {
                         let mut state = self.owner.state.lock().unwrap();
                         state.released.remove(&id);
-                        state.companion_released.remove(&id);
                     }
                     result?;
                 }
@@ -4186,7 +4061,10 @@ impl Lease {
             // OLE still needs the actual pointer at the latched position, but
             // a reliable input sharing a motion fence must still be handled.
             #[cfg(any(windows, test))]
-            let delta = if released_drag.as_ref().is_some_and(|drag| drag.release_pending()) {
+            let delta = if released_drag
+                .as_ref()
+                .is_some_and(|drag| drag.release_pending())
+            {
                 stall = None;
                 Point::default()
             } else {
@@ -4375,7 +4253,11 @@ impl Lease {
             let pressed = &state.focus.as_ref().expect("focus owned by lease").pressed;
             let started = Instant::now();
             self.host.inject(Input::Motion(delta))?;
-            (!pressed.keys.is_empty(), !pressed.buttons.is_empty(), started)
+            (
+                !pressed.keys.is_empty(),
+                !pressed.buttons.is_empty(),
+                started,
+            )
         };
         perf.injected(started);
         let after = self.host.cursor()?;
@@ -4581,16 +4463,13 @@ impl NativeClient {
         let runtime = self.runtime();
         runtime.require_ready()?;
         runtime.desktop_input.install(&runtime)?;
-        let _writer =
-            crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
-        let node = runtime.node.lock().await;
-        let mut service = runtime.services.lock().await;
-        service
-            .declare_desktop_input(&node, &runtime.files, runtime.desktop_input.capability())
+        runtime
+            .policy
+            .commit_desktop_input(&runtime.desktop_input, None)
             .await
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) async fn install_desktop_input_with_hosts(
         &self,
         captured: Arc<CaptureQueue>,
@@ -4602,12 +4481,9 @@ impl NativeClient {
         runtime
             .desktop_input
             .install_with_hosts(&runtime, captured, host, drag_host)?;
-        let _writer =
-            crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
-        let node = runtime.node.lock().await;
-        let mut service = runtime.services.lock().await;
-        service
-            .declare_desktop_input(&node, &runtime.files, runtime.desktop_input.capability())
+        runtime
+            .policy
+            .commit_desktop_input(&runtime.desktop_input, None)
             .await
     }
 
@@ -4667,17 +4543,9 @@ impl NativeClient {
     pub async fn set_desktop_input_enabled(&self, enabled: bool) -> Result<(), ClientError> {
         let runtime = self.runtime();
         runtime.require_ready()?;
-        let _writer =
-            crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
-        let node = runtime.node.lock().await;
-        let mut service = runtime.services.lock().await;
-        let access = service.access_shared(&node)?;
-        if !access.member(access.local) {
-            return Err("desktop input requires membership".into());
-        }
-        runtime.desktop_input.set_enabled(enabled)?;
-        service
-            .declare_desktop_input(&node, &runtime.files, runtime.desktop_input.capability())
+        runtime
+            .policy
+            .commit_desktop_input(&runtime.desktop_input, Some(enabled))
             .await
     }
 
@@ -4703,40 +4571,67 @@ impl NativeClient {
         peer: VerifyingKey,
         allowed: bool,
     ) -> Result<(), ClientError> {
-        let runtime = self.runtime();
-        runtime.require_ready()?;
-        let _writer =
-            crate::native_services::NativeServices::lock_policy_writer(&runtime.services).await;
-        let node = runtime.node.lock().await;
-        let mut services = runtime.services.lock().await;
-        let access = services.access_shared(&node)?;
-        if !member_pair(&access, peer) {
-            return Err("desktop input permission requires a current member".into());
-        }
-        let mut current = access.ledger.rule(access.local, SERVICE);
-        current.rule.guests = false;
-        if allowed {
-            current.rule.denied.remove(&peer);
-            if !current.rule.members {
-                current.rule.allowed.insert(peer);
-            }
-        } else {
-            current.rule.denied.insert(peer);
-        }
-        services
-            .apply(
-                &node,
-                &runtime.files,
-                crate::service_policy::ServiceAction::SetRule {
-                    provider: access.local,
-                    service: SERVICE,
-                    previous: current.revision,
-                    rule: current.rule,
-                },
-            )
-            .await?;
-        Ok(())
+        self.set_local_service_peer_rule(SERVICE, peer, allowed)
+            .await
     }
+}
+
+/// Exercise the member requests from an already released gesture, without a desktop host.
+#[cfg(test)]
+pub(crate) async fn assert_failed_drop_roundtrip(
+    sender: &NativeClient,
+    receiver: &NativeClient,
+    files: OwnedFileSelection,
+    target: PathBuf,
+) -> Result<(), ClientError> {
+    use crate::file_transfer::FileError;
+
+    let from = sender.status().await.node.node_id;
+    let to = receiver.status().await.node.node_id;
+    let selection = files.drag_descriptor()?;
+    let id = selection.id().to_owned();
+    for client in [sender, receiver] {
+        let runtime = client.runtime();
+        runtime.desktop_input.state.lock().unwrap().runtime = Arc::downgrade(&runtime);
+    }
+    let runtime = receiver.runtime();
+    assert!(matches!(
+        drop_request(
+            &runtime.resources,
+            from,
+            Request::TakeDroppedFile { id: id.clone() }
+        )
+        .await?,
+        Reply::Rejected
+    ));
+    sender
+        .runtime()
+        .desktop_input
+        .state
+        .lock()
+        .unwrap()
+        .released
+        .insert(
+            id.clone(),
+            ReleasedSelection {
+                peer: to,
+                files,
+                released_at: Instant::now(),
+                holder: Default::default(),
+            },
+        );
+    let outcome = runtime
+        .desktop_input
+        .receive_drop(from, selection, target, None)?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), outcome).await??,
+        Err(FileError::SourceFailed.to_string())
+    );
+    assert!(matches!(
+        drop_request(&runtime.resources, from, Request::DroppedFileResult { id }).await?,
+        Reply::DropFinished(Err(FileError::SourceFailed))
+    ));
+    Ok(())
 }
 
 #[cfg(test)]

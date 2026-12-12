@@ -64,6 +64,7 @@ import uuid
 from cargo_cache import ARTIFACTS
 from pin_artifact import create_active_directory, directory_is_active
 from nsh_windows_ops import (
+    _service_prefix_ps,
     DEFAULT_PAIRS_FILE,
     DEFAULT_RUNTIME_DIR,
     NATIVE_CLI_UTF8_PS,
@@ -89,6 +90,7 @@ from nsh_windows_ops import (
     run_doctor,
     run_powershell_json,
     run_service_powershell_json,
+    service_bundle_files,
     sha256_file,
     start_host,
     stop_host,
@@ -1075,15 +1077,11 @@ def parse_stream_media_line(line: str) -> dict | None:
 
 def matches_stream_codec(line: str, codec: str) -> bool:
     meta = STREAM_CODEC_META.get(codec.lower())
-    if not meta or not line:
+    if not meta or not line or not line.startswith("实时观看 · "):
         return False
-    low = line.lower()
-    return (
-        "fps" in low
-        and "kbps" in low
-        and meta["encoderPrefix"] in low
-        and "d3d11va" in low
-    )
+    media = parse_stream_media_line(line)
+    return bool(media and (media["encoder"] or "").lower().startswith(meta["encoderPrefix"])
+                and (media["decoder"] or "").lower() == meta["decoder"])
 
 
 def find_peer_action_button(texts: list[str], prefix: str, peer_name: str, *, strict: bool = False) -> str | None:
@@ -1191,6 +1189,7 @@ def _maybe_shot(
 ) -> str | None:
     if not enabled:
         return None
+    _require_product_ui(host_binding)
     out = run_dir / "screenshots" / filename
     ui_screenshot(host_binding.target, out_path=out, window_contains=window_contains)
     return str(out)
@@ -1246,39 +1245,12 @@ def _maybe_shots_pair(
     )
 
 
-def _ensure_toggle_on(binding: HostBinding, *, tab: str, enable_button: str) -> bool:
-    _open_fixture_tab(binding, tab)
-    dump = ui_dump(binding.target)
-    if any(t == enable_button for t in dump.get("texts") or []):
-        ui_click(binding.target, text=enable_button)
-        _poll_ui(
-            binding.target,
-            lambda d: not any(t == enable_button for t in d.get("texts") or []),
-            timeout=12,
-            interval=0.12,
-        )
-        return True
-    return False
-
-
 def _find_anchor(dump: dict, computer_name: str) -> str | None:
-    target = computer_name.lower()
-    texts = [
-        t
-        for t in (dump.get("texts") or [])
-        if not t.startswith(("链路：", "服务：", "最近错误："))
-    ]
-    for text in texts:
-        if text.lower() == target:
-            return text
-    for text in texts:
-        low = text.lower()
-        if low.startswith(target + " · ") or low.startswith(target + " "):
-            return text
-    for text in texts:
-        if target in text.lower():
-            return text
-    return None
+    # Never use a diagnostic, a prefix match or the first of two same-name peers.
+    pattern = re.compile(re.escape(computer_name) + r"(?: · [\w-]{12})?", re.IGNORECASE)
+    matches = [t for t in dump.get("texts", [])
+               if not t.startswith(("链路：", "服务：", "最近错误：")) and pattern.fullmatch(t)]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _read_clipboard_text(binding: HostBinding, *, timeout: float = 30) -> str:
@@ -1302,6 +1274,19 @@ try {
     return str(parse_exec_ps_json(res, binding.target.name).get("text") or "")
 
 
+def _link_row(dump, peer_name):
+    anchor = _find_anchor(dump, peer_name)
+    if not anchor:
+        return []
+    texts = dump["texts"]
+    start = texts.index(anchor) + 1
+    # Each member has one Ping control, including when a probe is running.
+    pings = [i for i in range(start, len(texts)) if texts[i] in ("Ping", "停止 Ping")]
+    if not pings:
+        return []
+    return texts[start:pings[1] if len(pings) > 1 else len(texts)]
+
+
 def run_link_scenario(
     initiator: HostBinding,
     peer: HostBinding,
@@ -1314,26 +1299,32 @@ def run_link_scenario(
 ) -> dict:
     peer_name = names[peer.target.name]
     modes = link_modes or ["channel-1"]
-    ui_click(initiator.target, text="链路信息")
-    dump0 = ui_dump(initiator.target)
-    anchor = _find_anchor(dump0, peer_name)
+    with _fixture_cleanup() as cleanup:
+        _prepare_product_ui(initiator, cleanup)
+        _open_peer_action(initiator, peer_name, "连接与权限")
+        dump = _open_fixture_tab(initiator, "链路信息", peer_name=peer_name)
+        return _probe_link(initiator, peer_name, dump, run_dir, screenshots, modes, link_seconds)
 
-    # Stop any leftover active ping or throughput run before starting cleanly.
-    if any(t == "停止 Ping" for t in dump0.get("texts") or []):
-        try:
-            ui_click(initiator.target, text="停止 Ping", after_text=anchor, after_exact=bool(anchor))
-        except RuntimeError:
-            ui_click(initiator.target, text="停止 Ping")
-        _poll_ui(initiator.target, lambda d: not any(t == "停止 Ping" for t in d.get("texts") or []), timeout=12)
-    if any(t == "停止测速" for t in dump0.get("texts") or []):
-        try:
-            ui_click(initiator.target, text="停止测速", after_text=anchor, after_exact=bool(anchor))
-        except RuntimeError:
-            ui_click(initiator.target, text="停止测速")
-        _poll_ui(initiator.target, lambda d: not any(t == "停止测速" for t in d.get("texts") or []), timeout=12)
+
+def _probe_link(initiator, peer_name, dump, run_dir, screenshots, modes, link_seconds):
+    anchor = _find_anchor(dump, peer_name)
+
+    def click(label):
+        ui_click(initiator.target, text=label, after_text=anchor, after_exact=True)
+
+    def wait_for(label):
+        return _wait_ui(initiator, lambda d: label in _link_row(d, peer_name), f"{peer_name}: {label}")
+
+    # Never stop an unrelated member's active probe.
+    if "停止 Ping" in _link_row(dump, peer_name):
+        click("停止 Ping")
+        dump = wait_for("Ping")
+    if "停止测速" in _link_row(dump, peer_name):
+        click("停止测速")
+        wait_for(LINK_MODE_BUTTONS[modes[0]])
 
     # 1. Live Ping verification
-    ui_click(initiator.target, text="Ping", after_text=anchor, after_exact=bool(anchor))
+    click("Ping")
     ping_line = None
     shot_ping = None
     try:
@@ -1341,17 +1332,16 @@ def run_link_scenario(
         deadline = time.monotonic() + 12.0
         while time.monotonic() < deadline:
             d = ui_dump(initiator.target)
-            hits = [t for t in d.get("texts") or [] if "Ping #" in t and "成功" in t]
+            row = _link_row(d, peer_name)
+            hits = [t for t in row if "Ping #" in t and "成功" in t and "停止 Ping" in row]
             if hits:
                 ping_line = hits[0]
                 break
             time.sleep(0.15)
         shot_ping = _maybe_shot(screenshots, initiator, run_dir, "link-ping.png")
     finally:
-        try:
-            ui_click(initiator.target, text="停止 Ping", after_text=anchor, after_exact=bool(anchor))
-        except RuntimeError:
-            pass
+        click("停止 Ping")
+        wait_for("Ping")
     if not ping_line:
         raise RuntimeError(f"Ping did not record a successful round on {initiator.target.name}")
 
@@ -1377,9 +1367,11 @@ def run_link_scenario(
             if obj.get("event") == "link-throughput":
                 before_max_ts = max(before_max_ts, int(obj.get("unixMs") or 0))
 
-        ui_click(initiator.target, text=button_label, after_text=anchor, after_exact=bool(anchor))
+        wait_for(button_label)
+        click(button_label)
         shot_probe = None
         try:
+            wait_for("停止测速")
             if screenshots:
                 time.sleep(max(0.6, probe_duration - 0.5))
                 shot_name = "link-throughput.png" if len(modes) == 1 else f"link-throughput-{mode}.png"
@@ -1387,7 +1379,7 @@ def run_link_scenario(
             else:
                 time.sleep(probe_duration)
         finally:
-            ui_click(initiator.target, text="停止测速", after_text=anchor, after_exact=bool(anchor))
+            click("停止测速")
         if shot_probe:
             shot_list.append(shot_probe)
 
@@ -1488,13 +1480,193 @@ def _fixture_cleanup(*, on_error_only: bool = False):
                 raise FixtureCleanupError("fixture cleanup failed: " + "; ".join(map(str, errors)))
 
 
-def _open_fixture_tab(binding, tab):
-    if tab in ("键鼠共享", "剪贴板"):
-        ui_click(binding.target, text="跨屏")
-    found, _ = _poll_ui(binding.target, lambda d: tab in d.get("texts", []), timeout=15)
+_WORKBENCH = {"设备", "跨屏", "网络", "设置"}
+_REMOVED_NAV = {"文件传输", "桌面串流", "链路信息"}
+_DEBUG_BUTTONS = {"实时诊断", "复制诊断摘要"}
+_DEBUG_SWITCH = "开发者诊断（Debug）开关"
+_DEVICE_SEARCH = "搜索设备名称或节点 ID"
+_STREAM_MASTER = ("允许远程串流本机 · 已关闭", "允许远程串流本机 · 已开启")
+
+
+def _buttons(dump):
+    return {c["name"] for c in dump.get("controls", []) if c["controlType"] == "Button"}
+
+
+def _wait_ui(binding, predicate, description, *, timeout=15):
+    found, dump = _poll_ui(binding.target, predicate, timeout=timeout)
     if not found:
-        raise RuntimeError(f"[{binding.target.name}] fixture tab {tab!r} is missing")
-    ui_click(binding.target, text=tab)
+        raise RuntimeError(f"[{binding.target.name}] timed out waiting for {description}")
+    return dump
+
+
+def _click_nav(binding, label):
+    _wait_ui(binding, lambda d: label in _buttons(d), label)
+    ui_click(binding.target, text=label)
+
+
+def _open_root(binding, root, entry):
+    _click_nav(binding, root)
+    back = {"设备": "← 返回全部设备", "设置": "← 返回设置"}.get(root)
+
+    def ready(d):
+        buttons = _buttons(d)
+        return (entry in buttons or (root == "设备" and _DEVICE_SEARCH in d["texts"])
+                or (entry == "开发者选项" and _DEBUG_SWITCH in d["texts"]))
+
+    dump = _wait_ui(binding, lambda d: ready(d) or back in _buttons(d), entry)
+    if not ready(dump):
+        ui_click(binding.target, text=back)
+        dump = _wait_ui(binding, ready, entry)
+    if root == "设备" and _DEVICE_SEARCH in dump["texts"]:
+        # Clear only the device filter. Do not send keystrokes to a foreground viewer.
+        _service_console(binding, build_ui_helpers_ps() + f"""
+$w = Get-MioCubeMainWindow -NoActivate
+$edit = @(Walk-UiElements $w.Root | Where-Object {{
+    $_.ControlType -eq 'Edit' -and $_.Name -ceq {ps_quote(_DEVICE_SEARCH)}
+}})
+if ($edit.Count -eq 1) {{
+    $value = $null
+    if ($edit[0].Element.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$value) -and
+        $value.Current.Value) {{ $value.SetValue('') }}
+}}
+@{{ ok = $true }} | ConvertTo-Json -Compress
+""")
+    return dump
+
+
+def _debug_state(dump):
+    # A missing window, a partial tree and a half-mounted strip are not Debug OFF.
+    buttons = _buttons(dump)
+    if not _WORKBENCH <= buttons:
+        return None
+    if legacy := buttons & _REMOVED_NAV:
+        raise RuntimeError(f"obsolete MioCube sidebar buttons: {sorted(legacy)}")
+    present = buttons & _DEBUG_BUTTONS
+    if present == _DEBUG_BUTTONS:
+        return True
+    if not present:
+        return False
+    return None
+
+
+def _workbench(binding):
+    return _wait_ui(binding, lambda d: _debug_state(d) is not None, "v3 workbench and Debug state")
+
+
+def _require_product_ui(binding):
+    if _debug_state(_workbench(binding)):
+        raise RuntimeError(f"[{binding.target.name}] developer diagnostics visible in product UI")
+
+
+def _toggle_debug_switch(binding, enabled):
+    # Prefer the provider's state. For a Switch without TogglePattern, ui_click
+    # additionally verifies the window and hit point before a physical click.
+    result = _service_console(binding, build_ui_helpers_ps() + f"""
+$w = Get-MioCubeMainWindow -NoActivate
+$switches = @(Walk-UiElements $w.Root | Where-Object {{ $_.Name -ceq {ps_quote(_DEBUG_SWITCH)} }})
+if ($switches.Count -ne 1) {{ throw 'expected one developer diagnostics switch' }}
+$el = $switches[0].Element
+$pattern = $null
+$toggle = $el.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)
+if ($toggle) {{
+    $state = $pattern.Current.ToggleState
+    if ($state -eq 'Indeterminate') {{ throw 'indeterminate developer diagnostics switch' }}
+    if (($state -eq 'On') -ne {"$true" if enabled else "$false"}) {{ $pattern.Toggle() }}
+}} elseif ($el.Current.IsOffscreen -or $el.Current.BoundingRectangle.IsEmpty) {{
+    throw 'developer diagnostics switch is not visible'
+}}
+@{{ handled = $toggle }} | ConvertTo-Json -Compress
+""")
+    if not result["handled"]:
+        ui_click(binding.target, text=_DEBUG_SWITCH)
+
+
+def _set_debug(binding, enabled):
+    if _debug_state(_workbench(binding)) == enabled:
+        return
+    page = _open_root(binding, "设置", "开发者选项")
+    if _DEBUG_SWITCH not in page["texts"]:
+        ui_click(binding.target, text="开发者选项")
+    page = _wait_ui(binding, lambda d: _DEBUG_SWITCH in d["texts"] and _debug_state(d) is not None,
+                    _DEBUG_SWITCH)
+    if _debug_state(page) == enabled:
+        return
+    try:
+        _toggle_debug_switch(binding, enabled)
+    except (PsTransportError, subprocess.TimeoutExpired):
+        # The click may have landed. Re-read the current window, never replay.
+        if not _poll_ui(binding.target, lambda d: _debug_state(d) == enabled, timeout=15)[0]:
+            raise
+        return
+    _wait_ui(binding, lambda d: _debug_state(d) == enabled, f"developer Debug={enabled}")
+
+
+def _prepare_product_ui(binding, cleanup, *, diagnostics=False):
+    original = _debug_state(_workbench(binding))
+    if original or diagnostics:
+        # Register before business changes. Restoration re-reads the live PID
+        # and is a no-op if we already returned to the original state.
+        cleanup(_set_debug, binding, original)
+    if original:
+        _set_debug(binding, False)
+
+
+def _stream_panel_ready(dump):
+    texts = dump["texts"]
+    return "被控端" in texts and "观看端" in texts and any(label in texts for label in _STREAM_MASTER)
+
+
+def _open_fixture_tab(binding, tab, *, peer_name=None):
+    # Legacy fixture keys describe intent only. Never invoke a page title.
+    if tab in ("文件传输", "桌面串流"):
+        _open_root(binding, "设备", "管理服务 ›")
+        _click_nav(binding, "管理服务 ›")
+        if tab == "桌面串流":
+            _click_nav(binding, "观看与串流设置")
+            return _wait_ui(binding, _stream_panel_ready, "stream host and viewer controls")
+        _click_nav(binding, "全部传输任务")
+        return _wait_ui(binding, lambda d: "传输记录" in d["texts"] and
+                        any(t in d["texts"] for t in ("开启文件接收", "关闭文件接收")), "all transfers")
+    if tab in ("键鼠共享", "剪贴板"):
+        _click_nav(binding, "跨屏")
+        _click_nav(binding, tab)
+        service = "剪贴板接力" if tab == "剪贴板" else tab
+        return _wait_ui(binding, lambda d: any(prefix + service in d["texts"] for prefix in ("开启", "关闭")),
+                        service)
+    if tab == "链路信息" and peer_name:
+        _open_root(binding, "设置", "链路与测速")
+        ui_click(binding.target, text="链路与测速")
+        return _wait_ui(binding, lambda d: _link_row(d, peer_name), f"Ping for {peer_name}")
+    if tab == "诊断与身份":
+        _open_root(binding, "设置", tab)
+        ui_click(binding.target, text="诊断与身份")
+        return _wait_ui(binding, lambda d: "诊断与日志" in d["texts"] and
+                        "复制脱敏诊断摘要" in _buttons(d), "diagnostic summary")
+    raise ValueError(f"unknown or incomplete v3 fixture route {tab!r}")
+
+
+def _open_peer_action(binding, peer_name, action):
+    if action not in ("文件", "连接与权限", "看桌面"):
+        raise ValueError(f"unknown device action {action!r}")
+    _open_root(binding, "设备", "详情 ›")
+
+    def ready(d):
+        anchor = _find_anchor(d, peer_name)
+        return anchor and "详情 ›" in d["texts"][d["texts"].index(anchor) + 1:]
+
+    cards = _wait_ui(binding, ready, f"device card for {peer_name}")
+    ui_click(binding.target, text="详情 ›", after_text=_find_anchor(cards, peer_name), after_exact=True)
+    # 看桌面 can also appear on every card. Wait for detail navigation
+    # before allowing it to match, even on a slow UI refresh.
+    _wait_ui(binding, lambda d: {"连接与权限", action} <= _buttons(d) and "详情 ›" not in _buttons(d),
+             f"{peer_name} detail: {action}")
+    ui_click(binding.target, text=action)
+    if action == "文件":
+        return _wait_ui(binding, lambda d: any(t.casefold() == f"文件 · {peer_name}".casefold()
+                                               for t in d["texts"]), f"Files for {peer_name}")
+    if action == "连接与权限":
+        return _wait_ui(binding, lambda d: "刷新权限" in _buttons(d), "peer permissions")
+    return _wait_ui(binding, _stream_panel_ready, "peer viewer controls")
 
 
 def _click_fixture_setting(binding, tab, current, expected, *, restore=False):
@@ -1521,8 +1693,7 @@ def _click_fixture_setting(binding, tab, current, expected, *, restore=False):
 
 
 def _enable_fixture_setting(binding, tab, enable, disable, cleanup) -> tuple[bool, dict]:
-    _open_fixture_tab(binding, tab)
-    dump = ui_dump(binding.target)
+    dump = _open_fixture_tab(binding, tab)
     texts = dump.get("texts", [])
     if disable in texts:
         return False, dump
@@ -1566,6 +1737,8 @@ def run_clipboard_scenario(
     screenshots: bool,
 ) -> dict:
     with _fixture_cleanup() as cleanup:
+        for binding in (initiator, peer):
+            _prepare_product_ui(binding, cleanup)
         return _run_clipboard_scenario(initiator, peer, names, run_dir, file_mb, screenshots, cleanup)
 
 
@@ -2257,6 +2430,8 @@ def run_files_scenario(
     receiver_sid: str | None = None,
 ) -> dict:
     with _fixture_cleanup() as cleanup:
+        for binding in (initiator, peer):
+            _prepare_product_ui(binding, cleanup)
         return _run_files_scenario(initiator, peer, names, run_dir, file_mb, screenshots, receiver_sid, cleanup)
 
 
@@ -2526,6 +2701,10 @@ for ($r = 0; $r -lt 20; $r++) {{
         lambda: send_complete(dup_filename, dup_collision_filename),
     )
     second["settled"] = True
+    # The unfiltered task list above is authoritative. Also check that the
+    # sender-specific view exposes this run's received file and its actions.
+    _open_peer_action(peer, sender_name, "文件")
+    receive_complete(dup_collision_filename, "打开文件")
     shot_init, shot_peer = _maybe_shots_pair(
         screenshots, initiator, "files-initiator.png", peer, "files-peer.png", run_dir
     )
@@ -2583,15 +2762,20 @@ def _find_monitor_layout_lines(texts: list[str]) -> list[str]:
     return [t for t in texts if "像素" in t and "台显示器" in t]
 
 
-def _prep_input_host(binding: HostBinding, expected_peer_name: str) -> tuple[bool, dict]:
-    toggled = _ensure_toggle_on(binding, tab="键鼠共享", enable_button="开启键鼠共享")
-    _, dump = _poll_ui(
-        binding.target,
+def _layout_status(texts):
+    return next((t for t in texts if re.fullmatch(r"布局 v\d+ · (?:已同步|\d+ 台待同步)", t)), None)
+
+
+def _prep_input_host(binding: HostBinding, expected_peer_name: str, cleanup) -> tuple[bool, dict]:
+    toggled, _ = _enable_fixture_setting(binding, "键鼠共享", "开启键鼠共享", "关闭键鼠共享", cleanup)
+    dump = _wait_ui(
+        binding,
         lambda d: (
-            any(expected_peer_name.lower() in t.lower() for t in d.get("texts") or [])
+            _layout_status(d["texts"])
+            and any(expected_peer_name.lower() in t.lower() for t in d.get("texts") or [])
             and any(DESKTOP_INPUT_FORCE_RECLAIM_LABEL in t or "归还键鼠" in t for t in d.get("texts") or [])
         ),
-        timeout=12,
+        "peer, layout revision and force-reclaim control", timeout=12,
     )
     return toggled, dump
 
@@ -2604,11 +2788,21 @@ def run_input_scenario(
     *,
     screenshots: bool,
 ) -> dict:
+    with _fixture_cleanup() as cleanup:
+        for binding in (initiator, peer):
+            _prepare_product_ui(binding, cleanup, diagnostics=True)
+        return _run_input_scenario(initiator, peer, names, run_dir, screenshots, cleanup)
+
+
+def _run_input_scenario(initiator, peer, names, run_dir, screenshots, cleanup):
+    # The public sync label omits the revision. Compare versions and the
+    # before/after error sets while both workbenches expose their debug strip.
+    _parallel_two(lambda: _set_debug(initiator, True), lambda: _set_debug(peer, True))
     peer_name = names[peer.target.name]
     init_name = names[initiator.target.name]
     (init_toggled, d_init), (peer_toggled, d_peer) = _parallel_two(
-        lambda: _prep_input_host(initiator, peer_name),
-        lambda: _prep_input_host(peer, init_name),
+        lambda: _prep_input_host(initiator, peer_name, cleanup),
+        lambda: _prep_input_host(peer, init_name, cleanup),
     )
     toggled = {
         initiator.target.name: init_toggled,
@@ -2631,7 +2825,7 @@ def run_input_scenario(
     # Layout save sync check (`编辑屏幕摆放` -> `保存布局`)
     opened_editor = False
     clicked_save = False
-    prev_layout_line = next((t for t in init_texts if t.startswith("布局 v")), None)
+    prev_version = _layout_status(init_texts).split(" · ", 1)[0]
     try:
         if any(t == "保存布局" for t in init_texts):
             ui_click(initiator.target, text="保存布局")
@@ -2647,15 +2841,13 @@ def run_input_scenario(
             if has_save:
                 ui_click(initiator.target, text="保存布局")
                 clicked_save = True
-        if clicked_save:
-            _poll_ui(
-                initiator.target,
-                lambda d: (
-                    not any(t == "保存布局" for t in d.get("texts") or [])
-                    or next((t for t in d.get("texts") or [] if t.startswith("布局 v")), None) != prev_layout_line
-                ),
-                timeout=12,
-            )
+        if not clicked_save:
+            raise RuntimeError("DesktopInput layout editor did not expose 保存布局")
+        _wait_ui(
+            initiator,
+            lambda d: (line := _layout_status(d["texts"])) and line.split(" · ", 1)[0] != prev_version,
+            "a new saved layout revision", timeout=12,
+        )
     finally:
         if opened_editor and not clicked_save:
             try:
@@ -2677,10 +2869,14 @@ def run_input_scenario(
     peer_errors = [e for e in _find_desktop_input_errors(peer_after_texts) if e not in peer_errors_before]
     init_monitors = _find_monitor_layout_lines(init_after_texts)
     peer_monitors = _find_monitor_layout_lines(peer_after_texts)
-    init_layout_line = next((t for t in init_after_texts if t.startswith("布局 v")), None)
-    peer_layout_line = next((t for t in peer_after_texts if t.startswith("布局 v")), None)
+    init_layout_line = _layout_status(init_after_texts)
+    peer_layout_line = _layout_status(peer_after_texts)
+    if not init_layout_line or not peer_layout_line:
+        raise RuntimeError("DesktopInput layout version missing after save")
 
-    ui_click(initiator.target, text="复制诊断摘要")
+    _parallel_two(lambda: _set_debug(initiator, False), lambda: _set_debug(peer, False))
+    _open_fixture_tab(initiator, "诊断与身份")
+    ui_click(initiator.target, text="复制脱敏诊断摘要")
     summary_text = ""
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
@@ -2690,7 +2886,9 @@ def run_input_scenario(
         time.sleep(0.1)
     leaked = [pat for pat in SECRET_PATTERNS if pat.lower() in summary_text.lower()]
     if not summary_text.strip():
-        raise RuntimeError("复制诊断摘要 produced empty clipboard text")
+        raise RuntimeError("复制脱敏诊断摘要 produced empty clipboard text")
+    if not any(marker in summary_text for marker in ("MioCube", "链路", "服务")):
+        raise RuntimeError("clipboard did not contain a MioCube diagnostic summary")
     if leaked:
         raise RuntimeError(f"diagnostic summary leaked sensitive token patterns: {leaked}")
     if not init_sees_peer or not peer_sees_init or not init_after_sees_peer or not peer_after_sees_init:
@@ -2712,6 +2910,7 @@ def run_input_scenario(
             f"DesktopInput monitor geometry missing after layout save: init={init_monitors}, peer={peer_monitors}"
         )
 
+    _parallel_two(lambda: _open_fixture_tab(initiator, "键鼠共享"), lambda: _open_fixture_tab(peer, "键鼠共享"))
     shot_init, shot_peer = _maybe_shots_pair(
         screenshots, initiator, "input-initiator.png", peer, "input-peer.png", run_dir
     )
@@ -2741,22 +2940,101 @@ def run_input_scenario(
 
 
 def _first_button_after(dump: dict, anchor: str | None) -> str | None:
-    """Return the first Button label immediately following `anchor` (scoped to that row)."""
-    seen = anchor is None
-    for ctrl in dump.get("controls") or []:
-        cname = str(ctrl.get("name") or "")
+    """Stop at the next member or viewer section if this row has no button."""
+    seen = False
+    for ctrl in dump["controls"]:
+        label = ctrl["name"]
         if not seen:
-            if cname == anchor:
-                seen = True
-            continue
-        if ctrl.get("controlType") == "Button":
-            return cname
+            seen = label == anchor
+        elif label == "观看端" or re.search(r" · [\w-]{12}$", label):
+            break
+        elif ctrl["controlType"] == "Button":
+            return label
     return None
 
 
+def _stream_grant(dump, peer_name):
+    texts = dump["texts"]
+    if "被控端" not in texts or "观看端" not in texts:
+        return None
+    section = texts[texts.index("被控端") + 1:texts.index("观看端")]
+    anchor = _find_anchor({"texts": section}, peer_name)
+    if not anchor:
+        return None
+    button = _first_button_after(dump, anchor)
+    if button in ("开启被控授权", "立即撤权"):
+        return anchor, button
+    return None
+
+
+def _allow_stream_viewer(host, peer_name, cleanup):
+    def current(d):
+        return _stream_grant(d, peer_name)
+
+    anchor, button = current(_wait_ui(host, current, f"stream grant for {peer_name}"))
+    if button == "立即撤权":
+        return False
+
+    def change(label, expected):
+        ui_click(host.target, text=label, after_text=anchor, after_exact=True, stop_at="^观看端$")
+        _wait_ui(host, lambda d: current(d) == (anchor, expected), expected)
+
+    def revoke():
+        _open_fixture_tab(host, "桌面串流")
+        row = _wait_ui(host, lambda d: (grant := current(d)) and grant[0] == anchor, f"stream grant for {anchor}")
+        if current(row)[1] == "立即撤权":
+            change("立即撤权", "开启被控授权")
+
+    cleanup(revoke)
+    change("开启被控授权", "立即撤权")
+    return True
+
+
 def _stream_panel_texts(peer: HostBinding) -> list[str]:
-    ui_click(peer.target, text="桌面串流")
-    return list(ui_dump(peer.target).get("texts") or [])
+    dump = ui_dump(peer.target)
+    if not _stream_panel_ready(dump):
+        dump = _open_fixture_tab(peer, "桌面串流")
+    return dump["texts"]
+
+
+def _viewer_buttons(dump):
+    texts = dump["texts"]
+    if "观看端" not in texts:
+        return []
+    return [c["name"] for c in dump["controls"][texts.index("观看端") + 1:] if c["controlType"] == "Button"]
+
+
+def _select_viewer_choice(peer, label):
+    selected = f"{label} · 已选"
+    dump = _wait_ui(peer, lambda d: any(t in _viewer_buttons(d) for t in (label, selected)), label)
+    if selected not in _viewer_buttons(dump):
+        ui_click(peer.target, text=label, after_text="观看端", after_exact=True)
+        _wait_ui(peer, lambda d: selected in _viewer_buttons(d), selected)
+
+
+def _select_stream_peer(peer, name):
+    def candidate(d):
+        return _find_anchor({"texts": [t.removesuffix(" · 已选") for t in _viewer_buttons(d)]}, name)
+
+    dump = _wait_ui(peer, candidate, f"viewer target {name}")
+    _select_viewer_choice(peer, candidate(dump))
+
+
+def _viewer_action(peer, label):
+    _stream_panel_texts(peer)
+    _wait_ui(peer, lambda d: label in _viewer_buttons(d), label)
+    ui_click(peer.target, text=label, after_text="观看端", after_exact=True)
+
+
+def _stream_shots(peer, run_dir, prefix, codec):
+    _set_debug(peer, False)
+    _open_fixture_tab(peer, "桌面串流")
+    selected = STREAM_CODEC_META[codec]["button"] + " · 已选"
+    _wait_ui(peer, lambda d: {selected, "关闭观看窗口"} <= set(_viewer_buttons(d)), "live viewer selection")
+    return [
+        _maybe_shot(True, peer, run_dir, f"{prefix}-{codec}-control.png"),
+        _maybe_shot(True, peer, run_dir, f"{prefix}-{codec}-viewer.png", window_contains="桌面串流"),
+    ]
 
 
 def _sample_stream_latency(
@@ -3041,6 +3319,8 @@ def run_stream_scenario(
     service_sas: bool = False,
 ) -> dict:
     with _fixture_cleanup() as cleanup:
+        _prepare_product_ui(initiator, cleanup)
+        _prepare_product_ui(peer, cleanup, diagnostics=True)
         return _run_stream_scenario(
             initiator, peer, names, run_dir, screenshots=screenshots, stream_codecs=stream_codecs,
             stream_fullscreen=stream_fullscreen, stream_parsec=stream_parsec, stream_audio=stream_audio,
@@ -3078,56 +3358,17 @@ def _run_stream_scenario(
             exec_ps_on_host(initiator.target, build_display_wake_ps(), session1=True, sta=False, timeout=25),
             initiator.target.name,
         )
-        ui_click(initiator.target, text="桌面串流")
-        h_dump = ui_dump(initiator.target)
-        toggled_master = False
-        if any(t == "允许远程串流本机 · 已关闭" for t in h_dump.get("texts") or []):
-            cleanup(
-                _click_fixture_setting, initiator, "桌面串流",
-                "允许远程串流本机 · 已开启", "允许远程串流本机 · 已关闭", restore=True,
-            )
-            ui_click(initiator.target, text="允许远程串流本机 · 已关闭")
-            toggled_master = True
-            _, h_dump = _poll_ui(
-                initiator.target,
-                lambda d: any(t == "允许远程串流本机 · 已开启" for t in d.get("texts") or []),
-                timeout=12,
-            )
-        h_anchor = _find_anchor(h_dump, peer_name)
-        row_btn = _first_button_after(h_dump, h_anchor)
-        if row_btn == "开启被控授权":
-            def revoke_stream_grant():
-                ui_click(initiator.target, text="桌面串流")
-                row = _first_button_after(ui_dump(initiator.target), h_anchor)
-                if row == "开启被控授权":
-                    return
-                if row != "立即撤权":
-                    raise RuntimeError(f"missing stream grant control for {peer_name}")
-                ui_click(initiator.target, text=row, after_text=h_anchor, after_exact=bool(h_anchor))
-                restored, _ = _poll_ui(
-                    initiator.target, lambda d: _first_button_after(d, h_anchor) == "开启被控授权",
-                )
-                if not restored:
-                    raise RuntimeError(f"stream grant for {peer_name} was not restored")
-
-            cleanup(revoke_stream_grant)
-            ui_click(initiator.target, text="开启被控授权", after_text=h_anchor, after_exact=bool(h_anchor))
-            _poll_ui(
-                initiator.target,
-                lambda d: _first_button_after(d, h_anchor) == "立即撤权",
-                timeout=12,
-            )
+        toggled_master, h_dump = _enable_fixture_setting(initiator, "桌面串流", *_STREAM_MASTER, cleanup)
+        granted = _allow_stream_viewer(initiator, peer_name, cleanup)
+        if granted or toggled_master:
             # Allow the updated grant record to replicate over the live member link.
-            time.sleep(0.35)
-        elif toggled_master:
             time.sleep(0.35)
         h_texts = list(h_dump.get("texts") or [])
         orig_host_mute_toggle = toggle_state(h_texts, STREAM_HOST_MUTE_LABEL)
         return wake, orig_host_mute_toggle
 
     def _prep_stream_viewer():
-        ui_click(peer.target, text="桌面串流")
-        return ui_dump(peer.target)
+        return _open_fixture_tab(peer, "桌面串流")
 
     (wake_info, orig_host_mute_toggle), v_dump = _parallel_two(
         _prep_stream_host, _prep_stream_viewer
@@ -3180,42 +3421,16 @@ def _run_stream_scenario(
                 if unmuted.get("muted"):
                     raise RuntimeError(f"failed to unmute pinned host speaker prior to --stream-audio test: {unmuted}")
                 pre_host_mute = unmuted
-        # Ensure initiator peer is selected on viewer (peer button appears after "观看端" as "<NAME> · <short_id>").
-        if not any(init_name.lower() in t.lower() and "已选" in t for t in v_dump.get("texts") or []):
-            seen_viewer_section = False
-            candidate = None
-            for ctrl in v_dump.get("controls") or []:
-                cname = str(ctrl.get("name") or "")
-                if not seen_viewer_section:
-                    if cname == "观看端":
-                        seen_viewer_section = True
-                    continue
-                if ctrl.get("controlType") == "Button" and cname.lower().startswith(init_name.lower()):
-                    candidate = cname
-                    break
-            if candidate:
-                ui_click(peer.target, text=candidate, after_text="观看端", after_exact=True)
-                _, v_dump = _poll_ui(
-                    peer.target,
-                    lambda d: any(init_name.lower() in t.lower() and "已选" in t for t in d.get("texts") or []),
-                    timeout=12,
-                )
-
-        first_button = STREAM_CODEC_META[codecs[0]]["button"]
-        if not any(t == f"{first_button} · 已选" for t in v_dump.get("texts") or []):
-            try:
-                ui_click(peer.target, text=first_button, after_text="观看端", after_exact=True)
-                _poll_ui(
-                    peer.target,
-                    lambda d: any(t == f"{first_button} · 已选" for t in d.get("texts") or []),
-                    timeout=12,
-                )
-            except RuntimeError:
-                pass
-
+        # Exercise the product shortcut after authorization has propagated.
+        # It selects the host; opening the separate window is still explicit.
+        _open_peer_action(peer, init_name, "看桌面")
+        _select_stream_peer(peer, init_name)
+        _select_viewer_choice(peer, STREAM_CODEC_META[codecs[0]]["button"])
         viewer_opened = True
-        ui_click(peer.target, text="打开观看窗口", after_text="观看端", after_exact=True)
+        _viewer_action(peer, "打开观看窗口")
 
+        _set_debug(peer, True)
+        _open_fixture_tab(peer, "桌面串流")
         for idx, codec in enumerate(codecs):
             meta = STREAM_CODEC_META[codec]
             btn_label = meta["button"]
@@ -3235,14 +3450,7 @@ def _run_stream_scenario(
                         )
                     )
                     time.sleep(0.35)
-                cur_dump = ui_dump(peer.target)
-                if not any(t == f"{btn_label} · 已选" for t in cur_dump.get("texts") or []):
-                    ui_click(peer.target, text=btn_label, after_text="观看端", after_exact=True)
-                    _poll_ui(
-                        peer.target,
-                        lambda d: any(t == f"{btn_label} · 已选" for t in d.get("texts") or []),
-                        timeout=12,
-                    )
+                _select_viewer_choice(peer, btn_label)
 
             wait_seconds = 15.0 if idx == 0 else 12.0
             matched_line = None
@@ -3270,25 +3478,6 @@ def _run_stream_scenario(
             if stream_parsec:
                 steady_latency_ms = _sample_stream_latency(peer, codec, host=initiator)
                 check_stream_latency_budget(steady_latency_ms)
-            codec_shots: list[str] = []
-            ctrl_shot = _maybe_shot(screenshots, peer, run_dir, f"{shot_prefix}-{codec}-control.png")
-            if ctrl_shot:
-                codec_shots.append(ctrl_shot)
-                shot_list.append(ctrl_shot)
-            try:
-                view_shot = _maybe_shot(
-                    screenshots,
-                    peer,
-                    run_dir,
-                    f"{shot_prefix}-{codec}-viewer.png",
-                    window_contains="桌面串流",
-                )
-                if view_shot:
-                    codec_shots.append(view_shot)
-                    shot_list.append(view_shot)
-            except Exception:
-                pass
-
             codec_results.append(
                 {
                     "codec": codec,
@@ -3301,7 +3490,7 @@ def _run_stream_scenario(
                     "encoder": parsed["encoder"],
                     "decoder": parsed["decoder"],
                     "audio": parsed.get("audio"),
-                    "screenshots": codec_shots,
+                    "screenshots": [],
                 }
             )
 
@@ -3465,8 +3654,20 @@ def _run_stream_scenario(
                 audio_info["afterCodecSwitchAudio"] = after_switch_audio
                 audio_info["afterCodecSwitchMute"] = after_switch_mute
 
+            # Keep the panel mounted throughout each measurement, including
+            # live audio. Return to the product UI only between samples.
+            if screenshots:
+                shots = _stream_shots(peer, run_dir, shot_prefix, codec)
+                codec_results[-1]["screenshots"] = shots
+                shot_list.extend(shots)
+                if idx + 1 < len(codecs) or stream_parsec or service_sas:
+                    _set_debug(peer, True)
+                    _open_fixture_tab(peer, "桌面串流")
+
         if stream_parsec:
             parsec_info = run_stream_parsec_checks(peer, codecs[-1])
+        if not service_sas:
+            _set_debug(peer, False)
         try:
             if stream_parsec:
                 _set_stream_toggle(peer, STREAM_IMMERSIVE_LABEL, True)
@@ -3510,6 +3711,9 @@ def _run_stream_scenario(
 
         sas_info = _exercise_service_sas(initiator, peer, codecs[-1]) if service_sas else None
 
+        if service_sas:
+            _set_debug(peer, False)
+
         # Verify same-peer DesktopInput auto-suspension while viewer is open
         _open_fixture_tab(peer, "键鼠共享")
         suspended_seen, _ = _poll_ui(
@@ -3522,9 +3726,7 @@ def _run_stream_scenario(
         if service_sas:
             _close_service_viewer(peer)
         else:
-            ui_click(peer.target, text="桌面串流")
-            _poll_ui(peer.target, lambda d: "关闭观看窗口" in d.get("texts", []), timeout=12)
-            ui_click(peer.target, text="关闭观看窗口")
+            _viewer_action(peer, "关闭观看窗口")
         viewer_opened = False
         if stream_audio and audio_info is not None and pre_host_mute is not None:
             expected_dev_id = pre_host_mute.get("deviceId")
@@ -3553,9 +3755,7 @@ def _run_stream_scenario(
         # Forced host kill + restart startup-recovery verification (--stream-audio).
         if stream_audio and audio_info is not None and pre_host_mute and pre_host_mute.get("hasOutputDevice"):
             expected_dev_id = pre_host_mute.get("deviceId")
-            ui_click(peer.target, text="桌面串流")
-            _poll_ui(peer.target, lambda d: any(t == "打开观看窗口" for t in d.get("texts") or []), timeout=12)
-            ui_click(peer.target, text="打开观看窗口", after_text="观看端", after_exact=True)
+            _viewer_action(peer, "打开观看窗口")
             viewer_opened = True
             mute_deadline = time.monotonic() + 12.0
             crash_engaged = _query_host_audio_mute(initiator)
@@ -3592,9 +3792,7 @@ def _run_stream_scenario(
                     f"host speaker unexpectedly unmuted immediately on forced kill before restart recovery: {muted_after_kill}"
                 )
             # Close viewer first so restarting host does not immediately re-enter an active stream and re-mute.
-            ui_click(peer.target, text="桌面串流")
-            _poll_ui(peer.target, lambda d: any(t == "关闭观看窗口" for t in d.get("texts") or []), timeout=12)
-            ui_click(peer.target, text="关闭观看窗口")
+            _viewer_action(peer, "关闭观看窗口")
             viewer_opened = False
             restart_info = start_host(
                 initiator.target,
@@ -3615,6 +3813,7 @@ def _run_stream_scenario(
             # Wait for the freshly restarted host to re-establish its live peer link
             # before post-run cleanup or reverse-direction scenarios start.
             reconnect_doctor = run_doctor([initiator, peer], wait_direct=20)
+            _require_product_ui(initiator)
             audio_info["crashRecovery"] = {
                 "kill": kill_info,
                 "mutedAfterKill": muted_after_kill,
@@ -3636,8 +3835,7 @@ def _run_stream_scenario(
                 if service_sas:
                     _close_service_viewer(peer)
                 else:
-                    ui_click(peer.target, text="桌面串流")
-                    ui_click(peer.target, text="关闭观看窗口")
+                    _viewer_action(peer, "关闭观看窗口")
             except Exception as error:
                 if failure is None:
                     raise
@@ -3767,7 +3965,7 @@ def _service_dir(binding: HostBinding) -> str:
 
 def _service_admin(binding: HostBinding, body: str, *, timeout: int = 45) -> dict:
     script = (
-        f"$installDir = [IO.Path]::GetFullPath({_service_dir(binding)})\n"
+        _service_prefix_ps(binding.install_dir) + "Assert-MioServicePath (Get-MioService)\n" +
         f"$expectedServicePid = {int(binding.target.service_pid or 0)}\n"
         "$ErrorActionPreference = 'Stop'\n" + body
     )
@@ -3898,24 +4096,34 @@ if ($proc.MainWindowHandle -eq 0) {{ throw 'open the validated MioCube companion
 
 
 def _cold_install(args, bindings, run_dir, evidence):
-    source = args.service_bundle or resolve_binary(args.mode, None).parent
-    for name in ("MioCube-Onboarding.exe", "miocube.exe"):
-        if not (source / name).is_file():
-            raise FileNotFoundError(f"provide a prebuilt service bundle containing {source / name}")
-    media = source / "media-runtime"
-    if not media.is_dir():
-        media = DEFAULT_RUNTIME_DIR
     with ExitStack() as stage:
-        # Deploy the existing binaries and media with the service helper's rollback and integrity check.
         bundle = Path(stage.enter_context(tempfile.TemporaryDirectory(dir=run_dir, prefix="service-bundle-")))
-        for name in ("MioCube-Onboarding.exe", "miocube.exe"):
-            (bundle / name).symlink_to((source / name).resolve())
-        (bundle / "media-runtime").mkdir()
-        for name in REQUIRED_MEDIA_DLLS:
-            path = media / name
-            if not path.is_file():
-                raise FileNotFoundError(f"stage the prebuilt Windows media runtime: missing {path}")
-            (bundle / "media-runtime" / name).symlink_to(path.resolve())
+        # Snapshot one published profile, including its pinned Wintun pair. Never
+        # reconstruct a service bundle from loose binaries in Cargo's target/.
+        with ExitStack() as reading:
+            source = args.service_bundle
+            if source is None:
+                lock = reading.enter_context((ARTIFACTS / ".pin.lock").open("a"))
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                releases = sorted((ARTIFACTS / "runs").glob(f"win-nsh-{args.mode}-*"), reverse=True)
+                source = next((p for p in releases if p.is_dir() and not directory_is_active(p)), None)
+                if source is None:
+                    raise FileNotFoundError(f"no published {args.mode} service bundle; provide --service-bundle")
+            for path in service_bundle_files(source):
+                dest = bundle / path.relative_to(source)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, dest)
+            media = source / "media-runtime"
+            if not media.is_dir():
+                media = DEFAULT_RUNTIME_DIR
+            for name in REQUIRED_MEDIA_DLLS:
+                dest = bundle / "media-runtime" / name
+                if not dest.is_file():
+                    dest.parent.mkdir(exist_ok=True)
+                    shutil.copyfile(media / name, dest)
+        service_bundle_files(bundle)  # Verify the snapshot before contacting either host.
+        if not _distinct_machines(bindings):
+            raise ValueError("both targets refer to the same Windows machine")
         for binding in bindings:
             preflight_cold_service_host(binding.target, binding.install_dir)
 
@@ -4729,6 +4937,8 @@ def _run_service_drag(source, receiver, names, cleanup, evidence=None):
         snapshot = _snapshot_drag_layout(binding, tag)
         receipt["layoutBackup"][binding.target.name] = snapshot["backup"]
         layout.append((binding, snapshot))
+    _prepare_product_ui(source, cleanup, diagnostics=True)
+    _prepare_product_ui(receiver, cleanup)
     for binding, other in ((source, receiver), (receiver, source)):
         _, dump = _enable_fixture_setting(binding, "键鼠共享", "开启键鼠共享", "关闭键鼠共享", cleanup)
         other_name = names[other.target.name]
@@ -4742,18 +4952,19 @@ def _run_service_drag(source, receiver, names, cleanup, evidence=None):
         elif deny not in dump.get("texts", []):
             raise RuntimeError(f"[{binding.target.name}] missing DesktopInput policy for {other_name}")
 
-
+    _set_debug(source, True)
+    _open_fixture_tab(source, "键鼠共享")
     receiver_name = names[receiver.target.name]
     selected = f"已选 {receiver_name}"
     # Selecting the exact peer resets its numeric offset field; the direction action saves 0.
     texts = ui_dump(source.target).get("texts", [])
     ui_click(source.target, text=selected if selected in texts else receiver_name)
-    ready, dump = _poll_ui(source.target, lambda d: all(label in d.get("texts", []) for label in (
+    ready, dump = _poll_ui(source.target, lambda d: _layout_status(d["texts"]) and all(label in d.get("texts", []) for label in (
         selected, "右侧", f"禁止 {receiver_name} 控制此设备",
     )))
     if not ready:
         raise RuntimeError(f"could not select the right-side layout for {receiver_name}")
-    previous = next((t.split(" · ", 1)[0] for t in dump["texts"] if t.startswith("布局 v")), None)
+    previous = _layout_status(dump["texts"]).split(" · ", 1)[0]
     layout_changed.append(True)  # A lost reply can still save the layout.
     ui_click(source.target, text="右侧")
     synced, _ = _poll_ui(source.target, lambda d: (
@@ -4765,6 +4976,7 @@ def _run_service_drag(source, receiver, names, cleanup, evidence=None):
     if not synced:
         raise RuntimeError("right-side zero-offset DesktopInput layout did not sync")
 
+    _set_debug(source, False)
     _enable_fixture_setting(receiver, "文件传输", "开启文件接收", "关闭文件接收", cleanup)
     _allow_fixture_files_sender(receiver, names[source.target.name], cleanup)
     cleanup(_cleanup_drag_fixture, receiver, tag)
@@ -4905,10 +5117,11 @@ def _service_files(args, bindings, run_dir, evidence):
         if (stopped and (replacement.target.companion_pid == stopped["companionPid"] or
                          replacement.target.service_pid != stopped["servicePid"])):
             raise RuntimeError("replacement companion is not a new process under the original SCM PID")
-        _open_fixture_tab(replacement, "文件传输")
-        # This label is populated from the live Conn #4 receive-folder
-        # operation; without its attachment the service returns an error.
-        location = _detect_peer_receive_dir(replacement)
+        with _fixture_cleanup() as restore:
+            _prepare_product_ui(replacement, restore)
+            _open_fixture_tab(replacement, "文件传输")
+            # This label requires a live Conn #4 attachment, not just a window.
+            location = _detect_peer_receive_dir(replacement)
         attached = _service_admin(replacement, _SERVICE_PROCS_PS + rf"""
 Confirm-MioServiceProcess
 if ($companions.Count -ne 1 -or $companions[0].ProcessId -ne {replacement.target.companion_pid}) {{
@@ -5797,6 +6010,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _distinct_machines(bindings: list[HostBinding]) -> bool:
+    identities = {
+        run_powershell_json(binding.target, r"""
+@{ id = (Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid) } |
+    ConvertTo-Json -Compress
+""")["id"].lower()
+        for binding in bindings
+    }
+    return len(identities) == len(bindings)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -5819,14 +6043,8 @@ def main(argv: list[str] | None = None) -> int:
     bindings = resolve_bindings(pair=args.pair, hosts=args.hosts, pairs_file=args.pairs_file)
     if len(bindings) != 2:
         parser.error(f"exactly 2 distinct Windows hosts are required, got {len(bindings)} after resolving aliases")
-    identities = {
-        run_powershell_json(binding.target, r"""
-@{ id = (Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid) } |
-    ConvertTo-Json -Compress
-""")["id"].lower()
-        for binding in bindings
-    }
-    if len(identities) != 2:
+    cold = args.service_mode and args.service_scenarios == ["cold-install"]
+    if not cold and not _distinct_machines(bindings):
         parser.error("both targets refer to the same Windows machine")
     if args.reverse:
         bindings = [bindings[1], bindings[0]]
@@ -5994,6 +6212,7 @@ def _execute_e2e(
                                 "streamViewer": s_viewer.target.name,
                                 "seconds": round(time.monotonic() - rt0, 2),
                                 "error": str(sub_exc),
+                                **({"cleanupErrors": sub_exc.__notes__} if getattr(sub_exc, "__notes__", None) else {}),
                             }
                         )
                 res = {

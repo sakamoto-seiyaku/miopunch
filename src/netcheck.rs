@@ -3,9 +3,17 @@
 //! A local address is not proof of Internet access. UDP and NAT properties
 //! require observations on the relevant UDP socket. Probes must be async and
 //! cancellation-safe; gateway probing is opt-in.
-use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
-use futures_util::{stream::FuturesUnordered, StreamExt};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use iroh::endpoint::{RestrictedEndpoint, UdpObservation};
+use n0_watcher::Watcher as _;
 use serde::{Deserialize, Serialize};
+use std::{
+    future::Future,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 pub type ProbeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -79,10 +87,19 @@ impl NetcheckReport {
         let mut report = self.clone();
         for (index, relay) in report.relays.iter_mut().enumerate() {
             let origin = public_origin(&relay.url);
-            relay.url = origin.as_ref().map(|(url, _)| url.to_string()).unwrap_or_default();
-            relay.name = origin.map(|(_, host)| host).unwrap_or_else(|| format!("Relay {}", index + 1));
+            relay.url = origin
+                .as_ref()
+                .map(|(url, _)| url.to_string())
+                .unwrap_or_default();
+            relay.name = origin
+                .map(|(_, host)| host)
+                .unwrap_or_else(|| format!("Relay {}", index + 1));
         }
-        report.preferred_relay = report.relays.iter().find(|r| r.preferred && r.reachable).map(|r| r.name.clone());
+        report.preferred_relay = report
+            .relays
+            .iter()
+            .find(|r| r.preferred && r.reachable)
+            .map(|r| r.name.clone());
         report.summary_zh = summary(report.summary_code).into();
         report.diagnostics_redacted = true;
         report
@@ -94,12 +111,48 @@ impl NetcheckReport {
 
     pub fn format_human(&self) -> String {
         let report = self.sanitized();
-        let option = |value: Option<bool>| match value { Some(true) => "是", Some(false) => "否", None => "未知" };
-        let endpoint = |value: &Option<ObservedEndpoint>| value.as_ref().map(|v| v.address.to_string()).unwrap_or_else(|| "未知".into());
-        let mut out = format!("网络体检\n  本地 IPv4:       {}\n  本地 IPv6:       {}\n  UDP 观测:        {}\n  公网 IPv4:       {}\n  公网 IPv6:       {}\n  映射随目标变化:  {}\n  NAT 回环:        {}\n  UPnP / NAT-PMP / PCP: {} / {} / {}\n  强制门户疑似:    {}\n  结论:            {}\n", option(report.local_ipv4), option(report.local_ipv6), if report.udp_available { "成功" } else { "未成功" }, endpoint(&report.ipv4), endpoint(&report.ipv6), option(report.mapping_varies_by_dest_ip), option(report.hairpinning), option(report.port_mapping.upnp), option(report.port_mapping.nat_pmp), option(report.port_mapping.pcp), option(report.captive_portal_suspected), report.summary_zh);
+        let option = |value: Option<bool>| match value {
+            Some(true) => "是",
+            Some(false) => "否",
+            None => "未知",
+        };
+        let endpoint = |value: &Option<ObservedEndpoint>| {
+            value
+                .as_ref()
+                .map(|v| v.address.to_string())
+                .unwrap_or_else(|| "未知".into())
+        };
+        let mut out = format!(
+            "网络体检\n  本地 IPv4:       {}\n  本地 IPv6:       {}\n  UDP 观测:        {}\n  公网 IPv4:       {}\n  公网 IPv6:       {}\n  映射随目标变化:  {}\n  NAT 回环:        {}\n  UPnP / NAT-PMP / PCP: {} / {} / {}\n  强制门户疑似:    {}\n  结论:            {}\n",
+            option(report.local_ipv4),
+            option(report.local_ipv6),
+            if report.udp_available {
+                "成功"
+            } else {
+                "未成功"
+            },
+            endpoint(&report.ipv4),
+            endpoint(&report.ipv6),
+            option(report.mapping_varies_by_dest_ip),
+            option(report.hairpinning),
+            option(report.port_mapping.upnp),
+            option(report.port_mapping.nat_pmp),
+            option(report.port_mapping.pcp),
+            option(report.captive_portal_suspected),
+            report.summary_zh
+        );
         for relay in &report.relays {
-            let latency = relay.rtt_ms.map(|v| format!("{v} ms")).unwrap_or_else(|| "不可达或超时".into());
-            out.push_str(&format!("  Relay {}: {} ({}){}\n", relay.name, latency, relay.url, if relay.preferred { " [首选]" } else { "" }));
+            let latency = relay
+                .rtt_ms
+                .map(|v| format!("{v} ms"))
+                .unwrap_or_else(|| "不可达或超时".into());
+            out.push_str(&format!(
+                "  Relay {}: {} ({}){}\n",
+                relay.name,
+                latency,
+                relay.url,
+                if relay.preferred { " [首选]" } else { "" }
+            ));
         }
         out
     }
@@ -116,14 +169,57 @@ pub struct NatObservation {
     pub captive_portal_suspected: Option<bool>,
 }
 
+impl NatObservation {
+    pub(crate) fn from_endpoint(endpoint: &RestrictedEndpoint) -> Self {
+        Self::from_snapshot(&endpoint.udp_observation().get())
+    }
+
+    fn from_snapshot(snapshot: &UdpObservation) -> Self {
+        let UdpObservation::Fresh {
+            addresses,
+            mapping_varies_by_dest,
+            ..
+        } = snapshot
+        else {
+            return Self::default();
+        };
+        // A retained Fresh snapshot can expire or be superseded by a new network generation.
+        if !snapshot.is_fresh() {
+            return Self::default();
+        }
+        let observed = |address| ObservedEndpoint {
+            address,
+            // The aggregate comparison is not evidence for either family separately.
+            mapping_varies_by_dest_ip: None,
+        };
+        Self {
+            ipv4: addresses
+                .iter()
+                .copied()
+                .find(SocketAddr::is_ipv4)
+                .map(observed),
+            ipv6: addresses
+                .iter()
+                .copied()
+                .find(SocketAddr::is_ipv6)
+                .map(observed),
+            mapping_varies_by_dest_ip: *mapping_varies_by_dest,
+            ..Self::default()
+        }
+    }
+}
+
 /// Convert existing UDP mapping samples from one socket and observation round.
 pub fn mapping_varies_by_dest_ip(samples: &[crate::nat_mapping::MappingSample]) -> Option<bool> {
     let mut compared = false;
     for (i, a) in samples.iter().enumerate() {
         for b in &samples[i + 1..] {
-            if a.destination.ip() != b.destination.ip() && a.mapped.is_ipv4() == b.mapped.is_ipv4() {
+            if a.destination.ip() != b.destination.ip() && a.mapped.is_ipv4() == b.mapped.is_ipv4()
+            {
                 compared = true;
-                if a.mapped != b.mapped { return Some(true); }
+                if a.mapped != b.mapped {
+                    return Some(true);
+                }
             }
         }
     }
@@ -133,8 +229,12 @@ pub fn mapping_varies_by_dest_ip(samples: &[crate::nat_mapping::MappingSample]) 
 /// Default gateway results are unknown: repository policy defaults to disabled
 /// and the native mapping integration currently validates NAT-PMP only.
 pub trait NetcheckProbe: Send + Sync {
-    fn observe_nat(&self) -> ProbeFuture<'_, NatObservation> { Box::pin(async { NatObservation::default() }) }
-    fn probe_port_mapping(&self) -> ProbeFuture<'_, PortMappingSummary> { Box::pin(async { PortMappingSummary::default() }) }
+    fn observe_nat(&self) -> ProbeFuture<'_, NatObservation> {
+        Box::pin(async { NatObservation::default() })
+    }
+    fn probe_port_mapping(&self) -> ProbeFuture<'_, PortMappingSummary> {
+        Box::pin(async { PortMappingSummary::default() })
+    }
     fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, Option<Duration>>;
 }
 
@@ -277,29 +377,53 @@ enum Event {
 }
 
 pub async fn run_netcheck(config: NetcheckConfig) -> NetcheckReport {
-    let captured_at_unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
+    let captured_at_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
     let deadline = tokio::time::Instant::now() + config.timeout.min(Duration::from_secs(300));
-    let mut relays: Vec<_> = config.relay_urls.iter().map(|raw| {
-        let (url, name) = public_origin(raw)
-            .map(|(url, host)| (url.to_string(), host))
-            .unwrap_or_default();
-        RelayLatencyEntry { name, url, rtt_ms: None, reachable: false, preferred: false }
-    }).collect();
+    let mut relays: Vec<_> = config
+        .relay_urls
+        .iter()
+        .map(|raw| {
+            let (url, name) = public_origin(raw)
+                .map(|(url, host)| (url.to_string(), host))
+                .unwrap_or_default();
+            RelayLatencyEntry {
+                name,
+                url,
+                rtt_ms: None,
+                reachable: false,
+                preferred: false,
+            }
+        })
+        .collect();
     let mut jobs: FuturesUnordered<ProbeFuture<'_, Event>> = FuturesUnordered::new();
     jobs.push(Box::pin(async {
-        let found = tokio::task::spawn_blocking(|| netwatch::ip::LocalAddresses::new().regular).await;
+        let found =
+            tokio::task::spawn_blocking(|| netwatch::ip::LocalAddresses::new().regular).await;
         match found {
-            Ok(addrs) => Event::Local(addrs.iter().any(|ip| ip.is_ipv4()), addrs.iter().any(|ip| ip.is_ipv6())),
+            Ok(addrs) => Event::Local(
+                addrs.iter().any(|ip| ip.is_ipv4()),
+                addrs.iter().any(|ip| ip.is_ipv6()),
+            ),
             Err(_) => Event::LocalUnavailable,
         }
     }));
-    jobs.push(Box::pin(async { Event::Nat(config.probe.observe_nat().await) }));
-    jobs.push(Box::pin(async { Event::Mapping(config.probe.probe_port_mapping().await) }));
+    jobs.push(Box::pin(async {
+        Event::Nat(config.probe.observe_nat().await)
+    }));
+    jobs.push(Box::pin(async {
+        Event::Mapping(config.probe.probe_port_mapping().await)
+    }));
     for (index, relay) in relays.iter().enumerate() {
         if !relay.url.is_empty() {
             let probe = &config.probe;
             let url = relay.url.clone();
-            jobs.push(Box::pin(async move { Event::Relay(index, probe.probe_relay(&url).await) }));
+            jobs.push(Box::pin(async move {
+                Event::Relay(index, probe.probe_relay(&url).await)
+            }));
         }
     }
     let mut nat = NatObservation::default();
@@ -324,27 +448,97 @@ pub async fn run_netcheck(config: NetcheckConfig) -> NetcheckReport {
     }
     drop(jobs);
     relays.sort_by_key(|r| (!r.reachable, r.rtt_ms));
-    if let Some(first) = relays.first_mut().filter(|r| r.reachable) { first.preferred = true; }
+    if let Some(first) = relays.first_mut().filter(|r| r.reachable) {
+        first.preferred = true;
+    }
     let preferred_relay = relays.iter().find(|r| r.preferred).map(|r| r.name.clone());
     let udp_available = nat.ipv4.is_some() || nat.ipv6.is_some();
-    let code = match (udp_available, nat.mapping_varies_by_dest_ip, preferred_relay.is_some()) {
+    let code = match (
+        udp_available,
+        nat.mapping_varies_by_dest_ip,
+        preferred_relay.is_some(),
+    ) {
         (true, Some(true), true) => NetcheckSummaryCode::SymmetricNatRelayFallback,
         (true, Some(true), false) => NetcheckSummaryCode::UdpRestricted,
         (true, _, _) => NetcheckSummaryCode::DirectReady,
         (false, _, true) => NetcheckSummaryCode::RelayOnly,
         (false, _, false) => NetcheckSummaryCode::Offline,
     };
-    NetcheckReport { captured_at_unix_ms, udp_available, local_ipv4: local.0, local_ipv6: local.1,
-        ipv4: nat.ipv4, ipv6: nat.ipv6, mapping_varies_by_dest_ip: nat.mapping_varies_by_dest_ip,
-        hairpinning: nat.hairpinning, port_mapping: mapping, preferred_relay, relays,
-        captive_portal_suspected: nat.captive_portal_suspected, summary_zh: summary(code).into(),
-        summary_code: code, diagnostics_redacted: true }.sanitized()
+    NetcheckReport {
+        captured_at_unix_ms,
+        udp_available,
+        local_ipv4: local.0,
+        local_ipv6: local.1,
+        ipv4: nat.ipv4,
+        ipv6: nat.ipv6,
+        mapping_varies_by_dest_ip: nat.mapping_varies_by_dest_ip,
+        hairpinning: nat.hairpinning,
+        port_mapping: mapping,
+        preferred_relay,
+        relays,
+        captive_portal_suspected: nat.captive_portal_suspected,
+        summary_zh: summary(code).into(),
+        summary_code: code,
+        diagnostics_redacted: true,
+    }
+    .sanitized()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn only_fresh_observations_supply_addresses_and_an_aggregate_mapping() {
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_relay_transports()
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let v4 = "203.0.113.1:1234".parse().unwrap();
+        let v6 = "[2001:db8::1]:4321".parse().unwrap();
+        let observed_at = Instant::now();
+        let snapshot = |valid_until| UdpObservation::Fresh {
+            addresses: vec![v6, v4],
+            observed_at,
+            valid_until,
+            mapping_varies_by_dest: Some(true),
+            validity: endpoint.udp_observation_generation(),
+        };
+        let fresh = NatObservation::from_snapshot(&snapshot(observed_at + Duration::from_secs(40)));
+        let ipv4 = fresh.ipv4.unwrap();
+        let ipv6 = fresh.ipv6.unwrap();
+        assert_eq!(ipv4.address, v4);
+        assert_eq!(ipv6.address, v6);
+        assert_eq!(fresh.mapping_varies_by_dest_ip, Some(true));
+        assert_eq!(ipv4.mapping_varies_by_dest_ip, None);
+        assert_eq!(ipv6.mapping_varies_by_dest_ip, None);
+
+        let expired = NatObservation::from_snapshot(&snapshot(observed_at));
+        let report = run_netcheck(config(expired, false)).await;
+        assert!(!report.udp_available);
+        assert_eq!(report.ipv4, None);
+        assert_eq!(report.ipv6, None);
+        assert_eq!(report.mapping_varies_by_dest_ip, None);
+        assert!(report.format_human().contains("映射随目标变化:  未知"));
+
+        for unavailable in [
+            UdpObservation::Disabled,
+            UdpObservation::Pending,
+            UdpObservation::Failed(iroh::endpoint::UdpObservationFailure::NetworkChanged),
+        ] {
+            let unknown = NatObservation::from_snapshot(&unavailable);
+            assert_eq!(unknown.ipv4, None);
+            assert_eq!(unknown.ipv6, None);
+            assert_eq!(unknown.mapping_varies_by_dest_ip, None);
+        }
+        endpoint.close().await;
+    }
 
     struct MockProbe {
         nat: NatObservation,
@@ -360,9 +554,13 @@ mod tests {
                 if self.hang && url.contains("slow.example") {
                     return std::future::pending().await;
                 }
-                if url.contains("fast.example") { Some(Duration::from_millis(12)) }
-                else if url.contains("middle.example") { Some(Duration::from_millis(35)) }
-                else { None }
+                if url.contains("fast.example") {
+                    Some(Duration::from_millis(12))
+                } else if url.contains("middle.example") {
+                    Some(Duration::from_millis(35))
+                } else {
+                    None
+                }
             })
         }
     }
@@ -370,7 +568,11 @@ mod tests {
     fn config(nat: NatObservation, hang: bool) -> NetcheckConfig {
         NetcheckConfig {
             timeout: Duration::from_millis(50),
-            relay_urls: vec!["https://slow.example".into(), "https://middle.example".into(), "https://fast.example".into()],
+            relay_urls: vec![
+                "https://slow.example".into(),
+                "https://middle.example".into(),
+                "https://fast.example".into(),
+            ],
             probe: Arc::new(MockProbe { nat, hang }),
         }
     }
@@ -379,7 +581,14 @@ mod tests {
     async fn relay_sorting_and_partial_timeout() {
         let report = run_netcheck(config(NatObservation::default(), true)).await;
         assert_eq!(report.summary_code, NetcheckSummaryCode::RelayOnly);
-        assert_eq!(report.relays.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), vec!["fast.example", "middle.example", "slow.example"]);
+        assert_eq!(
+            report
+                .relays
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fast.example", "middle.example", "slow.example"]
+        );
         assert_eq!(report.preferred_relay.as_deref(), Some("fast.example"));
         assert!(report.relays[0].preferred);
         assert_eq!(report.relays[0].rtt_ms, Some(12));
@@ -390,12 +599,18 @@ mod tests {
     #[tokio::test]
     async fn symmetric_nat_uses_relay_fallback() {
         let nat = NatObservation {
-            ipv4: Some(ObservedEndpoint { address: "203.0.113.1:1234".parse().unwrap(), mapping_varies_by_dest_ip: Some(true) }),
+            ipv4: Some(ObservedEndpoint {
+                address: "203.0.113.1:1234".parse().unwrap(),
+                mapping_varies_by_dest_ip: Some(true),
+            }),
             mapping_varies_by_dest_ip: Some(true),
             ..Default::default()
         };
         let report = run_netcheck(config(nat, false)).await;
-        assert_eq!(report.summary_code, NetcheckSummaryCode::SymmetricNatRelayFallback);
+        assert_eq!(
+            report.summary_code,
+            NetcheckSummaryCode::SymmetricNatRelayFallback
+        );
         assert!(report.udp_available);
     }
 
@@ -403,8 +618,10 @@ mod tests {
     fn mapping_samples_require_distinct_destination_ips() {
         let now = Instant::now();
         let sample = |destination: &str, mapped: &str| crate::nat_mapping::MappingSample {
-            observer: "observer".into(), destination: destination.parse().unwrap(),
-            mapped: mapped.parse().unwrap(), observed_at: now,
+            observer: "observer".into(),
+            destination: destination.parse().unwrap(),
+            mapped: mapped.parse().unwrap(),
+            observed_at: now,
         };
         let a = sample("192.0.2.1:1", "203.0.113.1:10");
         let same_ip = sample("192.0.2.1:2", "203.0.113.1:11");
@@ -416,14 +633,23 @@ mod tests {
     #[tokio::test]
     async fn json_and_human_output_strip_credentials_and_roundtrip() {
         let mut cfg = config(NatObservation::default(), false);
-        cfg.relay_urls = vec!["https://user:password@fast.example/private-token?token=secret#precode".into()];
+        cfg.relay_urls =
+            vec!["https://user:password@fast.example/private-token?token=secret#precode".into()];
         let mut report = run_netcheck(cfg).await;
         report.summary_zh = "private-key".into();
         report.relays[0].name = "secret-label".into();
-        report.relays[0].url = "https://user:password@fast.example/private-token?token=secret#precode".into();
+        report.relays[0].url =
+            "https://user:password@fast.example/private-token?token=secret#precode".into();
         let json = report.to_sanitized_json();
         let human = report.format_human();
-        for secret in ["user", "password", "private-token", "secret", "precode", "private-key"] {
+        for secret in [
+            "user",
+            "password",
+            "private-token",
+            "secret",
+            "precode",
+            "private-key",
+        ] {
             assert!(!json.contains(secret));
             assert!(!human.contains(secret));
         }
@@ -440,7 +666,9 @@ mod tests {
         let mut cfg = config(NatObservation::default(), true);
         cfg.relay_urls = vec!["https://slow.example".into()];
         cfg.timeout = Duration::from_millis(20);
-        let report = tokio::time::timeout(Duration::from_secs(1), run_netcheck(cfg)).await.unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(1), run_netcheck(cfg))
+            .await
+            .unwrap();
         assert_eq!(report.summary_code, NetcheckSummaryCode::Offline);
         assert!(!report.relays[0].reachable);
     }
@@ -469,7 +697,10 @@ mod tests {
     #[tokio::test]
     async fn direct_probe_sends_only_the_http_origin() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://user:secret@{}/secret?token=1#private", listener.local_addr().unwrap());
+        let url = format!(
+            "http://user:secret@{}/secret?token=1#private",
+            listener.local_addr().unwrap()
+        );
         let serve = async {
             let (socket, _) = listener.accept().await.unwrap();
             assert_origin_request(socket).await;
@@ -492,7 +723,10 @@ mod tests {
     #[tokio::test]
     async fn https_probe_sends_no_credentials_or_private_request_target() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("https://user:secret@{}/secret?token=1#private", listener.local_addr().unwrap());
+        let url = format!(
+            "https://user:secret@{}/secret?token=1#private",
+            listener.local_addr().unwrap()
+        );
         let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert.der().clone()).unwrap();
@@ -554,7 +788,11 @@ mod tests {
     async fn real_tcp_probe_uses_loopback() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("tcp://{}", listener.local_addr().unwrap());
-        let cfg = NetcheckConfig { timeout: Duration::from_secs(1), relay_urls: vec![url], ..Default::default() };
+        let cfg = NetcheckConfig {
+            timeout: Duration::from_secs(1),
+            relay_urls: vec![url],
+            ..Default::default()
+        };
         let report = run_netcheck(cfg).await;
         assert!(report.relays[0].reachable);
         assert!(report.relays[0].rtt_ms.is_some());

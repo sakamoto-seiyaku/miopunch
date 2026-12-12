@@ -798,12 +798,16 @@ async fn unauthorized_records_and_private_material_are_excluded_from_served_repl
         b.sync_replica(&client),
         c.serve_replica_fixture(&server, &denied)
     );
-    let received = received.unwrap();
-    served.unwrap();
-    assert!(!received.complete());
-    assert!(received.applied.is_empty());
+    // The rejected action leaves only a tombstone. The receiver reports a
+    // negative receipt, so the provider cannot issue a completion ACK.
+    assert!(matches!(
+        received,
+        Err(miopunch_native_probe::offline_replica::ReplicaError::Rejected)
+    ));
+    assert!(served.is_err());
     assert_eq!(b.status().applied_count, 2);
     assert!(b.management_record(denied_id).await.unwrap().is_none());
+    let (client, server) = connect(&be, &ce, REPLICA_ALPN).await;
     let (saved, served) = tokio::join!(b.sync_replica(&client), c.serve_replica(&server));
     assert!(saved.unwrap().complete());
     served.unwrap();
@@ -1354,6 +1358,264 @@ mod paged_history {
         b.close().await;
     }
 
+    async fn accept_request(server: &Connection) -> ControlExchange {
+        let (send_stream, recv) = server.accept_bi().await.unwrap();
+        let exchange = ControlExchange::from_streams(send_stream, recv);
+        assert_eq!(
+            exchange
+                .recv_message(ControlMessageFormat::Fixed { length: 4 })
+                .await
+                .unwrap(),
+            b"REPL"
+        );
+        exchange
+    }
+
+    async fn offer_original(
+        exchange: &ControlExchange,
+        anchor: NetworkAnchor,
+        record: &ManagementRecord,
+        more: bool,
+    ) -> WireReceipt {
+        let header = Header::<ManagementExtension>::decode(record.header()).unwrap();
+        let logs = BTreeMap::from([(header.verifying_key, vec![header.extensions.log_id])]);
+        let heights = BTreeMap::from([(
+            header.verifying_key,
+            BTreeMap::from([(header.extensions.log_id, header.seq_num)]),
+        )]);
+        let manifest = WireManifest {
+            anchor,
+            logs,
+            ids: vec![Hash::digest(record.header())],
+            more,
+        };
+        let bytes = p2panda_core::cbor::encode_cbor(&manifest).unwrap();
+        exchange
+            .send_message(
+                ControlMessageFormat::LengthPrefixed32 {
+                    maximum: FRAME_BYTES,
+                },
+                &bytes,
+            )
+            .await
+            .unwrap();
+        send(
+            exchange,
+            LogSyncMessage::<[u8; 16]>::Have(heights),
+            FRAME_BYTES,
+        )
+        .await;
+        assert!(matches!(
+            receive::<LogSyncMessage<[u8; 16]>>(exchange, FRAME_BYTES).await,
+            LogSyncMessage::Have(_)
+        ));
+        send(
+            exchange,
+            LogSyncMessage::<[u8; 16]>::PreSync {
+                total_operations: 1,
+                total_bytes: (record.header().len() + record.body().map_or(0, <[u8]>::len)) as u32,
+            },
+            FRAME_BYTES,
+        )
+        .await;
+        assert!(matches!(
+            receive::<LogSyncMessage<[u8; 16]>>(exchange, FRAME_BYTES).await,
+            LogSyncMessage::Done
+        ));
+        send(
+            exchange,
+            LogSyncMessage::<[u8; 16]>::Operation((
+                record.header().to_vec(),
+                record.body().map(ToOwned::to_owned),
+            )),
+            FRAME_BYTES,
+        )
+        .await;
+        send(exchange, LogSyncMessage::<[u8; 16]>::Done, FRAME_BYTES).await;
+        receive(exchange, 64).await
+    }
+
+    #[tokio::test]
+    async fn pending_originals_count_as_saved_across_129_records_but_never_as_applied() {
+        let directory = tempfile::tempdir().unwrap();
+        let cp = directory.path().join("c");
+        let bp = directory.path().join("b");
+        let mut c = create_local_node(&cp).await;
+        let mut b = join(&mut c, &bp).await;
+        let mut originals = records(&c, &cp, 129, 32, MembershipHistory::DistinctMembers);
+        // Keep the first signed predecessor off the wire. Replace it with a
+        // locally applied original so the final receipt must count both kinds.
+        let genesis = c.status().anchor.genesis;
+        originals[0] = c.management_record(genesis).await.unwrap().unwrap();
+        let expected: Vec<_> = originals
+            .iter()
+            .map(|record| Hash::digest(record.header()))
+            .collect();
+        let ce = endpoint(&c).await;
+        let be = endpoint(&b).await;
+        let (client, server) = connect(&be, &ce, REPLICA_ALPN).await;
+        let (received, served) = tokio::join!(
+            b.sync_replica(&client),
+            c.serve_replica_fixture(&server, &originals)
+        );
+        served.unwrap();
+        let outcome = received.unwrap();
+        assert_eq!(outcome.scope, expected);
+        assert_eq!(outcome.saved, expected);
+        assert_eq!(outcome.applied, [genesis]);
+        assert_eq!(
+            (outcome.completed_pages, outcome.reused, outcome.received),
+            (2, 1, 128)
+        );
+        assert!(outcome.transport_done && !outcome.complete());
+        let db = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(bp.join("management.sqlite"))
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+        let pending: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT header, body FROM management_records
+             WHERE applied_order IS NULL AND rejected_reason IS NULL ORDER BY arrival",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(pending.len(), 128);
+        for ((header, body), original) in pending.iter().zip(&originals[1..]) {
+            assert_eq!(header.as_slice(), original.header());
+            assert_eq!(Some(body.as_slice()), original.body());
+        }
+        db.close().await;
+        client.close(0u32.into(), b"pending receipt verified");
+        server.close(0u32.into(), b"done");
+        be.close().await;
+        ce.close().await;
+        b.close().await;
+        c.close().await;
+    }
+
+    #[tokio::test]
+    async fn late_predecessor_retires_first_page_original_before_final_receipt() {
+        use miopunch_native_probe::offline_replica::ReplicaError;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cp = directory.path().join("c");
+        let bp = directory.path().join("b");
+        let mut c = create_local_node(&cp).await;
+        let mut b = join(&mut c, &bp).await;
+        let anchor = c.status().anchor;
+        let approval = b.management_history().await.unwrap().pop().unwrap();
+        let parent = ManagementRecord::new(
+            add_record(
+                &c,
+                &cp,
+                Hash::digest(approval.header()),
+                SigningKey::generate().verifying_key(),
+                None,
+            ),
+            None,
+        );
+        let parent_id = Hash::digest(parent.header());
+        // B is an ordinary member, not an administrator. Its attempted Add
+        // cannot be judged until C's missing predecessor has been applied.
+        let body = b"retired on page two";
+        let child = ManagementRecord::new(
+            add_record(
+                &c,
+                &bp,
+                parent_id,
+                SigningKey::generate().verifying_key(),
+                Some(body),
+            ),
+            Some(body),
+        );
+        let child_id = Hash::digest(child.header());
+        let ce = endpoint(&c).await;
+        let be = endpoint(&b).await;
+        let (client, server) = connect(&be, &ce, REPLICA_ALPN).await;
+        let db = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(bp.join("management.sqlite"))
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+        let provider = async {
+            let exchange = accept_request(&server).await;
+            let first = offer_original(&exchange, anchor, &child, true).await;
+            assert!(first.records_saved && !first.view_applied);
+            let held: (Vec<u8>, Vec<u8>) = sqlx::query_as(
+                "SELECT header, body FROM management_records
+                 WHERE id = ? AND applied_order IS NULL AND rejected_reason IS NULL",
+            )
+            .bind(child_id.as_bytes().as_slice())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            assert_eq!(held.0.as_slice(), child.header());
+            assert_eq!(held.1.as_slice(), body);
+            // No intermediate ACK: the next frame is another manifest.
+            let last = offer_original(&exchange, anchor, &parent, false).await;
+            assert!(!last.records_saved && !last.view_applied);
+        };
+        let (result, ()) = tokio::join!(b.sync_replica(&client), provider);
+        assert!(matches!(result, Err(ReplicaError::Rejected)));
+        assert_eq!(b.management_record(parent_id).await.unwrap(), Some(parent));
+        assert!(b.management_record(child_id).await.unwrap().is_none());
+        let retired: bool = sqlx::query_scalar(
+            "SELECT rejected_reason IS NOT NULL AND length(header) = 0 AND body IS NULL
+             FROM management_records WHERE id = ?",
+        )
+        .bind(child_id.as_bytes().as_slice())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert!(retired);
+        db.close().await;
+        be.close().await;
+        ce.close().await;
+        b.close().await;
+        c.close().await;
+    }
+
+    #[tokio::test]
+    async fn final_ack_must_match_the_committed_view() {
+        use miopunch_native_probe::offline_replica::ReplicaError;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cp = directory.path().join("c");
+        let mut c = create_local_node(&cp).await;
+        let mut b = join(&mut c, &directory.path().join("b")).await;
+        let record = records(&c, &cp, 1, 0, MembershipHistory::DistinctMembers)
+            .pop()
+            .unwrap();
+        let ce = endpoint(&c).await;
+        let be = endpoint(&b).await;
+        let (client, server) = connect(&be, &ce, REPLICA_ALPN).await;
+        let provider = async {
+            let exchange = accept_request(&server).await;
+            let mut receipt = offer_original(&exchange, c.status().anchor, &record, false).await;
+            assert!(receipt.records_saved && receipt.view_applied);
+            receipt.view_applied = false;
+            send(&exchange, receipt, 64).await;
+            exchange.finish_send().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(b.sync_replica(&client), provider);
+        assert!(matches!(result, Err(ReplicaError::Rejected)));
+        assert_eq!(
+            b.management_record(Hash::digest(record.header()))
+                .await
+                .unwrap(),
+            Some(record)
+        );
+        be.close().await;
+        ce.close().await;
+        b.close().await;
+        c.close().await;
+    }
+
     #[tokio::test]
     async fn truncated_multi_page_history_is_durable_and_complete_retry_keeps_originals() {
         let directory = tempfile::tempdir().unwrap();
@@ -1377,72 +1639,8 @@ mod paged_history {
         let be = endpoint(&b).await;
         let (client, server) = connect(&be, &ce, REPLICA_ALPN).await;
         let truncated_provider = async {
-            let (send_stream, recv) = server.accept_bi().await.unwrap();
-            let exchange = ControlExchange::from_streams(send_stream, recv);
-            assert_eq!(
-                exchange
-                    .recv_message(ControlMessageFormat::Fixed { length: 4 })
-                    .await
-                    .unwrap(),
-                b"REPL"
-            );
-            let record = &additions[0];
-            let header = Header::<ManagementExtension>::decode(record.header()).unwrap();
-            let logs = BTreeMap::from([(header.verifying_key, vec![header.extensions.log_id])]);
-            let heights = BTreeMap::from([(
-                header.verifying_key,
-                BTreeMap::from([(header.extensions.log_id, header.seq_num)]),
-            )]);
-            let manifest = WireManifest {
-                anchor: c.status().anchor,
-                logs,
-                ids: vec![Hash::digest(record.header())],
-                more: true,
-            };
-            let bytes = p2panda_core::cbor::encode_cbor(&manifest).unwrap();
-            exchange
-                .send_message(
-                    ControlMessageFormat::LengthPrefixed32 {
-                        maximum: FRAME_BYTES,
-                    },
-                    &bytes,
-                )
-                .await
-                .unwrap();
-            send(
-                &exchange,
-                LogSyncMessage::<[u8; 16]>::Have(heights),
-                FRAME_BYTES,
-            )
-            .await;
-            assert!(matches!(
-                receive::<LogSyncMessage<[u8; 16]>>(&exchange, FRAME_BYTES).await,
-                LogSyncMessage::Have(_)
-            ));
-            send(
-                &exchange,
-                LogSyncMessage::<[u8; 16]>::PreSync {
-                    total_operations: 1,
-                    total_bytes: (record.header().len() + record.body().unwrap().len()) as u32,
-                },
-                FRAME_BYTES,
-            )
-            .await;
-            assert!(matches!(
-                receive::<LogSyncMessage<[u8; 16]>>(&exchange, FRAME_BYTES).await,
-                LogSyncMessage::Done
-            ));
-            send(
-                &exchange,
-                LogSyncMessage::<[u8; 16]>::Operation((
-                    record.header().to_vec(),
-                    record.body().map(ToOwned::to_owned),
-                )),
-                FRAME_BYTES,
-            )
-            .await;
-            send(&exchange, LogSyncMessage::<[u8; 16]>::Done, FRAME_BYTES).await;
-            let receipt: WireReceipt = receive(&exchange, 64).await;
+            let exchange = accept_request(&server).await;
+            let receipt = offer_original(&exchange, c.status().anchor, &additions[0], true).await;
             assert!(
                 receipt.records_saved && !receipt.view_applied,
                 "continuation receipt cannot claim the full scope applied"
@@ -1472,6 +1670,10 @@ mod paged_history {
         let result = result.unwrap();
         assert!(result.complete());
         assert_eq!(result.scope.len(), 5);
+        assert_eq!(
+            result.completed_pages, 4,
+            "two small records and three whole attachments"
+        );
         assert_eq!(
             result.received, 2,
             "the saved attachment must not cross the wire again"

@@ -3,14 +3,19 @@
 use std::time::{Duration, Instant};
 
 use p2panda_auth::{Access, GroupsExtensionArgs};
-use p2panda_core::{Hash, Header, SigningKey, VerifyingKey};
+use p2panda_core::{Hash, SigningKey, VerifyingKey};
 use thiserror::Error;
 
-use crate::admission_rotation::RotationCommit;
+use crate::admission_rotation_wire::CommitConsent;
+use crate::device_operation::{
+    ApprovalContext, ApprovalDecision, DeviceApproval, OperationJournal,
+};
 use crate::genesis_recovery::GenesisCredential;
-use crate::management_auth::{GenesisConfirmation, ManagementExtension};
+use crate::management_auth::{GenesisConfirmation, ManagementAuth, ManagementExtension};
 use crate::management_store::{ManagementRecord, StoreError};
+use crate::native_client::ClientError;
 use crate::native_network::{NativeNetwork, NodeError};
+use crate::recovery_card::RecoveryCard;
 
 pub use crate::management_action::ManagementAction;
 
@@ -51,7 +56,7 @@ pub struct ManagementSession {
     management: Option<PendingManagement>,
     // Once a rotation has started, its confirmation may wait for durable ACKs.
     // It signs at most one completion of this exact proposal.
-    pub(crate) rotation: Option<RotationCommit>,
+    pub(crate) rotation: Option<CommitConsent>,
 }
 
 impl ManagementSession {
@@ -75,6 +80,40 @@ impl NativeNetwork {
             return Err(ManagementError::InvalidCredential);
         }
         Ok(credential.into_signing_key())
+    }
+
+    /// Materialize one journal decision without installing a credential in a session.
+    pub(crate) fn device_approval(
+        &self,
+        journal: &OperationJournal,
+        id: Hash,
+        auth: &ManagementAuth,
+        context: ApprovalContext,
+        card: Option<&RecoveryCard>,
+    ) -> Result<DeviceApproval, ClientError> {
+        Ok(
+            match journal.approval_decision(
+                id,
+                self.anchor,
+                auth,
+                self.node_key.verifying_key(),
+                context,
+            )? {
+                ApprovalDecision::Reuse(approval) => approval.clone(),
+                ApprovalDecision::SignDaily(pending) => pending.sign(&self.node_key)?,
+                ApprovalDecision::SignGenesis(pending) => {
+                    let root = if let Some(card) = card {
+                        if card.anchor() != self.anchor {
+                            return Err("card belongs to another network".into());
+                        }
+                        SigningKey::from_bytes(&card.credential().0)
+                    } else {
+                        self.saved_genesis_credential()?.root
+                    };
+                    pending.sign(&root)?
+                }
+            },
+        )
     }
 
     pub fn begin_management_session(&self) -> ManagementSession {
@@ -224,6 +263,14 @@ impl NativeNetwork {
                 dependencies: self.store.tips(),
             },
         };
+        let cutoff = if matches!(action, ManagementAction::DemoteAdministrator(_)) {
+            Some(
+                crate::native_services::NativeServices::saved_service_cutoff(self)
+                    .map_err(|error| NodeError::Io(std::io::Error::other(error)))?,
+            )
+        } else {
+            None
+        };
         let header = if privileged {
             let (pending, expected) = confirmed
                 .filter(|(pending, _)| pending.deadline > Instant::now())
@@ -232,14 +279,11 @@ impl NativeNetwork {
                 .confirmation
                 .consume(self.anchor, expected)
                 .ok_or(ManagementError::ElevationRequired)?;
-            Header::<ManagementExtension>::builder()
-                .build(&author, extension)
-                .encode()
+            extension.sign_with_service_cutoff(&author, cutoff)
         } else {
-            Header::<ManagementExtension>::builder()
-                .build(&self.node_key, extension)
-                .encode()
-        };
+            extension.sign_with_service_cutoff(&self.node_key, None)
+        }
+        .map_err(StoreError::from)?;
         self.store
             .validate_local_record(&ManagementRecord::new(header.clone(), None))?;
         let record = self.ingest_management_record(&header, None).await?;

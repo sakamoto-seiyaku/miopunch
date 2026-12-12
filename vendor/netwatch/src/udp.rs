@@ -21,6 +21,215 @@ use super::IpFamily;
 
 mod traversal;
 
+// Use a route lookup for the actual UDP tuple. Checking which interface
+// *owns* the source address is not sufficient on a weak-host IP stack.
+#[cfg(any(target_os = "linux", windows))]
+fn check_egress(
+    local: SocketAddr,
+    dst: SocketAddr,
+    explicit: Option<std::net::IpAddr>,
+) -> io::Result<()> {
+    use crate::address_scope::{excluded_egress, exclusions_active, is_excluded_virtual_ip};
+    if !exclusions_active() {
+        return Ok(());
+    }
+    let source = explicit
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| !ip.is_unspecified())
+        .or_else(|| (!local.ip().is_unspecified()).then(|| local.ip().to_canonical()));
+    let denied = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "UDP route enters an excluded virtual network",
+        )
+    };
+    if is_excluded_virtual_ip(dst.ip())
+        || is_excluded_virtual_ip(local.ip())
+        || source.is_some_and(is_excluded_virtual_ip)
+    {
+        return Err(denied());
+    }
+    let (index, names, actual) = udp_route(local, dst, source)?;
+    if is_excluded_virtual_ip(actual) || excluded_egress(index, &[&names.0, &names.1]) {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn check_egress(
+    local: SocketAddr,
+    dst: SocketAddr,
+    explicit: Option<std::net::IpAddr>,
+) -> io::Result<()> {
+    use crate::address_scope::is_excluded_virtual_ip;
+    if [Some(local.ip()), Some(dst.ip()), explicit]
+        .into_iter()
+        .flatten()
+        .any(is_excluded_virtual_ip)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn udp_route(
+    local: SocketAddr,
+    dst: SocketAddr,
+    source: Option<std::net::IpAddr>,
+) -> io::Result<(u32, (String, String), std::net::IpAddr)> {
+    use netlink_packet_core::{NLM_F_REQUEST, NetlinkMessage, NetlinkPayload};
+    use netlink_packet_route::{
+        AddressFamily, RouteNetlinkMessage,
+        route::{RouteAddress, RouteAttribute, RouteMessage},
+    };
+    let ip = dst.ip().to_canonical();
+    let mut route = RouteMessage::default();
+    route.header.address_family = if ip.is_ipv4() {
+        AddressFamily::Inet
+    } else {
+        AddressFamily::Inet6
+    };
+    route.header.destination_prefix_length = if ip.is_ipv4() { 32 } else { 128 };
+    route.attributes.extend([
+        RouteAttribute::Destination(ip.into()),
+        RouteAttribute::IpProto(17),
+        RouteAttribute::Sport(local.port()),
+        RouteAttribute::Dport(dst.port()),
+    ]);
+    if let Some(source) = source {
+        route.header.source_prefix_length = route.header.destination_prefix_length;
+        route.attributes.push(RouteAttribute::Source(source.into()));
+    }
+    if let SocketAddr::V6(v6) = dst
+        && v6.scope_id() != 0
+    {
+        route.attributes.push(RouteAttribute::Oif(v6.scope_id()));
+    }
+    let mut req = NetlinkMessage::from(RouteNetlinkMessage::GetRoute(route));
+    req.header.flags = NLM_F_REQUEST;
+    req.finalize();
+    let mut bytes = vec![0; req.buffer_len()];
+    req.serialize(&mut bytes);
+    let sock = netlink_sys::Socket::new(netlink_sys::protocols::NETLINK_ROUTE)?;
+    sock.send_to(&bytes, &netlink_sys::SocketAddr::new(0, 0), 0)?;
+    let mut reply = Vec::with_capacity(4096);
+    let (_, origin) = sock
+        .recv_from(&mut reply, libc::MSG_DONTWAIT)
+        .map_err(|e| io::Error::other(format!("UDP route lookup: {e}")))?;
+    let no_route = || io::Error::other("cannot determine kernel UDP egress");
+    if origin.port_number() != 0 {
+        return Err(no_route());
+    }
+    let msg =
+        NetlinkMessage::<RouteNetlinkMessage>::deserialize(&reply).map_err(io::Error::other)?;
+    let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) = msg.payload else {
+        return Err(no_route());
+    };
+    let mut index = None;
+    let mut actual = source;
+    for attr in route.attributes {
+        match attr {
+            RouteAttribute::Oif(i) => index = Some(i),
+            RouteAttribute::PrefSource(RouteAddress::Inet(ip)) if source.is_none() => {
+                actual = Some(ip.into())
+            }
+            RouteAttribute::PrefSource(RouteAddress::Inet6(ip)) if source.is_none() => {
+                actual = Some(ip.into())
+            }
+            _ => {}
+        }
+    }
+    let index = index.ok_or_else(no_route)?;
+    let mut name = [0; libc::IF_NAMESIZE];
+    if unsafe { libc::if_indextoname(index, name.as_mut_ptr()) }.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    Ok((index, (name, String::new()), actual.ok_or_else(no_route)?))
+}
+
+#[cfg(windows)]
+fn udp_route(
+    local: SocketAddr,
+    dst: SocketAddr,
+    source: Option<std::net::IpAddr>,
+) -> io::Result<(u32, (String, String), std::net::IpAddr)> {
+    use windows::Win32::{
+        NetworkManagement::IpHelper::{
+            ConvertInterfaceLuidToAlias, ConvertInterfaceLuidToNameW, GetBestRoute2,
+            MIB_IPFORWARD_ROW2,
+        },
+        Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET},
+    };
+    let dst = if dst.ip() == dst.ip().to_canonical() {
+        dst
+    } else {
+        SocketAddr::new(dst.ip().to_canonical(), dst.port())
+    };
+    let source = source.map(|ip| SOCKADDR_INET::from(SocketAddr::new(ip, local.port())));
+    let mut route = MIB_IPFORWARD_ROW2::default();
+    let mut selected = SOCKADDR_INET::default();
+    let ok = |status: windows::Win32::Foundation::WIN32_ERROR| {
+        if status.0 == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(status.0 as i32))
+        }
+    };
+    ok(unsafe {
+        GetBestRoute2(
+            None,
+            0,
+            source.as_ref().map(std::ptr::from_ref),
+            &dst.into(),
+            0,
+            &mut route,
+            &mut selected,
+        )
+    })?;
+    let actual = unsafe {
+        match selected.si_family {
+            AF_INET => std::net::IpAddr::V4(selected.Ipv4.sin_addr.into()),
+            AF_INET6 => std::net::IpAddr::V6(selected.Ipv6.sin6_addr.into()),
+            _ => return Err(io::Error::other("unknown UDP source family")),
+        }
+    };
+    let mut alias = [0; 257];
+    let mut name = [0; 257];
+    ok(unsafe { ConvertInterfaceLuidToAlias(&route.InterfaceLuid, &mut alias) })?;
+    ok(unsafe { ConvertInterfaceLuidToNameW(&route.InterfaceLuid, &mut name) })?;
+    let decode = |v: &[u16]| {
+        String::from_utf16_lossy(&v[..v.iter().position(|&x| x == 0).unwrap_or(v.len())])
+    };
+    Ok((
+        route.InterfaceIndex,
+        (decode(&alias), decode(&name)),
+        actual,
+    ))
+}
+
+// Keep the gate inside try_io: readiness may have been lost since the previous poll.
+fn submit(
+    socket: &tokio::net::UdpSocket,
+    state: &noq_udp::UdpSocketState,
+    transmit: &Transmit<'_>,
+    confirmed: bool,
+) -> io::Result<()> {
+    socket.try_io(Interest::WRITABLE, || {
+        check_egress(socket.local_addr()?, transmit.destination, transmit.src_ip)?;
+        if confirmed {
+            state.try_send(socket.into(), transmit)
+        } else {
+            #[allow(deprecated)]
+            state.send(socket.into(), transmit)
+        }
+    })
+}
+
 /// Wrapper around a tokio UDP socket.
 #[derive(Debug)]
 pub struct UdpSocket {
@@ -303,6 +512,15 @@ impl UdpSocket {
         Ok(())
     }
 
+    /// Validate the route used by a traversal submission, including a wildcard bind.
+    pub fn check_physical_egress(
+        &self,
+        remote: SocketAddr,
+        source: Option<std::net::IpAddr>,
+    ) -> io::Result<()> {
+        check_egress(self.local_addr()?, remote, source)
+    }
+
     /// Returns the local address of this socket.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         let guard = self.socket.read().unwrap();
@@ -468,7 +686,7 @@ impl UdpSocket {
 
             // TODO: `send` is deprecated, but `try_send` surfaces all I/O errors, which noq treats as fatal.
             #[allow(deprecated)]
-            let res = socket.try_io(Interest::WRITABLE, || state.send(socket.into(), transmit));
+            let res = submit(socket, state, transmit, false);
 
             match res {
                 Ok(()) => return Ok(()),
@@ -500,8 +718,7 @@ impl UdpSocket {
                 Poll::Ready(Ok(())) => {
                     // TODO: `send` is deprecated, but `try_send` surfaces all I/O errors, which noq treats as fatal.
                     #[allow(deprecated)]
-                    let res =
-                        socket.try_io(Interest::WRITABLE, || state.send(socket.into(), transmit));
+                    let res = submit(socket, state, transmit, false);
                     if let Err(err) = res {
                         if err.kind() == io::ErrorKind::WouldBlock {
                             continue;
@@ -782,6 +999,7 @@ impl Future for SendFut<'_, '_> {
                     return Poll::Pending;
                 }
                 Poll::Ready(Ok(())) => {
+                    check_egress(socket.local_addr()?, socket.peer_addr()?, None)?;
                     let res = socket.try_send(self.buffer);
                     if let Err(err) = res {
                         if err.kind() == io::ErrorKind::WouldBlock {
@@ -832,6 +1050,7 @@ impl Future for SendToFut<'_, '_> {
                     return Poll::Pending;
                 }
                 Poll::Ready(Ok(())) => {
+                    check_egress(socket.local_addr()?, self.to, None)?;
                     let res = socket.try_send_to(self.buffer, self.to);
                     if let Err(err) = res {
                         if err.kind() == io::ErrorKind::WouldBlock {
@@ -1168,13 +1387,7 @@ impl UdpSender {
             let (socket, state) = guard.try_get_connected()?;
             // TODO: `send` is deprecated, but `try_send` surfaces all I/O errors, which noq treats as fatal.
             #[allow(deprecated)]
-            let result = socket.try_io(Interest::WRITABLE, || {
-                if confirm_submission {
-                    state.try_send(socket.into(), transmit)
-                } else {
-                    state.send(socket.into(), transmit)
-                }
-            });
+            let result = submit(socket, state, transmit, confirm_submission);
 
             match result {
                 // We thought the socket was writable, but it wasn't, then retry so that either another
@@ -1197,7 +1410,7 @@ impl UdpSender {
         match self.socket.socket.try_read() {
             Ok(guard) => {
                 let (socket, state) = guard.try_get_connected()?;
-                socket.try_io(Interest::WRITABLE, || state.send(socket.into(), transmit))
+                submit(socket, state, transmit, false)
             }
             Err(TryLockError::Poisoned(e)) => panic!("socket lock poisoned: {e}"),
             Err(TryLockError::WouldBlock) => {
@@ -1235,9 +1448,7 @@ impl Future for SendFutNoq<'_, '_> {
                 Poll::Ready(Ok(())) => {
                     // TODO: `send` is deprecated, but `try_send` surfaces all I/O errors, which noq treats as fatal.
                     #[allow(deprecated)]
-                    let res = socket.try_io(Interest::WRITABLE, || {
-                        state.send(socket.into(), self.transmit)
-                    });
+                    let res = submit(socket, state, self.transmit, false);
 
                     if let Err(err) = res {
                         if err.kind() == io::ErrorKind::WouldBlock {
@@ -1273,6 +1484,35 @@ mod tests {
     use testresult::TestResult;
 
     use super::*;
+
+    #[test]
+    fn egress_rechecks_mapped_destinations_and_explicit_sources() {
+        use crate::address_scope::{
+            VirtualNetworkExclusionSpec, register_virtual_network_exclusion,
+        };
+        let blocked = Ipv4Addr::new(192, 0, 2, 183);
+        let source = Ipv4Addr::new(192, 0, 2, 184);
+        let guard = register_virtual_network_exclusion(VirtualNetworkExclusionSpec {
+            ipv4_cidrs: vec![(blocked, 32)],
+            ..Default::default()
+        });
+        let local = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 3333));
+        let mapped = SocketAddr::from((blocked.to_ipv6_mapped(), 3478));
+        assert_eq!(
+            check_egress(local, mapped, None).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        guard.update(VirtualNetworkExclusionSpec {
+            ipv4_cidrs: vec![(source, 32)],
+            ..Default::default()
+        });
+        assert_eq!(
+            check_egress(local, mapped, Some(source.into()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 
     #[tokio::test]
     async fn test_reconnect() -> TestResult {

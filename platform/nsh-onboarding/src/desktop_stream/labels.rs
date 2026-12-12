@@ -1,6 +1,8 @@
 //! Stream labels for the NSH UI, independent of the host runtime.
 
-use miocube_types::desktop_stream::{AudioHostState, DisplayDescriptor, clamp_audio_volume_percent};
+use miocube_types::desktop_stream::{
+    AudioHostState, DisplayDescriptor, clamp_audio_volume_percent,
+};
 
 /// Full label for lists: `显示器 2 · 2560×1440 @144Hz · 主屏`.
 pub fn display_label(display: &DisplayDescriptor) -> String {

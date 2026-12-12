@@ -143,7 +143,7 @@ def l1(args):
         return 1
     ensure_worktree_allowed(allow_worktree=args.allow_worktree_build)
     selection = ["--lib"]
-    for package in (root["package"]["name"], "miocube-types", "miocube-core",
+    for package in (root["package"]["name"], "miocube-types", "miocube-core", "miocube-cli",
                     "miocube-mdns", "miocube-share-ipc", "iroh", "iroh-relay",
                     "netwatch", "noq", "noq-proto", "portmapper", "swarm-discovery",
                     "p2panda-auth", "p2panda-net", "p2panda-sync"):

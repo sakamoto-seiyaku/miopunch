@@ -6,6 +6,7 @@ use crate::{
     forwarding::ChannelRequest,
 };
 use iroh::endpoint::{MemberConnection, MemberStream, MemberStreamLease, StreamControl};
+use miocube_core::transport_flow::{self, FlowEnd, classify_connection_error};
 use std::{io, ops::Deref};
 
 pub(super) use crate::member_service::FUSED_MEMBER_ALPN;
@@ -54,7 +55,9 @@ pub(super) struct ServiceScope {
     alpn: Vec<u8>,
 }
 impl ServiceScope {
-    pub(super) fn is_live(&self) -> bool { self.flow.strong_count() != 0 }
+    pub(super) fn is_live(&self) -> bool {
+        self.flow.strong_count() != 0
+    }
     pub(super) fn refresh(&self, saved: &SavedNode, network_changed: bool) -> bool {
         let Some(flow) = self.flow.upgrade() else {
             return false;
@@ -62,8 +65,14 @@ impl ServiceScope {
         if network_changed || !BrowserGate::permits(saved, flow.member.remote_id(), &self.alpn) {
             flow.abort(
                 if self.alpn == crate::file_transfer::FILE_ALPN {
-                    let code = crate::file_transfer::stop_code(crate::file_transfer::FileError::AccessRevoked);
-                    if flow.paired.is_some() { crate::file_transfer::channel::member_stop_code(code) } else { code }
+                    let code = crate::file_transfer::stop_code(
+                        crate::file_transfer::FileError::AccessRevoked,
+                    );
+                    if flow.paired.is_some() {
+                        crate::file_transfer::channel::member_stop_code(code)
+                    } else {
+                        code
+                    }
                 } else {
                     1u32
                 }
@@ -109,10 +118,6 @@ impl ServiceConnection {
             pair.attempt,
         );
         (connection, stream)
-    }
-
-    pub(super) fn member_superseded(&self) -> bool {
-        matches!(self, Self::Member(flow) if flow.member.was_superseded())
     }
 
     pub(super) fn track(&self, gate: &BrowserGate, alpn: &[u8]) -> Result<(), JsValue> {
@@ -162,24 +167,29 @@ impl ServiceConnection {
             Self::Legacy(connection) => {
                 let (code, reason) = crate::file_transfer::legacy_stop(code.into_inner(), reason);
                 connection.close(code, reason);
-            },
+            }
             Self::Member(flow) if code != 0u32.into() => flow.abort(code),
             Self::Member(_) => {}
         }
     }
-    pub(super) async fn closed(&self) -> iroh::endpoint::ConnectionError {
+    pub(super) async fn closed(&self) -> FlowEnd {
         match self {
-            Self::Legacy(connection) => connection.closed().await,
+            Self::Legacy(connection) => classify_connection_error(&connection.closed().await),
             Self::Member(flow) => {
-                crate::member_service::stream_end(&flow.control).await;
-                iroh::endpoint::ConnectionError::LocallyClosed
+                transport_flow::observe_end(
+                    &flow.member,
+                    &flow.control,
+                    flow.paired.as_ref().map(|(control, _)| control),
+                )
+                .await
             }
         }
     }
     pub(crate) fn peer_error(&self) -> Option<crate::file_transfer::FileError> {
         match self {
             Self::Legacy(connection) => crate::file_transfer::peer_error(connection),
-            Self::Member(flow) => flow.control.stop_code().and_then(|code| crate::file_transfer::stop_error(code.into_inner())),
+            Self::Member(flow) => transport_flow::peer_stop(&flow.control, None)
+                .and_then(crate::file_transfer::stop_error),
         }
     }
     pub(super) fn status(&self) -> serde_json::Value {
@@ -194,13 +204,14 @@ impl ServiceConnection {
     }
 }
 impl crate::business_channel::ChannelTransport for ServiceConnection {
-    fn network_interrupted(&self) -> bool {
-        matches!(
-            self.close_reason(),
-            Some(
-                iroh::endpoint::ConnectionError::TimedOut | iroh::endpoint::ConnectionError::Reset
-            )
-        ) || self.member_superseded()
+    fn session_end(&self) -> Option<FlowEnd> {
+        match self {
+            Self::Legacy(connection) => connection
+                .close_reason()
+                .as_ref()
+                .map(classify_connection_error),
+            Self::Member(flow) => transport_flow::member_end(&flow.member),
+        }
     }
 }
 
@@ -215,8 +226,13 @@ impl crate::file_transfer::FileTransport for ServiceConnection {
         self.peer_error()
     }
     fn peer_stop(&self) -> Option<u64> {
-        let Self::Member(flow) = self else { return None };
-        flow.control.stop_code().or_else(|| flow.paired.as_ref()?.0.stop_code()).map(iroh::endpoint::VarInt::into_inner)
+        let Self::Member(flow) = self else {
+            return None;
+        };
+        transport_flow::peer_stop(
+            &flow.control,
+            flow.paired.as_ref().map(|(control, _)| control),
+        )
     }
     async fn closed(&self) {
         self.closed().await;
@@ -272,7 +288,23 @@ impl AuthenticatedControl for ServiceConnection {
     }
 }
 
+fn member_failure(error: io::Error) -> crate::connection_coordinator::ContactDialFailure {
+    use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
 
+    if transport_flow::classify_error(&error) == FlowEnd::AdmissionDenied {
+        return Failure::Terminal(ConnectError::IdentityOrAdmissionRejected);
+    }
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => {
+            Failure::Terminal(ConnectError::IdentityOrAdmissionRejected)
+        }
+        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
+            Failure::Terminal(ConnectError::InvalidControl)
+        }
+        io::ErrorKind::Unsupported => Failure::Terminal(ConnectError::ProtocolUnsupported),
+        _ => Failure::Unavailable(ConnectError::DataPathUnavailable),
+    }
+}
 
 enum ServiceContact {
     Legacy(Connection),
@@ -299,18 +331,7 @@ impl ServiceDialer {
             .member
             .connect_with_relay_candidates(address.clone(), candidates)
             .await
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::PermissionDenied => {
-                    Failure::Terminal(ConnectError::IdentityOrAdmissionRejected)
-                }
-                io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
-                    Failure::Terminal(ConnectError::InvalidControl)
-                }
-                io::ErrorKind::Unsupported => {
-                    Failure::Terminal(ConnectError::ProtocolUnsupported)
-                }
-                _ => Failure::Unavailable(ConnectError::DataPathUnavailable),
-            })?;
+            .map_err(member_failure)?;
         let saved = self
             .gate
             .installed()
@@ -349,7 +370,9 @@ impl ServiceDialer {
                 .await
                 .map(ServiceContact::Legacy);
         }
-        self.acquire_member(address, alpn).await.map(ServiceContact::Member)
+        self.acquire_member(address, alpn)
+            .await
+            .map(ServiceContact::Member)
     }
 
     async fn open_with<T>(
@@ -358,11 +381,15 @@ impl ServiceDialer {
         alpn: &[u8],
         deadline: n0_future::time::Instant,
         cancel: tokio_util::sync::CancellationToken,
-        open: impl AsyncFnOnce(ServiceContact) -> Result<T, crate::connection_coordinator::ContactDialFailure>,
+        open: impl AsyncFnOnce(
+            ServiceContact,
+        ) -> Result<T, crate::connection_coordinator::ContactDialFailure>,
     ) -> Result<T, crate::connection_coordinator::ContactDialFailure> {
         use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
         let work = async {
-            let contact = self.contact(address, alpn, deadline, cancel.clone()).await?;
+            let contact = self
+                .contact(address, alpn, deadline, cancel.clone())
+                .await?;
             open(contact).await
         };
         tokio::select! {
@@ -382,18 +409,21 @@ impl ServiceDialer {
         use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
         self.open_with(address, alpn, deadline, cancel, async |contact| {
             let member = match contact {
-                ServiceContact::Legacy(connection) => return Ok(ServiceConnection::Legacy(connection)),
+                ServiceContact::Legacy(connection) => {
+                    return Ok(ServiceConnection::Legacy(connection));
+                }
                 ServiceContact::Member(member) => member,
             };
             let service = MemberService::from_alpn(alpn)
                 .ok_or(Failure::Terminal(ConnectError::ProtocolUnsupported))?;
-            let stream = service.open(&member).await
-                .map_err(|_| Failure::Unavailable(ConnectError::DataPathUnavailable))?;
+            let stream = service.open(&member).await.map_err(member_failure)?;
             let transport = ServiceConnection::member(member, stream);
-            transport.track(&self.gate, alpn)
+            transport
+                .track(&self.gate, alpn)
                 .map_err(|_| Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))?;
             Ok(transport)
-        }).await
+        })
+        .await
     }
 
     async fn pair(
@@ -401,12 +431,17 @@ impl ServiceDialer {
         member: MemberConnection,
         service: MemberService,
         previous: Option<&ChannelRequest>,
-    ) -> Result<(ServiceConnection, ChannelStream, ChannelRequest), crate::connection_coordinator::ContactDialFailure> {
+    ) -> Result<
+        (ServiceConnection, ChannelStream, ChannelRequest),
+        crate::connection_coordinator::ContactDialFailure,
+    > {
         use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
-        let (pair, request) = MemberPair::open(&member, service, previous).await
-            .map_err(|_| Failure::Unavailable(ConnectError::DataPathUnavailable))?;
+        let (pair, request) = MemberPair::open(&member, service, previous)
+            .await
+            .map_err(member_failure)?;
         let (transport, stream) = ServiceConnection::paired(member, pair);
-        transport.track(&self.gate, service.legacy_alpn())
+        transport
+            .track(&self.gate, service.legacy_alpn())
             .map_err(|_| Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))?;
         Ok((transport, stream, request))
     }
@@ -417,18 +452,32 @@ impl ServiceDialer {
         deadline: n0_future::time::Instant,
         cancel: tokio_util::sync::CancellationToken,
         previous: Option<&ChannelRequest>,
-    ) -> Result<(ServiceConnection, Option<(ChannelStream, ChannelRequest)>), crate::connection_coordinator::ContactDialFailure> {
+    ) -> Result<
+        (ServiceConnection, Option<(ChannelStream, ChannelRequest)>),
+        crate::connection_coordinator::ContactDialFailure,
+    > {
         use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
-        self.open_with(address, crate::file_transfer::FILE_ALPN, deadline, cancel, async |contact| {
-            match contact {
-                ServiceContact::Legacy(connection) if previous.is_none() => Ok((connection.into(), None)),
-                ServiceContact::Legacy(_) => Err(Failure::Terminal(ConnectError::IdentityOrAdmissionRejected)),
+        self.open_with(
+            address,
+            crate::file_transfer::FILE_ALPN,
+            deadline,
+            cancel,
+            async |contact| match contact {
+                ServiceContact::Legacy(connection) if previous.is_none() => {
+                    Ok((connection.into(), None))
+                }
+                ServiceContact::Legacy(_) => {
+                    Err(Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))
+                }
                 ServiceContact::Member(member) => {
-                    let (transport, stream, request) = self.pair(member, MemberService::FileChannel, previous).await?;
+                    let (transport, stream, request) = self
+                        .pair(member, MemberService::FileChannel, previous)
+                        .await?;
                     Ok((transport, Some((stream, request))))
                 }
-            }
-        }).await
+            },
+        )
+        .await
     }
 
     pub(super) async fn reconnect_file(
@@ -437,22 +486,38 @@ impl ServiceDialer {
         at: n0_future::time::Instant,
         cancel: &tokio_util::sync::CancellationToken,
         previous: &ChannelRequest,
-    ) -> Result<crate::file_transfer::channel::Carrier<ServiceConnection>, crate::business_channel::ChannelFailure> {
+    ) -> Result<
+        crate::file_transfer::channel::Carrier<ServiceConnection>,
+        crate::business_channel::ChannelFailure,
+    > {
         use crate::connection_coordinator::{ConnectError, ContactDialFailure};
         let mut previous = previous.clone();
         loop {
-            match self.file_channel(address.clone(), at, cancel.clone(), Some(&previous)).await {
+            match self
+                .file_channel(address.clone(), at, cancel.clone(), Some(&previous))
+                .await
+            {
                 Ok((next, Some((pair, sent)))) => return Ok((next, pair, sent)),
-                Ok((_, None)) => unreachable!("a member channel cannot resume on a guest connection"),
-                Err(ContactDialFailure::Terminal(ConnectError::IdentityOrAdmissionRejected)) =>
-                    return Err(crate::file_transfer::FileError::AccessRevoked.into()),
+                Ok((_, None)) => {
+                    unreachable!("a member channel cannot resume on a guest connection")
+                }
+                Err(ContactDialFailure::Terminal(ConnectError::IdentityOrAdmissionRejected)) => {
+                    return Err(crate::file_transfer::FileError::AccessRevoked.into());
+                }
                 Err(ContactDialFailure::Terminal(cause)) => return Err(cause.into()),
-                Err(ContactDialFailure::Unavailable(ConnectError::DeadlineExceeded)) =>
-                    return Err(crate::business_channel::RecoveryExpired.into()),
+                Err(ContactDialFailure::Unavailable(ConnectError::DeadlineExceeded)) => {
+                    return Err(crate::business_channel::RecoveryExpired.into());
+                }
                 Err(ContactDialFailure::Unavailable(_)) => {
                     previous = previous.next_attempt()?;
-                    let saved = self.gate.service_snapshot().map_err(|_| "file policy unavailable")?;
-                    let retry = saved.resources.as_ref().map(|r| r.maintenance.path_retry_base_ms)
+                    let saved = self
+                        .gate
+                        .service_snapshot()
+                        .map_err(|_| "file policy unavailable")?;
+                    let retry = saved
+                        .resources
+                        .as_ref()
+                        .map(|r| r.maintenance.path_retry_base_ms)
                         .unwrap_or_else(|| BrowserMaintenancePolicy::default().path_retry_base_ms);
                     n0_future::time::sleep(Duration::from_millis(retry)).await;
                 }
@@ -466,18 +531,30 @@ impl ServiceDialer {
         deadline: n0_future::time::Instant,
         cancel: tokio_util::sync::CancellationToken,
         previous: Option<&ChannelRequest>,
-    ) -> Result<(ServiceConnection, ChannelStream, ChannelRequest), crate::connection_coordinator::ContactDialFailure> {
+    ) -> Result<
+        (ServiceConnection, ChannelStream, ChannelRequest),
+        crate::connection_coordinator::ContactDialFailure,
+    > {
         use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
-        self.open_with(address, crate::terminal::TERMINAL_ALPN, deadline, cancel, async |contact| {
-            match contact {
+        self.open_with(
+            address,
+            crate::terminal::TERMINAL_ALPN,
+            deadline,
+            cancel,
+            async |contact| match contact {
                 ServiceContact::Legacy(connection) => {
-                    let (stream, request) = open_scoped_terminal(&connection, previous).await
+                    let (stream, request) = open_scoped_terminal(&connection, previous)
+                        .await
                         .map_err(|_| Failure::Unavailable(ConnectError::DataPathUnavailable))?;
                     Ok((ServiceConnection::Legacy(connection), stream, request))
                 }
-                ServiceContact::Member(member) => self.pair(member, MemberService::TerminalChannel, previous).await,
-            }
-        }).await
+                ServiceContact::Member(member) => {
+                    self.pair(member, MemberService::TerminalChannel, previous)
+                        .await
+                }
+            },
+        )
+        .await
     }
 
     pub(super) async fn tcp_channel(
@@ -486,19 +563,32 @@ impl ServiceDialer {
         deadline: n0_future::time::Instant,
         cancel: tokio_util::sync::CancellationToken,
         previous: Option<&ChannelRequest>,
-    ) -> Result<(ServiceConnection, Option<(ChannelStream, ChannelRequest)>), crate::connection_coordinator::ContactDialFailure> {
+    ) -> Result<
+        (ServiceConnection, Option<(ChannelStream, ChannelRequest)>),
+        crate::connection_coordinator::ContactDialFailure,
+    > {
         use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
-        self.open_with(address, crate::forwarding::TCP_ALPN, deadline, cancel, async |contact| {
-            match contact {
-                ServiceContact::Legacy(connection) if previous.is_none() =>
-                    Ok((ServiceConnection::Legacy(connection), None)),
-                ServiceContact::Legacy(_) => Err(Failure::Terminal(ConnectError::IdentityOrAdmissionRejected)),
+        self.open_with(
+            address,
+            crate::forwarding::TCP_ALPN,
+            deadline,
+            cancel,
+            async |contact| match contact {
+                ServiceContact::Legacy(connection) if previous.is_none() => {
+                    Ok((ServiceConnection::Legacy(connection), None))
+                }
+                ServiceContact::Legacy(_) => {
+                    Err(Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))
+                }
                 ServiceContact::Member(member) => {
-                    let (transport, stream, request) = self.pair(member, MemberService::TcpChannel, previous).await?;
+                    let (transport, stream, request) = self
+                        .pair(member, MemberService::TcpChannel, previous)
+                        .await?;
                     Ok((transport, Some((stream, request))))
                 }
-            }
-        }).await
+            },
+        )
+        .await
     }
 
     pub(super) async fn reconnect_tcp(
@@ -507,20 +597,33 @@ impl ServiceDialer {
         at: n0_future::time::Instant,
         cancel: &tokio_util::sync::CancellationToken,
         previous: &ChannelRequest,
-    ) -> Result<(ServiceConnection, ChannelStream, ChannelRequest), crate::business_channel::ChannelFailure> {
+    ) -> Result<
+        (ServiceConnection, ChannelStream, ChannelRequest),
+        crate::business_channel::ChannelFailure,
+    > {
         use crate::connection_coordinator::{ConnectError, ContactDialFailure};
         let mut previous = previous.clone();
         loop {
-            match self.tcp_channel(address.clone(), at, cancel.clone(), Some(&previous)).await {
+            match self
+                .tcp_channel(address.clone(), at, cancel.clone(), Some(&previous))
+                .await
+            {
                 Ok((next, Some((pair, sent)))) => return Ok((next, pair, sent)),
                 Ok((_, None)) => unreachable!("a member channel cannot resume on guest TCP"),
                 Err(ContactDialFailure::Terminal(cause)) => return Err(cause.into()),
-                Err(ContactDialFailure::Unavailable(ConnectError::DeadlineExceeded)) =>
-                    return Err(crate::business_channel::RecoveryExpired.into()),
+                Err(ContactDialFailure::Unavailable(ConnectError::DeadlineExceeded)) => {
+                    return Err(crate::business_channel::RecoveryExpired.into());
+                }
                 Err(ContactDialFailure::Unavailable(_)) => {
                     previous = previous.next_attempt()?;
-                    let saved = self.gate.service_snapshot().map_err(|_| "forward policy unavailable")?;
-                    let retry = saved.resources.as_ref().map(|r| r.maintenance.path_retry_base_ms)
+                    let saved = self
+                        .gate
+                        .service_snapshot()
+                        .map_err(|_| "forward policy unavailable")?;
+                    let retry = saved
+                        .resources
+                        .as_ref()
+                        .map(|r| r.maintenance.path_retry_base_ms)
                         .unwrap_or_else(|| BrowserMaintenancePolicy::default().path_retry_base_ms);
                     n0_future::time::sleep(Duration::from_millis(retry)).await;
                 }
@@ -573,7 +676,10 @@ impl BrowserNetwork {
             .await
     }
 
-    pub(super) fn service_target_address(&self, peer: iroh::EndpointId) -> Result<EndpointAddr, JsValue> {
+    pub(super) fn service_target_address(
+        &self,
+        peer: iroh::EndpointId,
+    ) -> Result<EndpointAddr, JsValue> {
         let saved = self.gate.service_snapshot()?;
         if self.member_relay.enabled() {
             saved.service_address_for(peer)
@@ -593,10 +699,13 @@ impl BrowserNetwork {
         let alpn = MemberService::Ping.legacy_alpn();
         let address = self.service_target_address(peer)?;
         let deadline = n0_future::time::Instant::now() + self.caller_budget;
-        let saved = self.gate.installed().await
-            .map_err(|_| error(crate::connection_coordinator::ConnectError::IdentityOrAdmissionRejected))?;
+        let saved = self.gate.installed().await.map_err(|_| {
+            error(crate::connection_coordinator::ConnectError::IdentityOrAdmissionRejected)
+        })?;
         if !BrowserGate::permits(&saved, peer, alpn) {
-            return Err(error(crate::connection_coordinator::ConnectError::IdentityOrAdmissionRejected));
+            return Err(error(
+                crate::connection_coordinator::ConnectError::IdentityOrAdmissionRejected,
+            ));
         }
         if saved.guest.is_some() || saved.guest_pair(peer, alpn) {
             return Err(error("product Ping requires the shared member session"));
@@ -608,7 +717,9 @@ impl BrowserNetwork {
             .map_err(|_| error(crate::connection_coordinator::ConnectError::DeadlineExceeded))?
             .map_err(|failure| match failure {
                 crate::connection_coordinator::ContactDialFailure::Unavailable(cause)
-                | crate::connection_coordinator::ContactDialFailure::Terminal(cause) => error(cause),
+                | crate::connection_coordinator::ContactDialFailure::Terminal(cause) => {
+                    error(cause)
+                }
             })?;
         let (contact, sent, received) = n0_future::time::timeout(Duration::from_secs(5), async {
             let stream = MemberService::Ping.open(&member).await.map_err(error)?;
@@ -617,7 +728,11 @@ impl BrowserNetwork {
             let ServiceConnection::Member(flow) = &contact else {
                 unreachable!("constructed member service contact");
             };
-            let (mut send, mut recv) = flow.halves.lock().unwrap().take()
+            let (mut send, mut recv) = flow
+                .halves
+                .lock()
+                .unwrap()
+                .take()
                 .ok_or_else(|| error("service stream already opened"))?;
             send.write_all(b"PING").await.map_err(error)?;
             send.finish().map_err(error)?;
@@ -627,10 +742,15 @@ impl BrowserNetwork {
                 return Err(error("invalid product Ping reply"));
             }
             Ok::<_, JsValue>((contact, sent, n0_future::time::Instant::now()))
-        }).await.map_err(error)??;
-        serde_json::to_string(&serde_json::json!({"reply":"PONG", "transport":contact.status(),
+        })
+        .await
+        .map_err(error)??;
+        serde_json::to_string(
+            &serde_json::json!({"reply":"PONG", "transport":contact.status(),
             "timing":{"queue_ms":(sent-queued).as_secs_f64()*1000.0,
-                "response_ms":(received-sent).as_secs_f64()*1000.0}})).map_err(error)
+                "response_ms":(received-sent).as_secs_f64()*1000.0}}),
+        )
+        .map_err(error)
     }
 }
 
@@ -670,91 +790,134 @@ pub(super) fn receive_members(
             wasm_bindgen_futures::spawn_local(async move {
                 let _relay_registration = relay_registration;
                 use futures_util::{StreamExt, stream::FuturesUnordered};
-                let relay_paths = relay.maintain(&connection, budget, || !has_direct(&connection), |address| {
-                    validate_relay_path(&endpoint, &gate, &connection, budget, address)
-                });
+                let relay_paths = relay.maintain(
+                    &connection,
+                    budget,
+                    || !has_direct(&connection),
+                    |address| validate_relay_path(&endpoint, &gate, &connection, budget, address),
+                );
                 let business = async {
-                let mut handlers = FuturesUnordered::new();
-                let pairs = Arc::new(Pairings::default());
-                loop {
-                    let incoming = tokio::select! {
-                        _ = connection.closed() => break,
-                        _ = handlers.next(), if !handlers.is_empty() => continue,
-                        incoming = connection.incoming_bi(), if handlers.len() < 100 => {
-                            match incoming { Ok(incoming) => incoming, Err(_) => break }
-                        }
-                    };
-                    let connection = connection.clone();
-                    let gate = gate.clone();
-                    let endpoint = endpoint.clone();
-                    let relay = relay.clone();
-                    let files = files.clone();
-                    let clipboard = clipboard.clone();
-                    let pairs = pairs.clone();
-                    handlers.push(async move {
-                        let opening = n0_future::time::Instant::now();
-                        let Ok(Ok(mut stream)) = n0_future::time::timeout(budget, incoming.accept_unclassified()).await else { return };
-                        if stream.is_relay() {
-                            match read_operation(&mut stream).await {
-                                Ok(ATTACH) => { let _ = relay.attach(&connection, stream).await; }
-                                Ok(OFFER) if !has_direct(&connection) => {
-                                    if let Ok(address) = relay.receive_offer(&connection, stream).await {
-                                        validate_relay_path(&endpoint, &gate, &connection, budget, address).await;
-                                    }
-                                }
-                                _ => {}
+                    let mut handlers = FuturesUnordered::new();
+                    let pairs = Arc::new(Pairings::default());
+                    loop {
+                        let incoming = tokio::select! {
+                            _ = connection.closed() => break,
+                            _ = handlers.next(), if !handlers.is_empty() => continue,
+                            incoming = connection.incoming_bi(), if handlers.len() < 100 => {
+                                match incoming { Ok(incoming) => incoming, Err(_) => break }
                             }
-                            return;
-                        }
-                        let Ok(Ok((service, stream))) = n0_future::time::timeout(
-                            budget.saturating_sub(opening.elapsed()), MemberService::classify(stream)
-                        ).await else { return };
-                        let allowed = gate
-                            .service_snapshot()
-                            .ok()
-                            .and_then(|saved| saved.service_access().ok())
-                            .is_some_and(|access| {
-                                let Ok(peer) =
-                                    VerifyingKey::from_bytes(connection.remote_id().as_bytes())
-                                else {
-                                    return false;
-                                };
-                                match service {
-                                    MemberService::Ping | MemberService::FileChannel => access.member(peer),
-                                    MemberService::Clipboard => crate::clipboard::permitted(&access, peer),
-                                    _ => false,
-                                }
-                            });
-                        if !allowed {
-                            let code = if service == MemberService::FileChannel {
-                                use crate::file_transfer::{self, FileError};
-                                file_transfer::channel::member_stop_code(file_transfer::stop_code(FileError::Rejected))
-                            } else {
-                                1
+                        };
+                        let connection = connection.clone();
+                        let gate = gate.clone();
+                        let endpoint = endpoint.clone();
+                        let relay = relay.clone();
+                        let files = files.clone();
+                        let clipboard = clipboard.clone();
+                        let pairs = pairs.clone();
+                        handlers.push(async move {
+                            let opening = n0_future::time::Instant::now();
+                            let Ok(Ok(mut stream)) =
+                                n0_future::time::timeout(budget, incoming.accept_unclassified())
+                                    .await
+                            else {
+                                return;
                             };
-                            stream.control().abort(code.into());
-                            return;
-                        }
-                        if service == MemberService::Ping {
-                            let _ = crate::member_service::serve_ping(stream, Duration::from_secs(5)).await;
-                            return;
-                        }
-                        if service == MemberService::FileChannel {
-                            let Ok(Ok(Some(mut pair))) = n0_future::time::timeout(
-                                budget.saturating_sub(opening.elapsed()), pairs.match_stream(service, stream)
-                            ).await else { return };
-                            let data_id = pair.data.streams().0.id().into();
-                            let Ok(origin) = MemberPair::origin(&connection, service, data_id) else { return };
-                            let (transport, stream) = ServiceConnection::paired(connection, pair);
-                            files.receive_member(transport, stream, origin);
-                        } else {
-                            let transport = ServiceConnection::member(connection, stream);
-                            if transport.track(&gate, service.legacy_alpn()).is_ok() {
-                                let _ = clipboard.run(transport).await;
+                            if stream.is_relay() {
+                                match read_operation(&mut stream).await {
+                                    Ok(ATTACH) => {
+                                        let _ = relay.attach(&connection, stream).await;
+                                    }
+                                    Ok(OFFER) if !has_direct(&connection) => {
+                                        if let Ok(address) =
+                                            relay.receive_offer(&connection, stream).await
+                                        {
+                                            validate_relay_path(
+                                                &endpoint,
+                                                &gate,
+                                                &connection,
+                                                budget,
+                                                address,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                return;
                             }
-                        }
-                    });
-                }
+                            let Ok(Ok((service, stream))) = n0_future::time::timeout(
+                                budget.saturating_sub(opening.elapsed()),
+                                MemberService::classify(stream),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            let allowed = gate
+                                .service_snapshot()
+                                .ok()
+                                .and_then(|saved| saved.service_access().ok())
+                                .is_some_and(|access| {
+                                    let Ok(peer) =
+                                        VerifyingKey::from_bytes(connection.remote_id().as_bytes())
+                                    else {
+                                        return false;
+                                    };
+                                    match service {
+                                        MemberService::Ping | MemberService::FileChannel => {
+                                            access.member(peer)
+                                        }
+                                        MemberService::Clipboard => {
+                                            crate::clipboard::permitted(&access, peer)
+                                        }
+                                        _ => false,
+                                    }
+                                });
+                            if !allowed {
+                                let code = if service == MemberService::FileChannel {
+                                    use crate::file_transfer::{self, FileError};
+                                    file_transfer::channel::member_stop_code(
+                                        file_transfer::stop_code(FileError::Rejected),
+                                    )
+                                } else {
+                                    1
+                                };
+                                stream.control().abort(code.into());
+                                return;
+                            }
+                            if service == MemberService::Ping {
+                                let _ = crate::member_service::serve_ping(
+                                    stream,
+                                    Duration::from_secs(5),
+                                )
+                                .await;
+                                return;
+                            }
+                            if service == MemberService::FileChannel {
+                                let Ok(Ok(Some(mut pair))) = n0_future::time::timeout(
+                                    budget.saturating_sub(opening.elapsed()),
+                                    pairs.match_stream(service, stream),
+                                )
+                                .await
+                                else {
+                                    return;
+                                };
+                                let data_id = pair.data.streams().0.id().into();
+                                let Ok(origin) = MemberPair::origin(&connection, service, data_id)
+                                else {
+                                    return;
+                                };
+                                let (transport, stream) =
+                                    ServiceConnection::paired(connection, pair);
+                                files.receive_member(transport, stream, origin);
+                            } else {
+                                let transport = ServiceConnection::member(connection, stream);
+                                if transport.track(&gate, service.legacy_alpn()).is_ok() {
+                                    let _ = clipboard.run(transport).await;
+                                }
+                            }
+                        });
+                    }
                 };
                 tokio::select! { _ = business => {}, _ = relay_paths => {} }
             });
@@ -790,7 +953,8 @@ async fn validate_relay_path(
     }
     let original = member.connection();
     let control = endpoint.control_handle(original);
-    let target = EndpointAddr::new(member.remote_id()).with_addrs([iroh::TransportAddr::Custom(address)]);
+    let target =
+        EndpointAddr::new(member.remote_id()).with_addrs([iroh::TransportAddr::Custom(address)]);
     let permits = |path: &iroh::TransportAddr| gate.permits_repair_survival(original, path);
     let check = |_: &Connection, _: &ControlHandle| {
         if member.close_reason().is_some() || has_direct(member) {
@@ -800,7 +964,8 @@ async fn validate_relay_path(
         }
     };
     let validate = async {
-        let mut path = validate_candidates(endpoint, original, &control, target, &permits, &check).await?;
+        let mut path =
+            validate_candidates(endpoint, original, &control, target, &permits, &check).await?;
         path.retain_candidate()
     };
     let _ = n0_future::time::timeout(budget, validate).await;

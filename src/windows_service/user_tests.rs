@@ -13,8 +13,11 @@ use std::{
     time::Duration,
 };
 
+use miocube_types::{
+    device::DeviceAction,
+    host_ipc::{AclService, LocalApiAccessTier},
+};
 use p2panda_core::{Hash, SigningKey};
-use miocube_types::{device::DeviceAction, host_ipc::AclService};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -32,7 +35,9 @@ use crate::{
     windows_service::{
         agent_bridge::{AgentBridgeHub, ServiceSasDispatcher},
         config::ServiceConfig,
-        ipc::{AuthenticatedCompanion, CliPrivilegeTier, ValidatedPipeClient, classify_cli_privilege},
+        ipc::{
+            AuthenticatedCompanion, CliPrivilegeTier, ValidatedPipeClient, classify_cli_privilege,
+        },
         leases::{LeaseKind, LeaseRegistry},
         user_bridge::{
             ProxiedViewerAudio, ProxiedViewerInput, ProxiedViewerSession, ProxiedViewerVideo,
@@ -572,6 +577,7 @@ async fn conn1_privilege_tiers_reject_before_dispatch() {
         }),
     );
     let operator_requests = [
+        SuspendDesktopAppsForTrayExit,
         PauseNetwork,
         ResumeNetwork,
         SetLocalServiceEnabled {
@@ -603,7 +609,9 @@ async fn conn1_privilege_tiers_reject_before_dispatch() {
         ExportRecoveryCard {
             passphrase: "test passphrase".to_owned().into(),
         },
-        MarkRecoveryExported,
+        MarkRecoveryExported {
+            origin: miocube_types::host_ipc::RecoveryExportOrigin([1; 16]),
+        },
         AcknowledgeRecoverySaved,
         RetryAdmission,
         StartLinkThroughput {
@@ -687,6 +695,14 @@ async fn conn1_privilege_tiers_reject_before_dispatch() {
 
 #[tokio::test]
 async fn conn1_reloads_the_operator_policy_on_an_existing_connection() {
+    async fn assert_ui_tier(client: &UserControlClient, expected: LocalApiAccessTier) {
+        let response = client.call(UserControlRequest::GetUiSnapshot).await.unwrap();
+        let UserControlResponse::UiSnapshot { snapshot } = response else {
+            panic!("expected UI snapshot, got {response:?}");
+        };
+        assert_eq!(snapshot.runtime.caller_access_tier, Some(expected));
+    }
+
     const SID: &str = "S-1-5-21-1-2-3-1000";
     let temp = tempfile::tempdir().unwrap();
     let agent = new_test_agent_hub();
@@ -726,6 +742,7 @@ async fn conn1_reloads_the_operator_policy_on_an_existing_connection() {
     let client = UserControlClient::connect_stream(io, 2004, 1)
         .await
         .unwrap();
+    assert_ui_tier(&client, LocalApiAccessTier::Operator).await;
     assert!(matches!(
         client.call(UserControlRequest::PauseNetwork).await.unwrap(),
         UserControlResponse::Ok
@@ -733,6 +750,14 @@ async fn conn1_reloads_the_operator_policy_on_an_existing_connection() {
 
     // Removing the startup policy must not leave the boot SID authorized.
     std::fs::remove_file(settings).unwrap();
+    assert_ui_tier(&client, LocalApiAccessTier::ReadOnly).await;
+    assert!(matches!(
+        client
+            .call(UserControlRequest::SuspendDesktopAppsForTrayExit)
+            .await
+            .unwrap(),
+        UserControlResponse::CodedError { code, .. } if code == "permission_denied"
+    ));
     assert!(matches!(
         client.call(UserControlRequest::PauseNetwork).await.unwrap(),
         UserControlResponse::CodedError { code, .. } if code == "permission_denied"
@@ -746,13 +771,14 @@ async fn conn1_reloads_the_operator_policy_on_an_existing_connection() {
             UserControlResponse::CodedError { code, .. } if code == "permission_denied"
         ));
     }
-    assert_eq!(backend.request_count.load(Ordering::Acquire), 1);
+    assert_eq!(backend.request_count.load(Ordering::Acquire), 3);
     std::fs::write(path, serde_json::to_vec(SID).unwrap()).unwrap();
+    assert_ui_tier(&client, LocalApiAccessTier::Operator).await;
     assert!(matches!(
         client.call(UserControlRequest::PauseNetwork).await.unwrap(),
         UserControlResponse::Ok
     ));
-    assert_eq!(backend.request_count.load(Ordering::Acquire), 2);
+    assert_eq!(backend.request_count.load(Ordering::Acquire), 5);
 
     client.disconnect();
     cancel.cancel();
@@ -844,7 +870,12 @@ async fn file_data_requires_the_authenticated_control_sid_before_welcome() {
                     CancellationToken::new(),
                     || Some(1),
                     None,
-                    |_, _| Ok(AuthenticatedCompanion::for_duplex(sid, CliPrivilegeTier::Admin)),
+                    |_, _| {
+                        Ok(AuthenticatedCompanion::for_duplex(
+                            sid,
+                            CliPrivilegeTier::Admin,
+                        ))
+                    },
                 )
                 .await
             }
@@ -2201,6 +2232,7 @@ async fn service_node_host_rejects_user_file_io_and_companion_writes_recovery_ca
         agent_session_id: None,
         host_mute_enabled: false,
         features: None,
+        caller_access_tier: None,
     };
     let (event_tx, _event_rx) = mpsc::channel(8);
     let conn_cancel = CancellationToken::new();
@@ -2251,6 +2283,272 @@ async fn service_node_host_rejects_user_file_io_and_companion_writes_recovery_ca
     assert_eq!(content, "MIOCUBE-RECOVERY-TEST-CARD");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attaches()
+-> Result<(), crate::native_client::ClientError> {
+    use crate::{
+        desktop_input::{Point, Rect},
+        desktop_stream::{DesktopStreamHost, HostSession},
+        forwarding::{Protocol, ServeRule},
+        manual_admission::AdmissionStage,
+        native_client::NativeClient,
+        resources::ResourceConfig,
+        service_policy::{ServiceRule, now},
+        virtual_network::tun::{InMemoryTun, TunConfig},
+        windows_service::ipc::{
+            ControlMessage, FrameReader, IpcFrame, WRITE_TIMEOUT, write_control_with_timeout,
+        },
+    };
+    use miocube_types::host_ipc::ForwardProtocol;
+    use std::net::Ipv4Addr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn expect_capture(agent_io: &mut tokio::io::DuplexStream, expected: bool) {
+        let mut reader = FrameReader::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(
+                    reader.read_frame(agent_io).await.unwrap(),
+                    IpcFrame::Control(ControlMessage::DesktopInputCapture { enabled }) if enabled == expected
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("desktop agent did not receive the capture transition");
+    }
+
+    struct StreamHost;
+    impl DesktopStreamHost for StreamHost {
+        fn serve(
+            &self,
+            _: Codec,
+            session: HostSession,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+            Box::pin(async move {
+                let (frames, source) = mpsc::channel(1);
+                frames
+                    .send(Ok(Frame {
+                        sequence: 1,
+                        capture_us: 32000,
+                        random_access: true,
+                        data: vec![0x0a, 1, 4, 0x32, 1, 0x10],
+                    }))
+                    .await
+                    .map_err(io::Error::other)?;
+                session.serve_frames(source, |_| Ok(())).await
+            })
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let base = root.path().join("service");
+    let resources = ResourceConfig {
+        replacement: Some(Vec::new()),
+        ..Default::default()
+    };
+    let client = Arc::new(
+        NativeClient::create_with_resources(
+            base.join("node"),
+            Ipv4Addr::LOCALHOST,
+            resources.clone(),
+        )
+        .await?,
+    );
+    client.export_recovery_card(Some("test passphrase")).await?;
+    client.acknowledge_recovery_saved().await?;
+    let invite = client.issue_precode(now() + 300, Some(1)).await?;
+    let viewer = NativeClient::join_with_resources(
+        root.path().join("viewer"),
+        &invite,
+        Ipv4Addr::LOCALHOST,
+        resources,
+    )
+    .await?;
+    assert_eq!(
+        viewer.request_admission(&invite).await?,
+        AdmissionStage::Complete
+    );
+    client.sync_services(viewer.address()).await?;
+    let peer = viewer.status().await.node.node_id;
+    client
+        .set_desktop_stream_host_enabled(true, Some(Arc::new(StreamHost)))
+        .await?;
+    client.set_desktop_stream_member_allowed(peer, true).await?;
+
+    let agent = new_test_agent_hub();
+    let shutdown = CancellationToken::new();
+    let (service_io, mut agent_io) = tokio::io::duplex(64 * 1024);
+    let agent_task = tokio::spawn({
+        let agent = agent.clone();
+        let stop = shutdown.child_token();
+        async move { agent.serve_agent_transport(service_io, 1, 1, stop).await }
+    });
+    let desktop = |interactive| ControlMessage::DesktopInputSnapshot {
+        interactive,
+        monitors: vec![Rect::new(0, 0, 800, 600)],
+        cursor: Point::new(20, 20),
+    };
+    write_control_with_timeout(&mut agent_io, &desktop(true), WRITE_TIMEOUT).await?;
+    client
+        .install_desktop_input_with_hosts(Default::default(), agent.desktop_input_host(), None)
+        .await?;
+    client.set_desktop_input_enabled(true).await?;
+    expect_capture(&mut agent_io, true).await;
+    let hub = UserBridgeHub::with_service_node_host(
+        ServiceConfig::new(Some("MioCubeTrayExit".into()), Some(base))?,
+        agent.clone(),
+        LeaseRegistry::new(),
+        None,
+        Arc::new(Mutex::new(None)),
+        shutdown.clone(),
+    );
+    let host = hub.service_node_host().unwrap();
+    host.set_external_client(Some(client.clone())).await;
+    let (tun, device) = InMemoryTun::new(TunConfig::default());
+    client
+        .install_test_virtual_network_tun(Arc::new(tun), false)
+        .await;
+    assert!(client.set_virtual_network_enabled(true).await?.running);
+
+    // Cold start: the console agent alone is enough. No Conn #1 exists yet.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !client.desktop_input_status().available {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let mut view = viewer
+        .open_desktop_stream_at(client.address(), Codec::Av1)
+        .await?;
+    assert!(view.parts().0.next().await?.random_access);
+    let (control, conn) = hub
+        .connect_control_duplex(4051, 1, shutdown.clone())
+        .await?;
+    let sink = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let target = sink.local_addr()?;
+    let consumer = client.status().await.node.node_id;
+    viewer
+        .set_service_rule(
+            peer,
+            Protocol::Tcp.service(),
+            None,
+            ServiceRule {
+                allowed: [consumer].into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let mut whitelist = viewer.serve_whitelist();
+    let mut rule = ServeRule::new(
+        "tray-exit".into(),
+        target.to_string(),
+        target,
+        Protocol::Tcp.into(),
+    );
+    rule.enabled = true;
+    rule.allowed_peers.insert(consumer);
+    whitelist.add(rule)?;
+    viewer.set_serve_whitelist(whitelist).await?;
+    let UserControlResponse::ForwardStarted { entry } = control
+        .call(UserControlRequest::StartForward {
+            peer: miocube_types::NodeId::from_bytes(*peer.as_bytes()),
+            bind_addr: "127.0.0.1:0".into(),
+            target: target.to_string(),
+            protocol: ForwardProtocol::Tcp,
+        })
+        .await?
+    else {
+        panic!("expected bound forward listener")
+    };
+    let mut forwarded = tokio::net::TcpStream::connect(&entry.bind_addr).await?;
+    forwarded.write_all(b"a").await?;
+    let (mut received, _) = tokio::time::timeout(Duration::from_secs(8), sink.accept()).await??;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(4), received.read_u8()).await??,
+        b'a'
+    );
+    assert!(matches!(
+        control
+            .call(UserControlRequest::SuspendDesktopAppsForTrayExit)
+            .await?,
+        UserControlResponse::Ok
+    ));
+    expect_capture(&mut agent_io, false).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(4), view.parts().0.next())
+            .await?
+            .is_err()
+    );
+    drop(view);
+    control.disconnect();
+    conn.await??;
+
+    // The console can leave and return to an interactive desktop while the
+    // service keeps refreshing. Neither transition is a user reopening the UI.
+    for interactive in [false, true] {
+        use crate::native_desktop_input::DesktopHost;
+        write_control_with_timeout(&mut agent_io, &desktop(interactive), WRITE_TIMEOUT).await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while agent.desktop_input_host().interactive() != interactive {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        host.ensure_desktop_hosts(&client).await;
+        let stream = client.desktop_stream_status();
+        assert!(stream.enabled && stream.allowed.contains(&peer));
+        assert!(!stream.host_ready && stream.viewer.is_none());
+        let input = client.desktop_input_status();
+        assert!(input.capable && input.enabled && !input.available);
+        let Err(refusal) = viewer
+            .open_desktop_stream_at(client.address(), Codec::Av1)
+            .await
+        else {
+            panic!("desktop stream reopened without a companion");
+        };
+        assert!(
+            refusal.to_string().contains("重新打开 MioCube"),
+            "{refusal}"
+        );
+    }
+    assert!(device.is_open() && client.virtual_network_status().await.running);
+    forwarded.write_all(b"b").await?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(4), received.read_u8()).await??,
+        b'b'
+    );
+    drop((forwarded, received));
+    assert_eq!(viewer.ping(client.address()).await?["reply"], "PONG");
+
+    let (new_control, new_conn) = hub
+        .connect_control_duplex(4052, 1, shutdown.clone())
+        .await?;
+    assert!(matches!(
+        new_control
+            .call(UserControlRequest::Ping { seq: 1 })
+            .await?,
+        UserControlResponse::Pong { seq: 1 }
+    ));
+    expect_capture(&mut agent_io, true).await;
+    assert!(client.desktop_input_status().available);
+    let mut reopened = viewer
+        .open_desktop_stream_at(client.address(), Codec::Av1)
+        .await?;
+    assert!(reopened.parts().0.next().await?.random_access);
+    drop(reopened);
+    new_control.disconnect();
+    new_conn.await??;
+    assert!(client.desktop_stream_status().host_ready && client.desktop_input_status().available);
+    shutdown.cancel();
+    agent_task.await??;
+    viewer.close().await?;
+    drop(client);
+    host.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
 -> Result<(), crate::native_client::ClientError> {
@@ -2260,7 +2558,7 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
         manual_admission::AdmissionStage,
         native_client::NativeClient,
         resources::ResourceConfig,
-        service_policy::{GuestInvitation, Service, ServiceRule, now},
+        service_policy::{GuestInvitation, GuestPhase, Service, ServiceRule, now},
     };
 
     let temp = tempfile::tempdir()?;
@@ -2412,10 +2710,12 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
     // separate client-side redemption call.
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if guest
-                .guest_status()
-                .await?
-                .is_some_and(|status| status["stage"] == "GuestActive")
+            let response = guest_control
+                .call(UserControlRequest::GetUiSnapshot)
+                .await?;
+            if matches!(response, UserControlResponse::UiSnapshot { snapshot }
+                if snapshot.stage == ServiceNodeStage::Guest(GuestPhase::Active)
+                    && snapshot.files.is_some() && snapshot.runtime.features.is_some())
             {
                 return Ok::<_, crate::native_client::ClientError>(());
             }
@@ -2423,10 +2723,6 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
         }
     })
     .await??;
-    assert!(matches!(
-        guest_control.call(UserControlRequest::GetUiSnapshot).await?,
-        UserControlResponse::UiSnapshot { snapshot } if snapshot.stage == ServiceNodeStage::Ready
-    ));
     let guest_node = guest.status().await.node.node_id.to_string();
     let listed = control.call(UserControlRequest::ListGuests).await?;
     assert!(

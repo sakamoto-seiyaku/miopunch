@@ -1,4 +1,4 @@
-//! Platform-specific publication of already-flushed native private files.
+//! Platform-specific creation and publication of native files.
 //! Windows has no Unix directory-fsync equivalent here: use write-through
 //! MoveFileExW for publication, and FlushFileBuffers (File::sync_all) for data.
 use std::{
@@ -42,6 +42,221 @@ impl FileReceiveFolder {
         drop(create_private_file(&probe)?);
         std::fs::remove_file(probe)?;
         Ok(path)
+    }
+}
+
+/// Explicit opt-in; machine-owned and ordinary native files use their own policies.
+#[cfg(windows)]
+pub(crate) mod account_private {
+    use super::{File, Path, io, win32_wide_path};
+    use std::{
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        ptr::null_mut,
+    };
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Security::{
+            ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, GetTokenInformation,
+            InitializeAcl, InitializeSecurityDescriptor, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+            SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorControl,
+            SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER,
+            TokenUser,
+        },
+        Storage::FileSystem::{
+            CREATE_NEW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_TEMPORARY, FILE_DISPOSITION_INFO, FILE_FLAG_DELETE_ON_CLOSE,
+            FileDispositionInfo, GetVolumeInformationByHandleW, SetFileInformationByHandle,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Lifetime {
+        Named,
+        DeleteOnClose,
+    }
+
+    const TOKEN_USER_WORDS: usize =
+        (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>());
+
+    fn process_user(storage: &mut [usize; TOKEN_USER_WORDS]) -> io::Result<&TOKEN_USER> {
+        let mut token = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let mut returned = 0;
+        if unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                storage.as_mut_ptr().cast(),
+                size_of_val(storage) as u32,
+                &mut returned,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // Both TOKEN_USER and its SID live in the caller's aligned buffer.
+        Ok(unsafe { &*storage.as_ptr().cast::<TOKEN_USER>() })
+    }
+
+    /// Exclusively creates a file owned by the process account, with no inherited ACEs.
+    pub(crate) fn create(path: &Path, lifetime: Lifetime) -> io::Result<File> {
+        let name = win32_wide_path(path)?;
+        let mut user = [0; TOKEN_USER_WORDS];
+        let sid = process_user(&mut user)?.User.Sid;
+        const ACL_WORDS: usize =
+            (size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() + SECURITY_MAX_SID_SIZE as usize)
+                .div_ceil(size_of::<u32>());
+        let mut acl = [0u32; ACL_WORDS];
+        let dacl = acl.as_mut_ptr().cast::<ACL>();
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        let sd = (&raw mut descriptor).cast();
+        // Revision 1 is SECURITY_DESCRIPTOR_REVISION; the descriptor uses one
+        // explicit ACE and cannot inherit any access from the parent directory.
+        if unsafe {
+            InitializeAcl(dacl, size_of_val(&acl) as u32, ACL_REVISION) == 0
+                || AddAccessAllowedAce(dacl, ACL_REVISION, FILE_ALL_ACCESS, sid) == 0
+                || InitializeSecurityDescriptor(sd, 1) == 0
+                || SetSecurityDescriptorOwner(sd, sid, 0) == 0
+                || SetSecurityDescriptorDacl(sd, 1, dacl, 0) == 0
+                || SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0
+        } {
+            return Err(io::Error::last_os_error());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let flags = match lifetime {
+            Lifetime::Named => FILE_ATTRIBUTE_NORMAL,
+            Lifetime::DeleteOnClose => FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+        };
+        // DELETE also lets us roll back a named file by *handle* on a volume
+        // check failure. Closing and then unlinking the name could delete a replacement.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE | DELETE,
+                0,
+                &attributes,
+                CREATE_NEW,
+                flags,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_handle(handle) };
+        if let Err(error) = require_persistent_acls(&file) {
+            if let Lifetime::Named = lifetime {
+                let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+                if unsafe {
+                    SetFileInformationByHandle(
+                        handle,
+                        FileDispositionInfo,
+                        (&raw const info).cast(),
+                        size_of_val(&info) as u32,
+                    )
+                } == 0
+                {
+                    let cleanup = io::Error::last_os_error();
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("{error}; could not remove {}: {cleanup}", path.display()),
+                    ));
+                }
+            }
+            return Err(error);
+        }
+        Ok(file)
+    }
+
+    fn require_persistent_acls(file: &File) -> io::Result<()> {
+        const FILE_PERSISTENT_ACLS: u32 = 0x8;
+        let mut flags = 0;
+        if unsafe {
+            GetVolumeInformationByHandleW(
+                file.as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                &mut flags,
+                null_mut(),
+                0,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & FILE_PERSISTENT_ACLS == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "account-private files require a volume with persistent ACLs",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_private(file: &File) {
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetKernelObjectSecurity,
+            GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+            OWNER_SECURITY_INFORMATION,
+        };
+
+        let mut user = [0; TOKEN_USER_WORDS];
+        let sid = process_user(&mut user).unwrap().User.Sid;
+        let mut descriptor = [0usize; 64];
+        let sd = descriptor.as_mut_ptr().cast();
+        let mut needed = 0;
+        unsafe {
+            assert_ne!(
+                GetKernelObjectSecurity(
+                    file.as_raw_handle(),
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    sd,
+                    size_of_val(&descriptor) as u32,
+                    &mut needed,
+                ),
+                0,
+                "{}",
+                io::Error::last_os_error()
+            );
+            let (mut control, mut revision) = (0, 0);
+            assert_ne!(
+                GetSecurityDescriptorControl(sd, &mut control, &mut revision),
+                0
+            );
+            assert_ne!(control & SE_DACL_PROTECTED, 0);
+            let (mut dacl, mut owner) = (null_mut(), null_mut());
+            let (mut present, mut defaulted) = (0, 0);
+            assert_ne!(
+                GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted),
+                0
+            );
+            assert!(present != 0 && !dacl.is_null());
+            assert_eq!((*dacl).AceCount, 1);
+            assert_ne!(
+                GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted),
+                0
+            );
+            assert!(!owner.is_null());
+            assert_ne!(EqualSid(owner, sid), 0);
+            let mut ace = null_mut();
+            assert_ne!(GetAce(dacl, 0, &mut ace), 0);
+            let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+            assert_eq!((*ace).Header.AceType, 0); // ACCESS_ALLOWED_ACE_TYPE
+            assert_eq!((*ace).Header.AceFlags, 0);
+            assert_eq!((*ace).Mask, FILE_ALL_ACCESS);
+            assert_ne!(EqualSid(owner, (&raw mut (*ace).SidStart).cast()), 0);
+        }
     }
 }
 
@@ -335,6 +550,21 @@ mod tests {
             assert_eq!(name, expected.encode_utf16().chain([0]).collect::<Vec<_>>());
         }
         assert!(win32_wide_path(Path::new("x\0y")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn account_private_creation_leaves_occupied_names_alone() {
+        use account_private::Lifetime;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("occupied");
+        fs::write(&path, b"original").unwrap();
+        for lifetime in [Lifetime::Named, Lifetime::DeleteOnClose] {
+            let error = account_private::create(&path, lifetime).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&path).unwrap(), b"original");
+        }
     }
 
     #[test]

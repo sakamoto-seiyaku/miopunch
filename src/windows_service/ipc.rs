@@ -1,20 +1,16 @@
-//! Versioned length-prefixed local IPC framing, role-enforced control sessions,
-//! and Windows hardened Named Pipes.
-//!
-//! Framing and the server-side connection handler operate over any
-//! `tokio::io::AsyncRead + AsyncWrite + Unpin` stream so handshake enforcement,
-//! role allowlists, server-owned companion identity, lease revocation on
-//! session change, timeouts, and cancel-safe framing are verified cross-platform
-//! over `tokio::io::duplex` while running over SDDL-hardened Windows Named Pipes
-//! in production.
+//! Windows Named Pipes, authenticated control sessions and desktop messages.
+//! The wire codec and connection-scoped stream leases live in `crate::local_frame`.
 
-use std::{io, time::Duration};
+#[cfg(any(windows, test))]
+use std::io;
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use miocube_types::host_ipc::LocalApiAccessTier;
+use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiHostMode};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeClient;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     sync::watch,
 };
 use tokio_util::sync::CancellationToken;
@@ -22,20 +18,27 @@ use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 use super::leases::{ConnectionLeaseGuard, LeaseKind, LeaseRegistry};
+#[cfg(windows)]
+use super::scm::{ServiceProcessStatus, query_service_process_status};
 use crate::{
     desktop_input::{Point, Rect},
     desktop_stream_wire::{
         AudioHostState, AudioResetReason, Codec, DisplayTopology, KeyframeReason, StreamSettings,
     },
+    local_api::LocalApiServer,
+    local_frame::{self, LeaseError, StreamLeases, encode_json, write_binary_frame},
+    native_client::NativeClient,
     native_desktop_input::DesktopInputEndReason,
     path_selection::MemberPathKind,
 };
 
-/// 4-byte wire framing magic identifying MioCube local IPC frames.
-pub const FRAME_MAGIC: [u8; 4] = *b"MCIP";
-
-/// Current local IPC wire protocol version.
-pub const IPC_VERSION: u16 = 1;
+pub(crate) use crate::local_api::access_tier_allows;
+pub use crate::local_frame::{
+    BinaryChannelKind, BinaryFrame, FRAME_HEADER_BYTES, FRAME_MAGIC, FrameFault as IpcError,
+    FrameKind, FrameReader, HANDSHAKE_TIMEOUT, IPC_VERSION, MAX_FRAME_BYTES, MAX_HELLO_FRAME_BYTES,
+    WRITE_TIMEOUT, read_raw_frame, write_binary_frame_with_timeout, write_json_frame_with_timeout,
+    write_raw_frame,
+};
 
 /// Additive Conn #1 Welcome field; old clients ignore it, and an old
 /// service's Welcome decodes with support disabled.
@@ -46,14 +49,6 @@ pub(crate) struct UserCompanionWelcome {
     #[serde(default)]
     pub(crate) encrypted_recovery_export: bool,
 }
-
-/// Maximum permitted payload length per frame (8 MiB).
-pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
-
-/// Maximum permitted payload length for the initial pre-authentication `Hello`
-/// handshake frame (64 KiB), preventing unauthenticated peers from forcing
-/// multi-megabyte buffer reservations before role/session checks.
-pub const MAX_HELLO_FRAME_BYTES: usize = 64 * 1024;
 
 /// Facility mask and `FACILITY_WIN32` prefix (`0x8007_0000`) used by Win32
 /// `HRESULT_FROM_WIN32` values produced by `windows::core::Error::code()`.
@@ -87,15 +82,6 @@ pub(crate) fn is_retryable_named_pipe_connect_code(raw_os_error: Option<i32>) ->
     win32 == WIN32_ERROR_PIPE_BUSY || win32 == WIN32_ERROR_FILE_NOT_FOUND
 }
 
-/// Fixed frame header length: magic (4) + version (2) + kind (1) + reserved (1) + len (4).
-pub const FRAME_HEADER_BYTES: usize = 12;
-
-/// Maximum time allowed for a newly accepted IPC client to complete `Hello`.
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Maximum time allowed for writing a single IPC frame before treating the peer as stalled.
-pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Non-inherited SDDL restricting the Service <-> Desktop agent pipe exclusively
 /// to `NT AUTHORITY\SYSTEM`.
 pub const AGENT_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)";
@@ -117,26 +103,6 @@ pub const USER_COMPANION_IU_ACCESS_MASK: u32 = 0x0012_019b;
 
 /// Win32 `FILE_CREATE_PIPE_INSTANCE` bit (`0x00000004`) that must remain cleared in `IU` ACEs.
 pub const FILE_CREATE_PIPE_INSTANCE_BIT: u32 = 0x0000_0004;
-
-/// Top-level frame payload encoding kind.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FrameKind {
-    ControlJson = 1,
-    BinaryPayload = 2,
-}
-
-impl TryFrom<u8> for FrameKind {
-    type Error = IpcError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::ControlJson),
-            2 => Ok(Self::BinaryPayload),
-            other => Err(IpcError::UnknownFrameKind(other)),
-        }
-    }
-}
 
 /// Security role of a local IPC Named Pipe endpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -232,45 +198,6 @@ pub fn classify_cli_privilege(
     } else {
         CliPrivilegeTier::ReadOnlyUser
     }
-}
-
-/// Typed high-throughput binary data channels carried over [`FrameKind::BinaryPayload`].
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BinaryChannelKind {
-    VideoFrame = 1,
-    AudioFrame = 2,
-    CursorUpdate = 3,
-    DesktopInputEvent = 4,
-    FileChunk = 5,
-    ClipboardChunk = 6,
-    /// Raw bytes on a dedicated LocalAPI stream connection.
-    LocalApiStream = 7,
-}
-
-impl TryFrom<u8> for BinaryChannelKind {
-    type Error = IpcError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::VideoFrame),
-            2 => Ok(Self::AudioFrame),
-            3 => Ok(Self::CursorUpdate),
-            4 => Ok(Self::DesktopInputEvent),
-            5 => Ok(Self::FileChunk),
-            6 => Ok(Self::ClipboardChunk),
-            7 => Ok(Self::LocalApiStream),
-            other => Err(IpcError::UnknownBinaryChannel(other)),
-        }
-    }
-}
-
-/// Typed binary payload frame (1-byte channel discriminant + raw payload bytes).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BinaryFrame {
-    pub channel: BinaryChannelKind,
-    pub payload: Vec<u8>,
 }
 
 /// Core control-plane handshake, heartbeat, lease, startup recovery, and
@@ -512,35 +439,6 @@ pub struct ValidatedPipeClient {
     pub session_id: u32,
 }
 
-/// Errors produced by local IPC framing, timeouts, or Windows client session validation.
-#[derive(Debug, Error)]
-pub enum IpcError {
-    #[error("IPC I/O error: {0}")]
-    Io(#[from] io::Error),
-    #[error("invalid IPC frame magic: {0:?}")]
-    InvalidMagic([u8; 4]),
-    #[error("unsupported IPC protocol version: {0} (expected {IPC_VERSION})")]
-    UnsupportedVersion(u16),
-    #[error("unknown IPC frame kind: {0}")]
-    UnknownFrameKind(u8),
-    #[error("unknown IPC binary channel kind: {0}")]
-    UnknownBinaryChannel(u8),
-    #[error("IPC frame payload size {size} exceeds limit {limit}")]
-    FrameTooLarge { size: usize, limit: usize },
-    #[error("IPC binary frame payload is empty (missing channel tag)")]
-    EmptyBinaryFrame,
-    #[error("IPC JSON codec error: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("IPC client rejected: {0}")]
-    UnauthorizedClient(String),
-    #[error("{}", super::collab_files::ERR_NO_INTERACTIVE_COMPANION)]
-    NoInteractiveCompanion,
-    #[error("IPC operation timed out: {0}")]
-    Timeout(&'static str),
-    #[error("IPC protocol violation: {0}")]
-    ProtocolViolation(String),
-}
-
 /// Pure-Rust server-side validation of a Named Pipe client's kernel session
 /// against the current active console session.
 pub fn check_pipe_client_session(
@@ -594,114 +492,61 @@ pub fn check_pipe_client_session(
     })
 }
 
-/// Cancel-safe frame reader. Reads never go past the current frame, so secret
-/// bytes cannot be left in a shared read-ahead allocation or copied on growth.
-///
-/// Safe to poll inside `tokio::select!` alongside timers or cancellation tokens:
-/// dropping an in-flight read future preserves all already-buffered bytes so
-/// subsequent calls continue decoding without stream desynchronization.
-pub struct FrameReader {
-    header: [u8; FRAME_HEADER_BYTES],
-    header_read: usize,
-    payload: Zeroizing<Vec<u8>>,
-    payload_read: usize,
-}
+// Account dedicated LocalAPI streams in the same registry as desktop leases.
+// Connection IDs, the global quota and change notifications must stay shared.
+impl StreamLeases for LeaseRegistry {
+    fn next_connection_id(&self) -> u64 {
+        LeaseRegistry::next_connection_id(self)
+    }
 
-impl std::fmt::Debug for FrameReader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FrameReader")
-            .field("header_read", &self.header_read)
-            .field("payload_read", &self.payload_read)
-            .finish_non_exhaustive()
+    fn acquire_stream(&self, id: u64) -> Result<(), LeaseError> {
+        self.try_acquire(id, LeaseKind::LocalApiStream { stream_id: id })
+            .map_err(|error| LeaseError(error.description()))
+    }
+
+    fn release_connection(&self, id: u64) {
+        LeaseRegistry::release_connection(self, id);
+    }
+
+    fn total_lease_count(&self) -> usize {
+        LeaseRegistry::total_lease_count(self)
     }
 }
 
-impl Default for FrameReader {
-    fn default() -> Self {
-        Self::new()
+// Preserve the constructors used by hosts that already own a service registry.
+impl LocalApiServer {
+    pub fn new_unconfigured(
+        data_dir: PathBuf,
+        host_mode: LocalApiHostMode,
+        operator: Option<String>,
+        leases: LeaseRegistry,
+    ) -> Self {
+        Self::unconfigured(
+            data_dir,
+            host_mode,
+            operator,
+            local_frame::LeaseRegistry(Arc::new(leases)),
+        )
+    }
+
+    pub fn new_with_client(
+        client: Arc<NativeClient>,
+        data_dir: PathBuf,
+        host_mode: LocalApiHostMode,
+        operator: Option<String>,
+        leases: LeaseRegistry,
+    ) -> Self {
+        Self::with_client(
+            client,
+            data_dir,
+            host_mode,
+            operator,
+            local_frame::LeaseRegistry(Arc::new(leases)),
+        )
     }
 }
 
 impl FrameReader {
-    pub fn new() -> Self {
-        Self {
-            header: [0; FRAME_HEADER_BYTES],
-            header_read: 0,
-            payload: Zeroizing::default(),
-            payload_read: 0,
-        }
-    }
-
-    pub(crate) async fn read_zeroizing_frame_with_limit<R>(
-        &mut self,
-        reader: &mut R,
-        max_frame_bytes: usize,
-    ) -> Result<(FrameKind, Zeroizing<Vec<u8>>), IpcError>
-    where
-        R: AsyncRead + Unpin,
-    {
-        while self.header_read < FRAME_HEADER_BYTES {
-            let n = reader.read(&mut self.header[self.header_read..]).await?;
-            if n == 0 {
-                let detail = if self.header_read == 0 {
-                    "IPC stream closed cleanly"
-                } else {
-                    "IPC stream closed mid-frame"
-                };
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, detail).into());
-            }
-            self.header_read += n;
-        }
-
-        let (kind, len) = decode_frame_header(&self.header, max_frame_bytes)?;
-        // Allocate before reading payload bytes, never while one is resident.
-        if self.payload.len() != len {
-            self.payload = Zeroizing::new(vec![0; len]);
-        }
-        while self.payload_read < len {
-            let n = reader.read(&mut self.payload[self.payload_read..]).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "IPC stream closed mid-frame",
-                )
-                .into());
-            }
-            self.payload_read += n;
-        }
-        self.header_read = 0;
-        self.payload_read = 0;
-        Ok((kind, std::mem::take(&mut self.payload)))
-    }
-
-    /// Reads and validates a single raw frame using an explicit payload byte limit
-    /// without losing buffered bytes if cancelled.
-    pub async fn read_raw_frame_with_limit<R>(
-        &mut self,
-        reader: &mut R,
-        max_frame_bytes: usize,
-    ) -> Result<(FrameKind, Vec<u8>), IpcError>
-    where
-        R: AsyncRead + Unpin,
-    {
-        let (kind, mut payload) = self
-            .read_zeroizing_frame_with_limit(reader, max_frame_bytes)
-            .await?;
-        Ok((kind, std::mem::take(&mut *payload)))
-    }
-
-    /// Reads and validates a single raw frame without losing buffered bytes if cancelled.
-    pub async fn read_raw_frame<R>(
-        &mut self,
-        reader: &mut R,
-    ) -> Result<(FrameKind, Vec<u8>), IpcError>
-    where
-        R: AsyncRead + Unpin,
-    {
-        self.read_raw_frame_with_limit(reader, MAX_FRAME_BYTES)
-            .await
-    }
-
     /// Reads a typed [`IpcFrame`] enforcing `max_frame_bytes` before reserving
     /// payload capacity.
     pub async fn read_frame_with_limit<R>(
@@ -745,77 +590,8 @@ fn decode_frame(kind: FrameKind, payload: Vec<u8>) -> Result<IpcFrame, IpcError>
             let msg: ControlMessage = serde_json::from_slice(&payload)?;
             Ok(IpcFrame::Control(msg))
         }
-        FrameKind::BinaryPayload => {
-            let (&tag, rest) = payload.split_first().ok_or(IpcError::EmptyBinaryFrame)?;
-            let channel = BinaryChannelKind::try_from(tag)?;
-            Ok(IpcFrame::Binary(BinaryFrame {
-                channel,
-                payload: rest.to_vec(),
-            }))
-        }
+        FrameKind::BinaryPayload => BinaryFrame::decode(payload).map(IpcFrame::Binary),
     }
-}
-
-/// Writes a single versioned length-prefixed raw frame and flushes `writer`.
-pub async fn write_raw_frame<W>(
-    writer: &mut W,
-    kind: FrameKind,
-    payload: &[u8],
-) -> Result<(), IpcError>
-where
-    W: AsyncWrite + Unpin,
-{
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err(IpcError::FrameTooLarge {
-            size: payload.len(),
-            limit: MAX_FRAME_BYTES,
-        });
-    }
-    let mut header = [0u8; FRAME_HEADER_BYTES];
-    header[0..4].copy_from_slice(&FRAME_MAGIC);
-    header[4..6].copy_from_slice(&IPC_VERSION.to_le_bytes());
-    header[6] = kind as u8;
-    header[7] = 0;
-    header[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-
-    writer.write_all(&header).await?;
-    if !payload.is_empty() {
-        writer.write_all(payload).await?;
-    }
-    writer.flush().await?;
-    Ok(())
-}
-
-/// Reads and validates a single versioned length-prefixed raw frame.
-///
-/// For loops inside `tokio::select!`, prefer [`FrameReader`] so partial reads
-/// are preserved across cancellations.
-pub async fn read_raw_frame<R>(reader: &mut R) -> Result<(FrameKind, Vec<u8>), IpcError>
-where
-    R: AsyncRead + Unpin,
-{
-    FrameReader::new().read_raw_frame(reader).await
-}
-
-fn decode_frame_header(
-    header: &[u8; FRAME_HEADER_BYTES],
-    max_frame_bytes: usize,
-) -> Result<(FrameKind, usize), IpcError> {
-    let magic: [u8; 4] = [header[0], header[1], header[2], header[3]];
-    if magic != FRAME_MAGIC {
-        return Err(IpcError::InvalidMagic(magic));
-    }
-    let version = u16::from_le_bytes([header[4], header[5]]);
-    if version != IPC_VERSION {
-        return Err(IpcError::UnsupportedVersion(version));
-    }
-    let kind = FrameKind::try_from(header[6])?;
-    let len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
-    let limit = max_frame_bytes.min(MAX_FRAME_BYTES);
-    if len > limit {
-        return Err(IpcError::FrameTooLarge { size: len, limit });
-    }
-    Ok((kind, len))
 }
 
 /// Writes a typed [`IpcFrame`] to `writer`.
@@ -825,29 +601,7 @@ where
 {
     match frame {
         IpcFrame::Control(msg) => write_control(writer, msg).await,
-        IpcFrame::Binary(bin) => {
-            let total_len = bin.payload.len().saturating_add(1);
-            if total_len > MAX_FRAME_BYTES {
-                return Err(IpcError::FrameTooLarge {
-                    size: total_len,
-                    limit: MAX_FRAME_BYTES,
-                });
-            }
-            let mut header = [0u8; FRAME_HEADER_BYTES + 1];
-            header[0..4].copy_from_slice(&FRAME_MAGIC);
-            header[4..6].copy_from_slice(&IPC_VERSION.to_le_bytes());
-            header[6] = FrameKind::BinaryPayload as u8;
-            header[7] = 0;
-            header[8..12].copy_from_slice(&(total_len as u32).to_le_bytes());
-            header[12] = bin.channel as u8;
-
-            writer.write_all(&header).await?;
-            if !bin.payload.is_empty() {
-                writer.write_all(&bin.payload).await?;
-            }
-            writer.flush().await?;
-            Ok(())
-        }
+        IpcFrame::Binary(bin) => write_binary_frame(writer, bin.channel, &bin.payload).await,
     }
 }
 
@@ -906,101 +660,6 @@ where
         IpcFrame::Control(msg) => Ok(msg),
         IpcFrame::Binary(_) => Err(IpcError::UnknownFrameKind(FrameKind::BinaryPayload as u8)),
     }
-}
-
-/// Writes a serialized JSON payload as a `FrameKind::ControlJson` frame with a deadline.
-pub async fn write_json_frame_with_timeout<W, T>(
-    writer: &mut W,
-    msg: &T,
-    timeout: Duration,
-) -> Result<(), IpcError>
-where
-    W: AsyncWrite + Unpin,
-    T: Serialize,
-{
-    let payload = encode_json(msg)?;
-    tokio::time::timeout(
-        timeout,
-        write_raw_frame(writer, FrameKind::ControlJson, &payload),
-    )
-    .await
-    .map_err(|_| IpcError::Timeout("json control frame write"))?
-}
-
-fn encode_json<T: Serialize>(message: &T) -> Result<Zeroizing<Vec<u8>>, IpcError> {
-    struct WipingWriter {
-        bytes: Zeroizing<Vec<u8>>,
-        oversized: Option<usize>,
-    }
-
-    impl io::Write for WipingWriter {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            let size = self.bytes.len().saturating_add(data.len());
-            if size > MAX_FRAME_BYTES {
-                self.oversized = Some(size);
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "IPC JSON payload exceeds the frame limit",
-                ));
-            }
-            if size > self.bytes.capacity() {
-                let capacity = size.max(self.bytes.capacity() * 2).min(MAX_FRAME_BYTES);
-                let mut next = Zeroizing::new(Vec::with_capacity(capacity));
-                next.extend_from_slice(&self.bytes);
-                // Reallocation via Vec::reserve would free already-written
-                // portions of a passphrase without wiping them.
-                self.bytes = next;
-            }
-            self.bytes.extend_from_slice(data);
-            Ok(data.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut writer = WipingWriter {
-        bytes: Zeroizing::new(Vec::with_capacity(128)),
-        oversized: None,
-    };
-    let result = serde_json::to_writer(&mut writer, message);
-    if let Some(size) = writer.oversized {
-        return Err(IpcError::FrameTooLarge {
-            size,
-            limit: MAX_FRAME_BYTES,
-        });
-    }
-    result?;
-    Ok(writer.bytes)
-}
-
-/// Writes a [`BinaryFrame`] with a deadline.
-pub async fn write_binary_frame_with_timeout<W>(
-    writer: &mut W,
-    channel: BinaryChannelKind,
-    payload: &[u8],
-    timeout: Duration,
-) -> Result<(), IpcError>
-where
-    W: AsyncWrite + Unpin,
-{
-    let total = 1usize.saturating_add(payload.len());
-    if total > MAX_FRAME_BYTES {
-        return Err(IpcError::FrameTooLarge {
-            size: total,
-            limit: MAX_FRAME_BYTES,
-        });
-    }
-    let mut framed = Vec::with_capacity(total);
-    framed.push(channel as u8);
-    framed.extend_from_slice(payload);
-    tokio::time::timeout(
-        timeout,
-        write_raw_frame(writer, FrameKind::BinaryPayload, &framed),
-    )
-    .await
-    .map_err(|_| IpcError::Timeout("binary frame write"))?
 }
 
 /// Performs the hardened server-side `Hello` -> `Welcome` handshake on the
@@ -1737,6 +1396,68 @@ where
     // `guard` drops here on every remaining exit path, atomically releasing all leases.
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+pub(super) enum ServicePipeConnectError<S> {
+    NotRunning(S),
+    Pipe(IpcError),
+    Changed { expected_pid: u32, status: S },
+}
+
+#[cfg(any(windows, test))]
+fn check_server_pid(expected_pid: u32, server_pid: u32) -> Result<(), IpcError> {
+    if server_pid == 0 || server_pid != expected_pid {
+        return Err(IpcError::UnauthorizedClient(format!(
+            "pipe server PID mismatch: OS reported {server_pid}, expected SCM service PID {expected_pid}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+async fn connect_verified_service_pipe_with<P, S>(
+    mut query_status: impl FnMut() -> (S, Option<u32>),
+    open: impl Future<Output = io::Result<P>>,
+    server_pid: impl FnOnce(&P) -> Result<u32, IpcError>,
+) -> Result<(P, u32), ServicePipeConnectError<S>> {
+    use ServicePipeConnectError::{Changed, NotRunning, Pipe};
+
+    let (status, running_pid) = query_status();
+    let expected_pid = running_pid.ok_or(NotRunning(status))?;
+    let pipe = open.await.map_err(|err| Pipe(IpcError::Io(err)))?;
+    let kernel_pid = server_pid(&pipe).map_err(Pipe)?;
+    check_server_pid(expected_pid, kernel_pid).map_err(Pipe)?;
+    let (status, running_pid) = query_status();
+    if running_pid != Some(expected_pid) {
+        return Err(Changed {
+            expected_pid,
+            status,
+        });
+    }
+    Ok((pipe, expected_pid))
+}
+
+/// Returns a companion pipe only if the kernel server PID matches the running
+/// service PID observed in SCM both before and after the open.
+#[cfg(windows)]
+pub(super) async fn connect_verified_service_pipe(
+    service_name: &str,
+    pipe_name: &str,
+    timeout: Duration,
+) -> Result<(NamedPipeClient, u32), ServicePipeConnectError<ServiceProcessStatus>> {
+    use std::os::windows::io::AsRawHandle;
+
+    connect_verified_service_pipe_with(
+        || {
+            let status = query_service_process_status(service_name);
+            (status, status.service_pid())
+        },
+        connect_named_pipe_with_retry(pipe_name, timeout),
+        |pipe| win_pipe::named_pipe_server_pid(pipe.as_raw_handle()),
+    )
+    .await
+}
+
 #[cfg(windows)]
 mod win_pipe {
     use std::{
@@ -2176,18 +1897,17 @@ mod win_pipe {
                 "expected SCM service PID is zero".to_owned(),
             ));
         }
+        super::check_server_pid(expected_service_pid, named_pipe_server_pid(raw_handle)?)
+    }
+
+    pub(super) fn named_pipe_server_pid(raw_handle: RawHandle) -> Result<u32, IpcError> {
         let handle = HANDLE(raw_handle);
         let mut server_pid = 0u32;
         // SAFETY: `handle` is an open Named Pipe client handle.
         unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) }.map_err(|err| {
             IpcError::UnauthorizedClient(format!("GetNamedPipeServerProcessId failed: {err}"))
         })?;
-        if server_pid == 0 || server_pid != expected_service_pid {
-            return Err(IpcError::UnauthorizedClient(format!(
-                "pipe server PID mismatch: OS reported {server_pid}, expected SCM service PID {expected_service_pid}"
-            )));
-        }
-        Ok(())
+        Ok(server_pid)
     }
 
     /// Connects to a Named Pipe with retry and immediately authenticates that
@@ -2281,7 +2001,121 @@ pub use win_pipe::{
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt as _;
+
     use super::*;
+
+    mod service_pipe {
+        use std::{cell::RefCell, rc::Rc};
+
+        use super::*;
+
+        // The extra strong reference models ownership of the opened pipe.
+        // A rejected connection must release it before the caller sees the error.
+        async fn connect(
+            statuses: &[Option<u32>],
+            pipe: &Rc<u32>,
+            expected_calls: &[&str],
+        ) -> Result<(Rc<u32>, u32), ServicePipeConnectError<Option<u32>>> {
+            let calls = RefCell::new(Vec::new());
+            let mut statuses = statuses.iter().copied();
+            let result = connect_verified_service_pipe_with(
+                || {
+                    calls.borrow_mut().push("scm");
+                    let pid = statuses.next().unwrap();
+                    (pid, pid)
+                },
+                async {
+                    calls.borrow_mut().push("open");
+                    Ok(Rc::clone(pipe))
+                },
+                |handle| {
+                    calls.borrow_mut().push("kernel");
+                    Ok(**handle)
+                },
+            )
+            .await;
+            assert_eq!(calls.into_inner(), expected_calls);
+            if result.is_err() {
+                assert_eq!(Rc::strong_count(pipe), 1);
+            }
+            result
+        }
+
+        #[tokio::test]
+        async fn inactive_service_never_opens_pipe() {
+            assert!(matches!(
+                connect(&[None], &Rc::new(41), &["scm"]).await,
+                Err(ServicePipeConnectError::NotRunning(None))
+            ));
+        }
+
+        #[tokio::test]
+        async fn wrong_kernel_pid_closes_pipe_before_second_scm_query() {
+            let result = connect(&[Some(41)], &Rc::new(42), &["scm", "open", "kernel"]).await;
+            assert!(matches!(
+                result,
+                Err(ServicePipeConnectError::Pipe(IpcError::UnauthorizedClient(message)))
+                    if message == "pipe server PID mismatch: OS reported 42, expected SCM service PID 41"
+            ));
+        }
+
+        #[tokio::test]
+        async fn stopped_or_restarted_service_closes_authenticated_pipe() {
+            for after in [None, Some(42)] {
+                let result = connect(
+                    &[Some(41), after],
+                    &Rc::new(41),
+                    &["scm", "open", "kernel", "scm"],
+                )
+                .await;
+                assert!(matches!(
+                    result,
+                    Err(ServicePipeConnectError::Changed { expected_pid: 41, status })
+                        if status == after
+                ));
+            }
+        }
+
+        #[tokio::test]
+        async fn matching_pids_return_the_verified_handle_and_pid() {
+            let pipe = Rc::new(41);
+            let (verified, pid) = connect(
+                &[Some(41), Some(41)],
+                &pipe,
+                &["scm", "open", "kernel", "scm"],
+            )
+            .await
+            .unwrap();
+            assert!(Rc::ptr_eq(&verified, &pipe));
+            assert_eq!(pid, 41);
+        }
+    }
+
+    #[test]
+    fn local_api_stream_shares_the_service_registry_without_releasing_the_companion() {
+        let registry = LeaseRegistry::new();
+        let companion = ConnectionLeaseGuard::allocate(registry.clone());
+        companion
+            .try_acquire(LeaseKind::UserCompanion {
+                pid: 1234,
+                session_id: 1,
+            })
+            .unwrap();
+        let streams = local_frame::LeaseRegistry(Arc::new(registry.clone()));
+        let stream = local_frame::ConnectionLeaseGuard::allocate(streams);
+        let stream_id = stream.connection_id();
+        assert_ne!(stream_id, companion.connection_id());
+        stream.acquire_stream().unwrap();
+        assert_eq!(
+            registry.leases_for_connection(stream_id),
+            [LeaseKind::LocalApiStream { stream_id }]
+        );
+        assert_eq!(registry.total_lease_count(), 2);
+        drop(stream);
+        assert_eq!(registry.total_lease_count(), 1);
+        assert_eq!(registry.active_user_companion(), Some((1234, 1)));
+    }
 
     #[tokio::test]
     async fn user_registration_completes_before_welcome_is_observable() {
@@ -2611,114 +2445,6 @@ mod tests {
         }
         writer_task.await.unwrap();
         assert_eq!(received, expected);
-    }
-
-    #[tokio::test]
-    async fn rejects_invalid_magic_unsupported_version_and_oversized_frames() {
-        let (mut tx, mut rx) = tokio::io::duplex(1024);
-        tx.write_all(b"BAD!\x01\x00\x01\x00\x00\x00\x00\x00")
-            .await
-            .unwrap();
-        assert!(matches!(
-            read_frame(&mut rx).await,
-            Err(IpcError::InvalidMagic([b'B', b'A', b'D', b'!']))
-        ));
-
-        let (mut tx, mut rx) = tokio::io::duplex(1024);
-        let mut hdr = [0u8; FRAME_HEADER_BYTES];
-        hdr[0..4].copy_from_slice(&FRAME_MAGIC);
-        hdr[4..6].copy_from_slice(&99u16.to_le_bytes());
-        hdr[6] = FrameKind::ControlJson as u8;
-        tx.write_all(&hdr).await.unwrap();
-        assert!(matches!(
-            read_frame(&mut rx).await,
-            Err(IpcError::UnsupportedVersion(99))
-        ));
-
-        let (mut tx, mut rx) = tokio::io::duplex(1024);
-        let mut hdr = [0u8; FRAME_HEADER_BYTES];
-        hdr[0..4].copy_from_slice(&FRAME_MAGIC);
-        hdr[4..6].copy_from_slice(&IPC_VERSION.to_le_bytes());
-        hdr[6] = 250;
-        tx.write_all(&hdr).await.unwrap();
-        assert!(matches!(
-            read_frame(&mut rx).await,
-            Err(IpcError::UnknownFrameKind(250))
-        ));
-
-        let (mut tx, mut rx) = tokio::io::duplex(1024);
-        let mut hdr = [0u8; FRAME_HEADER_BYTES];
-        hdr[0..4].copy_from_slice(&FRAME_MAGIC);
-        hdr[4..6].copy_from_slice(&IPC_VERSION.to_le_bytes());
-        hdr[6] = FrameKind::BinaryPayload as u8;
-        hdr[8..12].copy_from_slice(&((MAX_FRAME_BYTES as u32) + 1).to_le_bytes());
-        tx.write_all(&hdr).await.unwrap();
-        assert!(matches!(
-            read_frame(&mut rx).await,
-            Err(IpcError::FrameTooLarge {
-                size,
-                limit: MAX_FRAME_BYTES,
-            }) if size == MAX_FRAME_BYTES + 1
-        ));
-
-        let (mut tx, _rx) = tokio::io::duplex(1024);
-        let huge = vec![0u8; MAX_FRAME_BYTES + 1];
-        assert!(matches!(
-            write_raw_frame(&mut tx, FrameKind::BinaryPayload, &huge).await,
-            Err(IpcError::FrameTooLarge { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn frame_reader_is_cancel_safe_across_split_writes_and_detects_partial_eof() {
-        let (mut tx, mut rx) = tokio::io::duplex(1024);
-        let msg = ControlMessage::Ping { seq: 123456 };
-        let payload = serde_json::to_vec(&msg).unwrap();
-        let mut wire = Vec::with_capacity(FRAME_HEADER_BYTES + payload.len());
-        wire.extend_from_slice(&FRAME_MAGIC);
-        wire.extend_from_slice(&IPC_VERSION.to_le_bytes());
-        wire.push(FrameKind::ControlJson as u8);
-        wire.push(0);
-        wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        wire.extend_from_slice(&payload);
-
-        // Trickle the frame in small chunks while cancelling select! on a short timer.
-        let writer = tokio::spawn(async move {
-            for chunk in wire.chunks(3) {
-                tx.write_all(chunk).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            // Also write a truncated second frame and close stream to verify partial-EOF detection.
-            tx.write_all(&FRAME_MAGIC).await.unwrap();
-            tx.shutdown().await.unwrap();
-        });
-
-        let mut reader = FrameReader::new();
-        let mut tick = tokio::time::interval(Duration::from_millis(2));
-        let mut cancelled_ticks = 0u32;
-        let decoded = loop {
-            tokio::select! {
-                _ = tick.tick() => {
-                    cancelled_ticks += 1;
-                }
-                res = reader.read_control(&mut rx) => {
-                    break res.unwrap();
-                }
-            }
-        };
-        assert_eq!(decoded, msg);
-        assert!(
-            cancelled_ticks > 0,
-            "expected select! cancellations mid-frame"
-        );
-
-        // Second read must report UnexpectedEof for the truncated trailing bytes.
-        let err = reader.read_control(&mut rx).await.unwrap_err();
-        assert!(matches!(
-            err,
-            IpcError::Io(ref io_err) if io_err.kind() == io::ErrorKind::UnexpectedEof
-        ));
-        writer.await.unwrap();
     }
 
     #[tokio::test]

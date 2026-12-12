@@ -4,7 +4,8 @@ use super::*;
 use crate::{
     data_stream::DataStream,
     device_operation::{
-        DEVICE_ALPN, DEVICE_RESULT_ALPN, DeviceAction, DeviceApproval, DeviceOperation, OperationJournal,
+        ApprovalContext, ApprovalDecision, DEVICE_ALPN, DEVICE_RESULT_ALPN, DeviceAction,
+        DeviceApproval, DeviceOperation, OperationJournal,
     },
     device_protocol::{
         DepartureDelivery, DeviceReply, DeviceRequest, RemovalNotice, ResultReply, ResultRequest,
@@ -28,7 +29,10 @@ struct JournalSnapshot {
 
 impl From<OperationJournal> for SavedOperations {
     fn from(journal: OperationJournal) -> Self {
-        Self(Arc::new(JournalSnapshot { journal, verified: Default::default() }))
+        Self(Arc::new(JournalSnapshot {
+            journal,
+            verified: Default::default(),
+        }))
     }
 }
 
@@ -71,6 +75,35 @@ impl<'de> Deserialize<'de> for SavedOperations {
 }
 
 impl SavedNode {
+    fn propose_device_operation(
+        &mut self,
+        action: DeviceAction,
+        target: VerifyingKey,
+    ) -> Result<String, JsValue> {
+        let anchor = self.invitation()?.anchor;
+        if self.records.is_empty() {
+            return Err(error(
+                "management history is unavailable; sync and retry the proposal",
+            ));
+        }
+        let access = self.service_access().map_err(|cause| {
+            let detail = cause.as_string().unwrap_or_default();
+            error(format!(
+                "cannot verify service evidence for the current management history; sync and retry: {detail}"
+            ))
+        })?;
+        let operation =
+            DeviceOperation::propose_from_access(anchor, &access, action, target).map_err(error)?;
+        let id = operation.id;
+        self.operations.retain(operation).map_err(error)?;
+        Ok(self
+            .operations
+            .get(id)
+            .map_err(error)?
+            .view(access.local, &access.auth)
+            .to_string())
+    }
+
     pub(super) fn approved_operation(
         &self,
         approval: DeviceApproval,
@@ -145,42 +178,48 @@ impl BrowserNetwork {
             .map_err(error)?;
         Ok(Arc::new(control).retain_control())
     }
-    async fn confirm_operation(
+    async fn commit_device_operation(
         &mut self,
         id: Hash,
+        context: ApprovalContext,
         card: Option<&RecoveryCard>,
     ) -> Result<String, JsValue> {
         self.require_device_ready()?;
-        let result = self.gate.update_saved(|saved| {
-            let auth = saved.verify()?.ok_or_else(rejected)?;
-            let entry = saved.operations.get(id).map_err(error)?;
-            let approval = if let Some(approval) = entry.confirmation().map_err(error)? {
-                approval.clone()
-            } else {
-                let seed = if let Some(card) = card {
-                    if card.anchor() != saved.invitation()?.anchor {
-                        return Err(error("card belongs to another network"));
-                    }
-                    card.credential().0
-                } else {
-                    saved
-                        .creator_seed
-                        .ok_or_else(|| error("this node does not hold the genesis credential"))?
-                };
-                entry
-                    .operation
-                    .approve(
-                        saved.invitation()?.anchor,
-                        &auth,
-                        &SigningKey::from_bytes(&seed),
-                    )
+        let result = self
+            .gate
+            .update_saved(|saved| {
+                let auth = saved.verify()?.ok_or_else(rejected)?;
+                let anchor = saved.invitation()?.anchor;
+                let approval = match saved
+                    .operations
+                    .approval_decision(id, anchor, &auth, saved.identity(), context)
                     .map_err(error)?
-            };
-            *saved =
-                saved.approved_operation(approval.clone(), saved.approval_history(&approval))?;
-            saved.operation_view(id)
-        })
-        .await?;
+                {
+                    ApprovalDecision::Reuse(approval) => approval.clone(),
+                    ApprovalDecision::SignDaily(pending) => pending
+                        .sign(&SigningKey::from_bytes(&saved.key))
+                        .map_err(error)?,
+                    ApprovalDecision::SignGenesis(pending) => {
+                        let seed = if let Some(card) = card {
+                            if card.anchor() != anchor {
+                                return Err(error("card belongs to another network"));
+                            }
+                            card.credential().0
+                        } else {
+                            saved.creator_seed.ok_or_else(|| {
+                                error("this node does not hold the genesis credential")
+                            })?
+                        };
+                        pending
+                            .sign(&SigningKey::from_bytes(&seed))
+                            .map_err(error)?
+                    }
+                };
+                let receipt = saved.approval_history(&approval);
+                *saved = saved.approved_operation(approval, receipt)?;
+                saved.operation_view(id)
+            })
+            .await?;
         self.files.enforce_access();
         Ok(result)
     }
@@ -197,26 +236,9 @@ impl BrowserNetwork {
         let action: DeviceAction =
             serde_json::from_value(serde_json::Value::String(action)).map_err(error)?;
         let target = target.parse().map_err(error)?;
-        self.gate.update_saved(|saved| {
-            let auth = saved.verify()?.ok_or_else(rejected)?;
-            let operation = DeviceOperation::propose(
-                saved.invitation()?.anchor,
-                &auth,
-                saved.identity(),
-                action,
-                target,
-            )
-            .map_err(error)?;
-            let id = operation.id;
-            saved.operations.retain(operation).map_err(error)?;
-            Ok(saved
-                .operations
-                .get(id)
-                .map_err(error)?
-                .view(saved.identity(), &auth)
-                .to_string())
-        })
-        .await
+        self.gate
+            .update_saved(|saved| saved.propose_device_operation(action, target))
+            .await
     }
     pub fn device_operations(&self) -> Result<String, JsValue> {
         if self.lease.is_none() {
@@ -227,8 +249,12 @@ impl BrowserNetwork {
         Ok(saved.operation_state(&auth).to_string())
     }
     pub async fn confirm_device_operation(&mut self, operation: String) -> Result<String, JsValue> {
-        self.confirm_operation(operation.parse().map_err(error)?, None)
-            .await
+        self.commit_device_operation(
+            operation.parse().map_err(error)?,
+            ApprovalContext::ConfirmGenesis,
+            None,
+        )
+        .await
     }
     pub async fn confirm_device_operation_offline(
         &mut self,
@@ -238,38 +264,20 @@ impl BrowserNetwork {
         paper_confirmed: Option<bool>,
     ) -> Result<String, JsValue> {
         let card = onboarding::import_recovery_card(&card, passphrase.as_deref(), paper_confirmed)?;
-        self.confirm_operation(operation.parse().map_err(error)?, Some(&card))
-            .await
+        self.commit_device_operation(
+            operation.parse().map_err(error)?,
+            ApprovalContext::ConfirmGenesis,
+            Some(&card),
+        )
+        .await
     }
     pub async fn execute_device_operation(&mut self, operation: String) -> Result<String, JsValue> {
-        self.require_device_ready()?;
-        let id = operation.parse().map_err(error)?;
-        let result = self.gate.update_saved(|saved| {
-            let auth = saved.verify()?.ok_or_else(rejected)?;
-            let entry = saved.operations.get(id).map_err(error)?;
-            if entry.operation.description.initiator != saved.identity()
-                || entry.operation.requires_genesis()
-            {
-                return Err(error("this action requires its own genesis confirmation"));
-            }
-            let approval = match &entry.approval {
-                Some(approval) => approval.clone(),
-                None => entry
-                    .operation
-                    .approve(
-                        saved.invitation()?.anchor,
-                        &auth,
-                        &SigningKey::from_bytes(&saved.key),
-                    )
-                    .map_err(error)?,
-            };
-            *saved =
-                saved.approved_operation(approval.clone(), saved.approval_history(&approval))?;
-            saved.operation_view(id)
-        })
-        .await?;
-        self.files.enforce_access();
-        Ok(result)
+        self.commit_device_operation(
+            operation.parse().map_err(error)?,
+            ApprovalContext::Daily,
+            None,
+        )
+        .await
     }
     pub async fn request_device_confirmation(
         &mut self,
@@ -305,20 +313,24 @@ impl BrowserNetwork {
         .await
         .map_err(error)?;
         let reply: DeviceReply = read_message(&mut stream).await.map_err(error)?;
-        let history = ServiceBundle::read_verified(&mut stream, self.saved.invitation()?.anchor).await.map_err(error)?;
-        let policy_error = self.gate.update_saved(|saved| {
-            let (mut next, policy_error) = saved.with_service_bundle(&history)?;
-            if let Some(approval) = reply.approval {
-                approval
-                    .verify(&operation, next.invitation()?.anchor)
-                    .map_err(error)?;
-                let receipt = next.approval_history(&approval);
-                next = next.approved_operation(approval, receipt)?;
-            }
-            *saved = next;
-            Ok(policy_error)
-        })
-        .await?;
+        let history = ServiceBundle::read_verified(&mut stream, self.saved.invitation()?.anchor)
+            .await
+            .map_err(error)?;
+        let policy_error = self
+            .gate
+            .update_saved(|saved| {
+                let (mut next, policy_error) = saved.with_service_bundle(&history)?;
+                if let Some(approval) = reply.approval {
+                    approval
+                        .verify(&operation, next.invitation()?.anchor)
+                        .map_err(error)?;
+                    let receipt = next.approval_history(&approval);
+                    next = next.approved_operation(approval, receipt)?;
+                }
+                *saved = next;
+                Ok(policy_error)
+            })
+            .await?;
         self.files.enforce_access();
         if let Some(policy_error) = policy_error {
             return Err(error(policy_error));
@@ -353,14 +365,15 @@ impl BrowserNetwork {
             .map_err(error)?;
         let reply: ResultReply = read_guest(&exchange).await.map_err(error)?;
         if let Some(approval) = reply.approval {
-            self.gate.update_saved(|saved| {
-                approval
-                    .verify(&operation, saved.invitation()?.anchor)
-                    .map_err(error)?;
-                *saved = saved.approved_operation(approval, reply.history.management)?;
-                Ok(())
-            })
-            .await?;
+            self.gate
+                .update_saved(|saved| {
+                    approval
+                        .verify(&operation, saved.invitation()?.anchor)
+                        .map_err(error)?;
+                    *saved = saved.approved_operation(approval, reply.history.management)?;
+                    Ok(())
+                })
+                .await?;
             self.files.enforce_access();
         } else if !reply.history.management.is_empty() || !reply.history.services.is_empty() {
             return Err(rejected());
@@ -449,12 +462,17 @@ pub(super) async fn serve_removal_notice(
             return Err(rejected());
         }
         let auth = saved.verify()?.ok_or_else(rejected)?;
-        let notice = auth.removal_decision(grant, peer)
-            .map(|decision| RemovalNotice::new(decision, &saved.records)).transpose().map_err(error)?;
+        let notice = auth
+            .removal_decision(grant, peer)
+            .map(|decision| RemovalNotice::new(decision, &saved.records))
+            .transpose()
+            .map_err(error)?;
         write_guest(&exchange, &notice).await.map_err(error)?;
         connection.revocation_handle().closed().await;
         Ok(())
-    }).await.map_err(error)?
+    })
+    .await
+    .map_err(error)?
 }
 
 pub(super) async fn serve_device(
@@ -466,50 +484,47 @@ pub(super) async fn serve_device(
     let peer = VerifyingKey::from_bytes(connection.remote_id().as_bytes()).map_err(error)?;
     let mut stream = DataStream::accept(connection).await.map_err(error)?;
     let request: DeviceRequest = read_message(&mut stream).await.map_err(error)?;
-    let history = ServiceBundle::read_verified(&mut stream, gate.service_snapshot()?.invitation()?.anchor).await.map_err(error)?;
-    let policy_error = gate.update_saved(|saved| {
-        let (next, policy_error) = saved.with_service_bundle(&history)?;
-        *saved = next;
-        Ok(policy_error)
-    })
-    .await?;
-    files.enforce_access();
-    if let Some(policy_error) = policy_error {
-        return Err(error(policy_error));
-    }
-    let (reply, history) = gate.update_saved(|next| {
-        let DeviceRequest::Confirm { operation } = request;
-        let auth = next.verify()?.ok_or_else(rejected)?;
-        if operation.description.initiator != peer
-            || !operation.requires_genesis()
-            || !auth.nodes().iter().any(|(id, _)| *id == peer)
-        {
-            return Err(rejected());
-        }
-        match next.operations.get(operation.id) {
-            Ok(entry) if entry.operation != operation => return Err(rejected()),
-            Ok(_) => {}
-            Err(_) => {
-                operation.check_current(next.invitation()?.anchor, &auth).map_err(error)?;
-                if next.creator_seed.is_none() {
-                    return Err(error("this node does not hold the genesis credential"));
-                }
-                next.operations.retain(operation.clone()).map_err(error)?;
+    let history =
+        ServiceBundle::read_verified(&mut stream, gate.service_snapshot()?.invitation()?.anchor)
+            .await
+            .map_err(error)?;
+    gate.apply_exchange_history(&history, files).await?;
+    let (reply, history) = gate
+        .update_saved(|next| {
+            let DeviceRequest::Confirm { operation } = request;
+            let auth = next.verify()?.ok_or_else(rejected)?;
+            if operation.description.initiator != peer
+                || !operation.requires_genesis()
+                || !auth.nodes().iter().any(|(id, _)| *id == peer)
+            {
+                return Err(rejected());
             }
-        }
-        let approval = next
-            .operations
-            .get(operation.id)
-            .map_err(error)?
-            .approval
-            .clone();
-        if let Some(approval) = &approval {
-            let receipt = next.approval_history(approval);
-            *next = next.approved_operation(approval.clone(), receipt)?;
-        }
-        Ok((DeviceReply { approval }, next.service_bundle()))
-    })
-    .await?;
+            match next.operations.get(operation.id) {
+                Ok(entry) if entry.operation != operation => return Err(rejected()),
+                Ok(_) => {}
+                Err(_) => {
+                    operation
+                        .check_current(next.invitation()?.anchor, &auth)
+                        .map_err(error)?;
+                    if next.creator_seed.is_none() {
+                        return Err(error("this node does not hold the genesis credential"));
+                    }
+                    next.operations.retain(operation.clone()).map_err(error)?;
+                }
+            }
+            let approval = next
+                .operations
+                .get(operation.id)
+                .map_err(error)?
+                .approval
+                .clone();
+            if let Some(approval) = &approval {
+                let receipt = next.approval_history(approval);
+                *next = next.approved_operation(approval.clone(), receipt)?;
+            }
+            Ok((DeviceReply { approval }, next.service_bundle()))
+        })
+        .await?;
     files.enforce_access();
     write_exchange(&mut stream, &reply, &history)
         .await
@@ -546,4 +561,105 @@ pub(super) async fn serve_result(
     )
     .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::management_action::ManagementAction;
+    use crate::management_auth::ServiceFrontierCutoff;
+    use crate::service_policy::{Service, ServiceAccess, ServiceAction, ServiceLedger};
+
+    #[test]
+    fn browser_demotion_binds_the_same_observed_head_as_the_native_proposal() {
+        let mut saved = SavedNode::fresh(*SigningKey::generate().as_bytes());
+        saved.create().unwrap();
+        let root = SigningKey::from_bytes(&saved.creator_seed.unwrap());
+        let target = saved.identity();
+        let anchor = saved.invitation().unwrap().anchor;
+        let pool = saved
+            .service_access()
+            .unwrap()
+            .sign_virtual_network_pool(
+                &root,
+                "10.0.5.0/24".parse().unwrap(),
+                "fd23:45::/48".parse().unwrap(),
+            )
+            .unwrap();
+        let expected = ServiceFrontierCutoff::from_heads([Hash::digest(&pool)]).unwrap();
+        saved.services = vec![pool].into();
+        let auth = saved.verify().unwrap().unwrap();
+        let native_access = ServiceAccess {
+            local: target,
+            ledger: ServiceLedger::replay(anchor, &auth, &saved.services).unwrap(),
+            auth: auth.as_ref().clone(),
+        };
+        let action = DeviceAction::DemoteAdministrator;
+        let native =
+            DeviceOperation::propose_from_access(anchor, &native_access, action, target).unwrap();
+        saved.propose_device_operation(action, target).unwrap();
+        let browser = &saved.operations.entries[0].operation;
+        for operation in [&native, browser] {
+            assert_eq!(
+                operation.description.service_frontier_cutoff.as_ref(),
+                Some(&expected)
+            );
+            operation
+                .approve(anchor, &auth, &root)
+                .unwrap()
+                .verify(operation, anchor)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn browser_demotion_requires_a_view_for_this_management_version_before_journaling() {
+        let local = SigningKey::generate();
+        let peer = SigningKey::generate();
+        let mut before = SavedNode::fresh(*local.as_bytes());
+        before.create().unwrap();
+        let anchor = before.invitation().unwrap().anchor;
+        let grant = before
+            .author_action(
+                &before.verify().unwrap().unwrap(),
+                &local,
+                ManagementAction::AddMember(peer.verifying_key()),
+            )
+            .unwrap();
+        let mut after = before.merge_records(vec![(grant, None)]).unwrap();
+        let access = after.service_access().unwrap();
+        let declaration = access
+            .ledger
+            .author(
+                anchor,
+                &access.auth,
+                &peer,
+                ServiceAction::Declare {
+                    provider: peer.verifying_key(),
+                    service: Service::Files,
+                    previous: None,
+                    capable: true,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        after.services = vec![declaration].into();
+        after.service_access().unwrap();
+        // Same signed originals and cached view, but the grant is not present yet.
+        before.services = after.services.clone();
+        let action = DeviceAction::DemoteAdministrator;
+        let target = local.verifying_key();
+        let failure = before.propose_device_operation(action, target).unwrap_err();
+        assert!(failure.as_string().unwrap().contains("sync and retry"));
+        assert!(before.operations.entries.is_empty());
+        before.records = after.records;
+        before.propose_device_operation(action, target).unwrap();
+        assert!(
+            before.operations.entries[0]
+                .operation
+                .description
+                .service_frontier_cutoff
+                .is_some()
+        );
+    }
 }

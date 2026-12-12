@@ -449,7 +449,10 @@ async fn a_false_candidate_without_the_network_secret_never_supplies_history() {
     let dir = tempfile::tempdir().unwrap();
     let (a, c) = stale_pair(dir.path()).await;
     let fake = create_local_node(dir.path().join("fake")).await;
-    let (relay, url, config) = spawn_local_relay_config(true).await;
+    let (relay, url, mut config) = spawn_local_relay_config(true).await;
+    // The closed false candidate may be retried alongside the real member.
+    // Finish that dial within the test's recovery observation window.
+    config.maintenance.contact_timeout_ms = 3_000;
     configure(&[&a, &c, &fake], &config);
     let before = a.status();
     let fake_endpoint = fake

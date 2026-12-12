@@ -23,6 +23,6 @@ Android 使用现有 aarch64-linux-android linker，使用 `cargo rustc --lib --
 诊断和托盘菜单仍可测试，节点显示为不可用，不会启动协议栈或连接后台服务。
 构建产品宿主时保留默认的 `host-runtime`；Windows 可执行文件需要此特性。
 
-Android 构建完成后，用 `android/package.py` 把 arm64 Rust 库、本目录的
-Activity 和同版 NSH Android release `classes.dex` 打进调试签名 APK。
-该脚本的帮助列出本机 Android SDK 工具、NSH DEX 和调试 keystore 参数。
+在仓库根目录运行 `rtk proxy python3 scripts/build_nsh_android.py --debug`，生成 arm64 调试签名 APK，仅供本地 QA，不用于公开或正式发布。
+`android/package.py` 用 `javac` 编译锁定修订的 NSH Android Java 源码，同一批类文件既供 Kotlin 编译使用，也由 D8 生成主 DEX。
+脚本将 Kotlin DEX 和 arm64 Rust 动态库打入 APK，检查 ELF 与 ZIP 的 16 KiB 对齐，并复核 APK 签名；直接运行时可用 `--help` 查看工具与调试 keystore 参数。

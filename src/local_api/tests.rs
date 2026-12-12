@@ -8,6 +8,42 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::*;
 
+#[tokio::test]
+async fn local_api_refuses_onboarding_over_flat_residue_and_reports_inspection_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    let server = LocalApiServer::new_unconfigured(
+        data.to_owned(),
+        LocalApiHostMode::WindowsService,
+        None,
+        LeaseRegistry::new(),
+    );
+    let init = Request::Init { alias: None };
+    std::fs::write(data.join("network.anchor"), b"partial").unwrap();
+    assert_eq!(server.saved_node_dir().unwrap(), data);
+    assert!(matches!(
+        server.initialize(&init).await,
+        Err(Failure(Code::Conflict, _))
+    ));
+    assert!(matches!(
+        server.pair_start(&None).await,
+        Err(Failure(Code::Conflict, _))
+    ));
+    assert!(!data.join("node").try_exists().unwrap());
+    assert_eq!(
+        std::fs::read(data.join("network.anchor")).unwrap(),
+        b"partial"
+    );
+
+    std::fs::write(data.join("node"), b"not a directory").unwrap();
+    assert!(matches!(
+        server.initialize(&init).await,
+        Err(Failure(Code::Internal, _))
+    ));
+    assert!(matches!(server.up().await, Err(Failure(Code::Internal, _))));
+    assert!(matches!(server.state.read().await.node, Node::Unconfigured));
+}
+
 fn context(tier: LocalApiAccessTier) -> LocalApiConnectionContext {
     LocalApiConnectionContext {
         tier,
@@ -115,6 +151,10 @@ async fn hosted_requests_delegate_after_authorization_and_use_the_live_host_stag
         )
         .with_host_hooks(host.clone()),
     );
+    server
+        .set_config(&None, &Some(OPERATOR_SID.to_owned()), false)
+        .await
+        .unwrap();
     let clipboard = || Request::AclSetService {
         service: "clipboard".to_owned(),
         enabled: true,
@@ -131,7 +171,9 @@ async fn hosted_requests_delegate_after_authorization_and_use_the_live_host_stag
         Request::AcknowledgeRecoverySaved,
     ] {
         assert!(matches!(
-            server.handle_request(&context(Operator), request).await,
+            server
+                .handle_request(&windows_operator_context(), request)
+                .await,
             Response::Error {
                 code: Code::PermissionDenied,
                 ..
@@ -198,6 +240,234 @@ async fn hosted_requests_delegate_after_authorization_and_use_the_live_host_stag
         ],
     );
     assert!(!profile.path().join("node").exists());
+}
+
+#[test]
+fn virtual_network_privileges_follow_the_command_and_its_target() {
+    use UserControlRequest as U;
+    use miocube_types::virtual_network::VirtualNetworkSelectorDto;
+    let local = VerifyingKeyId::from_bytes([1; 32]);
+    let remote = VerifyingKeyId::from_bytes([2; 32]);
+    let own = DigestId::from_bytes([3; 32]);
+    let other = DigestId::from_bytes([4; 32]);
+    let selector = VirtualNetworkSelectorDto {
+        proto: None,
+        port_start: None,
+        port_end: None,
+    };
+    // The route list is carried by VirtualNetworkStatus.
+    let mut cases = vec![
+        (U::VirtualNetworkStatus, ReadOnly),
+        (
+            U::SetVirtualNetworkPool {
+                ipv4_cidr: "100.64.0.0/10".into(),
+                ula_prefix: None,
+            },
+            Admin,
+        ),
+        (
+            U::ApproveSubnetRoute {
+                offer_id: other,
+                approve_as_backup_for: None,
+                priority: None,
+            },
+            Admin,
+        ),
+        (U::RevokeSubnetRoute { offer_id: own }, Admin),
+        (U::WithdrawSubnetRoute { offer_id: own }, Operator),
+        (U::WithdrawSubnetRoute { offer_id: other }, Admin),
+        (
+            U::AdvertiseSubnetRoute {
+                prefix: "192.168.10.0/24".into(),
+                route_id: None,
+                backup_for_route_id: None,
+                label: None,
+            },
+            Operator,
+        ),
+    ];
+    for enabled in [false, true] {
+        cases.push((U::SetVirtualNetworkEnabled { enabled }, Operator));
+        cases.push((
+            U::AcceptSubnetRoute {
+                route_id: "lan".into(),
+                enabled,
+                via6: false,
+            },
+            Operator,
+        ));
+    }
+    for provider in [None, Some(local), Some(remote)] {
+        let writer = if provider == Some(remote) {
+            Admin
+        } else {
+            Operator
+        };
+        cases.push((U::VirtualNetworkAcl { provider }, ReadOnly));
+        cases.push((
+            U::SetVirtualIpRule {
+                provider,
+                peer: remote,
+                selector: selector.clone(),
+                effect: None,
+            },
+            writer,
+        ));
+        cases.push((
+            U::SetSubnetRule {
+                provider,
+                route_id: "lan".into(),
+                peer: remote,
+                sub_prefix: None,
+                selector: selector.clone(),
+                effect: None,
+            },
+            writer,
+        ));
+    }
+    for (command, required) in cases {
+        let request: Request =
+            serde_json::from_value(serde_json::to_value(&command).unwrap()).unwrap();
+        for tier in [ReadOnly, Operator, Admin] {
+            let allowed =
+                tier == Admin || required == ReadOnly || (tier == Operator && required == Operator);
+            let target =
+                || {
+                    commands::authorize_virtual_network_target(tier, &command, local, |id| {
+                        Ok(id == own)
+                    })
+                };
+            assert_eq!(
+                crate::windows_service::user_bridge::permits_control_request(tier, &command)
+                    && target().is_ok(),
+                allowed,
+                "Conn #1 {tier:?} {command:?}"
+            );
+            for host in [
+                LocalApiHostMode::UnixDaemon,
+                LocalApiHostMode::WindowsService,
+            ] {
+                let result = authorize(host, tier, &request).and_then(|()| target());
+                assert_eq!(
+                    result.err().map(|failure| failure.0),
+                    (!allowed).then_some(Code::PermissionDenied),
+                    "{host:?} {tier:?} {command:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn virtual_network_advertise_rejects_non_physical_prefix_as_invalid_argument() {
+    use crate::virtual_network::tun::{InMemoryTun, PhysicalSubnetInfo, TunConfig};
+
+    let data = tempfile::tempdir().unwrap();
+    let client = NativeClient::create(&data.path().join("node"), "0.0.0.0".parse().unwrap())
+        .await
+        .unwrap();
+    let (tun, inventory) = InMemoryTun::new(TunConfig::default());
+    inventory
+        .set_physical_subnets(vec![PhysicalSubnetInfo {
+            cidr: "192.168.63.0/24".parse().unwrap(),
+            interface_name: "test-lan".into(),
+            interface_index: 42,
+            on_link: true,
+            metric: 10,
+            local_ip: "192.168.63.2".parse().unwrap(),
+        }])
+        .unwrap();
+    client
+        .install_test_virtual_network_tun(Arc::new(tun), false)
+        .await;
+    client.set_virtual_network_enabled(true).await.unwrap();
+
+    let request = UserControlRequest::AdvertiseSubnetRoute {
+        prefix: "172.20.40.0/24".into(),
+        route_id: None,
+        backup_for_route_id: None,
+        label: None,
+    };
+    let err = call_virtual_network(&client, Operator, request)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        Response::from(err),
+        Response::Error { code: Code::InvalidArgument, message }
+            if message == "the requested subnet is not covered by an advertisable local physical LAN"
+    ));
+    assert!(client.virtual_network_status().await.routes.is_empty());
+    client.close().await.unwrap();
+}
+
+const OPERATOR_SID: &str = "S-1-5-21-1-2-3-1001";
+
+fn windows_operator_context() -> LocalApiConnectionContext {
+    LocalApiConnectionContext {
+        caller_id: OPERATOR_SID.into(),
+        ..context(Operator)
+    }
+}
+
+#[tokio::test]
+async fn windows_operator_changes_apply_live_and_admin_can_repair_invalid_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg =
+        crate::windows_service::ServiceConfig::new(None, Some(dir.path().into())).unwrap();
+    cfg.operator_sid = Some(OPERATOR_SID.into());
+    std::fs::write(cfg.settings_path(), serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let server = LocalApiServer::new_unconfigured(
+        dir.path().into(),
+        LocalApiHostMode::WindowsService,
+        None,
+        LeaseRegistry::new(),
+    );
+    let first = windows_operator_context();
+    let second = LocalApiConnectionContext {
+        caller_id: "S-1-5-21-1-2-3-1002".into(),
+        ..context(Operator)
+    };
+    let change = |operator: Option<&str>| Request::SetConfig {
+        alias: None,
+        operator: operator.map(str::to_owned),
+        clear_operator: operator.is_none(),
+    };
+    assert_eq!(server.effective_tier(&first).await, Operator);
+    cfg.operator_sid = Some(second.caller_id.clone());
+    std::fs::write(cfg.settings_path(), serde_json::to_vec(&cfg).unwrap()).unwrap();
+    assert_eq!(server.effective_tier(&first).await, ReadOnly);
+    assert_eq!(server.effective_tier(&second).await, Operator);
+    cfg.operator_sid = Some(OPERATOR_SID.into());
+    std::fs::write(cfg.settings_path(), serde_json::to_vec(&cfg).unwrap()).unwrap();
+    assert!(matches!(
+        server
+            .handle_request(&context(Admin), change(Some(&second.caller_id)))
+            .await,
+        Response::Ok
+    ));
+    assert_eq!(server.effective_tier(&first).await, ReadOnly);
+    assert_eq!(server.effective_tier(&second).await, Operator);
+    assert!(matches!(
+        server.handle_request(&context(Admin), change(None)).await,
+        Response::Ok
+    ));
+    assert_eq!(server.effective_tier(&first).await, ReadOnly);
+    assert_eq!(server.effective_tier(&second).await, ReadOnly);
+    let record = dir.path().join(OPERATOR_SETTINGS);
+    std::fs::write(&record, b"{").unwrap();
+    assert_eq!(server.effective_tier(&first).await, ReadOnly);
+    assert_eq!(server.effective_tier(&context(Admin)).await, Admin);
+    std::fs::remove_file(record).unwrap();
+    std::fs::write(cfg.settings_path(), b"{").unwrap();
+    assert_eq!(server.effective_tier(&first).await, ReadOnly);
+    assert!(matches!(
+        server
+            .handle_request(&context(Admin), change(Some(OPERATOR_SID)))
+            .await,
+        Response::Ok
+    ));
+    assert_eq!(server.effective_tier(&first).await, Operator);
 }
 
 #[tokio::test]
@@ -624,7 +894,14 @@ async fn native_fixture(profile: &Path) -> (Arc<NativeClient>, NodeId) {
         .await
         .unwrap();
     node.close().await;
-    let client = NativeClient::open(&dir, BIND).await.unwrap();
+    let client = open_ready_fixture(profile).await;
+    (Arc::new(client), NodeId::from_bytes(*peer.as_bytes()))
+}
+
+async fn open_ready_fixture(profile: &Path) -> NativeClient {
+    let client = NativeClient::open(profile.join("node"), BIND)
+        .await
+        .unwrap();
     let card = client
         .render_recovery_paper(crate::recovery_card::PlaintextPaperConfirmation::Confirmed)
         .await
@@ -632,7 +909,7 @@ async fn native_fixture(profile: &Path) -> (Arc<NativeClient>, NodeId) {
     crate::native_files::write_private(&profile.join("fixture-card"), card.as_bytes()).unwrap();
     client.mark_recovery_exported().await.unwrap();
     client.acknowledge_recovery_saved().await.unwrap();
-    (Arc::new(client), NodeId::from_bytes(*peer.as_bytes()))
+    client
 }
 
 #[tokio::test]
@@ -688,6 +965,38 @@ async fn serve_remote_target_lifecycle_and_diagnostics_over_duplex() {
             allowed_peers: vec![peer],
         }]
     );
+    for (address, expected) in [
+        ("tcp://127.0.0.1:8080", Code::Conflict),
+        ("udp://127.0.0.1:0", Code::InvalidArgument),
+        ("tcp://192.0.2.1:8080", Code::InvalidArgument),
+        ("http://127.0.0.1:8080", Code::InvalidArgument),
+    ] {
+        let response = connect_and_call(
+            &mut pipe,
+            Request::ServeAdd {
+                target: address.to_owned(),
+                label: None,
+                allowed_peers: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(response, Response::Error { code, .. } if code == expected));
+    }
+    assert!(matches!(
+        connect_and_call(
+            &mut pipe,
+            Request::ServeRemove {
+                target: "udp://127.0.0.1:8080".into(),
+            },
+        )
+        .await
+        .unwrap(),
+        Response::Error {
+            code: Code::NotFound,
+            ..
+        }
+    ));
     assert!(matches!(
         connect_and_call(&mut pipe, Request::ServeRemove { target })
             .await
@@ -700,6 +1009,113 @@ async fn serve_remote_target_lifecycle_and_diagnostics_over_duplex() {
     drop(pipe);
     finish(task).await;
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_serve_edits_merge_with_protocol_replacement() -> Result<(), ClientError> {
+    use crate::{
+        client_commands::{Command, dispatch},
+        forwarding::{Protocol, ServeProtocol, ServeRuleError, ServeWhitelist},
+    };
+
+    let profile = tempfile::tempdir()?;
+    let (native, peer) = native_fixture(profile.path()).await;
+    let server = LocalApiServer::new_with_client(
+        native.clone(),
+        profile.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    );
+    let admin = context(Admin);
+    let target = "127.0.0.1:8001".parse()?;
+    commands::add_host_serve_rule(&native, "127.0.0.1:8001", Some("keep"), &[peer]).await?;
+    let id = native.serve_whitelist().rules()[0].id.clone();
+    commands::set_host_serve_rule_enabled(&native, &id, false).await?;
+    let disabled = native.serve_whitelist();
+    native
+        .enable_forwarding(Protocol::Tcp, vec![target])
+        .await?;
+    assert_eq!(native.serve_whitelist(), disabled);
+    native.disable_forwarding(Protocol::Tcp).await?;
+    let error = dispatch(
+        &native,
+        Command::ForwardEnable {
+            protocol: Protocol::Tcp,
+            targets: vec![target, "192.0.2.1:8002".parse()?],
+            allowed_peers: vec![],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ServeRuleError>(),
+        Some(&ServeRuleError::InvalidRule)
+    );
+    assert_eq!(native.serve_whitelist(), disabled);
+    assert_eq!(
+        native.forwarding_status()["services"][0]["master_enabled"],
+        false
+    );
+    commands::add_host_serve_rule(&native, "udp://127.0.0.1:8001", None, &[]).await?;
+
+    // Queue the old target's removal and the command before either can write.
+    // A snapshot taken by either caller would now lose the other's change.
+    let runtime = native.runtime();
+    let node = runtime.node.lock().await;
+    let allowed = [peer];
+    let (removed, replaced, added, host_added, ()) = tokio::join!(
+        biased;
+        server.handle_request(&admin, Request::ServeRemove {
+            target: "udp://127.0.0.1:8001".into(),
+        }),
+        dispatch(&native, Command::ForwardEnable {
+            protocol: Protocol::Tcp,
+            targets: vec![target, target],
+            allowed_peers: vec![],
+        }),
+        server.handle_request(&admin, Request::ServeAdd {
+            target: "udp://127.0.0.1:8002".into(),
+            label: None,
+            allowed_peers: vec![],
+        }),
+        commands::add_host_serve_rule(&native, "udp://127.0.0.1:8003", None, &allowed),
+        async { drop(node) },
+    );
+    assert!(matches!(removed, Response::Ok));
+    assert!(matches!(added, Response::Ok));
+    host_added?;
+    assert_eq!(replaced?["services"][0]["master_enabled"], true);
+    let live = native.serve_whitelist();
+    assert_eq!(live.rules().len(), 3);
+    let tcp = live.rules().iter().find(|rule| rule.id == id).unwrap();
+    assert!(tcp.enabled && tcp.allowed_peers.is_empty());
+    assert_eq!(tcp.name, "keep");
+    for port in [8002, 8003] {
+        assert!(
+            live.rules()
+                .iter()
+                .any(|rule| rule.protocol == ServeProtocol::Udp && rule.target.port() == port)
+        );
+    }
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(profile.path().join("node/serve.json"))?)?;
+    assert_eq!(saved["tcp_enabled"], true);
+    assert_eq!(
+        serde_json::from_value::<ServeWhitelist>(saved["rules"].clone())?,
+        live
+    );
+    assert!(matches!(
+        commands::set_host_serve_rule_enabled(&native, "missing", true).await,
+        Err(Failure(Code::NotFound, _))
+    ));
+    assert!(matches!(
+        commands::remove_host_serve_rule(&native, "missing").await,
+        Err(Failure(Code::NotFound, _))
+    ));
+    assert_eq!(native.serve_whitelist(), live);
+    server.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -845,6 +1261,299 @@ async fn assert_serve_configuration(
                 .any(|row| { row["service"] == service.as_str() && row["enabled"] == enabled })
         );
     }
+}
+
+#[tokio::test]
+async fn acl_switches_and_host_activity_describe_the_same_providers() {
+    use crate::{
+        clipboard::ClipboardCapability, forwarding::Protocol,
+        native_file_transfer::ReceiveDirectory,
+    };
+
+    let profile = tempfile::tempdir().unwrap();
+    let (native, peer) = native_fixture(profile.path()).await;
+    let runtime = native.runtime();
+    runtime
+        .clipboard
+        .set_clipboard_capability_probe(Arc::new(|| ClipboardCapability::available("test")));
+    // Stop between configuring the receiver and publishing its signed declaration.
+    runtime
+        .files
+        .enable(ReceiveDirectory::Fixed(profile.path().join("received")))
+        .await
+        .unwrap();
+    assert!(!native.files_enabled());
+    native
+        .set_forwarding_master(Protocol::Udp, false)
+        .await
+        .unwrap();
+    native
+        .enable_web(vec!["http://127.0.0.1:8080".into()], vec![])
+        .await
+        .unwrap();
+    let server = LocalApiServer::new_with_client(
+        native.clone(),
+        profile.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    );
+    let admin = context(Admin);
+    assert!(matches!(
+        server
+            .handle_request(
+                &admin,
+                Request::AclSetPeerRule {
+                    peer: peer.to_string(),
+                    service: "files".to_owned(),
+                    allowed: true,
+                }
+            )
+            .await,
+        Response::Ok
+    ));
+    let Response::Acl { services: cli } = server.handle_request(&admin, Request::AclGet).await
+    else {
+        panic!("expected configured service switches");
+    };
+    let acl = host_features::read_host_features(&native, &profile.path().join("node"), true, true)
+        .await
+        .local_acl
+        .unwrap();
+    let expected = [
+        (AclService::Files, true, true, false),
+        (AclService::Clipboard, true, false, false),
+        (AclService::TcpForward, true, true, false),
+        (AclService::UdpForward, true, false, false),
+        (AclService::Web, true, true, true),
+        (AclService::Terminal, false, false, false),
+        (AclService::DesktopInput, false, false, false),
+        (AclService::DesktopStream, true, false, false),
+    ];
+    assert_eq!(cli.len(), expected.len());
+    assert_eq!(acl.services.len(), expected.len());
+    for (service, supported, configured, active) in expected {
+        let switch = cli.iter().find(|r| r.service == service.as_str()).unwrap();
+        let host = acl.services.iter().find(|r| r.service == service).unwrap();
+        assert_eq!(switch.enabled, configured, "{service:?}");
+        assert_eq!(
+            (host.supported, host.enabled, host.active),
+            (supported, configured, Some(active)),
+            "{service:?}"
+        );
+        assert_eq!(host.peer_rules, switch.peer_rules);
+        if service == AclService::Files {
+            assert_eq!(switch.peer_rules.get(&peer), Some(&true));
+        }
+    }
+    assert_eq!(
+        commands::active_services(&native)
+            .await
+            .iter()
+            .map(String::as_str)
+            .filter(|s| *s != "virtual_network")
+            .collect::<Vec<_>>(),
+        vec!["web"]
+    );
+    let old: AclServiceSummary = serde_json::from_value(serde_json::json!({
+        "service": "files", "supported": true, "enabled": true, "peer_rules": {}
+    }))
+    .unwrap();
+    assert_eq!(old.active, None);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn clipboard_peer_revoke_at_capacity_preserves_other_grants() {
+    use crate::service_policy::{Service, ServiceRule};
+    use p2panda_core::SigningKey;
+
+    let profile = tempfile::tempdir().unwrap();
+    let (client, peer) = native_fixture(profile.path()).await;
+    let key = commands::key(peer).unwrap();
+    let others: std::collections::BTreeSet<_> = (0..255)
+        .map(|_| SigningKey::generate().verifying_key())
+        .collect();
+    let mut allowed = others.clone();
+    allowed.insert(key);
+    let revision = client
+        .set_service_rule(
+            client.status().await.node.node_id,
+            Service::Clipboard,
+            None,
+            ServiceRule {
+                allowed,
+                guests: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let server = LocalApiServer::new_with_client(
+        client.clone(),
+        profile.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    );
+    let response = server
+        .handle_request(
+            &context(Admin),
+            Request::AclSetPeerRule {
+                peer: peer.to_string(),
+                service: "clipboard".to_owned(),
+                allowed: false,
+            },
+        )
+        .await;
+    assert!(matches!(response, Response::Ok), "{response:?}");
+    let saved = client
+        .service_rule_status(Service::Clipboard)
+        .await
+        .unwrap();
+    assert!(saved.revision.is_some() && saved.revision != Some(revision));
+    assert_eq!(
+        saved.rule,
+        ServiceRule {
+            guests: true,
+            allowed: others,
+            denied: [key].into(),
+            ..Default::default()
+        }
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_input_replaces_legacy_exceptions_only_for_other_members() {
+    use crate::service_policy::{Service::DesktopInput, ServiceRule};
+
+    let profile = tempfile::tempdir().unwrap();
+    let (provider, id) = native_fixture(profile.path()).await;
+    let local = provider.status().await.node.node_id;
+    let peer = commands::key(id).unwrap();
+    let legacy = provider
+        .set_service_rule(
+            local,
+            DesktopInput,
+            None,
+            ServiceRule {
+                members: true,
+                guests: true,
+                denied: [peer].into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for invalid in [local, p2panda_core::SigningKey::generate().verifying_key()] {
+        assert!(
+            provider
+                .set_desktop_input_permission(invalid, true)
+                .await
+                .is_err()
+        );
+    }
+    let before = provider.service_rule_status(DesktopInput).await.unwrap();
+    assert_eq!(before.revision, Some(legacy));
+    assert!(!before.rule.allows_member(peer));
+
+    for allowed in [true, false] {
+        provider
+            .set_desktop_input_permission(peer, allowed)
+            .await
+            .unwrap();
+        let rule = provider
+            .service_rule_status(DesktopInput)
+            .await
+            .unwrap()
+            .rule;
+        assert_eq!(rule.allowed.contains(&peer), allowed);
+        assert_eq!(rule.denied.contains(&peer), !allowed);
+        assert!(!rule.guests);
+    }
+    retire(&provider).await.unwrap();
+}
+
+#[tokio::test]
+async fn desktop_input_retains_its_master_switch_without_a_host() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path().join("node");
+    let node = crate::native_network::NativeNetwork::create(&dir)
+        .await
+        .unwrap();
+    node.close().await;
+    std::fs::write(
+        dir.join("desktop-input.json"),
+        br#"{"enabled":true,"layout":null}"#,
+    )
+    .unwrap();
+    let client = open_ready_fixture(profile.path()).await;
+    let features = commands::read_host_features(&client, &dir, false, false).await;
+    let acl = features.local_acl.unwrap();
+    let row = acl
+        .services
+        .iter()
+        .find(|row| row.service == AclService::DesktopInput)
+        .unwrap();
+    assert_eq!(
+        (row.supported, row.enabled, row.active),
+        (false, true, Some(false))
+    );
+    let legacy = client.service_status().await.unwrap();
+    let input = legacy["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["service"] == "desktop_input")
+        .unwrap();
+    assert_eq!(input["enabled"], false);
+    retire(&client).await.unwrap();
+}
+
+#[tokio::test]
+async fn unreadable_service_scope_does_not_turn_a_readable_acl_into_all_off() {
+    let profile = tempfile::tempdir().unwrap();
+    let (native, _) = native_fixture(profile.path()).await;
+    let server = LocalApiServer::new_with_client(
+        native.clone(),
+        profile.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    );
+    let runtime = native.runtime();
+    {
+        let node = runtime.node.lock().await;
+        let mut services = runtime.services.lock().await;
+        services.access_shared(&node).unwrap();
+        services.guest = Some(crate::service_policy::GuestInvitation {
+            anchor: node.anchor,
+            issuer: native.address(),
+            provider: native.address(),
+            bootstrap: Default::default(),
+            record: Vec::new(),
+            token: [0; 32],
+        });
+    }
+    assert!(matches!(
+        server
+            .handle_request(&context(Admin), Request::AclGet)
+            .await,
+        Response::Error {
+            code: Code::Internal,
+            ..
+        }
+    ));
+    let features =
+        host_features::read_host_features(&native, &profile.path().join("node"), true, true).await;
+    assert!(features.local_acl.is_none());
+    assert!(
+        features.remote_acl.is_some(),
+        "the signed ledger itself is still readable"
+    );
+    runtime.services.lock().await.guest = None;
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -1131,6 +1840,118 @@ async fn failed_background_forward_reply_rolls_back_the_listener() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn charged_uploads_hand_off_at_capacity_and_keep_their_bytes_reserved() {
+    use crate::spool_file::{SpoolBudget, SpoolFile};
+    use streams::{HostFile, Staged};
+
+    // One byte in this fixture stands for one MiB of the production limits.
+    static BUDGET: SpoolBudget = SpoolBudget::new(256, 1024);
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let staged = || Staged::from(SpoolFile::create_for_test(dir, &BUDGET).unwrap());
+    let first = staged();
+    let second = staged();
+    first.append(Zeroizing::new(vec![1; 150])).await.unwrap();
+    second.append(Zeroizing::new(vec![2; 150])).await.unwrap();
+    let received = [
+        HostFile::for_receive(dir, 256, &BUDGET).unwrap(),
+        HostFile::for_receive(dir, 256, &BUDGET).unwrap(),
+    ];
+    let mut ordinary = SpoolFile::create_for_test(dir, &BUDGET).unwrap();
+    ordinary.append(&[0; 212]).unwrap();
+
+    let (first, second) = tokio::join!(first.into_host_path(dir), second.into_host_path(dir));
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_eq!(std::fs::read(&first.path).unwrap(), vec![1; 150]);
+    assert_eq!(std::fs::read(&second.path).unwrap(), vec![2; 150]);
+    let extra = staged();
+    assert!(matches!(
+        extra.append(Zeroizing::new(vec![0; 257])).await,
+        Err(Failure(Code::InvalidArgument, _))
+    ));
+    assert!(matches!(
+        extra.append(Zeroizing::new(vec![0])).await,
+        Err(Failure(Code::Busy, _))
+    ));
+    assert!(matches!(
+        HostFile::for_receive(dir, 1, &BUDGET),
+        Err(Failure(Code::Busy, _))
+    ));
+    drop(first);
+    extra.append(Zeroizing::new(vec![0; 150])).await.unwrap();
+    drop((second, ordinary, received, extra));
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    let _all = (0..4)
+        .map(|_| HostFile::for_receive(dir, 256, &BUDGET).unwrap())
+        .collect::<Vec<_>>();
+}
+
+#[test]
+fn receive_source_and_snapshot_have_separate_charges_and_distinct_errors() {
+    use crate::spool_file::{SpoolBudget, SpoolFile};
+    use streams::{HostFile, stage_receive};
+
+    static BUDGET: SpoolBudget = SpoolBudget::new(4, 8);
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    assert!(matches!(
+        HostFile::for_receive(dir, 5, &BUDGET),
+        Err(Failure(Code::InvalidArgument, _))
+    ));
+    let host = HostFile::for_receive(dir, 4, &BUDGET).unwrap();
+    std::fs::write(&host.path, b"file").unwrap();
+    let expected = receipt("01".repeat(16), b"file", "file");
+    let snapshot = |dest: &Path, receipt: &miocube_types::files::FileReceipt, cancel| {
+        stage_receive(dest, &host.path, receipt, cancel, &BUDGET)
+    };
+    let mut other = SpoolFile::create_for_test(dir, &BUDGET).unwrap();
+    other.append(b"x").unwrap();
+    assert!(matches!(
+        snapshot(dir, &expected, CancellationToken::new()),
+        Err(Failure(Code::Busy, _))
+    ));
+    drop(other);
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        snapshot(dir, &expected, cancelled),
+        Err(Failure(Code::Cancelled, _))
+    ));
+    let mut wrong = expected.clone();
+    wrong.size -= 1;
+    assert!(matches!(
+        snapshot(dir, &wrong, CancellationToken::new()),
+        Err(Failure(Code::Conflict, _))
+    ));
+    wrong = receipt(expected.id.clone(), b"else", "file");
+    assert!(matches!(
+        snapshot(dir, &wrong, CancellationToken::new()),
+        Err(Failure(Code::Conflict, _))
+    ));
+    assert!(matches!(
+        snapshot(&dir.join("missing"), &expected, CancellationToken::new()),
+        Err(Failure(Code::Internal, _))
+    ));
+
+    let copy = snapshot(dir, &expected, CancellationToken::new()).unwrap();
+    assert!(matches!(
+        HostFile::for_receive(dir, 1, &BUDGET),
+        Err(Failure(Code::Busy, _))
+    ));
+    drop(host);
+    let replacement = HostFile::for_receive(dir, 4, &BUDGET).unwrap();
+    assert!(matches!(
+        HostFile::for_receive(dir, 1, &BUDGET),
+        Err(Failure(Code::Busy, _))
+    ));
+    drop(copy);
+    let last = HostFile::for_receive(dir, 4, &BUDGET).unwrap();
+    drop((replacement, last));
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+}
+
 struct FileHost {
     live: Active,
     expected_peer: NodeId,
@@ -1248,8 +2069,40 @@ async fn host_hooks_stage_cli_uploads_without_a_trailer_and_downloads_with_a_ver
         )
         .with_host_hooks(host.clone()),
     );
+    server
+        .set_config(&None, &Some(OPERATOR_SID.to_owned()), false)
+        .await
+        .unwrap();
+    let oversized = miocube_types::files::FileReceipt {
+        size: 268_435_457,
+        ..receipt("ce".repeat(16), b"", "oversized.bin")
+    };
+    register_file_task(&native.runtime().files.tasks, "receive", &oversized, None);
+    for stream in [
+        LocalApiStreamSpec::FileSend {
+            peer: peer.to_string(),
+            relative_name: oversized.saved_name.clone(),
+            total_bytes: oversized.size,
+            sha256_hex: oversized.sha256.clone(),
+        },
+        LocalApiStreamSpec::FileRecv {
+            task_id: oversized.id.clone(),
+        },
+    ] {
+        let (mut pipe, task) = connect(server.clone(), |_| Ok(windows_operator_context()));
+        assert!(matches!(
+            connect_and_call(&mut pipe, Request::OpenStream { stream })
+                .await
+                .unwrap(),
+            Response::Error {
+                code: Code::InvalidArgument,
+                ..
+            }
+        ));
+        finish(task).await;
+    }
     for (bytes, half_close) in [(&b""[..], false), (&b""[..], true), (&b"data"[..], false)] {
-        let (mut pipe, task) = connect(server.clone(), |_| Ok(context(Operator)));
+        let (mut pipe, task) = connect(server.clone(), |_| Ok(windows_operator_context()));
         let opened = connect_and_call(
             &mut pipe,
             Request::OpenStream {
@@ -1293,7 +2146,7 @@ async fn host_hooks_stage_cli_uploads_without_a_trailer_and_downloads_with_a_ver
     let runtime = native.runtime();
     // Managed mode must not require or inspect a Session N filesystem path.
     register_file_task(&runtime.files.tasks, "receive", &expected, None);
-    let (mut pipe, task) = connect(server.clone(), |_| Ok(context(Operator)));
+    let (mut pipe, task) = connect(server.clone(), |_| Ok(windows_operator_context()));
     let opened = connect_and_call(
         &mut pipe,
         Request::OpenStream {
@@ -1329,7 +2182,7 @@ async fn host_hooks_stage_cli_uploads_without_a_trailer_and_downloads_with_a_ver
     let mut wrong_receipt = receipt(id.clone(), &host.download, "changed.bin");
     wrong_receipt.sha256 = "0".repeat(64);
     register_file_task(&runtime.files.tasks, "receive", &wrong_receipt, None);
-    let (mut pipe, task) = connect(server, |_| Ok(context(Operator)));
+    let (mut pipe, task) = connect(server, |_| Ok(windows_operator_context()));
     assert!(matches!(
         connect_and_call(
             &mut pipe,
@@ -1467,6 +2320,22 @@ async fn confirmed_localapi_leave_ends_a_guest_grant() {
         .unwrap()
         .unwrap();
     assert_eq!(active["stage"], "GuestActive");
+
+    let policy = guest
+        .service_rule_status(Service::TcpForward)
+        .await
+        .unwrap();
+    assert_eq!(policy.provider, invitation.details().unwrap().provider);
+    assert!(policy.rule.guests);
+    assert!(guest.service_rule_status(Service::Files).await.is_err());
+    for service in [Service::TcpForward, Service::Files] {
+        assert!(
+            guest
+                .set_local_service_peer_rule(service, policy.provider, true)
+                .await
+                .is_err()
+        );
+    }
 
     let guest = Arc::new(guest);
     let server = LocalApiServer::new_with_client(

@@ -8,7 +8,7 @@ use std::{
 };
 
 use iroh::{
-    Endpoint, EndpointAddr,
+    Endpoint, EndpointAddr, TransportAddr,
     endpoint::{
         AdmissionOutcome, AfterHandshakeOutcome, Connection, ControlConnection, EndpointAdmission,
         EndpointHooks, PortmapperConfig, RestrictedEndpoint, presets,
@@ -35,13 +35,9 @@ impl EndpointAdmission for ExchangeAdmission {
             .lock()
             .unwrap()
             .push(format!("{}:gate", self.label));
-        let path = connection
-            .paths()
-            .iter()
-            .find(|path| path.is_ip())
-            .ok_or_else(|| io::Error::other("no UDP candidate"))?
-            .id();
-        let permit = connection.qualify_data_path(path, Vec::new()).await?;
+        let permit = connection
+            .qualify_permitted_data_path(Vec::new(), |addr| matches!(addr, TransportAddr::Ip(_)))
+            .await?;
         self.events
             .lock()
             .unwrap()
@@ -148,6 +144,10 @@ struct ControlOnlyAdmission;
 
 impl EndpointAdmission for ControlOnlyAdmission {
     async fn admit(&self, connection: &ControlConnection) -> io::Result<AdmissionOutcome> {
+        assert!(matches!(
+            connection.initial_carrier(),
+            Some(TransportAddr::Ip(_))
+        ));
         connection.send_control(b"bootstrap-only").await?;
         if connection.recv_control().await? != b"bootstrap-only" {
             return Err(io::Error::other("incorrect bootstrap proof"));
@@ -570,12 +570,16 @@ impl EndpointAdmission for MissingDataPath {
         if connection.recv_control().await? != b"authorized-control" {
             return Err(io::Error::other("incorrect control proof"));
         }
-        let error = connection
+        connection
             .qualify_data_path(iroh::endpoint::PathId::MAX, Vec::new())
             .await
             .expect_err("a missing path cannot be qualified");
-        assert!(error.get_ref().is_some_and(|error| error.is::<noq_proto::ClosedPath>()));
-        Err(error)
+        let denied = connection
+            .qualify_permitted_data_path(Vec::new(), |_| false)
+            .await
+            .expect_err("a live but denied path cannot be qualified");
+        assert!(denied.is_not_permitted() && !denied.is_retired());
+        Err(denied.into())
     }
     fn is_current(&self, _connection: &ControlConnection) -> bool {
         true
@@ -585,6 +589,129 @@ impl EndpointAdmission for MissingDataPath {
 #[tokio::test]
 async fn unqualified_path_does_not_reach_legacy_hooks_or_business() {
     rejected_policy(MissingDataPath).await;
+}
+
+#[derive(Debug)]
+struct RetiringAdmission {
+    peer_udp: Option<SocketAddr>,
+    original: Arc<std::sync::OnceLock<usize>>,
+}
+
+impl EndpointAdmission for RetiringAdmission {
+    async fn admit(&self, connection: &ControlConnection) -> io::Result<AdmissionOutcome> {
+        self.original.set(connection.stable_id()).unwrap();
+        let contact = connection.initial_carrier().cloned().unwrap();
+        assert!(matches!(contact, TransportAddr::Relay(_)));
+        let deadline = connection.caller_deadline().unwrap();
+        if let Some(peer) = self.peer_udp {
+            connection.open_data_path(peer).await?;
+        }
+        connection
+            .paths_stream()
+            .wait_any(|path| path.is_ip())
+            .await
+            .ok_or_else(|| io::Error::other("connection closed before UDP opened"))?;
+        // Establish a working alternative before retiring the contact. This
+        // proof must not be used for the subsequent admission decision.
+        drop(
+            connection
+                .qualify_permitted_data_path(Vec::new(), |addr| {
+                    matches!(addr, TransportAddr::Ip(_))
+                })
+                .await?,
+        );
+        connection.send_control(b"udp-ready").await?;
+        assert_eq!(connection.recv_control().await?, b"udp-ready");
+        if self.peer_udp.is_some() {
+            let paths = connection.paths();
+            let relay = paths
+                .iter()
+                .find(|path| path.remote_addr() == &contact)
+                .unwrap();
+            let probing =
+                connection.qualify_permitted_data_path(Vec::new(), |addr| addr == &contact);
+            tokio::pin!(probing);
+            // Poll once to queue the fresh probe, then retire its path before
+            // the loopback relay can return the ACK. No timing race or sleep.
+            tokio::select! {
+                biased;
+                result = &mut probing => panic!("expected an in-flight probe: {result:?}"),
+                _ = std::future::ready(()) => relay.close()?,
+            }
+            let error = probing
+                .await
+                .expect_err("the old proof must not survive retirement");
+            assert!(error.is_retired());
+            assert!(connection.paths().get(relay.id()).is_none());
+            assert!(connection.close_reason().is_none());
+            assert_eq!(connection.initial_carrier(), Some(&contact));
+        }
+        let permit = connection
+            .qualify_permitted_data_path(Vec::new(), |addr| matches!(addr, TransportAddr::Ip(_)))
+            .await?;
+        assert_eq!(connection.caller_deadline(), Some(deadline));
+        Ok(AdmissionOutcome::Accept(permit))
+    }
+
+    fn is_current(&self, connection: &ControlConnection) -> bool {
+        self.original.get().copied() == Some(connection.stable_id())
+    }
+}
+
+#[tokio::test]
+async fn retirement_during_qualification_requires_fresh_udp_proof_on_original_connection() {
+    let (relay, url, _) = crate::common::spawn_local_relay_config(true).await;
+    let url: iroh::RelayUrl = url.parse().unwrap();
+    let bind = |peer_udp| {
+        let url = url.clone();
+        async move {
+            let original = Arc::new(std::sync::OnceLock::new());
+            let endpoint = Endpoint::builder(presets::Minimal)
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .portmapper_config(PortmapperConfig::Disabled)
+                .relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::from_iter([url])))
+                .alpns(vec![ALPN.to_vec()])
+                .restricted(RetiringAdmission {
+                    peer_udp,
+                    original: original.clone(),
+                })
+                .admission_timeout(Duration::from_secs(8))
+                .bind()
+                .await
+                .unwrap();
+            (endpoint, original)
+        }
+    };
+    let (server, server_id) = bind(None).await;
+    let udp = server
+        .addr()
+        .ip_addrs()
+        .find(|addr| addr.ip().is_loopback())
+        .copied()
+        .unwrap();
+    let (client, client_id) = bind(Some(udp)).await;
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(client.online(), server.online());
+        let target = EndpointAddr::new(server.id()).with_relay_url(url);
+        tokio::join!(client.connect(target, ALPN), async {
+            server.accept().await.unwrap().await
+        })
+    })
+    .await;
+    client.close().await;
+    server.close().await;
+    relay.shutdown().await.unwrap();
+    let (outgoing, incoming) = result.expect("bounded relay-to-UDP handoff");
+    assert_eq!(
+        client_id.get().copied(),
+        Some(outgoing.unwrap().stable_id())
+    );
+    assert_eq!(
+        server_id.get().copied(),
+        Some(incoming.unwrap().stable_id())
+    );
 }
 
 #[derive(Debug)]
@@ -894,16 +1021,20 @@ struct UpgradeAdmission {
 
 impl EndpointAdmission for UpgradeAdmission {
     async fn admit(&self, connection: &ControlConnection) -> io::Result<AdmissionOutcome> {
-        use iroh_base::TransportAddr;
         *self.original.lock().unwrap() = Some(connection.stable_id());
-        {
+        assert!(
+            matches!(connection.initial_carrier(), Some(TransportAddr::Custom(address))
+            if address.id() == miopunch_native_probe::member_transport::TRANSPORT_ID)
+        );
+        let signaling_path = {
             let paths = connection.paths();
             if paths.is_empty() || !paths.iter().all(|path| matches!(path.remote_addr(),
                 TransportAddr::Custom(address) if address.id() == miopunch_native_probe::member_transport::TRANSPORT_ID))
             {
                 return Err(io::Error::other("bootstrap must use only the owned member signaling route"));
             }
-        }
+            paths.iter().next().unwrap().id()
+        };
         connection.send_control(b"authorized-control").await?;
         if connection.recv_control().await? != b"authorized-control" {
             return Err(io::Error::other("incorrect control proof"));
@@ -912,15 +1043,15 @@ impl EndpointAdmission for UpgradeAdmission {
             .lock()
             .unwrap()
             .push(format!("{}:gate", self.label));
-        if connection
-            .qualify_data_path(iroh::endpoint::PathId::ZERO, Vec::new())
+        connection
+            .qualify_data_path(signaling_path, Vec::new())
             .await
-            .is_ok()
-        {
-            return Err(io::Error::other(
-                "signaling route must not qualify as permitted business",
-            ));
-        }
+            .expect_err("explicit path selection must enforce signaling-only permissions");
+        let denied = connection
+            .qualify_permitted_data_path(Vec::new(), |_| true)
+            .await
+            .expect_err("signaling route must not qualify as permitted business");
+        assert!(denied.is_not_permitted() && !denied.is_retired());
         let local = self
             .local
             .get()

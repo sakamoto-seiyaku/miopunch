@@ -27,6 +27,29 @@ impl Datagrams<'_> {
     ///
     /// Returns `Err` iff a `len`-byte datagram cannot currently be sent.
     pub fn send(&mut self, data: Bytes, drop: bool) -> Result<(), SendDatagramError> {
+        self.send_inner(data, drop, None)
+    }
+
+    /// Enqueue a retractable normal-priority datagram without evicting older frames.
+    pub fn send_normal(&mut self, data: Bytes, tag: u64) -> Result<(), SendDatagramError> {
+        self.send_inner(data, false, Some(tag))
+    }
+
+    /// Remove matching normal datagrams that have not yet been packetized.
+    pub fn purge_datagrams_by_tag(&mut self, tag: u64) -> usize {
+        let n = self.conn.datagrams.purge_normal(|queued, _| queued == tag);
+        if n != 0 && core::mem::take(&mut self.conn.datagrams.send_blocked) {
+            self.conn.events.push_back(super::Event::DatagramsUnblocked);
+        }
+        n
+    }
+
+    fn send_inner(
+        &mut self,
+        data: Bytes,
+        drop: bool,
+        tag: Option<u64>,
+    ) -> Result<(), SendDatagramError> {
         if self.conn.config.datagram_receive_buffer_size.is_none() {
             return Err(SendDatagramError::Disabled);
         }
@@ -36,6 +59,12 @@ impl Datagrams<'_> {
         let send_buffer_size = self.conn.config.datagram_send_buffer_size;
         if data.len() > Ord::min(max, send_buffer_size) {
             return Err(SendDatagramError::TooLarge);
+        }
+        if let Some(tag) = tag {
+            return self
+                .conn
+                .datagrams
+                .enqueue_normal(data, tag, send_buffer_size);
         }
         if drop {
             self.conn
@@ -167,6 +196,7 @@ impl Datagrams<'_> {
             .config
             .datagram_send_buffer_size
             .saturating_sub(self.conn.datagrams.outgoing.payload_bytes)
+            .saturating_sub(self.conn.datagrams.normal_bytes)
             .saturating_sub(size_of::<Datagram>())
     }
 }
@@ -175,6 +205,9 @@ impl Datagrams<'_> {
 pub(super) struct DatagramState {
     pub(super) incoming: DatagramBuffer,
     pub(super) outgoing: DatagramBuffer,
+    normal: VecDeque<(u64, Datagram)>,
+    normal_bytes: usize,
+    high_burst: u8,
     pub(super) send_blocked: bool,
 }
 
@@ -209,9 +242,76 @@ impl DatagramState {
         Ok(was_empty)
     }
 
+    fn enqueue_normal(
+        &mut self,
+        data: Bytes,
+        tag: u64,
+        limit: usize,
+    ) -> Result<(), SendDatagramError> {
+        let cost = data.len() + size_of::<(u64, Datagram)>();
+        if cost > limit / 2 {
+            return Err(SendDatagramError::TooLarge);
+        }
+        if self.normal_bytes > limit / 2 - cost || !self.has_send_buffer_space(cost, limit) {
+            self.send_blocked = true;
+            return Err(SendDatagramError::Blocked(data));
+        }
+        self.normal_bytes += cost;
+        self.normal.push_back((tag, Datagram { data }));
+        Ok(())
+    }
+
+    fn purge_normal(&mut self, mut matches: impl FnMut(u64, &Datagram) -> bool) -> usize {
+        let before = self.normal.len();
+        self.normal.retain(|(tag, frame)| {
+            if matches(*tag, frame) {
+                self.normal_bytes -= frame.data.len() + size_of::<(u64, Datagram)>();
+                false
+            } else {
+                true
+            }
+        });
+        before - self.normal.len()
+    }
+
+    fn pop_normal(&mut self) -> Option<Datagram> {
+        let (_, frame) = self.normal.pop_front()?;
+        self.normal_bytes -= frame.data.len() + size_of::<(u64, Datagram)>();
+        Some(frame)
+    }
+
+    fn normal_turn(&self) -> bool {
+        !self.normal.is_empty() && (self.outgoing.is_empty() || self.high_burst >= 8)
+    }
+
+    pub(super) fn next_frame(&self) -> Option<&Datagram> {
+        if self.normal_turn() {
+            self.normal.front().map(|(_, frame)| frame)
+        } else {
+            self.outgoing.queue.front()
+        }
+    }
+
+    fn take_frame(&mut self, space: usize) -> Option<Datagram> {
+        if self.next_frame()?.size(true) > space {
+            return None;
+        }
+        if self.normal_turn() {
+            self.high_burst = 0;
+            self.pop_normal()
+        } else {
+            self.high_burst = if self.normal.is_empty() {
+                0
+            } else {
+                self.high_burst + 1
+            };
+            self.outgoing.pop_front()
+        }
+    }
+
     fn make_space_for(&mut self, datagram_len: usize, send_buffer_size: usize) {
         while !self.has_send_buffer_space(datagram_len, send_buffer_size) {
-            let Some(prev) = self.outgoing.pop_front() else {
+            let Some(prev) = self.pop_normal().or_else(|| self.outgoing.pop_front()) else {
                 break;
             };
             trace!(len = prev.data.len(), "dropping outgoing datagram");
@@ -219,7 +319,12 @@ impl DatagramState {
     }
 
     fn has_send_buffer_space(&self, datagram_len: usize, send_buffer_size: usize) -> bool {
-        let Some(total) = self.outgoing.memory_used().checked_add(datagram_len) else {
+        let Some(total) = self
+            .outgoing
+            .memory_used()
+            .saturating_add(self.normal_bytes)
+            .checked_add(datagram_len)
+        else {
             return false;
         };
 
@@ -233,7 +338,7 @@ impl DatagramState {
     /// Used to ensure that reductions in MTU don't get us stuck in a state where we have a datagram
     /// queued but can't send it.
     pub(super) fn drop_oversized(&mut self, max_payload: usize) -> bool {
-        let mut dropped_any = false;
+        let mut dropped_any = self.purge_normal(|_, d| d.data.len() >= max_payload) != 0;
         self.outgoing.queue.retain(|datagram| {
             let result = datagram.data.len() < max_payload;
             if !result {
@@ -259,16 +364,9 @@ impl DatagramState {
         buf: &mut PacketBuilder<'a, 'b>,
         stat: &mut FrameStats,
     ) -> bool {
-        let Some(datagram) = self.outgoing.pop_front() else {
+        let Some(datagram) = self.take_frame(buf.frame_space_remaining()) else {
             return false;
         };
-
-        if buf.frame_space_remaining() < datagram.size(true) {
-            // Future work: we could be more clever about cramming small datagrams into
-            // mostly-full packets when a larger one is queued first
-            self.outgoing.push_front(datagram);
-            return false;
-        }
 
         buf.write_frame(datagram, stat);
         true
@@ -310,18 +408,9 @@ impl DatagramBuffer {
         Some(datagram)
     }
 
-    fn push_front(&mut self, datagram: Datagram) {
-        self.payload_bytes += datagram.data.len();
-        self.queue.push_front(datagram);
-    }
-
     fn memory_used(&self) -> usize {
         self.payload_bytes
             .saturating_add(self.queue.len() * size_of::<Datagram>())
-    }
-
-    pub(super) fn can_send_1rtt(&self, max_size: usize) -> bool {
-        self.queue.front().is_some_and(|x| x.size(true) <= max_size)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -344,6 +433,52 @@ impl DatagramBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vn_backlog_reserves_admission_and_gets_a_turn_after_eight_high_frames() {
+        let mut state = DatagramState::default();
+        let limit = 1024;
+        while state
+            .enqueue_normal(Bytes::from_static(b"VN"), 1, limit)
+            .is_ok()
+        {}
+        assert!(state.normal_bytes <= limit / 2);
+        for i in 0..9 {
+            assert!(state.has_send_buffer_space(2, limit));
+            state.outgoing.push_back(Datagram {
+                data: Bytes::from_static(if i % 2 == 0 { b"DI" } else { b"DS" }),
+            });
+        }
+        assert!(state.take_frame(1).is_none());
+        for i in 0..8 {
+            assert_eq!(
+                state.take_frame(64).unwrap().data.as_ref(),
+                if i % 2 == 0 { b"DI" } else { b"DS" }
+            );
+        }
+        assert_eq!(state.take_frame(64).unwrap().data.as_ref(), b"VN");
+    }
+
+    #[test]
+    fn retracting_one_tag_returns_only_its_capacity() {
+        let mut state = DatagramState::default();
+        let cost = 1 + size_of::<(u64, Datagram)>();
+        for tag in [7, 9] {
+            state
+                .enqueue_normal(Bytes::from_static(b"x"), tag, cost * 4)
+                .unwrap();
+        }
+        assert!(matches!(
+            state.enqueue_normal(Bytes::new(), 3, cost * 4),
+            Err(SendDatagramError::Blocked(_))
+        ));
+        assert_eq!(state.purge_normal(|tag, _| tag == 7), 1);
+        assert_eq!(state.normal_bytes, cost);
+        state
+            .enqueue_normal(Bytes::from_static(b"y"), 3, cost * 4)
+            .unwrap();
+        assert_eq!(state.normal.front().unwrap().0, 9);
+    }
 
     #[test]
     fn make_space_for_accounts_for_new_datagram() {

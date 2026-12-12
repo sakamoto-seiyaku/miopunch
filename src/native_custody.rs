@@ -5,14 +5,14 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use iroh::{EndpointAddr, endpoint::Connection};
 use p2panda_core::{Hash, VerifyingKey};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 use crate::{
     credential_custody::{
-        CUSTODY_ALPN, CustodyJournal, CustodyOffer, CustodyProbe, CustodyProof, CustodyReceipt,
+        CUSTODY_ALPN, CustodyCheck, CustodyJournal, CustodyOffer, CustodyProbe, CustodyProof,
+        CustodyReceipt, CustodyStop,
     },
     custody_protocol::{CustodyReply, CustodyRequest},
     data_stream::{CHUNK_BYTES, DataStream},
@@ -26,7 +26,6 @@ use crate::{
 
 const JOURNAL: &str = "credential.custody";
 const CHECK: &str = "credential.custody-check";
-const CHECK_SECONDS: u64 = 60;
 
 fn load(node: &NativeNetwork) -> Result<CustodyJournal, ClientError> {
     let journal = match std::fs::read(node.directory.join(JOURNAL)) {
@@ -67,7 +66,13 @@ impl NativeClient {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         let node = client_runtime.node.lock().await;
-        let auth = client_runtime.services.lock().await.access(&node).await?.auth;
+        let auth = client_runtime
+            .services
+            .lock()
+            .await
+            .access(&node)
+            .await?
+            .auth;
         let credential = node.saved_genesis_credential()?;
         let offer = CustodyOffer::new(
             node.anchor,
@@ -97,7 +102,13 @@ impl NativeClient {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         let node = client_runtime.node.lock().await;
-        let auth = client_runtime.services.lock().await.access(&node).await?.auth;
+        let auth = client_runtime
+            .services
+            .lock()
+            .await
+            .access(&node)
+            .await?
+            .auth;
         let mut journal = load(&node)?;
         let entry = journal.get_mut(offer)?;
         if entry.offer.description.recipient != node.status().node_id {
@@ -149,7 +160,13 @@ impl NativeClient {
                 if entry.receipt.is_some() {
                     return Ok(view(entry));
                 }
-                let auth = client_runtime.services.lock().await.access(&node).await?.auth;
+                let auth = client_runtime
+                    .services
+                    .lock()
+                    .await
+                    .access(&node)
+                    .await?
+                    .auth;
                 offer.check_current(node.anchor, &auth)?;
                 Zeroizing::new(CustodyRequest::Deliver {
                     offer,
@@ -194,7 +211,10 @@ impl NativeClient {
             let node = client_runtime.node.lock().await;
             client_runtime.services.lock().await.snapshot(&node).await?
         };
-        let connection = client_runtime.resources.connect(target, CUSTODY_ALPN).await?;
+        let connection = client_runtime
+            .resources
+            .connect(target, CUSTODY_ALPN)
+            .await?;
         let result = tokio::time::timeout(Duration::from_secs(60), async {
             let mut stream = DataStream::open(&connection).await?;
             {
@@ -211,7 +231,8 @@ impl NativeClient {
             let anchor = client_runtime.node.lock().await.anchor;
             let history = ServiceBundle::read_verified(&mut stream, anchor).await?;
             let mut node = client_runtime.node.lock().await;
-            client_runtime.services
+            client_runtime
+                .services
                 .lock()
                 .await
                 .merge(&mut node, &client_runtime.files, history)
@@ -240,7 +261,13 @@ impl NativeClient {
                 node.anchor,
                 node.status().node_id,
                 node.status().members,
-                client_runtime.services.lock().await.access(&node).await?.auth,
+                client_runtime
+                    .services
+                    .lock()
+                    .await
+                    .access(&node)
+                    .await?
+                    .auth,
             )
         };
         let hints: BTreeMap<_, _> = addresses.into_iter().map(|a| (a.id, a)).collect();
@@ -284,14 +311,13 @@ impl NativeClient {
                 }
             }
         }
-        let check = CustodyCheck {
-            id: Hash::digest(rand::random::<[u8; 32]>()),
+        let check = CustodyCheck::new(
             network,
             local,
-            checked_at: crate::service_policy::now(),
+            crate::service_policy::now(),
             proofs,
             observations,
-        };
+        );
         let node = client_runtime.node.lock().await;
         crate::native_files::write_private_atomic(
             &node.directory.join(CHECK),
@@ -313,31 +339,15 @@ impl NativeClient {
         let node = client_runtime.node.lock().await;
         let check: CustodyCheck =
             serde_json::from_slice(&std::fs::read(node.directory.join(CHECK))?)?;
-        if check.id != check_id
-            || check.network != node.anchor
-            || check.local != node.status().node_id
-        {
-            return Err("custody check belongs to another operation".into());
-        }
-        let now = crate::service_policy::now();
-        let auth = client_runtime.services.lock().await.access(&node).await?.auth;
-        let recent = now >= check.checked_at && now - check.checked_at <= CHECK_SECONDS;
-        if !recent {
-            return Err("custody check expired; check again before confirming deletion".into());
-        }
-        let confirmed = check.proofs.iter().any(|proof| {
-            proof.probe.network == node.anchor
-                && proof.probe.member != check.local
-                && current_member(&node, proof.probe.member)
-                && auth.authorization_origin_at(proof.probe.member, &auth.tips(), false)
-                    == Some(proof.probe.member_authorization)
-                && proof.verify(&proof.probe).is_ok()
-        });
-        if !confirmed && !force_without_confirmed_copy {
-            return Err(
-                "no recent confirmed member copy; explicit risk force-delete required".into(),
-            );
-        }
+        let local = node.node_key.verifying_key();
+        let decision = check.authorize_stop(
+            check_id,
+            node.anchor,
+            local,
+            crate::service_policy::now(),
+            &node.store.authorization(),
+            force_without_confirmed_copy,
+        )?;
         // Consume this exact check before deletion so it cannot delete a
         // later copy, including if this process stops partway through.
         std::fs::remove_file(node.directory.join(CHECK))?;
@@ -345,7 +355,7 @@ impl NativeClient {
         client_runtime.rotation_confirmation.clear().await;
         // Old incoming consent must not restore the retired credential.
         let mut journal = load(&node)?;
-        journal.stop_received(node.status().node_id);
+        journal.stop_received(local);
         save(&node, &journal)?;
         // An interrupted private atomic write may leave an unreferenced vault
         // fragment. Delete only the writer's namespace and this exact original
@@ -382,29 +392,12 @@ impl NativeClient {
             Err(e) => return Err(e.into()),
         }
         Ok(
-            json!({"deleted_locally":true,"confirmed_other_member":confirmed,
+            json!({"deleted_locally":true,"confirmed_other_member":decision == CustodyStop::ConfirmedOtherMember,
             "orphaned_credentials_removed":orphaned_credentials_removed,
-            "forced_without_confirmation":!confirmed && force_without_confirmed_copy,
+            "forced_without_confirmation":decision == CustodyStop::ForcedWithoutConfirmation,
             "identity_membership_roles_retained":true,
             "warning":"only this software's saved root was deleted; retained external or remote copies remain valid"}),
         )
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct CustodyCheck {
-    id: Hash,
-    network: crate::management_auth::NetworkAnchor,
-    local: VerifyingKey,
-    checked_at: u64,
-    proofs: Vec<CustodyProof>,
-    observations: Vec<Value>,
-}
-impl CustodyCheck {
-    fn view(&self) -> Value {
-        json!({"check":self.id,"network":self.network,"observations":self.observations,
-            "confirmed_other_member":!self.proofs.is_empty(),"valid_for_seconds":CHECK_SECONDS,
-            "warning":"unconfirmed or offline members may still retain a copy; deletion can permanently lose genesis recovery if all copies are gone; an external card is not confirmed member custody"})
     }
 }
 
@@ -540,4 +533,55 @@ pub(crate) async fn serve_custody(
 pub(crate) fn validate(node: &NativeNetwork) -> Result<(), ClientError> {
     load(node)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resources::{LanDiscovery, ResourceConfig};
+    use std::net::Ipv4Addr;
+
+    #[tokio::test]
+    async fn consumed_check_cannot_delete_a_later_copy_after_reopen() -> Result<(), ClientError> {
+        let work = tempfile::tempdir()?;
+        let path = work.path().join("node");
+        let client = NativeClient::create_with_resources(
+            &path,
+            Ipv4Addr::LOCALHOST,
+            ResourceConfig {
+                replacement: Some(Vec::new()),
+                lan_discovery: LanDiscovery::Disabled,
+                ..Default::default()
+            },
+        )
+        .await?;
+        client.export_recovery_card(Some("test-passphrase")).await?;
+        client.acknowledge_recovery_saved().await?;
+        let material = CredentialFile::GenesisCredential.read::<64>(&path)?;
+        let check = client.check_other_credential_custodians(vec![]).await?;
+        let id = serde_json::from_value(check["check"].clone())?;
+        assert!(client.stop_credential_custody(id, false).await.is_err());
+
+        // Make the next journal load fail after consumption, before deletion.
+        std::fs::write(path.join(JOURNAL), b"invalid journal")?;
+        assert!(client.stop_credential_custody(id, true).await.is_err());
+        assert!(!path.join(CHECK).try_exists()?);
+        assert!(path.join("genesis.credential").try_exists()?);
+        std::fs::remove_file(path.join(JOURNAL))?;
+        assert!(client.stop_credential_custody(id, true).await.is_err());
+
+        let check = client.check_other_credential_custodians(vec![]).await?;
+        let id = serde_json::from_value(check["check"].clone())?;
+        let result = client.stop_credential_custody(id, true).await?;
+        assert_eq!(result["forced_without_confirmation"], true);
+        assert!(!path.join("genesis.credential").try_exists()?);
+        client.close().await?;
+
+        CredentialFile::GenesisCredential.write(&path, &material[..], false)?;
+        let reopened = NativeClient::open(&path, Ipv4Addr::LOCALHOST).await?;
+        assert!(reopened.stop_credential_custody(id, true).await.is_err());
+        assert_eq!(reopened.credential_custody().await?["holds_genesis"], true);
+        reopened.close().await?;
+        Ok(())
+    }
 }

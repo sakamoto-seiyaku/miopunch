@@ -25,7 +25,9 @@ use crate::{
     device_protocol::DEPARTURE_ALPN,
     management_auth::NetworkAnchor,
     manual_admission::{AdmissionStage, ManualExchange},
-    native_client::{ClientError, ClientInvitation, NativeClient, NativeClientRuntime},
+    native_client::{
+        ClientError, ClientInvitation, NativeClient, NativeClientRuntime, NativeHostCapabilities,
+    },
     native_device_management::{
         commit_migration_departure, deliver_migration_departure, migration_departure,
     },
@@ -127,13 +129,6 @@ impl MigrationDriver {
             .runtime
     }
 
-    fn set_active(&self, runtime: NativeClientRuntime) {
-        self.active
-            .write()
-            .expect("active migration runtime")
-            .runtime = Arc::new(runtime);
-    }
-
     pub(crate) fn progress(&self) -> Option<NativeMigrationProgress> {
         self.active
             .read()
@@ -150,11 +145,26 @@ impl MigrationDriver {
         }
     }
 
-    fn publish_switch(&self, runtime: NativeClientRuntime, progress: NativeMigrationProgress) {
+    fn install_runtime(
+        &self,
+        runtime: NativeClientRuntime,
+        host: &RwLock<NativeHostCapabilities>,
+        startup: &NativeHostCapabilities,
+        switched: Option<NativeMigrationProgress>,
+    ) {
+        // Serialize publication with synchronous mode changes on the client.
+        let current = host.read().expect("native host capabilities");
         let mut active = self.active.write().expect("active migration runtime");
+        if current.windows_service != startup.windows_service {
+            runtime
+                .virtual_network
+                .set_service_mode(current.windows_service);
+        }
         active.runtime = Arc::new(runtime);
-        active.progress = Some(progress);
-        self.changes.publish();
+        if let Some(progress) = switched {
+            active.progress = Some(progress);
+            self.changes.publish();
+        }
     }
 
     pub(crate) async fn stop(&self) -> Result<(), ClientError> {
@@ -183,6 +193,7 @@ impl MigrationDriver {
         path: &Path,
         bind: Ipv4Addr,
         invitation: ClientInvitation,
+        host: NativeHostCapabilities,
     ) -> Result<NativeClient, ClientError> {
         recover_client_restart(path)?;
         let switched = committed_switch(path)?;
@@ -199,7 +210,7 @@ impl MigrationDriver {
             restrict_source(&source);
             update_target_progress(&target, &mut progress).await?;
             update_exit_progress(&source, &mut progress)?;
-            let client = NativeClient::start(target, bind).await?;
+            let client = NativeClient::start_with_host(target, bind, host).await?;
             client
                 .migration
                 .install_source(Arc::new(Mutex::new(source)));
@@ -228,7 +239,7 @@ impl MigrationDriver {
                 eprintln!("native migration could not recover destination progress: {error}");
             }
         }
-        let client = NativeClient::start(source, bind).await?;
+        let client = NativeClient::start_with_host(source, bind, host).await?;
         client.start_migration_worker(invitation, progress).await;
         Ok(client)
     }
@@ -248,16 +259,20 @@ impl MigrationDriver {
 
     async fn prepare(
         &self,
+        host: &RwLock<NativeHostCapabilities>,
         invitation: &ClientInvitation,
         progress: &mut NativeMigrationProgress,
     ) -> Result<(), ClientError> {
         let source = self.source().expect("migration source");
         if self.completed_runtime().transport_stopped() {
+            let _transition = self.transition.lock().await;
             let directory = source.lock().await.directory.clone();
             match committed_switch(&directory) {
-                Ok(false) => self.restore_source(&source).await?,
+                Ok(false) => self.restore_source(&source, host).await?,
                 Ok(true) => {
-                    return Err("migration switch already committed on disk; reopen required".into());
+                    return Err(
+                        "migration switch already committed on disk; reopen required".into(),
+                    );
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -292,7 +307,7 @@ impl MigrationDriver {
                 if let Some(resources) = extra.take() {
                     ResourceEndpoint::close(resources).await;
                 }
-                return self.switch(&source, &runtime, target, progress).await;
+                return self.switch(&source, &runtime, target, progress, host).await;
             }
 
             if extra.is_none()
@@ -348,11 +363,17 @@ impl MigrationDriver {
         }
     }
 
-    async fn restore_source(&self, source: &Arc<Mutex<NativeNetwork>>) -> Result<(), ClientError> {
+    async fn restore_source(
+        &self,
+        source: &Arc<Mutex<NativeNetwork>>,
+        host: &RwLock<NativeHostCapabilities>,
+    ) -> Result<(), ClientError> {
         source.lock().await.gate.restrict_lifecycle(None);
         let handles = self.completed_runtime().service_handles.clone();
-        let runtime = NativeClientRuntime::start(source.clone(), self.bind, handles).await?;
-        self.set_active(runtime);
+        let startup = host.read().expect("native host capabilities").clone();
+        let runtime =
+            NativeClientRuntime::start(source.clone(), self.bind, handles, &startup).await?;
+        self.install_runtime(runtime, host, &startup, None);
         Ok(())
     }
 
@@ -362,6 +383,7 @@ impl MigrationDriver {
         runtime: &NativeClientRuntime,
         mut target: NativeNetwork,
         progress: &mut NativeMigrationProgress,
+        host: &RwLock<NativeHostCapabilities>,
     ) -> Result<(), ClientError> {
         let _transition = self.transition.lock().await;
         if self.cancel.is_cancelled() {
@@ -376,6 +398,7 @@ impl MigrationDriver {
             target.copy_local_device_name_from(&source)?;
             source.directory.clone()
         };
+        let startup = host.read().expect("native host capabilities").clone();
         let prepared = async {
             target.gate.restrict_lifecycle(Some(BTreeSet::new()));
             target.store.changes = self.changes.clone();
@@ -383,6 +406,7 @@ impl MigrationDriver {
                 Arc::new(Mutex::new(target)),
                 self.bind,
                 runtime.service_handles.clone(),
+                &startup,
                 async {
                     if self.cancel.is_cancelled() {
                         return Err("migration closed".into());
@@ -425,7 +449,7 @@ impl MigrationDriver {
             Ok(target) => target,
             Err(SwitchFailure::RestoreSource(error)) => {
                 if runtime.transport_stopped() {
-                    self.restore_source(source).await?;
+                    self.restore_source(source, host).await?;
                 }
                 return Err(error);
             }
@@ -437,7 +461,7 @@ impl MigrationDriver {
         };
         active_gate.restrict_lifecycle(None);
         *progress = selected_progress;
-        self.publish_switch(target, progress.clone());
+        self.install_runtime(target, host, &startup, Some(progress.clone()));
         let source = source.lock().await;
         restrict_source(&source);
         Ok(())
@@ -445,11 +469,12 @@ impl MigrationDriver {
 
     async fn run(
         self: Arc<Self>,
+        host: Arc<RwLock<NativeHostCapabilities>>,
         invitation: ClientInvitation,
         mut progress: NativeMigrationProgress,
     ) {
         while !self.cancel.is_cancelled() {
-            match self.prepare(&invitation, &mut progress).await {
+            match self.prepare(&host, &invitation, &mut progress).await {
                 Ok(()) => break,
                 Err(error) => eprintln!("native migration: {error}"),
             }
@@ -620,7 +645,11 @@ impl NativeClient {
         self.migration.install_source(runtime.node.clone());
         self.migration.publish(progress.clone());
         let driver = self.migration.clone();
-        *self.migration.worker.lock().await = Some(tokio::spawn(driver.run(invitation, progress)));
+        *self.migration.worker.lock().await = Some(tokio::spawn(driver.run(
+            self.host.clone(),
+            invitation,
+            progress,
+        )));
     }
 }
 
@@ -899,9 +928,7 @@ mod tests {
     fn classify_switch_commit_distinguishes_committed_uncommitted_and_unknown() {
         use crate::native_network::NodeError;
 
-        assert!(
-            classify_switch_commit(Ok(()), || unreachable!("already succeeded")).is_ok()
-        );
+        assert!(classify_switch_commit(Ok(()), || unreachable!("already succeeded")).is_ok());
         assert!(
             classify_switch_commit(Err(NodeError::InvalidData), || Ok(true)).is_ok(),
             "committed target switch must proceed instead of rolling back"
@@ -911,10 +938,7 @@ mod tests {
             Err(SwitchFailure::RestoreSource(_))
         ));
         assert!(matches!(
-            classify_switch_commit(
-                Err(NodeError::InvalidData),
-                || Err(NodeError::InvalidData),
-            ),
+            classify_switch_commit(Err(NodeError::InvalidData), || Err(NodeError::InvalidData),),
             Err(SwitchFailure::UnknownCommit(_))
         ));
     }

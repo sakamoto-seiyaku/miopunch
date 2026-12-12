@@ -4,10 +4,10 @@ use crate::{
         BusinessChannel, ChannelClass, ChannelContext, ChannelError, OpenBusy, OpenOutcomeUnknown,
         RecoveryExpired,
     },
-    channel_stream::{ChannelStream, MemberPair, unavailable_replacement},
+    channel_stream::{ChannelStream, MemberPair, ReplacementDenied, ReplacementSlot},
     data_stream::DataStream,
     forwarding::{
-        self, ChannelOrigin, ChannelReady, ChannelRequest, MemberTcpOpen, Protocol, ServeRule,
+        self, ChannelReady, ChannelRequest, MemberTcpOpen, Protocol, ServeRule, ServeRuleError,
         ServeWhitelist, TcpMode,
     },
     native_client::{ClientError, NativeClient, allocate_service_handle},
@@ -88,13 +88,11 @@ struct ReadyHook {
 }
 
 struct ChannelAttachment {
-    origin: ChannelOrigin,
     peer: VerifyingKey,
     target: SocketAddr,
     mode: TcpMode,
-    incoming: tokio::sync::mpsc::Sender<(ServiceTransport, ChannelStream)>,
+    slot: ReplacementSlot<(ServiceTransport, ChannelStream)>,
     connected: tokio::sync::watch::Receiver<bool>,
-    generation: u64,
     cancel: CancellationToken,
 }
 enum ChannelOpen {
@@ -116,6 +114,49 @@ pub(crate) struct ServeConfig {
     udp_enabled: bool,
 }
 
+/// Applied to the latest configuration inside the runtime's policy commit.
+pub(crate) enum ServeEdit<'a> {
+    Add {
+        protocol: Protocol,
+        target: SocketAddr,
+        label: Option<&'a str>,
+        allowed_peers: BTreeSet<VerifyingKey>,
+    },
+    RemoveTarget {
+        protocol: Protocol,
+        target: SocketAddr,
+    },
+    Remove(&'a str),
+    SetEnabled {
+        id: &'a str,
+        enabled: bool,
+    },
+    EnableTargets {
+        protocol: Protocol,
+        targets: Vec<SocketAddr>,
+        /// None preserves retained rules; Some replaces grants even if empty.
+        allowed_peers: Option<BTreeSet<VerifyingKey>>,
+    },
+    SetMaster {
+        protocol: Protocol,
+        enabled: bool,
+    },
+    Replace(ServeWhitelist),
+}
+
+fn new_serve_rule(protocol: Protocol, target: SocketAddr, label: Option<&str>) -> ServeRule {
+    let mut rule = ServeRule::new(
+        format!("{protocol:?}/{target}"),
+        label
+            .map(str::to_owned)
+            .unwrap_or_else(|| target.to_string()),
+        target,
+        protocol.into(),
+    );
+    rule.enabled = true;
+    rule
+}
+
 impl Default for ServeConfig {
     fn default() -> Self {
         Self {
@@ -129,7 +170,7 @@ impl Default for ServeConfig {
 }
 
 impl ServeConfig {
-    const FILE: &'static str = "serve.json";
+    pub(crate) const FILE: &'static str = "serve.json";
 
     pub(crate) fn load(directory: &Path) -> Result<Self, ClientError> {
         match std::fs::read(directory.join(Self::FILE)) {
@@ -139,11 +180,80 @@ impl ServeConfig {
         }
     }
 
-    fn save(&self, directory: &Path) -> Result<(), ClientError> {
-        crate::native_files::replace_private_contents(
-            &directory.join(Self::FILE),
-            &serde_json::to_vec(self)?,
-        )?;
+    fn apply_edit(&mut self, edit: ServeEdit<'_>) -> Result<(), ClientError> {
+        match edit {
+            ServeEdit::Add {
+                protocol,
+                target,
+                label,
+                allowed_peers,
+            } => {
+                let mut rule = new_serve_rule(protocol, target, label);
+                rule.allowed_peers = allowed_peers;
+                self.rules.add(rule)?;
+            }
+            ServeEdit::RemoveTarget { protocol, target } => {
+                let rule = self
+                    .rules
+                    .rules()
+                    .iter()
+                    .find(|rule| rule.protocol == protocol.into() && rule.target == target)
+                    .ok_or(ServeRuleError::UnknownRule)?;
+                let id = rule.id.clone();
+                self.rules.remove(&id).ok_or(ServeRuleError::UnknownRule)?;
+            }
+            ServeEdit::Remove(id) => {
+                self.rules.remove(id).ok_or(ServeRuleError::UnknownRule)?;
+            }
+            ServeEdit::SetEnabled { id, enabled } => self.rules.set_enabled(id, enabled)?,
+            ServeEdit::EnableTargets {
+                protocol,
+                targets,
+                allowed_peers,
+            } => self.enable_targets(protocol, targets, allowed_peers)?,
+            ServeEdit::SetMaster { protocol, enabled } => {
+                self.set_master_enabled(protocol, enabled)
+            }
+            ServeEdit::Replace(rules) => self.rules = rules,
+        }
+        Ok(())
+    }
+
+    fn enable_targets(
+        &mut self,
+        protocol: Protocol,
+        targets: Vec<SocketAddr>,
+        allowed_peers: Option<BTreeSet<VerifyingKey>>,
+    ) -> Result<(), ClientError> {
+        if targets.is_empty() || targets.len() > 32 {
+            return Err("invalid forwarding targets".into());
+        }
+        let mut targets: BTreeSet<_> = targets.into_iter().collect();
+        let mut rules = Vec::new();
+        let mut previous = BTreeMap::new();
+        for rule in self.rules.rules() {
+            if rule.protocol != protocol.into() {
+                rules.push(rule.clone());
+            } else if allowed_peers.is_some() {
+                // ForwardEnable rebuilds this protocol in target order.
+                previous.insert(rule.target, rule.clone());
+            } else if targets.remove(&rule.target) {
+                // Target-only edits retain order, grants and disabled flags.
+                rules.push(rule.clone());
+            }
+        }
+        for target in targets {
+            let mut rule = previous
+                .remove(&target)
+                .unwrap_or_else(|| new_serve_rule(protocol, target, None));
+            if let Some(peers) = &allowed_peers {
+                rule.enabled = true;
+                rule.allowed_peers.clone_from(peers);
+            }
+            rules.push(rule);
+        }
+        self.rules = ServeWhitelist::try_from(rules)?;
+        self.set_master_enabled(protocol, true);
         Ok(())
     }
 
@@ -206,7 +316,10 @@ impl State {
         target: SocketAddr,
     ) -> Result<&ServeRule, ClientError> {
         self.check_provider(peer, protocol)?;
-        Ok(self.serve.rules.authorize_target(peer, target, protocol.into())?)
+        Ok(self
+            .serve
+            .rules
+            .authorize_target(peer, target, protocol.into())?)
     }
 
     fn still_serves(
@@ -228,11 +341,15 @@ impl State {
                 Some((target, rule)) => {
                     self.still_serves(receiver.peer, receiver.protocol, *target, rule)
                 }
-                None => self.check_provider(receiver.peer, receiver.protocol).is_ok(),
+                None => self
+                    .check_provider(receiver.peer, receiver.protocol)
+                    .is_ok(),
             };
             if !permitted && !receiver.cancel.is_cancelled() {
                 receiver.cancel.cancel();
-                receiver.connection.abort(1, b"forward receiver authorization ended");
+                receiver
+                    .connection
+                    .abort(1, b"forward receiver authorization ended");
             }
         }
         let can_contact = |peer, protocol| {
@@ -394,6 +511,23 @@ impl NativeForwarding {
                 Default::default(),
             );
         }
+    }
+
+    /// Admission and retirement share the same fence as the config swap.
+    pub(crate) fn apply_serve_config(
+        &self,
+        prepare: impl FnOnce(&ServeConfig) -> Result<Option<ServeConfig>, ClientError>,
+    ) -> Result<bool, ClientError> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Err("forwarding host closed".into());
+        }
+        let Some(config) = prepare(&state.serve)? else {
+            return Ok(false);
+        };
+        state.serve = config;
+        state.retire_unauthorized();
+        Ok(true)
     }
 
     pub(crate) fn restore_serve_config(&self, config: ServeConfig) {
@@ -592,7 +726,9 @@ impl NativeForwarding {
             receiver.target = Some((target, rule.clone()));
             Some(rule)
         } else {
-            if !state.access.as_ref()
+            if !state
+                .access
+                .as_ref()
                 .is_some_and(|access| forwarding::peer_permitted(access, peer, protocol))
             {
                 return Err("forward unavailable or denied".into());
@@ -677,7 +813,7 @@ impl NativeForwarding {
         }
         Ok(())
     }
-    async fn join_retired(&self, protocol: Protocol) -> Result<(), ClientError> {
+    pub(crate) async fn join_retired(&self, protocol: Protocol) -> Result<(), ClientError> {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let done = self.joined.notified();
@@ -686,7 +822,9 @@ impl NativeForwarding {
                     state.receivers.values().any(|receiver| {
                         receiver.protocol == protocol && receiver.cancel.is_cancelled()
                     }) || state.flows.values().any(|flow| {
-                        flow.serve_rule.is_some() && flow.protocol == protocol && flow.cancel.is_cancelled()
+                        flow.serve_rule.is_some()
+                            && flow.protocol == protocol
+                            && flow.cancel.is_cancelled()
                     })
                 };
                 if !pending {
@@ -792,29 +930,29 @@ impl NativeForwarding {
         let _setup = self.setup.lock().await;
         {
             let mut state = self.state.lock().unwrap();
-            if receiver.cancel.is_cancelled() || state.provider_rule(peer, Protocol::Tcp, target).is_err() {
+            if receiver.cancel.is_cancelled()
+                || state.provider_rule(peer, Protocol::Tcp, target).is_err()
+            {
                 return Ok(ChannelOpen::Decline(ChannelReady::Rejected));
             }
             if let Some(retained) = state.channels.get_mut(&request.id) {
-                if retained.peer != peer
-                    || retained.target != target
-                    || retained.mode != open.mode
-                    || retained.origin != request.origin
+                if retained.peer != peer || retained.target != target || retained.mode != open.mode
                 {
                     return Err("business channel identity mismatch".into());
                 }
-                if retained.cancel.is_cancelled() {
-                    return Ok(ChannelOpen::Decline(ChannelReady::Ended));
-                }
-                if request.generation <= retained.generation {
-                    return Ok(ChannelOpen::Duplicate(retained.connected.clone()));
-                }
-                return Ok(match retained.incoming.clone().try_reserve_owned() {
-                    Ok(slot) => {
-                        retained.generation = request.generation;
-                        ChannelOpen::Replace(slot)
+                let stopped = retained
+                    .cancel
+                    .is_cancelled()
+                    .then_some(ChannelReady::Ended);
+                return Ok(match retained.slot.reserve(request, stopped) {
+                    Ok(slot) => ChannelOpen::Replace(slot),
+                    Err(ReplacementDenied::Duplicate) => {
+                        ChannelOpen::Duplicate(retained.connected.clone())
                     }
-                    Err(error) => ChannelOpen::Decline(unavailable_replacement(error)),
+                    Err(ReplacementDenied::Reply(ChannelReady::Rejected)) => {
+                        return Err("business channel identity mismatch".into());
+                    }
+                    Err(ReplacementDenied::Reply(ready)) => ChannelOpen::Decline(ready),
                 });
             }
         }
@@ -822,12 +960,11 @@ impl NativeForwarding {
             .member_connection()
             .ok_or("member channel required")?;
         let data_stream = transport.flow_id().1.ok_or("member stream required")?;
-        if request.resume
-            || request.origin
-                != MemberPair::origin(&member, MemberService::TcpChannel, data_stream)?
-        {
-            return Ok(ChannelOpen::Decline(ChannelReady::OpenOutcomeUnknown));
-        }
+        let origin = MemberPair::origin(&member, MemberService::TcpChannel, data_stream)?;
+        let (slot, replacements) = match ReplacementSlot::open(origin, request) {
+            Ok(channel) => channel,
+            Err(ready) => return Ok(ChannelOpen::Decline(ready)),
+        };
         let owner = self.claim(
             peer,
             Protocol::Tcp,
@@ -835,20 +972,17 @@ impl NativeForwarding {
             Some(receiver),
             receiver.cancel.child_token(),
         )?;
-        let (incoming, replacements) = tokio::sync::mpsc::channel(1);
         let (connected, outcome) = tokio::sync::watch::channel(false);
         let mut state = self.state.lock().unwrap();
         state.flows.get_mut(&owner.id).unwrap().channel = Some(request.id.clone());
         state.channels.insert(
             request.id.clone(),
             ChannelAttachment {
-                origin: request.origin.clone(),
                 peer,
                 target,
                 mode: open.mode,
-                incoming,
+                slot,
                 connected: outcome,
-                generation: request.generation,
                 cancel: owner.cancel.clone(),
             },
         );
@@ -1386,38 +1520,10 @@ impl NativeClient {
         protocol: Protocol,
         targets: Vec<SocketAddr>,
     ) -> Result<Value, ClientError> {
-        if targets.is_empty() || targets.len() > 32 {
-            return Err("invalid forwarding targets".into());
-        }
-        let targets: BTreeSet<_> = targets.into_iter().collect();
-        self.update_serve_config(move |config| {
-            // This entry point sets targets, not peer permissions. Preserve
-            // grants for retained targets; new rules have no authorized peers.
-            let mut rules = config
-                .rules
-                .rules()
-                .iter()
-                .filter(|rule| rule.protocol != protocol.into() || targets.contains(&rule.target))
-                .cloned()
-                .collect::<Vec<_>>();
-            for target in targets {
-                if !rules
-                    .iter()
-                    .any(|rule| rule.protocol == protocol.into() && rule.target == target)
-                {
-                    let mut rule = ServeRule::new(
-                        format!("{protocol:?}/{target}"),
-                        target.to_string(),
-                        target,
-                        protocol.into(),
-                    );
-                    rule.enabled = true;
-                    rules.push(rule);
-                }
-            }
-            config.rules = ServeWhitelist::try_from(rules)?;
-            config.set_master_enabled(protocol, true);
-            Ok(())
+        self.update_serve_config(ServeEdit::EnableTargets {
+            protocol,
+            targets,
+            allowed_peers: None,
         })
         .await
     }
@@ -1438,11 +1544,8 @@ impl NativeClient {
         &self,
         whitelist: ServeWhitelist,
     ) -> Result<Value, ClientError> {
-        self.update_serve_config(|config| {
-            config.rules = whitelist;
-            Ok(())
-        })
-        .await
+        self.update_serve_config(ServeEdit::Replace(whitelist))
+            .await
     }
 
     pub(crate) async fn set_forwarding_master(
@@ -1450,66 +1553,22 @@ impl NativeClient {
         protocol: Protocol,
         enabled: bool,
     ) -> Result<Value, ClientError> {
-        self.update_serve_config(|config| {
-            config.set_master_enabled(protocol, enabled);
-            Ok(())
-        })
-        .await
+        self.update_serve_config(ServeEdit::SetMaster { protocol, enabled })
+            .await
     }
 
-    async fn update_serve_config(
+    pub(crate) async fn update_serve_config(
         &self,
-        update: impl FnOnce(&mut ServeConfig) -> Result<(), ClientError> + Send,
+        edit: ServeEdit<'_>,
     ) -> Result<Value, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
         let forwarding = &client_runtime.forwarding;
         let _setup = forwarding.setup.lock().await;
-        let _writer =
-            crate::native_services::NativeServices::lock_policy_writer(&client_runtime.services)
-                .await;
-        let node = client_runtime.node.lock().await;
-        let mut services = client_runtime.services.lock().await;
-        let access = services.access_shared(&node)?;
-        if !access.member(access.local) {
-            return Err("forward provider requires membership".into());
-        }
-        let changed = {
-            let mut state = forwarding.state.lock().unwrap();
-            if state.closed {
-                return Err("forwarding host closed".into());
-            }
-            let mut config = state.serve.clone();
-            update(&mut config)?;
-            if state.serve != config {
-                config.save(&node.directory)?;
-                state.serve = config;
-                state.retire_unauthorized();
-                true
-            } else {
-                false
-            }
-        };
-        // Once the rename succeeds, runtime follows it even if the
-        // subsequent directory flush reports an error.
-        let directory_sync = if changed {
-            crate::native_files::sync_directory(&node.directory)
-        } else {
-            Ok(())
-        };
-        // The signed declaration is a projection. Commit local authorization
-        // (including revocations) before publishing it to peers.
-        let declared = services
-            .declare_forwarding(&node, &client_runtime.files)
-            .await;
-        drop(services);
-        drop(node);
-        drop(_writer);
-        for protocol in [Protocol::Tcp, Protocol::Udp] {
-            forwarding.join_retired(protocol).await?;
-        }
-        directory_sync?;
-        declared?;
+        client_runtime
+            .policy
+            .commit_forwarding(forwarding, move |config| config.apply_edit(edit))
+            .await?;
         Ok(forwarding.status())
     }
 
@@ -1726,31 +1785,50 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[tokio::test]
-    async fn serve_revocation_closes_all_matching_target_and_member_streams() -> Result<(), ClientError> {
+    async fn serve_revocation_closes_all_matching_target_and_member_streams()
+    -> Result<(), ClientError> {
         let work = tempfile::tempdir()?;
-        let config = ResourceConfig::with_defaults(ResourceTable { revision: 1, resources: vec![] });
+        let config = ResourceConfig::with_defaults(ResourceTable {
+            revision: 1,
+            resources: vec![],
+        });
         let provider = NativeClient::create_with_resources(
-            work.path().join("provider"), Ipv4Addr::LOCALHOST, config.clone(),
-        ).await?;
+            work.path().join("provider"),
+            Ipv4Addr::LOCALHOST,
+            config.clone(),
+        )
+        .await?;
         provider
             .export_recovery_card_to(work.path().join("card"), Some("test-passphrase"))
             .await?;
         provider.acknowledge_recovery_saved().await?;
         let invitation = provider.issue_precode(now() + 300, Some(1)).await?;
         let consumer = NativeClient::join_with_resources(
-            work.path().join("consumer"), &invitation, Ipv4Addr::LOCALHOST, config,
-        ).await?;
-        assert_eq!(consumer.request_admission(&invitation).await?, AdmissionStage::Complete);
+            work.path().join("consumer"),
+            &invitation,
+            Ipv4Addr::LOCALHOST,
+            config,
+        )
+        .await?;
+        assert_eq!(
+            consumer.request_admission(&invitation).await?,
+            AdmissionStage::Complete
+        );
         provider.sync_services(consumer.address()).await?;
 
         let peer = VerifyingKey::from_bytes(consumer.address().id.as_bytes())?;
         let provider_id = VerifyingKey::from_bytes(provider.address().id.as_bytes())?;
-        let revision = provider.set_service_rule(
-            provider_id,
-            Service::TcpForward,
-            None,
-            ServiceRule { allowed: BTreeSet::from([peer]), ..Default::default() },
-        ).await?;
+        let revision = provider
+            .set_service_rule(
+                provider_id,
+                Service::TcpForward,
+                None,
+                ServiceRule {
+                    allowed: BTreeSet::from([peer]),
+                    ..Default::default()
+                },
+            )
+            .await?;
         let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let unaffected = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let target_addr = target.local_addr()?;
@@ -1758,14 +1836,42 @@ mod tests {
         // The signed ACL alone authorizes neither an absent target nor a
         // configured target that has no grant for this peer.
         assert!(provider.serve_whitelist().rules().is_empty());
-        provider.enable_forwarding(Protocol::Tcp, vec![unaffected_addr]).await?;
+        // Deny the final rename, not the edit: the candidate must not leak
+        // into the live whitelist or into a later successful commit.
+        let config_path = provider
+            .runtime()
+            .node
+            .lock()
+            .await
+            .directory
+            .join(ServeConfig::FILE);
+        std::fs::create_dir(&config_path)?;
+        let error = provider
+            .enable_forwarding(Protocol::Tcp, vec![target_addr])
+            .await
+            .unwrap_err();
+        assert!(error.is::<io::Error>());
+        assert!(provider.serve_whitelist().rules().is_empty());
+        std::fs::remove_dir(&config_path)?;
+        provider
+            .enable_forwarding(Protocol::Tcp, vec![unaffected_addr])
+            .await?;
+        assert_eq!(provider.serve_whitelist().rules().len(), 1);
         for unavailable in [&target, &unaffected] {
             assert_forward_denied(&consumer, &provider, unavailable).await?;
         }
 
-        provider.enable_forwarding(Protocol::Tcp, vec![target_addr, unaffected_addr]).await?;
+        provider
+            .enable_forwarding(Protocol::Tcp, vec![target_addr, unaffected_addr])
+            .await?;
         let mut allowed = provider.serve_whitelist();
-        let target_id = allowed.rules().iter().find(|rule| rule.target == target_addr).unwrap().id.clone();
+        let target_id = allowed
+            .rules()
+            .iter()
+            .find(|rule| rule.target == target_addr)
+            .unwrap()
+            .id
+            .clone();
         for rule in provider.serve_whitelist().rules() {
             allowed.allow_peer(&rule.id, peer)?;
         }
@@ -1773,26 +1879,54 @@ mod tests {
 
         let mut listens = Vec::new();
         for addr in [target_addr, unaffected_addr] {
-            let result = consumer.start_forwarding(
-                provider.address(), Protocol::Tcp, addr, (Ipv4Addr::LOCALHOST, 0).into(),
-            ).await?;
+            let result = consumer
+                .start_forwarding(
+                    provider.address(),
+                    Protocol::Tcp,
+                    addr,
+                    (Ipv4Addr::LOCALHOST, 0).into(),
+                )
+                .await?;
             listens.push(result["listen"].as_str().unwrap().parse::<SocketAddr>()?);
         }
-        let (mut other_app, mut other_socket) = established_forward(listens[1], &unaffected).await?;
+        let (mut other_app, mut other_socket) =
+            established_forward(listens[1], &unaffected).await?;
 
-        let mut deleted = allowed.clone();
-        deleted.remove(&target_id).unwrap();
+        // A failed removal must not retire an authorized, already open stream.
+        let backup = config_path.with_extension("bak");
+        std::fs::rename(&config_path, &backup)?;
+        std::fs::create_dir(&config_path)?;
+        let error = provider
+            .update_serve_config(ServeEdit::RemoveTarget {
+                protocol: Protocol::Tcp,
+                target: unaffected_addr,
+            })
+            .await
+            .unwrap_err();
+        assert!(error.is::<io::Error>());
+        assert_eq!(provider.serve_whitelist(), allowed);
+        assert_forward_payload(&mut other_app, &mut other_socket).await?;
+        std::fs::remove_dir(&config_path)?;
+        std::fs::rename(backup, &config_path)?;
+
         let mut disabled = allowed.clone();
         disabled.set_enabled(&target_id, false)?;
         let mut peer_revoked = allowed.clone();
         assert!(peer_revoked.revoke_peer(&target_id, peer)?);
 
-        for revoked in [deleted, disabled.clone(), peer_revoked] {
+        for edit in [
+            ServeEdit::Remove(&target_id),
+            ServeEdit::SetEnabled {
+                id: &target_id,
+                enabled: false,
+            },
+            ServeEdit::Replace(peer_revoked),
+        ] {
             provider.set_serve_whitelist(allowed.clone()).await?;
             let (mut app_a, mut socket_a) = established_forward(listens[0], &target).await?;
             let (mut app_b, mut socket_b) = established_forward(listens[0], &target).await?;
             assert_eq!(provider.forwarding_status()["active_flows"], 3);
-            provider.set_serve_whitelist(revoked).await?;
+            provider.update_serve_config(edit).await?;
             assert_eq!(provider.forwarding_status()["active_flows"], 1);
             for stream in [&mut app_a, &mut app_b, &mut socket_a, &mut socket_b] {
                 assert_forward_closed(stream).await?;
@@ -1810,20 +1944,80 @@ mod tests {
         provider.set_forwarding_master(Protocol::Tcp, true).await?;
         assert_eq!(provider.serve_whitelist(), disabled);
         assert_forward_denied(&consumer, &provider, &target).await?;
-        let (mut other_app, mut other_socket) = established_forward(listens[1], &unaffected).await?;
+        let (mut other_app, mut other_socket) =
+            established_forward(listens[1], &unaffected).await?;
 
         // Revoke the signed ACL while the surviving target still grants this peer.
-        provider.set_service_rule(
-            provider_id, Service::TcpForward, Some(revision), ServiceRule::default(),
-        ).await?;
+        provider
+            .set_service_rule(
+                provider_id,
+                Service::TcpForward,
+                Some(revision),
+                ServiceRule::default(),
+            )
+            .await?;
         assert_forward_closed(&mut other_socket).await?;
         assert_forward_closed(&mut other_app).await?;
         provider
             .serve_whitelist()
             .authorize_target(peer, unaffected_addr, Protocol::Tcp.into())?;
         assert_forward_denied(&consumer, &provider, &unaffected).await?;
+        assert_udp_removal_interrupts_exchange(&provider, &consumer, provider_id, peer).await?;
         consumer.close().await?;
         provider.close().await?;
+        Ok(())
+    }
+
+    async fn assert_udp_removal_interrupts_exchange(
+        provider: &NativeClient,
+        consumer: &NativeClient,
+        provider_id: VerifyingKey,
+        peer: VerifyingKey,
+    ) -> Result<(), ClientError> {
+        provider
+            .set_service_rule(
+                provider_id,
+                Service::UdpForward,
+                None,
+                ServiceRule {
+                    allowed: BTreeSet::from([peer]),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let target = socket.local_addr()?;
+        provider
+            .update_serve_config(ServeEdit::Add {
+                protocol: Protocol::Udp,
+                target,
+                label: None,
+                allowed_peers: BTreeSet::from([peer]),
+            })
+            .await?;
+        let exchange =
+            consumer.forward_exchange(provider.address(), Protocol::Udp, target, b"live", 1);
+        tokio::pin!(exchange);
+        let mut bytes = [0; 8];
+        let (count, _) = tokio::select! {
+            result = &mut exchange => panic!("UDP exchange ended before removal: {result:?}"),
+            received = tokio::time::timeout(Duration::from_secs(10), socket.recv_from(&mut bytes)) => received??,
+        };
+        assert_eq!(&bytes[..count], b"live");
+        assert_eq!(provider.forwarding_status()["active_flows"], 1);
+        let status = provider
+            .update_serve_config(ServeEdit::RemoveTarget {
+                protocol: Protocol::Udp,
+                target,
+            })
+            .await?;
+        assert_eq!(status["active_flows"], 0);
+        assert_eq!(status["provider_workers"], 0);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), exchange)
+                .await?
+                .is_err()
+        );
         Ok(())
     }
 
@@ -1833,14 +2027,24 @@ mod tests {
         target: &TcpListener,
     ) -> Result<(), ClientError> {
         let error = consumer
-            .forward_exchange(provider.address(), Protocol::Tcp, target.local_addr()?, b"denied", 1)
+            .forward_exchange(
+                provider.address(),
+                Protocol::Tcp,
+                target.local_addr()?,
+                b"denied",
+                1,
+            )
             .await
             .unwrap_err();
         assert_eq!(
             error.downcast_ref::<io::Error>().map(io::Error::kind),
             Some(io::ErrorKind::PermissionDenied)
         );
-        assert!(tokio::time::timeout(Duration::from_millis(100), target.accept()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), target.accept())
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
@@ -1849,12 +2053,16 @@ mod tests {
         target: &TcpListener,
     ) -> Result<(TcpStream, TcpStream), ClientError> {
         let mut app = TcpStream::connect(listen).await?;
-        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), target.accept()).await??;
+        let (mut socket, _) =
+            tokio::time::timeout(Duration::from_secs(10), target.accept()).await??;
         assert_forward_payload(&mut app, &mut socket).await?;
         Ok((app, socket))
     }
 
-    async fn assert_forward_payload(app: &mut TcpStream, socket: &mut TcpStream) -> Result<(), ClientError> {
+    async fn assert_forward_payload(
+        app: &mut TcpStream,
+        socket: &mut TcpStream,
+    ) -> Result<(), ClientError> {
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut byte = [0];
             app.write_all(b"a").await?;
@@ -1864,7 +2072,8 @@ mod tests {
             app.read_exact(&mut byte).await?;
             assert_eq!(&byte, b"b");
             Ok::<_, io::Error>(())
-        }).await??;
+        })
+        .await??;
         Ok(())
     }
 
@@ -1873,7 +2082,10 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await?;
         assert!(match result {
             Ok(0) => true,
-            Err(error) => matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted),
+            Err(error) => matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            ),
             Ok(_) => false,
         });
         Ok(())

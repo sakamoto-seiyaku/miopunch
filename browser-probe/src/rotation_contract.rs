@@ -2,12 +2,11 @@
 use miocube_core::{
     admission_proof::{AdmissionScope, AdmissionSecret},
     admission_rotation_wire::{
-        COMMIT_DOMAIN, Completion, Proposal, SavedRotation, Signed, WireError, verify_completion,
-        verify_proposal,
+        Proposal, SavedRotation, Signed, WireError, verify_completion, verify_proposal,
     },
-    management_auth::{GenesisConfirmation, NetworkAnchor},
+    management_auth::NetworkAnchor,
 };
-use p2panda_core::{Hash, SigningKey, VerifyingKey};
+use p2panda_core::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -16,21 +15,6 @@ pub(crate) fn next_generation(active: u64, latest: Option<u64>) -> Option<u64> {
         .max(latest.unwrap_or(active))
         .checked_add(1)
         .filter(|generation| *generation <= i64::MAX as u64)
-}
-
-pub(crate) fn covers_retained(proposal: &Proposal, retained: &[[u8; 32]]) -> bool {
-    retained
-        .iter()
-        .all(|member| proposal.retained.binary_search(member).is_ok())
-}
-
-pub(crate) fn can_resume(
-    proposal: &Proposal,
-    local: &[u8; 32],
-    retained: &[[u8; 32]],
-    staged: bool,
-) -> bool {
-    proposal.initiator == *local && staged && covers_retained(proposal, retained)
 }
 
 pub(crate) fn can_replace_pending(previous: &Proposal, next: &Proposal) -> bool {
@@ -81,6 +65,36 @@ impl RotationState {
             verify_proposal(anchor, &self.proposal)?,
             self.completion.clone(),
         )
+    }
+
+    /// A newer pending proposal may already occupy the current slot while
+    /// the device still proves the completed predecessor's generation.
+    pub(crate) fn active_decision(
+        &self,
+        anchor: NetworkAnchor,
+        active: u64,
+    ) -> Result<Option<SavedRotation>, WireError> {
+        let pair = self
+            .completion
+            .as_ref()
+            .map(|done| (&self.proposal, done))
+            .or_else(|| {
+                self.predecessor
+                    .as_ref()
+                    .map(|(proposal, done)| (proposal, done))
+            });
+        let Some((signed, done)) = pair else {
+            return Ok(None);
+        };
+        let proposal = verify_proposal(anchor, signed)?;
+        if proposal.generation != active {
+            return Ok(None);
+        }
+        Ok(Some(SavedRotation::new(
+            signed.clone(),
+            proposal,
+            Some(done.clone()),
+        )?))
     }
 
     pub(crate) fn replace(
@@ -236,8 +250,14 @@ impl RotationState {
         decision: Signed,
         required_generation: Option<u64>,
     ) -> Result<Option<(u64, [u8; 32])>, WireError> {
-        let (rotation, activated) =
-            self.check_completion(anchor, active, member, signed, &decision, required_generation)?;
+        let (rotation, activated) = self.check_completion(
+            anchor,
+            active,
+            member,
+            signed,
+            &decision,
+            required_generation,
+        )?;
         if self.proposal != rotation.signed {
             // The takeover signed against the old generation cannot be
             // carried forward. The next root confirmation must sign anew
@@ -255,77 +275,13 @@ impl RotationState {
     }
 }
 
-/// A storage retry may persist the same signed decision, but it never signs
-/// another decision after spending this root confirmation.
-pub(crate) struct CommitConsent {
-    proposal: [u8; 32],
-    state: ConsentState,
-}
-
-enum ConsentState {
-    Confirmed(GenesisConfirmation),
-    Signed {
-        retained: Vec<[u8; 32]>,
-        decision: Signed,
-    },
-    Spent,
-}
-
-impl CommitConsent {
-    pub(crate) fn new(anchor: NetworkAnchor, proposal: [u8; 32], root: SigningKey) -> Option<Self> {
-        Some(Self {
-            proposal,
-            state: ConsentState::Confirmed(GenesisConfirmation::new(
-                anchor,
-                Hash::from_bytes(proposal),
-                root,
-            )?),
-        })
-    }
-
-    pub(crate) fn matches(&self, rotation: &SavedRotation) -> bool {
-        self.proposal == rotation.proposal_hash && rotation.completion.is_none()
-    }
-
-    pub(crate) fn decision(
-        &mut self,
-        anchor: NetworkAnchor,
-        retained: Vec<[u8; 32]>,
-        acknowledgements: Vec<Signed>,
-    ) -> Result<Option<Signed>, WireError> {
-        if let ConsentState::Signed {
-            retained: signed_for,
-            decision,
-        } = &self.state
-        {
-            return Ok((signed_for == &retained).then(|| decision.clone()));
-        }
-        let ConsentState::Confirmed(confirmation) =
-            std::mem::replace(&mut self.state, ConsentState::Spent)
-        else {
-            return Err(WireError::Rejected);
-        };
-        let root = confirmation
-            .consume(anchor, Hash::from_bytes(self.proposal))
-            .ok_or(WireError::Rejected)?;
-        let completion = Completion {
-            proposal: self.proposal,
-            retained,
-            acknowledgements,
-        };
-        let decision = Signed::sign(COMMIT_DOMAIN, &completion, &root)?;
-        self.state = ConsentState::Signed {
-            retained: completion.retained,
-            decision: decision.clone(),
-        };
-        Ok(Some(decision))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use miocube_core::admission_rotation_wire::{PROPOSAL_DOMAIN, verify_ack};
+    use miocube_core::admission_rotation_wire::{
+        COMMIT_DOMAIN, Completion, PROPOSAL_DOMAIN, verify_ack,
+    };
+    use p2panda_core::{Hash, SigningKey};
 
     fn proposal() -> Proposal {
         Proposal {
@@ -343,11 +299,11 @@ mod tests {
     #[test]
     fn retained_expansion_and_takeover_require_a_new_round_without_removing_members() {
         let first = proposal();
-        assert!(can_resume(&first, &[4; 32], &first.retained, true));
-        assert!(!can_resume(&first, &[4; 32], &first.retained, false));
-        assert!(!can_resume(&first, &[5; 32], &first.retained, true));
+        assert!(first.can_resume(&[4; 32], &first.retained, true));
+        assert!(!first.can_resume(&[4; 32], &first.retained, false));
+        assert!(!first.can_resume(&[5; 32], &first.retained, true));
         let retained = vec![[4; 32], [5; 32], [7; 32]];
-        assert!(!can_resume(&first, &[4; 32], &retained, true));
+        assert!(!first.can_resume(&[4; 32], &retained, true));
         let replacement = Proposal {
             id: [2; 16],
             generation: next_generation(first.previous_generation, Some(first.generation)).unwrap(),
@@ -434,6 +390,58 @@ mod tests {
             &root,
         )
         .unwrap();
+        // A browser with staged material but no decision returns a miss.
+        // On a hit the requester activates the original bytes instead of signing.
+        use miocube_core::admission_rotation_wire::{
+            CompletionQuery, ProbeOutcome, TakeoverSearch,
+        };
+        let bindings = [original.proposal_hash];
+        let query = CompletionQuery::new(&bindings).unwrap();
+        let reply = |state: &RotationState, active| {
+            query
+                .answer(
+                    state.active_decision(anchor, active).unwrap(),
+                    anchor.root,
+                    b.verifying_key(),
+                )
+                .unwrap()
+        };
+        assert!(reply(&state, g).is_none());
+        let peers = [a.verifying_key(), b.verifying_key()];
+        let mut lookup = TakeoverSearch::new(&original, b.verifying_key(), &peers);
+        assert!(
+            lookup
+                .check_replacement(&original, b.verifying_key(), &peers)
+                .is_err()
+        );
+        let mut witness = state.clone();
+        witness
+            .complete(
+                anchor,
+                g,
+                a.verifying_key().as_bytes(),
+                &signed_first,
+                decision.clone(),
+                None,
+            )
+            .unwrap();
+        let hit = reply(&witness, g + 1).unwrap();
+        let mut requester = state.clone();
+        let adopted = requester
+            .complete(anchor, g, &b_id, &hit.signed, hit.completion.unwrap(), None)
+            .unwrap();
+        assert_eq!(adopted, Some((g + 1, first_secret)));
+        assert!(lookup.record(a.verifying_key(), ProbeOutcome::Adopted));
+        assert!(
+            lookup
+                .check_replacement(&original, b.verifying_key(), &peers)
+                .is_err()
+        );
+        let mut lookup = TakeoverSearch::new(&original, b.verifying_key(), &peers);
+        lookup.record(a.verifying_key(), ProbeOutcome::Miss);
+        lookup
+            .check_replacement(&original, b.verifying_key(), &peers)
+            .unwrap();
         let takeover_secret = [7; 32];
         let takeover = Proposal {
             id: [2; 16],
@@ -477,34 +485,12 @@ mod tests {
         };
         assert_eq!(rebased.generation, g + 3);
         state.replace(committed, sign(&rebased), &rebased).unwrap();
-        assert!(state.predecessor.is_some_and(|(proposal, _)| proposal == signed_first));
-    }
-
-    #[test]
-    fn one_confirmation_retries_only_the_same_signed_decision() {
-        let root = SigningKey::from_bytes(&[9; 32]);
-        let anchor = NetworkAnchor {
-            root: root.verifying_key(),
-            genesis: Hash::from_bytes([3; 32]),
-        };
-        let proposal = proposal();
-        let signed = Signed::sign(PROPOSAL_DOMAIN, &proposal, &root).unwrap();
-        let rotation = SavedRotation::new(signed, proposal.clone(), None).unwrap();
-        let mut consent = CommitConsent::new(anchor, rotation.proposal_hash, root).unwrap();
-        assert!(consent.matches(&rotation));
-        let decision = consent
-            .decision(anchor, proposal.retained.clone(), vec![])
-            .unwrap()
-            .unwrap();
-        let mut other = proposal.retained.clone();
-        other.pop();
-        assert!(consent.decision(anchor, other, vec![]).unwrap().is_none());
+        assert!(reply(&state, active).unwrap().signed == signed_first);
         assert!(
-            consent.decision(anchor, proposal.retained, vec![]).unwrap() == Some(decision.clone()),
+            state
+                .predecessor
+                .is_some_and(|(proposal, _)| proposal == signed_first)
         );
-        let completed =
-            SavedRotation::new(rotation.signed, rotation.proposal, Some(decision)).unwrap();
-        assert!(!consent.matches(&completed));
     }
 
     #[test]

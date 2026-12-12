@@ -1248,10 +1248,11 @@ fn service_main_inner() {
         );
 
         let runtime_fn = bootstrap.runtime_fn;
-        let mut config = bootstrap.config;
+        let config = bootstrap.config;
         let runtime_reporter = reporter.clone();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            config.load_operator_sid()?;
+            LocalApiServer::prepare_machine_file_staging(&config.data_dir)
+                .map_err(|error| format!("cannot prepare CLI file staging: {error}"))?;
             (runtime_fn)(config, event_rx, runtime_reporter)
         })) {
             Ok(res) => res,
@@ -2694,7 +2695,7 @@ async fn run_cli_pipe_accept_loop(
         LocalApiServer::new_unconfigured(
             config.data_dir.clone(),
             LocalApiHostMode::WindowsService,
-            config.operator_sid.clone(),
+            None,
             leases,
         )
         .with_host_hooks(host),
@@ -2725,13 +2726,11 @@ async fn run_cli_pipe_accept_loop(
         let cancel = shutdown.child_token();
         connections.spawn(async move {
             let authenticate = |pipe: &NamedPipeServer| {
-                let operator = match LocalApiServer::load_operator(&config.data_dir) {
-                    Ok(Some(current)) => current,
-                    Ok(None) => config.operator_sid.clone(),
-                    Err(_) => None,
-                };
-                let tier = validate_cli_pipe_client(pipe, operator.as_deref())
-                    .map(LocalApiAccessTier::from)?;
+                let effective =
+                    super::config::resolve_effective_operator_sid(&config.data_dir).ok();
+                let operator = effective.as_ref().and_then(|op| op.sid());
+                let tier =
+                    validate_cli_pipe_client(pipe, operator).map(LocalApiAccessTier::from)?;
                 let mut pid = 0;
                 // SAFETY: this is a connected pipe and the PID output is writable.
                 unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }
@@ -2740,7 +2739,9 @@ async fn run_cli_pipe_accept_loop(
                     tier,
                     caller_id: if tier == LocalApiAccessTier::Operator {
                         // The classifier only grants Operator after matching this SID.
-                        operator.unwrap_or_else(|| format!("pid:{pid}"))
+                        operator
+                            .expect("Operator was matched against this SID")
+                            .to_owned()
                     } else {
                         format!("pid:{pid}")
                     },

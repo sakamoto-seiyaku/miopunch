@@ -12,7 +12,7 @@ use miocube_types::{
     files::{FileError, FileReceipt},
     host_ipc::{LocalApiAdminResult, LocalApiResponse, LocalApiStreamSpec, RecoveryPassphrase},
 };
-use miopunch_native_probe::windows_service::MAX_FRAME_BYTES;
+use miopunch_native_probe::local_frame::MAX_FRAME_BYTES;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
 

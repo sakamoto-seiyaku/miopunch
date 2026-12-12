@@ -8,13 +8,17 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+#[cfg(windows)]
+use crate::native_files::account_private::{self, Lifetime};
+
 const SPOOL_PREFIX: &str = ".miocube-spool-";
 const SPOOL_SUFFIX: &str = ".tmp";
 
 // Sequential clipboard reads don't use this budget. Only disk-backed staging does.
-const MAX_SPOOL_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_SPOOL_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ACTIVE_SPOOL_BYTES: u64 = 1024 * 1024 * 1024;
-static SPOOL_BUDGET: SpoolBudget = SpoolBudget::new(MAX_SPOOL_BYTES, MAX_ACTIVE_SPOOL_BYTES);
+pub(crate) static SPOOL_BUDGET: SpoolBudget =
+    SpoolBudget::new(MAX_SPOOL_BYTES, MAX_ACTIVE_SPOOL_BYTES);
 
 pub(crate) struct SpoolBudget {
     per_spool: u64,
@@ -31,19 +35,79 @@ impl SpoolBudget {
         }
     }
 
-    fn reserve(&self, len: u64) -> io::Result<()> {
-        // Only the byte count is shared: it does not publish any file contents.
-        self.active
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
-                active.checked_add(len).filter(|&end| end <= self.total)
-            })
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::FileTooLarge,
-                    "process-wide temporary spool byte budget exceeded",
-                )
-            })?;
+    pub(crate) fn reserve_file(&'static self, len: u64) -> Result<SpoolReservation, SpoolLimit> {
+        let mut reservation = SpoolReservation {
+            budget: self,
+            len: 0,
+        };
+        reservation.grow_to(len)?;
+        Ok(reservation)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SpoolLimit {
+    #[error("per-spool byte limit exceeded")]
+    PerFile,
+    #[error("process-wide temporary spool byte budget exceeded")]
+    Process,
+}
+
+impl From<SpoolLimit> for io::Error {
+    fn from(limit: SpoolLimit) -> Self {
+        Self::new(io::ErrorKind::FileTooLarge, limit)
+    }
+}
+
+/// A charge for one backing file. Moving it never touches the shared counter.
+pub(crate) struct SpoolReservation {
+    budget: &'static SpoolBudget,
+    len: u64,
+}
+
+impl Default for SpoolReservation {
+    fn default() -> Self {
+        Self {
+            budget: &SPOOL_BUDGET,
+            len: 0,
+        }
+    }
+}
+
+impl SpoolReservation {
+    fn grow_to(&mut self, len: u64) -> Result<(), SpoolLimit> {
+        if len > self.budget.per_spool {
+            return Err(SpoolLimit::PerFile);
+        }
+        if len > self.len {
+            let extra = len - self.len;
+            // Only the byte count is shared: it does not publish any file contents.
+            self.budget
+                .active
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                    active
+                        .checked_add(extra)
+                        .filter(|&end| end <= self.budget.total)
+                })
+                .map_err(|_| SpoolLimit::Process)?;
+            self.len = len;
+        }
         Ok(())
+    }
+
+    fn release_to(&mut self, len: u64) {
+        if self.len > len {
+            self.budget
+                .active
+                .fetch_sub(self.len - len, Ordering::Relaxed);
+            self.len = len;
+        }
+    }
+}
+
+impl Drop for SpoolReservation {
+    fn drop(&mut self) {
+        self.release_to(0);
     }
 }
 
@@ -52,14 +116,18 @@ impl SpoolBudget {
 pub struct SpoolFile {
     file: Option<File>,
     path: Option<PathBuf>,
+    #[cfg(windows)]
+    lifetime: Lifetime,
     written_len: u64,
-    reserved_len: u64,
-    budget: &'static SpoolBudget,
+    reservation: SpoolReservation,
 }
 
 impl SpoolFile {
     /// Atomically creates a new, empty spool in an existing directory.
     pub fn create_in(root: &Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        return Self::create_windows_in(root, Lifetime::Named);
+        #[cfg(not(windows))]
         Self::create_with(root, create_private_file)
     }
 
@@ -92,9 +160,14 @@ impl SpoolFile {
     /// Use for staging that will never be published with `commit`.
     #[cfg(windows)]
     pub fn create_delete_on_close_temp() -> io::Result<Self> {
-        Self::create_with(&std::env::temp_dir(), |path| {
-            windows_create_private_file(path, true)
-        })
+        Self::create_windows_in(&std::env::temp_dir(), Lifetime::DeleteOnClose)
+    }
+
+    #[cfg(windows)]
+    fn create_windows_in(root: &Path, lifetime: Lifetime) -> io::Result<Self> {
+        let mut spool = Self::create_with(root, |path| account_private::create(path, lifetime))?;
+        spool.lifetime = lifetime;
+        Ok(spool)
     }
 
     /// Adopts an empty caller-created backing file, starting writes at offset zero.
@@ -104,17 +177,25 @@ impl SpoolFile {
         Self {
             file: Some(file),
             path,
+            #[cfg(windows)]
+            lifetime: Lifetime::Named,
             written_len: 0,
-            reserved_len: 0,
-            budget: &SPOOL_BUDGET,
+            reservation: SpoolReservation::default(),
         }
+    }
+
+    pub(crate) fn create_in_with_budget(
+        root: &Path,
+        budget: &'static SpoolBudget,
+    ) -> io::Result<Self> {
+        let mut spool = Self::create_in(root)?;
+        spool.reservation.budget = budget;
+        Ok(spool)
     }
 
     #[cfg(test)]
     pub(crate) fn create_for_test(root: &Path, budget: &'static SpoolBudget) -> io::Result<Self> {
-        let mut spool = Self::create_in(root)?;
-        spool.budget = budget;
-        Ok(spool)
+        Self::create_in_with_budget(root, budget)
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -138,24 +219,24 @@ impl SpoolFile {
         let offset = self.written_len;
         let end = offset
             .checked_add(bytes.len() as u64)
-            .filter(|&end| end <= self.budget.per_spool)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::FileTooLarge, "per-spool byte limit exceeded")
-            })?;
-        self.file_mut().seek(SeekFrom::Start(offset))?;
-        if end > self.reserved_len {
-            self.budget.reserve(end - self.reserved_len)?;
-            // Own the reservation before writing, so even unwinding cannot leak it.
-            self.reserved_len = end;
+            .ok_or(SpoolLimit::PerFile)?;
+        // A previous failed write may still have a charged partial tail.
+        let previous_len = self.reservation.len;
+        self.reservation.grow_to(end)?;
+        if let Err(error) = self.file_mut().seek(SeekFrom::Start(offset)) {
+            self.reservation.release_to(previous_len);
+            return Err(error);
         }
         if let Err(error) = self.file_mut().write_all(bytes) {
             // write_all may have written a partial tail. Keep it charged until
             // truncation succeeds or the backing file is dropped.
             let file = self.file_mut();
-            if file.metadata().is_ok_and(|metadata| metadata.len() <= offset)
+            if file
+                .metadata()
+                .is_ok_and(|metadata| metadata.len() <= offset)
                 || file.set_len(offset).is_ok()
             {
-                self.release_to(offset);
+                self.reservation.release_to(offset);
             }
             return Err(error);
         }
@@ -189,7 +270,22 @@ impl SpoolFile {
     /// Syncs the populated bytes and publishes them with one atomic rename.
     /// Stage in the destination directory: this never falls back to copying
     /// across filesystems. A failure before rename leaves the destination alone.
-    pub fn commit(mut self, destination: &Path) -> io::Result<()> {
+    pub fn commit(self, destination: &Path) -> io::Result<()> {
+        self.commit_with_reservation(destination).map(drop)
+    }
+
+    /// Renames a file that remains temporary and transfers its existing charge.
+    pub(crate) fn commit_with_reservation(
+        mut self,
+        destination: &Path,
+    ) -> io::Result<SpoolReservation> {
+        #[cfg(windows)]
+        if let Lifetime::DeleteOnClose = self.lifetime {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot commit a delete-on-close spool",
+            ));
+        }
         let path = self.path.as_deref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -202,18 +298,12 @@ impl SpoolFile {
         drop(file);
         fs::rename(path, destination)?;
         self.path = None;
-        Ok(())
+        self.reservation.release_to(self.written_len);
+        Ok(std::mem::take(&mut self.reservation))
     }
 
     fn file_mut(&mut self) -> &mut File {
         self.file.as_mut().expect("spool is open")
-    }
-
-    fn release_to(&mut self, len: u64) {
-        self.budget
-            .active
-            .fetch_sub(self.reserved_len - len, Ordering::Relaxed);
-        self.reserved_len = len;
     }
 }
 
@@ -225,11 +315,15 @@ impl From<File> for SpoolFile {
 
 impl Drop for SpoolFile {
     fn drop(&mut self) {
+        // For OS-managed deletion, the name is free for reuse as soon as the handle closes.
+        #[cfg(windows)]
+        if let Lifetime::DeleteOnClose = self.lifetime {
+            self.path = None;
+        }
         drop(self.file.take());
         if let Some(path) = self.path.take() {
             let _ = fs::remove_file(path);
         }
-        self.release_to(0);
     }
 }
 
@@ -243,131 +337,6 @@ fn create_private_file(path: &Path) -> io::Result<File> {
         options.mode(0o600);
     }
     options.open(path)
-}
-
-#[cfg(windows)]
-fn create_private_file(path: &Path) -> io::Result<File> {
-    windows_create_private_file(path, false)
-}
-
-#[cfg(windows)]
-fn windows_create_private_file(path: &Path, delete_on_close: bool) -> io::Result<File> {
-    use std::{
-        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        ptr::null_mut,
-    };
-    use windows_sys::Win32::{
-        Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
-        Security::{
-            ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, GetTokenInformation,
-            InitializeAcl, InitializeSecurityDescriptor, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-            SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SetSecurityDescriptorControl,
-            SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER,
-            TokenUser,
-        },
-        Storage::FileSystem::{
-            CREATE_NEW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
-            FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE, GetVolumeInformationByHandleW,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-
-    // Use the account SID, not the token's default owner (which can be an
-    // administrators group). All buffers stay alive through CreateFileW.
-    let mut token = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    const TOKEN_USER_WORDS: usize =
-        (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>());
-    let mut user = [0usize; TOKEN_USER_WORDS];
-    let mut returned = 0;
-    if unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenUser,
-            user.as_mut_ptr().cast(),
-            size_of_val(&user) as u32,
-            &mut returned,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    const ACL_WORDS: usize =
-        (size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() + SECURITY_MAX_SID_SIZE as usize)
-            .div_ceil(size_of::<u32>());
-    let mut acl = [0u32; ACL_WORDS];
-    let dacl = acl.as_mut_ptr().cast::<ACL>();
-    let mut descriptor = SECURITY_DESCRIPTOR::default();
-    let sd = (&raw mut descriptor).cast();
-    // Revision 1 is SECURITY_DESCRIPTOR_REVISION; the descriptor uses one
-    // explicit ACE and cannot inherit any access from the parent directory.
-    if unsafe {
-        InitializeAcl(dacl, size_of_val(&acl) as u32, ACL_REVISION) == 0
-            || AddAccessAllowedAce(dacl, ACL_REVISION, FILE_ALL_ACCESS, sid) == 0
-            || InitializeSecurityDescriptor(sd, 1) == 0
-            || SetSecurityDescriptorOwner(sd, sid, 0) == 0
-            || SetSecurityDescriptorDacl(sd, 1, dacl, 0) == 0
-            || SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0
-    } {
-        return Err(io::Error::last_os_error());
-    }
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd,
-        bInheritHandle: 0,
-    };
-    let name = crate::native_files::win32_wide_path(path)?;
-    let (extra_access, flags) = if delete_on_close {
-        (DELETE, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE)
-    } else {
-        (0, FILE_ATTRIBUTE_NORMAL)
-    };
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE | extra_access,
-            0, // No other handles can read/write/delete the spool while it is open.
-            &attributes,
-            CREATE_NEW,
-            flags,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    let file = unsafe { File::from_raw_handle(handle) };
-    const FILE_PERSISTENT_ACLS: u32 = 0x8;
-    let mut fs_flags = 0;
-    let error = if unsafe {
-        GetVolumeInformationByHandleW(
-            handle,
-            null_mut(),
-            0,
-            null_mut(),
-            null_mut(),
-            &mut fs_flags,
-            null_mut(),
-            0,
-        )
-    } == 0
-    {
-        io::Error::last_os_error()
-    } else if fs_flags & FILE_PERSISTENT_ACLS == 0 {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "spool volume does not enforce ACLs",
-        )
-    } else {
-        return Ok(file);
-    };
-    drop(file);
-    let _ = fs::remove_file(path);
-    Err(error)
 }
 
 /// Removes old, regular files created by [`SpoolFile::create_in`] from `root`.
@@ -428,6 +397,42 @@ mod tests {
     use std::{collections::HashSet, sync::Barrier, thread};
 
     #[test]
+    fn four_maximum_files_fit_the_production_limits_exactly() {
+        static BUDGET: SpoolBudget = SpoolBudget::new(MAX_SPOOL_BYTES, MAX_ACTIVE_SPOOL_BYTES);
+        assert_eq!(SPOOL_BUDGET.per_spool, 268_435_456);
+        assert_eq!(SPOOL_BUDGET.total, 1_073_741_824);
+        let full = (0..4)
+            .map(|_| BUDGET.reserve_file(268_435_456).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(BUDGET.active.load(Ordering::Relaxed), 1_073_741_824);
+        assert!(matches!(BUDGET.reserve_file(1), Err(SpoolLimit::Process)));
+        assert!(matches!(
+            BUDGET.reserve_file(268_435_457),
+            Err(SpoolLimit::PerFile)
+        ));
+        drop(full);
+        assert_eq!(BUDGET.active.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn failed_rename_refunds_the_spool_and_final_publication_releases_its_charge() {
+        static BUDGET: SpoolBudget = SpoolBudget::new(4, 4);
+        let dir = tempfile::tempdir().unwrap();
+        let mut spool = SpoolFile::create_for_test(dir.path(), &BUDGET).unwrap();
+        let temporary = spool.path().unwrap().to_owned();
+        spool.append(b"full").unwrap();
+        assert!(spool.commit_with_reservation(dir.path()).is_err());
+        assert!(!temporary.exists());
+
+        let mut retry = SpoolFile::create_for_test(dir.path(), &BUDGET).unwrap();
+        retry.append(b"full").unwrap();
+        let published = dir.path().join("published");
+        retry.commit(&published).unwrap();
+        assert_eq!(BUDGET.active.load(Ordering::Relaxed), 0);
+        assert_eq!(fs::read(published).unwrap(), b"full");
+    }
+
+    #[test]
     fn append_rejects_per_spool_overflow_without_writing_or_charging_it() {
         static BUDGET: SpoolBudget = SpoolBudget::new(4, 8);
         let dir = tempfile::tempdir().unwrap();
@@ -469,7 +474,7 @@ mod tests {
         let path = dir.path().join("read-only-backing");
         File::create(&path).unwrap();
         let mut spool = SpoolFile::new(File::open(&path).unwrap(), Some(path));
-        spool.budget = &BUDGET;
+        spool.reservation.budget = &BUDGET;
 
         assert!(spool.append(b"1234").is_err());
         assert_eq!(spool.written_len(), 0);
@@ -478,68 +483,16 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_spool_has_one_protected_allow_ace_for_the_file_owner() {
-        use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr::null_mut};
-        use windows_sys::Win32::{
-            Security::{
-                ACCESS_ALLOWED_ACE, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-                GetFileSecurityW, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
-                GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED,
-            },
-            Storage::FileSystem::FILE_ALL_ACCESS,
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut spool = SpoolFile::create_in(dir.path()).unwrap();
+    fn delete_on_close_spool_is_private_and_only_removes_its_own_file() {
+        let mut spool = SpoolFile::create_delete_on_close_temp().unwrap();
+        let path = spool.path().unwrap().to_owned();
+        account_private::assert_private(spool.file_mut());
         drop(spool.file.take());
-        let name: Vec<_> = spool
-            .path()
-            .unwrap()
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut descriptor = [0usize; 64];
-        let sd = descriptor.as_mut_ptr().cast();
-        let mut needed = 0;
-        unsafe {
-            assert_ne!(
-                GetFileSecurityW(
-                    name.as_ptr(),
-                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                    sd,
-                    size_of_val(&descriptor) as u32,
-                    &mut needed,
-                ),
-                0,
-                "{}",
-                io::Error::last_os_error()
-            );
-            let (mut control, mut revision) = (0, 0);
-            assert_ne!(
-                GetSecurityDescriptorControl(sd, &mut control, &mut revision),
-                0
-            );
-            assert_ne!(control & SE_DACL_PROTECTED, 0);
-            let (mut dacl, mut owner) = (null_mut(), null_mut());
-            let (mut present, mut defaulted) = (0, 0);
-            assert_ne!(
-                GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted),
-                0
-            );
-            assert!(present != 0 && !dacl.is_null());
-            assert_eq!((*dacl).AceCount, 1);
-            assert_ne!(GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted), 0);
-            assert!(!owner.is_null());
-
-            let mut ace: *mut c_void = null_mut();
-            assert_ne!(GetAce(dacl, 0, &mut ace), 0);
-            let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
-            assert_eq!((*ace).Header.AceType, 0); // ACCESS_ALLOWED_ACE_TYPE
-            assert_eq!((*ace).Header.AceFlags, 0);
-            assert_eq!((*ace).Mask, FILE_ALL_ACCESS);
-            assert_ne!(EqualSid(owner, (&raw mut (*ace).SidStart).cast()), 0);
-        }
+        assert!(!path.try_exists().unwrap());
+        drop(File::create_new(&path).unwrap());
+        drop(spool);
+        assert!(path.is_file());
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -605,7 +558,19 @@ mod tests {
         let temporary = spool.path().unwrap().to_owned();
         spool.append(b"new").unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"old");
+        #[cfg(windows)]
+        account_private::assert_private(spool.file_mut());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&temporary).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         spool.commit(&destination).unwrap();
+        #[cfg(windows)]
+        account_private::assert_private(&File::open(&destination).unwrap());
         assert!(!temporary.exists());
         assert_eq!(fs::read(&destination).unwrap(), b"new");
     }

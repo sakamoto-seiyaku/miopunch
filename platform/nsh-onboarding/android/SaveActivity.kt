@@ -1,0 +1,360 @@
+package org.miocube.onboarding
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.provider.DocumentsContract
+import android.widget.Toast
+import org.json.JSONObject
+import java.io.DataInputStream
+import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.Executors
+
+@Suppress("DEPRECATION")
+class SaveActivity : Activity() {
+    private var key: String? = null
+    private var owner = ""
+    private var pickerLaunched = false
+    private var submitted = false
+    private var warning: AlertDialog? = null
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        NativeAndroidBridge.loadLibrary()
+        val transaction = intent.data?.lastPathSegment
+        if (transaction == null) {
+            finish()
+            return
+        }
+        key = transaction
+        owner = state?.getString("owner") ?: UUID.randomUUID().toString()
+        pickerLaunched = state?.getBoolean("pickerLaunched") ?: false
+        submitted = state?.getBoolean("submitted") ?: false
+        if (owners.putIfAbsent(transaction, owner)?.let { it != owner } == true) {
+            key = null
+            finish()
+            return
+        }
+
+        val app = applicationContext
+        val restoredPicker = pickerLaunched
+        val restoredSubmission = submitted
+        worker.execute {
+            val matching = readJournal(app, transaction)
+            val attached = matching?.takeIf { it.process == process }
+            when {
+                attached != null && attached.terminal -> showAndFinish(attached.result)
+                attached?.source != null && attached.uri == null && !restoredPicker && !restoredSubmission ->
+                    launchPickerWhenAlive()
+                // A re-created Activity may still get the picker result even after process
+                // death. Let that result enter export(), which won't trust the old source.
+                restoredPicker && !restoredSubmission &&
+                    matching?.uri == null -> Unit
+                restoredSubmission || restoredPicker -> {
+                    val message = if (matching != null && !matching.terminal) {
+                        recoverInterrupted(app, matching).result
+                    } else {
+                        matching?.result ?: "导出未完成，请重新导出恢复卡。"
+                    }
+                    if (matching?.phase != "COMPLETED") failed(transaction, message)
+                    showAndFinish(message)
+                }
+                else -> {
+                    try {
+                        val source = requestedFile(transaction)
+                            ?: throw IOException("导出请求已失效，请重新导出恢复卡。")
+                        // Only the owner of the current Rust export slot may replace an older
+                        // journal. An unrelated intent must never touch a live transaction.
+                        val interrupted = unfinishedExports(app, transaction).map { old ->
+                            recoverInterrupted(app, old).result
+                        }
+                        checkpoint(app, Export(transaction, process, source))
+                        launchPickerWhenAlive(interrupted.joinToString("\n\n").takeIf { it.isNotEmpty() })
+                    } catch (error: Exception) {
+                        val message = error.message ?: "无法准备恢复卡导出。"
+                        failed(transaction, message)
+                        showAndFinish(message)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchPickerWhenAlive(previousFailure: String? = null) = runOnUiThread {
+        if (!isDestroyed && !isFinishing && !pickerLaunched) {
+            if (previousFailure == null) {
+                launchPicker()
+            } else {
+                warning = AlertDialog.Builder(this).setTitle("上次恢复卡导出未完成")
+                    .setMessage(previousFailure)
+                    .setPositiveButton("继续导出") { _, _ -> launchPicker() }
+                    .setOnCancelListener { finishExport() }
+                    .show()
+            }
+        }
+    }
+
+    private fun launchPicker() {
+        pickerLaunched = true
+        val picker = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TITLE, "MioCube-恢复卡.txt")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        try {
+            startActivityForResult(picker, CREATE_DOCUMENT)
+        } catch (_: RuntimeException) {
+            onActivityResult(CREATE_DOCUMENT, RESULT_CANCELED, null)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("owner", owner)
+        outState.putBoolean("pickerLaunched", pickerLaunched)
+        outState.putBoolean("submitted", submitted)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != CREATE_DOCUMENT || submitted) return
+        val transaction = key ?: return
+        submitted = true
+        val destination = if (resultCode == RESULT_OK) data?.data else null
+        val flags = data?.flags ?: 0
+        val app = applicationContext
+        worker.execute {
+            val previous = readJournal(app, transaction)
+            val message = if (previous?.terminal == true) {
+                if (destination != null && destination.toString() != previous.uri) {
+                    // A replay must not overwrite the original receipt or touch its target.
+                    compensate(app, Export(transaction, process, uri = destination.toString()),
+                        "已处理本次导出。", record = false).result
+                } else previous.result
+            } else if (previous?.uri != null && (destination == null || destination.toString() == previous.uri)) {
+                val recovered = recoverInterrupted(app, previous)
+                failed(transaction, recovered.result)
+                recovered.result
+            } else if (destination == null) {
+                val canceled = (previous ?: Export(transaction, process)).copy(
+                    phase = "FAILED", result = "恢复卡尚未保存。",
+                )
+                store(app, canceled)
+                if (completed(transaction, false)) "" else "导出请求已失效，请重新导出恢复卡。"
+            } else {
+                export(app, transaction, previous, destination, flags)
+            }
+            showAndFinish(message)
+        }
+    }
+
+    override fun onDestroy() {
+        val transaction = key
+        if (transaction != null && !isChangingConfigurations && !submitted && isFinishing) {
+            owners.remove(transaction, owner)
+            val app = applicationContext
+            worker.execute {
+                readJournal(app, transaction)?.takeIf { !it.terminal }?.let {
+                    compensate(app, it, "恢复卡尚未保存。")
+                }
+                completed(transaction, false)
+            }
+        }
+        warning?.dismiss()
+        super.onDestroy()
+    }
+
+    private fun finishExport() {
+        key?.let { owners.remove(it, owner) }
+        finish()
+    }
+
+    private fun showAndFinish(message: String) {
+        runOnUiThread {
+            if (!isDestroyed && !isFinishing) {
+                if (message.contains("不可用作恢复卡备份")) {
+                    if (warning?.isShowing != true) {
+                        warning = AlertDialog.Builder(this).setTitle("恢复卡导出失败")
+                            .setMessage(message)
+                            .setPositiveButton("知道了") { _, _ -> finishExport() }
+                            .setOnCancelListener { finishExport() }
+                            .show()
+                    }
+                } else {
+                    if (message.isNotEmpty()) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                    finishExport()
+                }
+            }
+        }
+    }
+
+    private data class Export(
+        val key: String,
+        val process: String,
+        val source: String? = null,
+        val uri: String? = null,
+        val phase: String = "CLAIMED",
+        val bytes: Int = 0,
+        val sha256: String = "",
+        val result: String = "",
+        val grant: Int = 0,
+        val verified: Boolean = false,
+    ) {
+        val terminal: Boolean get() = phase in setOf("COMPLETED", "FAILED", "CORRUPT_UNDELETED")
+
+        fun json() = JSONObject().apply {
+            put("key", key)
+            put("process", process)
+            put("source", source)
+            put("uri", uri)
+            put("phase", phase)
+            put("bytes", bytes)
+            put("sha256", sha256)
+            put("result", result)
+            put("grant", grant)
+            put("verified", verified)
+        }
+    }
+
+    private companion object {
+        const val CREATE_DOCUMENT = 1
+        const val MAX_CARD_BYTES = 1024 * 1024
+        const val PREFS = "miocube_recovery_export"
+        val READ_WRITE = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val worker = Executors.newSingleThreadExecutor { work -> Thread(work, "MioCube-recovery-export") }
+        val owners = mutableMapOf<String, String>() // Activity main thread only.
+        val process = UUID.randomUUID().toString()
+
+        @JvmStatic external fun requestedFile(key: String): String?
+        @JvmStatic external fun validateSource(key: String, source: ByteArray): Boolean
+        @JvmStatic external fun completed(key: String, saved: Boolean): Boolean
+        @JvmStatic external fun failed(key: String, message: String): Boolean
+
+        fun decodeRecord(value: String): Export? = runCatching {
+            val json = JSONObject(value)
+            Export(json.getString("key"), json.getString("process"),
+                json.optString("source").takeIf { it.isNotEmpty() },
+                json.optString("uri").takeIf { it.isNotEmpty() },
+                json.getString("phase"), json.getInt("bytes"), json.getString("sha256"),
+                json.getString("result"), json.optInt("grant"), json.optBoolean("verified"))
+        }.getOrNull()
+
+        fun readJournal(context: Context, key: String): Export? =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(key, null)?.let(::decodeRecord)?.takeIf { it.key == key }
+
+        fun unfinishedExports(context: Context, current: String): List<Export> =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).all.mapNotNull { (key, value) ->
+                if (key == current || value !is String) null
+                else decodeRecord(value)?.takeIf { it.key == key && !it.terminal }
+            }
+
+        fun store(context: Context, export: Export): Boolean = runCatching {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(export.key, export.json().toString()).commit()
+        }.getOrDefault(false)
+
+        fun checkpoint(context: Context, export: Export) {
+            if (!store(context, export)) throw IOException("无法记录恢复卡导出事务。")
+        }
+
+        fun releaseGrant(context: Context, export: Export) {
+            if (export.grant != 0 && export.uri != null) {
+                runCatching {
+                    context.contentResolver.releasePersistableUriPermission(Uri.parse(export.uri), export.grant)
+                }
+            }
+        }
+
+        fun recoverInterrupted(context: Context, export: Export): Export {
+            if (!export.verified) {
+                return compensate(context, export, "上次导出未完成，请重新导出恢复卡。")
+            }
+            // Readback completed, but a crash can fall on either side of Rust's receipt.
+            // Retain the intact document and ask the user to export again; do not claim delivery.
+            val interrupted = export.copy(
+                phase = "FAILED",
+                result = "上次导出未确认原节点回执，请重新导出恢复卡。",
+            )
+            store(context, interrupted)
+            releaseGrant(context, export)
+            return interrupted
+        }
+
+        fun compensate(context: Context, export: Export, reason: String, record: Boolean = true): Export {
+            val uri = export.uri
+            val deleted = uri == null || runCatching {
+                val target = Uri.parse(uri)
+                val resolver = context.contentResolver
+                DocumentsContract.deleteDocument(resolver, target)
+            }.getOrDefault(false)
+            val message = if (deleted) reason else
+                "$reason 文档为空、损坏或不完整，不可用作恢复卡备份；请手动删除：$uri"
+            val final = export.copy(phase = if (deleted) "FAILED" else "CORRUPT_UNDELETED", result = message)
+            if (record) store(context, final)
+            releaseGrant(context, export)
+            return final
+        }
+
+        fun export(context: Context, key: String, previous: Export?, uri: Uri, flags: Int): String {
+            val resolver = context.contentResolver
+            val modes = if (flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0) flags and READ_WRITE else 0
+            var transaction = Export(key, process, previous?.source, uri.toString(), grant = modes)
+            // Persist the target before performing any work on it. If the provider allows
+            // persistent grants, keep one through verification or compensating deletion.
+            try {
+                checkpoint(context, transaction)
+                if (modes != 0) runCatching { resolver.takePersistableUriPermission(uri, modes) }
+                val path = previous?.takeIf { it.process == process }?.source
+                    ?: throw IOException("导出请求已失效，请重新导出恢复卡。")
+                val source = File(path)
+                val size = source.length()
+                if (size !in 1L..MAX_CARD_BYTES.toLong()) throw IOException("暂存恢复卡缺失或长度无效。")
+                val ciphertext = ByteArray(size.toInt())
+                DataInputStream(source.inputStream().buffered()).use { input ->
+                    input.readFully(ciphertext)
+                    if (input.read() != -1) throw IOException("暂存恢复卡长度已变化。")
+                }
+                if (!validateSource(key, ciphertext)) {
+                    throw IOException("暂存恢复卡已改变或原节点已停止，请重新导出。")
+                }
+                val digest = MessageDigest.getInstance("SHA-256").digest(ciphertext)
+                    .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+                transaction = transaction.copy(phase = "WRITING", bytes = ciphertext.size, sha256 = digest)
+                checkpoint(context, transaction)
+                (resolver.openOutputStream(uri, "wt") ?: throw IOException("无法打开保存文档。")).use {
+                    it.write(ciphertext)
+                    it.flush()
+                }
+                transaction = transaction.copy(phase = "VERIFYING")
+                checkpoint(context, transaction)
+                val verified = ByteArray(ciphertext.size)
+                DataInputStream((resolver.openInputStream(uri)
+                    ?: throw IOException("无法重新打开保存文档。")).buffered()).use { input ->
+                    input.readFully(verified)
+                    if (input.read() != -1 || !verified.contentEquals(ciphertext)) {
+                        throw IOException("保存文档与原恢复卡内容不一致。")
+                    }
+                }
+                transaction = transaction.copy(verified = true)
+                checkpoint(context, transaction)
+                if (!completed(key, true)) throw IOException("原节点无法登记此次导出，请重新导出恢复卡。")
+                val recorded = store(context, transaction.copy(phase = "COMPLETED", result = "恢复卡已保存并验证。"))
+                releaseGrant(context, transaction)
+                return if (recorded) "" else "恢复卡已验证并登记，但未能更新本地导出记录。"
+            } catch (error: Exception) {
+                val result = compensate(context, transaction, error.message ?: "恢复卡导出失败。")
+                failed(key, result.result)
+                return result.result
+            }
+        }
+    }
+}

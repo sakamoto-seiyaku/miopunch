@@ -1,8 +1,8 @@
 //! Narrow signed-management-record validation for MIOPUNCH-23.
 //!
 //! The root key is an authority identity, never a device. An authenticated
-//! p2panda header carries a group action and causal dependencies. Every path
-//! (local creation, remote receipt, or history replay) enters through `accept`.
+//! p2panda header carries a group action and causal dependencies. Receipt and
+//! replay check the same log and policy against the signed causal predecessor.
 
 use std::{
     borrow::Cow,
@@ -96,6 +96,78 @@ pub struct ManagementExtension {
     pub group: GroupsExtensionArgs,
 }
 
+/// Canonical digest chunks keep wide service frontiers within CBOR array bounds.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServiceFrontierCutoff(Vec<Vec<Hash>>);
+
+impl ServiceFrontierCutoff {
+    pub fn from_heads(heads: impl IntoIterator<Item = Hash>) -> Option<Self> {
+        let heads: Vec<_> = heads
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        (heads.len() <= crate::service_policy::MAX_RECORDS)
+            .then(|| Self(heads.chunks(256).map(<[Hash]>::to_vec).collect()))
+    }
+    pub fn heads(&self) -> impl Iterator<Item = Hash> + '_ {
+        self.0.iter().flatten().copied()
+    }
+    pub(crate) fn valid(&self) -> bool {
+        self.0.len() <= crate::service_policy::MAX_RECORDS / 256
+            && self.0.iter().enumerate().all(|(i, c)| {
+                !c.is_empty() && c.len() <= 256 && (i + 1 == self.0.len() || c.len() == 256)
+            })
+            && self.heads().zip(self.heads().skip(1)).all(|(a, b)| a < b)
+    }
+}
+
+// Read the optional extension only on demotions. Ordinary management record
+// constructors and historical signed bytes keep their existing contract.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DemotionExtension {
+    version: u8,
+    log_id: [u8; 16],
+    group: GroupsExtensionArgs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_frontier_cutoff: Option<ServiceFrontierCutoff>,
+}
+impl ManagementExtension {
+    pub fn sign_with_service_cutoff(
+        self,
+        key: &SigningKey,
+        cutoff: Option<ServiceFrontierCutoff>,
+    ) -> Result<Vec<u8>, AuthError> {
+        if let Some(cutoff) = cutoff {
+            if !matches!(self.group.action, GroupAction::Demote { .. }) || !cutoff.valid() {
+                return Err(AuthError::InvalidEnvelope);
+            }
+            Ok(Header::builder()
+                .build(
+                    key,
+                    DemotionExtension {
+                        version: self.version,
+                        log_id: self.log_id,
+                        group: self.group,
+                        service_frontier_cutoff: Some(cutoff),
+                    },
+                )
+                .encode())
+        } else {
+            Ok(Header::builder().build(key, self).encode())
+        }
+    }
+    pub(crate) fn service_cutoff(bytes: &[u8]) -> Result<Option<ServiceFrontierCutoff>, AuthError> {
+        let cutoff = Header::<DemotionExtension>::decode(bytes)?
+            .extensions
+            .service_frontier_cutoff;
+        if cutoff.as_ref().is_some_and(|c| !c.valid()) {
+            return Err(AuthError::InvalidEnvelope);
+        }
+        Ok(cutoff)
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum AuthError {
     #[error("invalid signed p2panda header: {0}")]
@@ -127,6 +199,56 @@ impl From<CheckedCrdtError> for AuthError {
     }
 }
 
+/// Only a definitive rejection may retire a complete original. A pending
+/// record must be retried after its signed predecessors have been applied.
+pub enum RecordDecision {
+    Prepared(PreparedManagementRecord),
+    Pending,
+    Rejected(AuthError),
+}
+
+/// Verification or evaluation failed without a decision about the record.
+#[derive(Debug, Error)]
+#[error(transparent)]
+pub struct AuthFault(AuthError);
+
+impl From<AuthFault> for AuthError {
+    fn from(fault: AuthFault) -> Self {
+        fault.0
+    }
+}
+
+impl RecordDecision {
+    fn classify(error: AuthError) -> Result<Self, AuthFault> {
+        match error {
+            AuthError::MissingHistory => Ok(Self::Pending),
+            AuthError::InvalidLog
+            | AuthError::InvalidCausality
+            | AuthError::PolicyRejected(_)
+            | AuthError::Group(
+                CrdtError::DuplicateOperation(..)
+                | CrdtError::GroupCycle(..)
+                | CrdtError::StateChangeError(..)
+                | CrdtError::ManagerGroupsNotAllowed(_),
+            ) => Ok(Self::Rejected(error)),
+            // StrongRemove can also report missing internal states through
+            // the resolver. Neither failure proves the original invalid.
+            AuthError::Group(CrdtError::Inner(_) | CrdtError::Resolver(_))
+            | AuthError::Header(_)
+            | AuthError::InvalidEnvelope
+            | AuthError::IncompleteBody
+            | AuthError::Operation(_) => Err(AuthFault(error)),
+        }
+    }
+}
+
+/// A device in the effective view, never the virtual genesis author.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EffectiveMember {
+    pub id: VerifyingKey,
+    pub administrator: bool,
+}
+
 /// Verification graph shared by live receipt and durable replay.
 #[derive(Clone)]
 pub struct ManagementAuth {
@@ -134,6 +256,7 @@ pub struct ManagementAuth {
     state: State,
     log_heads: HashMap<(VerifyingKey, [u8; 16]), (u32, Hash)>,
     headers: Vec<Vec<u8>>,
+    demotion_cutoffs: std::collections::BTreeMap<Hash, (VerifyingKey, ServiceFrontierCutoff)>,
     verified_headers: HashMap<Hash, Arc<Header<ManagementExtension>>>,
 }
 
@@ -161,6 +284,7 @@ impl ManagementAuth {
             log_heads: HashMap::new(),
             headers: Vec::new(),
             verified_headers: HashMap::new(),
+            demotion_cutoffs: Default::default(),
         }
     }
 
@@ -199,6 +323,20 @@ impl ManagementAuth {
     ) -> Result<GroupsOperation, AuthError> {
         let extension = &header.extensions;
 
+        // Receipt alone satisfies neither the causal graph nor the author log.
+        // Check both before declaring a sequence or backlink permanently invalid.
+        if extension
+            .group
+            .dependencies
+            .iter()
+            .chain(header.backlink.iter())
+            .any(|id| !self.contains_operation(*id))
+        {
+            return Err(AuthError::MissingHistory);
+        }
+        if matches!(extension.group.action, GroupAction::Demote { .. }) {
+            ManagementExtension::service_cutoff(&header.encode())?;
+        }
         let operation = GroupsOperation {
             id: header.hash(),
             author: header.verifying_key,
@@ -206,13 +344,6 @@ impl ManagementAuth {
             group_id: extension.group.group_id,
             action: extension.group.action.clone(),
         };
-        if operation
-            .dependencies
-            .iter()
-            .any(|id| !self.state.inner.operations.contains_key(id))
-        {
-            return Err(AuthError::MissingHistory);
-        }
         let log_key = (header.verifying_key, extension.log_id);
         match self.log_heads.get(&log_key) {
             None if header.seq_num == 0 && header.backlink.is_none() => {}
@@ -229,6 +360,22 @@ impl ManagementAuth {
         Ok(operation)
     }
 
+    /// Evaluate an original without publishing any changes. Apply a prepared
+    /// record only against this unchanged view, after any durable commit.
+    pub fn evaluate_ready(
+        &self,
+        bytes: &[u8],
+        body: Option<&[u8]>,
+    ) -> Result<RecordDecision, AuthFault> {
+        let header = decode_complete(bytes, body, self.anchor).map_err(AuthFault)?;
+        match self.prepare_decoded_record(bytes, header) {
+            Ok(record) => Ok(RecordDecision::Prepared(record)),
+            Err(error) => RecordDecision::classify(error),
+        }
+    }
+
+    /// The caller has already verified these exact bytes and body with
+    /// `decode_complete` for this network.
     pub fn prepare_decoded_record(
         &self,
         bytes: &[u8],
@@ -253,6 +400,14 @@ impl ManagementAuth {
 
     fn retain_record(&mut self, header: Arc<Header<ManagementExtension>>, bytes: Vec<u8>) -> Hash {
         let id = header.hash();
+        if let GroupAction::Demote {
+            member: GroupMember::Individual(target),
+            ..
+        } = &header.extensions.group.action
+            && let Ok(Some(cutoff)) = ManagementExtension::service_cutoff(&bytes)
+        {
+            self.demotion_cutoffs.insert(id, (*target, cutoff));
+        }
         self.log_heads.insert(
             (header.verifying_key, header.extensions.log_id),
             (header.seq_num, id),
@@ -302,11 +457,32 @@ impl ManagementAuth {
 
     /// Effective device membership; excludes the root's virtual Manage entry.
     pub fn nodes(&self) -> Vec<(VerifyingKey, Access)> {
-        self.state
+        self.devices_in(&self.state).collect()
+    }
+
+    fn devices_in(&self, state: &State) -> impl Iterator<Item = (VerifyingKey, Access)> {
+        state
             .members(self.anchor.root)
             .into_iter()
-            .filter(|(id, _)| *id != self.anchor.root)
-            .collect()
+            .filter(move |(id, _)| *id != self.anchor.root)
+    }
+
+    pub fn effective_members(&self) -> impl Iterator<Item = EffectiveMember> {
+        self.effective_members_in(&self.state)
+    }
+
+    fn effective_members_in(&self, state: &State) -> impl Iterator<Item = EffectiveMember> {
+        self.devices_in(state).map(|(id, access)| EffectiveMember {
+            id,
+            administrator: access == Access::manage(),
+        })
+    }
+
+    /// Current daily role only. Genesis actions require the root signature
+    /// and are always checked against their own causal predecessor in policy.
+    pub fn is_daily_administrator(&self, target: VerifyingKey) -> bool {
+        self.effective_members()
+            .any(|member| member.id == target && member.administrator)
     }
 
     /// The verified membership at signed causal heads. Service records use
@@ -316,11 +492,7 @@ impl ManagementAuth {
         dependencies: &[Hash],
     ) -> Result<Vec<(VerifyingKey, Access)>, AuthError> {
         let state = self.causal_state(dependencies)?;
-        Ok(state
-            .members(self.anchor.root)
-            .into_iter()
-            .filter(|(id, _)| *id != self.anchor.root)
-            .collect())
+        Ok(self.devices_in(&state).collect())
     }
 
     fn causal_state(&self, dependencies: &[Hash]) -> Result<Cow<'_, State>, AuthError> {
@@ -388,10 +560,9 @@ impl ManagementAuth {
             return None;
         }
         let state = self.causal_state(dependencies).ok()?;
-        let nodes = state.members(self.anchor.root);
-        if !nodes
-            .iter()
-            .any(|(id, role)| *id == target && (!administrator || *role == Access::manage()))
+        if !self
+            .effective_members_in(&state)
+            .any(|member| member.id == target && (!administrator || member.administrator))
         {
             return None;
         }
@@ -534,7 +705,7 @@ impl ManagementAuth {
     /// even if another root-signed grant subsequently restores Manage. Losses
     /// already in a new grant's ancestry belong to an earlier episode.
     pub fn administrator_authorization_valid(&self, id: Hash, target: VerifyingKey) -> bool {
-        if !self.nodes().contains(&(target, Access::manage())) || self.filtered_operation(id) {
+        if !self.is_daily_administrator(target) || self.filtered_operation(id) {
             return false;
         }
         let Some(grant) = self.state.inner.operations.get(&id) else {
@@ -545,6 +716,25 @@ impl ManagementAuth {
                 !self.filtered_operation(operation.id)
                     && loses_access(&operation.action, target, true)
                     && !has_ancestor(operation.id, &grant.dependencies, &self.state)
+            })
+    }
+
+    pub(crate) fn service_cutoffs(
+        &self,
+    ) -> impl Iterator<Item = (VerifyingKey, Hash, &ServiceFrontierCutoff)> {
+        self.demotion_cutoffs
+            .iter()
+            .filter_map(|(id, (actor, cutoff))| {
+                if self.filtered_operation(*id) {
+                    return None;
+                }
+                let demotion = self.verified_headers.get(id)?;
+                let origin = self.authorization_origin_at(
+                    *actor,
+                    &demotion.extensions.group.dependencies,
+                    true,
+                )?;
+                Some((*actor, origin, cutoff))
             })
     }
 
@@ -719,3 +909,98 @@ fn policy(
 #[cfg(test)]
 #[path = "management_auth_tests.rs"]
 mod management_auth_tests;
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+    use p2panda_auth::group::GroupCrdtInnerError;
+
+    #[test]
+    fn only_a_root_signature_can_prepare_an_appointment_after_genesis() {
+        let root = SigningKey::generate();
+        let admin = SigningKey::generate();
+        let candidate = SigningKey::generate().verifying_key();
+        let sign = |author: &SigningKey, log: u8, dependencies, action| {
+            Header::<ManagementExtension>::builder()
+                .build(
+                    author,
+                    ManagementExtension {
+                        version: 1,
+                        log_id: [log; 16],
+                        group: GroupsExtensionArgs {
+                            group_id: root.verifying_key(),
+                            dependencies,
+                            action,
+                        },
+                    },
+                )
+                .encode()
+        };
+        let create = sign(
+            &root,
+            1,
+            vec![],
+            GroupAction::Create {
+                initial_members: vec![
+                    (
+                        GroupMember::Individual(root.verifying_key()),
+                        Access::manage(),
+                    ),
+                    (
+                        GroupMember::Individual(admin.verifying_key()),
+                        Access::manage(),
+                    ),
+                ],
+            },
+        );
+        let anchor = NetworkAnchor {
+            root: root.verifying_key(),
+            genesis: Hash::digest(&create),
+        };
+        let appointment = GroupAction::Add {
+            member: GroupMember::Individual(candidate),
+            access: Access::manage(),
+        };
+        let denied = sign(&admin, 2, vec![anchor.genesis], appointment.clone());
+        let allowed = sign(&root, 2, vec![anchor.genesis], appointment);
+        let mut auth = ManagementAuth::new(anchor);
+        for bytes in [&denied, &allowed] {
+            assert!(matches!(
+                auth.evaluate_ready(bytes, None),
+                Ok(RecordDecision::Pending)
+            ));
+        }
+        auth.accept(&create).unwrap();
+        assert!(auth.is_daily_administrator(admin.verifying_key()));
+        assert!(!auth.is_daily_administrator(anchor.root));
+        assert!(matches!(
+            auth.evaluate_ready(&denied, None),
+            Ok(RecordDecision::Rejected(AuthError::PolicyRejected(id))) if id == Hash::digest(&denied)
+        ));
+        let RecordDecision::Prepared(prepared) = auth.evaluate_ready(&allowed, None).unwrap()
+        else {
+            panic!("root appointment should be ready");
+        };
+        let preview = prepared.member_view_bytes(anchor).unwrap();
+        assert!(!auth.is_daily_administrator(candidate));
+        assert_eq!(auth.tips(), vec![anchor.genesis]);
+        assert_eq!(auth.apply_prepared(prepared), Hash::digest(&allowed));
+        assert!(auth.is_daily_administrator(candidate));
+        assert_eq!(auth.member_view_bytes().unwrap(), preview);
+        assert_eq!(auth.headers(), &[create, allowed]);
+    }
+
+    #[test]
+    fn unavailable_internal_states_are_faults_with_the_original_diagnostic() {
+        let missing = || GroupCrdtInnerError::StatesNotFound(vec![Hash::digest(b"state")]);
+        for cause in [CrdtError::from(missing()), CrdtError::Resolver(missing())] {
+            let error = AuthError::Group(cause);
+            let message = error.to_string();
+            let Err(fault) = RecordDecision::classify(error) else {
+                panic!("an internal failure must not settle or quarantine the record");
+            };
+            assert_eq!(fault.to_string(), message);
+            assert_eq!(AuthError::from(fault).to_string(), message);
+        }
+    }
+}

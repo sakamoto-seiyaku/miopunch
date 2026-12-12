@@ -9,13 +9,18 @@ use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use iroh::{EndpointAddr, endpoint::Connection};
+use miocube_types::virtual_network::{
+    SubnetAcceptMode, SubnetRouteViewDto, SubnetRuleDto, VirtualIpRuleDto,
+    VirtualNetworkAclSnapshotDto, VirtualNetworkRuleEffect, VirtualNetworkSelectorDto,
+    VirtualNetworkStatusDto,
+};
 use p2panda_core::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,16 +42,21 @@ use crate::{
     manual_admission::{AdmissionRequest, AdmissionStage, ManualExchange, ManualInvitation},
     native_admission_rotation::{self, RotationConfirmation},
     native_member_links,
-    native_member_services::{self, MemberService},
+    native_member_services::{self, DatagramLease, MemberDatagramOwner, MemberService},
     native_migration::MigrationDriver,
     native_network::{NativeNetwork, NodeStatus},
+    native_services::PolicyCommits,
     precode::Precode,
     resources::{ContactClass, ResourceEndpoint},
+    virtual_network::{SubnetOfferTarget, VirtualNetworkRuleTarget},
 };
 
 pub use crate::device_name::DeviceAlias;
+pub use crate::native_clipboard::ClipboardCapabilityProbe;
 pub use crate::native_file_transfer::{
-    FileSelection, FileShareItem, FileShareItemOutcome, FileShareStatus, OwnedFileSelection,
+    ExternalFileTransferBackend as FileTransferStorage, FileBackendCall, FileSelection,
+    FileShareItem, FileShareItemOutcome, FileShareStatus, OwnedFileSelection, ReceiveBody,
+    SendBody,
 };
 pub use crate::native_files::FileReceiveFolder;
 pub use crate::{
@@ -62,6 +72,7 @@ pub use crate::{
     path_selection::MemberPathKind,
 };
 pub use iroh::{EndpointId, endpoint::MemberAcquisition};
+pub use miocube_types::host_ipc::RecoveryExportOrigin;
 
 pub type ClientError = Box<dyn Error + Send + Sync>;
 pub(crate) use crate::member_service::MEMBER_MESSAGE;
@@ -121,6 +132,30 @@ pub struct ClientStatus {
     pub replacement_ready: bool,
 }
 
+/// Applicant-side admission, before host-specific recovery, rejection or guest handling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManualJoinPhase {
+    Contacting,
+    AwaitingApproval,
+    Joining,
+    Complete,
+}
+
+impl ClientStatus {
+    pub fn manual_join_phase(&self) -> ManualJoinPhase {
+        match self.admission {
+            AdmissionStage::Complete => ManualJoinPhase::Complete,
+            AdmissionStage::Approved | AdmissionStage::PendingMaterials => ManualJoinPhase::Joining,
+            AdmissionStage::AwaitingApproval => match self.admission_attempt {
+                Some(attempt) if attempt.progress == ApplicationProgress::Delivered => {
+                    ManualJoinPhase::AwaitingApproval
+                }
+                _ => ManualJoinPhase::Contacting,
+            },
+        }
+    }
+}
+
 /// The locally applied membership, this device's admission, and the provider
 /// ledger read together. Use `cursor` to await another snapshot from this client.
 pub struct ClientStateSnapshot {
@@ -137,6 +172,7 @@ pub struct ClientStateSnapshot {
 /// A bounded native host. Incoming admission and member exchanges run while the
 /// caller controls the client; there is no UI, alternate transport or SSH path.
 pub struct NativeClient {
+    pub(crate) host: Arc<RwLock<NativeHostCapabilities>>,
     pub(crate) migration: Arc<MigrationDriver>,
     file_receive_preference: PathBuf,
     _migration_cancel: tokio_util::sync::DropGuard,
@@ -144,6 +180,7 @@ pub struct NativeClient {
 
 /// The services bound to one native network.
 pub(crate) struct NativeClientRuntime {
+    pub(crate) policy: Arc<PolicyCommits>,
     pub(crate) service_handles: Arc<AtomicU64>,
     service_sync_notify: Arc<Notify>,
     pub(crate) link_probes: Arc<crate::native_link_throughput::Probes>,
@@ -157,6 +194,8 @@ pub(crate) struct NativeClientRuntime {
     pub(crate) terminal: Arc<crate::native_terminal::NativeTerminal>,
     pub(crate) desktop_input: Arc<crate::native_desktop_input::NativeDesktopInput>,
     pub(crate) desktop_stream: Arc<crate::desktop_stream::Provider>,
+    pub(crate) virtual_network: Arc<crate::virtual_network::NativeVirtualNetwork>,
+    _virtual_network_owner: crate::virtual_network::VirtualNetworkOwner,
     _desktop_input_owner: crate::native_desktop_input::DesktopInputOwner,
     _terminal_owner: crate::native_terminal::TerminalOwner,
     _web_owner: crate::native_web::WebOwner,
@@ -167,13 +206,80 @@ pub(crate) struct NativeClientRuntime {
     _drop_cancel: tokio_util::sync::DropGuard,
     listener: Mutex<Option<JoinHandle<()>>>,
     pub(crate) removal_commits: tokio_util::task::TaskTracker,
+    recovery_export_origin: RecoveryExportOrigin,
     recovery_saved: Arc<AtomicBool>,
     pub(crate) replacement_ready: Arc<AtomicBool>,
     admission_operation: Mutex<()>,
     pub(crate) rotation_confirmation: Arc<RotationConfirmation>,
 }
-tokio::task_local! {
-    static FILE_STORAGE_BACKEND: Arc<dyn crate::native_file_transfer::ExternalFileTransferBackend>;
+
+/// Adapters supplied by the host, independent of the currently active private network.
+#[derive(Clone, Default)]
+pub struct NativeHostCapabilities {
+    pub file_storage: Option<Arc<dyn FileTransferStorage>>,
+    pub clipboard_probe: Option<ClipboardCapabilityProbe>,
+    pub windows_service: bool,
+}
+
+impl NativeHostCapabilities {
+    pub async fn create(
+        self,
+        path: impl AsRef<Path>,
+        bind: Ipv4Addr,
+        config: crate::resources::ResourceConfig,
+        alias: Option<&DeviceAlias>,
+    ) -> Result<NativeClient, ClientError> {
+        let node = NativeNetwork::create_named(path, alias).await?;
+        node.save_resource_configuration(&config)?;
+        NativeClient::start_with_host(node, bind, self).await
+    }
+
+    pub async fn join(
+        self,
+        path: impl AsRef<Path>,
+        invitation: &ClientInvitation,
+        bind: Ipv4Addr,
+        local: crate::resources::ResourceConfig,
+        alias: Option<&DeviceAlias>,
+    ) -> Result<NativeClient, ClientError> {
+        let config = crate::client_contact::import_contact(local, invitation.bootstrap())?;
+        let node = NativeNetwork::join_named(path, invitation.material()?, alias).await?;
+        node.save_resource_configuration(&config)?;
+        crate::client_contact::save_invitation(&node, invitation)?;
+        NativeClient::start_with_host(node, bind, self).await
+    }
+
+    pub(crate) async fn join_guest(
+        self,
+        path: &Path,
+        invitation: &crate::service_policy::GuestInvitation,
+        bind: Ipv4Addr,
+    ) -> Result<NativeClient, ClientError> {
+        let ordinary = invitation.ordinary_contact()?;
+        let config =
+            crate::client_contact::import_contact(Default::default(), ordinary.bootstrap())?;
+        let node = NativeNetwork::join(path, ordinary.material()?).await?;
+        node.save_resource_configuration(&config)?;
+        crate::native_files::write_private(
+            &node.directory.join("services.guest-invitation"),
+            &invitation.encode()?,
+        )?;
+        NativeClient::start_with_host(node, bind, self).await
+    }
+
+    pub async fn open(
+        self,
+        dir: impl AsRef<Path>,
+        bind: Ipv4Addr,
+    ) -> Result<NativeClient, ClientError> {
+        let path = dir.as_ref();
+        if let Some(invitation) = crate::network_migration::client_invitation(path)? {
+            let mut client = MigrationDriver::reopen(path, bind, invitation, self).await?;
+            client.file_receive_preference = file_receive_preference(path);
+            return Ok(client);
+        }
+        NativeClient::start_with_host(NativeNetwork::open(path).await?, bind, self).await
+    }
 }
 
 impl NativeClient {
@@ -185,7 +291,9 @@ impl NativeClient {
         bind: Ipv4Addr,
         config: crate::resources::ResourceConfig,
     ) -> Result<Self, ClientError> {
-        Self::create_configured(path, bind, config, None).await
+        NativeHostCapabilities::default()
+            .create(path, bind, config, None)
+            .await
     }
 
     pub async fn create_named(
@@ -193,19 +301,11 @@ impl NativeClient {
         bind: Ipv4Addr,
         alias: Option<&DeviceAlias>,
     ) -> Result<Self, ClientError> {
-        Self::create_configured(path, bind, Default::default(), alias).await
+        NativeHostCapabilities::default()
+            .create(path, bind, Default::default(), alias)
+            .await
     }
 
-    async fn create_configured(
-        path: impl AsRef<Path>,
-        bind: Ipv4Addr,
-        config: crate::resources::ResourceConfig,
-        alias: Option<&DeviceAlias>,
-    ) -> Result<Self, ClientError> {
-        let node = NativeNetwork::create_named(path, alias).await?;
-        node.save_resource_configuration(&config)?;
-        Self::start(node, bind).await
-    }
     /// Reopen incomplete admission with a new complete precode invitation.
     /// Contact resources are imported before binding, preserving local policy.
     pub async fn resume(
@@ -238,7 +338,9 @@ impl NativeClient {
         bind: Ipv4Addr,
         local: crate::resources::ResourceConfig,
     ) -> Result<Self, ClientError> {
-        Self::join_configured(path, invitation, bind, local, None).await
+        NativeHostCapabilities::default()
+            .join(path, invitation, bind, local, None)
+            .await
     }
 
     pub async fn join_named(
@@ -247,37 +349,26 @@ impl NativeClient {
         bind: Ipv4Addr,
         alias: Option<&DeviceAlias>,
     ) -> Result<Self, ClientError> {
-        Self::join_configured(path, invitation, bind, Default::default(), alias).await
+        NativeHostCapabilities::default()
+            .join(path, invitation, bind, Default::default(), alias)
+            .await
     }
 
-    async fn join_configured(
-        path: impl AsRef<Path>,
-        invitation: &ClientInvitation,
-        bind: Ipv4Addr,
-        local: crate::resources::ResourceConfig,
-        alias: Option<&DeviceAlias>,
+    pub async fn open(dir: impl AsRef<Path>, bind_ip: Ipv4Addr) -> Result<Self, ClientError> {
+        NativeHostCapabilities::default().open(dir, bind_ip).await
+    }
+
+    pub async fn open_with_service_mode(
+        dir: impl AsRef<Path>,
+        bind_ip: Ipv4Addr,
+        service_mode: bool,
     ) -> Result<Self, ClientError> {
-        let config = crate::client_contact::import_contact(local, invitation.bootstrap())?;
-        let node = NativeNetwork::join_named(path, invitation.material()?, alias).await?;
-        node.save_resource_configuration(&config)?;
-        crate::client_contact::save_invitation(&node, invitation)?;
-        Self::start(node, bind).await
-    }
-    pub async fn open(path: impl AsRef<Path>, bind: Ipv4Addr) -> Result<Self, ClientError> {
-        let path = path.as_ref();
-        if let Some(invitation) = crate::network_migration::client_invitation(path)? {
-            let mut client = MigrationDriver::reopen(path, bind, invitation).await?;
-            client.file_receive_preference = file_receive_preference(path);
-            return Ok(client);
+        NativeHostCapabilities {
+            windows_service: service_mode,
+            ..Default::default()
         }
-        Self::start(NativeNetwork::open(path).await?, bind).await
-    }
-
-    pub(crate) async fn with_external_file_backend<T>(
-        backend: Arc<dyn crate::native_file_transfer::ExternalFileTransferBackend>,
-        open: impl Future<Output = T>,
-    ) -> T {
-        FILE_STORAGE_BACKEND.scope(backend, open).await
+        .open(dir, bind_ip)
+        .await
     }
 
     /// Reopen a fixture with its TCP listener but without in-band direct offers.
@@ -293,21 +384,51 @@ impl NativeClient {
     }
 
     pub(crate) async fn start(node: NativeNetwork, bind: Ipv4Addr) -> Result<Self, ClientError> {
+        Self::start_with_host(node, bind, NativeHostCapabilities::default()).await
+    }
+
+    pub(crate) async fn start_with_host(
+        node: NativeNetwork,
+        bind: Ipv4Addr,
+        host: NativeHostCapabilities,
+    ) -> Result<Self, ClientError> {
         let changes = node.store.changes.clone();
         let file_receive_preference = file_receive_preference(&node.directory);
         let runtime = NativeClientRuntime::start(
             Arc::new(Mutex::new(node)),
             bind,
             Arc::new(AtomicU64::new(1)),
+            &host,
         )
         .await?;
         let migration = Arc::new(MigrationDriver::new(changes, bind, runtime));
         let migration_cancel = migration.cancel.clone().drop_guard();
         Ok(Self {
+            host: Arc::new(RwLock::new(host)),
             migration,
             file_receive_preference,
             _migration_cancel: migration_cancel,
         })
+    }
+
+    /// The caller holds the transition lock while adopting an already-open client.
+    pub(crate) fn attach_companion(
+        &self,
+        storage: Arc<dyn FileTransferStorage>,
+        probe: ClipboardCapabilityProbe,
+    ) {
+        let mut host = self.host.write().expect("native host capabilities");
+        let runtime = self.runtime();
+        runtime.files.set_external_backend(storage.clone());
+        runtime
+            .clipboard
+            .set_clipboard_capability_probe(probe.clone());
+        runtime.virtual_network.set_service_mode(true);
+        *host = NativeHostCapabilities {
+            file_storage: Some(storage),
+            clipboard_probe: Some(probe),
+            windows_service: true,
+        };
     }
 
     pub(crate) fn runtime(&self) -> Arc<NativeClientRuntime> {
@@ -370,14 +491,17 @@ impl NativeClientRuntime {
         shared_node: Arc<Mutex<NativeNetwork>>,
         bind: Ipv4Addr,
         service_handles: Arc<AtomicU64>,
+        host: &NativeHostCapabilities,
     ) -> Result<Self, ClientError> {
-        Self::start_with_bind_handoff(shared_node, bind, service_handles, async { Ok(()) }).await
+        Self::start_with_bind_handoff(shared_node, bind, service_handles, host, async { Ok(()) })
+            .await
     }
 
     pub(crate) async fn start_with_bind_handoff(
         shared_node: Arc<Mutex<NativeNetwork>>,
         bind: Ipv4Addr,
         service_handles: Arc<AtomicU64>,
+        host: &NativeHostCapabilities,
         before_bind: impl Future<Output = Result<(), ClientError>>,
     ) -> Result<Self, ClientError> {
         let mut node = shared_node.lock().await;
@@ -452,22 +576,17 @@ impl NativeClientRuntime {
         )?;
         crate::native_custody::validate(&node)?;
         let mut services = crate::native_services::NativeServices::load(&node).await?;
-        if let Ok(backend) = FILE_STORAGE_BACKEND.try_with(Arc::clone) {
-            node.external_file_backend = Some(backend);
-        }
-        use crate::native_file_transfer::NativeFiles;
-        let gate = node.admission_gate().clone();
-        let budget = forwarding.channel_budget.clone();
         let guest = services
             .guest
             .as_ref()
             .map(crate::service_policy::GuestInvitation::id);
-        let files = Arc::new(match node.external_file_backend.clone() {
-            Some(backend) => {
-                NativeFiles::open_with_backend(gate, budget, &node.directory, guest, Some(backend))
-            }
-            None => NativeFiles::open(gate, budget, &node.directory, guest),
-        }?);
+        let files = Arc::new(crate::native_file_transfer::NativeFiles::open_with_backend(
+            node.admission_gate().clone(),
+            forwarding.channel_budget.clone(),
+            &node.directory,
+            guest,
+            host.file_storage.clone(),
+        )?);
         let desktop_input = crate::native_desktop_input::NativeDesktopInput::open(
             node.directory.join("desktop-input.json"),
         )?;
@@ -477,40 +596,16 @@ impl NativeClientRuntime {
             node.node_key.verifying_key(),
             files.clone(),
             forwarding.channel_budget.clone(),
+            host.clipboard_probe.clone(),
         );
         services
-            .declare_desktop_input(&node, &files, desktop_input.capability())
-            .await?;
-        services.declare_files(&node, &files, false).await?;
-        services
-            .declare_clipboard(
+            .declare_on_start(
                 &node,
                 &files,
+                desktop_input.capability(),
                 clipboard.idle_capability().await.read,
-                false,
             )
             .await?;
-        for protocol in [
-            crate::forwarding::Protocol::Tcp,
-            crate::forwarding::Protocol::Udp,
-        ] {
-            let access = services.access(&node).await?;
-            if let Some(change) = access.declaration_change(protocol.service(), true, false) {
-                services.apply(&node, &files, change).await?;
-            }
-        }
-        let access = services.access(&node).await?;
-        if let Some(change) =
-            access.declaration_change(crate::service_policy::Service::Web, true, false)
-        {
-            services.apply(&node, &files, change).await?;
-        }
-        let access = services.access(&node).await?;
-        if let Some(change) =
-            access.declaration_change(crate::service_policy::Service::Terminal, false, false)
-        {
-            services.apply(&node, &files, change).await?;
-        }
         let access = services.access(&node).await?;
         let web = crate::native_web::NativeWeb::new(
             node.admission_gate().clone(),
@@ -521,7 +616,17 @@ impl NativeClientRuntime {
             forwarding.channel_budget.clone(),
             service_handles.clone(),
         );
+        let virtual_network = crate::virtual_network::NativeVirtualNetwork::open(
+            &node,
+            &access,
+            services.guest.is_some(),
+            host.windows_service,
+        )?;
+        let virtual_network_owner =
+            crate::virtual_network::VirtualNetworkOwner(virtual_network.clone());
+        services.attach_virtual_network(Arc::downgrade(&virtual_network));
         services.attach_runtimes(
+            &node,
             &files,
             &clipboard,
             &forwarding,
@@ -543,6 +648,9 @@ impl NativeClientRuntime {
             .expect("native client member owner")
             .clone();
         resources.install_member_repair();
+        let policy = Arc::new(PolicyCommits::new(&shared_node, &services, &files));
+        virtual_network.attach_control(&policy, &resources);
+        virtual_network.start();
         resources.endpoint().set_alpns(
             vec![
                 ADMISSION_REQUEST_ALPN.to_vec(),
@@ -581,6 +689,7 @@ impl NativeClientRuntime {
             forwarding.channel_budget.clone(),
         ));
         let listener = {
+            let policy = policy.clone();
             let endpoint = resources.endpoint().clone();
             let resources = resources.clone();
             let node = node.clone();
@@ -606,6 +715,7 @@ impl NativeClientRuntime {
                 policies: services.clone(),
                 desktop_input: desktop_input.clone(),
                 desktop_stream: desktop_stream.clone(),
+                virtual_network: virtual_network.clone(),
                 link_probes: link_probes.clone(),
                 resources: resources.clone(),
                 member_contacts: member_contacts.clone(),
@@ -624,12 +734,14 @@ impl NativeClientRuntime {
                 let members = members.clone();
                 let resources_for_mount = resources.clone();
                 resources.install_member_session_handler(move |connection| {
-                    mount_member_session(
+                    if let Some(lease) = mount_member_session(
                         &member_sessions,
                         &members,
                         &resources_for_mount,
-                        connection.clone(),
-                    );
+                        connection,
+                    ) {
+                        native_member_services::hand_off_datagrams(connection.stable_id(), lease);
+                    }
                 });
             }
             tokio::spawn(async move {
@@ -654,39 +766,49 @@ impl NativeClientRuntime {
                 ));
                 background.spawn(sync_member_management(
                     members.clone(),
+                    policy.clone(),
                     resources.clone(),
                     gate.clone(),
                     recovery_saved.clone(),
                     replacement_ready.clone(),
                     removal_commits.clone(),
                 ));
+                background.spawn(sync_virtual_network_edits(
+                    members.clone(),
+                    policy.clone(),
+                    removal_commits.clone(),
+                ));
                 // Disk maintenance and access publication can wait for other node operations.
                 // Keep that work off the accept loop, with at most one refresh in flight.
                 {
                     let node = node.clone();
-                    let services = services.clone();
+                    let policy = policy.clone();
                     let files = files.clone();
                     let member_contacts = member_contacts.clone();
                     background.spawn(async move {
+                        let mut changes = node.lock().await.store.changes.subscribe();
                         let mut expiry = tokio::time::interval(Duration::from_secs(1));
                         expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         loop {
-                            expiry.tick().await;
-                            if let Some(contacts) = &member_contacts
-                                && let Err(error) = contacts.refresh_async().await
-                            {
-                                eprintln!("could not save verified member paths: {error}");
-                            }
-                            {
-                                let node = node.lock().await;
-                                let mut services = services.lock().await;
-                                if services.access_refresh_due(&node)
-                                    && services.refresh_access(&node, &files).await.is_err()
-                                {
-                                    files.enforce_access();
+                            let ticked = tokio::select! {
+                                _ = expiry.tick() => true,
+                                changed = changes.changed() => {
+                                    if changed.is_err() { break; }
+                                    false
                                 }
+                            };
+                            if let Err(error) = policy.refresh_if_due().await {
+                                tracing::warn!(%error, "could not refresh service access");
+                                files.enforce_access();
                             }
-                            files.expire_partials().await;
+                            if ticked {
+                                if let Some(contacts) = &member_contacts
+                                    && let Err(error) = contacts.refresh_async().await
+                                {
+                                    eprintln!("could not save verified member paths: {error}");
+                                }
+                                files.expire_partials().await;
+                            }
                         }
                     });
                 }
@@ -709,7 +831,7 @@ impl NativeClientRuntime {
                         _ = cancel.cancelled() => break,
                         _ = standby.completed(), if standby.len() > 0 => {},
                         Some(Ok(connection)) = fusion.accept() => {
-                            mount_member_session(&member_sessions, &members, &resources, connection);
+                            mount_member_session(&member_sessions, &members, &resources, &connection);
                         }
                         _ = standby_tick.tick() => {
                             if recovery_saved.load(Ordering::Acquire) && replacement_ready.load(Ordering::Acquire) {
@@ -725,6 +847,7 @@ impl NativeClientRuntime {
                             let replacement_ready = replacement_ready.clone();
                             let files = files.clone();
                             let services = services.clone();
+                            let policy = policy.clone();
                             let clipboard = clipboard.clone();
                             let forwarding = forwarding.clone();
                             let web = web.clone();
@@ -781,11 +904,7 @@ impl NativeClientRuntime {
                                 }
                                 if alpn == crate::file_transfer::FILE_ALPN {
                                     if let Ok(Ok(connection)) = tokio::time::timeout_at(deadline, accepting).await {
-                                        let refreshed = {
-                                            let node = node.lock().await;
-                                            services.lock().await.refresh_access(&node, &files).await
-                                        };
-                                        if refreshed.is_err() {
+                                        if policy.refresh_access().await.is_err() {
                                             connection.close(1u32.into(), b"file authorization unavailable");
                                             return;
                                         }
@@ -795,7 +914,7 @@ impl NativeClientRuntime {
                                 }
                                 if alpn == crate::service_policy::POLICY_ALPN {
                                     if let Ok(Ok(connection)) = tokio::time::timeout_at(deadline, accepting).await {
-                                        let _ = crate::native_services::serve_policy(connection, node, services, files, deadline, commits).await;
+                                        let _ = crate::native_services::serve_policy(connection, policy, deadline, commits).await;
                                     }
                                     return;
                                 }
@@ -842,8 +961,7 @@ impl NativeClientRuntime {
                                         let result = NativeNetwork::serve_recovery_exchange(
                                             crate::manual_admission::AdmissionNode::Shared(&node), &connection,
                                         ).await;
-                                        let node = node.lock().await;
-                                        services.lock().await.refresh_access(&node, &files).await?;
+                                        policy.refresh_access().await?;
                                         result.map(|_| ()).map_err(ClientError::from)
                                     }).await;
                                     return;
@@ -851,7 +969,7 @@ impl NativeClientRuntime {
                                 if alpn == crate::service_policy::GUEST_ALPN {
                                     let _ = tokio::time::timeout_at(deadline, async {
                                         let connection = Arc::new(accepting.into_control().await?);
-                                        crate::native_services::serve_guest(connection.retain_control(), node, services, files).await
+                                        crate::native_services::serve_guest(connection.retain_control(), policy).await
                                     }).await;
                                     return;
                                 }
@@ -876,7 +994,7 @@ impl NativeClientRuntime {
                                 let _ = tokio::time::timeout_at(deadline, async {
                                     if matches!(alpn.as_slice(), ADMISSION_REQUEST_ALPN | PRECODE_REQUEST_ALPN) {
                                         let connection = Arc::new(accepting.into_control().await?);
-                                        serve_admission(connection.retain_control(), node, services, files).await
+                                        serve_admission(connection.retain_control(), node, policy).await
                                     } else {
                                         let connection = accepting.await?;
                                         let result = async {
@@ -910,6 +1028,7 @@ impl NativeClientRuntime {
         };
         let drop_cancel = cancel.clone().drop_guard();
         Ok(Self {
+            policy,
             service_handles,
             service_sync_notify,
             node,
@@ -930,11 +1049,14 @@ impl NativeClientRuntime {
             ),
             desktop_input,
             desktop_stream,
+            virtual_network,
+            _virtual_network_owner: virtual_network_owner,
             link_probes,
             cancel,
             _drop_cancel: drop_cancel,
             listener: Mutex::new(Some(listener)),
             removal_commits,
+            recovery_export_origin: RecoveryExportOrigin(rand::random()),
             recovery_saved,
             replacement_ready,
             admission_operation: Mutex::new(()),
@@ -945,44 +1067,87 @@ impl NativeClientRuntime {
 
 #[derive(Clone)]
 struct MemberSessionRegistry {
-    mounted: Arc<std::sync::Mutex<std::collections::HashSet<usize>>>,
+    mounted: Arc<MountedSessions>,
     tasks: tokio_util::task::TaskTracker,
     cancel: CancellationToken,
+}
+
+type MountedSessions = std::sync::Mutex<BTreeMap<EndpointId, MemberDatagramOwner>>;
+
+struct MemberSessionMount {
+    sessions: Arc<MountedSessions>,
+    peer: EndpointId,
+    lease: DatagramLease,
+}
+
+impl Drop for MemberSessionMount {
+    fn drop(&mut self) {
+        let mut mounted = self.sessions.lock().unwrap();
+        if mounted
+            .get(&self.peer)
+            .is_some_and(|owner| self.lease.belongs_to(&owner.scheduler))
+        {
+            mounted.remove(&self.peer);
+        }
+    }
 }
 
 impl MemberSessionRegistry {
     fn new(cancel: CancellationToken) -> Self {
         Self {
-            mounted: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            mounted: Arc::default(),
             tasks: tokio_util::task::TaskTracker::new(),
             cancel,
         }
     }
 
-    fn try_spawn<F>(&self, stable_id: usize, alive: bool, start: impl FnOnce() -> F) -> bool
+    fn try_spawn<F>(
+        &self,
+        peer: EndpointId,
+        stable_id: usize,
+        is_current: impl FnOnce() -> bool,
+        start: impl FnOnce(CancellationToken) -> (MemberDatagramOwner, F),
+    ) -> Option<DatagramLease>
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        if !alive || self.cancel.is_cancelled() || self.tasks.is_closed() {
-            return false;
+        // Check selection and publish the owner under the same lock. A late
+        // accept must not replace a newer dial, or see a half-mounted writer.
+        let mut mounted = self.mounted.lock().unwrap();
+        if self.cancel.is_cancelled() || self.tasks.is_closed() || !is_current() {
+            return None;
         }
+        if let Some(owner) = mounted.get(&peer)
+            && owner.stable_id == stable_id
         {
-            let mut mounted = self.mounted.lock().unwrap();
-            if self.cancel.is_cancelled() || self.tasks.is_closed() || !mounted.insert(stable_id) {
-                return false;
-            }
+            return Some(owner.scheduler.lease());
         }
-        let mounted = self.mounted.clone();
-        let task = start();
-        self.tasks.spawn(async move {
+        let (owner, task) = start(self.cancel.clone());
+        let lease = owner.scheduler.lease();
+        // Drop synchronously, even if the previous reader is still draining.
+        drop(mounted.insert(peer, owner));
+        let mount = MemberSessionMount {
+            sessions: self.mounted.clone(),
+            peer,
+            lease: lease.clone(),
+        };
+        // Register before close_and_wait can run, but release the lock before
+        // handing Tokio a future whose drop guard also takes it.
+        let session = self.tasks.track_future(async move {
+            let _mount = mount;
             task.await;
-            mounted.lock().unwrap().remove(&stable_id);
         });
-        true
+        drop(mounted);
+        tokio::spawn(session);
+        Some(lease)
     }
 
     async fn close_and_wait(&self) {
-        self.tasks.close();
+        {
+            let mut mounted = self.mounted.lock().unwrap();
+            self.tasks.close();
+            mounted.clear();
+        }
         self.tasks.wait().await;
     }
 }
@@ -991,35 +1156,50 @@ fn mount_member_session(
     registry: &MemberSessionRegistry,
     members: &native_member_services::MemberServices,
     resources: &Arc<ResourceEndpoint>,
-    connection: iroh::endpoint::MemberConnection,
-) -> bool {
+    connection: &iroh::endpoint::MemberConnection,
+) -> Option<DatagramLease> {
+    let peer = connection.remote_id();
     let stable_id = connection.stable_id();
-    let alive = connection.close_reason().is_none();
-    registry.try_spawn(stable_id, alive, || {
-        let relay_registration = members.member_relay.transport.track(&connection);
-        let path_events = connection.path_events();
-        let link_events = native_member_links::session_events(&connection);
-        let members = members.clone();
-        let resources = resources.clone();
-        async move {
-            let _relay_registration = relay_registration;
-            if connection.side().is_server() {
-                resources.schedule_member_contact_observation(
+    registry.try_spawn(
+        peer,
+        stable_id,
+        || {
+            resources.member_fusion.as_ref().is_some_and(|(fusion, _)| {
+                fusion
+                    .selected_connection(peer)
+                    .is_some_and(|live| live.stable_id() == stable_id)
+            })
+        },
+        |cancel| {
+            let owner = MemberDatagramOwner::mount(connection, cancel);
+            let scheduler = owner.scheduler.clone();
+            let relay_registration = members.member_relay.transport.track(connection);
+            let path_events = connection.path_events();
+            let link_events = native_member_links::session_events(connection);
+            let connection = connection.clone();
+            let members = members.clone();
+            let resources = resources.clone();
+            (owner, async move {
+                let _relay_registration = relay_registration;
+                if connection.side().is_server() {
+                    resources.schedule_member_contact_observation(
+                        connection.clone(),
+                        "could not save inbound member data path",
+                    );
+                }
+                let serving = Box::pin(native_member_services::receive(
                     connection.clone(),
-                    "could not save inbound member data path",
+                    members,
+                    path_events,
+                    scheduler,
+                ));
+                tokio::join!(
+                    native_member_links::observe_session(&connection, &resources, link_events),
+                    serving
                 );
-            }
-            let serving = Box::pin(native_member_services::receive(
-                connection.clone(),
-                members,
-                path_events,
-            ));
-            tokio::join!(
-                native_member_links::observe_session(&connection, &resources, link_events),
-                serving
-            );
-        }
-    })
+            })
+        },
+    )
 }
 
 impl NativeClient {
@@ -1027,6 +1207,311 @@ impl NativeClient {
         let client_runtime = self.runtime();
         let node = client_runtime.node.lock().await;
         client_runtime.status_of(&node).await
+    }
+}
+
+impl NativeClient {
+    pub async fn virtual_network_status(&self) -> VirtualNetworkStatusDto {
+        let runtime = self.runtime();
+        let node = runtime.node.lock().await;
+        runtime
+            .virtual_network
+            .update_device_names(&node.device_naming.names);
+        runtime.virtual_network.status()
+    }
+
+    pub async fn set_virtual_network_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<VirtualNetworkStatusDto, ClientError> {
+        self.runtime().virtual_network.set_enabled(enabled).await
+    }
+
+    pub async fn set_virtual_network_pool(
+        &self,
+        ipv4_cidr: String,
+        ipv6_ula: Option<String>,
+    ) -> Result<VirtualNetworkStatusDto, ClientError> {
+        self.runtime()
+            .virtual_network
+            .set_pool(ipv4_cidr, ipv6_ula)
+            .await
+    }
+
+    pub async fn claim_virtual_network_conflict_ip(
+        &self,
+        ipv4: Option<Ipv4Addr>,
+        ipv6: Option<std::net::Ipv6Addr>,
+    ) -> Result<VirtualNetworkStatusDto, ClientError> {
+        self.runtime()
+            .virtual_network
+            .claim_conflict_ip(ipv4, ipv6)
+            .await
+    }
+
+    pub async fn claim_virtual_network_ip_salt(
+        &self,
+        ipv4_salt: Option<u32>,
+        ipv6_salt: Option<u32>,
+    ) -> Result<VirtualNetworkStatusDto, ClientError> {
+        self.runtime()
+            .virtual_network
+            .claim_ip_salt(ipv4_salt, ipv6_salt)
+            .await
+    }
+
+    pub async fn list_virtual_network_routes(
+        &self,
+    ) -> Result<Vec<SubnetRouteViewDto>, ClientError> {
+        self.runtime().virtual_network.list_routes()
+    }
+
+    pub async fn advertise_virtual_network_route(
+        &self,
+        cidr: String,
+        label: Option<String>,
+        route_id: Option<String>,
+    ) -> Result<SubnetRouteViewDto, ClientError> {
+        self.runtime()
+            .virtual_network
+            .advertise_route(cidr, label, route_id)
+            .await
+    }
+
+    pub async fn advertise_virtual_network_route_ex(
+        &self,
+        cidr: String,
+        label: Option<String>,
+        backup_for: Option<String>,
+    ) -> Result<([u8; 32], SubnetRouteViewDto), ClientError> {
+        self.runtime()
+            .virtual_network
+            .advertise_route_ex(cidr, label, None, backup_for)
+            .await
+    }
+
+    pub async fn advertise_virtual_network_offer(
+        &self,
+        cidr: String,
+        label: Option<String>,
+        route_id: Option<String>,
+        backup_for_route_id: Option<String>,
+    ) -> Result<miocube_types::DigestId, ClientError> {
+        self.runtime()
+            .virtual_network
+            .advertise_offer(cidr, label, route_id, backup_for_route_id)
+            .await
+    }
+
+    pub async fn unaccept_virtual_network_route_view(
+        &self,
+        route_id: String,
+    ) -> Result<SubnetRouteViewDto, ClientError> {
+        self.runtime()
+            .virtual_network
+            .unaccept_route_view(route_id)
+            .await
+    }
+
+    pub async fn approve_virtual_network_offer(
+        &self,
+        offer_id: [u8; 32],
+        approve_as_backup_for: Option<String>,
+        priority: Option<u16>,
+    ) -> Result<(String, u32), ClientError> {
+        self.runtime()
+            .virtual_network
+            .approve_offer(
+                SubnetOfferTarget::Id(miocube_types::DigestId::from_bytes(offer_id)),
+                approve_as_backup_for.as_deref(),
+                priority,
+            )
+            .await
+    }
+
+    pub async fn revoke_virtual_network_offer(
+        &self,
+        offer_id: [u8; 32],
+    ) -> Result<Vec<SubnetRouteViewDto>, ClientError> {
+        let runtime = self.runtime();
+        runtime
+            .virtual_network
+            .revoke_offer(SubnetOfferTarget::Id(miocube_types::DigestId::from_bytes(
+                offer_id,
+            )))
+            .await?;
+        runtime.virtual_network.list_routes()
+    }
+
+    pub async fn withdraw_virtual_network_offer(
+        &self,
+        offer_id: [u8; 32],
+    ) -> Result<Vec<SubnetRouteViewDto>, ClientError> {
+        let runtime = self.runtime();
+        runtime
+            .virtual_network
+            .withdraw_offer(SubnetOfferTarget::Id(miocube_types::DigestId::from_bytes(
+                offer_id,
+            )))
+            .await?;
+        runtime.virtual_network.list_routes()
+    }
+
+    pub async fn withdraw_virtual_network_route(
+        &self,
+        route_id: String,
+    ) -> Result<Vec<SubnetRouteViewDto>, ClientError> {
+        self.runtime()
+            .virtual_network
+            .withdraw_route(route_id)
+            .await
+    }
+
+    pub async fn approve_virtual_network_route(
+        &self,
+        route_id: String,
+        provider: VerifyingKey,
+    ) -> Result<SubnetRouteViewDto, ClientError> {
+        self.runtime()
+            .virtual_network
+            .approve_route(route_id, provider)
+            .await
+    }
+
+    pub async fn revoke_virtual_network_route_approval(
+        &self,
+        route_id: String,
+        provider: VerifyingKey,
+    ) -> Result<Vec<SubnetRouteViewDto>, ClientError> {
+        self.runtime()
+            .virtual_network
+            .revoke_route_approval(route_id, provider)
+            .await
+    }
+
+    pub async fn accept_virtual_network_route(
+        &self,
+        route_id: String,
+        mode: SubnetAcceptMode,
+        preferred_provider: Option<VerifyingKey>,
+    ) -> Result<SubnetRouteViewDto, ClientError> {
+        self.runtime()
+            .virtual_network
+            .accept_route(route_id, mode, preferred_provider)
+            .await
+    }
+
+    pub async fn unaccept_virtual_network_route(
+        &self,
+        route_id: String,
+    ) -> Result<Vec<SubnetRouteViewDto>, ClientError> {
+        self.runtime()
+            .virtual_network
+            .unaccept_route(route_id)
+            .await
+    }
+
+    pub async fn get_virtual_network_acl(
+        &self,
+        provider: Option<VerifyingKey>,
+    ) -> Result<VirtualNetworkAclSnapshotDto, ClientError> {
+        self.runtime().virtual_network.get_acl(provider)
+    }
+
+    pub async fn update_virtual_ip_rule(
+        &self,
+        provider: Option<VerifyingKey>,
+        peer: VerifyingKey,
+        selector: VirtualNetworkSelectorDto,
+        effect: Option<VirtualNetworkRuleEffect>,
+    ) -> Result<VirtualNetworkAclSnapshotDto, ClientError> {
+        self.runtime()
+            .virtual_network
+            .set_rule(
+                provider,
+                peer,
+                VirtualNetworkRuleTarget::VirtualIp,
+                selector,
+                effect,
+            )
+            .await
+    }
+
+    pub async fn update_subnet_rule(
+        &self,
+        provider: Option<VerifyingKey>,
+        route_id: String,
+        peer: VerifyingKey,
+        sub_prefix: Option<String>,
+        selector: VirtualNetworkSelectorDto,
+        effect: Option<VirtualNetworkRuleEffect>,
+    ) -> Result<VirtualNetworkAclSnapshotDto, ClientError> {
+        self.runtime()
+            .virtual_network
+            .set_rule(
+                provider,
+                peer,
+                VirtualNetworkRuleTarget::Subnet {
+                    route_id: &route_id,
+                    sub_prefix: sub_prefix.as_deref(),
+                },
+                selector,
+                effect,
+            )
+            .await
+    }
+
+    pub async fn set_virtual_ip_acl(
+        &self,
+        provider: VerifyingKey,
+        rules: Vec<VirtualIpRuleDto>,
+    ) -> Result<VirtualNetworkAclSnapshotDto, ClientError> {
+        self.runtime()
+            .virtual_network
+            .set_virtual_ip_acl(provider, rules)
+            .await
+    }
+
+    pub async fn set_subnet_acl(
+        &self,
+        provider: VerifyingKey,
+        rules: Vec<SubnetRuleDto>,
+    ) -> Result<VirtualNetworkAclSnapshotDto, ClientError> {
+        self.runtime()
+            .virtual_network
+            .set_subnet_acl(provider, rules)
+            .await
+    }
+
+    pub fn set_virtual_network_service_mode(&self, service_mode: bool) {
+        let mut host = self.host.write().expect("native host capabilities");
+        host.windows_service = service_mode;
+        self.runtime()
+            .virtual_network
+            .set_service_mode(service_mode);
+    }
+
+    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    pub fn observe_test_vn_send(
+        &self,
+        peer: EndpointId,
+        budget: usize,
+    ) -> Option<impl Fn() -> u64 + use<>> {
+        self.runtime()
+            .virtual_network
+            .observe_test_vn_send(peer, budget)
+    }
+
+    #[cfg(any(test, feature = "miopunch-test-hooks"))]
+    pub async fn install_test_virtual_network_tun(
+        &self,
+        tun: Arc<dyn crate::virtual_network::tun::TunDriver>,
+        allow_loopback_lan: bool,
+    ) {
+        self.runtime()
+            .virtual_network
+            .install_test_tun(tun, allow_loopback_lan)
+            .await;
     }
 }
 
@@ -1270,56 +1755,13 @@ impl NativeClient {
     ) -> Result<(), ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
-        let _writer =
-            crate::native_services::NativeServices::lock_policy_writer(&client_runtime.services)
-                .await;
-        let node = client_runtime.node.lock().await;
-        {
-            let mut services = client_runtime.services.lock().await;
-            let access = services.access(&node).await?;
-            if node.admission_stage() != AdmissionStage::Complete && access.guest_pairs().is_empty()
-            {
-                return Err("membership required".into());
-            }
-            services
-                .refresh_access(&node, &client_runtime.files)
-                .await?;
-        }
-        client_runtime.files.enable(directory).await?;
-        if let Err(error) = client_runtime
-            .services
-            .lock()
-            .await
-            .declare_files(&node, &client_runtime.files, true)
-            .await
-        {
-            client_runtime.files.disable().await;
-            return Err(error);
-        }
-        client_runtime.notify_service_sync();
-        Ok(())
-    }
-}
-
-impl NativeClientRuntime {
-    async fn disable_files(&self) -> Result<(), ClientError> {
-        self.files.disable().await;
-        let _writer =
-            crate::native_services::NativeServices::lock_policy_writer(&self.services).await;
-        let node = self.node.lock().await;
-        self.services
-            .lock()
-            .await
-            .declare_files(&node, &self.files, false)
-            .await?;
-        self.notify_service_sync();
-        Ok(())
+        client_runtime.policy.enable_file_receiver(directory).await
     }
 }
 
 impl NativeClient {
     pub async fn disable_files(&self) -> Result<(), ClientError> {
-        self.runtime().disable_files().await
+        self.runtime().policy.disable_file_receiver().await
     }
     pub fn files_enabled(&self) -> bool {
         let client_runtime = self.runtime();
@@ -1478,18 +1920,7 @@ impl NativeClient {
     async fn ready_file_sender(&self) -> Result<Arc<NativeClientRuntime>, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
-        {
-            let node = client_runtime.node.lock().await;
-            let mut services = client_runtime.services.lock().await;
-            let access = services.access(&node).await?;
-            if node.admission_stage() != AdmissionStage::Complete && access.guest_pairs().is_empty()
-            {
-                return Err("membership required".into());
-            }
-            services
-                .refresh_access(&node, &client_runtime.files)
-                .await?;
-        }
+        client_runtime.policy.refresh_file_access().await?;
         Ok(client_runtime)
     }
 
@@ -1759,22 +2190,27 @@ impl NativeClient {
     ) -> Result<(), ClientError> {
         let client_runtime = self.runtime();
         let _operation = client_runtime.admission_operation.lock().await;
-        let mut node = client_runtime.node.lock().await;
-        if !node.store.known_removed(node.node_key.verifying_key()) {
-            return Err("no ended membership to rejoin".into());
-        }
-        let code = invitation.code()?;
-        if let Some(saved) = crate::client_contact::load_invitation(&node)? {
-            let same_code = code == saved.code()?;
-            if node.rejoin_pending && same_code && invitation.material()? == saved.material()? {
-                return Ok(());
-            }
-            if code.is_some() && same_code {
-                return Err("rejoining with a precode requires a new code".into());
-            }
-        }
         client_runtime
-            .start_admission_attempt(&mut node, invitation)
+            .policy
+            .update_membership(async |node| {
+                if !node.store.known_removed(node.node_key.verifying_key()) {
+                    return Err("no ended membership to rejoin".into());
+                }
+                let code = invitation.code()?;
+                if let Some(saved) = crate::client_contact::load_invitation(node)? {
+                    let same_code = code == saved.code()?;
+                    if node.rejoin_pending
+                        && same_code
+                        && invitation.material()? == saved.material()?
+                    {
+                        return Ok(());
+                    }
+                    if code.is_some() && same_code {
+                        return Err("rejoining with a precode requires a new code".into());
+                    }
+                }
+                NativeClientRuntime::start_admission_attempt(node, invitation).await
+            })
             .await
     }
 }
@@ -1788,16 +2224,20 @@ impl NativeClientRuntime {
         &self,
         invitation: &ClientInvitation,
     ) -> Result<(), ClientError> {
-        let mut node = self.node.lock().await;
-        let removed = node.membership_ended();
-        if invitation.code()?.is_some() || (!removed && !node.manual_request_declined().await?) {
-            return Err("no declined manual request or ended membership".into());
-        }
-        self.start_admission_attempt(&mut node, invitation).await
+        self.policy
+            .update_membership(async |node| {
+                let removed = node.membership_ended();
+                if invitation.code()?.is_some()
+                    || (!removed && !node.manual_request_declined().await?)
+                {
+                    return Err("no declined manual request or ended membership".into());
+                }
+                Self::start_admission_attempt(node, invitation).await
+            })
+            .await
     }
 
     async fn start_admission_attempt(
-        &self,
         node: &mut NativeNetwork,
         invitation: &ClientInvitation,
     ) -> Result<(), ClientError> {
@@ -1811,11 +2251,6 @@ impl NativeClientRuntime {
         )?;
         node.save_resource_configuration(&config)?;
         node.begin_rejoin_with_contact(material, Some(invitation))
-            .await?;
-        self.services
-            .lock()
-            .await
-            .refresh_access(node, &self.files)
             .await?;
         Ok(())
     }
@@ -1832,15 +2267,10 @@ impl NativeClient {
     pub async fn approve(&self, request: &AdmissionRequest) -> Result<AdmissionStage, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
-        let mut node = client_runtime.node.lock().await;
-        let stage = node.approve_manual_admission(request).await?.stage;
         client_runtime
-            .services
-            .lock()
+            .policy
+            .update_membership(async |node| Ok(node.approve_manual_admission(request).await?.stage))
             .await
-            .refresh_access(&node, &client_runtime.files)
-            .await?;
-        Ok(stage)
     }
     /// Resume the same durable SDK attempt. Complete is returned only after
     /// verified membership and the current admission secret have been saved.
@@ -1939,12 +2369,10 @@ impl NativeClientRuntime {
     ) -> Result<AdmissionStage, ClientError> {
         let code = invitation.code()?;
         if let Some(code) = &code {
-            let mut node = self.node.lock().await;
-            Self::select_precode(&mut node, code, invitation, None).await?;
-            self.services
-                .lock()
-                .await
-                .refresh_access(&node, &self.files)
+            self.policy
+                .update_membership(async |node| {
+                    Self::select_precode(node, code, invitation, None).await
+                })
                 .await?;
         } else {
             let node = self.node.lock().await;
@@ -1971,32 +2399,22 @@ impl NativeClientRuntime {
                 },
             )
             .await?;
-        let result = async {
-            let mut node = self.node.lock().await;
-            let exchange = if let Some(code) = &code {
-                node.request_precode_admission(&connection, code).await?
-            } else {
-                node.request_manual_admission(&connection).await?
-            };
-            if let ManualExchange::Materials(delivery) = exchange {
-                if save {
-                    let result = node.complete_manual_admission(delivery).await;
-                    self.services
-                        .lock()
-                        .await
-                        .refresh_access(&node, &self.files)
-                        .await?;
-                    return Ok(result?);
+        let result = self
+            .policy
+            .update_membership(async |node| {
+                let exchange = if let Some(code) = &code {
+                    node.request_precode_admission(&connection, code).await?
+                } else {
+                    node.request_manual_admission(&connection).await?
+                };
+                if let ManualExchange::Materials(delivery) = exchange
+                    && save
+                {
+                    return Ok(node.complete_manual_admission(delivery).await?);
                 }
-            }
-            self.services
-                .lock()
-                .await
-                .refresh_access(&node, &self.files)
-                .await?;
-            Ok(node.admission_stage())
-        }
-        .await;
+                Ok(node.admission_stage())
+            })
+            .await;
         connection.close(0u32.into(), b"client admission ended");
         result
     }
@@ -2101,6 +2519,7 @@ impl NativeClientRuntime {
     /// close the durable store. Identity and authorization remain on disk.
     pub(crate) async fn stop_transport(&self) -> Result<(), ClientError> {
         self.cancel.cancel();
+        self.virtual_network.close().await;
         self.desktop_input.close().await;
         if let Some(listener) = self.listener.lock().await.take() {
             listener.await?;
@@ -2133,16 +2552,7 @@ impl NativeClientRuntime {
         let clipboard_stop = self.disable_clipboard().await;
         self.clipboard.close().await;
         self.files.close().await;
-        let service_stop = {
-            let _writer =
-                crate::native_services::NativeServices::lock_policy_writer(&self.services).await;
-            let node = self.node.lock().await;
-            self.services
-                .lock()
-                .await
-                .declare_files(&node, &self.files, false)
-                .await
-        };
+        let service_stop = self.policy.file_receiver_closed().await;
         let contacts_stop = if let Some(contacts) = &self.resources.member_contacts {
             contacts.refresh_async().await
         } else {
@@ -2153,6 +2563,7 @@ impl NativeClientRuntime {
             .map_err(|_| "client resources still owned")?
             .close()
             .await;
+        drop(self.policy);
         Arc::try_unwrap(self.node)
             .map_err(|_| "client node still owned")?
             .into_inner()
@@ -2274,6 +2685,55 @@ impl NativeClientRuntime {
 }
 
 impl NativeClient {
+    pub async fn prepare_recovery_file(
+        &self,
+        passphrase: &str,
+    ) -> Result<(String, RecoveryExportOrigin), ClientError> {
+        let runtime = self.runtime();
+        let card = Self::recovery_card_for_render(&runtime).await?;
+        Ok((
+            card.export_encrypted(passphrase)?,
+            runtime.recovery_export_origin,
+        ))
+    }
+
+    /// The file adapter calls this only after the final destination was written.
+    pub async fn record_recovery_file_delivery(
+        &self,
+        origin: RecoveryExportOrigin,
+    ) -> Result<(), ClientError> {
+        let _transition = self.migration.transition.lock().await;
+        let runtime = self.runtime();
+        let node = runtime.node.lock().await;
+        runtime.record_recovery_file_delivery(&node, origin)
+    }
+}
+
+impl NativeClientRuntime {
+    pub(crate) fn record_recovery_file_delivery(
+        &self,
+        node: &NativeNetwork,
+        origin: RecoveryExportOrigin,
+    ) -> Result<(), ClientError> {
+        if origin != self.recovery_export_origin || self.cancel.is_cancelled() {
+            return Err("节点已切换，未登记此次恢复卡导出。".into());
+        }
+        recovery_state(node)?
+            .ok_or("no genesis credential")?
+            .record_export(node)
+    }
+}
+
+impl RecoverySave {
+    fn record_export(mut self, node: &NativeNetwork) -> Result<(), ClientError> {
+        self.exported = true;
+        save_recovery_state(node, &self)?;
+        node.store.changes.publish();
+        Ok(())
+    }
+}
+
+impl NativeClient {
     /// Explicit secret-bearing return for a private save/print operation.
     /// Export does not acknowledge that the user saved the card.
     pub async fn export_recovery_card(
@@ -2301,7 +2761,7 @@ impl NativeClient {
         let client_runtime = self.runtime();
         let node = client_runtime.node.lock().await;
         let credential = node.saved_genesis_credential()?;
-        let mut state = recovery_state(&node)?.ok_or("no genesis credential")?;
+        let state = recovery_state(&node)?.ok_or("no genesis credential")?;
         let card = credential.recovery_card();
         let text = card.export(password)?;
         if let Some(path) = destination {
@@ -2312,21 +2772,20 @@ impl NativeClient {
                 .unwrap_or_else(|| Path::new("."));
             crate::native_files::sync_directory(parent)?;
         }
-        state.exported = true;
-        save_recovery_state(&node, &state)?;
-        node.store.changes.publish();
+        state.record_export(&node)?;
         Ok(text)
     }
 
     /// Generates the recovery card text WITHOUT mutating `recovery_state.exported`.
-    /// Callers writing the file in another process (e.g. Medium-IL Windows User
-    /// Companion) must call [`Self::mark_recovery_exported`] only after durable
-    /// local write succeeds.
+    /// For deferred file delivery use [`Self::prepare_recovery_file`] so the final
+    /// write is recorded against the runtime that rendered the card.
     pub async fn render_recovery_card(
         &self,
         password: Option<&str>,
     ) -> Result<String, ClientError> {
-        Ok(self.recovery_card_for_render().await?.export(password)?)
+        Ok(Self::recovery_card_for_render(&self.runtime())
+            .await?
+            .export(password)?)
     }
 
     /// Render a plaintext paper card in memory after explicit confirmation.
@@ -2334,17 +2793,15 @@ impl NativeClient {
         &self,
         confirmation: crate::recovery_card::PlaintextPaperConfirmation,
     ) -> Result<zeroize::Zeroizing<String>, ClientError> {
-        Ok(self
-            .recovery_card_for_render()
+        Ok(Self::recovery_card_for_render(&self.runtime())
             .await?
             .export_paper(confirmation))
     }
 
     async fn recovery_card_for_render(
-        &self,
+        runtime: &NativeClientRuntime,
     ) -> Result<crate::recovery_card::RecoveryCard, ClientError> {
-        let client_runtime = self.runtime();
-        let node = client_runtime.node.lock().await;
+        let node = runtime.node.lock().await;
         let credential = node.saved_genesis_credential()?;
         let _ = recovery_state(&node)?.ok_or("no genesis credential")?;
         Ok(credential.recovery_card())
@@ -2355,11 +2812,9 @@ impl NativeClient {
     pub async fn mark_recovery_exported(&self) -> Result<(), ClientError> {
         let client_runtime = self.runtime();
         let node = client_runtime.node.lock().await;
-        let mut state = recovery_state(&node)?.ok_or("no genesis credential")?;
-        state.exported = true;
-        save_recovery_state(&node, &state)?;
-        node.store.changes.publish();
-        Ok(())
+        recovery_state(&node)?
+            .ok_or("no genesis credential")?
+            .record_export(&node)
     }
     /// User confirmation only. No password or read-back test is required.
     /// Retrying this confirmation does not create a new network or credential.
@@ -2378,8 +2833,84 @@ impl NativeClient {
         Ok(())
     }
 }
+// A bare NativeClient has no LocalApiServer generation task to push service
+// edits. Use the same signed member exchange and its existing contact budget.
+async fn sync_virtual_network_edits(
+    members: native_member_services::MemberServices,
+    policy: Arc<PolicyCommits>,
+    removal_commits: tokio_util::task::TaskTracker,
+) {
+    use crate::service_protocol::MemberSyncMode;
+    use futures_util::{StreamExt, stream};
+
+    let mut retry = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = members.virtual_network.signed_edit() => {
+                let (_, gate) = members.resources.member_fusion.as_ref().expect("native client member owner");
+                retry = gate.member_contact_peers();
+            }
+            _ = tokio::time::sleep(Duration::from_secs(4)), if !retry.is_empty() => {}
+        }
+        retry = stream::iter(retry.into_iter())
+            .map(|peer| {
+                let members = &members;
+                let policy = &policy;
+                let removal_commits = &removal_commits;
+                async move {
+                    let (_, gate) = members
+                        .resources
+                        .member_fusion
+                        .as_ref()
+                        .expect("native client member owner");
+                    if !gate.member_contact_allowed(peer) {
+                        return None;
+                    }
+                    let deadline = members.resources.contact_deadline();
+                    let Ok((connection, attempt)) = members
+                        .resources
+                        .connect_data_attempt(
+                            EndpointAddr::new(peer),
+                            crate::service_policy::POLICY_ALPN,
+                            ContactClass::Background,
+                            deadline,
+                        )
+                        .await
+                    else {
+                        return Some(peer);
+                    };
+                    let result = crate::native_services::sync_member(
+                        &connection,
+                        policy,
+                        MemberSyncMode::Full,
+                        deadline.into(),
+                        removal_commits,
+                    )
+                    .await;
+                    connection.close(0u32.into(), b"virtual network policy exchange ended");
+                    match result {
+                        Ok(()) => {
+                            attempt.succeeded();
+                            None
+                        }
+                        Err(error) => {
+                            attempt.failed(error.to_string());
+                            Some(peer)
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(4)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
+    }
+}
+
 async fn sync_member_management(
     members: native_member_services::MemberServices,
+    policy: Arc<PolicyCommits>,
     resources: Arc<crate::resources::ResourceEndpoint>,
     gate: crate::admission_gate::AdmissionGate,
     recovery_saved: Arc<AtomicBool>,
@@ -2447,9 +2978,7 @@ async fn sync_member_management(
         // Keep transport expiry outside the durable management transaction.
         let result = crate::native_services::sync_member(
             &connection,
-            &members.node,
-            &members.policies,
-            &members.files,
+            &policy,
             MemberSyncMode::Management,
             deadline.into(),
             &removal_commits,
@@ -2582,16 +3111,13 @@ async fn resume_admission_receipt(
 async fn serve_admission(
     connection: ControlOwner,
     node: Arc<Mutex<NativeNetwork>>,
-    services: Arc<Mutex<crate::native_services::NativeServices>>,
-    files: Arc<crate::native_file_transfer::NativeFiles>,
+    policy: Arc<PolicyCommits>,
 ) -> Result<(), ClientError> {
     let precode = connection.alpn() == PRECODE_REQUEST_ALPN;
     let result = crate::manual_admission::serve_shared_admission(&node, &connection, precode).await;
     // Admission can save membership before secret delivery ends. Publish that
     // same verified view to an already enabled service on either outcome.
-    let node = node.lock().await;
-    services.lock().await.refresh_access(&node, &files).await?;
-    drop(node);
+    policy.refresh_access().await?;
     if let Err(error) = result {
         connection.close(0u32.into(), b"client admission failed");
         return Err(error.into());
@@ -2610,6 +3136,10 @@ pub(crate) fn path_status(connection: &Connection) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_member_services::datagram_scheduler::{
+        DatagramScheduler,
+        test_support::{Attempts, MockSink, frame, next},
+    };
     use crate::resources::ResourceConfig;
     use std::net::Ipv6Addr;
 
@@ -2679,15 +3209,16 @@ mod tests {
         provider.acknowledge_recovery_saved().await.unwrap();
         let invitation = provider.invitation().await.unwrap();
         let path = work.path().join("applicant");
-        let applicant = NativeClient::join_configured(
-            &path,
-            &invitation,
-            Ipv4Addr::LOCALHOST,
-            resources,
-            Some(&DeviceAlias::new("Laptop before approval").unwrap()),
-        )
-        .await
-        .unwrap();
+        let applicant = NativeHostCapabilities::default()
+            .join(
+                &path,
+                &invitation,
+                Ipv4Addr::LOCALHOST,
+                resources,
+                Some(&DeviceAlias::new("Laptop before approval").unwrap()),
+            )
+            .await
+            .unwrap();
         let id = applicant.status().await.node.node_id;
         assert_ne!(id, provider.status().await.node.node_id);
         assert_eq!(
@@ -3035,7 +3566,7 @@ mod tests {
         let actual = std::net::SocketAddr::from((Ipv6Addr::LOCALHOST, bound.port()));
         let peer = provider.address().id;
         let target = EndpointAddr::new(peer).with_ip_addr(actual);
-        let reply = tokio::time::timeout(Duration::from_secs(5), consumer.ping(target))
+        let reply = tokio::time::timeout(Duration::from_secs(5), consumer.ping(target.clone()))
             .await
             .unwrap()
             .unwrap();
@@ -3046,45 +3577,144 @@ mod tests {
             json!({"Ip":actual})
         );
         println!("native-ipv6 {reply}");
+        let desktop = |service| {
+            let resources = consumer.runtime().resources.clone();
+            let target = target.clone();
+            async move { resources.connect_service(target, service).await.unwrap() }
+        };
+        let (input, stream) = tokio::join!(
+            desktop(MemberService::DesktopInput),
+            desktop(MemberService::DesktopStream)
+        );
+        let motion = input.datagrams(24).expect("mounted input writer");
+        let pointer = stream.datagrams(18).expect("mounted pointer writer");
+        drop((input, stream));
         consumer.close().await.unwrap();
+        for sender in [motion, pointer] {
+            assert_eq!(
+                sender.send(b"late").unwrap_err().kind(),
+                std::io::ErrorKind::BrokenPipe
+            );
+        }
         provider.close().await.unwrap();
+    }
+
+    fn mock_session(
+        registry: &MemberSessionRegistry,
+        peer: EndpointId,
+        stable_id: usize,
+    ) -> (DatagramLease, Attempts, tokio::sync::oneshot::Sender<()>) {
+        let (started, attempts) = tokio::sync::mpsc::unbounded_channel();
+        let (exit, wait) = tokio::sync::oneshot::channel();
+        let lease = registry
+            .try_spawn(
+                peer,
+                stable_id,
+                || true,
+                |cancel| {
+                    let sink = MockSink {
+                        started,
+                        recalled: Default::default(),
+                    };
+                    let owner = MemberDatagramOwner {
+                        stable_id,
+                        scheduler: DatagramScheduler::spawn(sink, cancel),
+                    };
+                    (owner, async move { wait.await.unwrap() })
+                },
+            )
+            .unwrap();
+        (lease, attempts, exit)
+    }
+
+    fn no_new_session(
+        registry: &MemberSessionRegistry,
+        peer: EndpointId,
+        stable_id: usize,
+        current: bool,
+    ) -> Option<DatagramLease> {
+        registry.try_spawn::<std::future::Ready<()>>(
+            peer,
+            stable_id,
+            || current,
+            |_| panic!("unexpected session mount"),
+        )
+    }
+
+    async fn wait_for_sessions(registry: &MemberSessionRegistry, remaining: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while registry.tasks.len() != remaining {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("exited session releases its mounted entry");
     }
 
     #[tokio::test]
     async fn member_session_registry_mounts_idempotently_and_reclaims_on_exit() {
         let cancel = CancellationToken::new();
         let registry = MemberSessionRegistry::new(cancel.clone());
-        let gate = Arc::new(tokio::sync::Notify::new());
-        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-
-        // Dead session is rejected immediately.
-        assert!(!registry.try_spawn(7, false, || async {}));
-
-        // Concurrent/duplicate inbound + outbound mounts for the same stable_id spawn once.
-        let gate_task = gate.clone();
-        let starts_task = starts.clone();
-        assert!(registry.try_spawn(42, true, move || async move {
-            starts_task.fetch_add(1, Ordering::AcqRel);
-            gate_task.notified().await;
-        }));
-        let starts_dup = starts.clone();
-        assert!(!registry.try_spawn(42, true, move || async move {
-            starts_dup.fetch_add(1, Ordering::AcqRel);
-        }));
-
-        gate.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while registry.mounted.lock().unwrap().contains(&42) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("exited session releases its mounted entry");
-        assert_eq!(starts.load(Ordering::Acquire), 1);
-
-        // After cancellation/close, new mounts are rejected.
+        let peer = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        assert!(no_new_session(&registry, peer, 7, false).is_none());
+        let (lease, mut attempts, exit) = mock_session(&registry, peer, 42);
+        let duplicate = no_new_session(&registry, peer, 42, true).unwrap();
+        let sender = duplicate.sender(2).unwrap();
+        sender.send(b"DI").unwrap();
+        let (bytes, done) = next(&mut attempts).await;
+        assert_eq!(bytes, frame(b"DI"));
+        done.send(()).unwrap();
+        exit.send(()).unwrap();
+        wait_for_sessions(&registry, 0).await;
+        assert!(registry.mounted.lock().unwrap().is_empty());
+        assert!(lease.sender(2).is_none());
+        assert!(sender.send(b"DS").is_err());
         cancel.cancel();
-        assert!(!registry.try_spawn(99, true, || async {}));
+        assert!(no_new_session(&registry, peer, 99, true).is_none());
+        registry.close_and_wait().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_member_mounts_isolate_writers_and_revoke_only_the_replaced_generation() {
+        let cancel = CancellationToken::new();
+        let registry = MemberSessionRegistry::new(cancel.clone());
+        let a = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let b = iroh::SecretKey::from_bytes(&[2; 32]).public();
+        let mount = |peer, id| {
+            let registry = registry.clone();
+            tokio::spawn(async move { mock_session(&registry, peer, id) })
+        };
+        let (first, second) = tokio::join!(mount(a, 1), mount(b, 2));
+        let (old, _old_attempts, exit_old) = first.unwrap();
+        let (other, mut other_attempts, exit_other) = second.unwrap();
+        let stale = old.sender(2).unwrap();
+        let live = other.sender(2).unwrap();
+        // Simulate VN retaining the scheduler after its session was replaced.
+        let vn = registry.mounted.lock().unwrap()[&a].scheduler.clone();
+        let (new, mut new_attempts, exit_new) = mock_session(&registry, a, 3);
+        assert!(old.sender(2).is_none());
+        assert_eq!(
+            stale.send(b"DI").unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+        assert!(!vn.enqueue_normal(vec![frame(b"late")], 1u64));
+        assert!(no_new_session(&registry, a, 1, false).is_none());
+        exit_old.send(()).unwrap();
+        wait_for_sessions(&registry, 2).await;
+        let current = new.sender(2).unwrap();
+        current.send(b"DI").unwrap();
+        live.send(b"DS").unwrap();
+        let (bytes, done) = next(&mut new_attempts).await;
+        assert_eq!(bytes, frame(b"DI"));
+        done.send(()).unwrap();
+        let (bytes, done) = next(&mut other_attempts).await;
+        assert_eq!(bytes, frame(b"DS"));
+        done.send(()).unwrap();
+        cancel.cancel();
+        assert!(current.send(b"DI").is_err());
+        assert!(live.send(b"DS").is_err());
+        exit_new.send(()).unwrap();
+        exit_other.send(()).unwrap();
         registry.close_and_wait().await;
     }
 }
@@ -3106,5 +3736,246 @@ impl NativeClient {
             .member_relay
             .as_ref()
             .map(|relay| relay.test_counts())
+    }
+}
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Debug)]
+pub struct AndroidLinkSnapshot {
+    pub name: String,
+    pub index: Option<u32>,
+    pub is_default: bool,
+    pub overlay: bool,
+    pub addresses: Vec<(std::net::IpAddr, u8)>,
+}
+
+#[cfg(target_os = "android")]
+impl NativeClient {
+    pub fn publish_android_interfaces(snapshot: Option<Vec<AndroidLinkSnapshot>>) {
+        use netwatch::interfaces::{
+            Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, Ipv6Net, State,
+        };
+        use std::net::IpAddr;
+        State::publish_android_interfaces(snapshot.map(|mut links| {
+            links.sort_by(|a, b| a.name.cmp(&b.name));
+            links
+                .into_iter()
+                .map(|mut link| {
+                    let index = link.index.unwrap_or(0);
+                    link.addresses.sort_unstable();
+                    link.addresses.dedup();
+                    let addrs = link
+                        .addresses
+                        .into_iter()
+                        .filter_map(|(ip, bits)| match ip {
+                            IpAddr::V4(ip) => Ipv4Net::new(ip, bits).ok().map(IpNet::V4),
+                            IpAddr::V6(ip) => Ipv6Net::new(ip, bits).ok().map(|net| IpNet::V6 {
+                                net,
+                                scope_id: if ip.is_unicast_link_local() { index } else { 0 },
+                                flags: Default::default(),
+                            }),
+                        })
+                        .collect();
+                    Interface::from_spec(InterfaceSpec {
+                        name: link.name,
+                        index,
+                        is_up: true,
+                        is_default_route: link.is_default,
+                        kind: if link.overlay {
+                            InterfaceKind::Tunnel
+                        } else {
+                            InterfaceKind::Regular
+                        },
+                        addrs,
+                        friendly_name: None,
+                        description: None,
+                        mac_addr: None,
+                    })
+                })
+                .collect()
+        }));
+    }
+
+    /// The Endpoint fans out to its custom transports (including TCP), as well
+    /// as refreshing its netwatch monitor and UDP/relay address observations.
+    pub async fn android_network_changed(&self) {
+        self.runtime().resources.endpoint().network_change().await;
+    }
+
+    /// # Safety
+    /// Both pointers must remain valid until process exit, and installation
+    /// must occur once, before the first endpoint reads system DNS settings.
+    pub unsafe fn install_android_jni_context(
+        vm: *mut std::ffi::c_void,
+        application: *mut std::ffi::c_void,
+    ) {
+        unsafe { iroh::dns::install_android_jni_context(vm, application) }
+    }
+
+    pub fn android_virtual_network_runtime(
+        &self,
+    ) -> miocube_types::virtual_network::VirtualNetworkRuntimeDto {
+        self.runtime().virtual_network.android_runtime_status()
+    }
+}
+
+#[cfg(target_os = "android")]
+pub mod android_clipboard {
+    use serde::{Deserialize, Serialize};
+    use std::sync::{
+        LazyLock, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    };
+    use tokio::sync::watch;
+
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    pub enum ClipboardSnapshot {
+        RelayableText {
+            item_id: String,
+            text: String,
+        },
+        ChangedNonRelayable {
+            item_id: String,
+            reason: ClipboardNonRelayableReason,
+        },
+        MioCubeOwned {
+            item_id: String,
+        },
+        Empty,
+        Unreadable {
+            reason: String,
+        },
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ClipboardNonRelayableReason {
+        Sensitive,
+        LocalSecret,
+        NonPlainText,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    pub enum ClipboardWriteResult {
+        Written { item_id: String },
+        SkippedLocalChanged { current: ClipboardSnapshot },
+        DeferredUnfocused,
+        Failed { reason: String },
+    }
+
+    pub struct ClipboardBridge {
+        pub session: fn(u64, bool),
+        pub read: fn(u64) -> ClipboardSnapshot,
+        pub write: fn(u64, &str, Option<&str>) -> ClipboardWriteResult,
+    }
+
+    static BRIDGE: OnceLock<ClipboardBridge> = OnceLock::new();
+    struct Session {
+        latest: u64,
+        active: bool,
+    }
+
+    static SESSION: Mutex<Session> = Mutex::new(Session {
+        latest: 0,
+        active: false,
+    });
+    static CHANGES: LazyLock<watch::Sender<Option<u64>>> = LazyLock::new(|| watch::channel(None).0);
+
+    pub fn allocate_clipboard_session_generation() -> Option<u64> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n <= i64::MAX as u64).then(|| n + 1)
+        })
+        .ok()
+    }
+
+    pub fn register_bridge(bridge: ClipboardBridge) {
+        let _ = BRIDGE.set(bridge);
+    }
+
+    pub fn notify_clipboard_session_started(generation: u64) {
+        if generation == 0 || generation > i64::MAX as u64 {
+            return;
+        }
+        {
+            let mut session = SESSION.lock().unwrap();
+            if generation <= session.latest {
+                return;
+            }
+            *session = Session {
+                latest: generation,
+                active: true,
+            };
+            CHANGES.send_replace(Some(generation));
+        }
+        if let Some(bridge) = BRIDGE.get() {
+            (bridge.session)(generation, true);
+        }
+    }
+
+    pub fn notify_clipboard_session_stopped(generation: u64) {
+        {
+            let mut session = SESSION.lock().unwrap();
+            if !session.active || session.latest != generation {
+                return;
+            }
+            session.active = false;
+            CHANGES.send_replace(None);
+        }
+        if let Some(bridge) = BRIDGE.get() {
+            (bridge.session)(generation, false);
+        }
+    }
+
+    pub fn is_current(generation: u64) -> bool {
+        let session = SESSION.lock().unwrap();
+        session.active && session.latest == generation
+    }
+
+    pub fn notify_changed(generation: u64) {
+        let session = SESSION.lock().unwrap();
+        if session.active && session.latest == generation {
+            CHANGES.send_replace(Some(generation));
+        }
+    }
+
+    pub fn subscribe_changes() -> watch::Receiver<Option<u64>> {
+        CHANGES.subscribe()
+    }
+
+    pub fn read_clipboard_snapshot(generation: u64) -> ClipboardSnapshot {
+        match BRIDGE.get().filter(|_| is_current(generation)) {
+            Some(bridge) => (bridge.read)(generation),
+            None => ClipboardSnapshot::Unreadable {
+                reason: "inactive clipboard session".into(),
+            },
+        }
+    }
+
+    pub fn write_remote_clipboard(
+        generation: u64,
+        text: &str,
+        expected_item_id: Option<&str>,
+    ) -> ClipboardWriteResult {
+        match BRIDGE.get().filter(|_| is_current(generation)) {
+            Some(bridge) => (bridge.write)(generation, text, expected_item_id),
+            None => ClipboardWriteResult::Failed {
+                reason: "inactive clipboard session".into(),
+            },
+        }
+    }
+
+    pub(crate) fn stop_active_session() {
+        let generation = SESSION.lock().unwrap().latest;
+        notify_clipboard_session_stopped(generation);
+    }
+}
+
+#[cfg(target_os = "android")]
+impl NativeClient {
+    pub fn android_stop_clipboard_session(&self) {
+        android_clipboard::stop_active_session();
     }
 }

@@ -13,6 +13,8 @@ mod native_service_parallel;
 mod native_service_recovery;
 #[path = "native_service_tcp_nat.rs"]
 mod native_service_tcp_nat;
+#[path = "../support/relay_gate.rs"]
+mod relay_gate;
 
 use crate::common::{grant_member_forward, grant_member_service};
 use std::{
@@ -33,7 +35,7 @@ use miopunch_native_probe::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    time::{sleep, timeout, Instant},
+    time::{Instant, sleep, timeout},
 };
 
 const IO: Duration = Duration::from_secs(5);
@@ -434,20 +436,24 @@ async fn ordinary_service_close_and_revocation_are_scoped_until_membership_ends(
         flow(provider, Protocol::Udp).is_null() && flow(consumer, Protocol::Udp).is_null()
     })
     .await;
-    assert!(timeout(
-        IO,
-        consumer.forward_exchange(target.clone(), Protocol::Udp, udp_address, b"denied", 1)
-    )
-    .await
-    .expect("the provider promptly rejects a new unauthorized UDP stream")
-    .is_err());
+    assert!(
+        timeout(
+            IO,
+            consumer.forward_exchange(target.clone(), Protocol::Udp, udp_address, b"denied", 1)
+        )
+        .await
+        .expect("the provider promptly rejects a new unauthorized UDP stream")
+        .is_err()
+    );
     let mut denied = [0; 64];
-    assert!(timeout(
-        Duration::from_millis(150),
-        udp_target.recv_from(&mut denied)
-    )
-    .await
-    .is_err());
+    assert!(
+        timeout(
+            Duration::from_millis(150),
+            udp_target.recv_from(&mut denied)
+        )
+        .await
+        .is_err()
+    );
     tcp_round_trip(
         &mut client_socket,
         &mut target_socket,
@@ -485,10 +491,12 @@ async fn ordinary_service_close_and_revocation_are_scoped_until_membership_ends(
             .unwrap(),
         0
     );
-    assert!(timeout(IO, consumer.ping(target.clone()))
-        .await
-        .expect("revoked member redial is rejected")
-        .is_err());
+    assert!(
+        timeout(IO, consumer.ping(target.clone()))
+            .await
+            .expect("revoked member redial is rejected")
+            .is_err()
+    );
     eprintln!(
         "MIO145 lifecycle client_connection={} provider_connection={} udp_revoked=true tcp_survived=true member_redial_denied=true",
         client_transport["connection"], server_transport["connection"]
@@ -560,7 +568,8 @@ async fn legacy_forward_enable_reopens_only_the_requested_protocol_and_targets()
 struct NativeStreamCut {
     pair: Pair,
     relay: iroh_relay::server::Server,
-    relay_gate: delayed_relay::RelayGate,
+    relay_gate: relay_gate::RelayGate,
+    hold_downstream: tokio::sync::watch::Sender<bool>,
     #[cfg_attr(not(feature = "nat-lab-test-hooks"), allow(dead_code))]
     target: TcpListener,
     sender: TcpStream,
@@ -573,7 +582,7 @@ struct NativeStreamCut {
 impl NativeStreamCut {
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
     fn block_direct_tcp(&self) -> [PortBlackhole; 2] {
-        use miopunch_native_probe::tcp_transport::{TcpTransport, DATA_TRANSPORT_ID};
+        use miopunch_native_probe::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport};
 
         [&self.pair.consumer, &self.pair.provider].map(|node| {
             let port = node
@@ -592,7 +601,7 @@ impl NativeStreamCut {
     }
 
     async fn new() -> Self {
-        use miopunch_native_probe::tcp_transport::{TcpTransport, DATA_TRANSPORT_ID};
+        use miopunch_native_probe::tcp_transport::{DATA_TRANSPORT_ID, TcpTransport};
         let relay = relay().await;
         let Pair {
             root,
@@ -602,7 +611,12 @@ impl NativeStreamCut {
         } = Pair::admit(relay.http_url().unwrap()).await;
         provider.close().await.unwrap();
         consumer.close().await.unwrap();
-        let relay_gate = delayed_relay::RelayGate::new(relay.http_addr().unwrap()).await;
+        let (hold_downstream, downstream_gate) = tokio::sync::watch::channel(false);
+        let relay_gate = relay_gate::RelayGate::with_downstream_gate(
+            relay.http_addr().unwrap(),
+            Some(downstream_gate),
+        )
+        .await;
         relay_gate.hold_new();
         let url = format!("http://{}/", relay_gate.address).parse().unwrap();
         let configure = |resources: &mut ResourceConfig| {
@@ -718,6 +732,7 @@ impl NativeStreamCut {
             },
             relay,
             relay_gate,
+            hold_downstream,
             target,
             sender,
             receiver,
@@ -961,13 +976,16 @@ impl PortBlackhole {
 
     fn apply(&self, action: &str) {
         for port in ["--sport", "--dport"] {
-            assert!(std::process::Command::new("iptables")
-                .args([
-                    "-w", action, "OUTPUT", "-o", "lo", "-p", self.1, port, &self.0, "-j", "DROP",
-                ])
-                .status()
-                .unwrap()
-                .success());
+            assert!(
+                std::process::Command::new("iptables")
+                    .args([
+                        "-w", action, "OUTPUT", "-o", "lo", "-p", self.1, port, &self.0, "-j",
+                        "DROP",
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
     }
 
@@ -1046,16 +1064,29 @@ async fn membership_revocation_aborts_repair_at_its_commit_checkpoint() {
         .unwrap();
     let operation: DeviceOperation = serde_json::from_value(proposal["operation"].clone()).unwrap();
     assert_eq!(
-        cut.pair.provider.execute_device_operation(operation.id).await.unwrap()["effective_locally"],
+        cut.pair
+            .provider
+            .execute_device_operation(operation.id)
+            .await
+            .unwrap()["effective_locally"],
         true
     );
     let _ = held.resume.send(());
     assert!(
-        timeout(IO, held.retained).await.expect("repair must terminate").is_err(),
+        timeout(IO, held.retained)
+            .await
+            .expect("repair must terminate")
+            .is_err(),
         "revoked repair must not retain its tentative path"
     );
     let mut bytes = [0; 8];
-    assert_eq!(timeout(IO, cut.receiver.read(&mut bytes)).await.unwrap().unwrap(), 0);
+    assert_eq!(
+        timeout(IO, cut.receiver.read(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
     wait_until(|| cut.status()[1].is_null()).await;
     cut.close().await;
 }
@@ -1071,6 +1102,10 @@ async fn membership_revocation_closes_the_original_during_native_failover() {
     cut.learn_contact(cut.relay_contact.clone()).await;
     #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
     let direct = cut.block_direct_tcp();
+    // Keep failover in flight. Relay ingress is evidence of a repair attempt,
+    // not a barrier: without holding egress the target can receive sequence 2
+    // legitimately while the remove-member operation is still being signed.
+    cut.hold_downstream.send_replace(true);
     let before_loss = cut.relay.metrics().server.bytes_recv.get();
     cut.proxy.cancel();
     cut.sender.write_all(&2u64.to_be_bytes()).await.unwrap();
@@ -1095,6 +1130,7 @@ async fn membership_revocation_closes_the_original_during_native_failover() {
             .unwrap()["effective_locally"],
         true
     );
+    cut.hold_downstream.send_replace(false);
     let mut bytes = [0; 8];
     assert_eq!(
         timeout(IO, cut.receiver.read(&mut bytes))
@@ -1105,13 +1141,15 @@ async fn membership_revocation_closes_the_original_during_native_failover() {
     );
     wait_until(|| cut.status()[1].is_null()).await;
     // The outer guard must outlast NativeClient::ping's 5-second exchange_ping budget.
-    assert!(timeout(
-        IO + Duration::from_secs(2),
-        cut.pair.consumer.ping(cut.pair.target.clone())
-    )
-    .await
-    .unwrap()
-    .is_err());
+    assert!(
+        timeout(
+            IO + Duration::from_secs(2),
+            cut.pair.consumer.ping(cut.pair.target.clone())
+        )
+        .await
+        .unwrap()
+        .is_err()
+    );
     assert!(cut.status()[1].is_null());
     cut.close().await;
 }
@@ -1192,61 +1230,60 @@ async fn verify_first_forward_reply(
     )
     .await
     .unwrap();
-    let (reply, ()) = timeout(Duration::from_secs(20), async {
-        tokio::join!(
-            async {
-                consumer
-                    .forward_exchange(
-                        contact,
-                        Protocol::Tcp,
-                        target_address,
-                        b"contact-only request",
-                        b"qualified data reply".len(),
-                    )
-                    .await
-                    .expect("the native dial must deliver the qualified native reply")
-            },
-            async {
-                let (mut socket, _) = target.accept().await.unwrap();
-                let mut request = [0; 20];
-                socket.read_exact(&mut request).await.unwrap();
-                assert_eq!(&request, b"contact-only request");
-                for (side, endpoint, peer) in [
-                    ("consumer", consumer, provider),
-                    ("provider", provider, consumer),
-                ] {
-                    let status = flow(endpoint, Protocol::Tcp);
-                    let transport = &status["transport"];
-                    assert_eq!(
-                        transport["peer"],
-                        peer.address().id.to_string(),
-                        "{side}: {status}"
-                    );
-                    assert!(transport["stream"].is_string(), "{side}: {status}");
-                    assert!(
-                        transport["initial_data_path"]["Ip"].is_string(),
-                        "{side}: {status}"
-                    );
-                    // The initial qualified path may already have handed off to a
-                    // different verified UDP path by the time the stream arrives.
-                    assert!(
-                        transport["paths"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .any(|path| path["selected"] == true
-                                && path["remote"]["Ip"].is_string()
-                                && path["last_ack_age_ms"].is_number()),
-                        "{side}: {status}"
-                    );
-                    eprintln!("MIO148 {side} {transport}");
-                }
-                socket.write_all(b"qualified data reply").await.unwrap();
-            },
-        )
-    })
-    .await
-    .expect("direct contact qualifies and releases the first native member data path");
+    let (reply, ()) =
+        timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                async {
+                    consumer
+                        .forward_exchange(
+                            contact,
+                            Protocol::Tcp,
+                            target_address,
+                            b"contact-only request",
+                            b"qualified data reply".len(),
+                        )
+                        .await
+                        .expect("the native dial must deliver the qualified native reply")
+                },
+                async {
+                    let (mut socket, _) = target.accept().await.unwrap();
+                    let mut request = [0; 20];
+                    socket.read_exact(&mut request).await.unwrap();
+                    assert_eq!(&request, b"contact-only request");
+                    for (side, endpoint, peer) in [
+                        ("consumer", consumer, provider),
+                        ("provider", provider, consumer),
+                    ] {
+                        let status = flow(endpoint, Protocol::Tcp);
+                        let transport = &status["transport"];
+                        assert_eq!(
+                            transport["peer"],
+                            peer.address().id.to_string(),
+                            "{side}: {status}"
+                        );
+                        assert!(transport["stream"].is_string(), "{side}: {status}");
+                        assert!(
+                            transport["initial_data_path"]["Ip"].is_string(),
+                            "{side}: {status}"
+                        );
+                        // The initial qualified path may already have handed off to a
+                        // different verified UDP path by the time the stream arrives.
+                        assert!(
+                            transport["paths"].as_array().unwrap().iter().any(
+                                |path| path["selected"] == true
+                                    && path["remote"]["Ip"].is_string()
+                                    && path["last_ack_age_ms"].is_number()
+                            ),
+                            "{side}: {status}"
+                        );
+                        eprintln!("MIO148 {side} {transport}");
+                    }
+                    socket.write_all(b"qualified data reply").await.unwrap();
+                },
+            )
+        })
+        .await
+        .expect("direct contact qualifies and releases the first native member data path");
     assert_eq!(reply, b"qualified data reply");
 }
 
@@ -1284,9 +1321,11 @@ async fn verify_no_forward_release(
         std::io::ErrorKind::PermissionDenied,
         "{error}"
     );
-    assert!(timeout(Duration::from_millis(150), target.accept())
-        .await
-        .is_err());
+    assert!(
+        timeout(Duration::from_millis(150), target.accept())
+            .await
+            .is_err()
+    );
     eprintln!("MIO148 data stayed closed {:?}: {error}", started.elapsed());
 }
 

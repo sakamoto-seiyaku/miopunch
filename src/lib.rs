@@ -16,21 +16,21 @@ pub use miocube_core::custody_protocol;
 pub mod daily_management;
 pub use miocube_core::data_stream;
 pub mod desktop_input;
-mod desktop_stream_wire;
 pub mod desktop_stream;
+mod desktop_stream_wire;
 use miocube_core::business_channel;
 pub use miocube_core::device_operation;
 pub use miocube_core::device_protocol;
 pub use miocube_core::file_transfer;
 pub use miocube_core::forwarding;
-pub use miocube_core::web;
 pub use miocube_core::terminal;
-mod terminal_tmux;
-mod native_terminal;
+pub use miocube_core::web;
 pub mod genesis_recovery;
+mod native_terminal;
+mod terminal_tmux;
 pub use miocube_core::management_auth;
-pub mod protocol_types;
 pub mod management_recovery;
+pub mod protocol_types;
 pub use miocube_core::management_recovery_wire;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mdns_lookup;
@@ -39,17 +39,25 @@ mod mdns_lookup_tests;
 use miocube_core::migration_progress;
 mod management_orderer;
 pub mod management_store;
-mod sqlite_shutdown;
 pub mod manual_admission;
 pub mod member_bootstrap;
+mod sqlite_shutdown;
 pub use miocube_core::member_message;
 pub use miocube_core::member_path_protocol;
 pub mod member_transport;
-use miocube_core::member_data_wire;
 use miocube_core::endpoint_crypto;
+use miocube_core::member_data_wire;
 use miocube_core::shared_member_relay;
-mod member_relay_provider;
+pub mod client_commands;
+pub mod client_host;
+#[cfg(target_os = "windows")]
+mod clipboard_file_reader;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod local_api;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod local_frame;
 mod member_contacts;
+mod member_relay_provider;
 #[cfg(not(target_arch = "wasm32"))]
 mod member_standby;
 mod message_bootstrap;
@@ -59,47 +67,44 @@ pub mod nat_mapping;
 pub mod nat_punch;
 pub mod nat_scheduler;
 pub mod nat_selector;
+mod native_admission_rotation;
 pub mod native_client;
 mod native_desktop_input;
+mod native_link_throughput;
+mod native_member_links;
+mod native_member_services;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod netcheck;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod spool_file;
+#[cfg(unix)]
+pub mod unix_local_api;
+pub mod virtual_network;
+#[cfg(target_os = "windows")]
+mod windows_clipboard_com;
 #[cfg(windows)]
 mod windows_desktop_input;
 #[cfg(windows)]
 mod windows_file_drag;
-#[cfg(target_os = "windows")]
-mod windows_clipboard_com;
-#[cfg(target_os = "windows")]
-mod clipboard_file_reader;
-mod native_admission_rotation;
-mod native_link_throughput;
-mod native_member_links;
-mod native_member_services;
-pub mod client_commands;
-pub mod client_host;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod local_api;
-#[cfg(unix)]
-pub mod unix_local_api;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod spool_file;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod netcheck;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod windows_service;
 use miocube_core::state_observation;
+#[cfg(windows)]
+pub use windows_service::ipc::connect_authenticated_service_pipe_with_retry;
 mod native_control_backup;
 mod native_custody;
 mod native_device_management;
 mod native_device_recovery;
 mod native_file_transfer;
 mod native_forwarding;
-mod native_web;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_migration;
 pub mod native_network;
 mod native_node_replacement;
 mod native_path_adapter;
 mod native_services;
+mod native_web;
 pub mod network_migration;
-#[cfg(not(target_arch = "wasm32"))]
-mod native_migration;
 pub use miocube_core::encrypted_envelope;
 pub use miocube_core::node_backup;
 pub use miocube_core::node_control_backup;
@@ -107,10 +112,10 @@ pub mod offline_replica;
 pub use miocube_core::path_selection;
 pub mod precode;
 pub mod resources;
+use miocube_core::admission_history_wire;
+use miocube_core::admission_request_wire;
 pub use miocube_core::service_policy;
 pub use miocube_core::service_protocol;
-use miocube_core::admission_request_wire;
-use miocube_core::admission_history_wire;
 mod admission_history_store;
 use miocube_core::device_name;
 mod tcp_observation;
@@ -125,8 +130,8 @@ pub use miocube_core::management_record;
 pub use miocube_core::pending_management;
 use miocube_core::replica_snapshot;
 
-use miocube_core::admission_request_id;
 pub use miocube_core::admission_progress;
+use miocube_core::admission_request_id;
 
 use miocube_core::management_action;
 
@@ -141,9 +146,9 @@ pub use miocube_core::clipboard;
 mod clipboard_files;
 pub use miocube_core::invitation_pairing;
 mod native_clipboard;
+pub mod native_pairing;
 #[cfg(all(test, not(target_os = "windows"), not(target_arch = "wasm32")))]
 mod windows_clipboard_html;
-pub mod native_pairing;
 pub use miocube_core::recovery_card;
 pub use miocube_core::rtc_association;
 pub use miocube_core::rtc_ice_profile;
@@ -168,12 +173,12 @@ pub mod windows_clipboard {
     pub use crate::system_clipboard::{ClipboardError, copy_local_only_secret_text};
 }
 
-use miocube_core::member_service;
 use miocube_core::channel_stream;
+use miocube_core::member_service;
 
 #[cfg(test)]
 mod admission_history_wire_tests;
 #[cfg(test)]
-mod service_protocol_tests;
-#[cfg(test)]
 mod rtc_ice_profile_tests;
+#[cfg(test)]
+mod service_protocol_tests;

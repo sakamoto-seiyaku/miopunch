@@ -1,0 +1,897 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MioCube 应用图标 · 第 2 轮（扁平现代工具 × 美绪角色符号）</title>
+<style>
+  :root {
+    --bg: #f3f5f8;
+    --surface: #ffffff;
+    --surface-sub: #f8fafc;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --text-1: #161d26;
+    --text-2: #52606d;
+    --text-3: #83919e;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --coral-soft: #fff1f2;
+    --coral-text: #e11d48;
+    --radius: 16px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans);
+    background: var(--bg);
+    color: var(--text-1);
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    transition: background 0.2s ease, color 0.2s ease;
+  }
+  body.theme-dark {
+    --bg: #10151e;
+    --surface: #18202c;
+    --surface-sub: #1f2937;
+    --border: #2a3648;
+    --border-strong: #39485e;
+    --text-1: #f1f5f9;
+    --text-2: #94a3b8;
+    --text-3: #64748b;
+    --accent-soft: rgba(59, 130, 246, 0.16);
+    --coral-soft: rgba(244, 63, 94, 0.16);
+    --coral-text: #fb7185;
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    backdrop-filter: blur(12px);
+    background: color-mix(in srgb, var(--surface) 90%, transparent);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1360px;
+    margin: 0 auto;
+    padding: 14px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand-title h1 {
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.2px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .pill-tag {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .brand-title p {
+    font-size: 12.5px;
+    color: var(--text-2);
+    margin-top: 2px;
+  }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .ctrl-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .seg {
+    display: inline-flex;
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 3px;
+    gap: 2px;
+  }
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.14s ease;
+  }
+  .seg button:hover { color: var(--text-1); }
+  .seg button.active {
+    background: var(--surface);
+    color: var(--accent);
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    font-weight: 600;
+  }
+
+  .wrap {
+    max-width: 1360px;
+    margin: 0 auto;
+    padding: 24px 24px 64px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  .lineup-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 20px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .section-head h2 { font-size: 15px; font-weight: 700; }
+  .section-head span { font-size: 12.5px; color: var(--text-2); }
+
+  .lineup-row {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 1020px) { .lineup-row { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 600px) { .lineup-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+  .lineup-item {
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 16px 12px 14px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    text-align: center;
+    transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .lineup-item:hover {
+    transform: translateY(-2px);
+    border-color: var(--accent);
+    box-shadow: 0 8px 22px rgba(37, 99, 235, 0.08);
+  }
+  .lineup-icon-wrap {
+    width: 76px;
+    height: 76px;
+    border-radius: 18px;
+    overflow: hidden;
+    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 23, 42, 0.05);
+  }
+  .lineup-icon-wrap svg { width: 100%; height: 100%; display: block; }
+  .lineup-name { font-size: 13px; font-weight: 700; color: var(--text-1); }
+  .lineup-sub { font-size: 11px; color: var(--text-2); margin-top: 2px; }
+  .lineup-mini-tray {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 10px;
+    border-radius: 99px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+
+  .cards-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px;
+  }
+  @media (max-width: 980px) { .cards-grid { grid-template-columns: 1fr; } }
+
+  .scheme-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+  }
+  .scheme-card.highlight {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+
+  .card-header {
+    padding: 18px 22px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .card-title-box h3 {
+    font-size: 15.5px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .badge-num {
+    font-size: 11px;
+    font-family: var(--font-mono);
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .badge-vibe {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: var(--coral-soft);
+    color: var(--coral-text);
+  }
+  .card-desc {
+    font-size: 12.5px;
+    color: var(--text-2);
+    margin-top: 5px;
+  }
+  .card-actions { display: flex; gap: 6px; flex-shrink: 0; }
+  .btn-mini {
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text-2);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.14s ease;
+  }
+  .btn-mini:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .card-body {
+    padding: 18px 22px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .hero-stage {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 18px;
+    border-radius: 14px;
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .size-group { display: flex; align-items: flex-end; gap: 18px; flex-wrap: wrap; }
+  .size-sample { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .size-sample span { font-size: 10.5px; font-family: var(--font-mono); color: var(--text-3); }
+  .app-icon {
+    display: block;
+    overflow: hidden;
+    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 23, 42, 0.06);
+  }
+  .app-icon svg { width: 100%; height: 100%; display: block; }
+  .sz-96 { width: 96px; height: 96px; border-radius: 22px; }
+  .sz-48 { width: 48px; height: 48px; border-radius: 11px; }
+  .sz-32 { width: 32px; height: 32px; border-radius: 7px; }
+
+  .mono-pair {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--surface);
+    border: 1px dashed var(--border-strong);
+  }
+  .mono-label { font-size: 11px; color: var(--text-2); line-height: 1.35; max-width: 96px; }
+  .mono-swatch {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .mono-swatch.light { background: #f1f5f9; color: #161d26; border: 1px solid #e2e8f0; }
+  .mono-swatch.dark { background: #18202c; color: #f8fafc; }
+  .mono-swatch svg { width: 22px; height: 22px; display: block; }
+
+  .sim-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  @media (max-width: 640px) { .sim-grid { grid-template-columns: 1fr; } }
+  .sim-box {
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .sim-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-3);
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .tray-bars { display: flex; flex-direction: column; gap: 8px; }
+  .tray-bar {
+    height: 32px;
+    border-radius: 8px;
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+  }
+  .tray-bar.win-light { background: #eef3f8; border: 1px solid #d8e1ec; color: #161d26; }
+  .tray-bar.win-dark { background: #1b2028; border: 1px solid #2c3543; color: #e5e7eb; }
+  .tray-right { display: flex; align-items: center; gap: 9px; }
+  .tray-slot {
+    position: relative;
+    width: 18px;
+    height: 18px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .tray-slot svg { width: 16px; height: 16px; display: block; }
+  .tray-dot {
+    position: absolute;
+    right: -1px;
+    bottom: -1px;
+    width: 6.5px;
+    height: 6.5px;
+    border-radius: 50%;
+    border: 1.4px solid currentColor;
+  }
+  .win-light .tray-dot { border-color: #eef3f8; }
+  .win-dark .tray-dot { border-color: #1b2028; }
+  .tray-dot.st-online { background: #16a34a; }
+  .tray-dot.st-paused { background: #94a3b8; }
+  .tray-dot.st-warn { background: #f59e0b; }
+  .tray-dot.st-none { display: none; }
+  .sys-glyph { opacity: 0.65; font-size: 10.5px; font-family: var(--font-mono); }
+
+  .win-taskbar-pill { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-2); }
+  .task-app {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    overflow: hidden;
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.14);
+  }
+  .task-app svg { width: 100%; height: 100%; display: block; }
+
+  .android-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .mask-item { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+  .mask-item span { font-size: 10px; color: var(--text-3); }
+  .mask-box {
+    width: 40px;
+    height: 40px;
+    overflow: hidden;
+    box-shadow: 0 3px 8px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 23, 42, 0.05);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .mask-box svg { width: 100%; height: 100%; display: block; }
+  .mask-circle { border-radius: 50%; }
+  .mask-squircle { border-radius: 30%; }
+  .mask-rounded { border-radius: 10px; }
+  .mask-teardrop { border-radius: 50% 50% 18% 50%; }
+  .mask-themed {
+    border-radius: 50%;
+    background: #dbeafe;
+    color: #1e40af;
+    box-shadow: none;
+    border: 1px solid #bfdbfe;
+  }
+  .mask-themed svg { width: 22px; height: 22px; }
+
+  .browser-tab {
+    height: 30px;
+    border-radius: 8px 8px 0 0;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    color: var(--text-1);
+    max-width: 210px;
+  }
+  .browser-tab .fav { width: 16px; height: 16px; border-radius: 4px; overflow: hidden; flex-shrink: 0; }
+  .browser-tab .fav svg { width: 16px; height: 16px; display: block; }
+  .browser-tab .tab-x { margin-left: auto; color: var(--text-3); font-size: 12px; }
+
+  .toast {
+    position: fixed;
+    bottom: 22px;
+    right: 22px;
+    background: #161d26;
+    color: #fff;
+    padding: 9px 15px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+    opacity: 0;
+    transform: translateY(8px);
+    pointer-events: none;
+    transition: all 0.2s ease;
+    z-index: 99;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand-title">
+      <h1>MioCube 应用图标 · 第 2 轮重绘 <span class="pill-tag">纯扁平现代工具 × 美绪角色符号</span></h1>
+      <p>去掉笨重 2.5D 和零散木块，全部改用单一强轮廓扁平几何，从「双马尾剪影 / M 折带 / 红领结 / 漫画分镜 / 冲击星」六个方向深挖美绪基因。</p>
+    </div>
+    <div class="controls">
+      <div class="ctrl-group">
+        <span>画布：</span>
+        <div class="seg" id="theme-seg">
+          <button data-theme="light" class="active">浅色桌面</button>
+          <button data-theme="dark">深色桌面</button>
+        </div>
+      </div>
+      <div class="ctrl-group">
+        <span>托盘状态点：</span>
+        <div class="seg" id="tray-seg">
+          <button data-status="online" class="active">在线绿</button>
+          <button data-status="paused">暂停灰</button>
+          <button data-status="warn">异常琥珀</button>
+          <button data-status="none">无角标</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="lineup-card">
+    <div class="section-head">
+      <h2>六套全新方向同屏横评（点任意卡片跳转详情）</h2>
+      <span>全部无渐变/无糊阴影纯扁平几何 · 16px 单色托盘实效同步检查</span>
+    </div>
+    <div class="lineup-row" id="lineup-row"></div>
+  </section>
+
+  <section class="cards-grid" id="cards-grid"></section>
+</main>
+
+<div class="toast" id="toast">已复制 SVG</div>
+
+<script>
+const SCHEMES = [
+  {
+    id: 'mio-silhouette',
+    num: 'A',
+    name: '美绪剪影 · 双马尾方扣',
+    vibe: '最直接的角色图腾',
+    shortDesc: '齐刘海 + 双木方扣 + 短双马尾纯扁平符号',
+    desc: '像 Discord 小标志一样把角色彻底符号化：不画五官，只保留美绪最不可替代的「齐刘海轮廓 + 两侧暖木方扣 + 外扬短双马尾」。第一眼是利落的现代徽标，第二眼秒认美绪。',
+    colorSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" fill="#2563eb"/>
+  <!-- Left & right short flared pigtails (clean flat geometry) -->
+  <path d="M 33 57 C 22 62, 18 76, 23 89 C 28 86, 35 81, 38 72 Z" fill="#ffffff"/>
+  <path d="M 95 57 C 106 62, 110 76, 105 89 C 100 86, 93 81, 90 72 Z" fill="#ffffff"/>
+  <!-- Center crown & crisp bangs silhouette -->
+  <path d="M 64 31 C 46 31, 37 43, 37 60 L 37 83 C 37 87, 40 90, 44 90 L 49 90 L 49 69 L 54 74 L 59 68 L 64 75 L 69 68 L 74 74 L 79 69 L 79 90 L 84 90 C 88 90, 91 87, 91 83 L 91 60 C 91 43, 82 31, 64 31 Z" fill="#ffffff"/>
+  <!-- Minimal calm face inner negative space is naturally formed below bangs; add tiny cute smile arc? No, keep ultra-clean tool mark! -->
+  <!-- Twin signature wooden cube hair ties at the pigtail roots -->
+  <rect x="27" y="47" width="15" height="15" rx="3.8" fill="#f7c47a" stroke="#2563eb" stroke-width="3.2"/>
+  <rect x="86" y="47" width="15" height="15" rx="3.8" fill="#f7c47a" stroke="#2563eb" stroke-width="3.2"/>
+</svg>`,
+    monoSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M 5.4 10.8 C 3.2 11.8, 2.4 14.6, 3.4 17.2 C 4.5 16.6, 5.8 15.6, 6.4 13.8 Z" fill="currentColor"/>
+  <path d="M 18.6 10.8 C 20.8 11.8, 21.6 14.6, 20.6 17.2 C 19.5 16.6, 18.2 15.6, 17.6 13.8 Z" fill="currentColor"/>
+  <path d="M 12 4.5 C 8.4 4.5, 6.6 7, 6.6 10.6 L 6.6 17 C 6.6 17.8, 7.2 18.4, 8 18.4 L 9.4 18.4 L 9.4 13 L 10.7 14.2 L 12 12.7 L 13.3 14.2 L 14.6 13 L 14.6 18.4 L 16 18.4 C 16.8 18.4, 17.4 17.8, 17.4 17 L 17.4 10.6 C 17.4 7, 15.6 4.5, 12 4.5 Z" fill="currentColor"/>
+  <rect x="4.1" y="8.2" width="3.4" height="3.4" rx="0.9" fill="currentColor"/>
+  <rect x="16.5" y="8.2" width="3.4" height="3.4" rx="0.9" fill="currentColor"/>
+</svg>`
+  },
+
+  {
+    id: 'ribbon-m-cubes',
+    num: 'B',
+    name: '双扣折带 M · 美绪双尾',
+    vibe: '一线工具感 × 名字双关',
+    shortDesc: '利落扁平 M 折带 + 双肩嵌入两枚暖木方扣',
+    desc: '把 M 做到真正精致：厚实干练的几何 M 既呼应 MioCube 首字母，左右微外展的折臂也暗合美绪双马尾；双肩束发位精准切出两枚暖木色小方块，现代工具感拉满又不冷冰冰。',
+    colorSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" fill="#2563eb"/>
+  <!-- Crisp flat geometric M with flared outer legs -->
+  <path d="M 27 94 L 35 45 C 36.2 38, 44.8 36, 49.2 41.5 L 64 60 L 78.8 41.5 C 83.2 36, 91.8 38, 93 45 L 101 94 L 83 94 L 78.5 64 L 64 81.5 L 49.5 64 L 45 94 Z" fill="#ffffff"/>
+  <!-- Twin wooden cube hair ties snapped onto both shoulders of M -->
+  <rect x="26" y="34" width="18" height="18" rx="4.5" fill="#fbbf6a" stroke="#2563eb" stroke-width="4"/>
+  <rect x="84" y="34" width="18" height="18" rx="4.5" fill="#fbbf6a" stroke="#2563eb" stroke-width="4"/>
+</svg>`,
+    monoSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M 3.6 19 L 5.4 8.2 C 5.7 6.5, 7.8 6, 8.9 7.3 L 12 11.1 L 15.1 7.3 C 16.2 6, 18.3 6.5, 18.6 8.2 L 20.4 19 L 16.5 19 L 15.5 12.6 L 12 16.6 L 8.5 12.6 L 7.5 19 Z" fill="currentColor"/>
+  <rect x="3.5" y="4.2" width="4.2" height="4.2" rx="1.1" fill="currentColor"/>
+  <rect x="16.3" y="4.2" width="4.2" height="4.2" rx="1.1" fill="currentColor"/>
+</svg>`
+  },
+
+  {
+    id: 'sailor-ribbon',
+    num: 'C',
+    name: '水手服红领结 × 双联节点',
+    vibe: '蓝白红三色 · 最巧妙双关',
+    shortDesc: '冰白底 + 蓝发双块 + 珊瑚红领结直连节点',
+    desc: '提炼美绪经典的「晴蓝发色 + 白衬衫 + 水手服红领结」三色：左右两枚干脆的蓝色几何方模块，正中用一枚极简珊瑚红蝴蝶结（同时也是双向传输节点 ><）系在一起，清爽高级。',
+    colorSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" fill="#f2f7ff"/>
+  <!-- Left & right blue geometric node blocks -->
+  <rect x="24" y="36" width="36" height="56" rx="12" fill="#2563eb"/>
+  <rect x="68" y="36" width="36" height="56" rx="12" fill="#3b82f6"/>
+  <!-- Inner clean white window cuts echoing twin cubes -->
+  <rect x="33" y="45" width="14" height="14" rx="4" fill="#ffffff" opacity="0.92"/>
+  <rect x="81" y="69" width="14" height="14" rx="4" fill="#ffffff" opacity="0.92"/>
+  <!-- Signature Mio sailor-uniform red ribbon bow uniting the two blocks (= bidirectional link ><) -->
+  <path d="M 64 64 L 46 51 C 43.5 49.2, 40 51, 40 54.2 L 40 73.8 C 40 77, 43.5 78.8, 46 77 Z" fill="#f43f5e" stroke="#f2f7ff" stroke-width="3.5" stroke-linejoin="round"/>
+  <path d="M 64 64 L 82 51 C 84.5 49.2, 88 51, 88 54.2 L 88 73.8 C 88 77, 84.5 78.8, 82 77 Z" fill="#f43f5e" stroke="#f2f7ff" stroke-width="3.5" stroke-linejoin="round"/>
+  <rect x="57" y="57" width="14" height="14" rx="5" fill="#fb7185" stroke="#f2f7ff" stroke-width="3"/>
+</svg>`,
+    monoSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <rect x="2.8" y="5.5" width="7.2" height="13" rx="2.4" fill="none" stroke="currentColor" stroke-width="2.1"/>
+  <rect x="14" y="5.5" width="7.2" height="13" rx="2.4" fill="none" stroke="currentColor" stroke-width="2.1"/>
+  <path d="M 12 12 L 8.2 9.2 L 8.2 14.8 Z M 12 12 L 15.8 9.2 L 15.8 14.8 Z" fill="currentColor"/>
+  <circle cx="12" cy="12" r="1.9" fill="currentColor"/>
+</svg>`
+  },
+
+  {
+    id: 'swiss-pigtail',
+    num: 'D',
+    name: '瑞士几何模块 · 双尾方结',
+    vibe: '极简平面设计大师风',
+    shortDesc: '纯几何圆弧与方块严丝合缝拼出双马尾结',
+    desc: '完全抽象的瑞士几何构成（类似 Figma / Tailscale 审美）：中央两枚方模块 + 左右两片轻盈外展的 1/4 圆弧尾翼，严丝合缝嵌在干净网格里，既有美绪双尾方饰结构，又极度克制耐看。',
+    colorSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" fill="#1e40af"/>
+  <!-- Top twin bright hair arch / cube crown -->
+  <path d="M 42 32 L 86 32 C 91.5 32, 96 36.5, 96 42 L 96 52 L 32 52 L 32 42 C 32 36.5, 36.5 32, 42 32 Z" fill="#60a5fa"/>
+  <!-- Left & right 1/4-circle flared pigtail modules -->
+  <path d="M 48 56 L 48 94 C 31.4 94, 24 81, 24 68 L 24 56 Z" fill="#ffffff"/>
+  <path d="M 80 56 L 80 94 C 96.6 94, 104 81, 104 68 L 104 56 Z" fill="#ffffff"/>
+  <!-- Center twin square hair-tie blocks locking the geometry -->
+  <rect x="44" y="50" width="18" height="18" rx="4.5" fill="#fbbf6a" stroke="#1e40af" stroke-width="3.5"/>
+  <rect x="66" y="50" width="18" height="18" rx="4.5" fill="#fbbf6a" stroke="#1e40af" stroke-width="3.5"/>
+  <!-- Bottom subtle center anchor dot (red tie hint) -->
+  <rect x="56" y="76" width="16" height="16" rx="5" fill="#fb7185"/>
+</svg>`,
+    monoSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path d="M 6.5 4.5 L 17.5 4.5 C 18.8 4.5, 19.6 5.4, 19.6 6.6 L 19.6 8.4 L 4.4 8.4 L 4.4 6.6 C 4.4 5.4, 5.2 4.5, 6.5 4.5 Z" fill="currentColor"/>
+  <path d="M 9.4 10.4 L 9.4 19.5 C 5.5 19.5, 3.8 16.6, 3.8 13.4 L 3.8 10.4 Z" fill="currentColor"/>
+  <path d="M 14.6 10.4 L 14.6 19.5 C 18.5 19.5, 20.2 16.6, 20.2 13.4 L 20.2 10.4 Z" fill="currentColor"/>
+  <rect x="10.4" y="14.2" width="3.2" height="3.2" rx="1" fill="currentColor"/>
+</svg>`
+  },
+
+  {
+    id: 'manga-panel',
+    num: 'E',
+    name: '漫画分镜 × 蘸水笔锋',
+    vibe: '美绪漫画家灵魂 × 跨屏布局',
+    shortDesc: '干净漫画分格 + 暖木格 + 破格 G 笔一划',
+    desc: '致敬《日常》里热爱画漫画的美绪！纯白利落的日式漫画分镜格（同时也像多设备跨屏工作台），右上格点亮暖木色，一道利落的钢笔锋斜切破格，表达跨屏穿透与直连。',
+    colorSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" fill="#2563eb"/>
+  <!-- Clean flat manga panel grid (= multi-screen layout) -->
+  <!-- Left tall vertical panel -->
+  <rect x="28" y="28" width="32" height="72" rx="9" fill="#ffffff"/>
+  <!-- Right-top warm wood square panel -->
+  <rect x="66" y="28" width="34" height="33" rx="9" fill="#fbbf6a"/>
+  <!-- Right-bottom ice-blue panel -->
+  <rect x="66" y="67" width="34" height="33" rx="9" fill="#93c5fd"/>
+  <!-- Crisp stylized manga G-pen nib / speed-stroke slicing across panels -->
+  <path d="M 41 85 L 87 39 L 76 66 L 62 64 Z" fill="#2563eb" stroke="#2563eb" stroke-width="6" stroke-linejoin="round"/>
+  <path d="M 41 85 L 87 39 L 76 66 L 62 64 Z" fill="#ffffff"/>
+  <circle cx="66" cy="59" r="3.4" fill="#2563eb"/>
+</svg>`,
+    monoSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <rect x="3.2" y="3.2" width="7.2" height="17.6" rx="2.2" fill="currentColor"/>
+  <rect x="12.6" y="3.2" width="8.2" height="7.8" rx="2.2" fill="currentColor"/>
+  <rect x="12.6" y="13" width="8.2" height="7.8" rx="2.2" fill="none" stroke="currentColor" stroke-width="2.1"/>
+</svg>`
+  },
+
+  {
+    id: 'miopunch-spark',
+    num: 'F',
+    name: 'MioPunch · 双块冲击星',
+    vibe: '06 进化版 × 打洞破界感',
+    shortDesc: '纯白底 + 双阶晴蓝方块 + 珊瑚红漫画冲击星',
+    desc: '顺着你觉得「勉强还行」的极简扁平双块思路大幅进化：清爽白底上两枚干脆的双阶美绪蓝方块精准交叠，交汇处爆出一颗日式漫画感「四芒冲击星」（呼应 miopunch 打洞 & 美绪一拳）！',
+    colorSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" fill="#ffffff"/>
+  <!-- Upper-left sky-blue cube -->
+  <rect x="26" y="26" width="48" height="48" rx="13" fill="#38bdf8"/>
+  <!-- Lower-right vivid Mio cobalt cube -->
+  <rect x="54" y="54" width="48" height="48" rx="13" fill="#2563eb"/>
+  <!-- Crisp overlap diamond + manga 4-point impact spark (MioPunch!) -->
+  <rect x="54" y="54" width="20" height="20" rx="5" fill="#1e3a8a"/>
+  <path d="M 64 46 C 65.5 57.5, 70.5 62.5, 82 64 C 70.5 65.5, 65.5 70.5, 64 82 C 62.5 70.5, 57.5 65.5, 46 64 C 57.5 62.5, 62.5 57.5, 64 46 Z" fill="#f43f5e" stroke="#ffffff" stroke-width="2.4" stroke-linejoin="round"/>
+</svg>`,
+    monoSvg: `
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <rect x="3" y="3" width="11" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="2.2"/>
+  <rect x="10" y="10" width="11" height="11" rx="3" fill="currentColor"/>
+  <path d="M 12 8.2 C 12.6 10.6, 13.4 11.4, 15.8 12 C 13.4 12.6, 12.6 13.4, 12 15.8 C 11.4 13.4, 10.6 12.6, 8.2 12 C 10.6 11.4, 11.4 10.6, 12 8.2 Z" fill="#ffffff"/>
+</svg>`
+  }
+];
+
+let currentStatus = 'online';
+let svgInstanceSeq = 0;
+
+function scopedSvg(raw) {
+  const n = ++svgInstanceSeq;
+  return raw
+    .replace(/\bid="([^"]+)"/g, (_, id) => `id="${id}_${n}"`)
+    .replace(/url\(#([^)]+)\)/g, (_, id) => `url(#${id}_${n})`);
+}
+
+function renderAll() {
+  const lineup = document.getElementById('lineup-row');
+  const grid = document.getElementById('cards-grid');
+  lineup.innerHTML = '';
+  grid.innerHTML = '';
+
+  SCHEMES.forEach((s) => {
+    const item = document.createElement('div');
+    item.className = 'lineup-item';
+    item.onclick = () => {
+      const target = document.getElementById('card-' + s.id);
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        target.classList.add('highlight');
+        setTimeout(() => target.classList.remove('highlight'), 1400);
+      }
+    };
+    item.innerHTML = `
+      <div class="lineup-icon-wrap">${scopedSvg(s.colorSvg)}</div>
+      <div>
+        <div class="lineup-name">${s.num} · ${s.name.split(' · ')[0]}</div>
+        <div class="lineup-sub">${s.vibe}</div>
+      </div>
+      <div class="lineup-mini-tray" title="16px 浅色与深色托盘单色对比">
+        <span class="tray-slot" style="color:#161d26">${s.monoSvg}</span>
+        <span style="width:1px;height:12px;background:var(--border-strong)"></span>
+        <span class="tray-slot" style="background:#1b2028;color:#f8fafc;border-radius:4px;padding:1px">${s.monoSvg}</span>
+      </div>
+    `;
+    lineup.appendChild(item);
+
+    const card = document.createElement('article');
+    card.className = 'scheme-card';
+    card.id = 'card-' + s.id;
+    card.innerHTML = `
+      <div class="card-header">
+        <div class="card-title-box">
+          <h3>
+            <span class="badge-num">${s.num}</span>
+            ${s.name}
+            <span class="badge-vibe">${s.vibe}</span>
+          </h3>
+          <p class="card-desc">${s.desc}</p>
+        </div>
+        <div class="card-actions">
+          <button class="btn-mini" onclick="copySvg('${s.id}', 'color')">复制彩色SVG</button>
+          <button class="btn-mini" onclick="copySvg('${s.id}', 'mono')">复制单色SVG</button>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="hero-stage">
+          <div class="size-group">
+            <div class="size-sample">
+              <div class="app-icon sz-96">${scopedSvg(s.colorSvg)}</div>
+              <span>96px</span>
+            </div>
+            <div class="size-sample">
+              <div class="app-icon sz-48">${scopedSvg(s.colorSvg)}</div>
+              <span>48px</span>
+            </div>
+            <div class="size-sample">
+              <div class="app-icon sz-32">${scopedSvg(s.colorSvg)}</div>
+              <span>32px</span>
+            </div>
+          </div>
+          <div class="mono-pair">
+            <div class="mono-label">同源 24px 单色母稿<br/>（托盘/通知）</div>
+            <div class="mono-swatch light">${s.monoSvg}</div>
+            <div class="mono-swatch dark">${s.monoSvg}</div>
+          </div>
+        </div>
+
+        <div class="sim-grid">
+          <div class="sim-box">
+            <div class="sim-title">
+              <span>Windows 16px 系统托盘</span>
+              <span>浅 / 深任务栏</span>
+            </div>
+            <div class="tray-bars">
+              <div class="tray-bar win-light">
+                <div class="win-taskbar-pill">
+                  <span class="task-app">${scopedSvg(s.colorSvg)}</span>
+                  <span>任务栏</span>
+                </div>
+                <div class="tray-right">
+                  <span class="sys-glyph">^</span>
+                  <span class="tray-slot">
+                    ${s.monoSvg}
+                    <span class="tray-dot st-${currentStatus}"></span>
+                  </span>
+                  <span class="sys-glyph">WiFi</span>
+                  <span class="sys-glyph">10:24</span>
+                </div>
+              </div>
+              <div class="tray-bar win-dark">
+                <div class="win-taskbar-pill" style="color:#cbd5e1">
+                  <span class="task-app">${scopedSvg(s.colorSvg)}</span>
+                  <span>任务栏</span>
+                </div>
+                <div class="tray-right">
+                  <span class="sys-glyph">^</span>
+                  <span class="tray-slot">
+                    ${s.monoSvg}
+                    <span class="tray-dot st-${currentStatus}"></span>
+                  </span>
+                  <span class="sys-glyph">WiFi</span>
+                  <span class="sys-glyph">10:24</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="sim-box">
+            <div class="sim-title">
+              <span>Android Adaptive &amp; PWA 标签</span>
+              <span>66% 安全区</span>
+            </div>
+            <div class="android-row">
+              <div class="mask-item">
+                <div class="mask-box mask-circle">${scopedSvg(s.colorSvg)}</div>
+                <span>圆形</span>
+              </div>
+              <div class="mask-item">
+                <div class="mask-box mask-squircle">${scopedSvg(s.colorSvg)}</div>
+                <span>方圆</span>
+              </div>
+              <div class="mask-item">
+                <div class="mask-box mask-rounded">${scopedSvg(s.colorSvg)}</div>
+                <span>圆角</span>
+              </div>
+              <div class="mask-item">
+                <div class="mask-box mask-teardrop">${scopedSvg(s.colorSvg)}</div>
+                <span>水滴</span>
+              </div>
+              <div class="mask-item">
+                <div class="mask-box mask-themed">${s.monoSvg}</div>
+                <span>主题单色</span>
+              </div>
+            </div>
+            <div class="browser-tab">
+              <span class="fav">${scopedSvg(s.colorSvg)}</span>
+              <span>MioCube · 私有设备</span>
+              <span class="tab-x">×</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+    grid.appendChild(card);
+  });
+}
+
+function updateTrayStatus(status) {
+  currentStatus = status;
+  document.querySelectorAll('.tray-dot').forEach((el) => {
+    el.className = 'tray-dot st-' + status;
+  });
+}
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => t.classList.remove('show'), 1800);
+}
+
+window.copySvg = function(id, kind) {
+  const s = SCHEMES.find((x) => x.id === id);
+  if (!s) return;
+  const raw = (kind === 'mono' ? s.monoSvg : s.colorSvg).trim();
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(raw).then(() => {
+      showToast(`已复制「${s.num} ${s.name}」${kind === 'mono' ? '单色' : '彩色'} SVG`);
+    }).catch(() => showToast('当前环境不支持剪贴板写入'));
+  } else {
+    showToast('当前环境不支持剪贴板写入');
+  }
+};
+
+document.getElementById('theme-seg').addEventListener('click', (e) => {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  document.querySelectorAll('#theme-seg button').forEach((b) => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.body.classList.toggle('theme-dark', btn.dataset.theme === 'dark');
+});
+
+document.getElementById('tray-seg').addEventListener('click', (e) => {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  document.querySelectorAll('#tray-seg button').forEach((b) => b.classList.remove('active'));
+  btn.classList.add('active');
+  updateTrayStatus(btn.dataset.status);
+});
+
+renderAll();
+</script>
+</body>
+</html>

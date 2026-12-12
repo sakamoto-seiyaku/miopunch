@@ -34,6 +34,22 @@ use crate::{
     },
 };
 
+#[cfg(not(wasm_browser))]
+static EXCLUDED_DIAL_IP: std::sync::RwLock<Option<fn(std::net::IpAddr) -> bool>> =
+    std::sync::RwLock::new(None);
+
+/// Install the process-wide relay/proxy first-hop exclusion predicate (true means deny).
+#[cfg(not(wasm_browser))]
+pub fn set_dial_ip_filter(excluded: fn(std::net::IpAddr) -> bool) {
+    *EXCLUDED_DIAL_IP.write().expect("relay IP filter") = Some(excluded);
+}
+
+#[cfg(not(wasm_browser))]
+fn dial_ip_excluded(ip: std::net::IpAddr) -> bool {
+    let predicate = *EXCLUDED_DIAL_IP.read().expect("relay IP filter");
+    predicate.is_some_and(|excluded| excluded(ip.to_canonical()))
+}
+
 static RELAY_DIAGNOSTICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[doc(hidden)]

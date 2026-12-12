@@ -1,6 +1,19 @@
 //! MioCube-specific remote-state messages and admission handlers.
 
 use super::*;
+use netwatch::interfaces::is_excluded_virtual_ip;
+#[cfg(not(wasm_browser))]
+use netwatch::interfaces::virtual_network_exclusion_epoch;
+
+fn excluded_remote_path(path: &transports::PathBinding) -> bool {
+    matches!(&path.address, transports::FourTuple::Ip { remote, local }
+        if is_excluded_virtual_ip(remote.ip()) || local.is_some_and(is_excluded_virtual_ip))
+}
+
+fn physical_candidates(mut candidates: BTreeSet<SocketAddr>) -> BTreeSet<SocketAddr> {
+    candidates.retain(|addr| !is_excluded_virtual_ip(addr.ip()));
+    candidates
+}
 
 #[derive(derive_more::Debug)]
 pub(crate) enum MioCubeMessage {
@@ -624,7 +637,7 @@ impl RemoteStateActor {
                 }
             }
         }
-        let local_candidates = self.state.local_candidates();
+        let local_candidates = physical_candidates(self.state.local_candidates());
         let interfaces = self.state.interfaces_snapshot();
         update_qnt_candidates(&conn, &local_candidates, interfaces.as_ref(), None);
         self.select_path();
@@ -803,7 +816,7 @@ impl RemoteStateActor {
         }
         state.purpose = ConnectionPurpose::Ordinary;
         if state.member_paths.is_none() {
-            let local_candidates = self.state.local_candidates();
+            let local_candidates = physical_candidates(self.state.local_candidates());
             let interfaces = self.state.interfaces_snapshot();
             update_qnt_candidates(&conn, &local_candidates, interfaces.as_ref(), None);
             self.trigger_holepunching();
@@ -878,8 +891,13 @@ impl RemoteStateActor {
             .expect("checked member connection");
         let ready_direct = direct.ready.len();
         let verified = &direct.verified;
-        let all_candidates = self.state.local_candidates();
-        let advertised_remote = conn.get_remote_nat_traversal_addresses();
+        let all_candidates = physical_candidates(self.state.local_candidates());
+        let advertised_remote = conn
+            .get_remote_nat_traversal_addresses()
+            .map(|mut addresses| {
+                addresses.retain(|addr| !is_excluded_virtual_ip(addr.ip()));
+                addresses
+            });
         let announced = conn.get_local_nat_traversal_addresses().unwrap_or_default();
         let refresh_families = member.udp_probes.refresh_needed(
             verified,
@@ -895,7 +913,9 @@ impl RemoteStateActor {
             .addrs()
             .filter_map(|addr| match addr {
                 transports::Addr::Ip(remote)
-                    if member.policy.permits(addr.clone()) && !verified.contains(remote) =>
+                    if !netwatch::interfaces::is_excluded_virtual_ip(remote.ip())
+                        && member.policy.permits(addr.clone())
+                        && !verified.contains(remote) =>
                 {
                     Some(*remote)
                 }
@@ -1077,7 +1097,8 @@ impl RemoteStateActor {
             .udp_probes
             .known_targets(&known, &explicit, balancing, &update)
         {
-            if member.allow_probes(&conn, self.state.endpoint_id)
+            if !netwatch::interfaces::is_excluded_virtual_ip(remote.ip())
+                && member.allow_probes(&conn, self.state.endpoint_id)
                 && conn.probe_known_nat_traversal_address(remote).is_ok()
             {
                 if trace_ipv6 {
@@ -1137,6 +1158,7 @@ impl RemoteStateActor {
             }
             let exchange = conn.initiate_nat_traversal_round_for_family(ipv6, |addr| {
                 addr.is_ipv6() == ipv6
+                    && !netwatch::interfaces::is_excluded_virtual_ip(addr.ip())
                     && update.can_probe(&addr)
                     && attempt.remote_candidates.contains(&addr)
                     && !verified.contains(&addr)
@@ -1343,7 +1365,8 @@ impl State {
     }
 
     pub(super) fn may_bootstrap_on(&self, path: &transports::PathBinding) -> bool {
-        !path.is_connection_bound_udp()
+        !excluded_remote_path(path)
+            && !path.is_connection_bound_udp()
             && match &path.address {
                 transports::FourTuple::Custom { remote, .. } => {
                     self.mapped_addrs.permits_custom_bootstrap(remote)
@@ -1365,6 +1388,10 @@ impl State {
             .map(|path| (path, true))
             .collect();
         for addr in self.paths.addrs() {
+            if matches!(addr, transports::Addr::Ip(remote) if netwatch::interfaces::is_excluded_virtual_ip(remote.ip()))
+            {
+                continue;
+            }
             if selected.is_some_and(|selected| &selected.remote() == addr) {
                 continue;
             }
@@ -1398,6 +1425,9 @@ impl State {
     ) -> Result<Option<crate::endpoint::UdpCandidatePath>, &'static str> {
         if conn.close_reason().is_some() {
             return Err("connection closed");
+        }
+        if excluded_remote_path(open_4tuple) {
+            return Err("excluded virtual destination");
         }
         if !conn_state.owns_udp_binding(open_4tuple) {
             return Err("UDP binding does not belong to original connection");
@@ -1793,7 +1823,8 @@ impl ConnectionState {
     }
 
     pub(super) fn may_select(&self, path: &transports::PathBinding) -> bool {
-        self.owns_udp_binding(path)
+        !excluded_remote_path(path)
+            && self.owns_udp_binding(path)
             && !self.forbids(path)
             && match &path.address {
                 transports::FourTuple::Custom { remote, .. } => self
@@ -2203,6 +2234,7 @@ pub(super) struct MemberPaths {
                 (
                     crate::socket::binding_scope::BindingScope,
                     crate::socket::ObservationValidity,
+                    u64,
                 ),
             >,
         >,
@@ -2317,17 +2349,23 @@ impl MemberPaths {
         let routes = self.probe_routes.clone();
         let building = building.clone();
         conn.set_nat_traversal_probe_gate(Some(Arc::new(move |remote| {
+            if netwatch::interfaces::is_excluded_virtual_ip(remote.ip()) {
+                return false;
+            }
             let Some(endpoint) = endpoint.upgrade() else {
                 return false;
             };
             // Noq checks the gate while polling the original connection. Reuse the
-            // destination's route until the network monitor invalidates its binding.
+            // destination's route only for the current network and exclusion epoch.
+            let epoch = virtual_network_exclusion_epoch();
             let cached = routes
                 .lock()
                 .expect("ordinary probe routes")
                 .get(&remote)
-                .filter(|(_, validity)| validity.is_current())
-                .cloned();
+                .filter(|(_, validity, cached_epoch)| {
+                    *cached_epoch == epoch && validity.is_current()
+                })
+                .map(|(scope, validity, _)| (scope.clone(), validity.clone()));
             let (scope, validity) = match cached {
                 Some(route) => route,
                 None => {
@@ -2337,7 +2375,7 @@ impl MemberPaths {
                     routes
                         .lock()
                         .expect("ordinary probe routes")
-                        .insert(remote, route.clone());
+                        .insert(remote, (route.0.clone(), route.1.clone(), epoch));
                     route
                 }
             };
@@ -2508,6 +2546,7 @@ impl RemoteStateActor {
                     !retired.contains(&custom)
                         && scoped.permits_custom_connection(&custom, conn_id.0)
                 }
+                Some(transports::Addr::Ip(remote)) => !is_excluded_virtual_ip(remote.ip()),
                 Some(_) => true,
                 None => false,
             }
@@ -2518,6 +2557,10 @@ impl RemoteStateActor {
                 Some(transports::Addr::Custom(custom)) => {
                     data.permits_custom_application_data(&custom, conn_id.0)
                 }
+                Some(transports::Addr::Ip(remote)) => {
+                    !is_excluded_virtual_ip(remote.ip())
+                        && !path.local_ip().is_some_and(is_excluded_virtual_ip)
+                }
                 Some(_) => true,
                 None => false,
             }
@@ -2527,8 +2570,14 @@ impl RemoteStateActor {
         #[cfg(not(wasm_browser))]
         {
             let pool = self.state.mapped_addrs.udp_socket_pool.clone();
+            let addresses = self.state.mapped_addrs.clone();
             let remote = self.state.endpoint_id;
             conn.restrict_network_paths(move |path| {
+                if matches!(addresses.to_transport_addr(path.remote()), Some(transports::Addr::Ip(addr))
+                    if is_excluded_virtual_ip(addr.ip()) || path.local_ip().is_some_and(is_excluded_virtual_ip))
+                {
+                    return false;
+                }
                 path.local_socket_id()
                     .map(transports::LocalSocketId::from_noq)
                     .is_none_or(|id| {
@@ -2552,7 +2601,7 @@ impl RemoteStateActor {
 
         // Add local addrs to the connection
         if !restricted {
-            let local_addrs = self.state.local_candidates();
+            let local_addrs = physical_candidates(self.state.local_candidates());
             let interfaces = self.state.interfaces_snapshot();
             update_qnt_candidates(&conn, &local_addrs, interfaces.as_ref(), None);
         }
@@ -2669,7 +2718,10 @@ impl RemoteStateActor {
                             .expect("ordinary physical leases")
                             .retain(|_, (_, validity)| validity.is_current());
                         let mut routes = member.probe_routes.lock().expect("ordinary probe routes");
-                        routes.retain(|_, (_, validity)| validity.is_current());
+                        let epoch = virtual_network_exclusion_epoch();
+                        routes.retain(|_, (_, validity, cached_epoch)| {
+                            *cached_epoch == epoch && validity.is_current()
+                        });
                         routes.keys().copied().collect()
                     };
                     #[cfg(wasm_browser)]
@@ -3240,6 +3292,10 @@ impl State {
         let network_path = self
             .mapped_addrs
             .to_transport_tuple(&path.network_path().ok()?)?;
+        if excluded_remote_path(&network_path) {
+            let _ = path.close();
+            return None;
+        }
         event!(
             target: "iroh::_events::path::open",
             Level::DEBUG,

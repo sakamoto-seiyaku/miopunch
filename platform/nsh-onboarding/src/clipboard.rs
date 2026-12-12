@@ -6,10 +6,9 @@ use crate::{
     node::Action,
     peer_label,
     ui_icons::{UiIcon, icon_view},
-    ui_kit::{Tone, UiPalette, badge, card, inline_note, section_header, surface_box},
+    ui_kit::{self, ButtonVariant, Tone, UiPalette, badge, inline_note},
 };
 use miocube_types::clipboard::{ClipboardStatus, Format};
-use nsh_base::button;
 use nsh_core::prelude::*;
 
 #[derive(Clone, PartialEq)]
@@ -108,6 +107,18 @@ impl Panel {
         }
     }
 
+    pub(crate) fn overview(&self, debug: bool) -> String {
+        if debug {
+            self.diagnostic().slot.status
+        } else if !self.clipboard_available() {
+            self.unavailable_label().into()
+        } else if self.status.enabled {
+            "已开启".into()
+        } else {
+            "已关闭".into()
+        }
+    }
+
     pub(crate) fn diagnostic(&self) -> ServiceDiagnostic {
         let status = if !self.clipboard_available() {
             self.unavailable_label().into()
@@ -200,107 +211,120 @@ pub(crate) fn panel(ui: Ui) -> AnyElement {
         })
     });
 
-    view()
-        .gap(px(14.0))
-        .child(
-            card(p)
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(icon_view(UiIcon::Clipboard, 22.0, p.accent))
-                                .child(
-                                    view()
-                                        .gap_1()
-                                        .child(
-                                            text("通用剪贴板")
-                                                .text_size(px(14.5))
-                                                .font_weight(FontWeight::SEMIBOLD),
-                                        )
-                                        .child(when(show_controls, move || {
-                                            text(move || {
-                                                if enabled.get() {
-                                                    "剪贴板已开启"
-                                                } else {
-                                                    "剪贴板已关闭"
-                                                }
-                                            })
-                                            .text_color(p.text_2)
-                                        })),
-                                ),
-                        )
-                        .child(when(show_controls, move || relay_switch(ui, enabled, p))),
-                )
-                .child(when(
-                    move || !available.get(),
-                    move || dynamic(move || inline_note(unavailable.get(), Tone::Amber, p)),
-                ))
-                .child(when(show_controls, move || relay_summary(ui, p))),
-        )
-        .child(when(show_controls, move || participants(ui, p)))
-        .into_element()
-}
-
-fn relay_switch(ui: Ui, enabled: Memo<bool>, p: UiPalette) -> nsh_base::ButtonElement {
-    let label = move || {
+    let switch_label = move || {
         if enabled.get() {
             "关闭剪贴板接力"
         } else {
             "开启剪贴板接力"
         }
     };
-    button()
-        .accessibility_label(move || Some(SharedString::from(label())))
-        .selected(enabled)
-        .on_press(move || ui.send(Action::ClipboardEnabled(!enabled.get_untracked())))
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .h(px(34.0))
-        .px(px(11.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(p.border_strong)
-        .bg(p.bg_card)
-        .text_color(p.text_1)
-        .font_weight(FontWeight::MEDIUM)
-        .hover(|style| style.bg(p.bg_hover))
-        .active(|style| style.opacity(0.85))
-        .focus_visible(|style| style.outline(px(2.0)).outline_color(p.accent))
+    ui_kit::row_list(p)
         .child(
-            view()
-                .relative()
-                .w(px(36.0))
-                .h(px(20.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(move || {
-                    if enabled.get() {
-                        p.accent
-                    } else {
-                        p.dot_offline
-                    }
-                })
-                .accessible(false)
+            ui_kit::row_item(p, true)
                 .child(
                     view()
-                        .absolute()
-                        .top(px(2.0))
-                        .left(move || px(if enabled.get() { 18.0 } else { 2.0 }))
-                        .size(px(16.0))
-                        .rounded_full()
-                        .bg(p.on_accent)
-                        .accessible(false),
-                ),
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    text("通用剪贴板")
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_1),
+                                )
+                                .child(when(show_controls, move || {
+                                    dynamic(move || {
+                                        if enabled.get() {
+                                            badge("剪贴板已开启", Tone::Green, p)
+                                        } else {
+                                            badge("剪贴板已关闭", Tone::Neutral, p)
+                                        }
+                                    })
+                                })),
+                        )
+                        .child(when(
+                            move || show_controls.get() && ui.developer_debug.get(),
+                            move || {
+                                text(move || {
+                                    ui.state.with(|state| {
+                                        state.clipboard.as_ref().map_or_else(String::new, |panel| {
+                                            format!("当前格式：{}", panel.current_formats())
+                                        })
+                                    })
+                                })
+                                .text_size(px(12.5))
+                                .text_color(p.text_2)
+                            },
+                        )),
+                )
+                .child(when(show_controls, move || {
+                    clipboard_button(
+                        move || SharedString::from(switch_label()),
+                        ButtonVariant::Secondary,
+                        p,
+                        move || ui.send(Action::ClipboardEnabled(!enabled.get_untracked())),
+                    )
+                    .selected(enabled)
+                })),
         )
+        .child(when(
+            move || !available.get(),
+            move || {
+                ui_kit::row_sub_item(p, false).child(
+                    text(move || unavailable.get())
+                        .text_size(px(12.5))
+                        .text_color(p.text_2),
+                )
+            },
+        ))
+        .child(when(show_controls, move || participants(ui, p)))
+        .child(when(
+            move || show_controls.get() && ui.developer_debug.get(),
+            move || relay_summary(ui, p),
+        ))
+        .child(dynamic(move || {
+            if !show_controls.get() || ui.developer_debug.get() {
+                return None;
+            }
+            ui.state.with(|state| {
+                let panel = state.clipboard.as_ref()?;
+                if let Some(error) = &panel.last_error {
+                    return Some(inline_note(
+                        sanitize_diagnostic_text(&error.text),
+                        Tone::Red,
+                        p,
+                    ));
+                }
+                (panel.status.enabled && panel.status.paste_active).then(|| {
+                    inline_note(
+                        format!(
+                            "正在粘贴 · {}",
+                            format_paste_rate(panel.status.paste_rate_bytes_per_sec)
+                        ),
+                        Tone::Blue,
+                        p,
+                    )
+                })
+            })
+        }))
+        .into_element()
+}
+
+// A relay refresh can change both names while the same press target has focus.
+fn clipboard_button(
+    label: impl Fn() -> SharedString + Copy + 'static,
+    variant: ButtonVariant,
+    p: UiPalette,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    ui_kit::action_button_sm("", variant, p, on_press)
+        .gap(px(0.0))
+        .accessibility_label(move || Some(label()))
         .child(text(label))
 }
 
@@ -314,56 +338,46 @@ fn relay_summary(ui: Ui, p: UiPalette) -> View {
             ))
         })
     });
-    view()
-        .gap_2()
-        .child(
-            surface_box(p)
-                .child(text(move || {
-                    ui.state.with(|state| {
-                        state.clipboard.as_ref().map_or_else(String::new, |panel| {
-                            format!("当前格式：{}", panel.current_formats())
-                        })
-                    })
-                }))
-                .child(text(move || {
-                    ui.state.with(|state| {
-                        let Some(panel) = &state.clipboard else {
-                            return String::new();
-                        };
-                        format!(
-                            "公告 {} · 接收 {} · 安装 {} · 供数 {} · 正文 {} · 呈现 {} · 失败 {}",
-                            panel.status.announced,
-                            panel.status.received,
-                            panel.status.installed,
-                            panel.status.served,
-                            format_bytes(panel.status.body_bytes),
-                            panel.status.rendered,
-                            panel.status.failed,
-                        )
-                    })
-                }))
-                .child(
-                    text(move || {
-                        ui.state.with(|state| {
-                            let Some(panel) = &state.clipboard else {
-                                return String::new();
-                            };
-                            if panel.status.enabled
-                                && (panel.status.paste_active
-                                    || panel.status.paste_rate_bytes_per_sec > 0)
-                            {
-                                format!(
-                                    "粘贴速率：{}（进行中）",
-                                    format_paste_rate(panel.status.paste_rate_bytes_per_sec)
-                                )
-                            } else {
-                                format!("粘贴速率：{}", format_paste_rate(0))
-                            }
-                        })
-                    })
-                    .text_color(p.text_2),
-                ),
-        )
+    ui_kit::row_sub_item(p, false)
+        .flex_col()
+        .items_start()
+        .gap(px(3.0))
+        .text_size(px(11.5))
+        .text_color(p.text_3)
+        .child(text(move || {
+            ui.state.with(|state| {
+                let Some(panel) = &state.clipboard else {
+                    return String::new();
+                };
+                format!(
+                    "公告 {} · 接收 {} · 安装 {} · 供数 {} · 正文 {} · 呈现 {} · 失败 {}",
+                    panel.status.announced,
+                    panel.status.received,
+                    panel.status.installed,
+                    panel.status.served,
+                    format_bytes(panel.status.body_bytes),
+                    panel.status.rendered,
+                    panel.status.failed,
+                )
+            })
+        }))
+        .child(text(move || {
+            ui.state.with(|state| {
+                let Some(panel) = &state.clipboard else {
+                    return String::new();
+                };
+                if panel.status.enabled
+                    && (panel.status.paste_active || panel.status.paste_rate_bytes_per_sec > 0)
+                {
+                    format!(
+                        "粘贴速率：{}（进行中）",
+                        format_paste_rate(panel.status.paste_rate_bytes_per_sec)
+                    )
+                } else {
+                    format!("粘贴速率：{}", format_paste_rate(0))
+                }
+            })
+        }))
         .child(dynamic(move || {
             error
                 .get()
@@ -391,15 +405,19 @@ fn participants(ui: Ui, p: UiPalette) -> View {
         })
     });
 
-    card(p)
+    view()
+        .flex_col()
         .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(section_header("参与设备", None, p))
+            ui_kit::row_item(p, true)
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon_view(UiIcon::Desktop, 16.0, p.text_2))
+                        .child(text("本机剪贴板").text_size(px(13.0)).text_color(p.text_1)),
+                )
                 .child(dynamic(move || {
                     let count = authorized.get();
                     badge(
@@ -409,17 +427,15 @@ fn participants(ui: Ui, p: UiPalette) -> View {
                     )
                 })),
         )
-        .child(
-            surface_box(p)
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(icon_view(UiIcon::Desktop, 16.0, p.text_2))
-                .child(text("本机剪贴板")),
-        )
         .child(when(
             move || peer_ids.with(Vec::is_empty),
-            move || text("没有可配置的对端设备。").text_color(p.text_2),
+            move || {
+                ui_kit::row_item(p, true).child(
+                    text("没有可配置的对端设备。")
+                        .text_size(px(12.5))
+                        .text_color(p.text_2),
+                )
+            },
         ))
         .child(each(peer_ids, String::clone, move |peer, _| {
             let allowed = computed(move || {
@@ -432,50 +448,59 @@ fn participants(ui: Ui, p: UiPalette) -> View {
                     })
                 })
             });
-            let label = computed(move || {
-                let name = peer.with(|id| ui.state.with(|state| peer_label(&state.devices, id)));
-                let verb = if allowed.get() { "禁止" } else { "允许" };
-                SharedString::from(format!("{verb} {name}"))
+            let name = computed(move || {
+                peer.with(|id| ui.state.with(|state| peer_label(&state.devices, id)))
             });
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .pb_2()
-                .border_b_1()
-                .border_b_color(p.border)
-                .child(dynamic(move || {
-                    if allowed.get() {
-                        badge("已允许", Tone::Green, p)
-                    } else {
-                        badge("未授权", Tone::Neutral, p)
-                    }
-                }))
+            let label = computed(move || {
+                let verb = if allowed.get() { "禁止" } else { "允许" };
+                SharedString::from(format!("{verb} {}", name.get()))
+            });
+            ui_kit::row_item(p, true)
                 .child(
-                    button()
-                        .accessibility_label(move || Some(label.get()))
-                        .on_press(move || {
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text(move || name.get())
+                                .text_size(px(13.0))
+                                .text_color(p.text_1),
+                        )
+                        .child(dynamic(move || {
+                            if allowed.get() {
+                                badge("已允许", Tone::Green, p)
+                            } else {
+                                badge("未授权", Tone::Neutral, p)
+                            }
+                        })),
+                )
+                .child(
+                    clipboard_button(
+                        move || label.get(),
+                        ButtonVariant::Soft,
+                        p,
+                        move || {
                             ui.send(Action::ClipboardAccess(
                                 peer.get_untracked(),
                                 !allowed.get_untracked(),
                             ));
-                        })
-                        .min_h(px(29.0))
-                        .px(px(11.0))
-                        .py(px(4.0))
-                        .rounded(px(7.0))
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .bg(p.bg_card)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text_1)
-                        .hover(|style| style.bg(p.bg_hover))
-                        .active(|style| style.opacity(0.85))
-                        .focus_visible(|style| style.outline(px(2.0)).outline_color(p.accent))
-                        .child(text(move || label.get())),
+                        },
+                    )
+                    .bg(move || {
+                        if allowed.get() {
+                            p.bg_card
+                        } else {
+                            p.bg_subtle
+                        }
+                    })
+                    .border_color(move || {
+                        if allowed.get() {
+                            p.border_strong
+                        } else {
+                            p.border
+                        }
+                    }),
                 )
         }))
 }

@@ -29,6 +29,15 @@ def ps_data(script):
             for value in re.findall(r"FromBase64String\('([A-Za-z0-9+/=]*)'\)", script)]
 
 
+def workbench(*labels, debug=False, text_only=(), pid=42):
+    names = ["设备", "跨屏", "网络", "设置", *labels]
+    if debug:
+        names.extend(["实时诊断", "复制诊断摘要"])
+    return {"pid": pid, "texts": names, "controls": [
+        {"name": name, "controlType": "Text" if name in text_only else "Button"} for name in names
+    ]}
+
+
 def machine_identity(target, script, **kwargs):
     if "MachineGuid" not in script:
         raise AssertionError("unexpected machine identity probe")
@@ -36,6 +45,16 @@ def machine_identity(target, script, **kwargs):
 
 
 class NshWindowsOpsTests(unittest.TestCase):
+    def _write_wintun_pair(self, bundle):
+        files = {}
+        for name in ops.SERVICE_WINTUN_FILES:
+            path = bundle / name
+            path.write_bytes(("fixture: " + name).encode())
+            files[name] = ops.sha256_file(path)
+        patch = mock.patch.object(ops, "SERVICE_WINTUN_FILES", files)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_wsl_and_windows_drive_path_roundtrip(self):
         win = r"C:\Users\stati\AppData\Local\Temp\miocube-manual-live"
         wsl = ops.windows_to_wsl_path(win)
@@ -295,6 +314,7 @@ class NshWindowsOpsTests(unittest.TestCase):
             for artifact in [bundle / "MioCube-Onboarding.exe", bundle / "miocube.exe",
                              *[media / name for name in ops.REQUIRED_MEDIA_DLLS]]:
                 artifact.write_bytes(b"fixture")
+            self._write_wintun_pair(bundle)
             runs = root / "runs"
             allocate = e2e.allocate_run_dir
             events = []
@@ -308,6 +328,8 @@ class NshWindowsOpsTests(unittest.TestCase):
                 self.assertIsNone(install_dir)
                 self.assertTrue(e2e.directory_is_active(staged.parent))
                 self.assertTrue((staged / "miocube.exe").is_file())
+                for name, digest in ops.SERVICE_WINTUN_FILES.items():
+                    self.assertEqual(ops.sha256_file(staged / name), digest)
                 self.assertEqual(set(p.name for p in (staged / "media-runtime").iterdir()),
                                  set(ops.REQUIRED_MEDIA_DLLS))
                 events.append((target.name, "deploy"))
@@ -466,8 +488,9 @@ class NshWindowsOpsTests(unittest.TestCase):
             bundle = Path(tmp)
             (bundle / "MioCube-Onboarding.exe").write_bytes(b"exe")
             (bundle / "miocube.exe").write_bytes(b"cli")
-            self.assertEqual([p.name for p in ops.service_bundle_files(bundle)],
-                             ["MioCube-Onboarding.exe", "miocube.exe"])
+            self._write_wintun_pair(bundle)
+            expected = ["MioCube-Onboarding.exe", "miocube.exe", "wintun.dll", "WINTUN-LICENSE.txt"]
+            self.assertEqual([p.name for p in ops.service_bundle_files(bundle)], expected)
             target = ops.WindowsTarget("laptop", "ssh", "laptop")
             scripts = []
             uploaded = []
@@ -486,7 +509,7 @@ class NshWindowsOpsTests(unittest.TestCase):
                  mock.patch.object(ops.subprocess, "run", side_effect=scp):
                 result = ops.deploy_service_host(target, bundle, None)
             self.assertTrue(result["uploadRemoved"])
-            self.assertEqual(uploaded, ["MioCube-Onboarding.exe", "miocube.exe"])
+            self.assertEqual(uploaded, expected)
             self.assertIn("--install-service", "\n".join(scripts))
             self.assertIn("Start-Service", "\n".join(scripts))
             self.assertIn("Remove-Item -LiteralPath", scripts[-1])
@@ -504,9 +527,65 @@ class NshWindowsOpsTests(unittest.TestCase):
         remote.assert_not_called()
         scp.assert_not_called()
 
+    def test_invalid_wintun_pair_never_contacts_host(self):
+        for missing, corrupt in [
+            ({"wintun.dll", "WINTUN-LICENSE.txt"}, None),
+            ({"WINTUN-LICENSE.txt"}, None), ({"wintun.dll"}, None),
+            (set(), "wintun.dll"), (set(), "WINTUN-LICENSE.txt"),
+        ]:
+            with self.subTest(missing=missing, corrupt=corrupt), tempfile.TemporaryDirectory() as tmp, \
+                 mock.patch.object(ops, "run_service_powershell_json") as remote:
+                bundle = Path(tmp)
+                self._write_wintun_pair(bundle)
+                for name in ("miocube.exe", "MioCube-Onboarding.exe"):
+                    (bundle / name).touch()
+                for name in missing:
+                    (bundle / name).unlink()
+                if corrupt:
+                    (bundle / corrupt).write_bytes(b"damaged")
+                with self.assertRaisesRegex((FileNotFoundError, ValueError), "Wintun"):
+                    ops.deploy_service_host(ops.resolve_target("main"), bundle, None)
+                remote.assert_not_called()
+
+    def test_cold_install_rejects_incomplete_bundle_before_host_identity_probe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("MioCube-Onboarding.exe", "miocube.exe"):
+                (root / name).touch()
+            allocate = e2e.allocate_run_dir
+            with mock.patch.object(e2e, "allocate_run_dir", side_effect=lambda **kw: allocate(root / "runs", **kw)), \
+                 mock.patch.object(e2e, "run_powershell_json") as identity, \
+                 mock.patch.object(e2e, "preflight_cold_service_host") as preflight, \
+                 redirect_stdout(io.StringIO()) as printed:
+                code = e2e.main(["--hosts", "main,laptop", "--service-mode", "--service-scenarios",
+                                 "cold-install", "--service-bundle", str(root)])
+            self.assertEqual(code, 1)
+            self.assertIn("incomplete Wintun service bundle", printed.getvalue())
+            identity.assert_not_called()
+            preflight.assert_not_called()
+
+    def test_upgrade_recovers_under_lock_before_new_manifest_or_service_stop(self):
+        script = ops.build_deploy_service_ps(None, r"C:\Test\x.zip", "digest", ".deploy-service", cold=False)
+        recovery = script.index("'applying' { Restore-MioDeploy $previous }")
+        self.assertLess(script.index("$deployLock.WaitOne"), recovery)
+        self.assertLess(recovery, script.index("Assert-DeployWintun $staged"))
+        apply = script.split("$journal.phase = 'applying'", 1)[1]
+        for earlier, later in [
+            ("Publish-DeployJournal", "Set-MioStartup 'disabled'"),
+            ("Set-MioStartup 'disabled'", "Stop-MioService | Out-Null"),
+            ("Assert-DeployWintun $installDir", "Assert-MioServicePath $registered"),
+            ("Assert-MioServicePath $registered", "Start-Service -Name"),
+            ("$verification = Get-MioServiceStatus", "$journal.phase = 'verified'"),
+        ]:
+            self.assertLess(apply.index(earlier), apply.index(later))
+        restore = script.split("function Restore-MioDeploy($journal) {", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(restore.index("if ($errors.Count)"), restore.index("Set-MioStartup $journal.startMode"))
+        self.assertLess(restore.index("if ($journal.wasRunning)"), restore.index("Start-Service -Name"))
+        self.assertIn("if ($journal.cold -and $journal.registry)", restore)
+
     def test_service_verification_failure_enters_rollback_before_backup_cleanup(self):
         script = ops.build_deploy_service_ps(None, r"C:\Test\x.zip", "digest", ".deploy-test", cold=False)
-        deploy = script.split("    try {\n        if ($journal.wasRunning)", 1)[1]
+        deploy = script.split("$journal.phase = 'applying'", 1)[1]
         verify = deploy.index("$verification = Get-MioServiceStatus")
         rollback = deploy.index("Restore-MioDeploy $journal")
         delete = deploy.index("if (-not $keepWork -and (Test-Path -LiteralPath $work))")
@@ -523,15 +602,15 @@ class NshWindowsOpsTests(unittest.TestCase):
         self.assertIn("MioCube.deploy-one-run", ps_data(script))
         cleanup = script.split("$journalFile = Join-Path $work 'journal.xml'", 1)[1]
         self.assertLess(cleanup.index("@{ finished = $false }"), cleanup.index("Restore-MioDeploy $journal"))
-        self.assertLess(cleanup.index("backup retained at $work"), cleanup.rindex("Remove-Item -LiteralPath $work"))
+        self.assertLess(cleanup.index("backup retained at $work"), cleanup.rindex("Remove-MioTransaction"))
         self.assertLess(cleanup.index("$deployLock.WaitOne"), cleanup.index("Import-Clixml"))
         deploy = ops.build_deploy_service_ps(None, r"C:\Test\x.zip", "digest", ".deploy-one-run", cold=True)
-        first_publish = deploy.index("Publish-DeployJournal", deploy.index("[IO.Directory]::CreateDirectory($work)"))
-        self.assertLess(first_publish, deploy.index("Expand-Archive"))
+        first_publish = deploy.index("Publish-DeployJournal", deploy.index("$new = $work +"))
+        self.assertLess(first_publish, deploy.index("[IO.Compression.ZipFile]::OpenRead($sealedZip)"))
         publish = deploy.index("Publish-DeployJournal", deploy.index("$journal.phase = 'applying'"))
-        self.assertLess(deploy.index("Copy-Item -LiteralPath $dest -Destination $saved"), publish)
+        self.assertLess(deploy.index("Copy-MioFile $dest $saved"), publish)
         self.assertLess(deploy.index("@(Save-InstallRegistry)"), publish)
-        for mutation in ("if ($journal.wasRunning) { Stop-MioService", "Copy-Item -LiteralPath $item.source",
+        for mutation in ("if ($journal.hadService) { Stop-MioService", "[IO.File]::Replace($item.source",
                          "Invoke-MioServiceRegistration '--install-service'", "Start-Service -Name"):
             self.assertGreater(deploy.index(mutation, publish - 1), publish)
 
@@ -583,6 +662,7 @@ class NshWindowsOpsTests(unittest.TestCase):
              mock.patch.object(ops, "run_service_powershell_json", side_effect=remote), \
              mock.patch.object(ops.subprocess, "run", return_value=mock.Mock(returncode=0)):
             bundle = Path(tmp)
+            self._write_wintun_pair(bundle)
             for name in ("MioCube-Onboarding.exe", "miocube.exe"):
                 (bundle / name).touch()
             with self.assertRaisesRegex(RuntimeError, "Stop-Service denied; backup retained") as raised:
@@ -738,7 +818,8 @@ class NshWindowsOpsTests(unittest.TestCase):
             self.assertTrue(any("miocube-e2e-share " in value for value in ps_data(script)))
             return {"exit": 1, "stderr": "share launch failed after staging"}
 
-        with mock.patch.object(e2e, "_enable_fixture_setting", side_effect=enable), \
+        with mock.patch.object(e2e, "ui_dump", return_value=workbench()), \
+             mock.patch.object(e2e, "_enable_fixture_setting", side_effect=enable), \
              mock.patch.object(e2e, "_allow_fixture_files_sender", side_effect=allow_sender) as allow_files_sender, \
              mock.patch.object(e2e, "_detect_peer_receive_dir", return_value=receive_dir), \
              mock.patch.object(e2e, "_service_console", side_effect=console), \
@@ -763,7 +844,11 @@ class NshWindowsOpsTests(unittest.TestCase):
         for button in (allow, revoke):
             dumps = [{"texts": ["允许 Sender Extra 发送文件", button]}]
             if button == allow:
-                dumps.extend([{"texts": [revoke]}, {"texts": ["文件传输"]}, {"texts": [revoke]}, {"texts": [allow]}])
+                dumps.extend([
+                    {"texts": [revoke]}, workbench(), workbench("管理服务 ›"), workbench("管理服务 ›"),
+                    workbench("全部传输任务"), workbench("关闭文件接收", "传输记录", revoke),
+                    {"texts": [revoke]}, {"texts": [allow]},
+                ])
 
             with self.subTest(button=button), \
                  mock.patch.object(e2e, "ui_dump", side_effect=dumps), \
@@ -780,7 +865,9 @@ class NshWindowsOpsTests(unittest.TestCase):
                         )
                 self.assertEqual(click.call_args_list, [] if button == revoke else [
                     mock.call(receiver.target, text=allow),
-                    mock.call(receiver.target, text="文件传输"),
+                    mock.call(receiver.target, text="设备"),
+                    mock.call(receiver.target, text="管理服务 ›"),
+                    mock.call(receiver.target, text="全部传输任务"),
                     mock.call(receiver.target, text=revoke),
                 ])
 
@@ -800,12 +887,207 @@ class NshWindowsOpsTests(unittest.TestCase):
                 state = off
 
         with mock.patch.object(e2e, "ui_click", side_effect=click), \
-             mock.patch.object(e2e, "ui_dump", side_effect=lambda _target, **_: {"texts": ["文件传输", state]}):
+             mock.patch.object(e2e, "ui_dump", side_effect=lambda _target, **_: workbench(
+                 "管理服务 ›", "全部传输任务", "传输记录", state
+             )):
             with self.assertRaisesRegex(RuntimeError, "UI reply lost"):
                 with e2e._fixture_cleanup() as cleanup:
                     e2e._enable_fixture_setting(binding, "文件传输", off, on, cleanup)
         self.assertEqual(state, off)
-        self.assertEqual(actions, ["文件传输", off, "文件传输", on])
+        path = ["设备", "管理服务 ›", "全部传输任务"]
+        self.assertEqual(actions, [*path, off, *path, on])
+
+    def test_product_guard_distinguishes_titles_from_buttons_and_rejects_debug_shots(self):
+        binding = ops.HostBinding(ops.resolve_target("main"))
+        titles = ["文件传输", "桌面串流", "链路信息"]
+        clean = workbench(*titles, "开启后可查看实时诊断", "复制脱敏诊断摘要", text_only=titles)
+        self.assertIs(e2e._debug_state(clean), False)
+        self.assertIsNone(e2e._debug_state(workbench("实时诊断")))
+        self.assertIsNone(e2e._debug_state({"controls": []}))
+        for label in titles:
+            with self.subTest(label=label), self.assertRaisesRegex(RuntimeError, label):
+                e2e._debug_state(workbench(label))
+        with mock.patch.object(e2e, "ui_dump", return_value=workbench(debug=True)), \
+             mock.patch.object(e2e, "ui_screenshot") as shot:
+            with self.assertRaisesRegex(RuntimeError, "developer diagnostics"):
+                e2e._maybe_shot(True, binding, Path("."), "stream.png", window_contains="桌面串流")
+            shot.assert_not_called()
+
+    def test_debug_cleanup_is_per_host_and_reconciles_lost_reply_and_new_pid(self):
+        host, viewer = ops.resolve_bindings(pair=None, hosts="main,laptop")
+        state = {"main": True, "laptop": False}
+        pid = 12
+        events = []
+
+        def dump(target, **_):
+            return workbench("开发者选项", e2e._DEBUG_SWITCH, debug=state[target.name], pid=pid)
+
+        def toggle(binding, enabled):
+            name = binding.target.name
+            self.assertNotEqual(state[name], enabled)
+            events.append((name, enabled, pid))
+            state[name] = enabled
+            if name == "laptop" and enabled:
+                raise ops.PsTransportError("lost switch reply")
+
+        with mock.patch.object(e2e, "ui_dump", side_effect=dump), mock.patch.object(e2e, "ui_click"), \
+             mock.patch.object(e2e, "_toggle_debug_switch", side_effect=toggle):
+            with self.assertRaisesRegex(RuntimeError, "measurement failed"):
+                with e2e._fixture_cleanup() as cleanup:
+                    e2e._prepare_product_ui(host, cleanup)
+                    e2e._prepare_product_ui(viewer, cleanup, diagnostics=True)
+                    self.assertFalse(any(state.values()))
+                    cleanup(events.append, "business")
+                    e2e._set_debug(viewer, True)
+                    e2e._set_debug(viewer, True)
+                    pid = 34
+                    raise RuntimeError("measurement failed")
+        self.assertEqual(events, [
+            ("main", False, 12), ("laptop", True, 12), "business", ("laptop", False, 34), ("main", True, 34),
+        ])
+        self.assertEqual(state, {"main": True, "laptop": False})
+
+    def test_debug_switch_navigates_to_the_exact_switch_and_never_toggles_on_a_clean_check(self):
+        binding = ops.HostBinding(ops.resolve_target("main"))
+        switch = "开发者诊断（Debug）开关"
+        dumps = [workbench(), workbench(), workbench(), workbench("开发者选项"),
+                 workbench("开发者诊断（Debug）", switch), workbench(debug=True)]
+        with mock.patch.object(e2e, "ui_dump", side_effect=dumps), \
+             mock.patch.object(e2e, "_service_console", return_value={"handled": False}) as switch_probe, \
+             mock.patch.object(e2e, "ui_click") as click:
+            e2e._prepare_product_ui(binding, self.fail)
+            click.assert_not_called()
+            e2e._set_debug(binding, True)
+        self.assertEqual([c.kwargs["text"] for c in click.call_args_list], ["设置", "开发者选项", switch])
+        self.assertIn("TogglePattern", switch_probe.call_args.args[1])
+        self.assertIn(switch, ps_data(switch_probe.call_args.args[1]))
+
+    def test_link_and_summary_routes_wait_for_their_own_controls(self):
+        binding = ops.HostBinding(ops.resolve_target("main"))
+        member = "Desk · 123456abcdef"
+        row = workbench("Desk Pro", "停止 Ping", "停止测速", member, "Ping", "通道 1流")
+        dumps = [workbench(), workbench("← 返回设置"), workbench("链路与测速"),
+                 workbench("Desk Pro", "Ping"), row, workbench(), workbench("诊断与身份"),
+                 workbench("诊断与日志", "复制脱敏诊断摘要")]
+        with mock.patch.object(e2e, "ui_dump", side_effect=dumps), mock.patch.object(e2e, "ui_click") as click, \
+             mock.patch.object(e2e.time, "sleep"):
+            self.assertIs(e2e._open_fixture_tab(binding, "链路信息", peer_name="Desk"), row)
+            self.assertEqual(e2e._link_row(row, "Desk"), ["Ping", "通道 1流"])
+            self.assertIsNone(e2e._find_anchor(workbench(member, "Desk · abcdef123456"), "Desk"))
+            e2e._open_fixture_tab(binding, "诊断与身份")
+        self.assertEqual([c.kwargs["text"] for c in click.call_args_list],
+                         ["设置", "← 返回设置", "链路与测速", "设置", "诊断与身份"])
+
+    def test_link_probe_stops_only_the_exact_peer_and_requires_fresh_log(self):
+        binding = ops.HostBinding(ops.resolve_target("main"))
+        anchor = "Desk · 123456abcdef"
+        idle = workbench(anchor, "Ping", "通道 1流", "Desk Pro", "停止 Ping", "Ping #3 成功", "停止测速")
+        ping = workbench(anchor, "停止 Ping", "Ping #1 成功", "通道 1流")
+        active = workbench(anchor, "Ping", "停止测速")
+        log = {"event": "link-throughput", "unixMs": 7, "detail": {"mbps": 60}}
+        before = {"lines": [json.dumps(log)]}
+        after = {"lines": [json.dumps(dict(log, unixMs=8, detail={"mbps": 85}))]}
+        with mock.patch.object(e2e, "ui_dump", side_effect=[ping, idle, idle, active]), \
+             mock.patch.object(e2e, "ui_click") as click, mock.patch.object(e2e.time, "sleep"), \
+             mock.patch.object(e2e, "fetch_logs", side_effect=[before, before, after]):
+            report = e2e._probe_link(binding, "Desk", idle, Path("."), False, ["channel-1"], 2)
+        self.assertEqual(report["throughput"]["mbps"], 85)
+        self.assertEqual(report["pingLine"], "Ping #1 成功")
+        self.assertEqual(click.call_args_list, [
+            mock.call(binding.target, text=button, after_text=anchor, after_exact=True)
+            for button in ("Ping", "停止 Ping", "通道 1流", "停止测速")
+        ])
+
+    def test_input_uses_debug_revisions_but_public_summary_and_clean_screenshots(self):
+        source, peer = ops.resolve_bindings(pair=None, hosts="main,laptop")
+        names = {"main": "Desk", "laptop": "Book"}
+        debug = {"main": False, "laptop": False}
+        version = 5
+        actions = []
+
+        def switch(binding, enabled):
+            debug[binding.target.name] = enabled
+
+        def dump(target, **_):
+            status = f"布局 v{version} · 已同步" if debug[target.name] else "布局已同步"
+            return workbench("跨屏", "键鼠共享", "关闭键鼠共享", "一键强制释放／归还键鼠",
+                             "Desk", "Book", "1 台显示器 · 1920×1080 像素", "保存布局", status,
+                             "诊断与身份", "诊断与日志", "复制脱敏诊断摘要", debug=debug[target.name])
+
+        def click(target, *, text):
+            nonlocal version
+            actions.append((target.name, text, debug[target.name]))
+            if text == "保存布局":
+                version += 1
+
+        with mock.patch.multiple(e2e, ui_dump=dump, ui_click=click, _set_debug=switch,
+                                 _read_clipboard_text=mock.Mock(return_value="MioCube 服务摘要"),
+                                 ui_screenshot=mock.DEFAULT) as calls:
+            result = e2e.run_input_scenario(source, peer, names, Path("."), screenshots=True)
+        self.assertEqual(result["layoutSaveSync"]["initLayoutStatus"], "布局 v6 · 已同步")
+        self.assertEqual(result["diagnosticSecretLeaks"], [])
+        self.assertIn(("main", "保存布局", True), actions)
+        self.assertEqual([label for host, label, active in actions if not active and host == "main"],
+                         ["设置", "诊断与身份", "复制脱敏诊断摘要", "跨屏", "键鼠共享"])
+        self.assertEqual(calls["ui_screenshot"].call_count, 2)
+
+    def test_peer_detail_actions_use_the_target_card_and_wait_out_stale_cards(self):
+        binding = ops.HostBinding(ops.resolve_target("main"))
+        cards = workbench("Desk Pro", "看桌面", "详情 ›", "DESK", "看桌面", "详情 ›")
+        for action, destination in (
+            ("连接与权限", workbench("刷新权限")),
+            ("文件", workbench("文件 · DESK")),
+            ("看桌面", workbench("被控端", "观看端", "允许远程串流本机 · 已关闭")),
+        ):
+            dumps = [workbench(), cards, cards, cards, workbench("连接与权限", "看桌面", "文件"), destination]
+            with self.subTest(action=action), mock.patch.object(e2e, "ui_dump", side_effect=dumps), \
+                 mock.patch.object(e2e, "ui_click") as click, mock.patch.object(e2e.time, "sleep"):
+                self.assertIs(e2e._open_peer_action(binding, "Desk", action), destination)
+                self.assertEqual(click.call_args_list, [
+                    mock.call(binding.target, text="设备"),
+                    mock.call(binding.target, text="详情 ›", after_text="DESK", after_exact=True),
+                    mock.call(binding.target, text=action),
+                ])
+
+    def test_stream_grant_restore_uses_local_services_and_sampling_does_not_navigate(self):
+        host = ops.HostBinding(ops.resolve_target("main"))
+        anchor = "Desk · 123456abcdef"
+        def panel(grant):
+            return workbench("被控端", "允许远程串流本机 · 已开启", anchor, grant, "观看端",
+                             anchor + " · 已选", text_only=["被控端", "观看端", anchor])
+        off, on = panel("开启被控授权"), panel("立即撤权")
+        dumps = [on, off, on, workbench(), workbench("管理服务 ›"), workbench("管理服务 ›"),
+                 workbench("观看与串流设置"), on, on, off]
+        with mock.patch.object(e2e, "ui_dump", side_effect=dumps), mock.patch.object(e2e, "ui_click") as click:
+            self.assertEqual(e2e._stream_panel_texts(host), on["texts"])
+            click.assert_not_called()
+            with e2e._fixture_cleanup() as cleanup:
+                self.assertTrue(e2e._allow_stream_viewer(host, "Desk", cleanup))
+            self.assertEqual([c.kwargs["text"] for c in click.call_args_list],
+                             ["开启被控授权", "设备", "管理服务 ›", "观看与串流设置", "立即撤权"])
+            for c in (click.call_args_list[0], click.call_args_list[-1]):
+                self.assertEqual(c.kwargs["after_text"], anchor)
+                self.assertTrue(c.kwargs["after_exact"])
+
+    def test_stream_grant_never_uses_a_different_member_or_viewer_section(self):
+        missing = workbench("被控端", "Desk · 123456abcdef", "Other · abcdef123456", "立即撤权",
+                            "观看端", "Desk · 123456abcdef", "开启被控授权")
+        self.assertIsNone(e2e._stream_grant(missing, "Desk"))
+        self.assertIsNone(e2e._stream_grant(missing, "Absent"))
+
+    def test_stream_screenshots_reenter_clean_panel_and_keep_viewer_title_filter(self):
+        peer = ops.HostBinding(ops.resolve_target("main"))
+        clean = workbench("观看端", "H.264 · 已选", "关闭观看窗口")
+        calls = mock.Mock()
+        with mock.patch.multiple(e2e, _set_debug=calls.debug, _open_fixture_tab=calls.panel,
+                                 ui_dump=mock.Mock(return_value=clean), ui_screenshot=calls.shot):
+            shots = e2e._stream_shots(peer, Path("."), "stream", "h264")
+        self.assertEqual(shots, ["screenshots/stream-h264-control.png", "screenshots/stream-h264-viewer.png"])
+        self.assertEqual(calls.mock_calls, [
+            mock.call.debug(peer, False), mock.call.panel(peer, "桌面串流"),
+            mock.call.shot(peer.target, out_path=Path(shots[0]), window_contains=None),
+            mock.call.shot(peer.target, out_path=Path(shots[1]), window_contains="桌面串流"),
+        ])
 
     def test_cross_screen_fixture_tabs_open_the_parent_before_the_subtab(self):
         binding = ops.HostBinding(ops.resolve_target("main"))
@@ -823,7 +1105,8 @@ class NshWindowsOpsTests(unittest.TestCase):
                         self.assertEqual(route, "跨屏")
 
                 def dump(_target, **_):
-                    return {"texts": ["设备", "跨屏"] + ([tab] if route == "跨屏" else [])}
+                    toggle = "关闭剪贴板接力" if tab == "剪贴板" else "关闭键鼠共享"
+                    return workbench(tab, toggle) if route == "跨屏" else workbench()
 
                 with mock.patch.object(e2e, "ui_click", side_effect=click), \
                      mock.patch.object(e2e, "ui_dump", side_effect=dump):
@@ -852,7 +1135,7 @@ class NshWindowsOpsTests(unittest.TestCase):
                         state = off
 
                 def dump(_target, **_):
-                    return {"texts": ["设备", "跨屏"] + ([tab, state] if route == "跨屏" else [])}
+                    return workbench(tab, state) if route == "跨屏" else workbench()
 
                 with mock.patch.object(e2e, "ui_click", side_effect=click), \
                      mock.patch.object(e2e, "ui_dump", side_effect=dump):
@@ -908,7 +1191,7 @@ class NshWindowsOpsTests(unittest.TestCase):
             _allow_fixture_files_sender=calls.allow, ui_click=calls.click, exec_ps_on_host=calls.execute,
             _set_fixture_clipboard_text=calls.write, _clipboard_denial_window=calls.window,
             _read_clipboard_text=mock.Mock(side_effect=[f"miocube-e2e-text-{marker}", f"miocube-e2e-reallowed-{marker}"]),
-            _click_fixture_setting=calls.setting, ui_dump=mock.Mock(return_value={"texts": ["剪贴板", "禁止 Reader"]}),
+            _click_fixture_setting=calls.setting, ui_dump=mock.Mock(return_value=workbench("剪贴板", "关闭剪贴板接力", "禁止 Reader")),
         ), mock.patch.object(e2e.uuid, "uuid4", return_value=SimpleNamespace(hex=marker)), \
                 mock.patch.object(e2e.time, "sleep"):
             receipt = e2e._run_clipboard_scenario(
@@ -967,9 +1250,12 @@ class NshWindowsOpsTests(unittest.TestCase):
             _restore_drag_layouts=calls.restore, _prepare_drag_explorer=calls.prepare,
             _start_physical_drag=calls.start, _forward_drag_motion=calls.forward, _drag_receiver_cursor=calls.cursor,
             _service_console=calls.console, _drag_focus_cleanup=calls.release, _cleanup_drag_fixture=calls.close,
+            _prepare_product_ui=calls.product, _set_debug=calls.debug, _open_fixture_tab=calls.navigate,
             ui_dump=calls.dump, ui_click=calls.click,
         ), mock.patch.object(e2e.time, "sleep", calls.sleep):
             receipt = e2e._exercise_service_drag(source, receiver, names)
+        self.assertEqual(calls.debug.call_args_list, [mock.call(source, True), mock.call(source, False)])
+        calls.navigate.assert_called_once_with(source, "键鼠共享")
         self.assertEqual(receipt["receiverEntry"], states[1])
         self.assertEqual(receipt["receiverRelease"], states[3])
         self.assertEqual(receipt["sourceApproach"], {"x": 3070, "y": y})
@@ -1458,6 +1744,7 @@ class NshWindowsOpsTests(unittest.TestCase):
         with mock.patch.multiple(
             e2e, _service_layout=mock.Mock(side_effect=[([sender, receiver], {}), ([replacement], {})]),
             run_files_scenario=mock.Mock(return_value={"ok": True}), _open_fixture_tab=mock.Mock(),
+            ui_dump=mock.Mock(return_value=workbench(pid=32)),
             _service_console=mock.Mock(side_effect=[{"sid": "S-1-5-21-99-9"},
                                                    {"servicePid": 15, "code": "companion_detaching"},
                                                    {"servicePid": 15, "code": "NO_INTERACTIVE_COMPANION"}]),
@@ -1530,6 +1817,7 @@ class NshWindowsOpsTests(unittest.TestCase):
     def test_zip_cleanup_failure_is_reported_without_claiming_removal(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp)
+            self._write_wintun_pair(bundle)
             for name in ("MioCube-Onboarding.exe", "miocube.exe"):
                 (bundle / name).write_bytes(b"fixture")
             with mock.patch.object(ops, "run_service_powershell_json", side_effect=[
@@ -1539,6 +1827,98 @@ class NshWindowsOpsTests(unittest.TestCase):
         self.assertFalse(result["uploadRemoved"])
         self.assertIn("unique.zip", result["uploadCleanupError"])
         self.assertIn("Remove-Item -LiteralPath $zip -Force -ErrorAction Stop", remote.call_args.args[1])
+
+    @unittest.skipUnless(os.environ.get("MIOCUBE_PS51_TEST_HOST"), "requires elevated Windows PS 5.1")
+    def test_install_path_rejects_even_a_junction_to_a_trusted_directory(self):
+        target = ops.resolve_target(os.environ["MIOCUBE_PS51_TEST_HOST"])
+        script = "$ErrorActionPreference = 'Stop'\n" + ops._SERVICE_PATH_PS + r"""
+$area = Join-Path ([MioInstallPath]::Root) ('MioCube-test-' + [guid]::NewGuid().ToString('N'))
+$real = Join-Path $area 'real'
+$link = Join-Path $area 'alias'
+try {
+    New-MioDirectory $real $false
+    New-Item -ItemType Junction -Path $link -Target $real | Out-Null
+    $denied = $false
+    try { Assert-MioTree $link } catch {
+        if ($_.Exception.GetBaseException().Message -notlike 'Reparse point*') { throw }
+        $denied = $true
+    }
+    @{ denied = $denied } | ConvertTo-Json -Compress
+} finally {
+    [MioInstallPath]::ReleaseTree($area)
+    if ([IO.Directory]::Exists($link)) { [IO.Directory]::Delete($link) }
+    [IO.Directory]::Delete($area,$true)
+}
+"""
+        self.assertTrue(ops.run_service_powershell_json(target, script)["denied"])
+
+    @unittest.skipUnless(os.environ.get("MIOCUBE_PS51_TEST_HOST"), "requires elevated Windows PS 5.1")
+    def test_interrupted_upgrade_restores_ntfs_identity_and_keeps_stopped_on_failure(self):
+        # Exercise the production recovery path with real NTFS replacements and a
+        # private journal. The SCM fixture records start requests, touching no service.
+        target = ops.resolve_target(os.environ["MIOCUBE_PS51_TEST_HOST"])
+        deployment = ops.build_deploy_service_ps(None, "unused", "unused", ".deploy-service", cold=False)
+        recovery = deployment.split("$cold = $false\n", 1)[1].split("$service = Get-MioService", 1)[0]
+        script = ("$ErrorActionPreference = 'Stop'\n" + ops._SERVICE_PATH_PS + ops._SERVICE_ROLLBACK_PS
+                  + r"""
+$area = Join-Path ([MioInstallPath]::Root) ('MioCube-test-' + [guid]::NewGuid().ToString('N'))
+$installDir = Join-Path $area 'installed'
+$work = Join-Path $area 'transaction'
+$journalFile = Join-Path $work 'journal.xml'
+$exe = Join-Path $installDir 'sample.txt'
+$mode = 'auto'
+$starts = 0
+function Get-MioService { @{ PathName = $exe; StartName = 'fixture' } }
+function Assert-MioServicePath($service) { if ($service.PathName -ne $exe) { throw 'wrong fixture' } }
+function Set-MioStartup($value) { $script:mode = $value }
+function Stop-MioService { $true }
+function Start-Service($Name) { $script:starts++ }
+function Remove-MioTransaction { $script:retired = $true }
+try {
+    New-MioDirectory $installDir $false
+    New-MioDirectory $work $false
+    $saved = Join-Path $work 'saved'
+    $original = Join-Path $work 'original'
+    $new = Join-Path $work 'new'
+    (New-MioFile $exe $false).Dispose()
+    [IO.File]::WriteAllText($exe,'previous')
+    $oldId = [MioInstallPath]::Check($exe,$false,$false)
+    $hash = (Get-FileHash -LiteralPath $exe).Hash
+    Copy-MioFile $exe $saved
+    (New-MioFile $new $false).Dispose()
+    [IO.File]::WriteAllText($new,'replacement')
+    $item = @{ dest=$exe; existed=$true; saved=$saved; original=$original; oldId=$oldId; oldHash=$hash }
+    $journal = @{ phase='applying'; cold=$false; installDir=$installDir; hadService=$true
+        command=$exe; account='fixture'; wasRunning=$false; startMode='auto'; changed=@($item); createdDirs=@() }
+    (New-MioFile $journalFile $false).Dispose()
+    Export-Clixml -InputObject $journal -LiteralPath $journalFile -Depth 8
+    [IO.File]::Replace($new,$exe,$original)
+    # First re-entry finds a corrupt backup. Keep the stopped installation and journal.
+    [IO.File]::WriteAllText($saved,'damaged')
+    $retired = $false
+    function Resume-Upgrade {
+""" + recovery + r"""
+    }
+    $failed = $false
+    try { Resume-Upgrade } catch {
+        if ($_.Exception.Message -notlike '*backup hash mismatch*') { throw }
+        $failed = $true
+    }
+    if (-not $failed -or $mode -ne 'disabled' -or $retired -or $starts) { throw 'unsafe recovery after failed restore' }
+    [IO.File]::Copy($original,$saved,$true)
+    Resume-Upgrade
+    # Replaying after restoration but before journal retirement must be idempotent.
+    Resume-Upgrade
+    $id = [MioInstallPath]::Check($exe,$false,$false)
+    @{ restored=($id -eq $oldId -and (Get-FileHash -LiteralPath $exe).Hash -eq $hash)
+       stopped=($mode -eq 'auto' -and $starts -eq 0); retired=$retired } | ConvertTo-Json -Compress
+} finally {
+    [MioInstallPath]::ReleaseTree($area)
+    [IO.Directory]::Delete($area,$true)
+}
+""")
+        self.assertEqual(ops.run_service_powershell_json(target, script),
+                         {"restored": True, "stopped": True, "retired": True})
 
     @unittest.skipUnless(os.environ.get("MIOCUBE_PS51_TEST_HOST"), "requires an unlocked Windows PS 5.1 fixture")
     def test_windows_powershell_51_fixture_task_runs_real_contracts(self):
@@ -1847,6 +2227,8 @@ try {
     def test_stream_media_line_parsing_and_codec_matching(self):
         line_h264 = "实时观看 · H.264 · 编码 h264_nvenc · 解码 h264/d3d11va · 60 FPS · 4512 kbps · 解码及绘制 2 ms · 直连 · RTT 1 ms"
         self.assertTrue(e2e.matches_stream_codec(line_h264, "h264"))
+        self.assertFalse(e2e.matches_stream_codec("服务：" + line_h264, "h264"))
+        self.assertFalse(e2e.matches_stream_codec(line_h264.replace("h264/", "hevc/"), "h264"))
         self.assertFalse(e2e.matches_stream_codec(line_h264, "hevc"))
         parsed = e2e.parse_stream_media_line(line_h264)
         self.assertEqual(parsed["fps"], 60)

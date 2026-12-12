@@ -2876,6 +2876,7 @@ dependencies = [
  "iroh",
  "iroh-base",
  "iroh-relay",
+ "libc",
  "miocube-core",
  "miocube-mdns",
  "miocube-types",

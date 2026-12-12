@@ -75,7 +75,7 @@ pub(crate) struct ServiceDiagnostic {
     pub(crate) error: Option<DiagnosticError>,
 }
 
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
+#[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PeerDiagnostic {
     pub(crate) label: String,
@@ -87,7 +87,7 @@ pub(crate) struct PeerDiagnostic {
     pub(crate) ping_note: String,
 }
 
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
+#[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
 impl PeerDiagnostic {
     pub(crate) fn compact_connected(&self) -> String {
         format!(
@@ -122,7 +122,7 @@ pub(crate) struct LinkDiagnostic {
 }
 
 impl LinkDiagnostic {
-    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+    #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
     fn fallback(total_peers: usize) -> Self {
         Self {
             link_line: format!("链路：会话 0/{total_peers} · 当前无连接 · 未就绪"),
@@ -146,9 +146,9 @@ pub(crate) struct Summary {
 
 impl Summary {
     pub(crate) fn from_snapshot(state: &node::Snapshot) -> Self {
-        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
         let links = state.links.diagnostic(&state.devices);
-        #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
         let links =
             LinkDiagnostic::fallback(state.devices.iter().filter(|device| !device.own).count());
 
@@ -158,7 +158,7 @@ impl Summary {
             errors.push(error);
         }
 
-        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
         {
             let files = state.files.diagnostic();
             services.push(files.slot);
@@ -701,55 +701,160 @@ fn is_opaque_secret_blob(value: &str) -> bool {
 pub(crate) fn strip(ui: Ui) -> AnyElement {
     let p = ui_kit::UiPalette::light();
     let summary = computed(move || ui.state.with(Summary::from_snapshot));
+    #[cfg(target_os = "android")]
+    return element::when(
+        move || ui_kit::compact_android(true, ui.devices_home.width.get()),
+        move || compact_strip(ui, summary, p),
+    )
+    .otherwise(move || desktop_strip(ui, summary, p))
+    .into_element();
+    #[cfg(not(target_os = "android"))]
+    desktop_strip(ui, summary, p)
+}
+
+#[cfg(target_os = "android")]
+fn compact_strip(ui: Ui, summary: Memo<Summary>, p: ui_kit::UiPalette) -> AnyElement {
     view()
+        .w_full()
         .flex_shrink_0()
-        .px(px(18.0))
-        .py(px(8.0))
-        .gap_1()
-        .border_b_1()
-        .border_b_color(p.border)
-        .bg(p.bg_card)
-        .text_size(px(12.0))
-        .text_color(p.text_2)
+        .flex_col()
+        .gap(px(2.0))
+        .bg(p.bg_subtle)
+        .border_t_1()
+        .border_color(p.border)
+        .px(px(14.0))
+        .pt(px(6.0))
+        .child(
+            text(move || summary.with(|s| format!("{} · {}", s.mode_badge(), s.link_line())))
+                .w_full()
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(p.text_2),
+        )
         .child(
             view()
                 .flex_row()
                 .flex_wrap()
+                .gap(px(8.0))
+                .child(ui_kit::link_button(
+                    "实时诊断",
+                    p.text_2,
+                    p,
+                    move || ui.navigate(crate::Route::Diagnostics),
+                ))
+                .child(ui_kit::action_button_xs(
+                    "复制诊断摘要",
+                    ButtonVariant::Secondary,
+                    p,
+                    move || {
+                        element::set_clipboard(summary.with_untracked(Summary::to_clipboard_text));
+                        ui.message.set("已复制诊断摘要（不含敏感信息）。".into());
+                    },
+                )),
+        )
+        .into_element()
+}
+
+fn desktop_strip(ui: Ui, summary: Memo<Summary>, p: ui_kit::UiPalette) -> AnyElement {
+    view()
+        .w_full()
+        .flex_shrink_0()
+        .bg(p.bg_subtle)
+        .border_t_1()
+        .border_color(p.border)
+        .px(px(16.0))
+        .py(px(6.0))
+        .flex_col()
+        .gap(px(3.0))
+        .child(
+            view()
+                .flex_row()
                 .items_center()
                 .justify_between()
-                .gap_2()
-                .child(text(move || summary.with(|summary| summary.mode_badge())))
+                .gap(px(8.0))
                 .child(
                     view()
                         .flex_row()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(ui_kit::action_button(
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .bg(p.accent_soft)
+                                .child(
+                                    text(move || summary.with(|s| format!("[{}]", s.mode_badge())))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.accent_ink),
+                                ),
+                        )
+                        .child(
+                            text(move || summary.with(|s| s.link_line().to_owned()))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(11.5))
+                                .text_color(p.text_2)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(ui_kit::link_button(
                             "实时诊断",
-                            ButtonVariant::Ghost,
-                            true,
-                            move || ui.navigate(crate::Route::Diagnostics),
+                            p.text_2,
                             p,
+                            move || ui.navigate(crate::Route::Diagnostics),
                         ))
-                        .child(ui_kit::action_button(
+                        .child(ui_kit::action_button_xs(
                             "复制诊断摘要",
                             ButtonVariant::Secondary,
-                            true,
+                            p,
                             move || {
                                 element::set_clipboard(
                                     summary.with_untracked(Summary::to_clipboard_text),
                                 );
                                 ui.message.set("已复制诊断摘要（不含敏感信息）。".into());
                             },
-                            p,
                         )),
                 ),
         )
-        .child(text(move || {
-            summary.with(|summary| summary.link_line().to_owned())
-        }))
-        .child(text(move || summary.with(Summary::services_line)))
-        .child(text(move || summary.with(Summary::error_line)))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(move || summary.with(Summary::services_line))
+                        .text_size(px(11.0))
+                        .text_color(p.text_3)
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .truncate(),
+                )
+                .child(
+                    text(move || summary.with(Summary::error_line))
+                        .max_w(relative(1.0))
+                        .text_size(px(11.0))
+                        .text_color(p.text_3)
+                        .font_weight(FontWeight::NORMAL)
+                        .style_when(
+                            move || summary.with(|s| s.last_error.is_some()),
+                            |style| style.text_color(p.red).font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .truncate(),
+                ),
+        )
         .into_element()
 }
 
@@ -792,7 +897,7 @@ pub(crate) fn open_log(ui: Ui) {
     let _ = ui;
 }
 
-/// Live redacted diagnostics and log access. The workbench owns the summary copy button.
+/// Offer the redacted report even when live developer diagnostics are hidden.
 pub(crate) fn diagnostics_panel(ui: Ui) -> AnyElement {
     let palette = ui_kit::palette(false);
     let summary = computed(move || ui.state.with(Summary::from_snapshot));
@@ -825,14 +930,28 @@ pub(crate) fn diagnostics_panel(ui: Ui) -> AnyElement {
     ui_kit::card(palette)
         .gap_1()
         .child(header)
-        .child(text(move || {
-            summary.with(|summary| summary.mode_line().to_owned())
-        }))
-        .child(text(move || {
-            summary.with(|summary| summary.link_line().to_owned())
-        }))
-        .child(text(move || summary.with(Summary::services_line)))
-        .child(text(move || summary.with(Summary::error_line)))
+        .child(
+            element::when(ui.developer_debug, move || {
+                view()
+                    .gap_1()
+                    .child(text(move || summary.with(|s| s.mode_line().to_owned())))
+                    .child(text(move || summary.with(|s| s.link_line().to_owned())))
+                    .child(text(move || summary.with(Summary::services_line)))
+                    .child(text(move || summary.with(Summary::error_line)))
+            })
+            .otherwise(move || {
+                ui_kit::action_button_sm(
+                    "复制脱敏诊断摘要",
+                    ButtonVariant::Secondary,
+                    palette,
+                    move || {
+                        element::set_clipboard(summary.with_untracked(Summary::to_clipboard_text));
+                        ui.message.set("已复制诊断摘要（不含敏感信息）。".into());
+                    },
+                )
+                .self_start()
+            }),
+        )
         .into_element()
 }
 

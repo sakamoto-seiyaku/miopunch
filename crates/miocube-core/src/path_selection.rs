@@ -250,7 +250,6 @@ const UDP_TAKEOVER_STABLE_DELAY: Duration = Duration::from_secs(2);
 const BASELINE_UPGRADE_MIN_DIFF: Duration = Duration::from_millis(20);
 const BASELINE_UPGRADE_UP_DELAY: Duration = Duration::from_secs(5);
 const STREAM_PATH_MIN_MARGIN: Duration = Duration::from_millis(15);
-const MAX_STREAM_PATHS: usize = 4;
 const PEER_VETO_INFLIGHT_MIN: Duration = Duration::from_millis(100);
 const PEER_VETO_INFLIGHT_MAX: Duration = Duration::from_millis(500);
 const DEGRADATION_SAMPLE_MIN_INTERVAL: Duration = Duration::from_millis(800);
@@ -388,6 +387,7 @@ struct MemberCandidate {
     is_tcp: bool,
     is_hairpin: bool,
     address_scope: Option<iroh::AddressScope>,
+    local_ip: Option<IpAddr>,
     remote_ip: Option<IpAddr>,
     remote_status: Option<PathStatus>,
     remote_status_seq: u64,
@@ -956,7 +956,7 @@ fn evaluate_member_fusion(
         );
     }
 
-    // Build Top-K stream_paths for per-stream distribution: decoupled from loaded sRTT.
+    // Build the stream pool from qualified paths using baseline rather than loaded RTT.
     let effective = decision
         .switch_to
         .map(|idx| &candidates[idx])
@@ -976,7 +976,6 @@ fn evaluate_member_fusion(
                         && c.tier == effective.tier
                         && !is_degraded(c)
                         && c.address_scope == effective.address_scope
-                        && (is_public || effective.is_tcp || !c.is_tcp)
                 })
                 .collect();
 
@@ -995,38 +994,30 @@ fn evaluate_member_fusion(
                 let best_baseline_ns = anchor.biased_baseline_ns;
                 let margin_ns =
                     (STREAM_PATH_MIN_MARGIN.as_nanos() as i128).max(best_baseline_ns.max(0) / 2);
-                let mut seen_keys: Vec<(IpAddr, bool)> = Vec::new();
-                let dedup_key = |c: &MemberCandidate| {
-                    c.remote_ip.map(|ip| {
-                        let canonical = ip.to_canonical();
-                        // Public scope allows same-IP native UDP + direct TCP concurrency;
-                        // PrivateLan / local scope deduplicates strictly by remote IP.
-                        (canonical, if is_public { c.is_tcp } else { false })
-                    })
-                };
-
-                // Always place the effective selected path first if eligible.
-                if eligible.iter().any(|c| c.path_id == effective.path_id) {
-                    decision.stream_indices.push(effective.index);
-                    if let Some(key) = dedup_key(effective) {
-                        seen_keys.push(key);
-                    }
+                // The selected path gets first claim on its address pair.
+                if let Some(pos) = eligible.iter().position(|c| c.path_id == effective.path_id) {
+                    eligible[..=pos].rotate_right(1);
                 }
+                let mut seen_locals = HashMap::<_, BTreeSet<Option<IpAddr>>>::new();
                 for c in eligible {
-                    if decision.stream_indices.len() >= MAX_STREAM_PATHS {
-                        break;
-                    }
-                    if c.path_id == effective.path_id {
+                    if c.path_id != effective.path_id
+                        && c.biased_baseline_ns > best_baseline_ns.saturating_add(margin_ns)
+                    {
                         continue;
                     }
-                    if c.biased_baseline_ns > best_baseline_ns.saturating_add(margin_ns) {
-                        continue;
-                    }
-                    if let Some(key) = dedup_key(c) {
-                        if seen_keys.contains(&key) {
+                    if let Some(remote) = c.remote_ip {
+                        let key = (remote.to_canonical(), is_public && c.is_tcp);
+                        let locals = seen_locals.entry(key).or_default();
+                        // Outside Public, an unknown source could be any NIC on this route.
+                        if !is_public
+                            && (locals.contains(&None)
+                                || (c.local_ip.is_none() && !locals.is_empty()))
+                        {
                             continue;
                         }
-                        seen_keys.push(key);
+                        if !locals.insert(c.local_ip) {
+                            continue;
+                        }
                     }
                     decision.stream_indices.push(c.index);
                 }
@@ -1053,6 +1044,16 @@ impl QualityPathSelector {
                 preference => self.carriers.tier(network_path, preference),
             };
             let (remote_sa, is_tcp) = member_remote_socket_addr(network_path);
+            let local_ip = match network_path {
+                FourTuple::Ip { local, .. } => local.map(|ip| ip.to_canonical()),
+                #[cfg(not(target_arch = "wasm32"))]
+                FourTuple::Custom {
+                    local: Some(addr), ..
+                } => crate::transport_ids::socket_addr(addr)
+                    .ok()
+                    .map(|sa| sa.ip().to_canonical()),
+                _ => None,
+            };
             let remote_ip = remote_sa.map(|sa| sa.ip());
             let is_ipv6 = remote_ip.is_some_and(|ip| ip.is_ipv6());
             let address_scope = remote_ip.and_then(|ip| context.classify_ip_scope(ip));
@@ -1085,6 +1086,7 @@ impl QualityPathSelector {
                 is_tcp,
                 is_hairpin,
                 address_scope,
+                local_ip,
                 remote_ip,
                 remote_status,
                 remote_status_seq,
@@ -1189,6 +1191,7 @@ mod member_fusion_selector_tests {
             is_tcp,
             is_hairpin: false,
             address_scope: iroh::address_scope::classify_ip_scope(ip),
+            local_ip: None,
             remote_ip: Some(ip),
             remote_status: None,
             remote_status_seq: 0,
@@ -1218,6 +1221,7 @@ mod member_fusion_selector_tests {
             is_tcp: false,
             is_hairpin: false,
             address_scope: None,
+            local_ip: None,
             remote_ip: None,
             remote_status: None,
             remote_status_seq: 0,
@@ -1543,6 +1547,39 @@ mod member_fusion_selector_tests {
             .switch_to,
             Some(0)
         );
+    }
+
+    #[test]
+    fn lan_stream_paths_distinguish_local_interfaces_to_the_same_peer_ip() {
+        let remote = "192.168.1.20".parse().unwrap();
+        let nic1 = Some("192.168.1.10".parse().unwrap());
+        let nic2 = Some("192.168.2.10".parse().unwrap());
+        for (udp_local, other_local, other_is_tcp, expected) in [
+            (nic1, nic2, true, vec![0, 1]),
+            (nic1, nic2, false, vec![0, 1]),
+            (nic1, nic1, true, vec![0]),
+            (None, nic2, true, vec![0]),
+            (nic1, None, true, vec![0]),
+        ] {
+            let mut udp = make_candidate(0, 1, remote, false, 4, 4);
+            udp.local_ip = udp_local;
+            udp.is_current = true;
+            let mut other = make_candidate(1, 2, remote, other_is_tcp, 4, 4);
+            other.local_ip = other_local;
+            let decision = evaluate_member_fusion(
+                &mut MemberFusionMemory::default(),
+                1,
+                0,
+                Some(true),
+                false,
+                Instant::now(),
+                &[udp, other],
+            );
+            assert_eq!(
+                decision.stream_indices, expected,
+                "local sources {udp_local:?} and {other_local:?}, second path TCP: {other_is_tcp}"
+            );
+        }
     }
 
     #[test]
@@ -1886,7 +1923,7 @@ mod member_fusion_selector_tests {
         // R2 edge 2: Client normal upgrade from healthy Public TCP -> same-scope native UDP
         // (even if UDP RTT is slightly higher than TCP) sends Backup(TCP) + Available(UDP).
         // Server must mirror UDP WITHOUT marking the healthy TCP as degraded, keeping TCP in
-        // Public Top-K split pool.
+        // Public split pool.
         let mut mem_norm = MemberFusionMemory::default();
         let mut n_tcp = make_candidate(0, 30, pub_ip, true, 12, 12);
         n_tcp.is_current = true;
@@ -1931,7 +1968,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             d_norm.stream_indices,
             vec![1, 0],
-            "healthy Public TCP must remain eligible in Public Top-K split pool"
+            "healthy Public TCP must remain eligible in Public split pool"
         );
     }
 
@@ -2027,8 +2064,7 @@ mod member_fusion_selector_tests {
         let pub_c = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 12));
         let pub_d = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 13));
 
-        // NAT hairpin duplicate is excluded from stream_indices when non-hairpin paths exist,
-        // and Top-K caps at MAX_STREAM_PATHS (4).
+        // All five comparable public paths qualify; the NAT hairpin duplicate does not.
         let mut p1 = make_candidate(0, 1, pub_b, false, 15, 15);
         assert_eq!(p1.address_scope, Some(iroh::AddressScope::Public));
         p1.is_current = true;
@@ -2048,14 +2084,8 @@ mod member_fusion_selector_tests {
             t0,
             &[p1, p2, hairpin, p3, p4, p5],
         );
-        assert_eq!(d.stream_indices.len(), MAX_STREAM_PATHS);
-        assert!(
-            !d.stream_indices.contains(&2),
-            "NAT hairpin must be excluded"
-        );
-        // All 3 healthy non-hairpin native UDP paths rank ahead of TCP within tolerance,
-        // followed by the fastest healthy public TCP path to fill Top-4.
-        assert_eq!(d.stream_indices, vec![0, 3, 5, 1]);
+        // Within tolerance, the three native UDP paths rank ahead of both TCP paths.
+        assert_eq!(d.stream_indices, vec![0, 3, 5, 1, 4]);
 
         // Bloated direct UDP escapes with 0 cooldown to a healthy direct alternative (e.g. Direct TCP),
         // while a stalled (sustained PTO) sole direct path escapes to a healthy relay.
@@ -2212,7 +2242,7 @@ mod member_fusion_selector_tests {
         assert_eq!(
             d_tick2.stream_indices,
             vec![1, 0],
-            "healthy TCP must stay eligible in Top-K split pool"
+            "healthy TCP must stay eligible in split pool"
         );
 
         // Contrast: solo Backup(current) with NO Available alternative arriving within

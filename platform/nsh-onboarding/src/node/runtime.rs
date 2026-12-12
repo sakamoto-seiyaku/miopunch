@@ -3,7 +3,11 @@
 #[cfg(windows)]
 use super::ActiveClient;
 use super::backend::Controller;
+#[cfg(any(windows, test))]
+use super::backend::SelectionDone;
 use super::{Snapshot, Stage, Worker, WorkerOptions, configured_worker_options};
+#[cfg(any(windows, test))]
+use miopunch_native_probe::native_client::{ClientError, OwnedFileSelection};
 #[cfg(test)]
 use miopunch_native_probe::windows_service::{
     config::ServiceConfig, user_bridge::UserControlClient,
@@ -216,6 +220,22 @@ mod standalone_cli {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(super) fn spawn_selection_scan(
+    id: SelectionDone,
+    paths: Vec<PathBuf>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    completed: tokio::sync::mpsc::UnboundedSender<SelectionDone>,
+) -> tokio::task::JoinHandle<Result<OwnedFileSelection, ClientError>> {
+    tokio::spawn(async move {
+        let result = OwnedFileSelection::open_cancellable(paths, cancel).await;
+        // Only the notification is queued; the controller owns the opened files
+        // through the task handle, even if the session stops before delivery.
+        let _ = completed.send(id);
+        result
+    })
+}
+
 impl Worker {
     #[cfg(test)]
     pub(crate) fn start_with_service_control_for_test(
@@ -355,7 +375,12 @@ fn start_worker(
                             } => {
                                 #[cfg(any(windows, test))]
                                 if let Some(done) = selection {
-                                    node.finish_selection(done).await;
+                                    match node.shares.finish_scan(done).await {
+                                        Ok(None) => continue,
+                                        Ok(Some(commit)) => node.change(|state| commit.publish(state)),
+                                        Err(error) => node.change(|state| apply_error(state, error.to_string())),
+                                    }
+                                    node.refresh().await;
                                 }
                                 #[cfg(not(any(windows, test)))]
                                 let _ = selection;
@@ -377,7 +402,11 @@ fn start_worker(
                                 let (): () = call;
                             }
                             action = receiver.recv() => {
-                                let Some(action) = action else { break };
+                                let Some(action) = action else {
+                                    #[cfg(any(windows, test))]
+                                    node.shares.shutdown().await;
+                                    break;
+                                };
                                 #[cfg(windows)]
                                 if matches!(action, super::Action::Quit(_)) {
                                     // Release queued requests and drain connections before

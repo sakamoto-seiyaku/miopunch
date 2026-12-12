@@ -1,22 +1,20 @@
 //! The native relay's system boundary for delayed clipboard representations.
+pub use crate::clipboard::ClipboardError;
 use crate::{
-    clipboard::{
-        self, ClipboardCapability, EntryRef, FileSelectionManifest, Format,
-        HostRevision,
-    },
+    clipboard::{self, ClipboardCapability, EntryRef, FileSelectionManifest, Format, HostRevision},
     clipboard_files::{self, ScannedSelection, SelectionRoots},
     service_policy::{Service, ServiceAccess},
 };
-pub use crate::clipboard::ClipboardError;
 use bytes::Bytes;
 use p2panda_core::VerifyingKey;
 #[cfg(not(target_os = "windows"))]
 use std::path::PathBuf;
 use std::{
+    collections::HashMap,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, OnceLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -226,7 +224,11 @@ impl PeerPermit {
     }
 }
 
-pub(crate) fn source_allows(access: &ServiceAccess, source: VerifyingKey, service: Service) -> bool {
+pub(crate) fn source_allows(
+    access: &ServiceAccess,
+    source: VerifyingKey,
+    service: Service,
+) -> bool {
     !source_disabled(access, source, service) && source_permits(access, source, service)
 }
 
@@ -284,11 +286,105 @@ impl SourceRead {
     }
 }
 
+/// One clock per committed paste, shared by every stream (including reopens).
+/// The TTL is confirmed by short RPCs; only checked body events move idle_until.
+pub(crate) struct PasteActivity(Mutex<PasteClocks>);
+
+struct PasteClocks {
+    failure: Option<ClipboardError>,
+    idle_until: tokio::time::Instant,
+    lease_until: Option<tokio::time::Instant>,
+    files: HashMap<u32, FileProgress>,
+}
+
+#[derive(Default)]
+struct FileProgress {
+    high_water: u64,
+    complete: bool,
+}
+
+impl PasteClocks {
+    fn deadline(&self) -> tokio::time::Instant {
+        self.lease_until
+            .map_or(self.idle_until, |ttl| ttl.min(self.idle_until))
+    }
+
+    fn check(&self, now: tokio::time::Instant) -> Result<(), ClipboardError> {
+        if let Some(error) = self.failure {
+            Err(error)
+        } else if now >= self.deadline() {
+            Err(ClipboardError::Gone)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl PasteActivity {
+    pub fn new(ttl: Option<Duration>) -> Self {
+        let now = tokio::time::Instant::now();
+        Self(Mutex::new(PasteClocks {
+            failure: None,
+            idle_until: now + clipboard::PASTE_IDLE_TIMEOUT,
+            lease_until: ttl.map(|ttl| now + ttl),
+            files: HashMap::new(),
+        }))
+    }
+
+    pub fn deadline(&self) -> tokio::time::Instant {
+        self.0.lock().unwrap().deadline()
+    }
+
+    fn check(&self) -> Result<(), ClipboardError> {
+        self.0.lock().unwrap().check(tokio::time::Instant::now())
+    }
+
+    pub fn live(&self) -> bool {
+        self.check().is_ok()
+    }
+
+    pub async fn expired(&self) {
+        loop {
+            let at = self.deadline();
+            if tokio::time::Instant::now() >= at {
+                // A concurrent stream or renewal may have extended the old deadline.
+                if !self.live() {
+                    return;
+                }
+            } else {
+                tokio::time::sleep_until(at).await;
+            }
+        }
+    }
+
+    pub fn renew(&self, ttl: Duration) -> Result<(), ClipboardError> {
+        let mut clocks = self.0.lock().unwrap();
+        let now = tokio::time::Instant::now();
+        clocks.check(now)?;
+        clocks.lease_until = Some(now + ttl);
+        Ok(())
+    }
+
+    /// Call after validating a nonempty chunk, or after verifying size and end.
+    pub fn record(&self, index: u32, end: u64, complete: bool) -> Result<(), ClipboardError> {
+        let mut clocks = self.0.lock().unwrap();
+        let now = tokio::time::Instant::now();
+        clocks.check(now)?;
+        let file = clocks.files.entry(index).or_default();
+        if end > file.high_water || (complete && !file.complete) {
+            file.high_water = file.high_water.max(end);
+            file.complete |= complete;
+            clocks.idle_until = now + clipboard::PASTE_IDLE_TIMEOUT;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PasteLease {
     pub ended: CancellationToken,
     pub aborted: CancellationToken,
-    paste_id: Arc<Mutex<Option<String>>>,
+    commit: Arc<OnceLock<(String, Arc<PasteActivity>)>>,
 }
 
 impl PasteLease {
@@ -297,17 +393,36 @@ impl PasteLease {
         Self {
             ended: aborted.child_token(),
             aborted,
-            paste_id: Arc::new(Mutex::new(None)),
+            commit: Arc::new(OnceLock::new()),
         }
     }
 
-    pub fn set_id(&self, paste_id: String) {
-        *self.paste_id.lock().unwrap() = Some(paste_id);
+    pub fn commit(&self, paste_id: String, ttl: Option<Duration>) {
+        assert!(
+            self.commit
+                .set((paste_id, Arc::new(PasteActivity::new(ttl))))
+                .is_ok(),
+            "a paste lease can only be committed once"
+        );
+    }
+
+    pub fn fail(&self, error: ClipboardError) {
+        self.activity()
+            .0
+            .lock()
+            .unwrap()
+            .failure
+            .get_or_insert(error);
+        self.aborted.cancel();
+    }
+
+    pub fn activity(&self) -> &Arc<PasteActivity> {
+        &self.commit.get().expect("committed paste lease").1
     }
 
     #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     pub fn id(&self) -> Option<String> {
-        self.paste_id.lock().unwrap().clone()
+        self.commit.get().map(|(id, _)| id.clone())
     }
 }
 
@@ -386,7 +501,7 @@ impl DelayedEntry {
             let paste = self.paste.lock().unwrap();
             let committed = paste
                 .as_ref()
-                .is_some_and(|lease| !lease.ended.is_cancelled());
+                .is_some_and(|lease| !lease.ended.is_cancelled() && lease.activity().live());
             if !committed && (self.cancel.is_cancelled() || Instant::now() >= deadline) {
                 return Err(ClipboardError::Gone);
             }
@@ -426,7 +541,7 @@ impl DelayedEntry {
         self: &Arc<Self>,
         paste: Option<&PasteLease>,
     ) -> Result<FileAccess, ClipboardError> {
-        let file_cancel = self.permit.source_file_cancel.lock().unwrap().clone();
+        let file_cancel = self.files_cancel();
         let access = self.with_live_selection(|deadline| {
             match paste {
                 Some(lease) if lease.ended.is_cancelled() => return Err(ClipboardError::Gone),
@@ -437,7 +552,10 @@ impl DelayedEntry {
             }
             Ok(FileAccess {
                 entry: self.clone(),
-                deadline: Instant::now() + clipboard::PASTE_TIMEOUT,
+                activity: match paste {
+                    Some(lease) => lease.activity().clone(),
+                    None => Arc::new(PasteActivity::new(Some(clipboard::PASTE_TIMEOUT))),
+                },
                 file_cancel,
                 paste: paste.map(|lease| lease.aborted.clone()),
                 paste_id: paste.and_then(PasteLease::id),
@@ -449,6 +567,10 @@ impl DelayedEntry {
         Ok(access)
     }
 
+    pub fn files_cancel(&self) -> CancellationToken {
+        self.permit.source_file_cancel.lock().unwrap().clone()
+    }
+
     pub fn permit_cancel(&self) -> CancellationToken {
         self.source_cancel.clone()
     }
@@ -456,7 +578,7 @@ impl DelayedEntry {
 
 pub(crate) struct FileAccess {
     pub entry: Arc<DelayedEntry>,
-    pub deadline: Instant,
+    pub activity: Arc<PasteActivity>,
     file_cancel: CancellationToken,
     paste: Option<CancellationToken>,
     pub paste_id: Option<String>,
@@ -480,6 +602,7 @@ impl FileAccess {
                 }
             } => {},
             _ = self.aborted.cancelled() => {},
+            _ = self.activity.expired() => {},
         }
         self.check().expect_err("interrupted clipboard stream")
     }
@@ -499,12 +622,13 @@ impl FileAccess {
                 Err(ClipboardError::FilesDenied)
             } else if let Some(error) = *failure {
                 Err(error)
+            } else if let Err(error) = self.activity.check() {
+                Err(error)
             } else if self.entry.retired.is_cancelled()
                 || self
                     .paste
                     .as_ref()
                     .is_some_and(CancellationToken::is_cancelled)
-                || Instant::now() >= self.deadline
             {
                 Err(ClipboardError::Gone)
             } else {
@@ -552,14 +676,15 @@ pub(crate) enum RenderRequest {
 #[path = "windows_clipboard.rs"]
 mod windows;
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{RelayHost, capability, current_capability};
-#[cfg(target_os = "windows")]
 pub use windows::copy_local_only_secret_text;
+#[cfg(target_os = "windows")]
+pub(crate) use windows::{RelayHost, capability, current_capability};
 
 #[cfg(all(not(target_os = "windows"), not(test)))]
 pub(crate) struct RelayHost;
 #[cfg(all(not(target_os = "windows"), not(test)))]
 impl RelayHost {
+    #[cfg(not(target_os = "android"))]
     pub fn start(
         _: mpsc::Sender<RenderRequest>,
         _: Arc<tokio::sync::Notify>,
@@ -922,8 +1047,1227 @@ mod test_host {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+mod android {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    #[cfg(target_os = "android")]
+    use crate::native_client::android_clipboard::{
+        self as bridge, ClipboardSnapshot, ClipboardWriteResult,
+    };
+
+    // B1 exposes its JNI DTOs only on Android. Host tests use the same state
+    // machine and a typed in-memory backend without linking the Android module.
+    #[cfg(all(test, not(target_os = "android")))]
+    use tests::{ClipboardSnapshot, ClipboardWriteResult};
+
+    trait Backend: Send + Sync + 'static {
+        fn allocate(&self) -> Option<u64>;
+        fn started(&self, generation: u64);
+        fn stopped(&self, generation: u64);
+        fn is_current(&self, generation: u64) -> bool;
+        fn subscribe(&self) -> watch::Receiver<Option<u64>>;
+        fn read(&self, generation: u64) -> ClipboardSnapshot;
+        fn write(
+            &self,
+            generation: u64,
+            text: &str,
+            expected: Option<&str>,
+        ) -> ClipboardWriteResult;
+    }
+
+    #[cfg(target_os = "android")]
+    struct Platform;
+
+    #[cfg(target_os = "android")]
+    impl Backend for Platform {
+        fn allocate(&self) -> Option<u64> {
+            bridge::allocate_clipboard_session_generation()
+        }
+
+        fn started(&self, generation: u64) {
+            bridge::notify_clipboard_session_started(generation);
+        }
+
+        fn stopped(&self, generation: u64) {
+            bridge::notify_clipboard_session_stopped(generation);
+        }
+
+        fn is_current(&self, generation: u64) -> bool {
+            bridge::is_current(generation)
+        }
+
+        fn subscribe(&self) -> watch::Receiver<Option<u64>> {
+            bridge::subscribe_changes()
+        }
+
+        fn read(&self, generation: u64) -> ClipboardSnapshot {
+            bridge::read_clipboard_snapshot(generation)
+        }
+
+        fn write(
+            &self,
+            generation: u64,
+            text: &str,
+            expected: Option<&str>,
+        ) -> ClipboardWriteResult {
+            bridge::write_remote_clipboard(generation, text, expected)
+        }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    enum Baseline {
+        #[default]
+        Unknown,
+        KnownEmpty,
+        KnownItem(String),
+    }
+
+    impl Baseline {
+        fn expected_item_id(&self) -> Option<&str> {
+            match self {
+                Self::KnownItem(id) => Some(id),
+                // Unknown cannot authorize replacement of an existing item.
+                // Kotlin accepts None only against a readable empty clipboard.
+                Self::Unknown | Self::KnownEmpty => None,
+            }
+        }
+    }
+
+    struct PendingWrite {
+        entry: Arc<DelayedEntry>,
+        generation: u64,
+        baseline: Baseline,
+        text: String,
+    }
+
+    struct Installation {
+        entry: Arc<DelayedEntry>,
+        baseline: Baseline,
+    }
+
+    enum WriteEffect {
+        Replaced,
+        Deferred,
+        Complete {
+            displaced: Option<Arc<DelayedEntry>>,
+            result: Result<(), ClipboardError>,
+        },
+    }
+
+    struct State {
+        snapshot: Snapshot,
+        baseline: Baseline,
+        local_text: Option<String>,
+        installed: Option<Installation>,
+        pending: Option<PendingWrite>,
+    }
+
+    impl State {
+        fn new() -> Self {
+            Self {
+                snapshot: Snapshot {
+                    revision: HostRevision(0),
+                    formats: vec![],
+                    owned: false,
+                },
+                baseline: Baseline::Unknown,
+                local_text: None,
+                installed: None,
+                pending: None,
+            }
+        }
+
+        fn publish(
+            &mut self,
+            snapshots: &watch::Sender<Snapshot>,
+            formats: Vec<Format>,
+            owned: bool,
+        ) {
+            self.snapshot = Snapshot {
+                revision: HostRevision(self.snapshot.revision.0 + 1),
+                formats,
+                owned,
+            };
+            snapshots.send_replace(self.snapshot.clone());
+        }
+
+        // The caller retires the displaced entry after releasing the host state
+        // lock (entry authorization takes its own lock before entering host state).
+        fn observe(
+            &mut self,
+            current: ClipboardSnapshot,
+            snapshots: &watch::Sender<Snapshot>,
+        ) -> Option<Arc<DelayedEntry>> {
+            let (baseline, text, owned) = match current {
+                ClipboardSnapshot::RelayableText { item_id, text } => {
+                    let text = clipboard::validate_text(&text).is_ok().then_some(text);
+                    (Baseline::KnownItem(item_id), text, false)
+                }
+                ClipboardSnapshot::ChangedNonRelayable { item_id, reason } => {
+                    tracing::debug!(?reason, "Android clipboard item withheld");
+                    (Baseline::KnownItem(item_id), None, false)
+                }
+                ClipboardSnapshot::MioCubeOwned { item_id } => {
+                    (Baseline::KnownItem(item_id), None, true)
+                }
+                ClipboardSnapshot::Empty => (Baseline::KnownEmpty, None, false),
+                ClipboardSnapshot::Unreadable { reason } => {
+                    tracing::debug!(%reason, "Android clipboard unreadable");
+                    return None;
+                }
+            };
+            if self.baseline == baseline {
+                return None;
+            }
+            if self.baseline == Baseline::Unknown && baseline == Baseline::KnownEmpty {
+                // Both baselines allow a write only into a confirmed empty clip.
+                self.baseline = baseline;
+                return None;
+            }
+            self.baseline = baseline;
+            let formats = if text.is_some() || owned {
+                vec![Format::PlainUtf8]
+            } else {
+                vec![]
+            };
+            self.local_text = text;
+            self.pending = None;
+            self.publish(snapshots, formats, owned);
+            self.installed.take().map(|installed| installed.entry)
+        }
+
+        fn is_installed(&self, entry: &Arc<DelayedEntry>) -> bool {
+            self.installed
+                .as_ref()
+                .is_some_and(|installed| Arc::ptr_eq(&installed.entry, entry))
+        }
+
+        fn install(
+            &mut self,
+            entry: Arc<DelayedEntry>,
+            expected: HostRevision,
+        ) -> Result<(), ClipboardError> {
+            if expected != self.snapshot.revision {
+                return Err(ClipboardError::SnapshotChanged);
+            }
+            self.installed = Some(Installation {
+                entry,
+                baseline: self.baseline.clone(),
+            });
+            self.pending = None;
+            Ok(())
+        }
+
+        fn queue_text(
+            &mut self,
+            entry: &Arc<DelayedEntry>,
+            generation: u64,
+            text: String,
+        ) -> Result<(), ClipboardError> {
+            let installed = self
+                .installed
+                .as_ref()
+                .filter(|installed| Arc::ptr_eq(&installed.entry, entry))
+                .ok_or(ClipboardError::Gone)?;
+            self.pending = Some(PendingWrite {
+                entry: entry.clone(),
+                generation,
+                baseline: installed.baseline.clone(),
+                text,
+            });
+            Ok(())
+        }
+
+        fn forget_installation(&mut self) -> Option<Arc<DelayedEntry>> {
+            self.pending = None;
+            self.installed.take().map(|installed| installed.entry)
+        }
+    }
+
+    struct Session<B: Backend> {
+        backend: B,
+        generation: u64,
+        started: AtomicBool,
+        stop: CancellationToken,
+    }
+
+    impl<B: Backend> Session<B> {
+        fn prepare(backend: B) -> Result<Self, ClipboardError> {
+            let generation = backend.allocate().ok_or(ClipboardError::Unavailable)?;
+            Ok(Self {
+                backend,
+                generation,
+                started: AtomicBool::new(false),
+                stop: CancellationToken::new(),
+            })
+        }
+
+        fn activate(&self) {
+            self.started.store(true, Ordering::Release);
+            self.backend.started(self.generation);
+        }
+
+        fn stop(&self) {
+            self.stop.cancel();
+            if self.started.swap(false, Ordering::AcqRel) {
+                self.backend.stopped(self.generation);
+            }
+        }
+
+        fn is_current(&self) -> bool {
+            !self.stop.is_cancelled() && self.backend.is_current(self.generation)
+        }
+
+        fn on_change(
+            &self,
+            generation: Option<u64>,
+            state: &Mutex<State>,
+            snapshots: &watch::Sender<Snapshot>,
+            rendered: &dyn Fn(Result<(), ClipboardError>),
+        ) -> bool {
+            match generation {
+                None => false,
+                Some(_) if !self.is_current() => false,
+                Some(generation) if generation != self.generation => true,
+                Some(_) => self.refresh(state, snapshots, rendered),
+            }
+        }
+
+        fn refresh(
+            &self,
+            state: &Mutex<State>,
+            snapshots: &watch::Sender<Snapshot>,
+            rendered: &dyn Fn(Result<(), ClipboardError>),
+        ) -> bool {
+            if !self.is_current() {
+                return false;
+            }
+            let candidate = state
+                .lock()
+                .unwrap()
+                .pending
+                .as_ref()
+                .map(|p| p.entry.clone());
+            if let Some(entry) = candidate {
+                let attempt = entry.apply(|| {
+                    let mut state = state.lock().unwrap();
+                    let Some(pending) = state.pending.as_ref().filter(|p| Arc::ptr_eq(&p.entry, &entry)) else {
+                        // A newer remote installation replaced this candidate.
+                        return Ok(WriteEffect::Replaced);
+                    };
+                    if pending.generation != self.generation || !self.is_current() {
+                        return Err(ClipboardError::Stopped);
+                    }
+                    // Keep the entry permit live through the main-thread compare and write.
+                    // Installations cannot change the pending baseline during this call.
+                    let result = self.backend.write(
+                        pending.generation,
+                        &pending.text,
+                        pending.baseline.expected_item_id(),
+                    );
+                    match result {
+                        ClipboardWriteResult::Written { item_id } => {
+                            state.pending = None;
+                            state.baseline = Baseline::KnownItem(item_id);
+                            state.local_text = None;
+                            state.publish(snapshots, vec![Format::PlainUtf8], true);
+                            Ok(WriteEffect::Complete { displaced: None, result: Ok(()) })
+                        }
+                        ClipboardWriteResult::DeferredUnfocused => {
+                            tracing::debug!("Android remote clipboard write deferred: unfocused");
+                            Ok(WriteEffect::Deferred)
+                        }
+                        ClipboardWriteResult::SkippedLocalChanged {
+                            current: ClipboardSnapshot::Unreadable { reason },
+                        } => {
+                            tracing::debug!(%reason, "Android remote clipboard write deferred: unreadable");
+                            Ok(WriteEffect::Deferred)
+                        }
+                        ClipboardWriteResult::SkippedLocalChanged { current } => {
+                            let displaced = state.forget_installation();
+                            state.observe(current, snapshots);
+                            Ok(WriteEffect::Complete { displaced, result: Err(ClipboardError::SnapshotChanged) })
+                        }
+                        ClipboardWriteResult::Failed { reason } => {
+                            tracing::warn!(%reason, "Android remote clipboard write failed");
+                            let displaced = state.forget_installation();
+                            Ok(WriteEffect::Complete { displaced, result: Err(ClipboardError::Unavailable) })
+                        }
+                    }
+                });
+                match attempt {
+                    Ok(WriteEffect::Complete { displaced, result }) => {
+                        if let Some(entry) = displaced {
+                            entry.retire();
+                        }
+                        if self.is_current() {
+                            rendered(result);
+                        }
+                        return self.is_current();
+                    }
+                    Ok(WriteEffect::Replaced) => {}
+                    Ok(WriteEffect::Deferred) => return self.is_current(),
+                    Err(error) => {
+                        let displaced = {
+                            let mut state = state.lock().unwrap();
+                            if state.is_installed(&entry) {
+                                state.forget_installation()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(entry) = displaced {
+                            entry.retire();
+                            if self.is_current() {
+                                rendered(Err(error));
+                            }
+                        }
+                    }
+                }
+            }
+            if !self.is_current() {
+                return false;
+            }
+            let current = self.backend.read(self.generation);
+            if !self.is_current() {
+                return false;
+            }
+            let displaced = state.lock().unwrap().observe(current, snapshots);
+            if let Some(entry) = displaced {
+                entry.retire();
+            }
+            true
+        }
+    }
+
+    impl<B: Backend> Drop for Session<B> {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    // Both the host and the worker can initiate shutdown. The worker's guard
+    // also unregisters the listener on task cancellation or an unwinding exit.
+    struct WorkerSession<B: Backend>(Arc<Session<B>>);
+
+    impl<B: Backend> Drop for WorkerSession<B> {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+
+    struct AndroidHost<B: Backend> {
+        session: Arc<Session<B>>,
+        state: Arc<Mutex<State>>,
+        observations: Mutex<Option<watch::Sender<Snapshot>>>,
+        requests: mpsc::Sender<RenderRequest>,
+        rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
+        write_ready: Arc<Notify>,
+    }
+
+    impl<B: Backend> AndroidHost<B> {
+        fn prepare(
+            backend: B,
+            requests: mpsc::Sender<RenderRequest>,
+            rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
+        ) -> Result<(Arc<Self>, watch::Receiver<Snapshot>), ClipboardError> {
+            let session = Arc::new(Session::prepare(backend)?);
+            let state = State::new();
+            let (snapshots, observer) = watch::channel(state.snapshot.clone());
+            let host = Arc::new(Self {
+                session,
+                state: Arc::new(Mutex::new(state)),
+                observations: Mutex::new(Some(snapshots)),
+                requests,
+                rendered,
+                write_ready: Arc::new(Notify::new()),
+            });
+            Ok((host, observer))
+        }
+    }
+
+    impl<B: Backend> Drop for AndroidHost<B> {
+        fn drop(&mut self) {
+            self.session.stop();
+        }
+    }
+
+    impl<B: Backend> ClipboardHost for AndroidHost<B> {
+        fn start_session(&self) {
+            let snapshots = self
+                .observations
+                .lock()
+                .unwrap()
+                .take()
+                .expect("start clipboard host once");
+            self.session.activate();
+            let worker = WorkerSession(self.session.clone());
+            let mut changes = worker.0.backend.subscribe();
+            let write_ready = self.write_ready.clone();
+            let state = self.state.clone();
+            let rendered = self.rendered.clone();
+            tokio::spawn(async move {
+                let worker = worker;
+                let session = &worker.0;
+                let mut generation = Some(session.generation);
+                loop {
+                    let session = Arc::clone(session);
+                    let (state, snapshots, rendered) =
+                        (state.clone(), snapshots.clone(), rendered.clone());
+                    let result = tokio::task::spawn_blocking(move || {
+                        session.on_change(generation, &state, &snapshots, &*rendered)
+                    })
+                    .await;
+                    if !matches!(result, Ok(true)) {
+                        break;
+                    }
+                    generation = tokio::select! {
+                        biased;
+                        _ = worker.0.stop.cancelled() => break,
+                        result = changes.changed() => {
+                            if result.is_err() { break; }
+                            *changes.borrow_and_update()
+                        }
+                        _ = write_ready.notified() => Some(worker.0.generation),
+                    };
+                }
+                worker.0.stop();
+                let installed = state.lock().unwrap().forget_installation();
+                if let Some(entry) = installed {
+                    entry.retire();
+                }
+            });
+        }
+
+        fn stop_session(&self) {
+            self.session.stop();
+        }
+
+        fn is_available(&self) -> bool {
+            // Before activation the host has not attempted to acquire the session yet.
+            !self.session.stop.is_cancelled()
+                && (!self.session.started.load(Ordering::Acquire) || self.session.is_current())
+        }
+
+        fn observed(&self) -> Snapshot {
+            self.state.lock().unwrap().snapshot.clone()
+        }
+
+        fn still_current(&self, revision: HostRevision) -> bool {
+            self.session.is_current() && self.observed().revision == revision
+        }
+
+        fn formats(&self) -> Vec<Format> {
+            vec![Format::PlainUtf8]
+        }
+
+        fn read_if_current(&self, request: SourceRead) -> ClipboardFuture<'_, Vec<u8>> {
+            Box::pin(async move {
+                request.permit.apply(|| {
+                    if request.cancel.is_cancelled() || !self.session.is_current() {
+                        return Err(ClipboardError::Gone);
+                    }
+                    let state = self.state.lock().unwrap();
+                    if state.snapshot.owned || state.snapshot.revision != request.revision {
+                        return Err(ClipboardError::SnapshotChanged);
+                    }
+                    if request.format != Format::PlainUtf8 {
+                        return Err(ClipboardError::Unsupported);
+                    }
+                    state
+                        .local_text
+                        .as_ref()
+                        .map(|s| s.as_bytes().to_vec())
+                        .ok_or(ClipboardError::Gone)
+                })
+            })
+        }
+
+        fn pin_file_selection(
+            &self,
+            _: HostRevision,
+        ) -> ClipboardFuture<'_, Arc<dyn PinnedFileSelection>> {
+            Box::pin(async { Err(ClipboardError::Unsupported) })
+        }
+
+        fn install_delayed(
+            &self,
+            entry: Arc<DelayedEntry>,
+            expected: HostRevision,
+            formats: Vec<Format>,
+        ) -> ClipboardFuture<'_, ()> {
+            Box::pin(async move {
+                entry.apply(|| {
+                    let mut state = self.state.lock().unwrap();
+                    if !self.session.is_current() {
+                        return Err(ClipboardError::Stopped);
+                    }
+                    if !formats.contains(&Format::PlainUtf8) {
+                        return Err(ClipboardError::Unsupported);
+                    }
+                    state.install(entry.clone(), expected)
+                })?;
+                let requests = self.requests.clone();
+                let rendered = self.rendered.clone();
+                let state = self.state.clone();
+                let session = self.session.clone();
+                let write_ready = self.write_ready.clone();
+                tokio::spawn(async move {
+                    let fetch = async {
+                        let (reply, result) = oneshot::channel();
+                        requests
+                            .send(RenderRequest::Format {
+                                entry: entry.clone(),
+                                format: Format::PlainUtf8,
+                                retained: false,
+                                deadline: entry
+                                    .deadline()
+                                    .min(Instant::now() + clipboard::OPERATION_TIMEOUT),
+                                reply,
+                            })
+                            .await
+                            .map_err(|_| ClipboardError::Stopped)?;
+                        let text =
+                            String::from_utf8(result.await.map_err(|_| ClipboardError::Stopped)??)
+                                .map_err(|_| ClipboardError::Protocol)?;
+                        clipboard::validate_text(&text)?;
+                        entry.apply(|| {
+                            let mut state = state.lock().unwrap();
+                            if !session.is_current() {
+                                return Err(ClipboardError::Stopped);
+                            }
+                            state.queue_text(&entry, session.generation, text)
+                        })?;
+                        write_ready.notify_one();
+                        Ok(())
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = session.stop.cancelled() => return,
+                        _ = entry.cancel.cancelled() => Err(ClipboardError::Gone),
+                        result = fetch => result,
+                    };
+                    if let Err(error) = result {
+                        rendered(Err(error));
+                    }
+                });
+                Ok(())
+            })
+        }
+
+        fn clear_retired(&self) {
+            let candidate = self
+                .state
+                .lock()
+                .unwrap()
+                .installed
+                .as_ref()
+                .map(|i| i.entry.clone());
+            if let Some(entry) = candidate
+                && entry.apply(|| Ok(())).is_err()
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.is_installed(&entry) {
+                    state.forget_installation();
+                }
+            }
+        }
+
+        fn close(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async move {
+                self.session.stop();
+                let installed = self.state.lock().unwrap().forget_installation();
+                if let Some(entry) = installed {
+                    entry.retire();
+                }
+            })
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn prepare_host(
+        requests: mpsc::Sender<RenderRequest>,
+        rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
+    ) -> Result<(Arc<dyn ClipboardHost>, watch::Receiver<Snapshot>), ClipboardError> {
+        let (host, changes) = AndroidHost::prepare(Platform, requests, rendered)?;
+        Ok((host, changes))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::management_auth::{ManagementAuth, ManagementExtension, NetworkAnchor};
+        use crate::service_policy::{ServiceAction, ServiceLedger, ServiceRule};
+        use p2panda_auth::{
+            Access, GroupsExtensionArgs,
+            group::{GroupAction, GroupMember},
+        };
+        use p2panda_core::{Header, SigningKey};
+
+        #[cfg(target_os = "android")]
+        use bridge::ClipboardNonRelayableReason;
+
+        #[cfg(not(target_os = "android"))]
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub(super) enum ClipboardSnapshot {
+            RelayableText {
+                item_id: String,
+                text: String,
+            },
+            ChangedNonRelayable {
+                item_id: String,
+                reason: ClipboardNonRelayableReason,
+            },
+            MioCubeOwned {
+                item_id: String,
+            },
+            Empty,
+            Unreadable {
+                reason: String,
+            },
+        }
+
+        #[cfg(not(target_os = "android"))]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(super) enum ClipboardNonRelayableReason {
+            Sensitive,
+            LocalSecret,
+            NonPlainText,
+        }
+
+        #[cfg(not(target_os = "android"))]
+        pub(super) enum ClipboardWriteResult {
+            Written { item_id: String },
+            SkippedLocalChanged { current: ClipboardSnapshot },
+            DeferredUnfocused,
+            Failed { reason: String },
+        }
+
+        #[derive(Clone)]
+        struct Fake(Arc<Mutex<FakeState>>);
+
+        struct FakeState {
+            next: u64,
+            active: Option<u64>,
+            changes: watch::Sender<Option<u64>>,
+            stopped: Vec<u64>,
+            focused: bool,
+            clip: ClipboardSnapshot,
+            reads: usize,
+            attempts: Vec<(u64, String, Option<String>)>,
+            writes: usize,
+        }
+
+        impl Fake {
+            fn new() -> Self {
+                Self(Arc::new(Mutex::new(FakeState {
+                    next: 1,
+                    active: None,
+                    changes: watch::channel(None).0,
+                    stopped: vec![],
+                    focused: true,
+                    clip: ClipboardSnapshot::Empty,
+                    reads: 0,
+                    attempts: vec![],
+                    writes: 0,
+                })))
+            }
+
+            fn set_clip(&self, clip: ClipboardSnapshot) {
+                self.0.lock().unwrap().clip = clip;
+            }
+
+            fn focus(&self, focused: bool) {
+                self.0.lock().unwrap().focused = focused;
+            }
+        }
+
+        impl Backend for Fake {
+            fn allocate(&self) -> Option<u64> {
+                let mut fake = self.0.lock().unwrap();
+                let generation = fake.next;
+                fake.next += 1;
+                Some(generation)
+            }
+
+            fn started(&self, generation: u64) {
+                let mut fake = self.0.lock().unwrap();
+                fake.active = Some(generation);
+                fake.changes.send_replace(Some(generation));
+            }
+
+            fn stopped(&self, generation: u64) {
+                let mut fake = self.0.lock().unwrap();
+                fake.stopped.push(generation);
+                if fake.active == Some(generation) {
+                    fake.active = None;
+                    fake.changes.send_replace(None);
+                }
+            }
+
+            fn is_current(&self, generation: u64) -> bool {
+                self.0.lock().unwrap().active == Some(generation)
+            }
+
+            fn subscribe(&self) -> watch::Receiver<Option<u64>> {
+                self.0.lock().unwrap().changes.subscribe()
+            }
+
+            fn read(&self, generation: u64) -> ClipboardSnapshot {
+                let mut fake = self.0.lock().unwrap();
+                assert_eq!(fake.active, Some(generation));
+                fake.reads += 1;
+                if fake.focused {
+                    fake.clip.clone()
+                } else {
+                    unreadable()
+                }
+            }
+
+            fn write(
+                &self,
+                generation: u64,
+                text: &str,
+                expected: Option<&str>,
+            ) -> ClipboardWriteResult {
+                let mut fake = self.0.lock().unwrap();
+                if fake.active != Some(generation) {
+                    return ClipboardWriteResult::Failed {
+                        reason: "inactive".into(),
+                    };
+                }
+                fake.attempts
+                    .push((generation, text.into(), expected.map(str::to_owned)));
+                if !fake.focused {
+                    return ClipboardWriteResult::DeferredUnfocused;
+                }
+                let matches = match &fake.clip {
+                    ClipboardSnapshot::RelayableText { item_id, .. }
+                    | ClipboardSnapshot::ChangedNonRelayable { item_id, .. }
+                    | ClipboardSnapshot::MioCubeOwned { item_id } => {
+                        expected == Some(item_id.as_str())
+                    }
+                    ClipboardSnapshot::Empty => expected.is_none(),
+                    ClipboardSnapshot::Unreadable { .. } => false,
+                };
+                if !matches {
+                    return ClipboardWriteResult::SkippedLocalChanged {
+                        current: fake.clip.clone(),
+                    };
+                }
+                fake.writes += 1;
+                let item_id = format!("mio-{}", fake.writes);
+                fake.clip = ClipboardSnapshot::MioCubeOwned {
+                    item_id: item_id.clone(),
+                };
+                ClipboardWriteResult::Written { item_id }
+            }
+        }
+
+        fn copied(item_id: &str, text: &str) -> ClipboardSnapshot {
+            ClipboardSnapshot::RelayableText {
+                item_id: item_id.into(),
+                text: text.into(),
+            }
+        }
+
+        fn unreadable() -> ClipboardSnapshot {
+            ClipboardSnapshot::Unreadable {
+                reason: "no read access".into(),
+            }
+        }
+
+        struct Fixture {
+            worker: WorkerSession<Fake>,
+            state: Mutex<State>,
+            snapshots: watch::Sender<Snapshot>,
+            observer: watch::Receiver<Snapshot>,
+            renders: Mutex<Vec<Result<(), ClipboardError>>>,
+            fake: Fake,
+        }
+
+        impl Fixture {
+            fn new(fake: Fake) -> Self {
+                let session = Arc::new(Session::prepare(fake.clone()).unwrap());
+                session.activate();
+                let state = State::new();
+                let (snapshots, observer) = watch::channel(state.snapshot.clone());
+                Self {
+                    worker: WorkerSession(session),
+                    state: Mutex::new(state),
+                    snapshots,
+                    observer,
+                    renders: Mutex::new(vec![]),
+                    fake,
+                }
+            }
+
+            fn wake(&self, generation: Option<u64>) -> bool {
+                self.worker
+                    .0
+                    .on_change(generation, &self.state, &self.snapshots, &|result| {
+                        self.renders.lock().unwrap().push(result);
+                    })
+            }
+
+            fn refresh(&self) {
+                assert!(self.wake(Some(self.worker.0.generation)));
+            }
+
+            fn queue(&self, text: &str) {
+                let permit = Arc::new(PeerPermit::companion_local());
+                let entry = Arc::new(DelayedEntry::new(
+                    EntryRef {
+                        source: permit.peer,
+                        version: clipboard::EntryVersion {
+                            instance: 1,
+                            generation: 1,
+                        },
+                    },
+                    Instant::now() + clipboard::ENTRY_TTL,
+                    permit,
+                ));
+                let mut state = self.state.lock().unwrap();
+                let expected = state.snapshot.revision;
+                state.install(entry.clone(), expected).unwrap();
+                state
+                    .queue_text(&entry, self.worker.0.generation, text.into())
+                    .unwrap();
+            }
+        }
+
+        #[test]
+        fn equal_text_is_published_for_each_distinct_item() {
+            let mut f = Fixture::new(Fake::new());
+            for (item_id, revision) in [("i1", 1), ("i2", 2)] {
+                f.fake.set_clip(copied(item_id, "hello"));
+                f.refresh();
+                assert!(f.observer.has_changed().unwrap());
+                assert_eq!(
+                    f.observer.borrow_and_update().revision,
+                    HostRevision(revision)
+                );
+                assert_eq!(f.state.lock().unwrap().local_text.as_deref(), Some("hello"));
+                f.refresh();
+                assert!(!f.observer.has_changed().unwrap());
+            }
+        }
+
+        #[test]
+        fn a_new_non_relayable_item_wins_over_the_deferred_write() {
+            for reason in [
+                ClipboardNonRelayableReason::Sensitive,
+                ClipboardNonRelayableReason::LocalSecret,
+                ClipboardNonRelayableReason::NonPlainText,
+            ] {
+                let f = Fixture::new(Fake::new());
+                f.fake.set_clip(copied("i1", "local"));
+                f.refresh();
+                f.fake.focus(false);
+                f.queue("remote-1");
+                f.refresh();
+                assert!(f.state.lock().unwrap().pending.is_some());
+                let private = ClipboardSnapshot::ChangedNonRelayable {
+                    item_id: "i2".into(),
+                    reason,
+                };
+                f.fake.set_clip(private.clone());
+                f.fake.focus(true);
+                f.refresh();
+
+                let fake = f.fake.0.lock().unwrap();
+                assert_eq!(fake.attempts.len(), 2);
+                assert_eq!(fake.attempts[1].2.as_deref(), Some("i1"));
+                assert_eq!(fake.writes, 0);
+                assert_eq!(fake.clip, private);
+                let state = f.state.lock().unwrap();
+                assert_eq!(state.baseline, Baseline::KnownItem("i2".into()));
+                assert!(state.pending.is_none());
+                assert!(state.local_text.is_none());
+                assert!(state.snapshot.formats.is_empty());
+                assert_eq!(
+                    *f.renders.lock().unwrap(),
+                    [Err(ClipboardError::SnapshotChanged)]
+                );
+            }
+        }
+
+        #[test]
+        fn unchanged_baseline_accepts_latest_deferred_write_without_echo() {
+            let mut f = Fixture::new(Fake::new());
+            f.fake.set_clip(copied("i1", "local"));
+            f.refresh();
+            f.fake.focus(false);
+            f.queue("remote-1");
+            f.refresh();
+            f.queue("remote-2");
+            f.refresh();
+            f.fake.focus(true);
+            f.refresh();
+            assert!(f.observer.borrow_and_update().owned);
+            f.refresh();
+            assert!(!f.observer.has_changed().unwrap());
+            let state = f.state.lock().unwrap();
+            assert!(state.local_text.is_none());
+            assert!(state.pending.is_none());
+            assert_eq!(state.baseline, Baseline::KnownItem("mio-1".into()));
+            let fake = f.fake.0.lock().unwrap();
+            assert_eq!(fake.writes, 1);
+            assert_eq!(fake.attempts[2], (1, "remote-2".into(), Some("i1".into())));
+            assert_eq!(*f.renders.lock().unwrap(), [Ok(())]);
+        }
+
+        #[test]
+        fn unreadable_clip_never_becomes_an_empty_baseline() {
+            let f = Fixture::new(Fake::new());
+            f.fake.set_clip(unreadable());
+            f.refresh();
+            assert_eq!(f.state.lock().unwrap().baseline, Baseline::Unknown);
+            f.fake.set_clip(copied("i1", "local"));
+            f.refresh();
+            f.queue("remote-1");
+            f.fake.set_clip(unreadable());
+            f.refresh();
+            {
+                let state = f.state.lock().unwrap();
+                assert_eq!(state.baseline, Baseline::KnownItem("i1".into()));
+                assert!(state.pending.is_some());
+                assert_eq!(f.fake.0.lock().unwrap().writes, 0);
+            }
+            f.fake.set_clip(ClipboardSnapshot::Empty);
+            f.refresh();
+            let state = f.state.lock().unwrap();
+            assert_eq!(state.baseline, Baseline::KnownEmpty);
+            assert!(state.pending.is_none());
+            assert_eq!(f.fake.0.lock().unwrap().writes, 0);
+        }
+
+        #[test]
+        fn unknown_baseline_only_matches_a_readable_empty_clip() {
+            let f = Fixture::new(Fake::new());
+            f.fake.focus(false);
+            f.refresh();
+            f.queue("remote-1");
+            f.refresh();
+            f.fake.focus(true);
+            f.fake.set_clip(copied("i1", "copied while unfocused"));
+            f.refresh();
+            {
+                let state = f.state.lock().unwrap();
+                assert!(state.pending.is_none());
+                assert_eq!(state.local_text.as_deref(), Some("copied while unfocused"));
+                assert_eq!(state.baseline, Baseline::KnownItem("i1".into()));
+            }
+            assert_eq!(f.fake.0.lock().unwrap().attempts[1].2, None);
+            assert_eq!(f.fake.0.lock().unwrap().writes, 0);
+
+            let empty = Fixture::new(Fake::new());
+            empty.queue("remote-1");
+            empty.refresh();
+            assert_eq!(empty.fake.0.lock().unwrap().attempts[0].2, None);
+            assert_eq!(empty.fake.0.lock().unwrap().writes, 1);
+        }
+
+        #[test]
+        fn stale_generations_do_not_access_clipboard_and_stop_is_idempotent() {
+            let fake = Fake::new();
+            let first = Fixture::new(fake.clone());
+            let gen1 = first.worker.0.generation;
+            assert!(first.wake(Some(gen1 + 1)));
+            assert!(!first.observer.has_changed().unwrap());
+            assert_eq!(fake.0.lock().unwrap().reads, 0);
+            first.refresh();
+            first.queue("must not reach clipboard after stop");
+            first.worker.0.stop();
+            assert_eq!(fake.0.lock().unwrap().stopped, [gen1]);
+            assert!(!first.wake(Some(gen1)));
+            assert_eq!(fake.0.lock().unwrap().reads, 1);
+            assert!(fake.0.lock().unwrap().attempts.is_empty());
+
+            let second = Fixture::new(fake.clone());
+            let gen2 = second.worker.0.generation;
+            assert!(gen2 > gen1);
+            assert!(second.wake(Some(gen1)));
+            assert!(!second.observer.has_changed().unwrap());
+            assert_eq!(fake.0.lock().unwrap().reads, 1);
+            drop(first);
+            assert!(fake.is_current(gen2));
+            assert!(!second.wake(None));
+            drop(second); // worker exit also delivers stop
+            assert_eq!(fake.0.lock().unwrap().stopped, [gen1, gen2]);
+            assert_eq!(fake.0.lock().unwrap().reads, 1);
+        }
+
+        fn two_peers() -> (Arc<ServiceAccess>, Arc<ServiceAccess>, [VerifyingKey; 2]) {
+            let root_key = SigningKey::from_bytes(&[4; 32]);
+            let local = SigningKey::from_bytes(&[1; 32]);
+            let a = SigningKey::from_bytes(&[2; 32]).verifying_key();
+            let b = SigningKey::from_bytes(&[3; 32]).verifying_key();
+            let root = root_key.verifying_key();
+            let provider = local.verifying_key();
+            let genesis = Header::builder().build(
+                &root_key,
+                ManagementExtension {
+                    version: 1,
+                    log_id: [0; 16],
+                    group: GroupsExtensionArgs {
+                        group_id: root,
+                        dependencies: vec![],
+                        action: GroupAction::Create {
+                            initial_members: vec![
+                                (GroupMember::Individual(root), Access::manage()),
+                                (GroupMember::Individual(provider), Access::manage()),
+                            ],
+                        },
+                    },
+                },
+            );
+            let anchor = NetworkAnchor {
+                root,
+                genesis: genesis.hash(),
+            };
+            let mut auth = ManagementAuth::new(anchor);
+            auth.accept(&genesis.encode()).unwrap();
+            for (index, peer) in [a, b].into_iter().enumerate() {
+                let add = Header::builder().build(
+                    &local,
+                    ManagementExtension {
+                        version: 1,
+                        log_id: [index as u8; 16],
+                        group: GroupsExtensionArgs {
+                            group_id: root,
+                            dependencies: auth.tips(),
+                            action: GroupAction::Add {
+                                member: GroupMember::Individual(peer),
+                                access: Access::read(),
+                            },
+                        },
+                    },
+                );
+                auth.accept(&add.encode()).unwrap();
+            }
+            let mut ledger = ServiceLedger::replay(anchor, &auth, &[]).unwrap();
+            let mut rule = ServiceRule {
+                allowed: [a, b].into(),
+                ..Default::default()
+            };
+            let grant = ledger
+                .author(
+                    anchor,
+                    &auth,
+                    &local,
+                    ServiceAction::SetRule {
+                        provider,
+                        service: Service::Clipboard,
+                        previous: None,
+                        rule: rule.clone(),
+                    },
+                )
+                .unwrap();
+            ledger = ledger.merge(anchor, &auth, &[grant]).unwrap();
+            let before = Arc::new(ServiceAccess {
+                local: provider,
+                auth: auth.clone(),
+                ledger: ledger.clone(),
+            });
+
+            rule.set_peer_allowed(a, false);
+            let revoke = ledger
+                .author(
+                    anchor,
+                    &auth,
+                    &local,
+                    ServiceAction::SetRule {
+                        provider,
+                        service: Service::Clipboard,
+                        previous: ledger.rule(provider, Service::Clipboard).revision,
+                        rule,
+                    },
+                )
+                .unwrap();
+            let ledger = ledger.merge(anchor, &auth, &[revoke]).unwrap();
+            (
+                before,
+                Arc::new(ServiceAccess {
+                    local: provider,
+                    auth,
+                    ledger,
+                }),
+                [a, b],
+            )
+        }
+
+        #[tokio::test]
+        async fn revoking_one_peer_keeps_the_other_peer_and_the_listener_live() {
+            let (before, after, [a, b]) = two_peers();
+            let a = Arc::new(PeerPermit::new(a, before.clone()));
+            let b = Arc::new(PeerPermit::new(b, before));
+            let fake = Fake::new();
+            fake.set_clip(copied("i1", "first"));
+            let (requests, _renders) = mpsc::channel(1);
+            let (host, mut snapshots) =
+                AndroidHost::prepare(fake.clone(), requests, Arc::new(|_| {})).unwrap();
+            host.start_session();
+            snapshots.changed().await.unwrap();
+            let first = snapshots.borrow_and_update().revision;
+            let read = |permit, revision| SourceRead {
+                revision,
+                format: Format::PlainUtf8,
+                permit,
+                cancel: CancellationToken::new(),
+            };
+            for permit in [&a, &b] {
+                assert_eq!(
+                    host.read_if_current(read(permit.clone(), first))
+                        .await
+                        .unwrap(),
+                    b"first"
+                );
+            }
+
+            // Same permit update used by NativeClipboard::enforce_access.
+            assert!(!a.update(&after));
+            assert!(b.update(&after));
+            let generation = host.session.generation;
+            fake.set_clip(copied("i2", "second"));
+            fake.0
+                .lock()
+                .unwrap()
+                .changes
+                .send_replace(Some(generation));
+            snapshots.changed().await.unwrap();
+            let second = snapshots.borrow_and_update().revision;
+            assert!(second.0 > first.0);
+            assert_eq!(
+                host.read_if_current(read(a, second)).await,
+                Err(ClipboardError::Denied)
+            );
+            assert_eq!(
+                host.read_if_current(read(b, second)).await.unwrap(),
+                b"second"
+            );
+            assert!(fake.is_current(generation));
+            assert!(fake.0.lock().unwrap().stopped.is_empty());
+            host.stop_session();
+            assert_eq!(fake.0.lock().unwrap().stopped, [generation]);
+            assert!(!fake.is_current(generation));
+        }
+    }
+}
+
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn capability() -> ClipboardCapability {
+    #[cfg(target_os = "android")]
+    {
+        ClipboardCapability {
+            formats: vec!["plain_utf8".into()],
+            ..ClipboardCapability::available("android")
+        }
+    }
+    #[cfg(not(target_os = "android"))]
     ClipboardCapability::unavailable(std::env::consts::OS, "delayed_clipboard_unavailable")
 }
 
@@ -961,6 +2305,10 @@ pub(crate) trait PinnedFileSelection: Send + Sync {
 /// clipboard & user-disk file operation to the active Session N User Companion
 /// over Conn #3 (`PipeRole::UserCollab`).
 pub(crate) trait ClipboardHost: Send + Sync {
+    #[cfg(any(target_os = "android", test))]
+    fn start_session(&self) {}
+    #[cfg(any(target_os = "android", test))]
+    fn stop_session(&self) {}
     fn is_available(&self) -> bool {
         true
     }
@@ -1024,7 +2372,10 @@ struct LocalClipboardFileStream {
 }
 
 impl LocalClipboardFileStream {
-    fn start(file: crate::clipboard_files::PinnedFile, offset: u64) -> Result<Self, ClipboardError> {
+    fn start(
+        file: crate::clipboard_files::PinnedFile,
+        offset: u64,
+    ) -> Result<Self, ClipboardError> {
         let size = file.size();
         if offset > size {
             return Err(ClipboardError::Protocol);
@@ -1140,6 +2491,7 @@ pub(crate) struct LocalClipboardHost {
 }
 
 impl LocalClipboardHost {
+    #[cfg(any(not(target_os = "android"), test))]
     pub(crate) fn new(inner: Arc<RelayHost>) -> Arc<Self> {
         Arc::new(Self { inner })
     }
@@ -1149,8 +2501,22 @@ impl LocalClipboardHost {
         wake: Arc<tokio::sync::Notify>,
         rendered: Arc<dyn Fn(Result<(), ClipboardError>) + Send + Sync>,
     ) -> Result<(Arc<dyn ClipboardHost>, watch::Receiver<Snapshot>), ClipboardError> {
-        let (host, changes) = RelayHost::start(requests, wake, rendered)?;
-        Ok((Self::new(host), changes))
+        #[cfg(target_os = "android")]
+        {
+            #[cfg(test)]
+            if let Ok((host, changes)) =
+                RelayHost::start(requests.clone(), wake.clone(), rendered.clone())
+            {
+                return Ok((Self::new(host), changes));
+            }
+            let _ = wake;
+            android::prepare_host(requests, rendered)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let (host, changes) = RelayHost::start(requests, wake, rendered)?;
+            Ok((Self::new(host), changes))
+        }
     }
 }
 
@@ -1229,5 +2595,105 @@ mod current_query_tests {
             reconnect.await.is_some(),
             "reconnect never acquired its turn"
         );
+    }
+}
+
+#[cfg(test)]
+mod paste_clock_tests {
+    use super::*;
+    use clipboard::{ENTRY_TTL, EntryVersion, PASTE_LEASE_TTL};
+
+    fn committed(id: &str) -> (Arc<DelayedEntry>, PasteLease) {
+        let permit = Arc::new(PeerPermit::companion_local());
+        let entry = Arc::new(DelayedEntry::new(
+            EntryRef {
+                source: permit.peer,
+                version: EntryVersion {
+                    instance: 1,
+                    generation: 1,
+                },
+            },
+            Instant::now() + ENTRY_TTL,
+            permit,
+        ));
+        let lease = PasteLease::new();
+        lease.commit(id.into(), Some(PASTE_LEASE_TTL));
+        entry.set_paste(lease.clone());
+        (entry, lease)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoked_grant_blocks_an_already_buffered_file_read() {
+        for error in [ClipboardError::FilesDenied, ClipboardError::Denied] {
+            let (entry, lease) = committed("reading");
+            let access = entry.start_file(Some(&lease)).unwrap();
+            access.activity.record(0, 8, false).unwrap();
+            entry.detach();
+            let mut interrupted = std::pin::pin!(access.interrupted());
+            assert!(futures_util::poll!(&mut interrupted).is_pending());
+            match error {
+                ClipboardError::FilesDenied => entry.files_cancel().cancel(),
+                _ => entry.permit_cancel().cancel(),
+            }
+            assert_eq!(interrupted.await, error);
+            assert_eq!(
+                access.apply(|| panic!("revoked bytes reached Explorer")),
+                Err::<(), _>(error)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_new_ranges_and_first_verified_ends_extend_a_committed_paste() {
+        let (entry, lease) = committed("ongoing");
+        let (other, idle) = committed("idle");
+        let stream = entry.start_file(Some(&lease)).unwrap();
+        let repeat = other.start_file(Some(&idle)).unwrap();
+        entry.detach();
+        other.detach();
+        assert!(matches!(entry.start_file(None), Err(ClipboardError::Gone)));
+        repeat.activity.record(0, 8, true).unwrap();
+
+        // Start observers before any progress: a waiter must follow moving deadlines.
+        let mut stopped = std::pin::pin!(stream.interrupted());
+        let mut idle_stop = std::pin::pin!(repeat.interrupted());
+        for minute in 1..=61 {
+            assert!(futures_util::poll!(&mut stopped).is_pending());
+            tokio::time::advance(Duration::from_secs(60)).await;
+            lease.activity().renew(PASTE_LEASE_TTL).unwrap();
+            if minute <= 29 {
+                idle.activity().renew(PASTE_LEASE_TTL).unwrap();
+                other.apply_retained(|| Ok(())).unwrap(); // descriptor enumeration
+                let reopened = other.start_file(Some(&idle)).unwrap();
+                reopened.activity.record(0, 4, false).unwrap(); // rewind
+                reopened.activity.record(0, 8, true).unwrap(); // same end
+                reopened.activity.record(1, 0, false).unwrap(); // no bytes
+                assert!(futures_util::poll!(&mut idle_stop).is_pending());
+            } else if minute == 30 {
+                assert_eq!((&mut idle_stop).await, ClipboardError::Gone);
+                assert_eq!(
+                    idle.activity().renew(PASTE_LEASE_TTL),
+                    Err(ClipboardError::Gone)
+                );
+                assert_eq!(
+                    repeat.activity.record(0, 9, false),
+                    Err(ClipboardError::Gone)
+                );
+            }
+            match minute {
+                // Both body advances and the first verified end of an empty sibling
+                // must count, or this paste expires before the final file is read.
+                1 | 29 => stream.activity.record(0, minute, false).unwrap(),
+                32 => entry
+                    .start_file(Some(&lease))
+                    .unwrap()
+                    .activity
+                    .record(1, 0, true)
+                    .unwrap(),
+                61 => stream.activity.record(0, 32, true).unwrap(),
+                _ => {}
+            }
+        }
+        assert!(stream.check().is_ok());
     }
 }

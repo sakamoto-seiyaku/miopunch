@@ -1,17 +1,16 @@
-#[cfg(any(test, feature = "host-runtime"))]
+#[cfg(any(test, all(windows, feature = "host-runtime")))]
 use std::path::PathBuf;
 use std::{collections::BTreeMap, time::Duration};
 
 #[cfg(feature = "host-runtime")]
 use std::{
     future::Future,
-    io,
-    path::Path,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
-use miocube_types::links::{LinkThroughputMode, MemberPathKind};
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
+use miocube_types::links::LinkThroughputMode;
+use miocube_types::links::MemberPathKind;
 #[cfg(not(feature = "host-runtime"))]
 use miocube_types::{
     NetworkId as NetworkAnchor, NodeId as EndpointId,
@@ -23,14 +22,24 @@ use miocube_types::{
         ThroughputResultDto as LinkThroughputResult, ThroughputSampleDto as LinkThroughputSample,
     },
 };
+#[cfg(all(feature = "host-runtime", any(windows, test)))]
+use std::{
+    io,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
+#[cfg(all(feature = "host-runtime", any(windows, test)))]
+use miopunch_native_probe::native_client::{
+    LinkLog, LinkThroughputFailure, LinkThroughputResult, LinkThroughputSample,
+    LinkThroughputStopReason,
+};
 #[cfg(feature = "host-runtime")]
 use miopunch_native_probe::{
     management_auth::NetworkAnchor,
     native_client::{
-        EndpointId, LinkLog, LinkThroughputFailure, LinkThroughputResult, LinkThroughputSample,
-        LinkThroughputStopReason, MemberAcquisition, MemberLink, MemberLinkPath, MemberLinks,
-        MemberPing, MemberPingStage,
+        EndpointId, MemberAcquisition, MemberLink, MemberLinkPath, MemberLinks, MemberPing,
+        MemberPingStage,
     },
 };
 use nsh_core::{
@@ -46,7 +55,7 @@ use tokio::{
 #[cfg(any(test, feature = "host-runtime"))]
 use crate::diagnostics;
 use crate::{
-    Ui, control,
+    Ui,
     diagnostics::{DiagnosticError, LinkDiagnostic, PeerDiagnostic, sanitize_diagnostic_text},
     node, peer_label,
     ui_kit::{self, ButtonVariant, Tone},
@@ -57,13 +66,14 @@ pub(crate) struct Snapshot {
     current: Option<MemberLinks>,
     current_seq: u64,
     pings: BTreeMap<EndpointId, Ping>,
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
     throughput: BTreeMap<EndpointId, Throughput>,
-    #[cfg(any(test, feature = "host-runtime"))]
+    #[cfg(any(test, all(windows, feature = "host-runtime")))]
     log: Option<LogAccess>,
     log_error: Option<DiagnosticError>,
 }
 
-#[cfg(any(test, feature = "host-runtime"))]
+#[cfg(any(test, all(windows, feature = "host-runtime")))]
 #[derive(Clone, PartialEq)]
 pub(crate) enum LogAccess {
     Local(PathBuf),
@@ -77,6 +87,7 @@ struct Ping {
     error_seq: Option<u64>,
 }
 
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 #[derive(Clone, PartialEq)]
 #[cfg_attr(not(feature = "host-runtime"), allow(dead_code))] // Constructed from host probe events.
 enum Throughput {
@@ -122,7 +133,7 @@ impl Snapshot {
         }
     }
 
-    #[cfg(feature = "host-runtime")]
+    #[cfg(all(feature = "host-runtime", any(windows, test)))]
     pub(crate) fn begin_throughput(
         &mut self,
         network: NetworkAnchor,
@@ -144,7 +155,7 @@ impl Snapshot {
         true
     }
 
-    #[cfg(feature = "host-runtime")]
+    #[cfg(all(feature = "host-runtime", any(windows, test)))]
     pub(crate) fn update_throughput(
         &mut self,
         network: NetworkAnchor,
@@ -168,7 +179,7 @@ impl Snapshot {
         false
     }
 
-    #[cfg(feature = "host-runtime")]
+    #[cfg(all(feature = "host-runtime", any(windows, test)))]
     pub(crate) fn finish_throughput(
         &mut self,
         network: NetworkAnchor,
@@ -181,7 +192,7 @@ impl Snapshot {
         }
     }
 
-    #[cfg(feature = "host-runtime")]
+    #[cfg(all(feature = "host-runtime", any(windows, test)))]
     pub(crate) fn cancel_throughput(&mut self, network: NetworkAnchor, peer: EndpointId) -> bool {
         if self.contains(network, peer)
             && let Some(Throughput::Running { mode, latest, .. }) = self.throughput.get(&peer)
@@ -201,6 +212,7 @@ impl Snapshot {
         false
     }
 
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
     fn throughput_run_id(&self, peer: EndpointId) -> Option<u64> {
         match self.throughput.get(&peer) {
             Some(Throughput::Running { run_id, .. }) => Some(*run_id),
@@ -208,11 +220,12 @@ impl Snapshot {
         }
     }
 
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
     fn throughput_running(&self, peer: EndpointId) -> bool {
         self.throughput_run_id(peer).is_some()
     }
 
-    #[cfg(any(test, feature = "host-runtime"))]
+    #[cfg(any(test, all(windows, feature = "host-runtime")))]
     pub(crate) fn log_access(&self) -> Option<&LogAccess> {
         self.log.as_ref()
     }
@@ -241,6 +254,7 @@ impl Snapshot {
                 .is_some_and(|links| links.peers.iter().any(|row| row.peer == *peer))
         };
         self.pings.retain(|peer, _| present(peer));
+        #[cfg(any(windows, test))]
         self.throughput.retain(|peer, _| present(peer));
     }
 
@@ -257,7 +271,7 @@ impl Snapshot {
             .map(|ping| ping.request_id)
     }
 
-    #[cfg(any(test, feature = "host-runtime"))]
+    #[cfg(any(test, all(windows, feature = "host-runtime")))]
     pub(crate) fn set_log_status(&mut self, log: Option<LogAccess>, error: Option<String>) {
         self.log = log;
         let next_error = if self.log.is_some() { None } else { error };
@@ -277,6 +291,7 @@ impl Snapshot {
                 != current.as_ref().map(|links| links.network)
             {
                 self.pings.clear();
+                #[cfg(any(windows, test))]
                 self.throughput.clear();
             }
             self.current = current;
@@ -336,9 +351,9 @@ impl Snapshot {
     }
 
     pub(crate) fn diagnostic(&self, devices: &[node::Device]) -> LinkDiagnostic {
-        #[cfg(not(any(test, feature = "host-runtime")))]
+        #[cfg(not(any(test, all(windows, feature = "host-runtime"))))]
         let log_name = None;
-        #[cfg(any(test, feature = "host-runtime"))]
+        #[cfg(any(test, all(windows, feature = "host-runtime")))]
         let log_name = self.log.as_ref().and_then(|log| match log {
             LogAccess::Local(path) => log_basename(path),
             LogAccess::Redacted(name) => Some(name.clone()),
@@ -407,8 +422,10 @@ impl Snapshot {
 
             if let Some(session) = &link.session {
                 let selected = session.paths.iter().find(|path| path.selected);
-                let route = selected
-                    .map_or_else(|| "未选中路径".to_owned(), |path| path_label(path, devices));
+                let route = selected.map_or_else(
+                    || "未选中路径".to_owned(),
+                    |path| path_label(path, devices, true),
+                );
                 let rtt = match selected.and_then(|path| path_quality(path).0) {
                     Some(us) => format_rtt_us(us),
                     None => own_ping_rtt.map_or_else(|| "—".into(), milliseconds),
@@ -486,8 +503,10 @@ impl Snapshot {
             return "当前无连接".to_owned();
         };
         let selected = session.paths.iter().find(|path| path.selected);
-        let route =
-            selected.map_or_else(|| "未选中路径".to_owned(), |path| path_label(path, devices));
+        let route = selected.map_or_else(
+            || "未选中路径".to_owned(),
+            |path| path_label(path, devices, false),
+        );
         match selected.and_then(|path| path_quality(path).0) {
             Some(us) => format!("{route} {}", format_rtt_us(us)),
             None => route,
@@ -495,7 +514,7 @@ impl Snapshot {
     }
 }
 
-#[cfg(any(test, feature = "host-runtime"))]
+#[cfg(any(test, all(windows, feature = "host-runtime")))]
 pub(crate) fn log_basename(path: &std::path::Path) -> Option<String> {
     path.to_string_lossy()
         .rsplit(['/', '\\'])
@@ -506,22 +525,24 @@ pub(crate) fn log_basename(path: &std::path::Path) -> Option<String> {
 #[cfg(feature = "host-runtime")]
 #[derive(Default)]
 pub(crate) struct Controller {
+    #[cfg(any(windows, test))]
     log: Option<LinkLog>,
     tasks: JoinSet<()>,
     running: BTreeMap<EndpointId, (u64, AbortHandle)>,
+    #[cfg(any(windows, test))]
     throughput_tasks: BTreeMap<EndpointId, ThroughputTask>,
     next_run_id: u64,
     snapshot_seq: Arc<tokio::sync::Mutex<u64>>,
 }
 
-#[cfg(feature = "host-runtime")]
+#[cfg(all(feature = "host-runtime", any(windows, test)))]
 struct ThroughputTask {
     run_id: u64,
     handle: AbortHandle,
     stop: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
-#[cfg(feature = "host-runtime")]
+#[cfg(all(feature = "host-runtime", any(windows, test)))]
 impl ThroughputTask {
     fn cancel(&self, abort: bool) {
         if let Some(stop) = &self.stop {
@@ -534,7 +555,7 @@ impl ThroughputTask {
     }
 }
 
-#[cfg(feature = "host-runtime")]
+#[cfg(all(feature = "host-runtime", any(windows, test)))]
 #[derive(Clone)]
 pub(crate) struct ThroughputReporter {
     view: Arc<Mutex<node::Snapshot>>,
@@ -543,7 +564,7 @@ pub(crate) struct ThroughputReporter {
     run_id: u64,
 }
 
-#[cfg(feature = "host-runtime")]
+#[cfg(all(feature = "host-runtime", any(windows, test)))]
 impl ThroughputReporter {
     pub(crate) fn sample(&self, sample: LinkThroughputSample) -> bool {
         self.view
@@ -556,6 +577,7 @@ impl ThroughputReporter {
 
 #[cfg(feature = "host-runtime")]
 impl Controller {
+    #[cfg(any(windows, test))]
     pub(crate) fn start(base: &Path, state: &Mutex<node::Snapshot>) -> Self {
         let log = match open_log(base) {
             Ok((path, log)) => {
@@ -585,6 +607,7 @@ impl Controller {
         *seq
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn disconnect_probes(&mut self, view: &mut Snapshot) {
         for (peer, task) in std::mem::take(&mut self.throughput_tasks) {
             task.cancel(true);
@@ -615,7 +638,10 @@ impl Controller {
     }
 
     pub(crate) fn refresh(&mut self, view: &mut Snapshot, seq: u64, current: Option<MemberLinks>) {
+        #[cfg(any(windows, test))]
         let log_error = self.log.as_ref().and_then(LinkLog::error);
+        #[cfg(not(any(windows, test)))]
+        let log_error: Option<String> = None;
         view.refresh(
             seq,
             current,
@@ -631,6 +657,7 @@ impl Controller {
             }
             active
         });
+        #[cfg(any(windows, test))]
         self.throughput_tasks.retain(|peer, task| {
             let active = view.throughput_run_id(*peer) == Some(task.run_id);
             if !active && !task.handle.is_finished() {
@@ -721,6 +748,7 @@ impl Controller {
         }
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn start_throughput<Fut>(
         &mut self,
         view: Arc<Mutex<node::Snapshot>>,
@@ -769,6 +797,7 @@ impl Controller {
         }
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) fn stop_throughput(
         &mut self,
         view: &Mutex<node::Snapshot>,
@@ -790,10 +819,11 @@ impl Controller {
         true
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "android", test))]
     pub(crate) async fn stop_probes(&mut self) {
         self.tasks.shutdown().await;
         self.running.clear();
+        #[cfg(any(windows, test))]
         self.throughput_tasks.clear();
     }
 
@@ -805,7 +835,7 @@ impl Controller {
     }
 }
 
-#[cfg(feature = "host-runtime")]
+#[cfg(all(feature = "host-runtime", any(windows, test)))]
 fn open_log(base: &Path) -> io::Result<(PathBuf, LinkLog)> {
     let directory = base.join("logs");
     std::fs::create_dir_all(&directory)?;
@@ -878,42 +908,63 @@ impl Panel {
             })
         });
 
+        let p = ui_kit::palette(false);
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+        let relay_toggle_btn = view().child(when(
+            move || relay_availability.get() == Some(true),
+            move || {
+                let enabled = computed(move || {
+                    ui.state.with(|state| {
+                        state
+                            .links
+                            .current
+                            .as_ref()
+                            .is_some_and(|links| links.member_data_relay_enabled)
+                    })
+                });
+                ui_kit::reactive_action_button(
+                    move || {
+                        if enabled.get() {
+                            "成员数据中继已开启 · 关闭"
+                        } else {
+                            "成员数据中继已关闭 · 开启"
+                        }
+                    },
+                    ButtonVariant::Secondary,
+                    move || {
+                        ui.send(node::Action::MemberDataRelayEnabled(
+                            !enabled.get_untracked(),
+                        ))
+                    },
+                    p,
+                )
+                .h(px(crate::ui_kit::control_height(29.0)))
+                .px(px(11.0))
+                .rounded(px(ui_kit::RADIUS_SM))
+                .text_size(px(12.5))
+            },
+        ));
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+        let header = ui_kit::page_header(
+            "链路信息",
+            Some("实时路径探测与吞吐诊断".to_owned()),
+            Some(relay_toggle_btn),
+            p,
+        );
+        #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+        let header = ui_kit::page_header("链路信息", Some("实时路径与 Ping".to_owned()), None, p);
         view()
             .gap_3()
+            .child(header.sticky().top(px(0.0)).mt(px(-18.0)).mx(move || {
+                px(if ui.devices_home.width.get() < 780.0 {
+                    -14.0
+                } else {
+                    -28.0
+                })
+            }))
             .child(when(
-                move || log_error.with(Option::is_some),
+                move || ui.developer_debug.get() && log_error.with(Option::is_some),
                 move || text(move || log_error.get().unwrap_or_default()),
-            ))
-            .child(when(
-                move || relay_availability.get() == Some(true),
-                move || {
-                    control(
-                        move || {
-                            let enabled = ui.state.with(|state| {
-                                state
-                                    .links
-                                    .current
-                                    .as_ref()
-                                    .is_some_and(|links| links.member_data_relay_enabled)
-                            });
-                            if enabled {
-                                "成员数据中继已开启 · 关闭"
-                            } else {
-                                "成员数据中继已关闭 · 开启"
-                            }
-                        },
-                        move || {
-                            let enabled = ui.state.with_untracked(|state| {
-                                state
-                                    .links
-                                    .current
-                                    .as_ref()
-                                    .is_some_and(|links| links.member_data_relay_enabled)
-                            });
-                            ui.send(node::Action::MemberDataRelayEnabled(!enabled));
-                        },
-                    )
-                },
             ))
             .child(when(
                 move || relay_availability.get() == Some(false),
@@ -978,7 +1029,9 @@ impl Panel {
             })
         });
 
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         let probing = computed(move || ui.state.with(|state| state.links.throughput_running(peer)));
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         let has_probe_line = computed(move || {
             ui.state
                 .with(|state| state.links.throughput.contains_key(&peer))
@@ -987,20 +1040,28 @@ impl Panel {
         let actions = view()
             .flex_row()
             .flex_wrap()
-            .gap_2()
-            .child(ui_kit::reactive_action_button(
-                move || if running.get() { "停止 Ping" } else { "Ping" },
-                ButtonVariant::Secondary,
-                move || {
-                    if running.get_untracked() {
-                        ui.send(node::Action::StopPing(network, peer));
-                    } else {
-                        ui.send(node::Action::StartPing(network, peer));
-                    }
-                },
-                palette,
-            ));
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                ui_kit::reactive_action_button(
+                    move || if running.get() { "停止 Ping" } else { "Ping" },
+                    ButtonVariant::Secondary,
+                    move || {
+                        if running.get_untracked() {
+                            ui.send(node::Action::StopPing(network, peer));
+                        } else {
+                            ui.send(node::Action::StartPing(network, peer));
+                        }
+                    },
+                    palette,
+                )
+                .h(px(crate::ui_kit::control_height(25.0)))
+                .px(px(8.0))
+                .rounded(px(ui_kit::RADIUS_SM))
+                .text_size(px(11.5)),
+            );
 
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
         let actions = [
             LinkThroughputMode::Channel1,
             LinkThroughputMode::Channel4,
@@ -1010,65 +1071,158 @@ impl Panel {
         .into_iter()
         .fold(actions, |actions, mode| {
             actions.child(
-                ui_kit::action_button(
-                    throughput_label(mode), ButtonVariant::Secondary, true,
-                    move || ui.send(node::Action::StartThroughput(network, peer, mode)),
+                ui_kit::action_button_xs(
+                    throughput_label(mode),
+                    ButtonVariant::Secondary,
                     palette,
+                    move || ui.send(node::Action::StartThroughput(network, peer, mode)),
                 )
                 .disabled(move || probing.get()),
             )
         })
         .child(when(
             move || probing.get(),
-            move || ui_kit::action_button("停止测速", ButtonVariant::Danger, true,
-                move || ui.send(node::Action::StopThroughput(network, peer)), palette),
-        ))
-        .child(when(
-            move || has_session.get(),
             move || {
-                ui_kit::reactive_action_button(
-                    move || if expanded.get() { "收起路径" } else { "展开路径" },
-                    ButtonVariant::Soft,
-                    move || {
-                        let current = self.expanded.get_untracked() == Some((network, peer));
-                        self.expanded.set(if current { None } else { Some((network, peer)) });
-                    }, palette,
+                ui_kit::action_button_xs(
+                    "停止测速",
+                    ButtonVariant::Danger,
+                    palette,
+                    move || ui.send(node::Action::StopThroughput(network, peer)),
                 )
             },
         ));
 
-        ui_kit::card(palette)
-            .child(text(move || {
-                ui.state.with(|state| peer_label(&state.devices, &peer_id))
-            }))
-            .child(dynamic(move || ui_kit::badge(
-                if has_session.get() { "会话已建立" } else { "当前无连接" },
-                if has_session.get() { Tone::Green } else { Tone::Neutral }, palette,
-            )))
-            .child(text(move || {
-                ui.state
-                    .with(|state| peer_session_summary(state, network, peer))
-            }))
-            .child(actions)
+        let header = view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        text(move || ui.state.with(|state| peer_label(&state.devices, &peer_id)))
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(dynamic(move || {
+                        ui_kit::badge(
+                            if has_session.get() {
+                                "会话已建立"
+                            } else {
+                                "当前无连接"
+                            },
+                            if has_session.get() {
+                                Tone::Green
+                            } else {
+                                Tone::Neutral
+                            },
+                            palette,
+                        )
+                    })),
+            )
             .child(when(
-                move || expanded.get() && has_session.get(),
+                move || has_session.get(),
                 move || {
-                    each(path_ids, String::clone, move |path_id, _| {
-                        let id = path_id.get_untracked();
-                        text(move || {
-                            ui.state
-                                .with(|state| peer_path_line(state, network, peer, &id))
-                        })
-                    })
+                    ui_kit::reactive_action_button(
+                        move || {
+                            if expanded.get() {
+                                "收起路径"
+                            } else {
+                                "展开路径"
+                            }
+                        },
+                        ButtonVariant::Soft,
+                        move || {
+                            let current = self.expanded.get_untracked() == Some((network, peer));
+                            self.expanded
+                                .set(if current { None } else { Some((network, peer)) });
+                        },
+                        palette,
+                    )
+                    .h(px(crate::ui_kit::control_height(25.0)))
+                    .px(px(8.0))
+                    .rounded(px(ui_kit::RADIUS_SM))
+                    .text_size(px(11.5))
                 },
-            ))
+            ));
+        ui_kit::card(palette)
+            .p(px(0.0))
+            .gap(px(0.0))
+            .overflow_hidden()
+            .child(
+                view()
+                    .p(px(14.0))
+                    .gap(px(8.0))
+                    .child(header)
+                    .child(
+                        text(move || {
+                            ui.state.with(|state| {
+                                peer_session_summary(state, network, peer, ui.developer_debug.get())
+                            })
+                        })
+                        .text_size(px(12.0))
+                        .text_color(palette.text_2),
+                    )
+                    .child(actions),
+            )
             .child(when(
-                move || has_ping_line.get(),
-                move || text(move || ui.state.with(|state| peer_ping_line(state, peer))),
-            ))
-            .child(when(
-                move || has_probe_line.get(),
-                move || text(move || ui.state.with(|state| throughput_line(&state.links, peer))),
+                move || {
+                    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                    if has_probe_line.get() {
+                        return true;
+                    }
+                    (expanded.get() && has_session.get() && path_ids.with(|ids| !ids.is_empty()))
+                        || has_ping_line.get()
+                },
+                move || {
+                    let details = view()
+                        .bg(palette.bg_canvas)
+                        .border_t_1()
+                        .border_color(palette.border)
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .gap(px(4.0))
+                        .text_size(px(11.5))
+                        .text_color(palette.text_2)
+                        .child(when(
+                            move || expanded.get() && has_session.get(),
+                            move || {
+                                each(path_ids, String::clone, move |path_id, _| {
+                                    let id = path_id.get_untracked();
+                                    text(move || {
+                                        ui.state.with(|state| {
+                                            peer_path_line(
+                                                state,
+                                                network,
+                                                peer,
+                                                &id,
+                                                ui.developer_debug.get(),
+                                            )
+                                        })
+                                    })
+                                })
+                            },
+                        ))
+                        .child(when(
+                            move || has_ping_line.get(),
+                            move || {
+                                text(move || ui.state.with(|state| peer_ping_line(state, peer)))
+                            },
+                        ));
+                    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                    let details = details.child(when(
+                        move || has_probe_line.get(),
+                        move || {
+                            text(move || ui.state.with(|state| throughput_line(&state.links, peer)))
+                        },
+                    ));
+                    details
+                },
             ))
             .into_element()
     }
@@ -1078,14 +1232,30 @@ impl Panel {
 /// The caller should keep this element mounted while its detail view is open.
 pub fn peer_links_view(ui: Ui, peer_id: String) -> AnyElement {
     let panel = Panel::new();
-    let keys = computed(move || ui.state.with(|state| {
-        state.links.current.as_ref().map(|links| {
-            links.peers.iter().filter(|row| row.peer.to_string() == peer_id)
-                .map(|row| (links.network, row.peer)).collect::<Vec<_>>()
-        }).unwrap_or_default()
-    }));
-    view().gap_3().child(each(keys, |key| (format!("{:?}", key.0), key.1),
-        move |key, _| panel.row(ui, key.get_untracked())))
+    let keys = computed(move || {
+        ui.state.with(|state| {
+            state
+                .links
+                .current
+                .as_ref()
+                .map(|links| {
+                    links
+                        .peers
+                        .iter()
+                        .filter(|row| row.peer.to_string() == peer_id)
+                        .map(|row| (links.network, row.peer))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+    view()
+        .gap_3()
+        .child(each(
+            keys,
+            |key| (format!("{:?}", key.0), key.1),
+            move |key, _| panel.row(ui, key.get_untracked()),
+        ))
         .into_element()
 }
 
@@ -1093,17 +1263,23 @@ fn peer_session_summary(
     state: &node::Snapshot,
     network: NetworkAnchor,
     peer: EndpointId,
+    debug: bool,
 ) -> String {
-    let Some(link) = state.links.peer_link(network, peer) else {
-        return "0 条会话 · 0 条数据路径 · 当前无连接".into();
-    };
-    let Some(session) = &link.session else {
-        return "0 条会话 · 0 条数据路径 · 当前无连接".into();
+    let Some(session) = state
+        .links
+        .peer_link(network, peer)
+        .and_then(|link| link.session.as_ref())
+    else {
+        return if debug {
+            "0 条会话 · 0 条数据路径 · 当前无连接".into()
+        } else {
+            "尚未连接，可通过 Ping 检查连接。".into()
+        };
     };
     let selected = session.paths.iter().find(|path| path.selected).map_or_else(
         || "当前未选中数据路径".to_owned(),
         |path| {
-            let label = path_label(path, &state.devices);
+            let label = path_label(path, &state.devices, debug);
             if let Some(rtt_us) = path_quality(path).0 {
                 format!("当前选中{label} · RTT {}", format_rtt_us(rtt_us))
             } else {
@@ -1111,7 +1287,11 @@ fn peer_session_summary(
             }
         },
     );
-    format!("1 条会话 · {} 条数据路径 · {selected}", session.paths.len())
+    if debug {
+        format!("1 条会话 · {} 条数据路径 · {selected}", session.paths.len())
+    } else {
+        selected
+    }
 }
 
 fn peer_path_line(
@@ -1119,6 +1299,7 @@ fn peer_path_line(
     network: NetworkAnchor,
     peer: EndpointId,
     path_id: &str,
+    debug: bool,
 ) -> String {
     let Some(path) = state
         .links
@@ -1129,10 +1310,13 @@ fn peer_path_line(
         return String::new();
     };
     let selected = if path.selected { " · 已选中" } else { "" };
-    let kind = path_label(path, &state.devices);
+    let kind = path_label(path, &state.devices, debug);
     let rtt = path_quality(path)
         .0
         .map_or_else(|| "—".into(), format_rtt_us);
+    if !debug {
+        return format!("{kind}{selected} · RTT {rtt}");
+    }
     let lost = format_lost_packets(path_quality(path).1);
     format!(
         "路径 {} · {kind}{selected} · RTT {rtt} · 累计丢包 {lost}",
@@ -1154,6 +1338,7 @@ fn peer_ping_line(state: &node::Snapshot, peer: EndpointId) -> String {
     }
 }
 
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 fn throughput_label(mode: LinkThroughputMode) -> &'static str {
     match mode {
         LinkThroughputMode::Channel1 => "通道 1流",
@@ -1163,6 +1348,7 @@ fn throughput_label(mode: LinkThroughputMode) -> &'static str {
     }
 }
 
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 fn throughput_path_tag(kind: Option<MemberPathKind>) -> &'static str {
     match kind {
         Some(MemberPathKind::Direct) => "直连",
@@ -1171,6 +1357,7 @@ fn throughput_path_tag(kind: Option<MemberPathKind>) -> &'static str {
     }
 }
 
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 fn format_sample_detail(sample: &LinkThroughputSample) -> String {
     let path = throughput_path_tag(sample.path_kind);
     #[cfg(feature = "host-runtime")]
@@ -1194,6 +1381,7 @@ fn format_sample_detail(sample: &LinkThroughputSample) -> String {
     )
 }
 
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 fn throughput_line(state: &Snapshot, peer: EndpointId) -> String {
     use LinkThroughputFailure as Failure;
     match state.throughput.get(&peer) {
@@ -1288,16 +1476,19 @@ fn path_quality(path: &MemberLinkPath) -> (Option<u64>, Option<u64>) {
     (path.rtt_us, path.lost_packets)
 }
 
-fn address_scope_label(scope: &str) -> &'static str {
-    match scope {
-        "private-lan" => "内网（private-lan）",
-        "public" => "公网（public）",
-        "overlay" => "虚拟隧道（overlay）",
+fn address_scope_label(scope: &str, debug: bool) -> &'static str {
+    match (scope, debug) {
+        ("private-lan", true) => "内网（private-lan）",
+        ("public", true) => "公网（public）",
+        ("overlay", true) => "虚拟隧道（overlay）",
+        ("private-lan", false) => "内网",
+        ("public", false) => "公网",
+        ("overlay", false) => "虚拟隧道",
         _ => "未知",
     }
 }
 
-fn path_label(path: &MemberLinkPath, devices: &[node::Device]) -> String {
+fn path_label(path: &MemberLinkPath, devices: &[node::Device], debug: bool) -> String {
     if let Some(via) = path.relay_via {
         return format!("经 {} 中继", peer_label(devices, &via.to_string()));
     }
@@ -1307,7 +1498,7 @@ fn path_label(path: &MemberLinkPath, devices: &[node::Device]) -> String {
     let scope = path.address_scope.as_deref();
     match path.kind {
         MemberPathKind::Direct => match scope {
-            Some(scope) => format!("直连 · {}", address_scope_label(scope)),
+            Some(scope) => format!("直连 · {}", address_scope_label(scope, debug)),
             None => "直连".into(),
         },
         MemberPathKind::Relay => "中继".into(),
@@ -1930,17 +2121,24 @@ pub(crate) mod tests {
         };
 
         assert_eq!(
-            path_label(&make(Some(AddressScope::PrivateLan)), &[]),
+            path_label(&make(Some(AddressScope::PrivateLan)), &[], true),
             "直连 · 内网（private-lan）"
         );
         assert_eq!(
-            path_label(&make(Some(AddressScope::Public)), &[]),
+            path_label(&make(Some(AddressScope::Public)), &[], true),
             "直连 · 公网（public）"
         );
         assert_eq!(
-            path_label(&make(Some(AddressScope::Overlay)), &[]),
+            path_label(&make(Some(AddressScope::Overlay)), &[], true),
             "直连 · 虚拟隧道（overlay）"
         );
-        assert_eq!(path_label(&make(None), &[]), "直连");
+        assert_eq!(path_label(&make(None), &[], false), "直连");
+        for (scope, label) in [
+            (AddressScope::PrivateLan, "直连 · 内网"),
+            (AddressScope::Public, "直连 · 公网"),
+            (AddressScope::Overlay, "直连 · 虚拟隧道"),
+        ] {
+            assert_eq!(path_label(&make(Some(scope)), &[], false), label);
+        }
     }
 }

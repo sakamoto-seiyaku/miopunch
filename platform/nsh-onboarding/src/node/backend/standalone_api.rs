@@ -1,7 +1,15 @@
-//! Adapt authenticated LocalAPI calls to the NSH controller's command loop.
+//! Standalone native commands and the desktop companion's LocalAPI adapter.
 
-use super::{Controller, Stage, manage_standalone_device};
-use crate::node::{Action, Snapshot};
+#[cfg(any(windows, test))]
+use super::{Controller, manage_standalone_device};
+use crate::node::{Action, virtual_network_key};
+#[cfg(any(windows, test))]
+use crate::node::{Snapshot, Stage};
+use miocube_types::{
+    VerifyingKeyId,
+    virtual_network::{VirtualNetworkAclSnapshotDto, VirtualNetworkStatusDto},
+};
+#[cfg(any(windows, test))]
 use miocube_types::{
     device::DeviceAction,
     host_ipc::{
@@ -9,21 +17,166 @@ use miocube_types::{
         LocalApiResponse as Response, LocalApiStage as ApiStage,
     },
 };
+#[cfg(any(windows, test))]
 use miopunch_native_probe::{
     local_api::{
         LocalApiFileOperation, LocalApiHostFuture, LocalApiHostHooks, LocalApiHostNode,
         LocalApiLiveClient,
     },
-    native_client::{ClientError, ClientInvitation, DeviceAlias, NativeClient},
-    service_policy::{GuestInvitation, Service},
+    native_client::{ClientInvitation, DeviceAlias},
+    service_policy::{GuestInvitation, GuestPhase, Service},
     windows_service::user_bridge::UserBridgeCancellationToken as CancellationToken,
 };
+use miopunch_native_probe::{
+    native_client::{ClientError, NativeClient},
+    protocol_types::verifying_key,
+};
+#[cfg(any(windows, test))]
 use std::{
     net::Ipv4Addr,
     sync::{Arc, Mutex, Weak},
 };
+#[cfg(any(windows, test))]
 use tokio::sync::{mpsc, oneshot};
 
+pub(super) async fn virtual_network_status(
+    client: &NativeClient,
+) -> Result<VirtualNetworkStatusDto, ClientError> {
+    Ok(client.virtual_network_status().await)
+}
+
+pub(super) async fn virtual_network_acl(
+    client: &NativeClient,
+    provider: Option<VerifyingKeyId>,
+) -> Result<VirtualNetworkAclSnapshotDto, ClientError> {
+    client
+        .get_virtual_network_acl(provider.map(verifying_key).transpose()?)
+        .await
+}
+
+pub(super) async fn perform_virtual_network(
+    client: &NativeClient,
+    action: Action,
+) -> Result<(), ClientError> {
+    match action {
+        Action::RefreshVirtualNetwork | Action::RefreshVirtualNetworkAcl { .. } => {}
+        Action::SetVirtualNetworkEnabled(enabled) => {
+            Box::pin(client.set_virtual_network_enabled(enabled)).await?;
+        }
+        Action::SetVirtualNetworkPool {
+            ipv4_cidr,
+            ipv6_ula,
+        } => {
+            Box::pin(client.set_virtual_network_pool(ipv4_cidr, ipv6_ula)).await?;
+        }
+        Action::ClaimVirtualIpConflict { ipv4, ipv6 } => {
+            let ipv4 = ipv4
+                .map(|address| address.parse())
+                .transpose()
+                .map_err(|_| "IPv4 地址格式无效。")?;
+            let ipv6 = ipv6
+                .map(|address| address.parse())
+                .transpose()
+                .map_err(|_| "IPv6 地址格式无效。")?;
+            Box::pin(client.claim_virtual_network_conflict_ip(ipv4, ipv6)).await?;
+        }
+        Action::AdvertiseSubnetRoute {
+            cidr,
+            label,
+            backup_for,
+        } => {
+            Box::pin(client.advertise_virtual_network_offer(cidr, label, None, backup_for)).await?;
+        }
+        Action::WithdrawSubnetRoute { offer_id } => {
+            Box::pin(client.withdraw_virtual_network_offer(*offer_id.as_bytes())).await?;
+        }
+        Action::ApproveSubnetRoute {
+            offer_id,
+            route_id,
+            priority,
+        } => {
+            Box::pin(client.approve_virtual_network_offer(
+                *offer_id.as_bytes(),
+                route_id,
+                priority,
+            ))
+            .await?;
+        }
+        Action::RevokeSubnetRoute { offer_id } => {
+            Box::pin(client.revoke_virtual_network_offer(*offer_id.as_bytes())).await?;
+        }
+        Action::AcceptSubnetRoute {
+            route_id,
+            mode,
+            preferred_provider,
+        } => {
+            let preferred_provider = preferred_provider
+                .as_deref()
+                .map(virtual_network_key)
+                .transpose()?
+                .map(verifying_key)
+                .transpose()?;
+            Box::pin(client.accept_virtual_network_route(route_id, mode, preferred_provider))
+                .await?;
+        }
+        Action::UnacceptSubnetRoute { route_id } => {
+            Box::pin(client.unaccept_virtual_network_route_view(route_id)).await?;
+        }
+        Action::SetVirtualIpRule {
+            provider,
+            peers,
+            selector,
+            effect,
+        } => {
+            let provider = provider.map(verifying_key).transpose()?;
+            super::apply_peer_rules(peers, |peer| {
+                let selector = selector.clone();
+                async move {
+                    Box::pin(client.update_virtual_ip_rule(
+                        provider,
+                        verifying_key(peer)?,
+                        selector,
+                        effect,
+                    ))
+                    .await?;
+                    Ok(())
+                }
+            })
+            .await?;
+        }
+        Action::SetSubnetRule {
+            provider,
+            route_id,
+            peers,
+            sub_prefix,
+            selector,
+            effect,
+        } => {
+            let provider = provider.map(verifying_key).transpose()?;
+            super::apply_peer_rules(peers, |peer| {
+                let (route_id, sub_prefix, selector) =
+                    (route_id.clone(), sub_prefix.clone(), selector.clone());
+                async move {
+                    Box::pin(client.update_subnet_rule(
+                        provider,
+                        route_id,
+                        verifying_key(peer)?,
+                        sub_prefix,
+                        selector,
+                        effect,
+                    ))
+                    .await?;
+                    Ok(())
+                }
+            })
+            .await?;
+        }
+        _ => unreachable!("non-virtual-network action"),
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
 pub(in super::super) struct StandaloneHost {
     calls: mpsc::Sender<StandaloneCall>,
     view: Arc<Mutex<Snapshot>>,
@@ -32,17 +185,20 @@ pub(in super::super) struct StandaloneHost {
     live: Mutex<Option<(Weak<NativeClient>, CancellationToken)>>,
 }
 
+#[cfg(any(windows, test))]
 pub(in super::super) struct StandaloneCall {
     operation: Operation,
     reply: oneshot::Sender<Response>,
 }
 
+#[cfg(any(windows, test))]
 enum Operation {
     Request(Request),
     SetService(Service, bool),
     CleanupPartial(String),
 }
 
+#[cfg(any(windows, test))]
 impl StandaloneHost {
     pub(super) fn publish(&self, client: &Arc<NativeClient>) {
         let previous = self
@@ -77,6 +233,7 @@ impl StandaloneHost {
     }
 }
 
+#[cfg(any(windows, test))]
 impl LocalApiHostHooks for StandaloneHost {
     fn node(&self) -> LocalApiHostNode {
         let live = self.live.lock().unwrap();
@@ -128,8 +285,10 @@ impl LocalApiHostHooks for StandaloneHost {
     }
 }
 
+#[cfg(any(windows, test))]
 type ApiResult = Result<Response, Response>;
 
+#[cfg(any(windows, test))]
 impl Controller {
     pub(in super::super) fn bind_standalone_api(
         &mut self,
@@ -170,31 +329,25 @@ impl Controller {
     }
 
     pub(super) async fn advance_standalone_guest(&mut self) {
-        if self.invitation.is_some() || self.sync_job.as_ref().is_some_and(|job| !job.is_finished())
+        if self.standalone_host.is_none()
+            || self.invitation.is_some()
+            || self.sync_job.as_ref().is_some_and(|job| !job.is_finished())
         {
             return;
         }
         let Some(client) = self.client.as_ref() else {
             return;
         };
-        if self.standalone_guest_stage(client).await != Some(Stage::Contacting) {
+        if !matches!(
+            client.local_guest_status().await,
+            Ok(Some(guest)) if guest.phase == GuestPhase::Pending
+        ) {
             return;
         }
         let client = client.clone();
         self.sync_job = Some(tokio::spawn(async move {
             let _ = Box::pin(client.redeem_guest()).await;
         }));
-    }
-
-    pub(super) async fn standalone_guest_stage(&self, client: &NativeClient) -> Option<Stage> {
-        self.standalone_host.as_ref()?;
-        let guest = client.guest_status().await.ok()??;
-        match guest["stage"].as_str()? {
-            "GuestPending" => Some(Stage::Contacting),
-            "GuestActive" => Some(Stage::Ready),
-            "GuestEnded" | "GuestExpired" => Some(Stage::GuestEnded),
-            _ => None,
-        }
     }
 
     async fn standalone_request(&mut self, request: &Request) -> ApiResult {
@@ -220,12 +373,19 @@ impl Controller {
             }
             Request::PairStart { alias } => {
                 let alias = parse_alias(alias.as_deref())?;
-                if self.pairing.is_none() {
+                let code = if let Some(pairing) = &self.pairing {
+                    pairing
+                        .information_snapshot()
+                        .and_then(|info| info.text())
+                        .map_err(|_| {
+                            error(Code::Internal, "could not refresh pairing information")
+                        })?
+                } else {
                     self.require_idle()?;
-                }
-                let code = Box::pin(self.pair_standalone(alias))
-                    .await
-                    .map_err(failed("could not start pairing"))?;
+                    Box::pin(self.pair_standalone(alias))
+                        .await
+                        .map_err(failed("could not start pairing"))?
+                };
                 Ok(Response::PairingStarted {
                     pairing_text: code.into(),
                 })
@@ -332,6 +492,7 @@ impl Controller {
             ))
             .await;
             self.install(result)
+                .await
                 .map_err(failed("could not initialize the node"))?;
         } else {
             let invitation = ClientInvitation::decode(credential.as_bytes())
@@ -374,6 +535,7 @@ impl Controller {
     }
 }
 
+#[cfg(any(windows, test))]
 fn parse_alias(alias: Option<&str>) -> Result<Option<DeviceAlias>, Response> {
     alias
         .map(DeviceAlias::new)
@@ -381,6 +543,7 @@ fn parse_alias(alias: Option<&str>) -> Result<Option<DeviceAlias>, Response> {
         .map_err(|_| error(Code::InvalidArgument, "invalid device alias"))
 }
 
+#[cfg(any(windows, test))]
 fn file_decision(result: Result<bool, ClientError>) -> ApiResult {
     if result.map_err(failed("could not update the file transfer"))? {
         Ok(Response::Ok)
@@ -392,6 +555,7 @@ fn file_decision(result: Result<bool, ClientError>) -> ApiResult {
     }
 }
 
+#[cfg(any(windows, test))]
 fn error(code: Code, message: &'static str) -> Response {
     Response::Error {
         code,
@@ -399,11 +563,12 @@ fn error(code: Code, message: &'static str) -> Response {
     }
 }
 
+#[cfg(any(windows, test))]
 fn failed(message: &'static str) -> impl FnOnce(ClientError) -> Response {
     move |_| error(Code::Internal, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
     use crate::node::WorkerOptions;
@@ -469,6 +634,164 @@ mod tests {
         .await
         .expect("LocalAPI dispatch and NSH worker must complete together");
         response
+    }
+
+    #[tokio::test]
+    async fn standalone_and_conn1_follow_the_same_guest_until_end_or_expiry() {
+        use miocube_types::{
+            desktop_stream::CtrlAltDelOutcome,
+            host_ipc::{ServiceNodeStage, UserControlResponse},
+        };
+        use miopunch_native_probe::{
+            desktop_stream::SasDispatcher,
+            resources::{ResourceConfig, ResourceTable},
+            service_policy::{ServiceRule, now},
+            windows_service::{AgentBridgeHub, config::ServiceConfig, user_bridge::UserBridgeHub},
+        };
+
+        struct NoopSas;
+        impl SasDispatcher for NoopSas {
+            fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
+                (CtrlAltDelOutcome::Unavailable, None)
+            }
+        }
+
+        for terminal in [GuestPhase::Ended, GuestPhase::Expired] {
+            let (base, mut standalone) = fixture(&format!("guest-{terminal:?}"));
+            let (companion_base, mut companion) = fixture(&format!("companion-{terminal:?}"));
+            let resources = ResourceConfig::with_defaults(ResourceTable {
+                revision: 2,
+                resources: Vec::new(),
+            });
+            let issuer = NativeClient::create_with_resources(
+                base.join("issuer"),
+                Ipv4Addr::LOCALHOST,
+                resources.clone(),
+            )
+            .await
+            .unwrap();
+            issuer
+                .export_recovery_card(Some("test passphrase"))
+                .await
+                .unwrap();
+            issuer.acknowledge_recovery_saved().await.unwrap();
+            issuer
+                .set_service_rule(
+                    issuer.status().await.node.node_id,
+                    Service::Files,
+                    None,
+                    ServiceRule {
+                        guests: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+
+            // Only the standalone controller advances the shared guest. The
+            // companion polls the real Session 0 snapshot over its duplex pipe.
+            let node_work = CancellationToken::new();
+            node_work.cancel();
+            let hub = UserBridgeHub::with_service_node_host(
+                ServiceConfig::new(Some("MioCubeGuestStageTest".into()), Some(base.clone()))
+                    .unwrap(),
+                AgentBridgeHub::new(Arc::new(NoopSas)),
+                LeaseRegistry::new(),
+                None,
+                Arc::new(Mutex::new(None)),
+                node_work,
+            );
+            let host = hub.service_node_host().unwrap();
+            let conn = CancellationToken::new();
+            let (control, server) = hub
+                .connect_control_duplex(5103, 1, conn.clone())
+                .await
+                .unwrap();
+            companion.attach_control(Arc::new(control));
+            let expires = now()
+                + if terminal == GuestPhase::Expired {
+                    15
+                } else {
+                    300
+                };
+            let invite = issuer.issue_guest(issuer.address(), expires).await.unwrap();
+            let guest = Arc::new(
+                NativeClient::join_guest_with_resources(
+                    base.join("node"),
+                    &invite,
+                    Ipv4Addr::LOCALHOST,
+                    resources,
+                )
+                .await
+                .unwrap(),
+            );
+            host.set_external_client(Some(guest.clone())).await;
+            standalone.attach_client(guest.clone());
+            let (_api, _calls) = standalone.bind_standalone_api();
+
+            for (phase, page) in [
+                (GuestPhase::Pending, Stage::Contacting),
+                (GuestPhase::Active, Stage::Ready),
+                (terminal, Stage::GuestEnded),
+                (terminal, Stage::GuestEnded),
+            ] {
+                assert_eq!(
+                    guest.local_guest_status().await.unwrap().unwrap().phase,
+                    phase
+                );
+                Box::pin(standalone.refresh()).await;
+                companion.refresh().await;
+                let response = companion.poll.wait().await;
+                assert!(matches!(
+                    &response,
+                    Ok((UserControlResponse::UiSnapshot { snapshot }, None))
+                        if snapshot.stage == ServiceNodeStage::Guest(phase)
+                ));
+                companion.finish_poll(response).await;
+                for view in [&standalone.state, &companion.state] {
+                    let view = view.lock().unwrap();
+                    assert!(view.guest_mode);
+                    assert_eq!(view.stage, page);
+                }
+
+                Box::pin(companion.advance()).await;
+                assert!(companion.sync_job.is_none());
+                Box::pin(standalone.advance()).await;
+                let redeem = standalone.sync_job.take();
+                assert_eq!(redeem.is_some(), phase == GuestPhase::Pending);
+                if let Some(redeem) = redeem {
+                    tokio::time::timeout(Duration::from_secs(12), redeem)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+                if phase == GuestPhase::Active {
+                    if terminal == GuestPhase::Ended {
+                        guest.end_guest().await.unwrap();
+                    } else {
+                        let deadline = std::time::UNIX_EPOCH + Duration::from_secs(expires);
+                        tokio::time::sleep(
+                            deadline
+                                .duration_since(std::time::SystemTime::now())
+                                .unwrap_or_default(),
+                        )
+                        .await;
+                    }
+                }
+            }
+
+            conn.cancel();
+            server.await.unwrap().unwrap();
+            drop(companion);
+            drop(standalone);
+            drop(guest);
+            host.shutdown().await;
+            issuer.close().await.unwrap();
+            std::fs::remove_dir_all(base).unwrap();
+            if companion_base.exists() {
+                std::fs::remove_dir_all(companion_base).unwrap();
+            }
+        }
     }
 
     #[tokio::test]

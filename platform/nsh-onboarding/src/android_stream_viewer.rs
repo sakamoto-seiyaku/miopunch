@@ -1,0 +1,1040 @@
+//! Android's bounded decoder mailbox and adapter to the v2 desktop viewer.
+use std::collections::VecDeque;
+
+const VIDEO_FRAME: i32 = 1;
+const EPOCH_RESET: i32 = 2;
+const AUDIO_FRAME: i32 = 3;
+const AUDIO_RESET: i32 = 4;
+#[cfg(any(target_os = "android", all(test, feature = "host-runtime")))]
+pub(crate) const CLOSED: i32 = 5;
+#[cfg(any(target_os = "android", all(test, feature = "host-runtime")))]
+pub(crate) const ERROR: i32 = 6;
+const VIDEO_LIMIT: usize = 8;
+const AUDIO_LIMIT: usize = 4;
+
+#[derive(Clone, Copy)]
+struct VideoFormat {
+    epoch: u64,
+    codec: u8,
+    width: u32,
+    height: u32,
+}
+
+impl VideoFormat {
+    fn meta(self) -> [i64; 8] {
+        [
+            self.epoch as i64,
+            0,
+            0,
+            0,
+            self.codec.into(),
+            self.width.into(),
+            self.height.into(),
+            0,
+        ]
+    }
+}
+
+struct Event {
+    code: i32,
+    meta: [i64; 8],
+    data: Vec<u8>,
+}
+
+impl Event {
+    fn reset(code: i32, meta: [i64; 8]) -> Self {
+        Self {
+            code,
+            meta,
+            data: Vec::new(),
+        }
+    }
+
+    fn video(
+        format: VideoFormat,
+        sequence: u64,
+        capture_us: u64,
+        keyframe: bool,
+        data: Vec<u8>,
+    ) -> Self {
+        let mut meta = format.meta();
+        meta[1] = sequence as i64;
+        meta[2] = capture_us as i64;
+        meta[3] = keyframe as i64;
+        Self {
+            code: VIDEO_FRAME,
+            meta,
+            data,
+        }
+    }
+
+    fn copy_to(self, dst: &mut [u8], meta: &mut [i64; 8]) -> Result<i32, usize> {
+        let length = self.data.len();
+        let target = dst.get_mut(..length).ok_or(length)?;
+        target.copy_from_slice(&self.data);
+        *meta = self.meta;
+        meta[7] = length as i64;
+        Ok(self.code)
+    }
+}
+
+#[derive(Default)]
+struct Mailbox {
+    events: VecDeque<Event>,
+    video_epoch: u64,
+    waiting_for_keyframe: bool,
+}
+
+impl Mailbox {
+    fn forget_video(&mut self) {
+        self.events.retain(|event| event.code != VIDEO_FRAME);
+        self.waiting_for_keyframe = true;
+    }
+
+    fn reset_video(&mut self, format: VideoFormat) {
+        self.video_epoch = format.epoch;
+        self.events.retain(|event| event.code != EPOCH_RESET);
+        self.forget_video();
+        self.events
+            .push_back(Event::reset(EPOCH_RESET, format.meta()));
+    }
+
+    /// Returns true if the incoming chain is broken and needs a new keyframe.
+    fn push_video(&mut self, event: Event) -> bool {
+        if event.meta[0] as u64 != self.video_epoch {
+            return false;
+        }
+        let keyframe = event.meta[3] & 1 != 0;
+        if keyframe {
+            // A newer random-access point makes the unconsumed old chain obsolete.
+            self.forget_video();
+            self.waiting_for_keyframe = false;
+        } else if self.waiting_for_keyframe
+            || self.events.iter().filter(|e| e.code == VIDEO_FRAME).count() >= VIDEO_LIMIT
+        {
+            // Dropping one delta would leave undecodable dependent deltas behind.
+            self.forget_video();
+            return true;
+        }
+        self.events.push_back(event);
+        false
+    }
+
+    fn push_audio(&mut self, event: Event) {
+        if event.code == AUDIO_RESET {
+            self.events
+                .retain(|e| !matches!(e.code, AUDIO_FRAME | AUDIO_RESET));
+        } else if self.events.iter().filter(|e| e.code == AUDIO_FRAME).count() >= AUDIO_LIMIT
+            && let Some(oldest) = self.events.iter().position(|e| e.code == AUDIO_FRAME)
+        {
+            self.events.remove(oldest);
+        }
+        self.events.push_back(event);
+    }
+}
+
+#[cfg(all(target_os = "android", feature = "host-runtime"))]
+pub(crate) use transport::*;
+
+#[cfg(all(feature = "host-runtime", any(target_os = "android", test)))]
+mod transport {
+    use super::*;
+    #[cfg(target_os = "android")]
+    use crate::android_bridge;
+    use miopunch_native_probe::desktop_stream::{KeyframeReason, MouseButton, ViewerEvent};
+    #[cfg(target_os = "android")]
+    use miopunch_native_probe::{
+        desktop_stream::{
+            AudioStreamReceiver, Codec, EncodeResolutionCap, StreamIssue, StreamSettings, Viewer,
+            ViewerAudioEvent, ViewerInput, ViewerMediaEvent, ViewerVideo, stream_issue_from_error,
+        },
+        native_client::{EndpointId, NativeClient},
+    };
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            Arc, Condvar, Mutex, Weak,
+            atomic::{AtomicI64, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+    #[cfg(target_os = "android")]
+    use std::{future::pending, io, sync::LazyLock};
+    use tokio::{sync::Notify, task::JoinHandle};
+
+    const TIMEOUT: i32 = 0;
+    const INPUT_LIMIT: usize = 64;
+    const TERMINATED_LIMIT: usize = 8;
+    #[cfg(target_os = "android")]
+    const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
+    const KEYFRAME_INTERVAL: Duration = Duration::from_millis(400);
+    #[cfg(target_os = "android")]
+    const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+    #[cfg(target_os = "android")]
+    pub(crate) const POLL_TIMEOUT: Duration = Duration::from_millis(12);
+
+    static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
+    #[cfg(target_os = "android")]
+    pub(crate) static SESSIONS: LazyLock<Arc<AndroidStreamSessionManager>> =
+        LazyLock::new(Default::default);
+
+    #[derive(Default)]
+    pub(crate) struct AndroidStreamSessionManager {
+        sessions: Mutex<Sessions>,
+    }
+
+    type RunningSession = (i64, Arc<AndroidStreamSession>, JoinHandle<()>);
+
+    #[derive(Default)]
+    struct Sessions {
+        active: Option<RunningSession>,
+        terminated: BTreeMap<i64, Arc<AndroidStreamSession>>,
+        // A task can still be releasing remote input after its handle stops being active.
+        closing: Vec<JoinHandle<()>>,
+    }
+
+    impl Sessions {
+        fn take_active(&mut self, handle: i64) -> Option<RunningSession> {
+            if self.active.as_ref().is_some_and(|(id, _, _)| *id == handle) {
+                self.active.take()
+            } else {
+                None
+            }
+        }
+
+        fn track_closing(&mut self, task: JoinHandle<()>) {
+            self.closing.retain(|task| !task.is_finished());
+            self.closing.push(task);
+        }
+    }
+
+    impl AndroidStreamSessionManager {
+        #[cfg(target_os = "android")]
+        pub(crate) fn start(self: &Arc<Self>, viewer: Viewer) -> Result<i64, String> {
+            let (width, height) = viewer.frame_size();
+            let format = VideoFormat {
+                epoch: viewer.initial_media_epoch(),
+                codec: viewer.codec() as u8,
+                width,
+                height,
+            };
+            self.start_session(format, |session| tokio::spawn(session.run(viewer)))
+        }
+
+        fn start_session(
+            self: &Arc<Self>,
+            format: VideoFormat,
+            spawn: impl FnOnce(Arc<AndroidStreamSession>) -> JoinHandle<()>,
+        ) -> Result<i64, String> {
+            let mut sessions = self.sessions.lock().unwrap();
+            if sessions.active.is_some() {
+                return Err("请先关闭当前的远程桌面窗口。".into());
+            }
+            let handle = NEXT_HANDLE
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .map_err(|_| "远程桌面会话编号已用尽。")?;
+            let session = Arc::new(AndroidStreamSession::new(
+                handle,
+                Arc::downgrade(self),
+                format,
+            ));
+            let task = spawn(session.clone());
+            sessions.active = Some((handle, session, task));
+            Ok(handle)
+        }
+
+        pub(crate) fn get(&self, handle: i64) -> Option<Arc<AndroidStreamSession>> {
+            self.sessions
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .filter(|(id, _, _)| *id == handle)
+                .map(|(_, session, _)| session.clone())
+        }
+
+        fn get_for_poll(&self, handle: i64) -> Option<Arc<AndroidStreamSession>> {
+            let sessions = self.sessions.lock().unwrap();
+            if let Some((id, session, _)) = &sessions.active
+                && *id == handle
+            {
+                return Some(session.clone());
+            }
+            sessions.terminated.get(&handle).cloned()
+        }
+
+        pub(crate) fn poll_event(
+            &self,
+            handle: i64,
+            dst: &mut [u8],
+            meta: &mut [i64; 8],
+            timeout: Duration,
+        ) -> i32 {
+            *meta = [0; 8];
+            self.get_for_poll(handle)
+                .map_or(CLOSED, |session| session.poll_event(dst, meta, timeout))
+        }
+
+        pub(crate) fn last_error(&self, handle: i64) -> Option<String> {
+            self.get_for_poll(handle)?
+                .state
+                .lock()
+                .unwrap()
+                .last_error
+                .clone()
+        }
+
+        fn terminate(&self, handle: i64, error: Option<String>) {
+            let mut sessions = self.sessions.lock().unwrap();
+            let Some((_, session, task)) = sessions.take_active(handle) else {
+                return;
+            };
+            sessions.terminated.insert(handle, session.clone());
+            if sessions.terminated.len() > TERMINATED_LIMIT {
+                // Handles never repeat and the only active session terminates in start order.
+                sessions.terminated.pop_first();
+            }
+            sessions.track_closing(task);
+            // Publish the terminal event and wake poll while the registry transition is
+            // still serialized. No path holding the session state takes the registry lock.
+            session.mark_finished(error);
+        }
+
+        pub(crate) fn close(&self, handle: i64) {
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some((_, session, task)) = sessions.take_active(handle) {
+                session.mark_finished(None);
+                sessions.track_closing(task);
+            } else {
+                sessions.terminated.remove(&handle);
+            }
+        }
+
+        pub(crate) async fn close_all(&self) {
+            let closing = {
+                let mut sessions = self.sessions.lock().unwrap();
+                if let Some((_, session, task)) = sessions.active.take() {
+                    session.mark_finished(None);
+                    sessions.track_closing(task);
+                }
+                // Retired handles already have a terminal event and cannot wait in poll.
+                sessions.terminated.clear();
+                std::mem::take(&mut sessions.closing)
+            };
+            for task in closing {
+                let _ = task.await;
+            }
+        }
+    }
+
+    enum Input {
+        Event(ViewerEvent),
+        ReliablePointer(u16, u16),
+        Click {
+            x: u16,
+            y: u16,
+            button: MouseButton,
+            down: bool,
+        },
+    }
+
+    #[derive(Default)]
+    struct State {
+        mailbox: Mailbox,
+        terminal: Option<i32>,
+        last_error: Option<String>,
+        inputs: VecDeque<Input>,
+        motion: Option<(u16, u16)>,
+        presented: Option<(u64, u64)>,
+        highest_presented: Option<u64>,
+        keyframe: Option<(u64, KeyframeReason)>,
+        last_keyframe: Option<(u64, Instant)>,
+    }
+
+    pub(crate) struct AndroidStreamSession {
+        handle: i64,
+        manager: Weak<AndroidStreamSessionManager>,
+        state: Mutex<State>,
+        decoder_ready: Condvar,
+        input_ready: Notify,
+        stopping: Notify,
+    }
+
+    impl AndroidStreamSession {
+        fn new(
+            handle: i64,
+            manager: Weak<AndroidStreamSessionManager>,
+            format: VideoFormat,
+        ) -> Self {
+            let mut state = State::default();
+            state.mailbox.reset_video(format);
+            Self {
+                handle,
+                manager,
+                state: Mutex::new(state),
+                decoder_ready: Condvar::new(),
+                input_ready: Notify::new(),
+                stopping: Notify::new(),
+            }
+        }
+
+        fn poll_event(&self, dst: &mut [u8], meta: &mut [i64; 8], timeout: Duration) -> i32 {
+            let state = self.state.lock().unwrap();
+            let (mut state, _) = self
+                .decoder_ready
+                .wait_timeout_while(state, timeout, |state| {
+                    state.terminal.is_none() && state.mailbox.events.is_empty()
+                })
+                .unwrap();
+            if let Some(code) = state.terminal {
+                // Sticky until close/eviction; a repeated poll never waits or reads another handle.
+                return code;
+            }
+            let Some(event) = state.mailbox.events.pop_front() else {
+                return TIMEOUT;
+            };
+            // The one decoder thread owns its queue order and the destination buffer.
+            drop(state);
+            let video_epoch = (event.code == VIDEO_FRAME).then_some(event.meta[0] as u64);
+            match event.copy_to(dst, meta) {
+                Ok(code) => code,
+                Err(length) => {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(code) = state.terminal {
+                        return code;
+                    }
+                    state.last_error = Some(format!(
+                        "串流缓冲区过小：需要 {length} 字节，可用 {} 字节。",
+                        dst.len()
+                    ));
+                    if let Some(epoch) = video_epoch
+                        && epoch == state.mailbox.video_epoch
+                    {
+                        state.mailbox.forget_video();
+                        drop(state);
+                        self.request_keyframe(epoch, KeyframeReason::DecoderError);
+                    }
+                    // Kotlin treats ERROR as terminal. Keep this session alive for recovery.
+                    TIMEOUT
+                }
+            }
+        }
+
+        fn finish(&self, error: Option<String>) {
+            if let Some(manager) = self.manager.upgrade() {
+                manager.terminate(self.handle, error);
+            }
+        }
+
+        fn mark_finished(&self, error: Option<String>) {
+            {
+                let mut state = self.state.lock().unwrap();
+                if state.terminal.is_none() {
+                    state.terminal = Some(if error.is_some() { ERROR } else { CLOSED });
+                    if let Some(error) = error {
+                        state.last_error = Some(error);
+                    }
+                    state.mailbox.events.clear();
+                    state.inputs.clear();
+                    state.motion = None;
+                    state.presented = None;
+                    state.keyframe = None;
+                }
+            }
+            self.decoder_ready.notify_all();
+            self.stopping.notify_one();
+            self.input_ready.notify_one();
+        }
+
+        pub(crate) fn report_presented(&self, epoch: u64, sequence: u64) {
+            let mut state = self.state.lock().unwrap();
+            if state.terminal.is_none()
+                && epoch == state.mailbox.video_epoch
+                && state.highest_presented.is_none_or(|old| sequence > old)
+            {
+                state.highest_presented = Some(sequence);
+                state.presented = Some((epoch, sequence));
+                self.input_ready.notify_one();
+            }
+        }
+
+        pub(crate) fn request_keyframe(&self, epoch: u64, reason: KeyframeReason) {
+            let mut state = self.state.lock().unwrap();
+            if state.terminal.is_some()
+                || epoch == 0
+                || state.mailbox.video_epoch != epoch
+                || state.keyframe.is_some()
+                || state.last_keyframe.is_some_and(|(old_epoch, at)| {
+                    old_epoch == epoch && at.elapsed() < KEYFRAME_INTERVAL
+                })
+            {
+                return;
+            }
+            state.keyframe = Some((epoch, reason));
+            self.input_ready.notify_one();
+        }
+
+        fn send_reliable(&self, input: Input) {
+            let mut state = self.state.lock().unwrap();
+            if state.terminal.is_some() {
+                return;
+            }
+            if state.inputs.len() == INPUT_LIMIT {
+                drop(state);
+                // Never silently drop a key/button up event and strand pressed input.
+                self.finish(Some("远程桌面输入积压，已释放控制。".into()));
+                return;
+            }
+            if matches!(
+                input,
+                Input::ReliablePointer(..)
+                    | Input::Click { .. }
+                    | Input::Event(ViewerEvent::ReleaseInput)
+            ) {
+                state.motion = None;
+            }
+            state.inputs.push_back(input);
+            self.input_ready.notify_one();
+        }
+
+        pub(crate) fn send_pointer(&self, x: u16, y: u16, reliable: bool) {
+            if reliable {
+                self.send_reliable(Input::ReliablePointer(x, y));
+            } else {
+                let mut state = self.state.lock().unwrap();
+                if state.terminal.is_none() {
+                    state.motion = Some((x, y));
+                    self.input_ready.notify_one();
+                }
+            }
+        }
+
+        pub(crate) fn send_mouse_button(&self, button: MouseButton, down: bool, x: u16, y: u16) {
+            self.send_reliable(Input::Click { x, y, button, down });
+        }
+
+        pub(crate) fn send_wheel(&self, _delta_x: i32, delta_y: i16) {
+            // v2 carries vertical wheel units only; Kotlin sends 120 per notch.
+            if delta_y != 0 {
+                self.send_reliable(Input::Event(ViewerEvent::Wheel { delta: delta_y }));
+            }
+        }
+
+        pub(crate) fn send_key(&self, usage: u16, down: bool) {
+            self.send_reliable(Input::Event(ViewerEvent::Key { usage, down }));
+        }
+
+        pub(crate) fn release_input(&self) {
+            self.send_reliable(Input::Event(ViewerEvent::ReleaseInput));
+        }
+
+        #[cfg(target_os = "android")]
+        async fn run(self: Arc<Self>, viewer: Viewer) {
+            let (mut video, mut input, mut audio) = viewer.into_parts_with_audio();
+            enum End {
+                Control(io::Result<()>),
+                Media(io::Result<()>),
+            }
+            let can_release = {
+                let mut control = std::pin::pin!(self.drive_input(&mut input));
+                let end = tokio::select! {
+                    biased;
+                    _ = self.stopping.notified() => End::Media(Ok(())),
+                    result = control.as_mut() => End::Control(result),
+                    result = self.read_video(&mut video) => End::Media(result),
+                    _ = self.read_audio(&mut audio) => unreachable!(),
+                };
+                match end {
+                    End::Control(result) => {
+                        let can_release = result.is_ok();
+                        self.finish(stream_error(result));
+                        can_release
+                    }
+                    End::Media(result) => {
+                        self.finish(stream_error(result));
+                        // Let a reliable message already being written complete before
+                        // sending ReleaseInput on the same framed control stream.
+                        control.await.is_ok()
+                    }
+                }
+            };
+            // Keep the receiver's transport guard alive through the release. A
+            // failed control write instead closes the stream, releasing on the host.
+            if can_release {
+                let _ =
+                    tokio::time::timeout(CONTROL_TIMEOUT, input.send(ViewerEvent::ReleaseInput))
+                        .await;
+            }
+        }
+
+        #[cfg(target_os = "android")]
+        async fn read_video(&self, video: &mut ViewerVideo) -> io::Result<()> {
+            loop {
+                match video.next_event().await? {
+                    ViewerMediaEvent::Frame { media_epoch, frame } => {
+                        let (width, height) = video.frame_size();
+                        let format = VideoFormat {
+                            epoch: media_epoch,
+                            codec: video.codec() as u8,
+                            width,
+                            height,
+                        };
+                        let event = Event::video(
+                            format,
+                            frame.sequence,
+                            frame.capture_us,
+                            frame.random_access,
+                            frame.data,
+                        );
+                        let recover = {
+                            let mut state = self.state.lock().unwrap();
+                            if state.terminal.is_some() {
+                                return Ok(());
+                            }
+                            state.mailbox.push_video(event)
+                        };
+                        if recover {
+                            self.request_keyframe(media_epoch, KeyframeReason::SequenceGap);
+                        } else {
+                            self.decoder_ready.notify_one();
+                        }
+                    }
+                    ViewerMediaEvent::EpochReset {
+                        media_epoch,
+                        codec,
+                        width,
+                        height,
+                        ..
+                    } => {
+                        let mut state = self.state.lock().unwrap();
+                        if state.terminal.is_some() {
+                            return Ok(());
+                        }
+                        state.mailbox.reset_video(VideoFormat {
+                            epoch: media_epoch,
+                            codec: codec as u8,
+                            width,
+                            height,
+                        });
+                        state.presented = None;
+                        state.highest_presented = None;
+                        state.keyframe = None;
+                        self.decoder_ready.notify_one();
+                    }
+                    ViewerMediaEvent::SequenceGap { media_epoch, .. } => {
+                        self.state.lock().unwrap().mailbox.forget_video();
+                        self.request_keyframe(media_epoch, KeyframeReason::SequenceGap);
+                    }
+                    _ => {}
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+
+        #[cfg(target_os = "android")]
+        async fn read_audio(&self, audio: &mut AudioStreamReceiver) {
+            while let Ok(event) = audio.next_event().await {
+                let event = match event {
+                    ViewerAudioEvent::Frame { audio_epoch, frame } => Event {
+                        code: AUDIO_FRAME,
+                        meta: [
+                            audio_epoch as i64,
+                            frame.seq.into(),
+                            frame.timestamp_us as i64,
+                            frame.flags.into(),
+                            0,
+                            0,
+                            0,
+                            0,
+                        ],
+                        data: frame.payload,
+                    },
+                    ViewerAudioEvent::EpochReset { audio_epoch, .. } => {
+                        Event::reset(AUDIO_RESET, [audio_epoch as i64, 0, 0, 0, 0, 0, 0, 0])
+                    }
+                    ViewerAudioEvent::StateChanged { .. } => continue,
+                };
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if state.terminal.is_none() {
+                        state.mailbox.push_audio(event);
+                    }
+                }
+                self.decoder_ready.notify_one();
+                tokio::task::yield_now().await;
+            }
+            // Video/control own the session terminal state; audio can end independently.
+            pending::<()>().await;
+        }
+
+        #[cfg(target_os = "android")]
+        async fn drive_input(&self, input: &mut ViewerInput) -> io::Result<()> {
+            let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                let next = {
+                    let mut state = self.state.lock().unwrap();
+                    if state.terminal.is_some() {
+                        return Ok(());
+                    }
+                    if let Some((media_epoch, sequence)) = state.presented.take() {
+                        Some(Input::Event(ViewerEvent::Presented {
+                            media_epoch,
+                            sequence,
+                        }))
+                    } else if let Some((media_epoch, reason)) = state.keyframe.take() {
+                        state.last_keyframe = Some((media_epoch, Instant::now()));
+                        Some(Input::Event(ViewerEvent::RequestKeyframe {
+                            media_epoch,
+                            reason,
+                        }))
+                    } else {
+                        state.inputs.pop_front().or_else(|| {
+                            state
+                                .motion
+                                .take()
+                                .map(|(x, y)| Input::Event(ViewerEvent::Pointer { x, y }))
+                        })
+                    }
+                };
+                let cmd = if let Some(cmd) = next {
+                    cmd
+                } else {
+                    tokio::select! {
+                        _ = self.input_ready.notified() => continue,
+                        _ = keepalive.tick() => Input::Event(ViewerEvent::KeepAlive),
+                    }
+                };
+                tokio::time::timeout(CONTROL_TIMEOUT, async {
+                    match cmd {
+                        Input::Event(event) => input.send(event).await,
+                        Input::ReliablePointer(x, y) => input.send_pointer_fallback(x, y).await,
+                        Input::Click { x, y, button, down } => {
+                            input.send_pointer_fallback(x, y).await?;
+                            input.send(ViewerEvent::Button { button, down }).await
+                        }
+                    }
+                })
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "desktop input timed out")
+                })??;
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn stream_error(result: io::Result<()>) -> Option<String> {
+        result.err().and_then(|error| match error.kind() {
+            io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof => None,
+            _ => Some(error.to_string()),
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    async fn connect(client: &NativeClient, peer: EndpointId) -> Result<Viewer, String> {
+        let mut settings = StreamSettings::with_codec(Codec::H264);
+        settings.resolution_cap = EncodeResolutionCap::P1080;
+        settings.audio_enabled = false; // The Kotlin decoder is video-only.
+        match client
+            .open_desktop_stream_with_settings(peer, settings)
+            .await
+        {
+            Err(error) if stream_issue_from_error(&error) == StreamIssue::Hardware => {
+                settings.codec = Codec::Hevc;
+                client
+                    .open_desktop_stream_with_settings(peer, settings)
+                    .await
+            }
+            result => result,
+        }
+        .map_err(|error| error.to_string())
+    }
+
+    /// Runs on the host runtime, not the NSH UI executor.
+    #[cfg(target_os = "android")]
+    pub(crate) async fn open_remote_desktop_stream(
+        peer: EndpointId,
+        label: String,
+    ) -> Result<(), String> {
+        let client = android_bridge::running_client().ok_or("MioCube 节点未运行。")?;
+        let viewer = connect(&client, peer).await?;
+        let codec = viewer.codec();
+        let (width, height) = viewer.frame_size();
+        let handle = android_bridge::with_running_client(&client, || SESSIONS.start(viewer))?;
+        let opened = tokio::task::spawn_blocking(move || {
+            android_bridge::open_stream_viewer(
+                handle,
+                &label,
+                codec as i32,
+                width as i32,
+                height as i32,
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|result| result);
+        if opened.is_err() {
+            SESSIONS.close(handle);
+        }
+        opened
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const FORMAT: VideoFormat = VideoFormat {
+            epoch: 5,
+            codec: 1,
+            width: 1920,
+            height: 1080,
+        };
+
+        fn runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+        }
+
+        fn start(manager: &Arc<AndroidStreamSessionManager>, epoch: u64) -> Result<i64, String> {
+            manager.start_session(VideoFormat { epoch, ..FORMAT }, |session| {
+                tokio::spawn(async move { session.stopping.notified().await })
+            })
+        }
+
+        fn poll(manager: &AndroidStreamSessionManager, handle: i64) -> (i32, [i64; 8]) {
+            let mut meta = [-1; 8];
+            let code = manager.poll_event(handle, &mut [0; 1], &mut meta, Duration::ZERO);
+            (code, meta)
+        }
+
+        #[test]
+        fn an_active_session_rejects_a_second_start() {
+            runtime().block_on(async {
+                let manager = Arc::new(AndroidStreamSessionManager::default());
+                let handle = start(&manager, 5).unwrap();
+                assert!(start(&manager, 6).is_err());
+                assert_eq!(poll(&manager, handle), (EPOCH_RESET, FORMAT.meta()));
+                manager.close_all().await;
+            });
+        }
+
+        #[test]
+        fn terminal_event_frees_the_slot_and_remains_readable_on_its_own_handle() {
+            runtime().block_on(async {
+                let manager = Arc::new(AndroidStreamSessionManager::default());
+                for (error, code) in [(None, CLOSED), (Some("transport failed"), ERROR)] {
+                    let old = start(&manager, 5).unwrap();
+                    let session = manager.get(old).unwrap();
+                    // Even a full unread media chain must not delay the terminal event.
+                    {
+                        let mut state = session.state.lock().unwrap();
+                        for seq in 0..VIDEO_LIMIT as u64 {
+                            assert!(!state.mailbox.push_video(Event::video(
+                                FORMAT,
+                                seq,
+                                0,
+                                seq == 0,
+                                vec![1],
+                            )));
+                        }
+                    }
+                    session.finish(error.map(str::to_owned));
+                    assert!(manager.get(old).is_none());
+                    assert!(session.state.lock().unwrap().mailbox.events.is_empty());
+                    let new = start(&manager, 6).unwrap();
+                    assert!(new > old);
+                    assert_eq!(poll(&manager, old), (code, [0; 8]));
+                    assert_eq!(poll(&manager, old), (code, [0; 8]));
+                    assert_eq!(manager.last_error(old).as_deref(), error);
+                    assert_eq!(poll(&manager, new).0, EPOCH_RESET);
+                    manager.close(new);
+                    manager.close(old);
+                }
+                manager.close_all().await;
+            });
+        }
+
+        #[test]
+        fn old_handle_close_and_input_cannot_touch_the_replacement() {
+            runtime().block_on(async {
+                let manager = Arc::new(AndroidStreamSessionManager::default());
+                let old = start(&manager, 5).unwrap();
+                let stale = manager.get(old).unwrap();
+                stale.finish(Some("transport failed".into()));
+                let new = start(&manager, 6).unwrap();
+
+                // JNI routes input, feedback and recovery via the active-only lookup.
+                assert!(manager.get(old).is_none());
+                // An input producer that cloned the old Arc before retirement is also harmless.
+                stale.send_key(0x04, true);
+                stale.send_pointer(20, 42, false);
+                stale.send_pointer(20, 42, true);
+                stale.send_mouse_button(MouseButton::Left, true, 20, 42);
+                stale.send_wheel(0, 120);
+                stale.release_input();
+                stale.request_keyframe(5, KeyframeReason::Explicit);
+                stale.report_presented(5, 1);
+                {
+                    let state = stale.state.lock().unwrap();
+                    assert!(state.inputs.is_empty() && state.motion.is_none());
+                    assert!(state.keyframe.is_none() && state.presented.is_none());
+                }
+                manager.close(old);
+                manager.close(old);
+                stale.finish(None);
+                assert_eq!(poll(&manager, old), (CLOSED, [0; 8]));
+                assert_eq!(
+                    poll(&manager, new),
+                    (EPOCH_RESET, VideoFormat { epoch: 6, ..FORMAT }.meta())
+                );
+                let current = manager.get(new).unwrap();
+                assert!(current.state.lock().unwrap().inputs.is_empty());
+                current.send_key(0x04, true);
+                assert_eq!(current.state.lock().unwrap().inputs.len(), 1);
+                current.send_pointer(20, 42, true);
+                current.send_mouse_button(MouseButton::Left, true, 21, 43);
+                current.send_wheel(120, 0); // Horizontal-only input is not sent by v2.
+                current.send_wheel(0, 120);
+                current.send_pointer(22, 44, false);
+                current.release_input();
+                {
+                    let mut state = current.state.lock().unwrap();
+                    assert!(state.motion.is_none());
+                    assert!(matches!(
+                        state.inputs.make_contiguous(),
+                        [
+                            Input::Event(ViewerEvent::Key {
+                                usage: 0x04,
+                                down: true,
+                            }),
+                            Input::ReliablePointer(20, 42),
+                            Input::Click {
+                                x: 21,
+                                y: 43,
+                                button: MouseButton::Left,
+                                down: true,
+                            },
+                            Input::Event(ViewerEvent::Wheel { delta: 120 }),
+                            Input::Event(ViewerEvent::ReleaseInput),
+                        ]
+                    ));
+                }
+                manager.close_all().await;
+            });
+        }
+
+        #[test]
+        fn reliable_input_overflow_publishes_terminal_error_and_frees_the_slot() {
+            runtime().block_on(async {
+                let manager = Arc::new(AndroidStreamSessionManager::default());
+                let old = start(&manager, 5).unwrap();
+                let session = manager.get(old).unwrap();
+                for _ in 0..INPUT_LIMIT {
+                    session.send_key(0x04, true);
+                }
+                session.send_key(0x04, false);
+                assert!(session.state.lock().unwrap().inputs.is_empty());
+                assert!(start(&manager, 6).is_ok());
+                assert_eq!(poll(&manager, old), (ERROR, [0; 8]));
+                manager.close_all().await;
+            });
+        }
+
+        #[test]
+        fn terminated_handles_are_fifo_bounded_and_close_all_clears_every_slot() {
+            runtime().block_on(async {
+                let manager = Arc::new(AndroidStreamSessionManager::default());
+                let retired: Vec<_> = (0..=TERMINATED_LIMIT)
+                    .map(|_| {
+                        let handle = start(&manager, 5).unwrap();
+                        manager.get(handle).unwrap().finish(Some("retired".into()));
+                        handle
+                    })
+                    .collect();
+                assert_eq!(
+                    manager.sessions.lock().unwrap().terminated.len(),
+                    TERMINATED_LIMIT
+                );
+                assert_eq!(poll(&manager, retired[0]), (CLOSED, [0; 8]));
+                for &handle in &retired[1..] {
+                    assert_eq!(poll(&manager, handle), (ERROR, [0; 8]));
+                }
+                let active = start(&manager, 6).unwrap();
+                let polling = manager.get(active).unwrap();
+                manager.close_all().await;
+                let sessions = manager.sessions.lock().unwrap();
+                assert!(sessions.active.is_none() && sessions.terminated.is_empty());
+                assert!(sessions.closing.is_empty());
+                drop(sessions);
+                assert_eq!(poll(&manager, active), (CLOSED, [0; 8]));
+                assert_eq!(
+                    polling.poll_event(&mut [], &mut [0; 8], Duration::ZERO),
+                    CLOSED
+                );
+                for handle in retired {
+                    assert_eq!(poll(&manager, handle), (CLOSED, [0; 8]));
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FORMAT: VideoFormat = VideoFormat {
+        epoch: 5,
+        codec: 2,
+        width: 1920,
+        height: 1080,
+    };
+
+    #[test]
+    fn video_uses_kotlin_metadata_order_and_bounds_the_copy() {
+        let event = || Event::video(FORMAT, 81, 900, true, vec![1, 2, 3]);
+        let mut meta = [0; 8];
+        let mut dst = [0; 4];
+        assert_eq!(event().copy_to(&mut dst, &mut meta), Ok(VIDEO_FRAME));
+        assert_eq!(meta, [5, 81, 900, 1, 2, 1920, 1080, 3]);
+        assert_eq!(dst, [1, 2, 3, 0]);
+        assert_eq!(event().copy_to(&mut dst[..2], &mut meta), Err(3));
+        assert_eq!(dst, [1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn backpressure_discards_a_broken_chain_and_resumes_at_newest_keyframe() {
+        let mut queue = Mailbox::default();
+        queue.reset_video(FORMAT);
+        let frame = |seq, key| Event::video(FORMAT, seq, 0, key, vec![1]);
+        assert!(queue.push_video(frame(1, false)));
+        assert!(!queue.push_video(frame(2, true)));
+        for seq in 3..=9 {
+            assert!(!queue.push_video(frame(seq, false)));
+        }
+        assert!(queue.push_video(frame(10, false)));
+        assert!(queue.push_video(frame(11, false)));
+        assert!(!queue.push_video(frame(12, true)));
+        assert!(!queue.push_video(frame(13, false)));
+        assert!(!queue.push_video(frame(14, true)));
+        assert_eq!(queue.events.len(), 2);
+        assert_eq!(queue.events[0].code, EPOCH_RESET);
+        assert_eq!(queue.events[1].meta[1], 14);
+    }
+
+    #[test]
+    fn video_reset_discards_old_epochs_without_consuming_audio_reset() {
+        let mut queue = Mailbox::default();
+        queue.reset_video(FORMAT);
+        queue.push_video(Event::video(FORMAT, 1, 0, true, vec![1]));
+        queue.push_audio(Event::reset(AUDIO_RESET, [0; 8]));
+        queue.reset_video(VideoFormat { epoch: 6, ..FORMAT });
+        assert!(!queue.push_video(Event::video(FORMAT, 2, 0, true, vec![1])));
+        assert_eq!(queue.events.len(), 2);
+        assert_eq!(queue.events[0].code, AUDIO_RESET);
+        assert_eq!(queue.events[1].meta, [6, 0, 0, 0, 2, 1920, 1080, 0]);
+    }
+}

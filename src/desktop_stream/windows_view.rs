@@ -34,35 +34,33 @@ use windows_sys::Win32::{
         Controls::WM_MOUSELEAVE,
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-            VK_CONTROL, VK_F11, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_3,
-            VK_PAUSE, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
+            GetAsyncKeyState, GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL,
+            VK_F11, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_3, VK_PAUSE,
+            VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
         },
         WindowsAndMessaging::{
             CREATESTRUCTW, CW_USEDEFAULT, CallNextHookEx, CreateWindowExW, DefWindowProcW,
-            DestroyWindow,
-            DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW,
-            GetWindowLongPtrW, GetWindowPlacement, HHOOK, HTCLIENT, HWND_TOP, IDC_ARROW, IsIconic,
-            IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED,
-            LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-            SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW,
-            SetWindowPlacement, SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow,
-            ULW_ALPHA, UnhookWindowsHookEx, UnregisterClassW, UpdateLayeredWindow,
-            WH_KEYBOARD_LL, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE,
-            WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-            WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT,
-            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE,
-            WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_LAYERED,
-            WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, WindowFromPoint,
+            DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos,
+            GetMessageW, GetWindowLongPtrW, GetWindowPlacement, HHOOK, HTCLIENT, HWND_TOP,
+            IDC_ARROW, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED,
+            LLKHF_INJECTED, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
+            RegisterClassW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer,
+            SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, SetWindowsHookExW,
+            ShowWindow, ULW_ALPHA, UnhookWindowsHookEx, UnregisterClassW, UpdateLayeredWindow,
+            WH_KEYBOARD_LL, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE,
+            WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE,
+            WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+            WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+            WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+            WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE, WindowFromPoint,
         },
     },
 };
 
-use crate::native_desktop_input::StreamInputSuspension;
+use crate::{native_desktop_input::StreamInputSuspension, windows_desktop_input::keymap::ScanCode};
 
 use super::{
     Codec, DisplayTopology, MouseButton, PlaybackStatus, ViewerEvent,
@@ -770,8 +768,7 @@ impl WindowState {
             return false;
         };
         let mut point = POINT::default();
-        if unsafe { GetCursorPos(&mut point) } == 0 || unsafe { WindowFromPoint(point) } != window
-        {
+        if unsafe { GetCursorPos(&mut point) } == 0 || unsafe { WindowFromPoint(point) } != window {
             return false;
         }
         let converted = unsafe { ScreenToClient(window, &mut point) } != 0;
@@ -870,7 +867,9 @@ impl WindowState {
         let replaced = if applied.clear_shape && applied.shape.is_none() {
             self.cursor_handle.borrow_mut().take()
         } else if handle.is_some() {
-            self.cursor_handle.borrow_mut().replace(handle.take().unwrap())
+            self.cursor_handle
+                .borrow_mut()
+                .replace(handle.take().unwrap())
         } else {
             None
         };
@@ -1009,8 +1008,8 @@ impl WindowState {
 
     /// Forward one intercepted system key (Win, Tab/Esc with Alt) to the host.
     fn forward_intercepted_key(&self, scan: u32, extended: bool, down: bool) {
-        let scan = (scan & 0x7f) as u16 | if extended { 0x100 } else { 0 };
-        let Some(usage) = scan_usage(scan) else {
+        let scan = ScanCode::from_set1((scan & 0x7f) as u16, extended);
+        let Some(usage) = keyboard_page_usage(scan) else {
             return;
         };
         // The hook can re-enter while the input state is borrowed; skip then.
@@ -1252,7 +1251,12 @@ impl WindowState {
         let (telemetry, key, topology, active_display) = if display == OverlayDisplay::ExpandedBar {
             self.overlay_state(prefs)
         } else {
-            (String::new(), String::new(), DisplayTopology::default(), None)
+            (
+                String::new(),
+                String::new(),
+                DisplayTopology::default(),
+                None,
+            )
         };
         if !force_redraw
             && self.overlay_visible.get()
@@ -1570,12 +1574,7 @@ unsafe extern "system" fn window_proc(
     })
 }
 
-unsafe fn window_proc_inner(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if message == WM_NCCREATE {
         let create = unsafe { &*(lparam as *const CREATESTRUCTW) };
         unsafe {
@@ -1659,10 +1658,11 @@ unsafe fn window_proc_inner(
         WM_STREAM_IMMERSIVE_ESCAPE => {
             // Same path as the plain-window `Ctrl+Alt+~`: release everything,
             // leave Immersive and toggle the bar. Key-up stays local too.
-            let action = state
-                .input
-                .borrow_mut()
-                .local_key(LocalKey::Grave, true, false, true, false);
+            let action =
+                state
+                    .input
+                    .borrow_mut()
+                    .local_key(LocalKey::Grave, true, false, true, false);
             if let Some(action) = action {
                 state.local_action(window, action);
             }
@@ -1852,9 +1852,8 @@ unsafe fn window_proc_inner(
 /// `WH_KEYBOARD_LL` callback. Runs on the viewer thread (it is the installing
 /// thread) and never lets a panic unwind into Windows.
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let consumed =
-        std::panic::catch_unwind(|| unsafe { ll_keyboard_event(code, wparam, lparam) })
-            .unwrap_or(false);
+    let consumed = std::panic::catch_unwind(|| unsafe { ll_keyboard_event(code, wparam, lparam) })
+        .unwrap_or(false);
     if consumed {
         1
     } else {
@@ -2536,147 +2535,21 @@ fn client_point(lparam: LPARAM) -> POINT {
 }
 
 fn key_usage(virtual_key: WPARAM, data: LPARAM) -> Option<u16> {
-    if virtual_key == VK_PAUSE as usize {
-        return Some(0x48);
-    }
-    if virtual_key == VK_SNAPSHOT as usize {
-        return Some(0x46);
-    }
-    let scan = ((data >> 16) & 0x7f) as u16 | if data & (1 << 24) != 0 { 0x100 } else { 0 };
-    scan_usage(scan)
+    let scan = if virtual_key == VK_PAUSE as usize {
+        ScanCode::PAUSE
+    } else if virtual_key == VK_SNAPSHOT as usize {
+        ScanCode::PRINT_SCREEN
+    } else {
+        ScanCode::from_set1(((data >> 16) & 0x7f) as u16, data & (1 << 24) != 0)
+    };
+    keyboard_page_usage(scan)
 }
 
-fn scan_usage(scan: u16) -> Option<u16> {
-    SCAN_USAGES
-        .iter()
-        .find_map(|&(code, usage)| (code == scan).then_some(usage))
+// Stream control carries only a keyboard/keypad usage, without a page field.
+fn keyboard_page_usage(scan: ScanCode) -> Option<u16> {
+    let key = scan.physical_key()?;
+    (key.page == 7).then_some(key.usage)
 }
-
-// USB HID keyboard page 7; same PC Set 1 mapping as windows_desktop_input.
-const SCAN_USAGES: &[(u16, u16)] = &[
-    (0x01, 0x29),
-    (0x02, 0x1e),
-    (0x03, 0x1f),
-    (0x04, 0x20),
-    (0x05, 0x21),
-    (0x06, 0x22),
-    (0x07, 0x23),
-    (0x08, 0x24),
-    (0x09, 0x25),
-    (0x0a, 0x26),
-    (0x0b, 0x27),
-    (0x0c, 0x2d),
-    (0x0d, 0x2e),
-    (0x0e, 0x2a),
-    (0x0f, 0x2b),
-    (0x10, 0x14),
-    (0x11, 0x1a),
-    (0x12, 0x08),
-    (0x13, 0x15),
-    (0x14, 0x17),
-    (0x15, 0x1c),
-    (0x16, 0x18),
-    (0x17, 0x0c),
-    (0x18, 0x12),
-    (0x19, 0x13),
-    (0x1a, 0x2f),
-    (0x1b, 0x30),
-    (0x1c, 0x28),
-    (0x1d, 0xe0),
-    (0x1e, 0x04),
-    (0x1f, 0x16),
-    (0x20, 0x07),
-    (0x21, 0x09),
-    (0x22, 0x0a),
-    (0x23, 0x0b),
-    (0x24, 0x0d),
-    (0x25, 0x0e),
-    (0x26, 0x0f),
-    (0x27, 0x33),
-    (0x28, 0x34),
-    (0x29, 0x35),
-    (0x2a, 0xe1),
-    (0x2b, 0x31),
-    (0x2c, 0x1d),
-    (0x2d, 0x1b),
-    (0x2e, 0x06),
-    (0x2f, 0x19),
-    (0x30, 0x05),
-    (0x31, 0x11),
-    (0x32, 0x10),
-    (0x33, 0x36),
-    (0x34, 0x37),
-    (0x35, 0x38),
-    (0x36, 0xe5),
-    (0x37, 0x55),
-    (0x38, 0xe2),
-    (0x39, 0x2c),
-    (0x3a, 0x39),
-    (0x3b, 0x3a),
-    (0x3c, 0x3b),
-    (0x3d, 0x3c),
-    (0x3e, 0x3d),
-    (0x3f, 0x3e),
-    (0x40, 0x3f),
-    (0x41, 0x40),
-    (0x42, 0x41),
-    (0x43, 0x42),
-    (0x44, 0x43),
-    (0x45, 0x53),
-    (0x46, 0x47),
-    (0x47, 0x5f),
-    (0x48, 0x60),
-    (0x49, 0x61),
-    (0x4a, 0x56),
-    (0x4b, 0x5c),
-    (0x4c, 0x5d),
-    (0x4d, 0x5e),
-    (0x4e, 0x57),
-    (0x4f, 0x59),
-    (0x50, 0x5a),
-    (0x51, 0x5b),
-    (0x52, 0x62),
-    (0x53, 0x63),
-    (0x56, 0x64),
-    (0x57, 0x44),
-    (0x58, 0x45),
-    (0x64, 0x68),
-    (0x65, 0x69),
-    (0x66, 0x6a),
-    (0x67, 0x6b),
-    (0x68, 0x6c),
-    (0x69, 0x6d),
-    (0x6a, 0x6e),
-    (0x6b, 0x6f),
-    (0x6c, 0x70),
-    (0x6d, 0x71),
-    (0x6e, 0x72),
-    (0x76, 0x73),
-    (0x70, 0x88),
-    (0x73, 0x87),
-    (0x79, 0x8a),
-    (0x7b, 0x8b),
-    (0x7d, 0x89),
-    (0x7e, 0x85),
-    (0x11c, 0x58),
-    (0x11d, 0xe4),
-    (0x135, 0x54),
-    (0x137, 0x46),
-    (0x138, 0xe6),
-    (0x147, 0x4a),
-    (0x148, 0x52),
-    (0x149, 0x4b),
-    (0x14b, 0x50),
-    (0x14d, 0x4f),
-    (0x14f, 0x4d),
-    (0x150, 0x51),
-    (0x151, 0x4e),
-    (0x152, 0x49),
-    (0x153, 0x4c),
-    (0x15b, 0xe3),
-    (0x15c, 0xe7),
-    (0x15d, 0x65),
-];
 
 #[cfg(test)]
 mod tests {
@@ -2709,7 +2582,18 @@ mod tests {
         assert_eq!(key_usage(0, 0x1e << 16), Some(0x04));
         assert_eq!(key_usage(0, (0x1c << 16) | (1 << 24)), Some(0x58));
         assert_eq!(key_usage(VK_PAUSE as usize, 0), Some(0x48));
+        assert_eq!(key_usage(VK_SNAPSHOT as usize, 0), Some(0x46));
         assert_eq!(key_usage(0, 0), None);
+    }
+
+    #[test]
+    fn window_accepts_both_numlock_forms_and_rejects_consumer_usages() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_NUMLOCK;
+
+        assert_eq!(key_usage(VK_NUMLOCK as usize, 0x45 << 16), Some(0x53));
+        assert_eq!(key_usage(VK_NUMLOCK as usize, 0x145 << 16), Some(0x53));
+        // Consumer Mute (0x0c:e2) must not become keyboard Left Alt (7:e2).
+        assert_eq!(key_usage(0, 0x120 << 16), None);
     }
 
     #[test]

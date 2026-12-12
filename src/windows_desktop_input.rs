@@ -1,5 +1,8 @@
 //! Capture belongs to the installed interactive host. The Win32 callbacks only
 //! update routing and enqueue events. The node owns authorization and the wire.
+pub(crate) mod keymap;
+
+use keymap::{ScanCode, key_send_encoding};
 use std::{
     cell::OnceCell,
     collections::BTreeSet,
@@ -16,9 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use miocube_windows_media::desktop_switch::{
-    DesktopKind, DesktopSwitchPolicy, InputDesktopBinder,
-};
+use miocube_windows_media::desktop_switch::{DesktopKind, DesktopSwitchPolicy, InputDesktopBinder};
 
 use windows_sys::Win32::{
     Foundation::{
@@ -52,8 +53,7 @@ use windows_sys::Win32::{
             GetRawInputData,
             KeyboardAndMouse::{
                 GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
-                MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+                MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
                 MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
                 MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
                 MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
@@ -72,11 +72,11 @@ use windows_sys::Win32::{
             UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
             WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
             WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-            WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-            WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN,
-            WM_XBUTTONUP, WNDCLASSW, WSF_VISIBLE, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
-            WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
-            WTS_SESSION_UNLOCK, XBUTTON1,
+            WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+            WM_SYSKEYUP, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+            WSF_VISIBLE, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT,
+            WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
+            XBUTTON1,
         },
     },
 };
@@ -365,9 +365,8 @@ impl InjectWorker {
                             let _ = reply.send(result);
                         }
                         InjectOp::Release { event } => {
-                            let mut pending = pending_release
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
+                            let mut pending =
+                                pending_release.lock().unwrap_or_else(|e| e.into_inner());
                             let _ = pending.release_or_queue(event, |input| {
                                 binder.sync()?;
                                 inject_event(marker, input)
@@ -477,7 +476,11 @@ impl WindowsInput {
         let pending_release = Arc::new(Mutex::new(PendingReleaseQueue::default()));
         let shutdown_event = ShutdownEvent::new()?;
         let inject_worker = if policy.allow_secure_desktops {
-            Some(InjectWorker::start(marker, policy, pending_release.clone())?)
+            Some(InjectWorker::start(
+                marker,
+                policy,
+                pending_release.clone(),
+            )?)
         } else {
             None
         };
@@ -599,8 +602,10 @@ fn run_hook_generation(
         let mut binder = InputDesktopBinder::new(policy);
         match binder.sync() {
             Ok(result) => {
-                *state.bound_desktop.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(result.current);
+                *state
+                    .bound_desktop
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(result.current);
             }
             Err(error) => {
                 if let Some(ready) = ready {
@@ -1112,18 +1117,13 @@ fn raw_mouse(window: HWND, flags: u32) -> io::Result<()> {
     checked(unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } != 0)
 }
 
-fn keyboard_scan_code(vk_code: u32, scan_code: u32, flags: u32) -> u16 {
+fn keyboard_scan_code(vk_code: u32, scan_code: u32, flags: u32) -> ScanCode {
     if vk_code == u32::from(VK_PAUSE) {
-        PAUSE
+        ScanCode::PAUSE
     } else if vk_code == u32::from(VK_NUMLOCK) {
-        0x45 | EXTENDED
+        ScanCode::NUM_LOCK
     } else {
-        scan_code as u16
-            | if flags & LLKHF_EXTENDED != 0 {
-                EXTENDED
-            } else {
-                0
-            }
+        ScanCode::from_set1(scan_code as u16, flags & LLKHF_EXTENDED != 0)
     }
 }
 
@@ -1137,7 +1137,7 @@ fn keyboard_input(state: &HookState, event: &KBDLLHOOKSTRUCT, message: u32) -> b
         _ => return false,
     };
     let scan = keyboard_scan_code(event.vkCode, event.scanCode, event.flags);
-    let Some(key) = physical_key(scan) else {
+    let Some(key) = scan.physical_key() else {
         let router = state.router.lock().unwrap_or_else(|e| e.into_inner());
         router.stop_incoming(End::LocalInput);
         return router.active().is_some();
@@ -1461,8 +1461,7 @@ fn raw_window_message(
     {
         CALLBACK.with(|slot| {
             if let Some(state) = slot.get() {
-                let is_lock = message == WM_WTSSESSION_CHANGE
-                    && wparam as u32 == WTS_SESSION_LOCK;
+                let is_lock = message == WM_WTSSESSION_CHANGE && wparam as u32 == WTS_SESSION_LOCK;
                 let reason = if message == WM_POWERBROADCAST {
                     End::Suspended
                 } else {
@@ -1588,8 +1587,7 @@ fn raw_window_message(
                 match InputDesktopBinder::query_active_desktop() {
                     Ok((current, _)) if bound.as_ref() != Some(&current) => {
                         if current.is_secure() {
-                            let mut router =
-                                state.router.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut router = state.router.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(route) = router.route.take() {
                                 route.cancel.end(End::SessionLocked);
                             }
@@ -1622,24 +1620,6 @@ fn send_mouse(marker: usize, flags: u32, data: u32, dx: i32, dy: i32) -> io::Res
                 dwExtraInfo: marker,
             },
         },
-    })
-}
-
-fn key_send_encoding(key: PhysicalKey, down: bool) -> io::Result<(u16, u16, u32)> {
-    let scan = KEYS
-        .iter()
-        .find_map(|&(scan, page, usage)| (page == key.page && usage == key.usage).then_some(scan))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsupported physical key"))?;
-    let release = if down { 0 } else { KEYEVENTF_KEYUP };
-    Ok(if scan == PAUSE {
-        (VK_PAUSE, 0, release)
-    } else {
-        let extended = if scan & EXTENDED != 0 {
-            KEYEVENTF_EXTENDEDKEY
-        } else {
-            0
-        };
-        (0, scan & 0xff, KEYEVENTF_SCANCODE | extended | release)
     })
 }
 
@@ -1799,157 +1779,19 @@ fn checked(success: bool) -> io::Result<()> {
     }
 }
 
-const EXTENDED: u16 = 0x100;
-const PAUSE: u16 = 0x200;
-
-fn physical_key(scan: u16) -> Option<PhysicalKey> {
-    KEYS.iter()
-        .find_map(|&(mapped, page, usage)| (mapped == scan).then_some(PhysicalKey { page, usage }))
-}
-
-// PC Set 1 scan codes and the corresponding USB HID physical usages.
-const KEYS: &[(u16, u16, u16)] = &[
-    (0x01, 7, 0x29),
-    (0x02, 7, 0x1e),
-    (0x03, 7, 0x1f),
-    (0x04, 7, 0x20),
-    (0x05, 7, 0x21),
-    (0x06, 7, 0x22),
-    (0x07, 7, 0x23),
-    (0x08, 7, 0x24),
-    (0x09, 7, 0x25),
-    (0x0a, 7, 0x26),
-    (0x0b, 7, 0x27),
-    (0x0c, 7, 0x2d),
-    (0x0d, 7, 0x2e),
-    (0x0e, 7, 0x2a),
-    (0x0f, 7, 0x2b),
-    (0x10, 7, 0x14),
-    (0x11, 7, 0x1a),
-    (0x12, 7, 0x08),
-    (0x13, 7, 0x15),
-    (0x14, 7, 0x17),
-    (0x15, 7, 0x1c),
-    (0x16, 7, 0x18),
-    (0x17, 7, 0x0c),
-    (0x18, 7, 0x12),
-    (0x19, 7, 0x13),
-    (0x1a, 7, 0x2f),
-    (0x1b, 7, 0x30),
-    (0x1c, 7, 0x28),
-    (0x1d, 7, 0xe0),
-    (0x1e, 7, 0x04),
-    (0x1f, 7, 0x16),
-    (0x20, 7, 0x07),
-    (0x21, 7, 0x09),
-    (0x22, 7, 0x0a),
-    (0x23, 7, 0x0b),
-    (0x24, 7, 0x0d),
-    (0x25, 7, 0x0e),
-    (0x26, 7, 0x0f),
-    (0x27, 7, 0x33),
-    (0x28, 7, 0x34),
-    (0x29, 7, 0x35),
-    (0x2a, 7, 0xe1),
-    (0x2b, 7, 0x31),
-    (0x2c, 7, 0x1d),
-    (0x2d, 7, 0x1b),
-    (0x2e, 7, 0x06),
-    (0x2f, 7, 0x19),
-    (0x30, 7, 0x05),
-    (0x31, 7, 0x11),
-    (0x32, 7, 0x10),
-    (0x33, 7, 0x36),
-    (0x34, 7, 0x37),
-    (0x35, 7, 0x38),
-    (0x36, 7, 0xe5),
-    (0x37, 7, 0x55),
-    (0x38, 7, 0xe2),
-    (0x39, 7, 0x2c),
-    (0x3a, 7, 0x39),
-    (0x3b, 7, 0x3a),
-    (0x3c, 7, 0x3b),
-    (0x3d, 7, 0x3c),
-    (0x3e, 7, 0x3d),
-    (0x3f, 7, 0x3e),
-    (0x40, 7, 0x3f),
-    (0x41, 7, 0x40),
-    (0x42, 7, 0x41),
-    (0x43, 7, 0x42),
-    (0x44, 7, 0x43),
-    (0x145, 7, 0x53),
-    (0x46, 7, 0x47),
-    (0x47, 7, 0x5f),
-    (0x48, 7, 0x60),
-    (0x49, 7, 0x61),
-    (0x4a, 7, 0x56),
-    (0x4b, 7, 0x5c),
-    (0x4c, 7, 0x5d),
-    (0x4d, 7, 0x5e),
-    (0x4e, 7, 0x57),
-    (0x4f, 7, 0x59),
-    (0x50, 7, 0x5a),
-    (0x51, 7, 0x5b),
-    (0x52, 7, 0x62),
-    (0x53, 7, 0x63),
-    (0x56, 7, 0x64),
-    (0x57, 7, 0x44),
-    (0x58, 7, 0x45),
-    (0x64, 7, 0x68),
-    (0x65, 7, 0x69),
-    (0x66, 7, 0x6a),
-    (0x67, 7, 0x6b),
-    (0x68, 7, 0x6c),
-    (0x69, 7, 0x6d),
-    (0x6a, 7, 0x6e),
-    (0x6b, 7, 0x6f),
-    (0x6c, 7, 0x70),
-    (0x6d, 7, 0x71),
-    (0x6e, 7, 0x72),
-    (0x76, 7, 0x73),
-    (0x70, 7, 0x88),
-    (0x73, 7, 0x87),
-    (0x79, 7, 0x8a),
-    (0x7b, 7, 0x8b),
-    (0x7d, 7, 0x89),
-    (0x7e, 7, 0x85),
-    (0x11c, 7, 0x58),
-    (0x11d, 7, 0xe4),
-    (0x135, 7, 0x54),
-    (0x137, 7, 0x46),
-    (0x138, 7, 0xe6),
-    (0x147, 7, 0x4a),
-    (0x148, 7, 0x52),
-    (0x149, 7, 0x4b),
-    (0x14b, 7, 0x50),
-    (0x14d, 7, 0x4f),
-    (0x14f, 7, 0x4d),
-    (0x150, 7, 0x51),
-    (0x151, 7, 0x4e),
-    (0x152, 7, 0x49),
-    (0x153, 7, 0x4c),
-    (0x15b, 7, 0xe3),
-    (0x15c, 7, 0xe7),
-    (0x15d, 7, 0x65),
-    (PAUSE, 7, 0x48),
-    (0x110, 0x0c, 0xb6),
-    (0x119, 0x0c, 0xb5),
-    (0x120, 0x0c, 0xe2),
-    (0x122, 0x0c, 0xcd),
-    (0x124, 0x0c, 0xb7),
-    (0x12e, 0x0c, 0xea),
-    (0x130, 0x0c, 0xe9),
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
+    };
 
     #[test]
     fn numlock_scan_code_maps_both_capture_and_extended_send_input() {
         let extended_scan = keyboard_scan_code(u32::from(VK_NUMLOCK), 0x45, LLKHF_EXTENDED);
-        assert_eq!(extended_scan, 0x145);
-        let key = physical_key(extended_scan).expect("NumLock with LLKHF_EXTENDED must map");
+        let key = extended_scan
+            .physical_key()
+            .expect("NumLock with LLKHF_EXTENDED must map");
         assert_eq!(
             key,
             PhysicalKey {
@@ -1959,7 +1801,7 @@ mod tests {
         );
 
         let non_extended_scan = keyboard_scan_code(u32::from(VK_NUMLOCK), 0x45, 0);
-        assert_eq!(physical_key(non_extended_scan), Some(key));
+        assert_eq!(non_extended_scan.physical_key(), Some(key));
 
         let (vk, scan, flags) = key_send_encoding(key, true).unwrap();
         assert_eq!(vk, 0);
@@ -1967,7 +1809,9 @@ mod tests {
         assert_eq!(flags, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY);
 
         let pause_scan = keyboard_scan_code(u32::from(VK_PAUSE), 0x45, 0);
-        let pause_key = physical_key(pause_scan).expect("Pause must remain distinct from NumLock");
+        let pause_key = pause_scan
+            .physical_key()
+            .expect("Pause must remain distinct from NumLock");
         assert_eq!(
             pause_key,
             PhysicalKey {
@@ -1979,6 +1823,28 @@ mod tests {
         assert_eq!(pause_vk, VK_PAUSE);
         assert_eq!(pause_wscan, 0);
         assert_eq!(pause_flags, 0);
+    }
+
+    #[test]
+    fn hook_media_key_preserves_consumer_page_and_extended_release() {
+        let mute = keyboard_scan_code(0, 0x20, LLKHF_EXTENDED)
+            .physical_key()
+            .unwrap();
+        assert_eq!(
+            mute,
+            PhysicalKey {
+                page: 0x0c,
+                usage: 0xe2
+            }
+        );
+        assert_eq!(
+            key_send_encoding(mute, false).unwrap(),
+            (
+                0,
+                0x20,
+                KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP
+            )
+        );
     }
 
     #[test]

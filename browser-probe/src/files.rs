@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     business_channel::ChannelContext,
     channel_stream::ChannelStream,
-    data_stream::{CHUNK_BYTES, DataStream},
+    data_stream::CHUNK_BYTES,
     file_transfer::{
         self, ACTIVE_TASKS, FileError, FileFuture, FileOffer, FileReceipt, FileRequest, FileScope,
         FileSink, FileSource, FileTaskStatus, FileTasks, FileUpload, MAX_BASENAME, NameUnits,
@@ -609,9 +609,13 @@ impl BrowserFiles {
         Ok(())
     }
 
-    async fn clear_receive(self: &Rc<Self>, id: &str, peer: Option<&str>) -> Result<(), FileError> {
+    async fn clear_receive(
+        self: &Rc<Self>,
+        id: &str,
+        original: Option<&file_transfer::TaskIdentity>,
+    ) -> Result<(), FileError> {
         let _running = Running::new(self);
-        let removal = self.tasks.begin_removal(id, peer, true)?;
+        let removal = self.tasks.begin_receive_removal(id, original)?;
         let original = match self.remove_receive(id).await {
             Ok(original) => original,
             Err(reason) => {
@@ -669,6 +673,19 @@ impl BrowserFiles {
         Ok(identity)
     }
 
+    async fn forget_cleared(&self, original: &file_transfer::TaskIdentity) {
+        let id = &original.offer.id;
+        if self.cleared.borrow().get(id) != Some(original) {
+            return;
+        }
+        let journal = self.journal.borrow().clone();
+        if journal.forget_cleared(id).await.is_ok()
+            && self.cleared.borrow().get(id) == Some(original)
+        {
+            self.cleared.borrow_mut().remove(id);
+        }
+    }
+
     pub(super) fn start_reconciling(self: &Rc<Self>, dialer: ServiceDialer, budget: Duration) {
         let service = self.clone();
         wasm_bindgen_futures::spawn_local(async move {
@@ -699,11 +716,7 @@ impl BrowserFiles {
                             let Ok(address) = saved.service_address_for(target) else {
                                 return;
                             };
-                            if !service.retained_receive_access(target, original.guest_grant) {
-                                return;
-                            }
-                            let task = &original.offer.id;
-                            if file_transfer::sender_released(
+                            let released = file_transfer::sender_released(
                                 &original,
                                 budget.min(Duration::from_secs(8)),
                                 |deadline| {
@@ -716,25 +729,19 @@ impl BrowserFiles {
                                         FileScope::Original(original.guest_grant),
                                     )
                                 },
+                            );
+                            file_transfer::reconcile_retained_receive(
+                                || service.retained_receive_access(target, original.guest_grant),
+                                service
+                                    .cancel
+                                    .run_until_cancelled(released)
+                                    .map(|reply| reply == Some(true)),
+                                (!cleared).then_some(
+                                    service.clear_receive(&original.offer.id, Some(&original)),
+                                ),
+                                service.forget_cleared(&original),
                             )
-                            .await
-                                && service.retained_receive_access(target, original.guest_grant)
-                            {
-                                if service.cancel.is_cancelled() {
-                                    return;
-                                }
-                                if cleared
-                                    || service
-                                        .clear_receive(task, Some(&original.peer))
-                                        .await
-                                        .is_ok()
-                                {
-                                    let journal = service.journal.borrow().clone();
-                                    if journal.forget_cleared(task).await.is_ok() {
-                                        service.cleared.borrow_mut().remove(task);
-                                    }
-                                }
-                            }
+                            .await;
                         }
                     });
                 work.await;
@@ -776,13 +783,8 @@ impl BrowserFiles {
     }
 
     fn stop_task(self: &Rc<Self>, id: &str, reason: FileError) -> Result<bool, FileError> {
-        let requested = self.tasks.stop(id, reason)?;
-        if requested
-            && self
-                .tasks
-                .status_for(id)
-                .is_some_and(|status| status.direction == "receive")
-        {
+        let action = self.tasks.stop_for_host(id, reason)?;
+        if action == file_transfer::FileStop::DiscardPartial {
             let owner = Running::new(self);
             let id = id.to_owned();
             wasm_bindgen_futures::spawn_local(async move {
@@ -800,7 +802,7 @@ impl BrowserFiles {
                 }
             });
         }
-        Ok(requested)
+        Ok(action != file_transfer::FileStop::Unchanged)
     }
 
     async fn prepare(
@@ -1090,6 +1092,9 @@ impl BrowserFiles {
     }
 
     fn retained_receive_access(&self, peer: iroh::EndpointId, guest_grant: Option<Hash>) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
         self.gate
             .service_snapshot()
             .and_then(|saved| saved.service_access())
@@ -1117,6 +1122,31 @@ impl BrowserFiles {
                 VerifyingKey::from_bytes(peer.as_bytes())
                     .is_ok_and(|peer| access.permits_file_guest(peer, grant))
             })
+    }
+
+    async fn follow_up_cleanup(
+        &self,
+        offer: &FileOffer,
+        peer: &str,
+        guest_grant: Option<Hash>,
+    ) -> file_transfer::ReceiveCleanup {
+        use file_transfer::ReceiveCleanup;
+        let journal = self.journal.borrow().clone();
+        match journal.record(&offer.id).await {
+            Ok(Some((journal::Record::Cleared { identity, staging }, _)))
+                if identity.offer == *offer
+                    && identity.peer == peer
+                    && identity.guest_grant == guest_grant =>
+            {
+                if staging.is_some() {
+                    ReceiveCleanup::Clearing
+                } else {
+                    ReceiveCleanup::Cleared
+                }
+            }
+            Err(_) => ReceiveCleanup::Clearing,
+            _ => ReceiveCleanup::Untracked,
+        }
     }
 
     async fn receive_operation(
@@ -1148,63 +1178,32 @@ impl BrowserFiles {
             wait_for_sender(&connection).await;
             return;
         };
-        use file_transfer::ReceiveCleanup;
-        let mut cleanup = ReceiveCleanup::Untracked;
-        let allowed = || {
-            peer.parse().is_ok_and(|peer| {
-                self.permits(peer, true)
-                    && guest_grant.is_none_or(|grant| self.permits_guest_files(peer, grant))
-            })
-        };
-        if let Some(offer) = request.follow_up_offer()
-            && offer.validate().is_ok()
-            && self.enabled.get()
-            && allowed()
-        {
-            let journal = self.journal.borrow().clone();
-            cleanup = match journal.record(&offer.id).await {
-                Ok(Some((journal::Record::Cleared { identity, staging }, _)))
-                    if identity.offer == *offer
-                        && identity.peer == peer
-                        && identity.guest_grant == guest_grant =>
-                {
-                    if staging.is_some() {
-                        ReceiveCleanup::Clearing
-                    } else {
-                        ReceiveCleanup::Cleared
-                    }
-                }
-                Err(_) => ReceiveCleanup::Clearing,
-                _ => ReceiveCleanup::Untracked,
-            };
-        }
-        let allowed = allowed();
         let Some(request) = request
             .transfer_or_answer(
                 &mut stream,
                 &self.tasks,
                 &peer,
-                self.enabled.get() && allowed,
                 guest_grant,
-                |_| cleanup,
+                || {
+                    if !self.enabled.get() {
+                        Err(FileError::ServiceDisabled)
+                    } else if peer
+                        .parse()
+                        .is_ok_and(|id| self.retained_receive_access(id, guest_grant))
+                    {
+                        Ok(())
+                    } else {
+                        Err(FileError::Rejected)
+                    }
+                },
+                |offer| self.follow_up_cleanup(offer, &peer, guest_grant),
             )
             .await
         else {
             wait_for_sender(&connection).await;
             return;
         };
-        let offer = &request.offer;
-        if !self.enabled.get() || !allowed {
-            let reason = if self.enabled.get() {
-                FileError::Rejected
-            } else {
-                FileError::ServiceDisabled
-            };
-            let _ = stream.write_control(&Reply::Failed { reason }).await;
-            let _ = stream.finish();
-            wait_for_sender(&connection).await;
-            return;
-        }
+        let offer = request.offer;
         if offer.selected_destination || offer.tree_entries.is_some() {
             let _ = stream
                 .write_control(&Reply::Failed {
@@ -1230,29 +1229,20 @@ impl BrowserFiles {
                         .ok()
                         .is_some_and(|peer| !access.member(peer) && access.can_receive(peer))
                 });
-        let mut reservation = match request.reserve(&self.tasks, &peer, needs_approval) {
+        let reservation = match request
+            .begin_preparation(&self.tasks, &peer, needs_approval, &connection, |reason| {
+                self.reject_receive(offer, &peer, reason)
+            })
+            .await
+        {
             Ok(reservation) => reservation,
-            Err(reason) => {
-                let _ = stream.write_control(&Reply::Failed { reason }).await;
+            Err(reply) => {
+                let _ = stream.write_control(&reply).await;
                 let _ = stream.finish();
                 wait_for_sender(&connection).await;
                 return;
             }
         };
-        if let Err(reason) = reservation.await_approval(&connection).await {
-            self.reject_receive(offer, &peer, reason).await;
-            let _ = stream.write_control(&Reply::Failed { reason }).await;
-            let _ = stream.finish();
-            wait_for_sender(&connection).await;
-            return;
-        }
-        if let Some(receipt) = reservation.completed_receipt() {
-            let _ = stream.write_control(&Reply::Saved { receipt }).await;
-            let _ = stream.finish();
-            wait_for_sender(&connection).await;
-            return;
-        }
-        reservation.preparing();
         let partial = match self
             .prepare(offer, &peer, &reservation.token(), request.retained_only())
             .await
@@ -1706,74 +1696,68 @@ impl BrowserNetwork {
         wasm_bindgen_futures::spawn_local(async move {
             let service = &owner.0;
             retained.address = address;
+            let store = service.journal.borrow().clone();
             {
-                let store = service.journal.borrow().clone();
-                let check =
-                    file_transfer::check_saved_before_resume(&retained.offer, budget, |deadline| {
-                        service.open_file_for(
-                            dialer.clone(),
-                            retained.address.clone(),
-                            deadline,
-                            cancel.clone(),
-                            Purpose::Transfer,
-                            service.tasks.send_scope(&task),
-                        )
-                    });
-                let outcome = tokio::select! { biased;
-                    _ = cancel.cancelled() => file_transfer::ContinueFrom::Unconfirmed,
-                    outcome = check => outcome,
-                };
-                match outcome {
+                let outcome = service
+                    .tasks
+                    .check_saved_before_resume(
+                        &retained.offer,
+                        budget,
+                        retained.commit_possible,
+                        check_only,
+                        &cancel,
+                        |deadline| {
+                            service.open_file_for(
+                                dialer.clone(),
+                                retained.address.clone(),
+                                deadline,
+                                cancel.clone(),
+                                Purpose::Transfer,
+                                service.tasks.send_scope(&task),
+                            )
+                        },
+                    )
+                    .await;
+                let keep = match outcome {
                     file_transfer::ContinueFrom::Settled(result) => {
                         let result = store.remove(&task).await.and(result);
                         service.tasks.finish(&task, &result);
                         return;
                     }
+                    file_transfer::ContinueFrom::Unconfirmed => Some(FileError::ResultUnconfirmed),
                     file_transfer::ContinueFrom::RestartRequired => {
                         service.tasks.update(&task, |status| {
                             status.error = Some(FileError::RestartRequired);
                             status.can_check_saved = false;
                         });
-                        service
-                            .paused_sends
-                            .borrow_mut()
-                            .insert(task.clone(), retained);
-                        service.tasks.finish(&task, &Err(FileError::Paused));
-                        return;
-                    }
-                    file_transfer::ContinueFrom::Unconfirmed
-                        if retained.commit_possible || check_only =>
-                    {
-                        service.tasks.update(&task, |status| {
-                            status.error = Some(FileError::ResultUnconfirmed)
-                        });
-                        service
-                            .paused_sends
-                            .borrow_mut()
-                            .insert(task.clone(), retained);
-                        service.tasks.finish(&task, &Err(FileError::Paused));
-                        return;
+                        Some(FileError::Paused)
                     }
                     file_transfer::ContinueFrom::Partial => {
                         retained.commit_possible = false;
-                        service
-                            .tasks
-                            .update(&task, |status| status.can_check_saved = false);
-                        if check_only {
+                        service.tasks.update(&task, |status| {
+                            status.can_check_saved = false;
                             if retained.source.is_none() && retained.handle.is_null() {
-                                service.tasks.update(&task, |status| {
-                                    status.error = Some(FileError::SourceFailed)
-                                });
+                                status.error = Some(FileError::SourceFailed);
                             }
-                            service
-                                .paused_sends
-                                .borrow_mut()
-                                .insert(task.clone(), retained);
-                            service.tasks.finish(&task, &Err(FileError::Paused));
-                            return;
-                        }
+                        });
+                        Some(FileError::Paused)
                     }
-                    file_transfer::ContinueFrom::Unconfirmed => {}
+                    file_transfer::ContinueFrom::Resume => {
+                        retained.commit_possible = false;
+                        service.tasks.update(&task, |status| {
+                            status.can_check_saved = false;
+                            status.state = file_transfer::FileState::Preparing;
+                        });
+                        None
+                    }
+                };
+                if let Some(reason) = keep {
+                    service
+                        .paused_sends
+                        .borrow_mut()
+                        .insert(task.clone(), retained);
+                    service.tasks.finish(&task, &Err(reason));
+                    return;
                 }
             }
             let checked = async {
@@ -1832,7 +1816,7 @@ impl BrowserNetwork {
                         .update(&task, |status| status.error = Some(reason));
                     Err(FileError::Paused)
                 }
-                Err(reason) => Err(reason),
+                Err(reason) => store.remove(&task).await.and(Err(reason)),
             };
             service.tasks.finish(&task, &result);
         });
@@ -1883,7 +1867,7 @@ impl BrowserFiles {
                 Some(&journal),
             );
             tokio::select! { biased;
-                _ = cancel.cancelled() => Err(self.tasks.stop_reason(&id)),
+                _ = cancel.cancelled() => Err(self.tasks.send_stop_reason(&id, journal.commit_possible.get())),
                 result = work => result,
             }
         };

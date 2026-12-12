@@ -3,51 +3,56 @@
 #[cfg(windows)]
 use super::runtime::supervise_companion_siblings;
 use super::{
-    Action, BackupExportState, Device, NetcheckState, OneShotSecret, OneShotSecretKind,
-    PendingRequest, RecoveryCardSource, RuntimeMode, Snapshot, Stage, VerifyRecoveryOutcome,
-    WorkerOptions,
+    AclFreshness, Action, BackupExportState, Device, NetcheckState, OneShotSecret,
+    OneShotSecretKind, PendingRequest, RecoveryCardSource, RuntimeMode, Snapshot, Stage,
+    VerifyRecoveryOutcome, WorkerOptions, virtual_network_key,
 };
 #[cfg(windows)]
 use super::{ActiveClient, Worker};
 use crate::diagnostics;
-#[cfg(any(windows, test))]
-use crate::{links, shares};
+#[cfg(any(windows, target_os = "android", test))]
+use crate::links;
+#[cfg(any(windows, target_os = "android", test))]
+use crate::shares;
 
 #[cfg(any(windows, test))]
 use miocube_types::links::LinkThroughputMode;
 use miocube_types::{
-    DigestId, MemberAccess,
+    DigestId, MemberAccess, VerifyingKeyId,
     clipboard::ClipboardStatus,
     host_ipc::{
         AclService, HostControl, LocalApiErrorCode as Code, LocalApiResponse as ApiResponse,
-        LocalApiSecret, NetcheckReport, RecoveryPassphrase, ServiceClipboardSnapshot, ServiceNodeStage,
-        ServiceUiSnapshot, UserControlRequest, UserControlResponse,
+        LocalApiSecret, NetcheckReport, RecoveryPassphrase, ServiceClipboardSnapshot,
+        ServiceNodeStage, ServiceUiSnapshot, UserControlRequest, UserControlResponse,
     },
+    virtual_network::{VirtualNetworkAclSnapshotDto, VirtualNetworkStatusDto},
+};
+#[cfg(any(windows, test))]
+use miopunch_native_probe::native_client::{
+    LinkThroughputFailure, LinkThroughputResult, LinkThroughputStopReason,
 };
 use miopunch_native_probe::{
-    admission_progress::ApplicationProgress,
     client_host::HostLease,
     invitation_pairing::PairingInfo,
     local_api::host_features,
     manual_admission::{AdmissionRequest, AdmissionStage},
-    native_client::{ClientError, ClientInvitation, DeviceAlias, NativeClient},
+    native_client::{
+        ClientError, ClientInvitation, ClientStatus, DeviceAlias, ManualJoinPhase, NativeClient,
+    },
     native_pairing::NativePairing,
-    service_policy::{RuleStatus, Service},
+    service_policy::{GuestPhase, RuleStatus, Service},
     windows_service::{ipc::IpcError, user_bridge::UserControlClient},
 };
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "android", test))]
 use miopunch_native_probe::{
     management_auth::NetworkAnchor,
-    native_client::{
-        EndpointId, LinkThroughputFailure, LinkThroughputResult, LinkThroughputStopReason,
-        MemberLinks, MemberPing, MemberPingStage, OwnedFileSelection,
-    },
+    native_client::{EndpointId, MemberLinks, MemberPing, MemberPingStage},
 };
 use serde_json::Value;
 use std::{
     future::{Future, pending},
     net::Ipv4Addr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
@@ -56,6 +61,11 @@ use std::{
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(any(windows, test))]
+mod file_selection;
+#[cfg(any(windows, test))]
+pub(crate) use file_selection::{FileController, SelectionDone};
+
+mod service_ipc;
 mod standalone_api;
 
 #[cfg(windows)]
@@ -130,6 +140,19 @@ async fn rpc_code(
     }
 }
 
+#[cfg(any(not(target_os = "android"), test))]
+async fn service_recovery_identity(
+    control: &dyn HostControl,
+) -> Result<(String, miocube_types::NetworkId), ClientError> {
+    if let UserControlResponse::UiSnapshot { snapshot } =
+        rpc(control, UserControlRequest::GetUiSnapshot).await?
+        && let (Some(node), Some(network)) = (snapshot.node_id, snapshot.network_anchor)
+    {
+        return Ok((node, network));
+    }
+    Err("无法确认后台服务的恢复卡归属。".into())
+}
+
 /// The live command target. Node startup and connection state are owned by Controller.
 pub(crate) enum NodeBackend<'a> {
     Standalone(&'a NativeClient),
@@ -141,7 +164,64 @@ pub(crate) enum ClipboardCommand {
     Access(String, bool),
 }
 
+pub(crate) struct VirtualNetworkRead {
+    pub(crate) provider: Option<VerifyingKeyId>,
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) runtime: Option<miocube_types::virtual_network::VirtualNetworkRuntimeDto>,
+    pub(crate) status: Result<VirtualNetworkStatusDto, ClientError>,
+    pub(crate) acl: Result<VirtualNetworkAclSnapshotDto, ClientError>,
+}
+
+const VIRTUAL_NETWORK_ENABLED: &str = "已启用虚拟组网。";
+const VIRTUAL_NETWORK_DISABLED: &str = "已关闭虚拟组网。";
+
+// “All” in the UI is one selector applied to the peers named at submission.
+// Never derive writes or deletions by comparing a fresh ACL with an old snapshot.
+async fn apply_peer_rules<F>(
+    peers: Vec<VerifyingKeyId>,
+    mut apply: impl FnMut(VerifyingKeyId) -> F,
+) -> Result<(), ClientError>
+where
+    F: Future<Output = Result<(), ClientError>>,
+{
+    for (index, peer) in peers.into_iter().enumerate() {
+        if let Err(error) = apply(peer).await {
+            return Err(if index == 0 {
+                error
+            } else {
+                format!("已更新 {index} 条规则，后续规则未能保存：{error}").into()
+            });
+        }
+    }
+    Ok(())
+}
+
 impl NodeBackend<'_> {
+    async fn read_virtual_network(&self, provider: Option<VerifyingKeyId>) -> VirtualNetworkRead {
+        let (status, acl) = match self {
+            Self::Standalone(client) => tokio::join!(
+                standalone_api::virtual_network_status(client),
+                standalone_api::virtual_network_acl(client, provider)
+            ),
+            Self::Service(control) => tokio::join!(
+                service_ipc::virtual_network_status(*control),
+                service_ipc::virtual_network_acl(*control, provider)
+            ),
+        };
+        VirtualNetworkRead {
+            #[cfg(target_os = "android")]
+            runtime: match self {
+                Self::Standalone(client) => Some(client.android_virtual_network_runtime()),
+                Self::Service(_) => None,
+            },
+            #[cfg(all(test, not(target_os = "android")))]
+            runtime: None,
+            provider,
+            status,
+            acl,
+        }
+    }
+
     pub(crate) async fn clipboard(&self, command: ClipboardCommand) -> Result<(), ClientError> {
         match self {
             Self::Standalone(client) => match command {
@@ -165,52 +245,6 @@ impl NodeBackend<'_> {
         }
     }
 
-    async fn export_recovery(
-        &self,
-        path: &Path,
-        passphrase: LocalApiSecret,
-    ) -> Result<(), ClientError> {
-        match self {
-            Self::Standalone(client) => {
-                client
-                    .export_recovery_card_to(path, Some(&passphrase))
-                    .await
-            }
-            Self::Service(control) => {
-                if !control.supports_encrypted_recovery_export() {
-                    return Err("请先更新 MioCube 后台服务，再导出加密恢复卡。".into());
-                }
-                let UserControlResponse::RecoveryCard { card_text } = rpc(
-                    *control,
-                    UserControlRequest::ExportRecoveryCard {
-                        passphrase: passphrase.clone(),
-                    },
-                )
-                .await?
-                else {
-                    return Err("后台服务返回了意外的恢复卡导出响应".into());
-                };
-                // Session 0 renders the encrypted card; only the companion gets the user path.
-                let path = path.to_owned();
-                tokio::task::spawn_blocking(move || -> Result<(), ClientError> {
-                    // Reject a response that is not encrypted with the requested
-                    // passphrase before writing or acknowledging it.
-                    miopunch_native_probe::recovery_card::RecoveryCard::import_encrypted(
-                        &card_text,
-                        &passphrase,
-                    )
-                    .map_err(|_| "后台服务返回的恢复卡无法用此口令解密。请确认后台服务版本。")?;
-                    miopunch_native_probe::windows_service::user_bridge::write_recovery_card_file(
-                        &path, &card_text,
-                    )?;
-                    Ok(())
-                })
-                .await??;
-                rpc_ok(*control, UserControlRequest::MarkRecoveryExported).await
-            }
-        }
-    }
-
     #[cfg(any(windows, test))]
     async fn export_diagnostic_log(&self, path: PathBuf) -> Result<(), ClientError> {
         let Self::Service(control) = self else {
@@ -227,31 +261,26 @@ impl NodeBackend<'_> {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "android", test))]
 impl NodeBackend<'_> {
     async fn files_access(&self, peer: String, allowed: bool) -> Result<(), ClientError> {
         match self {
             Self::Standalone(client) => {
-                let mut policy = files_policy(&client.service_status().await?)?;
-                let peer = peer.parse()?;
-                if allowed {
-                    policy.rule.denied.remove(&peer);
-                    policy.rule.allowed.insert(peer);
-                } else {
-                    policy.rule.allowed.remove(&peer);
-                    policy.rule.denied.insert(peer);
-                }
                 client
-                    .set_service_rule(policy.provider, Service::Files, policy.revision, policy.rule)
-                    .await?;
-                Ok(())
+                    .set_local_service_peer_rule(Service::Files, peer.parse()?, allowed)
+                    .await
             }
             Self::Service(control) => {
-                rpc_ok(*control, UserControlRequest::SetFilesAccess { peer, allowed }).await
+                rpc_ok(
+                    *control,
+                    UserControlRequest::SetFilesAccess { peer, allowed },
+                )
+                .await
             }
         }
     }
 
+    #[cfg(any(windows, test))]
     pub(crate) async fn desktop_input(
         &self,
         action: crate::desktop_input::Action,
@@ -435,7 +464,7 @@ fn clipboard_policy(status: &Value) -> Result<RuleStatus, ClientError> {
     local_service_policy(status, "clipboard", "找不到本机的剪贴板权限")
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "android", test))]
 fn files_policy(status: &Value) -> Result<RuleStatus, ClientError> {
     local_service_policy(status, "files", "找不到本机的文件接收权限")
 }
@@ -462,7 +491,7 @@ pub(crate) async fn read_clipboard(
 ) -> Result<ClipboardSnapshot, ClientError> {
     let status: ClipboardStatus = serde_json::from_value(client.clipboard_status().await?)?;
     let policy = if status.capability.read && status.capability.write {
-        Some(clipboard_policy(&client.service_status().await?)?)
+        Some(client.service_rule_status(Service::Clipboard).await?)
     } else {
         None
     };
@@ -487,126 +516,13 @@ pub(crate) async fn set_clipboard_access(
     peer: &str,
     allowed: bool,
 ) -> Result<(), ClientError> {
-    let mut policy = clipboard_policy(&client.service_status().await?)?;
-    let peer = peer.parse()?;
-    if allowed {
-        policy.rule.denied.remove(&peer);
-        policy.rule.allowed.insert(peer);
-    } else {
-        policy.rule.denied.insert(peer);
-    }
     client
-        .set_service_rule(
-            policy.provider,
-            Service::Clipboard,
-            policy.revision,
-            policy.rule,
-        )
-        .await?;
-    Ok(())
-}
-
-#[cfg(any(windows, test))]
-#[derive(Default)]
-pub(crate) struct FileController {
-    selection: Option<(shares::SelectionRef, FileSelection)>,
-    next_selection: u64,
-    rates: shares::RateTracker,
-}
-
-#[cfg(any(windows, test))]
-enum FileSelection {
-    Opened(OwnedFileSelection),
-    Paths(Vec<PathBuf>),
+        .set_local_service_peer_rule(Service::Clipboard, peer.parse()?, allowed)
+        .await
 }
 
 #[cfg(any(windows, test))]
 impl FileController {
-    #[cfg(test)]
-    pub(crate) async fn open_external_selection(
-        paths: Vec<PathBuf>,
-    ) -> Result<OwnedFileSelection, ClientError> {
-        Self::open_external_selection_cancellable(
-            paths,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        )
-        .await
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) async fn open_external_selection_cancellable(
-        paths: Vec<PathBuf>,
-        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<OwnedFileSelection, ClientError> {
-        let files = OwnedFileSelection::open_cancellable(paths, cancelled).await?;
-        if let Some(error) = files.source_error() {
-            return Err(error.to_owned().into());
-        }
-        Ok(files)
-    }
-
-    #[cfg(any(windows, test))]
-    pub(crate) fn commit_external_selection(
-        &mut self,
-        result: Result<OwnedFileSelection, ClientError>,
-        done: std::sync::mpsc::Sender<Result<(), String>>,
-    ) -> Result<(), ClientError> {
-        match result {
-            Ok(files) => {
-                if done.send(Ok(())).is_err() {
-                    drop(files);
-                    return Err("系统分享已结束，请重新选择文件。".into());
-                }
-                self.set_selection(files);
-                Ok(())
-            }
-            Err(error) => {
-                let _ = done.send(Err(error.to_string()));
-                Err(error)
-            }
-        }
-    }
-
-    pub(crate) fn set_selection(&mut self, files: OwnedFileSelection) {
-        let names = files.names().map(str::to_owned).collect();
-        self.replace_selection(names, FileSelection::Opened(files));
-    }
-
-    fn set_paths(&mut self, paths: Vec<PathBuf>) {
-        let names = paths
-            .iter()
-            .map(|path| {
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        self.replace_selection(names, FileSelection::Paths(paths));
-    }
-
-    fn replace_selection(&mut self, names: Vec<String>, files: FileSelection) {
-        self.next_selection += 1;
-        self.selection = Some((
-            shares::SelectionRef {
-                id: self.next_selection,
-                names,
-            },
-            files,
-        ));
-    }
-
-    fn clear_selection(&mut self) {
-        self.selection = None;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn selection_names(&self) -> Option<&[String]> {
-        self.selection
-            .as_ref()
-            .map(|(selected, _)| selected.names.as_slice())
-    }
-
     pub(crate) async fn perform(
         &mut self,
         host: &NodeBackend<'_>,
@@ -614,235 +530,204 @@ impl FileController {
     ) -> Result<(), ClientError> {
         use shares::Action;
         match action {
-            Action::Select(paths) => {
-                // In-process selections are opened asynchronously by the worker.
-                self.set_paths(paths);
-                Ok(())
-            }
+            Action::Select(paths) => self.select_ui(host, paths),
             Action::Clear(id) => {
-                if self
-                    .selection
-                    .as_ref()
-                    .is_some_and(|(selected, _)| selected.id == id)
-                {
-                    self.clear_selection();
-                }
+                self.clear(id);
                 Ok(())
             }
             Action::Submit { selection, peer } => self.submit(host, selection, peer).await,
-            Action::SavedPath { task, reply } => {
-                let result = match host {
-                    NodeBackend::Standalone(client) => client.saved_file_path(&task).await,
-                    NodeBackend::Service(control) => {
-                        match rpc(*control, UserControlRequest::SavedFilePath { task }).await {
-                            Ok(UserControlResponse::SavedFilePath { path: Some(path) }) => Ok(path),
-                            Ok(UserControlResponse::SavedFilePath { path: None }) => {
-                                Err("找不到已保存的文件路径".into())
-                            }
-                            Ok(_) => Err("后台服务返回了意外的文件路径响应".into()),
-                            Err(error) => Err(error),
-                        }
-                    }
-                };
-                let _ = reply.send(result);
-                Ok(())
-            }
-            Action::CancelShare(group) => match host {
-                NodeBackend::Standalone(client) => client.cancel_file_share(group).map(|_| ()),
-                NodeBackend::Service(control) => {
-                    rpc_ok(*control, UserControlRequest::CancelFileShare { group }).await
-                }
-            },
-            Action::Receive(enabled) => match host {
-                NodeBackend::Standalone(client) => {
-                    if enabled {
-                        client.enable_preferred_files().await
-                    } else {
-                        client.disable_files().await
-                    }
-                }
-                NodeBackend::Service(control) => {
-                    rpc_ok(*control, UserControlRequest::SetFilesEnabled { enabled }).await
-                }
-            }
-            .map_err(|error| {
-                if enabled {
-                    format!("无法开启文件接收：{error}").into()
-                } else {
-                    error
-                }
-            }),
-            Action::Access(peer, allowed) => host.files_access(peer, allowed).await,
-            Action::SetReceiveFolder(folder) => match host {
-                NodeBackend::Standalone(client) => {
-                    client.set_file_receive_folder(folder).await.map(|_| ())
-                }
-                NodeBackend::Service(control) => {
-                    rpc_ok(
-                        *control,
-                        UserControlRequest::SetFileReceiveFolder {
-                            folder: (&folder).into(),
-                        },
-                    )
-                    .await
-                }
-            }
-            .map_err(|error| format!("接收目录未更改：{error}").into()),
-            Action::Cancel(task) => match host {
-                NodeBackend::Standalone(client) => client.cancel_file(&task).map(|_| ()),
-                NodeBackend::Service(control) => {
-                    rpc_ok(*control, UserControlRequest::CancelFile { task }).await
-                }
-            },
-            Action::Abandon(task) => match host {
-                NodeBackend::Standalone(client) => client.abandon_file(&task),
-                NodeBackend::Service(control) => {
-                    rpc_ok(*control, UserControlRequest::AbandonFile { task }).await
-                }
-            },
-            Action::ClearPartial(task) => match host {
-                NodeBackend::Standalone(client) => client.clear_file_partial(&task).await,
-                NodeBackend::Service(control) => {
-                    rpc_ok(*control, UserControlRequest::ClearFilePartial { task }).await
-                }
-            },
-            Action::CheckResult(task) => match host {
-                NodeBackend::Standalone(client) => client.check_file_result(&task).await,
-                NodeBackend::Service(control) => {
-                    rpc_ok(*control, UserControlRequest::CheckFileResult { task }).await
-                }
-            },
-            Action::Continue { task, source } => match host {
-                NodeBackend::Standalone(client) => match source {
-                    Some(path) => client.continue_file_from_path(&task, path).await,
-                    None => client.continue_file(&task).await,
-                },
-                NodeBackend::Service(control) => {
-                    #[cfg(windows)]
-                    if let Some(path) = &source {
-                        use miopunch_native_probe::windows_service::collab_files::CompanionFileDataClient;
-                        let response = rpc(*control, UserControlRequest::GetUiSnapshot).await?;
-                        let UserControlResponse::UiSnapshot { snapshot } = response else {
-                            return Err("后台服务返回了意外的文件任务响应".into());
-                        };
-                        let peer = snapshot
-                            .files
-                            .and_then(|files| files.tasks.into_iter().find(|file| file.id == task))
-                            .map(|file| file.peer)
-                            .ok_or("后台服务找不到要继续的文件任务")?;
-                        CompanionFileDataClient::authorize_windows_companion_share_paths(
-                            &peer,
-                            std::slice::from_ref(path),
-                        )?;
-                    }
-                    rpc_ok(
-                        *control,
-                        UserControlRequest::ContinueFile { task, path: source },
-                    )
-                    .await
-                }
-            },
-            Action::Decide { task, approve } => match host {
-                NodeBackend::Standalone(client) => {
-                    if approve {
-                        client.approve_file(&task).map(|_| ())
-                    } else {
-                        client.reject_file(&task).map(|_| ())
-                    }
-                }
-                NodeBackend::Service(control) => {
-                    rpc_ok(*control, UserControlRequest::DecideFile { task, approve }).await
-                }
-            },
+            action => perform_file_command(host, action).await,
         }
-    }
-
-    async fn submit(
-        &mut self,
-        host: &NodeBackend<'_>,
-        id: u64,
-        peer: String,
-    ) -> Result<(), ClientError> {
-        let selection = self
-            .selection
-            .as_ref()
-            .filter(|(selected, _)| selected.id == id);
-        match (host, selection) {
-            (NodeBackend::Standalone(client), Some((_, FileSelection::Opened(_)))) => {
-                let peer = peer.parse()?;
-                if !client.file_targets().await?.contains(&peer) {
-                    return Err("该设备当前不可接收文件。".into());
-                }
-                let Some((_, FileSelection::Opened(files))) = self.selection.take() else {
-                    unreachable!("checked opened selection");
-                };
-                client.submit_share(peer, files).await?;
-            }
-            (NodeBackend::Service(control), Some((_, FileSelection::Paths(paths)))) => {
-                #[cfg(windows)]
-                miopunch_native_probe::windows_service::collab_files::CompanionFileDataClient::
-                    authorize_windows_companion_share_paths(&peer, paths)?;
-                rpc_ok(
-                    *control,
-                    UserControlRequest::SubmitFileShare {
-                        peer,
-                        paths: paths.clone(),
-                    },
-                )
-                .await?;
-                self.clear_selection();
-            }
-            _ => return Err("请重新选择文件。".into()),
-        }
-        Ok(())
     }
 
     async fn read(&mut self, client: &NativeClient, devices: &[Device]) -> shares::Snapshot {
-        let allowed_peers = client
-            .service_status()
-            .await
-            .ok()
-            .and_then(|status| files_policy(&status).ok())
-            .map_or_else(Vec::new, |policy| {
-                devices
-                    .iter()
-                    .filter(|device| {
-                        !device.own
-                            && device
-                                .id
-                                .parse()
-                                .is_ok_and(|key| policy.rule.allows_member(key))
-                    })
-                    .map(|device| device.id.clone())
-                    .collect()
-            });
-        let inventory = shares::Inventory {
-            targets: client
-                .file_targets()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|peer| peer.to_string())
-                .collect(),
-            receiving: client.files_enabled(),
-            allowed_peers,
-            receive_folder: Some(
-                client
-                    .file_receive_folder()
-                    .map_err(|error| error.to_string()),
-            ),
-            shares: client.file_shares(),
-            tasks: client.file_tasks(),
-        };
-        self.snapshot(inventory)
+        self.snapshot(read_file_inventory(client, devices).await)
     }
+}
 
-    fn snapshot(&mut self, inventory: shares::Inventory) -> shares::Snapshot {
-        let selection = self
-            .selection
-            .as_ref()
-            .map(|(selected, _)| selected.clone());
-        self.rates.snapshot(selection, inventory)
+#[cfg(any(windows, target_os = "android", test))]
+async fn perform_file_command(
+    host: &NodeBackend<'_>,
+    action: shares::Action,
+) -> Result<(), ClientError> {
+    use shares::Action;
+    match action {
+        #[cfg(any(not(target_os = "android"), test))]
+        Action::Select(_) | Action::Clear(_) | Action::Submit { .. } => {
+            unreachable!("file selection commands are handled by FileController")
+        }
+        #[cfg(any(not(target_os = "android"), test))]
+        Action::SavedPath { task, reply } => {
+            let result = match host {
+                NodeBackend::Standalone(client) => client.saved_file_path(&task).await,
+                NodeBackend::Service(control) => {
+                    match rpc(*control, UserControlRequest::SavedFilePath { task }).await {
+                        Ok(UserControlResponse::SavedFilePath { path: Some(path) }) => Ok(path),
+                        Ok(UserControlResponse::SavedFilePath { path: None }) => {
+                            Err("找不到已保存的文件路径".into())
+                        }
+                        Ok(_) => Err("后台服务返回了意外的文件路径响应".into()),
+                        Err(error) => Err(error),
+                    }
+                }
+            };
+            let _ = reply.send(result);
+            Ok(())
+        }
+        #[cfg(not(target_os = "android"))]
+        Action::CancelShare(group) => match host {
+            NodeBackend::Standalone(client) => client.cancel_file_share(group).map(|_| ()),
+            NodeBackend::Service(control) => {
+                rpc_ok(*control, UserControlRequest::CancelFileShare { group }).await
+            }
+        },
+        #[cfg(any(not(target_os = "android"), test))]
+        Action::Receive(enabled) => match host {
+            NodeBackend::Standalone(client) => {
+                if enabled {
+                    client.enable_preferred_files().await
+                } else {
+                    client.disable_files().await
+                }
+            }
+            NodeBackend::Service(control) => {
+                rpc_ok(*control, UserControlRequest::SetFilesEnabled { enabled }).await
+            }
+        }
+        .map_err(|error| {
+            if enabled {
+                format!("无法开启文件接收：{error}").into()
+            } else {
+                error
+            }
+        }),
+        #[cfg(any(not(target_os = "android"), test))]
+        Action::Access(peer, allowed) => host.files_access(peer, allowed).await,
+        #[cfg(any(not(target_os = "android"), test))]
+        Action::SetReceiveFolder(folder) => match host {
+            NodeBackend::Standalone(client) => {
+                client.set_file_receive_folder(folder).await.map(|_| ())
+            }
+            NodeBackend::Service(control) => {
+                rpc_ok(
+                    *control,
+                    UserControlRequest::SetFileReceiveFolder {
+                        folder: (&folder).into(),
+                    },
+                )
+                .await
+            }
+        }
+        .map_err(|error| format!("接收目录未更改：{error}").into()),
+        Action::Cancel(task) => match host {
+            NodeBackend::Standalone(client) => client.cancel_file(&task).map(|_| ()),
+            NodeBackend::Service(control) => {
+                rpc_ok(*control, UserControlRequest::CancelFile { task }).await
+            }
+        },
+        Action::Abandon(task) => match host {
+            NodeBackend::Standalone(client) => client.abandon_file(&task),
+            NodeBackend::Service(control) => {
+                rpc_ok(*control, UserControlRequest::AbandonFile { task }).await
+            }
+        },
+        Action::ClearPartial(task) => match host {
+            NodeBackend::Standalone(client) => client.clear_file_partial(&task).await,
+            NodeBackend::Service(control) => {
+                rpc_ok(*control, UserControlRequest::ClearFilePartial { task }).await
+            }
+        },
+        Action::CheckResult(task) => match host {
+            NodeBackend::Standalone(client) => client.check_file_result(&task).await,
+            NodeBackend::Service(control) => {
+                rpc_ok(*control, UserControlRequest::CheckFileResult { task }).await
+            }
+        },
+        Action::Continue { task, source } => match host {
+            NodeBackend::Standalone(client) => match source {
+                Some(path) => client.continue_file_from_path(&task, path).await,
+                None => client.continue_file(&task).await,
+            },
+            NodeBackend::Service(control) => {
+                #[cfg(windows)]
+                if let Some(path) = &source {
+                    use miopunch_native_probe::windows_service::collab_files::CompanionFileDataClient;
+                    let response = rpc(*control, UserControlRequest::GetUiSnapshot).await?;
+                    let UserControlResponse::UiSnapshot { snapshot } = response else {
+                        return Err("后台服务返回了意外的文件任务响应".into());
+                    };
+                    let peer = snapshot
+                        .files
+                        .and_then(|files| files.tasks.into_iter().find(|file| file.id == task))
+                        .map(|file| file.peer)
+                        .ok_or("后台服务找不到要继续的文件任务")?;
+                    CompanionFileDataClient::authorize_windows_companion_share_paths(
+                        &peer,
+                        std::slice::from_ref(path),
+                    )?;
+                }
+                rpc_ok(
+                    *control,
+                    UserControlRequest::ContinueFile { task, path: source },
+                )
+                .await
+            }
+        },
+        Action::Decide { task, approve } => match host {
+            NodeBackend::Standalone(client) => {
+                if approve {
+                    client.approve_file(&task).map(|_| ())
+                } else {
+                    client.reject_file(&task).map(|_| ())
+                }
+            }
+            NodeBackend::Service(control) => {
+                rpc_ok(*control, UserControlRequest::DecideFile { task, approve }).await
+            }
+        },
+    }
+}
+
+#[cfg(any(windows, target_os = "android", test))]
+async fn read_file_inventory(client: &NativeClient, devices: &[Device]) -> shares::Inventory {
+    let allowed_peers = client
+        .service_status()
+        .await
+        .ok()
+        .and_then(|status| files_policy(&status).ok())
+        .map_or_else(Vec::new, |policy| {
+            devices
+                .iter()
+                .filter(|device| {
+                    !device.own
+                        && device
+                            .id
+                            .parse()
+                            .is_ok_and(|key| policy.rule.allows_member(key))
+                })
+                .map(|device| device.id.clone())
+                .collect()
+        });
+    shares::Inventory {
+        targets: client
+            .file_targets()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|peer| peer.to_string())
+            .collect(),
+        receiving: client.files_enabled(),
+        allowed_peers,
+        #[cfg(not(target_os = "android"))]
+        receive_folder: Some(
+            client
+                .file_receive_folder()
+                .map_err(|error| error.to_string()),
+        ),
+        #[cfg(target_os = "android")]
+        receive_folder: None,
+        shares: client.file_shares(),
+        tasks: client.file_tasks(),
     }
 }
 
@@ -862,7 +747,7 @@ impl From<miocube_types::host_ipc::ServiceFilesSnapshot> for shares::Inventory {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "android", test))]
 fn start_ipc_ping(
     links: &mut links::Controller,
     control: Arc<UserControlClient>,
@@ -921,7 +806,7 @@ fn start_ipc_ping(
     });
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "android", test))]
 fn start_native_ping(
     links: &mut links::Controller,
     client: Arc<NativeClient>,
@@ -1001,22 +886,6 @@ async fn run_ipc_throughput(
     }
 }
 
-#[cfg(any(windows, test))]
-pub(super) struct SelectionDone {
-    id: u64,
-    result: Result<OwnedFileSelection, ClientError>,
-    #[cfg(windows)]
-    external: Option<std::sync::mpsc::Sender<Result<(), String>>>,
-}
-
-#[cfg(any(windows, test))]
-struct PendingSelection {
-    id: u64,
-    paths: Vec<PathBuf>,
-    #[cfg(windows)]
-    external: Option<std::sync::mpsc::Sender<Result<(), String>>>,
-}
-
 enum ClientBackend {
     Standalone,
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -1055,7 +924,8 @@ impl ClientBackend {
     }
 }
 
-pub(super) type SnapshotResponse = Result<UserControlResponse, IpcError>;
+pub(super) type SnapshotResponse =
+    Result<(UserControlResponse, Option<VirtualNetworkRead>), IpcError>;
 
 #[derive(Default)]
 pub(super) struct SnapshotPoll {
@@ -1188,26 +1058,19 @@ pub(super) struct Controller {
     invitation: Option<ClientInvitation>,
     sync_job: Option<tokio::task::JoinHandle<()>>,
     #[cfg(any(windows, test))]
-    shares: FileController,
-    #[cfg(any(windows, test))]
-    selection_tx: UnboundedSender<SelectionDone>,
-    #[cfg(any(windows, test))]
-    selection_seq: u64,
-    #[cfg(any(windows, test))]
-    selection_active: Option<Arc<std::sync::atomic::AtomicBool>>,
-    #[cfg(any(windows, test))]
-    selection_pending: Option<PendingSelection>,
-    #[cfg(any(windows, test))]
-    selection_task: Option<tokio::task::JoinHandle<()>>,
+    pub(super) shares: FileController,
+    #[cfg(target_os = "android")]
+    android_files: shares::RateTracker,
     #[cfg(any(windows, test))]
     pub(super) closed: bool,
     #[cfg(windows)]
     desktop_input_error: bool,
     #[cfg(windows)]
     desktop_stream: Option<crate::desktop_stream::Controller>,
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "android", test))]
     links: crate::links::Controller,
-    // Keep ownership while the worker lives, including when its window is hidden.
+    // Desktop standalone owns the lease for the worker lifetime. On Android
+    // this slot is only used during interactive pairing, never for attachment.
     lease: Option<HostLease>,
 }
 
@@ -1237,24 +1100,16 @@ impl Controller {
             invitation: None,
             sync_job: None,
             #[cfg(any(windows, test))]
-            shares: Default::default(),
-            #[cfg(any(windows, test))]
-            selection_tx,
-            #[cfg(any(windows, test))]
-            selection_seq: 0,
-            #[cfg(any(windows, test))]
-            selection_active: None,
-            #[cfg(any(windows, test))]
-            selection_pending: None,
-            #[cfg(any(windows, test))]
-            selection_task: None,
+            shares: FileController::new(selection_tx),
+            #[cfg(target_os = "android")]
+            android_files: Default::default(),
             #[cfg(any(windows, test))]
             closed: false,
             #[cfg(windows)]
             desktop_input_error: false,
             #[cfg(windows)]
             desktop_stream: None,
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "android", test))]
             links: links::Controller::default(),
             lease: None,
         }
@@ -1264,8 +1119,12 @@ impl Controller {
         update(&mut self.state.lock().expect("onboarding view state"));
     }
 
+    #[cfg(not(target_os = "android"))]
     fn set_client(&mut self, client: NativeClient) {
-        let client = Arc::new(client);
+        self.attach_client(Arc::new(client));
+    }
+
+    fn attach_client(&mut self, client: Arc<NativeClient>) {
         #[cfg(windows)]
         {
             self.desktop_input_error = false;
@@ -1314,6 +1173,7 @@ impl Controller {
             control: Some(control),
         };
         self.change(|state| {
+            state.service_access_tier = None;
             state.runtime_mode = RuntimeMode::ServiceAttached {
                 service_name,
                 pipe_connected: true,
@@ -1321,6 +1181,114 @@ impl Controller {
                 agent_session_id: None,
             };
         });
+    }
+
+    async fn prepare_recovery_file(
+        &self,
+        passphrase: LocalApiSecret,
+    ) -> Result<super::PreparedRecoveryFile, ClientError> {
+        use super::{PreparedRecoveryFile, RecoveryFileOrigin};
+
+        if passphrase.is_empty() {
+            return Err(super::RECOVERY_PASSPHRASE_REQUIRED.into());
+        }
+        let (ciphertext, origin) = match &self.backend {
+            ClientBackend::Standalone => {
+                let (text, origin) = self.client()?.prepare_recovery_file(&passphrase).await?;
+                (text, RecoveryFileOrigin::Standalone(origin))
+            }
+            #[cfg(all(target_os = "android", not(test)))]
+            ClientBackend::ServiceAttached { .. } => {
+                return Err("系统文档保存需要本机节点。".into());
+            }
+            #[cfg(any(not(target_os = "android"), test))]
+            ClientBackend::ServiceAttached { .. } => {
+                let control = self.backend.require_control()?;
+                if !control.supports_encrypted_recovery_export() {
+                    return Err("请先更新 MioCube 后台服务，再导出加密恢复卡。".into());
+                }
+                let (node, network) = service_recovery_identity(control.as_ref()).await?;
+                let UserControlResponse::RecoveryCard { card_text, origin } = rpc(
+                    control.as_ref(),
+                    UserControlRequest::ExportRecoveryCard {
+                        passphrase: passphrase.clone(),
+                    },
+                )
+                .await?
+                else {
+                    return Err("后台服务返回了意外的恢复卡导出响应".into());
+                };
+                let text = tokio::task::spawn_blocking(move || -> Result<_, ClientError> {
+                    use miopunch_native_probe::recovery_card::RecoveryCard;
+                    let card = RecoveryCard::import_encrypted(&card_text, &passphrase)
+                        .map_err(|_| "后台服务返回的恢复卡无法用此口令解密。")?;
+                    if miocube_types::NetworkId::from(card.anchor()) != network {
+                        return Err("后台服务返回的恢复卡不属于原私有网。".into());
+                    }
+                    Ok(card_text)
+                })
+                .await??;
+                (
+                    text,
+                    RecoveryFileOrigin::Service {
+                        connection: Arc::downgrade(control),
+                        origin,
+                        node,
+                        network,
+                    },
+                )
+            }
+        };
+        Ok(PreparedRecoveryFile {
+            ciphertext,
+            origin,
+            #[cfg(target_os = "android")]
+            android_client: Arc::downgrade(self.client.as_ref().ok_or("节点尚未打开")?),
+        })
+    }
+
+    #[cfg(any(not(target_os = "android"), test))]
+    async fn save_recovery_file(
+        &self,
+        file: super::PreparedRecoveryFile,
+        destination: PathBuf,
+    ) -> Result<(), ClientError> {
+        use super::RecoveryFileOrigin;
+
+        // Only the interactive process receives the user's destination.
+        tokio::task::spawn_blocking(move || {
+            miopunch_native_probe::windows_service::user_bridge::write_recovery_card_file(
+                &destination,
+                &file.ciphertext,
+            )
+        })
+        .await??;
+        match file.origin {
+            RecoveryFileOrigin::Standalone(origin) => {
+                let NodeBackend::Standalone(client) = self.node_backend()? else {
+                    return Err("节点已切换，未登记此次恢复卡导出。".into());
+                };
+                client.record_recovery_file_delivery(origin).await
+            }
+            RecoveryFileOrigin::Service {
+                connection,
+                origin,
+                node,
+                network,
+            } => {
+                let control = self.backend.require_control()?;
+                if !connection.ptr_eq(&Arc::downgrade(control))
+                    || service_recovery_identity(control.as_ref()).await? != (node, network)
+                {
+                    return Err("节点已切换，未登记此次恢复卡导出。".into());
+                }
+                rpc_ok(
+                    control.as_ref(),
+                    UserControlRequest::MarkRecoveryExported { origin },
+                )
+                .await
+            }
+        }
     }
 
     fn node_backend(&self) -> Result<NodeBackend<'_>, ClientError> {
@@ -1376,6 +1344,7 @@ impl Controller {
                 agent_active: false,
                 agent_session_id: None,
             };
+            state.service_access_tier = None;
             if state.stage == Stage::Starting {
                 state.stage = Stage::Unavailable;
             }
@@ -1386,6 +1355,7 @@ impl Controller {
                 .unwrap_or_default();
             state.last_error = recorded;
             state.host_features = None;
+            let _ = apply_virtual_network_read(state, None);
             clear_one_shot(state);
             state.service_last_error = None;
         }
@@ -1404,7 +1374,7 @@ impl Controller {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "android")))]
     fn init_standalone_subsystems(&mut self) {
         #[cfg(test)]
         {
@@ -1484,19 +1454,23 @@ impl Controller {
 
         self.backend = ClientBackend::Standalone;
         self.change(|state| state.runtime_mode = RuntimeMode::Standalone);
-        self.init_standalone_subsystems();
-        let lease = HostLease::acquire(&self.path)?;
-        self.path = lease.directory().to_path_buf();
-        self.lease = Some(lease);
-        if !self.path.exists() {
-            self.change(|state| state.stage = Stage::New);
-            return Ok(());
+        #[cfg(not(target_os = "android"))]
+        {
+            self.init_standalone_subsystems();
+            let lease = HostLease::acquire(&self.path)?;
+            self.path = lease.directory().to_path_buf();
+            self.lease = Some(lease);
+            if !self.path.exists() {
+                self.change(|state| state.stage = Stage::New);
+                return Ok(());
+            }
+            self.open_saved_standalone().await?;
         }
-        self.open_saved_standalone().await?;
         self.refresh().await;
         Ok(())
     }
 
+    #[cfg(not(target_os = "android"))]
     async fn open_saved_standalone(&mut self) -> Result<(), ClientError> {
         let client = NativeClient::open(&self.path, Ipv4Addr::UNSPECIFIED).await?;
         self.invitation = std::fs::read(self.path.join("client.invitation"))
@@ -1506,6 +1480,115 @@ impl Controller {
         Ok(())
     }
 
+    #[cfg(target_os = "android")]
+    async fn refresh_android_attachment(&mut self) {
+        use crate::android_bridge::{AndroidHostState, android_host_state};
+
+        if self.is_service_attached() {
+            return;
+        }
+        let running = crate::android_bridge::running_client();
+        let same = matches!((&self.client, &running), (Some(current), Some(next)) if Arc::ptr_eq(current, next));
+        if !same {
+            if self.take_standalone_client().is_some() {
+                self.stop_session_work().await;
+                self.invitation = None;
+                self.android_files = Default::default();
+                self.change(|state| {
+                    let boot = state.auto_start_on_boot.take();
+                    let write_error = state.auto_start_write_error.take();
+                    *state = Snapshot::default();
+                    state.auto_start_on_boot = boot;
+                    state.auto_start_write_error = write_error;
+                });
+            }
+            if let Some(client) = running {
+                self.invitation = std::fs::read(self.path.join("client.invitation"))
+                    .ok()
+                    .and_then(|bytes| ClientInvitation::decode(&bytes).ok());
+                self.attach_client(client);
+            }
+        }
+
+        let needs_boot_read = self.state.lock().unwrap().auto_start_on_boot.is_none();
+        let boot = if needs_boot_read {
+            Some(
+                tokio::task::spawn_blocking(crate::android_bridge::auto_start_on_boot)
+                    .await
+                    .unwrap_or_else(|error| Err(error.to_string())),
+            )
+        } else {
+            None
+        };
+        let has_identity = self.path.join("node.key").is_file();
+        let host_state = android_host_state();
+        let pairing = self.pairing.is_some();
+        let attached = self.client.is_some();
+        self.change(|state| {
+            if let Some(boot) = boot {
+                state.auto_start_on_boot = Some(boot);
+            }
+            state.android_host_state = host_state.clone();
+            state.android_has_identity = has_identity;
+            state.android_host_attached = attached;
+            if pairing || attached {
+                return;
+            }
+            state.network_paused = matches!(&host_state, AndroidHostState::Stopped) && has_identity;
+            state.stage = match host_state {
+                AndroidHostState::Starting => Stage::Starting,
+                AndroidHostState::Stopped if !has_identity => Stage::New,
+                AndroidHostState::Stopped
+                | AndroidHostState::Stopping
+                | AndroidHostState::Failed(_) => Stage::Down,
+                AndroidHostState::Running => state.stage.clone(),
+            };
+        });
+    }
+
+    #[cfg(target_os = "android")]
+    async fn request_android_host(&mut self, start: bool) -> Result<ApiResponse, ApiResponse> {
+        use crate::android_bridge::{
+            AndroidHostState, android_host_state, request_host_start, request_host_stop,
+        };
+
+        let result = tokio::task::spawn_blocking(move || {
+            let current = android_host_state();
+            match (&current, start) {
+                (
+                    AndroidHostState::Starting
+                    | AndroidHostState::Running
+                    | AndroidHostState::Stopping,
+                    true,
+                )
+                | (AndroidHostState::Stopping | AndroidHostState::Stopped, false) => current,
+                (_, true) => request_host_start(),
+                (_, false) => request_host_stop(),
+            }
+        })
+        .await
+        .unwrap_or_else(|error| AndroidHostState::Failed(error.to_string()));
+        self.change(|state| state.android_host_state = result.clone());
+        match result {
+            AndroidHostState::Failed(message) => Err(ApiResponse::Error {
+                code: Code::NotRunning,
+                message,
+            }),
+            _ => Ok(ApiResponse::Ok),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    async fn standalone_up(&mut self) -> Result<ApiResponse, ApiResponse> {
+        self.request_android_host(true).await
+    }
+
+    #[cfg(target_os = "android")]
+    async fn standalone_down(&mut self) -> Result<ApiResponse, ApiResponse> {
+        self.request_android_host(false).await
+    }
+
+    #[cfg(not(target_os = "android"))]
     async fn standalone_up(&mut self) -> Result<ApiResponse, ApiResponse> {
         if self.client.is_some() {
             return Ok(ApiResponse::Ok);
@@ -1539,6 +1622,7 @@ impl Controller {
         Ok(ApiResponse::Ok)
     }
 
+    #[cfg(not(target_os = "android"))]
     async fn standalone_down(&mut self) -> Result<ApiResponse, ApiResponse> {
         if self.pairing.is_some() {
             self.cancel_standalone_pair()
@@ -1583,6 +1667,8 @@ impl Controller {
 
     pub(super) async fn perform(&mut self, action: Action) -> Result<(), ClientError> {
         self.poll.invalidate();
+        #[cfg(target_os = "android")]
+        self.refresh_android_attachment().await;
         #[cfg(windows)]
         let stream_open = matches!(
             action,
@@ -1782,7 +1868,7 @@ impl Controller {
                         .clipboard(ClipboardCommand::Access(peer.to_string(), allowed))
                         .await;
                 }
-                #[cfg(any(windows, test))]
+                #[cfg(all(not(target_os = "android"), any(windows, test)))]
                 UserControlRequest::SetLocalServiceEnabled {
                     service: AclService::Files,
                     enabled,
@@ -1793,7 +1879,7 @@ impl Controller {
                         .perform(&host, shares::Action::Receive(enabled))
                         .await;
                 }
-                #[cfg(any(windows, test))]
+                #[cfg(any(windows, target_os = "android", test))]
                 UserControlRequest::SetLocalServicePeerRule {
                     service: AclService::Files,
                     peer,
@@ -1903,6 +1989,86 @@ impl Controller {
         Ok(())
     }
 
+    #[cfg(target_os = "android")]
+    async fn create_android_guest(
+        &mut self,
+        alias: Option<String>,
+        service: super::AclService,
+        ttl_secs: u64,
+    ) -> Result<(), ClientError> {
+        let service = match service {
+            super::AclService::Files => Service::Files,
+            super::AclService::Clipboard => Service::Clipboard,
+            super::AclService::TcpForward => Service::TcpForward,
+            super::AclService::UdpForward => Service::UdpForward,
+            super::AclService::Web => Service::Web,
+            super::AclService::Terminal => Service::Terminal,
+            _ => return Err("此服务不支持访客邀请。".into()),
+        };
+        let alias = alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|alias| !alias.is_empty());
+        if let Some(alias) = alias {
+            DeviceAlias::new(alias)?;
+        }
+        let expires = miopunch_native_probe::service_policy::now()
+            .checked_add(ttl_secs)
+            .filter(|_| ttl_secs > 0)
+            .ok_or("访客链接有效期无效。")?;
+        expires.checked_mul(1000).ok_or("访客链接有效期无效。")?;
+        let client = self.client()?;
+        let invitation = client
+            .issue_service_guest(client.address(), service, expires)
+            .await
+            .map_err(|error| crate::network_v3::guest_issue_error(&error.to_string()))?;
+        let guest = invitation.id();
+        if let Some(alias) = alias {
+            // Same private note and rollback contract as host_features::call.
+            let note = self.path.join(format!("guest-alias-{guest}.txt"));
+            let alias = alias.to_owned();
+            let saved = tokio::task::spawn_blocking(move || {
+                use std::{io::Write, os::unix::fs::OpenOptionsExt};
+                let staged = crate::recovery_staging::next_staging_path(
+                    note.parent().expect("profile directory"),
+                );
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&staged)?;
+                let result = file
+                    .write_all(alias.as_bytes())
+                    .and_then(|_| file.sync_all());
+                drop(file);
+                let result = result.and_then(|_| std::fs::hard_link(&staged, &note));
+                let _ = std::fs::remove_file(staged);
+                result
+            })
+            .await;
+            if !matches!(saved, Ok(Ok(()))) {
+                client
+                    .revoke_guest(guest)
+                    .await
+                    .map_err(|error| format!("无法保存备注，且撤销访客邀请失败：{error}"))?;
+                return Err("无法保存访客备注，已撤销此次邀请。".into());
+            }
+        }
+        let id: DigestId = guest
+            .to_string()
+            .parse()
+            .map_err(|_| "节点返回了无效的访客标识。")?;
+        let text = invitation.text().map_err(|_| "无法编码访客链接。")?;
+        self.change(|state| {
+            state.one_shot_secret = Some(OneShotSecret::new(
+                OneShotSecretKind::Guest,
+                id,
+                text.into(),
+            ));
+        });
+        Ok(())
+    }
+
     async fn perform_network_lifecycle(&mut self, resume: bool) -> Result<(), ClientError> {
         self.features.cancel_netcheck().await;
         self.change(|state| {
@@ -1941,7 +2107,41 @@ impl Controller {
         match action {
             Action::PauseNetwork => self.perform_network_lifecycle(false).await?,
             Action::ResumeNetwork => self.perform_network_lifecycle(true).await?,
+            #[cfg(target_os = "android")]
+            Action::SetAutoStartOnBoot(enabled) => {
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::android_bridge::set_auto_start_on_boot(enabled)
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+                self.change(|state| match result {
+                    Ok(()) => {
+                        state.auto_start_on_boot = Some(Ok(enabled));
+                        state.auto_start_write_error = None;
+                    }
+                    Err(error) => state.auto_start_write_error = Some(error),
+                });
+            }
             Action::RunNetcheck => self.start_netcheck()?,
+            action @ (Action::RefreshVirtualNetwork
+            | Action::SetVirtualNetworkEnabled(_)
+            | Action::SetVirtualNetworkPool { .. }
+            | Action::ClaimVirtualIpConflict { .. }
+            | Action::AdvertiseSubnetRoute { .. }
+            | Action::WithdrawSubnetRoute { .. }
+            | Action::ApproveSubnetRoute { .. }
+            | Action::RevokeSubnetRoute { .. }
+            | Action::AcceptSubnetRoute { .. }
+            | Action::UnacceptSubnetRoute { .. }
+            | Action::RefreshVirtualNetworkAcl { .. }
+            | Action::SetVirtualIpRule { .. }
+            | Action::SetSubnetRule { .. }) => {
+                Box::pin(
+                    self.node_backend()?
+                        .perform_virtual_network(&self.state, action),
+                )
+                .await?
+            }
             Action::VerifyRecoveryCard { source, passphrase } => {
                 self.start_recovery_verification(source, passphrase)?;
             }
@@ -2054,6 +2254,10 @@ impl Controller {
                 ttl_secs,
             } => {
                 self.clear_one_shot();
+                #[cfg(target_os = "android")]
+                if !self.is_service_attached() {
+                    return self.create_android_guest(alias, service, ttl_secs).await;
+                }
                 let services = vec![service.as_str().to_owned()];
                 self.perform_live_feature(UserControlRequest::CreateGuestInvitation {
                     alias,
@@ -2079,7 +2283,18 @@ impl Controller {
             }
             #[cfg(any(windows, test))]
             Action::Quit(done) => {
-                let _ = done.send(self.close().await.map_err(|error| error.to_string()));
+                let result = async {
+                    if self.is_service_attached() {
+                        rpc_ok(
+                            self.backend.require_control()?.as_ref(),
+                            UserControlRequest::SuspendDesktopAppsForTrayExit,
+                        )
+                        .await?;
+                    }
+                    self.close().await
+                }
+                .await;
+                let _ = done.send(result.map_err(|error| error.to_string()));
             }
             #[cfg(windows)]
             Action::ControlBackgroundService(start) => {
@@ -2113,63 +2328,28 @@ impl Controller {
             }
             #[cfg(any(windows, test))]
             Action::DesktopInput(action) => self.node_backend()?.desktop_input(action).await?,
-            #[cfg(any(windows, test))]
-            Action::Files(shares::Action::Select(paths)) if !self.is_service_attached() => {
-                self.client()?;
-                self.shares.clear_selection();
-                self.start_selection(paths);
-            }
-            #[cfg(any(windows, test))]
+            #[cfg(target_os = "android")]
+            Action::Files(action) => perform_file_command(&self.node_backend()?, action).await?,
+            #[cfg(all(not(target_os = "android"), any(windows, test)))]
             Action::Files(action) => {
-                if matches!(action, shares::Action::Clear(_)) {
-                    self.cancel_pending_selection();
-                }
                 let host = self.backend.command_target(self.client.as_deref())?;
                 self.shares.perform(&host, action).await?;
             }
             #[cfg(windows)]
             Action::ExternalShare(selection, done) => {
-                if self.state.lock().expect("onboarding view state").stage != Stage::Ready {
-                    let message = "请先在 MioCube 完成入网，再分享文件。";
-                    let _ = done.send(Err(message.into()));
-                    return Err(message.into());
-                }
-                if self.is_service_attached() {
-                    if let Err(error) = self.backend.require_control() {
-                        let _ = done.send(Err(error.to_string()));
-                        return Err(error);
-                    }
-                    // Shell-activation copies disappear when we acknowledge the
-                    // handoff. Conn #4 opens the path later, once a peer is chosen.
-                    if std::env::var_os("LOCALAPPDATA").is_some_and(|local| {
-                        let temporary = PathBuf::from(local).join("MioCube").join("ShareSources");
-                        selection
-                            .paths
-                            .iter()
-                            .any(|path| path.starts_with(&temporary))
-                    }) {
-                        let message = "请先将临时分享文件保存到本机，再通过 MioCube 分享。";
-                        let _ = done.send(Err(message.into()));
-                        return Err(message.into());
-                    }
-                    self.cancel_pending_selection();
-                    // Conn #4 opens the user's sources only after the user
-                    // picks a peer and the companion authorizes that share.
-                    done.send(Ok(()))
-                        .map_err(|_| "系统分享已结束，请重新选择文件。")?;
-                    self.shares.set_paths(selection.paths);
-                    self.change(|state| {
-                        state.external_share += 1;
-                        state.last_error = None;
-                    });
-                    self.refresh().await;
-                } else {
-                    self.start_external_selection(selection, done);
+                let host =
+                    if self.state.lock().expect("onboarding view state").stage == Stage::Ready {
+                        self.backend.command_target(self.client.as_deref())
+                    } else {
+                        Err("请先在 MioCube 完成入网，再分享文件。".into())
+                    };
+                if let Some(commit) = self.shares.select_external(host, selection.paths, done)? {
+                    self.change(|state| commit.publish(state));
                 }
             }
             #[cfg(any(windows, test))]
             Action::DesktopStream(action) => self.perform_stream(action).await?,
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "android", test))]
             Action::StartPing(network, peer) => match &self.backend {
                 ClientBackend::Standalone => {
                     let client = self.client.clone().ok_or("节点尚未打开")?;
@@ -2180,7 +2360,7 @@ impl Controller {
                     start_ipc_ping(&mut self.links, control, self.state.clone(), network, peer);
                 }
             },
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "android", test))]
             Action::StopPing(network, peer) => self.links.stop_ping(&self.state, network, peer),
             #[cfg(any(windows, test))]
             Action::StartThroughput(network, peer, mode) => {
@@ -2250,37 +2430,21 @@ impl Controller {
                     .await?
                 }
             },
-            Action::ExportRecovery {
-                path,
+            Action::PrepareRecoveryFile {
                 passphrase,
                 receipt,
             } => {
-                let result = if passphrase.is_empty() {
-                    Err(super::RECOVERY_PASSPHRASE_REQUIRED.into())
-                } else {
-                    match self.node_backend() {
-                        Ok(host) => host.export_recovery(&path, passphrase).await,
-                        Err(error) => Err(error),
-                    }
-                };
-                if let Some(receipt) = receipt {
-                    // Android owns this staging path once the receipt is received.
-                    let saved = result.is_ok();
-                    #[cfg(target_os = "android")]
-                    if !saved {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                    if receipt
-                        .send(result.map_err(|error| error.to_string()))
-                        .is_err()
-                        && saved
-                    {
-                        let _ = std::fs::remove_file(path);
-                    }
-                } else {
-                    result?;
-                    self.change(|state| state.message = "恢复卡已写入。请确认已妥善保存。".into());
-                }
+                let result = self.prepare_recovery_file(passphrase).await;
+                let _ = receipt.send(result.map_err(|error| error.to_string()));
+            }
+            #[cfg(any(not(target_os = "android"), test))]
+            Action::SaveRecoveryFile {
+                file,
+                destination,
+                receipt,
+            } => {
+                let result = self.save_recovery_file(file, destination).await;
+                let _ = receipt.send(result.map_err(|error| error.to_string()));
             }
             #[cfg(any(windows, test))]
             Action::ExportDiagnosticLog { path, receipt } => {
@@ -2327,9 +2491,7 @@ impl Controller {
                 match &self.backend {
                     ClientBackend::Standalone => {
                         let invitation = decode()?;
-                        if let Some(pairing) = self.pairing.take() {
-                            pairing.close().await?;
-                        }
+                        self.cancel_standalone_pair().await?;
                         self.join_standalone(invitation, alias.as_ref()).await?;
                     }
                     ClientBackend::ServiceAttached { .. } => {
@@ -2351,6 +2513,7 @@ impl Controller {
                         .await?;
                     }
                 }
+                #[cfg(not(target_os = "android"))]
                 self.change(|state| state.stage = Stage::Contacting);
             }
             Action::Pair(name) => {
@@ -2524,7 +2687,111 @@ impl Controller {
         }
         Ok(())
     }
+}
 
+impl NodeBackend<'_> {
+    pub(crate) async fn perform_virtual_network(
+        &self,
+        snapshot: &Mutex<Snapshot>,
+        action: Action,
+    ) -> Result<(), ClientError> {
+        let (operation, updating) = match &action {
+            Action::RefreshVirtualNetwork => ("刷新虚拟组网状态", false),
+            Action::SetVirtualNetworkEnabled(true) => ("启用虚拟组网", true),
+            Action::SetVirtualNetworkEnabled(false) => ("关闭虚拟组网", true),
+            Action::SetVirtualNetworkPool { .. } => ("应用地址池", true),
+            Action::ClaimVirtualIpConflict { .. } => ("重新申领虚拟地址", true),
+            Action::AdvertiseSubnetRoute { .. } => ("宣告网段", true),
+            Action::WithdrawSubnetRoute { .. } => ("撤回宣告", true),
+            Action::ApproveSubnetRoute { .. } => ("批准提供者", true),
+            Action::RevokeSubnetRoute { .. } => ("撤销批准", true),
+            Action::AcceptSubnetRoute { .. } => ("接受子网路由", true),
+            Action::UnacceptSubnetRoute { .. } => ("取消接受子网路由", true),
+            Action::RefreshVirtualNetworkAcl { .. } => ("刷新访问规则", false),
+            Action::SetVirtualIpRule { .. } => ("保存虚拟 IP 规则", true),
+            Action::SetSubnetRule { .. } => ("保存子网规则", true),
+            _ => unreachable!("non-virtual-network action"),
+        };
+        let success = match &action {
+            Action::SetVirtualNetworkEnabled(true) => VIRTUAL_NETWORK_ENABLED.into(),
+            Action::SetVirtualNetworkEnabled(false) => VIRTUAL_NETWORK_DISABLED.into(),
+            _ => format!("已{operation}。"),
+        };
+        let provider = {
+            let mut state = snapshot.lock().expect("onboarding view state");
+            state.virtual_network_member()?;
+            match &action {
+                Action::RefreshVirtualNetworkAcl { provider } => {
+                    let view = state.acl_view();
+                    let id = view.resolve(*provider).ok_or("提供者不是当前网络成员。")?;
+                    let remote = (Some(id) != view.resolve(None)).then_some(id);
+                    state.provider_acl.begin_read(remote);
+                }
+                Action::SetVirtualIpRule { provider, .. }
+                | Action::SetSubnetRule { provider, .. } => {
+                    state.acl_view().can_save(*provider)?;
+                }
+                _ => {}
+            }
+            state.provider_acl.remote
+        };
+        #[cfg(target_os = "android")]
+        match &action {
+            Action::SetVirtualNetworkEnabled(true) => {
+                let NodeBackend::Standalone(client) = self else {
+                    return Err("MioCube 节点未运行。".into());
+                };
+                if !client.android_vpn_member() {
+                    return Err("当前设备不是网络成员。".into());
+                }
+                let revoked = client.android_virtual_network_runtime().authorization_state
+                    == miocube_types::virtual_network::VpnAuthorizationState::Revoked;
+                if (revoked
+                    || !tokio::task::spawn_blocking(crate::android_bridge::is_vpn_prepared)
+                        .await??)
+                    && !crate::android_bridge::request_vpn_consent().await?
+                {
+                    return Err("用户取消了 Android VPN 系统授权。".into());
+                }
+            }
+            Action::AdvertiseSubnetRoute { .. } => {
+                return Err("Android 客户端仅作为虚拟组网消费端，不支持宣告本地子网。".into());
+            }
+            Action::AcceptSubnetRoute {
+                mode: miocube_types::virtual_network::SubnetAcceptMode::BareIpv4,
+                ..
+            } => return Err("Android 客户端仅支持以 4via6 IPv6 方式接受子网路由。".into()),
+            _ => {}
+        }
+        let result = match self {
+            NodeBackend::Standalone(client) => {
+                Box::pin(standalone_api::perform_virtual_network(client, action)).await
+            }
+            NodeBackend::Service(control) => {
+                Box::pin(service_ipc::perform_virtual_network(*control, action)).await
+            }
+        };
+        // Refresh even after a partial failure while applying a selector to several peers.
+        let read = Box::pin(self.read_virtual_network(provider)).await;
+        let mut state = snapshot.lock().expect("onboarding view state");
+        let refresh_error = apply_virtual_network_read(&mut state, Some(read)).err();
+        result.map_err(|error| format!("{operation}失败：{error}"))?;
+        if let Some(error) = refresh_error {
+            return Err(if updating {
+                format!("已{operation}，但重新读取虚拟组网状态失败：{error}")
+            } else {
+                format!("{operation}失败：{error}")
+            }
+            .into());
+        }
+        state.message = success;
+        // The confirmation may already have been superseded by the read above.
+        clear_obsolete_virtual_network_confirmation(&mut state);
+        Ok(())
+    }
+}
+
+impl Controller {
     #[cfg(any(windows, test))]
     async fn perform_stream(
         &mut self,
@@ -2622,151 +2889,6 @@ impl Controller {
         Ok(())
     }
 
-    #[cfg(any(windows, test))]
-    fn cancel_pending_selection(&mut self) {
-        self.selection_seq = self.selection_seq.wrapping_add(1);
-        if let Some(flag) = &self.selection_active {
-            flag.store(true, std::sync::atomic::Ordering::Release);
-        }
-        if let Some(superseded) = self.selection_pending.take() {
-            #[cfg(windows)]
-            if let Some(tx) = superseded.external {
-                let _ = tx.send(Err("系统分享已被新选择替换，请重新确认。".into()));
-            }
-            #[cfg(not(windows))]
-            let _ = superseded;
-        }
-    }
-
-    #[cfg(any(windows, test))]
-    fn enqueue_selection(&mut self, mut pending: PendingSelection) {
-        self.cancel_pending_selection();
-        pending.id = self.selection_seq;
-        if self.selection_active.is_some() {
-            // Serialize blocking scans so repeated selections cannot accumulate
-            // concurrent spawn_blocking threads or open file handles.
-            self.selection_pending = Some(pending);
-        } else {
-            self.spawn_selection(pending);
-        }
-    }
-
-    #[cfg(any(windows, test))]
-    fn spawn_selection(&mut self, pending: PendingSelection) {
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.selection_active = Some(Arc::clone(&cancel));
-        let tx = self.selection_tx.clone();
-        self.selection_task = Some(tokio::spawn(async move {
-            #[cfg(windows)]
-            let (result, external) = match pending.external {
-                Some(done) => (
-                    FileController::open_external_selection_cancellable(pending.paths, cancel)
-                        .await,
-                    Some(done),
-                ),
-                None => (
-                    OwnedFileSelection::open_cancellable(pending.paths, cancel)
-                        .await
-                        .map_err(ClientError::from),
-                    None,
-                ),
-            };
-            #[cfg(not(windows))]
-            let result = OwnedFileSelection::open_cancellable(pending.paths, cancel)
-                .await
-                .map_err(ClientError::from);
-            let _ = tx.send(SelectionDone {
-                id: pending.id,
-                result,
-                #[cfg(windows)]
-                external,
-            });
-        }));
-    }
-
-    #[cfg(any(windows, test))]
-    fn start_selection(&mut self, paths: Vec<PathBuf>) {
-        self.enqueue_selection(PendingSelection {
-            id: 0,
-            paths,
-            #[cfg(windows)]
-            external: None,
-        });
-    }
-
-    #[cfg(windows)]
-    fn start_external_selection(
-        &mut self,
-        selection: crate::windows_share::IncomingSelection,
-        done: std::sync::mpsc::Sender<Result<(), String>>,
-    ) {
-        self.enqueue_selection(PendingSelection {
-            id: 0,
-            paths: selection.paths,
-            external: Some(done),
-        });
-    }
-
-    #[cfg(any(windows, test))]
-    pub(super) async fn finish_selection(&mut self, done: SelectionDone) {
-        self.selection_active = None;
-        self.selection_task = None;
-        if !self.closed
-            && let Some(next) = self.selection_pending.take()
-        {
-            self.spawn_selection(next);
-        }
-        if self.closed || done.id != self.selection_seq {
-            #[cfg(windows)]
-            if let Some(tx) = done.external {
-                let _ = tx.send(Err("系统分享已结束，请重新选择文件。".into()));
-            }
-            return;
-        }
-        #[cfg(windows)]
-        if let Some(external) = done.external {
-            match self.shares.commit_external_selection(done.result, external) {
-                Ok(()) => {
-                    self.change(|state| {
-                        state.external_share += 1;
-                        state.last_error = None;
-                    });
-                }
-                Err(error) => {
-                    self.change(|state| {
-                        let recorded = diagnostics::record_error(error.to_string());
-                        state.message = recorded
-                            .as_ref()
-                            .map(|entry| entry.text.clone())
-                            .unwrap_or_default();
-                        state.last_error = recorded;
-                    });
-                }
-            }
-            self.refresh().await;
-            return;
-        }
-        match done.result {
-            Ok(files) => {
-                self.shares.set_selection(files);
-                self.change(|state| {
-                    state.last_error = None;
-                });
-            }
-            Err(error) => {
-                self.change(|state| {
-                    let recorded = diagnostics::record_error(error.to_string());
-                    state.message = recorded
-                        .as_ref()
-                        .map(|entry| entry.text.clone())
-                        .unwrap_or_default();
-                    state.last_error = recorded;
-                });
-            }
-        }
-        self.refresh().await;
-    }
-
     async fn try_reconnect_service(&mut self) {
         #[cfg(windows)]
         {
@@ -2799,19 +2921,17 @@ impl Controller {
         self.features.cancel_secret().await;
         self.clear_one_shot();
         #[cfg(any(windows, test))]
-        self.cancel_pending_selection();
+        self.shares.shutdown().await;
         #[cfg(windows)]
         if let Some(stream) = self.desktop_stream.as_mut() {
             stream.close().await;
         }
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, target_os = "android", test))]
         self.links.stop_probes().await;
         if let Some(sync) = self.sync_job.take() {
             sync.abort();
             let _ = sync.await;
         }
-        #[cfg(any(windows, test))]
-        self.shares.clear_selection();
     }
 
     fn take_standalone_client(&mut self) -> Option<Arc<NativeClient>> {
@@ -2846,6 +2966,12 @@ impl Controller {
         if let Some(pairing) = self.pairing.take() {
             pairing.close().await?;
         }
+        #[cfg(target_os = "android")]
+        {
+            drop(self.take_standalone_client());
+            drop(self.lease.take());
+        }
+        #[cfg(not(target_os = "android"))]
         if let Some(client) = self.take_standalone_client() {
             if self.standalone_host.is_some() {
                 client.retire_runtime().await?;
@@ -2862,6 +2988,7 @@ impl Controller {
     }
 
     fn require_new(&self) -> Result<(), ClientError> {
+        #[cfg(not(target_os = "android"))]
         if self.lease.is_none() {
             return Err("节点尚未打开".into());
         }
@@ -2876,9 +3003,14 @@ impl Controller {
         if self.pairing.is_some() {
             return Err("请先完成或取消配对".into());
         }
+        #[cfg(target_os = "android")]
+        let _lease = HostLease::acquire(&self.path)?;
         self.change(|state| state.stage = Stage::Starting);
         let result = NativeClient::create_named(&self.path, Ipv4Addr::UNSPECIFIED, alias).await;
-        self.install(result)
+        self.install(result).await?;
+        #[cfg(target_os = "android")]
+        self.start_android_after_onboarding(_lease).await?;
+        Ok(())
     }
 
     async fn join_standalone(
@@ -2887,14 +3019,21 @@ impl Controller {
         alias: Option<&DeviceAlias>,
     ) -> Result<(), ClientError> {
         self.require_new()?;
+        #[cfg(target_os = "android")]
+        let _lease = HostLease::acquire(&self.path)?;
         self.change(|state| {
             state.stage = Stage::Starting;
             state.code.clear();
         });
         let result =
             NativeClient::join_named(&self.path, &invitation, Ipv4Addr::UNSPECIFIED, alias).await;
-        self.install(result)?;
-        self.invitation = Some(invitation);
+        self.install(result).await?;
+        #[cfg(target_os = "android")]
+        self.start_android_after_onboarding(_lease).await?;
+        #[cfg(not(target_os = "android"))]
+        {
+            self.invitation = Some(invitation);
+        }
         Ok(())
     }
 
@@ -2903,6 +3042,8 @@ impl Controller {
         if let Some(pairing) = &self.pairing {
             return Ok(pairing.information().text()?);
         }
+        #[cfg(target_os = "android")]
+        let lease = HostLease::acquire(&self.path)?;
         let pairing = NativePairing::start_named(
             &self.path,
             Ipv4Addr::UNSPECIFIED,
@@ -2912,6 +3053,10 @@ impl Controller {
         .await?;
         let code = pairing.information().text()?;
         self.pairing = Some(pairing);
+        #[cfg(target_os = "android")]
+        {
+            self.lease = Some(lease);
+        }
         self.change(|state| {
             state.code = code.clone();
             state.stage = Stage::Pairing;
@@ -2922,6 +3067,8 @@ impl Controller {
     async fn cancel_standalone_pair(&mut self) -> Result<(), ClientError> {
         if let Some(pairing) = self.pairing.take() {
             let result = pairing.close().await;
+            #[cfg(target_os = "android")]
+            drop(self.lease.take());
             #[cfg(any(windows, test))]
             let saved = self.standalone_host.is_some() && self.path.exists();
             #[cfg(not(any(windows, test)))]
@@ -2936,11 +3083,32 @@ impl Controller {
         Ok(())
     }
 
-    fn install(&mut self, result: Result<NativeClient, ClientError>) -> Result<(), ClientError> {
+    #[cfg(target_os = "android")]
+    async fn start_android_after_onboarding(
+        &mut self,
+        lease: HostLease,
+    ) -> Result<(), ClientError> {
+        drop(lease);
+        self.perform_network_lifecycle(true).await
+    }
+
+    async fn install(
+        &mut self,
+        result: Result<NativeClient, ClientError>,
+    ) -> Result<(), ClientError> {
         match result {
             Ok(client) => {
-                self.set_client(client);
-                Ok(())
+                #[cfg(not(target_os = "android"))]
+                {
+                    self.set_client(client);
+                    Ok(())
+                }
+                #[cfg(target_os = "android")]
+                {
+                    // Create/Join persisted the identity. Close before releasing the
+                    // onboarding lease, so HostService can open the same directory.
+                    Box::pin(client.close()).await
+                }
             }
             Err(error) => {
                 self.change(|state| state.stage = Stage::New);
@@ -2960,18 +3128,30 @@ impl Controller {
             }
             return;
         }
+        #[cfg(target_os = "android")]
+        self.refresh_android_attachment().await;
         if let Some(pairing) = self.pairing.as_ref()
             && pairing.received().await
         {
             let pairing = self.pairing.take().expect("pairing checked");
             let result = async {
+                #[cfg(not(target_os = "android"))]
                 let invitation = pairing.invitation().await?;
-                let client = pairing.join(Ipv4Addr::UNSPECIFIED).await?;
-                self.set_client(client);
-                self.invitation = Some(invitation);
+                let result = pairing.join(Ipv4Addr::UNSPECIFIED).await;
+                self.install(result).await?;
+                #[cfg(target_os = "android")]
+                if let Some(lease) = self.lease.take() {
+                    self.start_android_after_onboarding(lease).await?;
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    self.invitation = Some(invitation);
+                }
                 Ok::<_, ClientError>(())
             }
             .await;
+            #[cfg(target_os = "android")]
+            drop(self.lease.take());
             self.change(|state| {
                 state.code.clear();
                 state.stage = if result.is_ok() {
@@ -3086,21 +3266,26 @@ impl Controller {
             self.start_poll().await;
             return;
         }
+        #[cfg(target_os = "android")]
+        self.refresh_android_attachment().await;
         let Some(client) = self.client.clone() else {
             return;
         };
         let status = client.status().await;
-        #[cfg(any(windows, test))]
-        let guest_stage = self.standalone_guest_stage(&client).await;
-        let stage = stage_from_status(
-            status.recovery_saved,
-            status.membership_ended,
-            status.manual_rejected,
-            status.admission,
-            status.admission_attempt.map(|attempt| attempt.progress),
-        );
-        #[cfg(any(windows, test))]
-        let stage = guest_stage.unwrap_or(stage);
+        let guest = match client.local_guest_status().await {
+            Ok(guest) => guest,
+            Err(error) => {
+                self.change(|state| {
+                    state.last_error = diagnostics::record_error(error.to_string())
+                });
+                return;
+            }
+        };
+        let guest_mode = guest.is_some();
+        let stage = match guest {
+            Some(guest) => guest_page(guest.phase),
+            None => stage_from_status(&status),
+        };
         let devices: Vec<_> = status
             .node
             .members
@@ -3144,14 +3329,40 @@ impl Controller {
         } else {
             None
         };
+        let virtual_network = if stage == Stage::Ready
+            && !guest_mode
+            && devices.iter().any(|device| device.own)
+        {
+            let provider = self
+                .state
+                .lock()
+                .expect("onboarding view state")
+                .provider_acl
+                .remote;
+            let provider = retained_acl_target(
+                provider,
+                devices.iter().filter(|d| !d.own).map(|d| d.id.as_str()),
+            );
+            Some(Box::pin(NodeBackend::Standalone(&client).read_virtual_network(provider)).await)
+        } else {
+            None
+        };
         let holds_genesis = self.path.join("genesis.credential").is_file();
-        #[cfg(any(windows, test))]
+        #[cfg(all(not(target_os = "android"), any(windows, test)))]
         let mut files = if stage == Stage::Ready {
             self.shares.read(&client, &devices).await
         } else {
             Default::default()
         };
-        #[cfg(any(windows, test))]
+        #[cfg(target_os = "android")]
+        let (mut files, downloads_export) = if stage == Stage::Ready || guest_mode {
+            let inventory = read_file_inventory(&client, &devices).await;
+            let exports = crate::android_bridge::downloads_export_snapshot();
+            (self.android_files.snapshot(None, inventory), exports)
+        } else {
+            Default::default()
+        };
+        #[cfg(any(windows, target_os = "android", test))]
         let (links_seq, links) = if stage == Stage::Ready {
             let sequence = self.links.sequence();
             let mut seq = sequence.lock().await;
@@ -3161,9 +3372,21 @@ impl Controller {
         } else {
             (self.links.next_seq().await, None)
         };
+        #[cfg(target_os = "android")]
+        if !crate::android_bridge::running_client()
+            .is_some_and(|current| Arc::ptr_eq(&client, &current))
+        {
+            self.refresh_android_attachment().await;
+            return;
+        }
         let mut state = self.state.lock().expect("onboarding view state");
         state.network_paused = false;
+        state.guest_mode = guest_mode;
         state.host_features = host_features;
+        #[cfg(target_os = "android")]
+        {
+            state.recovery_exported = status.recovery_exported == Some(true);
+        }
         if stage != Stage::Ready {
             clear_one_shot(&mut state);
         }
@@ -3178,7 +3401,12 @@ impl Controller {
             clipboard,
         }
         .apply(&mut state);
-        #[cfg(any(windows, test))]
+        let _ = apply_virtual_network_read(&mut state, virtual_network);
+        #[cfg(target_os = "android")]
+        {
+            state.downloads_export = downloads_export;
+        }
+        #[cfg(any(windows, target_os = "android", test))]
         {
             files.sync_error_from(&state.files);
             state.files = files;
@@ -3193,7 +3421,7 @@ impl Controller {
             desktop_input.sync_error_from(&state.desktop_input);
             state.desktop_input = desktop_input;
         }
-        #[cfg(any(windows, test))]
+        #[cfg(any(windows, target_os = "android", test))]
         self.links.refresh(&mut state.links, links_seq, links);
     }
 
@@ -3209,22 +3437,53 @@ impl Controller {
             self.poll.links_seq = self.links.next_seq().await;
         }
         self.poll.stale = false;
+        let provider = self
+            .state
+            .lock()
+            .expect("onboarding view state")
+            .provider_acl
+            .remote;
         self.poll.request = Some(Box::pin(async move {
-            control.call(UserControlRequest::GetUiSnapshot).await
+            let response = control.call(UserControlRequest::GetUiSnapshot).await?;
+            let virtual_network = match &response {
+                UserControlResponse::UiSnapshot { snapshot }
+                    if snapshot.stage == ServiceNodeStage::Ready
+                        && snapshot.devices.iter().any(|device| device.current) =>
+                {
+                    let provider = retained_acl_target(
+                        provider,
+                        snapshot
+                            .devices
+                            .iter()
+                            .filter(|d| !d.current)
+                            .map(|d| d.id.as_str()),
+                    );
+                    Some(
+                        NodeBackend::Service(control.as_ref())
+                            .read_virtual_network(provider)
+                            .await,
+                    )
+                }
+                _ => None,
+            };
+            Ok((response, virtual_network))
         }));
     }
 
     pub(super) async fn finish_poll(&mut self, response: SnapshotResponse) {
         self.poll.request = None;
         let stale = self.poll.stale;
-        let snapshot = match response {
+        let (snapshot, virtual_network) = match response {
             Ok(_) | Err(IpcError::Timeout(_)) if stale => {
                 self.start_poll().await;
                 return;
             }
-            Ok(UserControlResponse::UiSnapshot { snapshot }) => snapshot,
-            Ok(UserControlResponse::Error { message }) => {
+            Ok((UserControlResponse::UiSnapshot { snapshot }, virtual_network)) => {
+                (snapshot, virtual_network)
+            }
+            Ok((UserControlResponse::Error { message }, _)) => {
                 self.change(|state| {
+                    state.provider_acl.freshness = AclFreshness::Stale;
                     let recorded = diagnostics::record_error(message);
                     state.message = recorded
                         .as_ref()
@@ -3234,9 +3493,13 @@ impl Controller {
                 });
                 return;
             }
-            Ok(_) => return,
+            Ok(_) => {
+                self.change(|state| state.provider_acl.freshness = AclFreshness::Stale);
+                return;
+            }
             Err(IpcError::Timeout(detail)) => {
                 self.change(|state| {
+                    state.provider_acl.freshness = AclFreshness::Stale;
                     state.last_error = diagnostics::record_error(format!(
                         "后台服务状态刷新超时（连接保持中）：{detail}"
                     ));
@@ -3248,11 +3511,17 @@ impl Controller {
                 return;
             }
         };
-        self.apply_service_snapshot(*snapshot).await;
+        self.apply_service_snapshot(*snapshot, virtual_network)
+            .await;
     }
 
-    async fn apply_service_snapshot(&mut self, snapshot: ServiceUiSnapshot) {
+    async fn apply_service_snapshot(
+        &mut self,
+        snapshot: ServiceUiSnapshot,
+        virtual_network: Option<VirtualNetworkRead>,
+    ) {
         let stage = stage_from_service_dto(snapshot.stage);
+        let guest_mode = matches!(snapshot.stage, ServiceNodeStage::Guest(_));
         let devices: Vec<Device> = snapshot
             .devices
             .iter()
@@ -3333,7 +3602,9 @@ impl Controller {
             agent_active: snapshot.runtime.agent_connected,
             agent_session_id: snapshot.runtime.agent_session_id,
         };
+        state.service_access_tier = snapshot.runtime.caller_access_tier;
         state.network_paused = snapshot.stage == ServiceNodeStage::Paused;
+        state.guest_mode = guest_mode;
         state.host_features = snapshot.runtime.features;
         if stage != Stage::Ready {
             clear_one_shot(&mut state);
@@ -3352,6 +3623,7 @@ impl Controller {
             clipboard,
         }
         .apply(&mut state);
+        let _ = apply_virtual_network_read(&mut state, virtual_network);
         #[cfg(any(windows, test))]
         {
             files.sync_error_from(&state.files);
@@ -3387,6 +3659,81 @@ impl Controller {
     }
 }
 
+fn retained_acl_target<'a>(
+    selected: Option<VerifyingKeyId>,
+    mut remote_members: impl Iterator<Item = &'a str>,
+) -> Option<VerifyingKeyId> {
+    selected.filter(|id| remote_members.any(|member| virtual_network_key(member).ok() == Some(*id)))
+}
+
+pub(crate) fn apply_virtual_network_read(
+    state: &mut Snapshot,
+    read: Option<VirtualNetworkRead>,
+) -> Result<(), ClientError> {
+    let Some(read) = read.filter(|_| state.virtual_network_member().is_ok()) else {
+        state.virtual_network = None;
+        #[cfg(any(target_os = "android", test))]
+        {
+            state.virtual_network_runtime = None;
+        }
+        state.provider_acl = Default::default();
+        state.virtual_network_stale = false;
+        clear_obsolete_virtual_network_confirmation(state);
+        return Ok(());
+    };
+    #[cfg(any(target_os = "android", test))]
+    {
+        state.virtual_network_runtime = read.runtime;
+    }
+    state.virtual_network_stale = read.status.is_err();
+    let status = read
+        .status
+        .map(|status| state.virtual_network = Some(status));
+    clear_obsolete_virtual_network_confirmation(state);
+    let expected = state.acl_view().resolve(read.provider);
+    let acl = read.acl.and_then(|rules| {
+        if Some(rules.provider) == expected {
+            Ok(rules)
+        } else {
+            Err("读取的访问规则不属于当前提供者。".into())
+        }
+    });
+    let cache = &mut state.provider_acl;
+    cache.begin_read(read.provider);
+    cache.freshness = if acl.is_ok() {
+        AclFreshness::Current
+    } else {
+        AclFreshness::Stale
+    };
+    let acl = acl.map(|rules| cache.rules = Some(rules));
+    status.and(acl)
+}
+
+fn clear_obsolete_virtual_network_confirmation(state: &mut Snapshot) {
+    let enabled = state.virtual_network.as_ref().map(|status| status.enabled);
+    #[cfg(any(target_os = "android", test))]
+    let revoked = state
+        .virtual_network_runtime
+        .as_ref()
+        .is_some_and(|runtime| {
+            runtime.authorization_state
+                == miocube_types::virtual_network::VpnAuthorizationState::Revoked
+        });
+    #[cfg(not(any(target_os = "android", test)))]
+    let revoked = false;
+    let obsolete = match state.message.as_str() {
+        VIRTUAL_NETWORK_ENABLED => revoked || enabled != Some(true),
+        VIRTUAL_NETWORK_DISABLED => {
+            !revoked && !state.virtual_network_stale && enabled == Some(true)
+        }
+        _ => false,
+    };
+    if obsolete {
+        state.message.clear();
+    }
+}
+
+#[cfg(not(target_os = "android"))]
 fn lifecycle_error(code: Code, message: &'static str) -> ApiResponse {
     ApiResponse::Error {
         code,
@@ -3487,8 +3834,17 @@ fn apply_service_pairing_code(state: &mut Snapshot, stage: Stage, code: Option<S
     state.stage = stage;
 }
 
+fn guest_page(phase: GuestPhase) -> Stage {
+    match phase {
+        GuestPhase::Pending => Stage::Contacting,
+        GuestPhase::Active => Stage::Ready,
+        GuestPhase::Ended | GuestPhase::Expired => Stage::GuestEnded,
+    }
+}
+
 fn stage_from_service_dto(stage: ServiceNodeStage) -> Stage {
     match stage {
+        ServiceNodeStage::Guest(phase) => guest_page(phase),
         ServiceNodeStage::New => Stage::New,
         ServiceNodeStage::Starting => Stage::Starting,
         ServiceNodeStage::Pairing => Stage::Pairing,
@@ -3503,32 +3859,20 @@ fn stage_from_service_dto(stage: ServiceNodeStage) -> Stage {
     }
 }
 
-pub(crate) fn stage_from_status(
-    recovery_saved: bool,
-    membership_ended: bool,
-    manual_rejected: bool,
-    admission: AdmissionStage,
-    admission_progress: Option<ApplicationProgress>,
-) -> Stage {
-    if !recovery_saved {
+pub(crate) fn stage_from_status(status: &ClientStatus) -> Stage {
+    if !status.recovery_saved {
         Stage::Recovery
-    } else if membership_ended {
+    } else if status.membership_ended {
         Stage::Removed
-    } else if manual_rejected {
+    } else if status.manual_rejected {
         Stage::Rejected
-    } else if admission == AdmissionStage::Complete {
-        Stage::Ready
-    } else if matches!(
-        admission,
-        AdmissionStage::Approved | AdmissionStage::PendingMaterials
-    ) {
-        Stage::Saving
-    } else if admission == AdmissionStage::AwaitingApproval
-        && admission_progress == Some(ApplicationProgress::Delivered)
-    {
-        Stage::AwaitingApproval
     } else {
-        Stage::Contacting
+        match status.manual_join_phase() {
+            ManualJoinPhase::Contacting => Stage::Contacting,
+            ManualJoinPhase::AwaitingApproval => Stage::AwaitingApproval,
+            ManualJoinPhase::Joining => Stage::Saving,
+            ManualJoinPhase::Complete => Stage::Ready,
+        }
     }
 }
 
@@ -3554,6 +3898,282 @@ fn request_id(request: &AdmissionRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn manual_join_snapshots_follow_delivery_of_the_same_request() {
+        use miocube_types::desktop_stream::CtrlAltDelOutcome;
+        use miopunch_native_probe::{
+            admission_progress::ApplicationProgress,
+            desktop_stream::SasDispatcher,
+            resources::{ResourceConfig, ResourceTable},
+            windows_service::{
+                AgentBridgeHub,
+                config::ServiceConfig,
+                leases::LeaseRegistry,
+                user_bridge::{UserBridgeCancellationToken as CancellationToken, UserBridgeHub},
+            },
+        };
+
+        struct NoopSas;
+        impl SasDispatcher for NoopSas {
+            fn send_ctrl_alt_del(&self) -> (CtrlAltDelOutcome, Option<String>) {
+                (CtrlAltDelOutcome::Unavailable, None)
+            }
+        }
+
+        async fn assert_snapshots(
+            standalone: &mut Controller,
+            control: &UserControlClient,
+            stage: Stage,
+            wire_stage: ServiceNodeStage,
+        ) {
+            standalone.refresh().await;
+            assert_eq!(standalone.state.lock().unwrap().stage, stage);
+            let response = control
+                .call(UserControlRequest::GetUiSnapshot)
+                .await
+                .unwrap();
+            let UserControlResponse::UiSnapshot { snapshot } = response else {
+                panic!("unexpected GetUiSnapshot response: {response:?}");
+            };
+            assert_eq!(snapshot.stage, wire_stage);
+            assert_eq!(stage_from_service_dto(snapshot.stage), stage);
+        }
+
+        let base = std::env::temp_dir().join(format!("miocube-manual-join-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        let resources = ResourceConfig::with_defaults(ResourceTable {
+            revision: 2,
+            resources: Vec::new(),
+        });
+        let provider = NativeClient::create_with_resources(
+            base.join("provider"),
+            Ipv4Addr::LOCALHOST,
+            resources.clone(),
+        )
+        .await
+        .unwrap();
+        provider
+            .export_recovery_card(Some("test passphrase"))
+            .await
+            .unwrap();
+        provider.acknowledge_recovery_saved().await.unwrap();
+        let invitation = provider.invitation().await.unwrap();
+        let applicant = Arc::new(
+            NativeClient::join_with_resources(
+                base.join("node"),
+                &invitation,
+                Ipv4Addr::LOCALHOST,
+                resources,
+            )
+            .await
+            .unwrap(),
+        );
+        let (selection_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut standalone = Controller::new(
+            base.clone(),
+            WorkerOptions::default(),
+            Arc::new(Mutex::new(Snapshot::default())),
+            #[cfg(windows)]
+            ActiveClient::default(),
+            selection_tx,
+        );
+        standalone.attach_client(applicant.clone());
+
+        // Drive admission explicitly so the service retry loop cannot advance between reads.
+        let node_work = CancellationToken::new();
+        node_work.cancel();
+        let config =
+            ServiceConfig::new(Some("MioCubeJoinTest".into()), Some(base.clone())).unwrap();
+        let hub = UserBridgeHub::with_service_node_host(
+            config,
+            AgentBridgeHub::new(Arc::new(NoopSas)),
+            LeaseRegistry::new(),
+            None,
+            Arc::new(Mutex::new(None)),
+            node_work,
+        );
+        let host = hub.service_node_host().unwrap();
+        host.set_external_client(Some(applicant.clone())).await;
+        let conn = CancellationToken::new();
+        let (control, server) = hub
+            .connect_control_duplex(5102, 1, conn.clone())
+            .await
+            .unwrap();
+
+        let created = applicant.admission_attempt().await.unwrap().unwrap();
+        assert_eq!(created.progress, ApplicationProgress::Created);
+        assert_snapshots(
+            &mut standalone,
+            &control,
+            Stage::Contacting,
+            ServiceNodeStage::Contacting,
+        )
+        .await;
+
+        assert_eq!(
+            applicant.request_admission(&invitation).await.unwrap(),
+            AdmissionStage::AwaitingApproval
+        );
+        let delivered = applicant.admission_attempt().await.unwrap().unwrap();
+        assert_eq!(delivered.request_id, created.request_id);
+        assert_eq!(delivered.progress, ApplicationProgress::Delivered);
+        assert_snapshots(
+            &mut standalone,
+            &control,
+            Stage::AwaitingApproval,
+            ServiceNodeStage::WaitingApproval,
+        )
+        .await;
+
+        let request = provider.requests().await.unwrap().pop().unwrap();
+        assert_eq!(request.request_id, created.request_id);
+        let approved = provider.approve(&request).await.unwrap();
+        assert_eq!(approved, AdmissionStage::Approved);
+        // Approved is a provider result; the applicant sees PendingMaterials on receipt.
+        assert_eq!(
+            crate::node::stage_from_status(&ClientStatus {
+                admission: approved,
+                ..applicant.status().await
+            }),
+            Stage::Saving
+        );
+        assert_eq!(
+            applicant.receive_authorization(&invitation).await.unwrap(),
+            AdmissionStage::PendingMaterials
+        );
+        assert_snapshots(
+            &mut standalone,
+            &control,
+            Stage::Saving,
+            ServiceNodeStage::Joining,
+        )
+        .await;
+
+        assert_eq!(
+            applicant.request_admission(&invitation).await.unwrap(),
+            AdmissionStage::Complete
+        );
+        assert_snapshots(
+            &mut standalone,
+            &control,
+            Stage::Ready,
+            ServiceNodeStage::Ready,
+        )
+        .await;
+
+        conn.cancel();
+        server.await.unwrap().unwrap();
+        drop(standalone);
+        drop(applicant);
+        host.shutdown().await;
+        provider.close().await.unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn virtual_network_ipc_edits_only_the_named_offer_and_selector() {
+        use miocube_types::{
+            host_ipc::HostControlCall,
+            virtual_network::{VirtualNetworkProto, VirtualNetworkSelectorDto},
+        };
+        use serde_json::json;
+
+        #[derive(Default)]
+        struct RecordingControl(Mutex<Vec<UserControlRequest>>);
+
+        impl HostControl for RecordingControl {
+            fn call(&self, request: UserControlRequest) -> HostControlCall<'_> {
+                self.0.lock().unwrap().push(request);
+                Box::pin(async { Ok(UserControlResponse::Ok) })
+            }
+
+            fn try_force_release_desktop_input(&self) -> bool {
+                false
+            }
+        }
+
+        let control = RecordingControl::default();
+        let offer_id = DigestId::from_bytes([7; 32]);
+        let provider = VerifyingKeyId::from_bytes([1; 32]);
+        let peer = VerifyingKeyId::from_bytes([2; 32]);
+        let selector = VirtualNetworkSelectorDto {
+            proto: Some(VirtualNetworkProto::Tcp),
+            port_start: Some(443),
+            port_end: Some(443),
+        };
+        for action in [
+            Action::ApproveSubnetRoute {
+                offer_id,
+                route_id: None,
+                priority: None,
+            },
+            Action::SetSubnetRule {
+                provider: Some(provider),
+                route_id: "office".into(),
+                peers: vec![peer],
+                sub_prefix: Some("192.168.10.0/25".into()),
+                selector: selector.clone(),
+                effect: None,
+            },
+            Action::AcceptSubnetRoute {
+                route_id: "office".into(),
+                mode: miocube_types::virtual_network::SubnetAcceptMode::Via6,
+                preferred_provider: None,
+            },
+        ] {
+            service_ipc::perform_virtual_network(&control, action)
+                .await
+                .unwrap();
+        }
+        let requests: Vec<_> = control
+            .0
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|request| serde_json::to_value(request).unwrap())
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                json!({"op": "approve_subnet_route", "offer_id": offer_id, "route_id": null, "priority": null}),
+                json!({"op": "set_subnet_rule", "provider": provider, "route_id": "office",
+                "peer": peer, "sub_prefix": "192.168.10.0/25", "selector": selector, "effect": null}),
+                json!({"op": "accept_subnet_route", "route_id": "office", "enabled": true, "via6": true}),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "android")]
+    #[tokio::test]
+    async fn android_onboarding_releases_the_lease_before_service_start() {
+        let base = std::env::temp_dir().join(format!(
+            "miocube-nsh-android-onboarding-{}",
+            std::process::id()
+        ));
+        let (selection_tx, _selection_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut node = Controller::new(
+            base.clone(),
+            WorkerOptions::default(),
+            Arc::new(Mutex::new(Snapshot::default())),
+            selection_tx,
+        );
+        node.open().await.unwrap();
+        assert_eq!(node.state.lock().unwrap().stage, Stage::New);
+        assert!(node.lease.is_none());
+
+        node.create_standalone(None).await.unwrap();
+        assert!(node.client.is_none());
+        assert!(node.path.join("node.key").is_file());
+        let lease = HostLease::acquire(&node.path).unwrap();
+        let client = NativeClient::open(lease.directory(), Ipv4Addr::UNSPECIFIED)
+            .await
+            .unwrap();
+        client.close().await.unwrap();
+        drop(lease);
+        std::fs::remove_dir_all(base).unwrap();
+    }
     use miocube_types::clipboard::ClipboardCapability;
     use miopunch_native_probe::{
         service_policy::ServiceRule, windows_service::user_bridge::VerifyingKey,
@@ -3600,7 +4220,7 @@ mod tests {
 
         let host = FakeHost::default();
         let host_control = NodeBackend::Service(&host);
-        let mut controller = FileController::default();
+        let mut controller = FileController::new(tokio::sync::mpsc::unbounded_channel().0);
         let error = controller
             .perform(&host_control, shares::Action::Receive(true))
             .await
@@ -3612,7 +4232,10 @@ mod tests {
             .unwrap();
         for allowed in [true, false] {
             controller
-                .perform(&host_control, shares::Action::Access("peer".into(), allowed))
+                .perform(
+                    &host_control,
+                    shares::Action::Access("peer".into(), allowed),
+                )
                 .await
                 .unwrap();
         }
@@ -3633,7 +4256,8 @@ mod tests {
             shares: Vec::new(),
             tasks: Vec::new(),
         };
-        let files = FileController::default().snapshot(dto.into());
+        let files =
+            FileController::new(tokio::sync::mpsc::unbounded_channel().0).snapshot(dto.into());
         assert_eq!(files.allowed_peers, vec!["peer".to_owned()]);
     }
 
@@ -3643,7 +4267,10 @@ mod tests {
             HostControl, HostControlCall, UserControlRequest, UserControlResponse,
         };
 
-        struct Host(std::sync::Mutex<std::collections::VecDeque<usize>>);
+        struct Host {
+            attempts: Mutex<std::collections::VecDeque<usize>>,
+            paths: Vec<PathBuf>,
+        }
 
         impl HostControl for Host {
             fn call(&self, request: UserControlRequest) -> HostControlCall<'_> {
@@ -3651,11 +4278,8 @@ mod tests {
                     panic!("unexpected host request: {request:?}");
                 };
                 assert_eq!(peer, "peer");
-                assert_eq!(
-                    paths,
-                    [PathBuf::from("first.txt"), PathBuf::from("second.txt")]
-                );
-                let attempt = self.0.lock().unwrap().pop_front().unwrap();
+                assert_eq!(paths, self.paths);
+                let attempt = self.attempts.lock().unwrap().pop_front().unwrap();
                 Box::pin(async move {
                     match attempt {
                         1 => Err("control pipe disconnected".into()),
@@ -3672,42 +4296,62 @@ mod tests {
             }
         }
 
-        let host = Host(std::sync::Mutex::new(std::collections::VecDeque::from([
-            1, 2, 3,
-        ])));
-        let mut controller = FileController::default();
-        controller.set_paths(vec!["first.txt".into(), "second.txt".into()]);
-        let selected = controller.selection.as_ref().unwrap().0.clone();
-        let submit = || shares::Action::Submit {
-            selection: selected.id,
-            peer: "peer".into(),
+        let dir =
+            std::env::temp_dir().join(format!("miocube-service-share-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let host = Host {
+            attempts: Mutex::new([1, 2, 3].into()),
+            paths: vec![dir.join("first.txt"), dir.join("second.txt")],
         };
+        let target = NodeBackend::Service(&host);
+        let mut controller = FileController::new(tokio::sync::mpsc::unbounded_channel().0);
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
             .block_on(async {
+                controller
+                    .perform(&target, shares::Action::Select(host.paths.clone()))
+                    .await
+                    .unwrap();
+                let selected = controller.selected().unwrap().clone();
+                assert_eq!(selected.names, ["first.txt", "second.txt"]);
+                let (done, receiver) = std::sync::mpsc::channel();
+                drop(receiver);
+                assert!(
+                    controller
+                        .select_external(
+                            Ok(NodeBackend::Service(&host)),
+                            vec![dir.join("replacement.txt")],
+                            done
+                        )
+                        .is_err()
+                );
+                assert!(controller.selected() == Some(&selected));
+
+                // Selection must work before the files exist. The companion may
+                // authorize them only now, when submitting to a specific peer.
+                for path in &host.paths {
+                    std::fs::write(path, b"file").unwrap();
+                }
+                let submit = || shares::Action::Submit {
+                    selection: selected.id,
+                    peer: "peer".into(),
+                };
                 for expected in ["control pipe disconnected", "不能接收文件"] {
                     assert_eq!(
                         controller
-                            .perform(&NodeBackend::Service(&host), submit())
+                            .perform(&target, submit())
                             .await
                             .unwrap_err()
                             .to_string(),
                         expected
                     );
-                    assert!(
-                        controller
-                            .selection
-                            .as_ref()
-                            .is_some_and(|(selection, _)| selection == &selected)
-                    );
+                    assert!(controller.selected() == Some(&selected));
                 }
-                controller
-                    .perform(&NodeBackend::Service(&host), submit())
-                    .await
-                    .unwrap();
-                assert!(controller.selection.is_none());
+                controller.perform(&target, submit()).await.unwrap();
+                assert!(controller.selected().is_none());
             });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -3750,6 +4394,7 @@ mod tests {
         apply_service_pairing_code(&mut view, Stage::Ready, None);
         assert_eq!(view.code, "invite");
     }
+    #[cfg(not(target_os = "android"))]
     #[tokio::test]
     async fn standalone_recovery_export_encrypts_before_recording_export() {
         use miopunch_native_probe::recovery_card::RecoveryCard;
@@ -3777,29 +4422,55 @@ mod tests {
         );
         node.set_client(client);
         let path = base.join("card.txt");
-        let empty = node
-            .perform(Action::ExportRecovery {
-                path: path.clone(),
-                passphrase: LocalApiSecret::default(),
-                receipt: None,
+        async fn prepare(
+            node: &mut Controller,
+            passphrase: &str,
+        ) -> Result<super::super::PreparedRecoveryFile, String> {
+            let (receipt, result) = tokio::sync::oneshot::channel();
+            node.perform(Action::PrepareRecoveryFile {
+                passphrase: passphrase.to_owned().into(),
+                receipt,
             })
             .await
-            .unwrap_err();
-        assert_eq!(
-            empty.to_string(),
-            super::super::RECOVERY_PASSPHRASE_REQUIRED
-        );
+            .unwrap();
+            result.await.unwrap()
+        }
+
+        let empty = prepare(&mut node, "").await.err().unwrap();
+        assert_eq!(empty, super::super::RECOVERY_PASSPHRASE_REQUIRED);
+        let passphrase = "standalone card test passphrase";
+        // Dismissing the desktop picker drops the prepared file without delivery.
+        drop(prepare(&mut node, passphrase).await.unwrap());
         assert!(!path.exists());
         assert_eq!(
             node.client().unwrap().status().await.recovery_exported,
             Some(false)
         );
 
-        let passphrase = "standalone card test passphrase";
-        node.perform(Action::ExportRecovery {
-            path: path.clone(),
-            passphrase: passphrase.to_owned().into(),
-            receipt: None,
+        let stale = prepare(&mut node, passphrase).await.unwrap();
+        node.standalone_down().await.unwrap();
+        node.open_saved_standalone().await.unwrap();
+        let (receipt, result) = tokio::sync::oneshot::channel();
+        node.perform(Action::SaveRecoveryFile {
+            file: stale,
+            destination: base.join("original-node-card.txt"),
+            receipt,
+        })
+        .await
+        .unwrap();
+        assert!(result.await.unwrap().is_err());
+        assert_eq!(
+            node.client().unwrap().status().await.recovery_exported,
+            Some(false)
+        );
+
+        let file = prepare(&mut node, passphrase).await.unwrap();
+        let (receipt, closed_form) = tokio::sync::oneshot::channel();
+        drop(closed_form);
+        node.perform(Action::SaveRecoveryFile {
+            file,
+            destination: path.clone(),
+            receipt,
         })
         .await
         .unwrap();
@@ -3810,6 +4481,8 @@ mod tests {
             node.client().unwrap().status().await.recovery_exported,
             Some(true)
         );
+
+        assert!(!node.client().unwrap().status().await.recovery_saved);
 
         node.close().await.unwrap();
         std::fs::remove_dir_all(base).unwrap();

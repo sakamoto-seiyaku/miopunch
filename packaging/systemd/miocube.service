@@ -3,9 +3,14 @@ Description=MioCube local daemon
 After=network.target
 
 [Service]
-# HostLease uses a sibling lock file; prepare it before sandboxing the daemon.
-ExecStartPre=+/usr/bin/touch /var/lib/miocube.host-lock
+# Provision the miocube system user and group, and a 0600
+# /var/lib/miocube.host-lock owned by miocube:miocube before starting the unit.
+# HostLease needs this sibling file writable; /var/lib itself stays read-only.
+# For non-root ICMP echo sockets, net.ipv4.ping_group_range must include
+# the numeric GID of the miocube group.
 ExecStart=/usr/local/bin/miocube daemon --data-dir /var/lib/miocube --socket /run/miocube/localapi.sock
+User=miocube
+Group=miocube
 StateDirectory=miocube
 StateDirectoryMode=0700
 RuntimeDirectory=miocube
@@ -13,11 +18,17 @@ RuntimeDirectoryMode=0755
 Restart=on-failure
 RestartSec=3s
 NoNewPrivileges=yes
+# LAN forwarding requires SO_BINDTOIFINDEX on a fresh socket under this UID
+# (normally Linux 5.7+ for unprivileged first bind, or a backport).
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 UMask=0077
-ReadWritePaths=-/var/lib/miocube.host-lock
+ReadWritePaths=/var/lib/miocube.host-lock
 
 [Install]
 WantedBy=multi-user.target

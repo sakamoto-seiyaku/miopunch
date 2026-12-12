@@ -47,6 +47,9 @@ impl Root {
         let (size, source) = match selected {
             Ok((size, source)) => (size, Ok(source)),
             Err(e) if cancelled.load(Ordering::Relaxed) => return Err(e),
+            Err(e) if e.get_ref().is_some_and(|err| err.is::<fs::TreeLimit>()) => {
+                (0, Err(e.to_string()))
+            }
             Err(e) => (0, Err(format!("{}: {e}", path.display()))),
         };
         Ok(Self {
@@ -117,20 +120,12 @@ impl TreeSource {
                 ));
             }
             let dir = tree.open_directory(parent)?;
-            for name in fs::names(&dir)? {
+            let remaining = file_transfer::MAX_TREE_ENTRIES - tree.count();
+            for name in fs::names_bounded(&dir, remaining)? {
                 if cancelled.load(Ordering::Relaxed) {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "file selection cancelled",
-                    ));
-                }
-                if tree.entries.len() as u64 >= file_transfer::MAX_TREE_ENTRIES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "directory exceeds maximum {} entries",
-                            file_transfer::MAX_TREE_ENTRIES
-                        ),
                     ));
                 }
                 let display = path.join(&name);
@@ -142,17 +137,7 @@ impl TreeSource {
                 let identity = file_identity(&file)?;
                 let id = tree.entries.len() as u64 + 1;
                 let (kind, version) = if meta.is_dir() {
-                    if depth >= file_transfer::MAX_TREE_DEPTH {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "{}: directory exceeds maximum depth {}",
-                                display.display(),
-                                file_transfer::MAX_TREE_DEPTH
-                            ),
-                        ));
-                    }
-                    dirs.push_back((id, depth + 1, display));
+                    dirs.push_back((id, fs::child_directory_depth(depth)?, display));
                     (TreeKind::Directory, None)
                 } else {
                     let size = meta.len();
@@ -1313,25 +1298,37 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn tree_source_enforces_depth_limit_and_verifies_file_version_on_demand() {
+    #[test]
+    fn directory_at_depth_128_accepts_a_file_but_not_a_subdirectory() {
         let tmp = tempdir().unwrap();
-
-        // 1. Directory deeper than MAX_TREE_DEPTH (128) is rejected during scan.
-        let deep_root = tmp.path().join("too_deep");
-        std::fs::create_dir(&deep_root).unwrap();
-        let mut parent = fs::open_root(&deep_root, true).unwrap();
-        for level in 0..=file_transfer::MAX_TREE_DEPTH {
-            parent = fs::create_dir(&parent, &format!("d{level}")).unwrap();
+        let root = tmp.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        let mut parent = fs::open_root(&root, true).unwrap();
+        for _ in 0..128 {
+            parent = fs::create_dir(&parent, "d").unwrap();
         }
-        drop(parent);
-        let selected = Root::select(deep_root).unwrap();
-        assert!(
-            selected.source.is_err(),
-            "tree deeper than MAX_TREE_DEPTH must be rejected during scan"
+        fs::create_file(&parent, "leaf").unwrap();
+        let Outgoing::Directory(tree) = Root::select(root.clone()).unwrap().source.unwrap() else {
+            panic!("expected directory source");
+        };
+        assert_eq!(tree.count(), 129);
+        let leaf = tree.manifest_entry(128).unwrap();
+        assert_eq!(
+            (leaf.id, leaf.parent, leaf.name.as_str()),
+            (129, 128, "leaf")
         );
+        assert!(matches!(leaf.kind, TreeKind::File { .. }));
 
-        // 2. Files are opened on demand during prepare() and changes are detected via FileVersion.
+        fs::create_dir(&parent, "extra").unwrap();
+        assert_eq!(
+            Root::select(root).unwrap().source.err().as_deref(),
+            Some("子目录超过 128 层，请从更深一级的目录开始分享")
+        );
+    }
+
+    #[tokio::test]
+    async fn tree_source_verifies_file_version_on_demand() {
+        let tmp = tempdir().unwrap();
         let normal_root = tmp.path().join("normal");
         std::fs::create_dir_all(normal_root.join("sub")).unwrap();
         let file_a = normal_root.join("sub/a.txt");

@@ -67,7 +67,7 @@ enum ActiveViewerInput {
 }
 
 enum RouteMonitor {
-    Direct(Option<iroh::endpoint::MemberConnection>),
+    Direct(Option<super::DesktopPathMonitor>),
     Proxy(watch::Receiver<Option<(MemberPathKind, Option<u64>)>>),
 }
 
@@ -117,13 +117,13 @@ impl ActiveViewer {
     ) {
         match self {
             Self::Direct(v) => {
-                let conn = v.transport.member_connection();
+                let monitor = v.path_monitor.clone();
                 let (video, input, audio) = v.into_parts_with_audio();
                 (
                     ActiveViewerVideo::Direct(video),
                     ActiveViewerInput::Direct(input),
                     ViewerAudioSource::Direct(audio),
-                    RouteMonitor::Direct(conn),
+                    RouteMonitor::Direct(monitor),
                 )
             }
             Self::Proxy(p) => {
@@ -492,7 +492,7 @@ async fn play<P: WindowsVideoPresenter>(
     };
 
     let mut prefs_rx = prefs_store.subscribe();
-    let (mut last_prefs_rev, initial_prefs) = *prefs_rx.borrow_and_update();
+    let (initial_rev, initial_prefs) = *prefs_rx.borrow_and_update();
     let vsync_flag = Arc::new(AtomicBool::new(initial_prefs.vsync));
     let audio_controls = ViewerAudioControls::from_prefs(initial_prefs);
     status.set_audio_prefs(
@@ -533,22 +533,22 @@ async fn play<P: WindowsVideoPresenter>(
     let mut retrying = false;
     let mut ever_presented = false;
     let mut issue = None;
-    let direct_runtime = match source {
-        ViewerOpenSource::Direct(client) => Some(client.runtime()),
-        ViewerOpenSource::ServicePipe { .. } => None,
+    let monitor = window.monitor_size();
+    let mut preferences = ViewerPreferenceConsumer {
+        last_rev: initial_rev,
+        settings: session_settings(initial_prefs, monitor),
+        monitor,
+        vsync: &vsync_flag,
+        apply_audio: &|prefs| audio_controls.apply_prefs(prefs),
+        status: &status,
+        set_window: &|prefs| window.set_prefs(prefs),
     };
-    let classify: Option<
-        Box<dyn Fn(&iroh::TransportAddr) -> Option<MemberPathKind> + Send + Sync>,
-    > = direct_runtime
-        .as_ref()
-        .map(|resource| Box::new(resource.resources.member_path_classifier()) as _);
-    let mut settings = session_settings(initial_prefs, window.monitor_size());
 
     let result = 'watch: loop {
-        let codec = settings.codec;
+        let codec = preferences.settings.codec;
         status.transition(phase, Some(codec), issue.take());
         let dial_target = &target;
-        let dial_settings = settings;
+        let dial_settings = preferences.settings;
         let attempt = async move {
             if retrying {
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -594,7 +594,7 @@ async fn play<P: WindowsVideoPresenter>(
         };
         tokio::pin!(open);
         let viewer = loop {
-            let result = tokio::select! {
+            let change = tokio::select! {
                 biased;
                 _ = closed.cancelled() => break 'watch Ok(()),
                 _ = stop_viewer.cancelled() => break 'watch Ok(()),
@@ -602,26 +602,8 @@ async fn play<P: WindowsVideoPresenter>(
                     if changed.is_err() {
                         break 'watch Ok(());
                     }
-                    let (rev, next_prefs) = *prefs_rx.borrow_and_update();
-                    if rev == last_prefs_rev {
-                        continue;
-                    }
-                    last_prefs_rev = rev;
-                    vsync_flag.store(next_prefs.vsync, Ordering::Release);
-                    audio_controls.apply_prefs(next_prefs);
-                    status.set_audio_prefs(next_prefs.audio_enabled, next_prefs.audio_volume_percent);
-                    window.set_prefs(next_prefs);
-                    let next_settings =
-                        session_settings(next_prefs, window.monitor_size());
-                    if next_settings != settings {
-                        settings = next_settings;
-                        phase = ViewerPhase::Switching;
-                        issue = None;
-                        retrying = false;
-                        deadline = Instant::now() + RECOVERY_BUDGET;
-                        continue 'watch;
-                    }
-                    continue;
+                    let snapshot = *prefs_rx.borrow_and_update();
+                    ViewerPreferenceChange::Saved(snapshot, PrefsSource::Viewer)
                 }
                 signal = signals.recv() => {
                     let Some(signal) = signal else {
@@ -629,50 +611,17 @@ async fn play<P: WindowsVideoPresenter>(
                     };
                     match signal {
                         WindowSignal::UpdatePrefs(patch) => {
-                            if let Ok((rev, saved)) = prefs_store.apply_patch(patch) {
-                                last_prefs_rev = rev;
-                                vsync_flag.store(saved.vsync, Ordering::Release);
-                                audio_controls.apply_prefs(saved);
-                                status.set_audio_prefs(saved.audio_enabled, saved.audio_volume_percent);
-                                window.set_prefs(saved);
-                                let next_settings = session_settings(saved, window.monitor_size());
-                                if next_settings != settings {
-                                    settings = next_settings;
-                                    phase = ViewerPhase::Switching;
-                                    issue = None;
-                                    retrying = false;
-                                    deadline = Instant::now() + RECOVERY_BUDGET;
-                                    continue 'watch;
-                                }
-                            }
+                            let Ok(snapshot) = prefs_store.apply_patch(patch) else { continue };
+                            ViewerPreferenceChange::Saved(snapshot, PrefsSource::Viewer)
                         }
                         WindowSignal::SelectDisplay(id) => {
-                            if settings.display_id != Some(id) {
-                                if let Ok((rev, saved)) =
-                                    prefs_store.update(|prefs| prefs.display_id = Some(id))
-                                {
-                                    last_prefs_rev = rev;
-                                    window.set_prefs(saved);
-                                }
-                                settings.display_id = Some(id);
-                                phase = ViewerPhase::Switching;
-                                issue = None;
-                                retrying = false;
-                                deadline = Instant::now() + RECOVERY_BUDGET;
-                                continue 'watch;
-                            }
+                            let Ok(change) = ViewerPreferenceChange::select_display(
+                                &prefs_store, id, PrefsSource::Viewer,
+                            ) else { continue };
+                            change
                         }
                         WindowSignal::ClientMonitor { width, height } => {
-                            if settings.host_display_mode == HostDisplayMode::UseClient
-                                && settings.client_monitor_size != Some((width, height))
-                            {
-                                settings.client_monitor_size = Some((width, height));
-                                phase = ViewerPhase::Switching;
-                                issue = None;
-                                retrying = false;
-                                deadline = Instant::now() + RECOVERY_BUDGET;
-                                continue 'watch;
-                            }
+                            ViewerPreferenceChange::Monitor(width, height)
                         }
                         WindowSignal::Resized { width, height } => {
                             resize_idle_presenter(
@@ -682,10 +631,10 @@ async fn play<P: WindowsVideoPresenter>(
                                 vsync_flag.load(Ordering::Acquire),
                                 ever_presented,
                             );
+                            continue;
                         }
-                        WindowSignal::Input { .. } | WindowSignal::SendCtrlAltDel => {}
+                        WindowSignal::Input { .. } | WindowSignal::SendCtrlAltDel => continue,
                     }
-                    continue;
                 }
                 cmd = async {
                     match commands.as_mut() {
@@ -698,22 +647,29 @@ async fn play<P: WindowsVideoPresenter>(
                     }
                     continue;
                 }
-                result = &mut open => result,
-            };
-            match result {
-                Ok(viewer) => break viewer,
-                Err(error) => {
-                    let switch_handoff_busy = phase == ViewerPhase::Switching
-                        && stream_issue_from_error(&error) == StreamIssue::Busy;
-                    let can_retry = (retry_open(&error) || switch_handoff_busy)
-                        && ((!product && phase != ViewerPhase::Connecting)
-                            || Instant::now() < deadline);
-                    if !can_retry {
-                        break 'watch Err(error);
+                result = &mut open => match result {
+                    Ok(viewer) => break viewer,
+                    Err(error) => {
+                        let switch_handoff_busy = phase == ViewerPhase::Switching
+                            && stream_issue_from_error(&error) == StreamIssue::Busy;
+                        let can_retry = (retry_open(&error) || switch_handoff_busy)
+                            && ((!product && phase != ViewerPhase::Connecting)
+                                || Instant::now() < deadline);
+                        if !can_retry {
+                            break 'watch Err(error);
+                        }
+                        retrying = true;
+                        continue 'watch;
                     }
-                    retrying = true;
-                    continue 'watch;
-                }
+                },
+            };
+            let action = preferences.apply(change, PrefsPhase::Opening);
+            if action == PrefsAction::Redial {
+                phase = ViewerPhase::Switching;
+                issue = None;
+                retrying = false;
+                deadline = Instant::now() + RECOVERY_BUDGET;
+                continue 'watch;
             }
         };
 
@@ -758,14 +714,13 @@ async fn play<P: WindowsVideoPresenter>(
         let (session, returned_presenter) = play_attempt(
             viewer,
             active_presenter,
-            &mut settings,
+            &mut preferences,
             &window,
             &mut signals,
             &mut generation,
             evidence,
             &prefs_store,
             &mut prefs_rx,
-            &mut last_prefs_rev,
             &vsync_flag,
             &audio_controls,
             audio_backend.as_ref(),
@@ -773,7 +728,6 @@ async fn play<P: WindowsVideoPresenter>(
             &stop_viewer,
             &status,
             product,
-            classify.as_deref(),
             &mut presented,
         )
         .await;
@@ -814,6 +768,118 @@ fn session_settings(prefs: ViewerPrefs, monitor: Option<(u32, u32)>) -> StreamSe
         .then_some(monitor)
         .flatten();
     settings
+}
+
+/// A store revision names a complete snapshot, regardless of which field its writer edited.
+struct ViewerPreferenceConsumer<'a> {
+    last_rev: u64,
+    settings: StreamSettings,
+    monitor: Option<(u32, u32)>,
+    vsync: &'a AtomicBool,
+    apply_audio: &'a (dyn Fn(ViewerPrefs) + Sync),
+    status: &'a PlaybackStatus,
+    set_window: &'a (dyn Fn(ViewerPrefs) + Sync),
+}
+
+enum ViewerPreferenceChange {
+    Saved((u64, ViewerPrefs), PrefsSource),
+    Monitor(u32, u32),
+}
+
+impl ViewerPreferenceChange {
+    fn select_display(store: &ViewerPrefsStore, id: u32, source: PrefsSource) -> io::Result<Self> {
+        let saved = store.update(|prefs| prefs.display_id = Some(id))?;
+        Ok(Self::Saved(saved, source))
+    }
+}
+
+enum PrefsSource {
+    Viewer,
+    HostTopology,
+}
+
+enum PrefsPhase<'a> {
+    Opening,
+    Playing(&'a mut DisplayAdoptionGuard),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PrefsAction {
+    None,
+    Redial,
+    SetAudioEnabled(bool),
+    UpdateSettings { codec_changed: bool },
+}
+
+impl ViewerPreferenceConsumer<'_> {
+    fn apply(&mut self, change: ViewerPreferenceChange, phase: PrefsPhase<'_>) -> PrefsAction {
+        match change {
+            ViewerPreferenceChange::Saved(snapshot, source) => {
+                self.consume(snapshot, source, phase)
+            }
+            ViewerPreferenceChange::Monitor(width, height) => {
+                self.set_monitor((width, height), phase)
+            }
+        }
+    }
+
+    fn consume(
+        &mut self,
+        (rev, prefs): (u64, ViewerPrefs),
+        source: PrefsSource,
+        phase: PrefsPhase<'_>,
+    ) -> PrefsAction {
+        if rev <= self.last_rev {
+            return PrefsAction::None;
+        }
+        self.vsync.store(prefs.vsync, Ordering::Release);
+        (self.apply_audio)(prefs);
+        self.status
+            .set_audio_prefs(prefs.audio_enabled, prefs.audio_volume_percent);
+        (self.set_window)(prefs);
+
+        if matches!(source, PrefsSource::HostTopology) {
+            // The host already selected this display. Other merged fields still need comparison.
+            self.settings.display_id = prefs.display_id;
+        }
+        let action = self.transition(session_settings(prefs, self.monitor), phase);
+        self.last_rev = rev;
+        action
+    }
+
+    fn set_monitor(&mut self, size: (u32, u32), phase: PrefsPhase<'_>) -> PrefsAction {
+        self.monitor = Some(size);
+        let mut next = self.settings;
+        if next.host_display_mode == HostDisplayMode::UseClient {
+            next.client_monitor_size = self.monitor;
+        }
+        self.transition(next, phase)
+    }
+
+    fn transition(&mut self, next: StreamSettings, phase: PrefsPhase<'_>) -> PrefsAction {
+        let previous = std::mem::replace(&mut self.settings, next);
+        if next == previous {
+            return PrefsAction::None;
+        }
+        let PrefsPhase::Playing(display_guard) = phase else {
+            return PrefsAction::Redial;
+        };
+        let audio_only = StreamSettings {
+            audio_enabled: next.audio_enabled,
+            ..previous
+        };
+        if next == audio_only {
+            return PrefsAction::SetAudioEnabled(next.audio_enabled);
+        }
+        if previous.display_id != next.display_id
+            && let Some(id) = next.display_id
+        {
+            display_guard.request(id, Instant::now());
+        }
+        PrefsAction::UpdateSettings {
+            codec_changed: previous.codec != next.codec,
+        }
+    }
 }
 
 enum End {
@@ -1323,14 +1389,13 @@ impl DecodeWorkerState {
 async fn play_attempt<P: WindowsVideoPresenter>(
     viewer: ActiveViewer,
     mut presenter: P,
-    settings: &mut StreamSettings,
+    preferences: &mut ViewerPreferenceConsumer<'_>,
     window: &ViewerWindow,
     signals: &mut mpsc::Receiver<WindowSignal>,
     generation: &mut u64,
     evidence: Option<AttemptEvidence>,
     prefs_store: &ViewerPrefsStore,
     prefs_rx: &mut watch::Receiver<(u64, ViewerPrefs)>,
-    last_prefs_rev: &mut u64,
     vsync_flag: &Arc<AtomicBool>,
     audio_controls: &ViewerAudioControls,
     audio_backend: Option<&Arc<HwBackend>>,
@@ -1338,10 +1403,9 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     stop_viewer: &CancellationToken,
     status: &PlaybackStatus,
     product: bool,
-    classify: Option<&(dyn Fn(&iroh::TransportAddr) -> Option<MemberPathKind> + Send + Sync)>,
     presented: &mut bool,
 ) -> (Result<End, AttemptError>, Option<P>) {
-    let initial_codec = settings.codec;
+    let initial_codec = preferences.settings.codec;
     // Display the host actually captures (HostReady / DisplaysUpdated). The send
     // loop adopts it as the session request so a stale pick (unplugged display,
     // host fallback) can neither be silently deduplicated nor re-trigger a switch.
@@ -1455,9 +1519,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                 return Err(err);
                             }
                             state.last_client_size = (w, h);
-                            if !has_pending_frames
-                                && let Err(err) = presenter.present_last(vsync)
-                            {
+                            if !has_pending_frames && let Err(err) = presenter.present_last(vsync) {
                                 if is_device_lost(&err) {
                                     state.recover_device(
                                         &mut presenter,
@@ -1736,17 +1798,13 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     let (mut video, mut controls, audio_rx, mut route_monitor) = viewer.into_parts();
     let monitor_path = async {
         match &mut route_monitor {
-            RouteMonitor::Direct(connection) => {
+            RouteMonitor::Direct(monitor) => {
                 let mut clock = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     clock.tick().await;
-                    if let (Some(connection), Some(classify)) = (connection.as_ref(), classify) {
-                        let paths = connection.paths();
-                        let path = paths.iter().find(|path| path.is_selected());
-                        status.path(
-                            path.as_ref().and_then(|path| classify(path.remote_addr())),
-                            path.map(|path| path.rtt().as_millis() as u64),
-                        );
+                    if let Some(monitor) = monitor {
+                        let (kind, rtt) = monitor.kind_and_rtt();
+                        status.path(kind, rtt);
                     }
                 }
             }
@@ -1903,61 +1961,31 @@ async fn play_attempt<P: WindowsVideoPresenter>(
             if let Some(latest) = host_displays.lock().ok().and_then(|mut slot| slot.take()) {
                 display_guard.observe(latest);
             }
-            if let Some(active) = display_guard.next_adoptable(Instant::now())
-                && settings.display_id != Some(active)
-            {
-                settings.display_id = Some(active);
-                if let Ok((rev, saved)) =
-                    prefs_store.update(|prefs| prefs.display_id = Some(active))
-                {
-                    *last_prefs_rev = rev;
-                    window.set_prefs(saved);
-                }
-            }
+            let adopt_display = display_guard
+                .next_adoptable(Instant::now())
+                .filter(|&id| preferences.settings.display_id != Some(id));
             enum Outgoing {
                 Event(ViewerEvent, Instant),
                 Keyframe(u64, KeyframeReason),
-                UpdateSettings(StreamSettings),
-                SetAudioEnabled(bool),
+                Preferences(ViewerPreferenceChange),
                 SendCtrlAltDel,
                 Close,
             }
             let outgoing = tokio::select! {
                 biased;
                 _ = stop_viewer.cancelled() => Outgoing::Close,
+                Some(id) = std::future::ready(adopt_display) => {
+                    let Ok(change) = ViewerPreferenceChange::select_display(
+                        prefs_store, id, PrefsSource::HostTopology,
+                    ) else { continue };
+                    Outgoing::Preferences(change)
+                }
                 changed = prefs_rx.changed() => {
                     if changed.is_err() {
                         Outgoing::Close
                     } else {
-                        let (rev, next_prefs) = *prefs_rx.borrow_and_update();
-                        if rev == *last_prefs_rev {
-                            continue;
-                        }
-                        *last_prefs_rev = rev;
-                        vsync_flag.store(next_prefs.vsync, Ordering::Release);
-                        audio_controls.apply_prefs(next_prefs);
-                        status.set_audio_prefs(next_prefs.audio_enabled, next_prefs.audio_volume_percent);
-                        window.set_prefs(next_prefs);
-                        let next_settings = session_settings(next_prefs, window.monitor_size());
-                        if next_settings != *settings {
-                            let only_audio = next_settings.audio_enabled != settings.audio_enabled
-                                && StreamSettings {
-                                    audio_enabled: settings.audio_enabled,
-                                    ..next_settings
-                                } == *settings;
-                            if only_audio {
-                                Outgoing::SetAudioEnabled(next_settings.audio_enabled)
-                            } else {
-                                if next_settings.display_id != settings.display_id
-                                    && let Some(id) = next_settings.display_id
-                                {
-                                    display_guard.request(id, Instant::now());
-                                }
-                                Outgoing::UpdateSettings(next_settings)
-                            }
-                        } else {
-                            continue;
-                        }
+                        let snapshot = *prefs_rx.borrow_and_update();
+                        Outgoing::Preferences(ViewerPreferenceChange::Saved(snapshot, PrefsSource::Viewer))
                     }
                 }
                 _ = heartbeat.tick() => Outgoing::Event(ViewerEvent::KeepAlive, Instant::now()),
@@ -1977,61 +2005,18 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             continue;
                         }
                         WindowSignal::UpdatePrefs(patch) => {
-                            if let Ok((rev, saved)) = prefs_store.apply_patch(patch) {
-                                *last_prefs_rev = rev;
-                                vsync_flag.store(saved.vsync, Ordering::Release);
-                                audio_controls.apply_prefs(saved);
-                                status.set_audio_prefs(saved.audio_enabled, saved.audio_volume_percent);
-                                window.set_prefs(saved);
-                                let next_settings = session_settings(saved, window.monitor_size());
-                                if next_settings != *settings {
-                                    let only_audio = next_settings.audio_enabled != settings.audio_enabled
-                                        && StreamSettings {
-                                            audio_enabled: settings.audio_enabled,
-                                            ..next_settings
-                                        } == *settings;
-                                    if only_audio {
-                                        Outgoing::SetAudioEnabled(next_settings.audio_enabled)
-                                    } else {
-                                        if next_settings.display_id != settings.display_id
-                                            && let Some(id) = next_settings.display_id
-                                        {
-                                            display_guard.request(id, Instant::now());
-                                        }
-                                        Outgoing::UpdateSettings(next_settings)
-                                    }
-                                } else {
-                                    continue;
-                                }
-                            } else {
-                                continue;
-                            }
+                            let Ok(snapshot) = prefs_store.apply_patch(patch) else { continue };
+                            Outgoing::Preferences(ViewerPreferenceChange::Saved(snapshot, PrefsSource::Viewer))
                         }
                         WindowSignal::SelectDisplay(id) => {
-                            display_guard.request(id, Instant::now());
-                            if let Ok((rev, saved)) =
-                                prefs_store.update(|prefs| prefs.display_id = Some(id))
-                            {
-                                *last_prefs_rev = rev;
-                                window.set_prefs(saved);
-                            }
-                            Outgoing::UpdateSettings(StreamSettings {
-                                display_id: Some(id),
-                                ..*settings
-                            })
+                            let Ok(change) = ViewerPreferenceChange::select_display(
+                                prefs_store, id, PrefsSource::Viewer,
+                            ) else { continue };
+                            Outgoing::Preferences(change)
                         }
-                        WindowSignal::ClientMonitor { width, height } => {
-                            if settings.host_display_mode == HostDisplayMode::UseClient
-                                && settings.client_monitor_size != Some((width, height))
-                            {
-                                Outgoing::UpdateSettings(StreamSettings {
-                                    client_monitor_size: Some((width, height)),
-                                    ..*settings
-                                })
-                            } else {
-                                continue;
-                            }
-                        }
+                        WindowSignal::ClientMonitor { width, height } => Outgoing::Preferences(
+                            ViewerPreferenceChange::Monitor(width, height)
+                        ),
                         WindowSignal::SendCtrlAltDel => Outgoing::SendCtrlAltDel,
                         WindowSignal::Input { generation, event, created } => {
                             let is_release = matches!(
@@ -2078,24 +2063,31 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     .await??;
                     writing = false;
                 }
-                Outgoing::SetAudioEnabled(enabled) => {
-                    settings.audio_enabled = enabled;
-                    writing = true;
-                    tokio::time::timeout(CONTROL_BUDGET, controls.set_audio_enabled(enabled))
-                        .await??;
-                    writing = false;
-                }
-                Outgoing::UpdateSettings(next_settings) => {
-                    let codec_changed = next_settings.codec != settings.codec;
-                    *settings = next_settings;
-                    if product && codec_changed {
-                        status.switching_in_session(next_settings.codec);
+                Outgoing::Preferences(change) => match preferences
+                    .apply(change, PrefsPhase::Playing(&mut display_guard))
+                {
+                    PrefsAction::None => continue,
+                    PrefsAction::Redial => unreachable!("already playing"),
+                    PrefsAction::SetAudioEnabled(enabled) => {
+                        writing = true;
+                        tokio::time::timeout(CONTROL_BUDGET, controls.set_audio_enabled(enabled))
+                            .await??;
+                        writing = false;
                     }
-                    writing = true;
-                    tokio::time::timeout(CONTROL_BUDGET, controls.update_settings(*settings))
+                    PrefsAction::UpdateSettings { codec_changed } => {
+                        let next_settings = preferences.settings;
+                        if product && codec_changed {
+                            status.switching_in_session(next_settings.codec);
+                        }
+                        writing = true;
+                        tokio::time::timeout(
+                            CONTROL_BUDGET,
+                            controls.update_settings(next_settings),
+                        )
                         .await??;
-                    writing = false;
-                }
+                        writing = false;
+                    }
+                },
                 Outgoing::Keyframe(media_epoch, reason) => {
                     writing = true;
                     tokio::time::timeout(
@@ -2421,6 +2413,127 @@ mod tests {
     }
 
     #[test]
+    fn host_display_adoption_applies_unread_panel_preferences_before_watch_deduplication() {
+        for (audio_enabled, codec, expected_action) in [
+            (true, Codec::Av1, PrefsAction::None),
+            (false, Codec::Av1, PrefsAction::SetAudioEnabled(false)),
+            (
+                false,
+                Codec::Hevc,
+                PrefsAction::UpdateSettings {
+                    codec_changed: true,
+                },
+            ),
+        ] {
+            let initial = ViewerPrefs {
+                display_id: Some(1),
+                ..ViewerPrefs::default()
+            };
+            let store = ViewerPrefsStore::in_memory(initial);
+            let mut rx = store.subscribe();
+            let (initial_rev, _) = *rx.borrow_and_update();
+            let vsync = AtomicBool::new(initial.vsync);
+            let status = PlaybackStatus::default();
+            let audio_updates = Mutex::new(Vec::new());
+            let window_updates = Mutex::new(Vec::new());
+            let mut consumer = ViewerPreferenceConsumer {
+                last_rev: initial_rev,
+                settings: session_settings(initial, None),
+                monitor: None,
+                vsync: &vsync,
+                apply_audio: &|prefs| {
+                    audio_updates
+                        .lock()
+                        .unwrap()
+                        .push((prefs.audio_enabled, prefs.audio_volume_percent));
+                },
+                status: &status,
+                set_window: &|prefs| window_updates.lock().unwrap().push(prefs),
+            };
+            let mut guard = DisplayAdoptionGuard::default();
+
+            store.set_audio_volume_percent(25).unwrap();
+            store
+                .update(|prefs| {
+                    prefs.vsync = false;
+                    prefs.audio_enabled = audio_enabled;
+                    prefs.codec = codec;
+                })
+                .unwrap();
+            assert!(rx.has_changed().unwrap());
+
+            let host = ViewerPreferenceChange::select_display(&store, 2, PrefsSource::HostTopology)
+                .unwrap();
+            assert_eq!(
+                consumer.apply(host, PrefsPhase::Playing(&mut guard)),
+                expected_action
+            );
+            let (rev, merged) = store.current_with_rev();
+            assert_eq!(consumer.last_rev, rev);
+            assert_eq!(consumer.settings, merged.stream_settings());
+            assert_eq!(merged.display_id, Some(2));
+            assert!(guard.requested.is_none());
+            assert!(!vsync.load(Ordering::Acquire));
+            let playback = status.snapshot();
+            assert_eq!(
+                (playback.audio_enabled, playback.audio_volume_percent),
+                (audio_enabled, 25)
+            );
+            assert_eq!(*audio_updates.lock().unwrap(), [(audio_enabled, 25)]);
+            assert_eq!(*window_updates.lock().unwrap(), [merged]);
+
+            let watched = *rx.borrow_and_update();
+            assert_eq!(watched, (rev, merged));
+            assert_eq!(
+                consumer.apply(
+                    ViewerPreferenceChange::Saved(watched, PrefsSource::Viewer),
+                    PrefsPhase::Playing(&mut guard)
+                ),
+                PrefsAction::None
+            );
+            assert_eq!(audio_updates.lock().unwrap().len(), 1);
+            assert_eq!(window_updates.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn opening_preferences_redial_only_for_changed_session_settings() {
+        let initial = ViewerPrefs::default();
+        let store = ViewerPrefsStore::in_memory(initial);
+        let mut consumer = ViewerPreferenceConsumer {
+            last_rev: 0,
+            settings: session_settings(initial, None),
+            monitor: None,
+            vsync: &AtomicBool::new(initial.vsync),
+            apply_audio: &|_| {},
+            status: &PlaybackStatus::default(),
+            set_window: &|_| {},
+        };
+        let local = store
+            .update(|prefs| {
+                prefs.audio_volume_percent = 50;
+                prefs.vsync = false;
+            })
+            .unwrap();
+        assert_eq!(
+            consumer.apply(
+                ViewerPreferenceChange::Saved(local, PrefsSource::Viewer),
+                PrefsPhase::Opening
+            ),
+            PrefsAction::None
+        );
+        let remote = store.set_audio_enabled(false).unwrap();
+        assert_eq!(
+            consumer.apply(
+                ViewerPreferenceChange::Saved(remote, PrefsSource::Viewer),
+                PrefsPhase::Opening
+            ),
+            PrefsAction::Redial
+        );
+        assert!(!consumer.settings.audio_enabled);
+    }
+
+    #[test]
     fn display_adoption_guard_skips_stale_updates_until_confirmed_removed_or_expired() {
         let mut guard = DisplayAdoptionGuard::default();
         let t0 = Instant::now();
@@ -2557,7 +2670,9 @@ mod tests {
             x: 100,
             y: 200,
         }));
-        assert!(!should_drop_expired_input(&ViewerEvent::Wheel { delta: 120 }));
+        assert!(!should_drop_expired_input(&ViewerEvent::Wheel {
+            delta: 120
+        }));
         assert!(!should_drop_expired_input(&ViewerEvent::Button {
             button: super::super::MouseButton::Left,
             down: false,

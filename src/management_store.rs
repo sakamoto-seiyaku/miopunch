@@ -8,7 +8,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
 use p2panda_auth::Access;
-use p2panda_auth::group::GroupCrdtError;
 use p2panda_core::{Hash, Header, VerifyingKey};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
@@ -20,7 +19,7 @@ use crate::admission_progress::{
 use crate::admission_proof::{AdmissionScope, AdmissionSecret};
 use crate::management_auth::{
     AuthError, ManagementAuth, ManagementExtension, NetworkAnchor, PreparedManagementRecord,
-    decode_complete,
+    RecordDecision, decode_complete,
 };
 use crate::management_orderer;
 use crate::manual_admission::{AdmissionRequest, AdmissionStage, ApprovedAdmission};
@@ -788,8 +787,16 @@ impl ManagementStore {
                    LIMIT ?
                )",
         )
-        .bind(protected_generation_request.as_ref().map(|id| id.as_slice()))
-        .bind(protected_generation_request.as_ref().map(|id| id.as_slice()))
+        .bind(
+            protected_generation_request
+                .as_ref()
+                .map(|id| id.as_slice()),
+        )
+        .bind(
+            protected_generation_request
+                .as_ref()
+                .map(|id| id.as_slice()),
+        )
         .bind(MAX_RETAINED_MATERIAL_GENERATIONS)
         .execute(&mut *db)
         .await?;
@@ -1206,10 +1213,28 @@ impl ManagementStore {
     /// The returned hash means the complete record is durable, not yet applied.
     pub async fn ingest(&self, record: &ManagementRecord) -> Result<Hash, StoreError> {
         let header = record.verify_complete(self.anchor)?;
+        self.ingest_verified(record, &header).await
+    }
+
+    /// The Replica driver has already verified the full body and network
+    /// against this header. Share the same transaction and crash checkpoints.
+    pub(crate) async fn ingest_replica(
+        &self,
+        original: crate::replica_snapshot::VerifiedOriginal,
+    ) -> Result<(), StoreError> {
+        let (record, header) = original.into_parts();
+        self.ingest_verified(&record, &header).await?;
+        Ok(())
+    }
+
+    async fn ingest_verified(
+        &self,
+        record: &ManagementRecord,
+        header: &Header<ManagementExtension>,
+    ) -> Result<Hash, StoreError> {
         let id = header.hash();
         let mut tx = self.pool.begin().await?;
-        let inserted =
-            Self::insert_record(&mut tx, &header, record.header(), record.body()).await?;
+        let inserted = Self::insert_record(&mut tx, header, record.header(), record.body()).await?;
         #[cfg(feature = "replica-test-hooks")]
         if inserted {
             self.observe(RecordCheckpoint::BeforeStorageCommit);
@@ -1457,7 +1482,10 @@ impl ManagementStore {
             let id: Vec<u8> = row.try_get("id")?;
             let bytes: Vec<u8> = row.try_get("header")?;
             let body: Option<Vec<u8>> = row.try_get("body")?;
-            let header = decode_complete(&bytes, body.as_deref(), self.anchor)?;
+            let decision = self
+                .authorization()
+                .evaluate_ready(&bytes, body.as_deref())
+                .map_err(AuthError::from)?;
             #[cfg(feature = "replica-test-hooks")]
             self.observe(RecordCheckpoint::OrdererRecordVerified);
             #[cfg(feature = "replica-test-hooks")]
@@ -1465,24 +1493,12 @@ impl ManagementStore {
             if interrupted(Checkpoint::AfterOrdererSelect) {
                 return Err(StoreError::Interrupted);
             }
-            let next = self.authorization().prepare_decoded_record(&bytes, header);
-            let next = match next {
-                Ok(next) => next,
-                Err(error) => {
-                    // A signed but unauthorized record cannot become authorized by
-                    // records outside its causal past. Quarantine it durably so it
-                    // cannot poison every subsequent drain or process restart.
-                    if matches!(error, AuthError::Group(GroupCrdtError::Inner(_)))
-                        || !matches!(
-                            error,
-                            AuthError::Group(_)
-                                | AuthError::PolicyRejected(_)
-                                | AuthError::InvalidLog
-                                | AuthError::InvalidCausality
-                        )
-                    {
-                        return Err(StoreError::Auth(error));
-                    }
+            let next = match decision {
+                RecordDecision::Prepared(next) => next,
+                // The index selects only missing=0. If the view disagrees,
+                // leave the original intact rather than reselecting it forever.
+                RecordDecision::Pending => return Err(StoreError::Auth(AuthError::MissingHistory)),
+                RecordDecision::Rejected(error) => {
                     let mut tx = self.pool.begin().await?;
                     sqlx::query(
                         "UPDATE management_records SET rejected_reason = ?, header = X'', body = NULL
@@ -1519,6 +1535,10 @@ impl ManagementStore {
 
     pub fn nodes(&self) -> Vec<(VerifyingKey, Access)> {
         self.authorization().nodes()
+    }
+
+    pub fn is_daily_administrator(&self, target: VerifyingKey) -> bool {
+        self.authorization().is_daily_administrator(target)
     }
 
     pub(crate) fn authorization(&self) -> AuthorizationRead<'_> {
@@ -1580,11 +1600,15 @@ impl ManagementStore {
         &self,
         record: &ManagementRecord,
     ) -> Result<Hash, StoreError> {
-        let header = decode_complete(record.header(), record.body(), self.anchor)?;
-        let id = header.hash();
-        self.authorization()
-            .prepare_decoded_record(record.header(), header)?;
-        Ok(id)
+        match self
+            .authorization()
+            .evaluate_ready(record.header(), record.body())
+            .map_err(AuthError::from)?
+        {
+            RecordDecision::Prepared(_) => Ok(Hash::digest(record.header())),
+            RecordDecision::Pending => Err(StoreError::Auth(AuthError::MissingHistory)),
+            RecordDecision::Rejected(error) => Err(StoreError::Auth(error)),
+        }
     }
 
     pub fn has_author_log_id(&self, author: VerifyingKey, log_id: [u8; 16]) -> bool {
@@ -1649,20 +1673,31 @@ impl ManagementStore {
             .collect()
     }
 
-    /// Receipt membership needs only committed IDs, never the original bodies.
-    pub(crate) async fn applied_ids(&self) -> Result<std::collections::BTreeSet<Hash>, StoreError> {
-        let ids: Vec<Vec<u8>> =
-            sqlx::query_scalar("SELECT id FROM management_records WHERE applied_order IS NOT NULL")
-                .fetch_all(&self.pool)
-                .await?;
-        ids.into_iter()
-            .map(|id| {
-                Ok(Hash::from_bytes(
-                    id.try_into()
-                        .map_err(|_| StoreError::Corrupt("applied record id"))?,
-                ))
-            })
-            .collect()
+    /// One SQLite snapshot for the receipt. Rejection tombstones retain an
+    /// ID but no original; neither they nor any original bodies are read.
+    pub(crate) async fn retained_ids(
+        &self,
+    ) -> Result<crate::replica_snapshot::RetainedIds, StoreError> {
+        let rows: Vec<(Vec<u8>, bool)> = sqlx::query_as(
+            "SELECT id, applied_order IS NOT NULL FROM management_records
+             WHERE rejected_reason IS NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut ids = crate::replica_snapshot::RetainedIds::default();
+        for (bytes, applied) in rows {
+            let id = Hash::from_bytes(
+                bytes
+                    .try_into()
+                    .map_err(|_| StoreError::Corrupt("retained record id"))?,
+            );
+            if applied {
+                ids.applied.insert(id);
+            } else {
+                ids.pending.insert(id);
+            }
+        }
+        Ok(ids)
     }
 
     pub(crate) async fn unapplied_records(
@@ -1718,17 +1753,18 @@ mod tests {
         let mut store = ManagementStore::open(&path, anchor).await.unwrap();
         let id = store.ingest(&original).await.unwrap();
         assert!(store.get_record(id).await.unwrap().is_none());
-        assert!(store.applied_ids().await.unwrap().is_empty());
+        let retained = store.retained_ids().await.unwrap();
+        assert!(retained.applied.is_empty());
+        assert_eq!(retained.pending, std::collections::BTreeSet::from([id]));
         assert!(store.applied_records().await.unwrap().is_empty());
         assert!(store.authorization().header_by_hash(id).is_none());
         assert_eq!(store.apply_ready().await.unwrap(), 1);
         let reads = store
             .original_read_queries
             .load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(
-            store.applied_ids().await.unwrap(),
-            std::collections::BTreeSet::from([id])
-        );
+        let retained = store.retained_ids().await.unwrap();
+        assert_eq!(retained.applied, std::collections::BTreeSet::from([id]));
+        assert!(retained.pending.is_empty());
         assert_eq!(
             store
                 .original_read_queries
@@ -1780,10 +1816,9 @@ mod tests {
         assert!(store.authorization().header_by_hash(rejected).is_none());
         assert!(store.get_record(rejected).await.unwrap().is_none());
         assert!(store.unapplied_records().await.unwrap().is_empty());
-        assert_eq!(
-            store.applied_ids().await.unwrap(),
-            std::collections::BTreeSet::from([id])
-        );
+        let retained = store.retained_ids().await.unwrap();
+        assert_eq!(retained.applied, std::collections::BTreeSet::from([id]));
+        assert!(retained.pending.is_empty());
         store.close().await;
 
         let recovered = ManagementStore::open(&path, anchor).await.unwrap();
@@ -2036,11 +2071,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.apply_ready().await.unwrap(), 1);
         assert_eq!(store.applied_count(), 1);
-        assert!(
-            store
-                .nodes()
-                .contains(&(admin.verifying_key(), Access::manage()))
-        );
+        assert!(store.is_daily_administrator(admin.verifying_key()));
         store.close().await;
         let reopened = ManagementStore::open(&path, anchor).await.unwrap();
         assert_eq!(reopened.applied_count(), 1);
@@ -2079,9 +2110,7 @@ mod tests {
             assert_eq!(recovered.apply_ready().await.unwrap(), 0);
             assert_eq!(recovered.applied_count(), 1);
             assert_eq!(recovered.get_record(id).await.unwrap(), Some(record));
-            assert!(recovered.nodes().iter().any(|(id, access)| {
-                *id == admin.verifying_key() && *access == Access::manage()
-            }));
+            assert!(recovered.is_daily_administrator(admin.verifying_key()));
             recovered.close().await;
         }
     }

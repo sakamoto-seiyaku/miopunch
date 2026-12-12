@@ -1,6 +1,6 @@
 //! Small atomic records in the owning node profile. Received bytes remain in
 //! the original staging object; outgoing entries contain only a source path.
-use super::{FileError, FileIdentity, file_identity, path_identity, tree_fs};
+use super::{FileError, FileIdentity, tree_fs};
 use crate::file_transfer::{self, ReceiveCheckpoint, SendCheckpoint, TaskRecord, TreeEntry};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,19 +38,10 @@ impl Location {
         }
     }
 
-    fn owns(&self, path: &Path) -> io::Result<bool> {
-        match self {
-            Self::Companion { .. } => Err(io::Error::other("companion-owned staging")),
-            Self::File { identity, .. } => Ok(path_identity(path)? == Some(*identity)),
-            Self::Tree { identity, .. } => match fs::symlink_metadata(path) {
-                Ok(metadata) if metadata.is_dir() => {
-                    Ok(file_identity(&tree_fs::open_root(path, false)?)? == *identity)
-                }
-                Ok(_) => Ok(false),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-                Err(error) => Err(error),
-            },
-        }
+    // Pure path validation also runs when Session 0 opens only the journal.
+    fn matches_publication_path(&self, destination: &Path, saved_name: &str) -> bool {
+        destination.parent() == self.path().parent()
+            && destination.file_name().and_then(|name| name.to_str()) == Some(saved_name)
     }
 
     fn is_staging_path(&self) -> bool {
@@ -194,9 +185,7 @@ impl Journal {
                     ..
                 } => {
                     location.is_staging_path()
-                        && destination.0.parent() == location.path().parent()
-                        && destination.0.file_name().and_then(|name| name.to_str())
-                            == Some(&receipt.saved_name)
+                        && location.matches_publication_path(&destination.0, &receipt.saved_name)
                 }
                 Record::Saved {
                     receipt, location, ..
@@ -217,24 +206,9 @@ impl Journal {
                     destination,
                 } = record
             {
-                if !matches!(location, Location::Companion { .. })
-                    && location.owns(&destination.0)?
-                    && (matches!(location, Location::Tree { .. })
-                        || fs::metadata(&destination.0)?.len() == receipt.size)
+                if recover_publication(&location, &destination.0, receipt.size)?
+                    == PublicationEvidence::Published
                 {
-                    // Unix publication can leave a second link at the old
-                    // staging name. Only remove that known inode.
-                    if matches!(location, Location::File { .. })
-                        && location.owns(location.path())?
-                    {
-                        fs::remove_file(location.path())?;
-                        crate::native_files::sync_directory(
-                            destination
-                                .0
-                                .parent()
-                                .expect("validated destination parent"),
-                        )?;
-                    }
                     record = Record::Saved {
                         identity: checkpoint.identity,
                         receipt,
@@ -678,6 +652,87 @@ fn remove_staging_with(
     crate::native_files::sync_directory(parent).map_err(|_| FileError::SaveFailed)
 }
 
+#[derive(PartialEq, Eq)]
+enum PublicationEvidence {
+    Published,
+    InsufficientEvidence,
+}
+
+/// Both callers have checked the journal paths. Only user-side recovery may
+/// inspect the destination or remove a surviving staging link.
+fn recover_publication(
+    location: &Location,
+    destination: &Path,
+    size: u64,
+) -> io::Result<PublicationEvidence> {
+    use PublicationEvidence::{InsufficientEvidence, Published};
+    let expected = match location {
+        Location::File { identity, .. } | Location::Tree { identity, .. } => *identity,
+        Location::Companion { .. } => return Ok(InsufficientEvidence),
+    };
+    if destination == location.path() {
+        return Ok(InsufficientEvidence);
+    }
+    let metadata = match fs::symlink_metadata(destination) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(InsufficientEvidence),
+        Err(error) => return Err(error),
+    };
+    let single_file = matches!(location, Location::File { .. });
+    // Identity and size must describe the same object, even if the name is replaced.
+    #[cfg(unix)]
+    let actual = {
+        use std::os::unix::fs::MetadataExt;
+        FileIdentity(metadata.dev(), metadata.ino())
+    };
+    #[cfg(windows)]
+    let (actual, metadata) = {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(InsufficientEvidence);
+        }
+        let file = tree_fs::open_root(destination, false)?;
+        (super::file_identity(&file)?, file.metadata()?)
+    };
+    let matches_kind_and_size = if single_file {
+        metadata.is_file() && metadata.len() == size
+    } else {
+        metadata.is_dir()
+    };
+    if actual != expected || !matches_kind_and_size {
+        return Ok(InsufficientEvidence);
+    }
+    if single_file {
+        remove_old_staging_link(location.path(), expected)?;
+    }
+    Ok(Published)
+}
+
+fn remove_old_staging_link(staging: &Path, expected: FileIdentity) -> io::Result<()> {
+    // A rename leaves no second link and needs no directory handle for cleanup.
+    match fs::symlink_metadata(staging) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(_) => (),
+    }
+    let parent = staging.parent().expect("validated staging parent");
+    let dir = tree_fs::open_root(parent, false)?;
+    let name = staging
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("validated staging name");
+    // Windows removes by verified handle. Unix checks identity relative
+    // to the held directory before unlinking the name, not atomically.
+    match tree_fs::remove_owned(&dir, name, false, expected) {
+        Ok(true) => crate::native_files::sync_directory(parent),
+        Ok(false) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn recover_legacy_storage(
     task: &str,
     record: serde_json::Value,
@@ -713,31 +768,10 @@ pub(super) fn recover_legacy_storage(
             destination,
             ..
         } if location.is_native_staging()
-            && destination.0.parent() == location.path().parent()
-            && destination.0.file_name().and_then(|name| name.to_str())
-                == Some(&receipt.saved_name) =>
+            && location.matches_publication_path(&destination.0, &receipt.saved_name) =>
         {
-            if !location.owns(&destination.0)?
-                || matches!(location, Location::File { .. })
-                    && fs::metadata(&destination.0)?.len() != receipt.size
-            {
-                return Ok(false);
-            }
-            if let Location::File { identity, .. } = &location {
-                let parent = destination.0.parent().expect("validated staging parent");
-                let dir = tree_fs::open_root(parent, true)?;
-                let name = location
-                    .path()
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .expect("validated staging name");
-                match tree_fs::remove_owned(&dir, name, false, *identity) {
-                    Ok(_) => crate::native_files::sync_directory(parent)?,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                    Err(error) => return Err(error),
-                }
-            }
-            Ok(true)
+            let evidence = recover_publication(&location, &destination.0, receipt.size)?;
+            Ok(evidence == PublicationEvidence::Published)
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -849,8 +883,202 @@ impl file_transfer::SendJournal for Sending<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::file_identity;
     use super::*;
     use crate::file_transfer::{FileOffer, FileReceipt, TaskIdentity};
+
+    const TASK: &str = "0123456789abcdef0123456789abcdef";
+    const BODY: &[u8] = b"saved";
+
+    fn publishing_file(user: &Path) -> (PathBuf, PathBuf, Record) {
+        use sha2::{Digest, Sha256};
+
+        let staging = user.join(format!(".miopunch-{TASK}.partial"));
+        let destination = user.join("saved.txt");
+        fs::write(&staging, BODY).unwrap();
+        let digest = hex::encode(Sha256::digest(BODY));
+        let checkpoint = ReceiveCheckpoint {
+            identity: TaskIdentity {
+                offer: FileOffer {
+                    selected_destination: false,
+                    tree_entries: None,
+                    id: TASK.into(),
+                    name: "saved.txt".into(),
+                    size: BODY.len() as u64,
+                    sha256: digest.clone(),
+                },
+                peer: iroh::SecretKey::generate().public().to_string(),
+                attempts: 1,
+                guest_grant: None,
+            },
+            offset: BODY.len() as u64,
+            prefix: digest,
+            next_entry: 1,
+            current_offset: None,
+        };
+        let record = Record::Publishing {
+            receipt: checkpoint.receipt("saved.txt".into()),
+            checkpoint,
+            location: Location::File {
+                path: StoredPath(staging.clone()),
+                identity: file_identity(&fs::File::open(&staging).unwrap()).unwrap(),
+            },
+            destination: StoredPath(destination.clone()),
+        };
+        (staging, destination, record)
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum PublicationCase {
+        Matching,
+        Missing,
+        ForeignDestination,
+        WrongLength,
+        ReusedStaging,
+        Moved,
+    }
+
+    #[test]
+    fn both_recovery_paths_require_publication_evidence_before_cleanup() {
+        use PublicationCase::*;
+        for companion in [false, true] {
+            for case in [
+                Matching,
+                Missing,
+                ForeignDestination,
+                WrongLength,
+                ReusedStaging,
+                Moved,
+            ] {
+                let profile = tempfile::tempdir().unwrap();
+                let user = tempfile::tempdir().unwrap();
+                let (staging, destination, record) = publishing_file(user.path());
+                let (saved_body, staging_body): (Option<&[u8]>, Option<&[u8]>) = match case {
+                    Missing => (None, Some(BODY)),
+                    ForeignDestination => {
+                        fs::write(&destination, BODY).unwrap(); // Same bytes, different object.
+                        (Some(BODY), Some(BODY))
+                    }
+                    Moved => {
+                        fs::rename(&staging, &destination).unwrap();
+                        (Some(BODY), None)
+                    }
+                    Matching => {
+                        fs::hard_link(&staging, &destination).unwrap();
+                        (Some(BODY), None)
+                    }
+                    WrongLength => {
+                        fs::hard_link(&staging, &destination).unwrap();
+                        fs::write(&destination, b"cut").unwrap();
+                        (Some(b"cut"), Some(b"cut"))
+                    }
+                    ReusedStaging => {
+                        fs::rename(&staging, &destination).unwrap();
+                        fs::write(&staging, b"other").unwrap();
+                        (Some(BODY), Some(b"other"))
+                    }
+                };
+                let published = matches!(case, Matching | ReusedStaging | Moved);
+                if companion {
+                    let recovered =
+                        recover_legacy_storage(TASK, serde_json::to_value(record).unwrap(), vec![])
+                            .unwrap();
+                    assert_eq!(recovered, published, "{case:?}");
+                } else {
+                    let journal = Journal::open(profile.path()).unwrap();
+                    journal.write(record).unwrap();
+                    let reopened = Journal::open(profile.path()).unwrap();
+                    let stored: Record =
+                        serde_json::from_slice(&fs::read(journal.path(TASK)).unwrap()).unwrap();
+                    if published {
+                        for record in [reopened.records().pop().unwrap(), stored] {
+                            assert!(
+                                matches!(record, Record::Saved { location, receipt, .. }
+                                if location.0 == destination && receipt.saved_name == "saved.txt"
+                                && receipt.size == BODY.len() as u64),
+                                "{case:?}"
+                            );
+                        }
+                    } else {
+                        assert!(matches!(
+                            reopened.records().as_slice(),
+                            [Record::Receive { .. }]
+                        ));
+                        assert!(matches!(stored, Record::Publishing { .. }));
+                    }
+                }
+                for (path, expected) in [(&destination, saved_body), (&staging, staging_body)] {
+                    match expected {
+                        Some(body) => assert_eq!(fs::read(path).unwrap(), body, "{case:?}"),
+                        None => assert_eq!(
+                            fs::symlink_metadata(path).unwrap_err().kind(),
+                            io::ErrorKind::NotFound,
+                            "{case:?}"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_recovery_paths_reject_misbound_destination_before_cleanup() {
+        let profile = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (staging, _, intent) = publishing_file(user.path());
+        let journal = Journal::open(profile.path()).unwrap();
+        for wrong_path in [
+            user.path().join("other.txt"),
+            other.path().join("saved.txt"),
+        ] {
+            // Every object check would pass; only the journal path binding differs.
+            fs::hard_link(&staging, &wrong_path).unwrap();
+            let mut record = intent.clone();
+            let Record::Publishing { destination, .. } = &mut record else {
+                unreachable!()
+            };
+            destination.0 = wrong_path.clone();
+            let error =
+                recover_legacy_storage(TASK, serde_json::to_value(&record).unwrap(), vec![])
+                    .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            journal.write(record).unwrap();
+            let error = Journal::open(profile.path()).err().unwrap();
+            assert_eq!(error.to_string(), "invalid file task location");
+            assert_eq!(fs::read(&staging).unwrap(), BODY);
+            assert_eq!(fs::read(wrong_path).unwrap(), BODY);
+        }
+    }
+
+    #[test]
+    fn metadata_only_open_leaves_user_paths_and_publication_intent_alone() {
+        let profile = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let parent = user.path().join("receives");
+        fs::create_dir(&parent).unwrap();
+        let (staging, destination, record) = publishing_file(&parent);
+        fs::hard_link(&staging, &destination).unwrap();
+        Journal::open(profile.path())
+            .unwrap()
+            .write(record)
+            .unwrap();
+        let open_metadata = || {
+            let journal = Journal::open_with_mode(profile.path(), true).unwrap();
+            assert!(matches!(
+                journal.records().as_slice(),
+                [Record::Publishing { .. }]
+            ));
+        };
+        open_metadata();
+        assert_eq!(fs::read(&staging).unwrap(), BODY);
+        assert_eq!(fs::read(&destination).unwrap(), BODY);
+
+        // A lookup below a regular file would now fail even for a privileged opener.
+        fs::rename(&parent, user.path().join("detached")).unwrap();
+        fs::write(parent, b"not a directory").unwrap();
+        open_metadata();
+    }
 
     #[test]
     fn saved_record_write_succeeds_when_manifest_cleanup_fails() {

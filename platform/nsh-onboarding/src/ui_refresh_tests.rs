@@ -92,6 +92,7 @@ fn ReadyDuringRefresh() -> impl IntoElement {
         }),
         stage,
     );
+    ui.developer_debug.set(true);
     element::set_interval(Duration::from_secs(2), move || {
         let mut next = ui.state.get_untracked();
         if next.message == "Initial status" {
@@ -108,6 +109,9 @@ fn ReadyDuringRefresh() -> impl IntoElement {
         ui.apply_snapshot(next);
     });
     view()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
         .child(ui.screen_region())
         .child(text(move || ui.state.with(|state| state.message.clone())))
 }
@@ -154,9 +158,14 @@ fn find_accessible_view(items: &[MountItem], label: &str) -> u32 {
         .iter()
         .find_map(|item| match item {
             MountItem::ViewProps { id, props, .. }
-                if props.accessibility.label.as_deref() == Some(label) => Some(*id),
-            MountItem::AccessibilityLabel { id, label: Some(name) }
-                if name.as_ref() == label => Some(*id),
+                if props.accessibility.label.as_deref() == Some(label) =>
+            {
+                Some(*id)
+            }
+            MountItem::AccessibilityLabel {
+                id,
+                label: Some(name),
+            } if name.as_ref() == label => Some(*id),
             _ => None,
         })
         .unwrap_or_else(|| panic!("view labeled {label}"))
@@ -171,6 +180,629 @@ fn find_input_config<'a>(items: &'a [MountItem], label: &str) -> (u32, &'a nsh_c
             _ => None,
         })
         .unwrap_or_else(|| panic!("input config for {label}"))
+}
+
+#[cfg(feature = "host-runtime")]
+mod provider_acl {
+    use super::*;
+    use miocube_types::{
+        VerifyingKeyId,
+        host_ipc::{
+            HostControl, HostControlCall, UserControlRequest as Request,
+            UserControlResponse as Response,
+        },
+        virtual_network::{
+            VirtualIpRuleDto, VirtualNetworkAclSnapshotDto, VirtualNetworkPoolDto,
+            VirtualNetworkProto, VirtualNetworkRuleEffect, VirtualNetworkRuntimeDto,
+            VirtualNetworkSelectorDto, VirtualNetworkStatusDto, VpnAuthorizationState,
+        },
+    };
+    use node::backend::{NodeBackend, VirtualNetworkRead, apply_virtual_network_read};
+
+    const LOCAL: VerifyingKeyId = VerifyingKeyId::from_bytes([1; 32]);
+    const NAS: VerifyingKeyId = VerifyingKeyId::from_bytes([2; 32]);
+    const LAPTOP: VerifyingKeyId = VerifyingKeyId::from_bytes([3; 32]);
+
+    fn tcp(port: u16) -> VirtualNetworkSelectorDto {
+        VirtualNetworkSelectorDto {
+            proto: Some(VirtualNetworkProto::Tcp),
+            port_start: Some(port),
+            port_end: Some(port),
+        }
+    }
+
+    fn member(remote_writer: bool) -> Snapshot {
+        Snapshot {
+            stage: Stage::Ready,
+            devices: [(LOCAL, "Local"), (NAS, "NAS"), (LAPTOP, "Laptop")]
+                .map(|(id, name)| node::Device {
+                    id: id.to_string(),
+                    display_name: Some(name.into()),
+                    own: id == LOCAL,
+                    administrator: id == LOCAL && remote_writer,
+                })
+                .into(),
+            administrator: remote_writer,
+            virtual_network: Some(VirtualNetworkStatusDto {
+                supported: true,
+                unsupported_reason: None,
+                enabled: true,
+                running: true,
+                interface_name: None,
+                mtu: 1280,
+                pool: VirtualNetworkPoolDto {
+                    ipv4_cidr: "100.64.0.0/10".into(),
+                    ipv6_ula_cidr: "fd12:3456:789a::/48".into(),
+                    is_custom: false,
+                },
+                local_ipv4: None,
+                local_ipv6: None,
+                local_conflict_unresolved: false,
+                peers: vec![],
+                routes: vec![],
+                local_physical_subnets: vec![],
+                active_conntrack_flows: 0,
+                active_snat_flows: 0,
+                can_edit_pool: false,
+                can_manage_routes: false,
+                guarantees_physical_precedence: false,
+                overlay_probe_state: Default::default(),
+                pool_overlay_warnings: vec![],
+                can_manage_local: true,
+                can_manage_pool: false,
+                can_approve_routes: false,
+                can_edit_remote_acl: remote_writer,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn refresh_vpn(
+        snapshot: &mut Snapshot,
+        enabled: bool,
+        authorization_state: VpnAuthorizationState,
+    ) {
+        let mut status = snapshot.virtual_network.clone().unwrap();
+        status.enabled = enabled;
+        status.running = enabled && authorization_state != VpnAuthorizationState::Revoked;
+        apply_virtual_network_read(
+            snapshot,
+            Some(VirtualNetworkRead {
+                provider: None,
+                runtime: Some(VirtualNetworkRuntimeDto {
+                    authorization_state,
+                    running: status.running,
+                    ..Default::default()
+                }),
+                status: Ok(status),
+                acl: Ok(VirtualNetworkAclSnapshotDto {
+                    provider: LOCAL,
+                    virtual_ip_rules: Vec::new(),
+                    subnet_rules: Vec::new(),
+                }),
+            }),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn vpn_revocation_clears_the_enable_confirmation_even_with_enabled_preference() {
+        let mut snapshot = member(false);
+        snapshot.message = "已启用虚拟组网。".into();
+        refresh_vpn(&mut snapshot, true, VpnAuthorizationState::Revoked);
+        assert!(snapshot.virtual_network.as_ref().unwrap().enabled);
+        assert_eq!(
+            snapshot
+                .virtual_network_runtime
+                .unwrap()
+                .authorization_state,
+            VpnAuthorizationState::Revoked
+        );
+        assert!(snapshot.message.is_empty());
+    }
+
+    #[test]
+    fn external_vpn_disable_and_missing_status_clear_the_enable_confirmation() {
+        let mut snapshot = member(false);
+        snapshot.message = "已启用虚拟组网。".into();
+        refresh_vpn(&mut snapshot, false, VpnAuthorizationState::NoRevocation);
+        assert!(!snapshot.virtual_network.as_ref().unwrap().enabled);
+        assert!(snapshot.message.is_empty());
+
+        snapshot = member(false);
+        snapshot.message = "已启用虚拟组网。".into();
+        apply_virtual_network_read(&mut snapshot, None).unwrap();
+        assert!(snapshot.virtual_network.is_none());
+        assert!(snapshot.message.is_empty());
+    }
+
+    #[test]
+    fn vpn_refresh_preserves_unrelated_and_current_confirmations() {
+        let mut snapshot = member(false);
+        for (message, enabled, authorization) in [
+            ("已保存设备名称。", true, VpnAuthorizationState::Revoked),
+            (
+                "已复制诊断摘要。",
+                false,
+                VpnAuthorizationState::NoRevocation,
+            ),
+            (
+                "已启用虚拟组网。",
+                true,
+                VpnAuthorizationState::NoRevocation,
+            ),
+            (
+                "已关闭虚拟组网。",
+                false,
+                VpnAuthorizationState::NoRevocation,
+            ),
+        ] {
+            snapshot.message = message.into();
+            refresh_vpn(&mut snapshot, enabled, authorization);
+            assert_eq!(snapshot.message, message);
+        }
+        refresh_vpn(&mut snapshot, true, VpnAuthorizationState::NoRevocation);
+        assert!(
+            snapshot.message.is_empty(),
+            "external enable supersedes the disable confirmation"
+        );
+    }
+
+    #[test]
+    fn vpn_refresh_removes_the_rendered_enable_confirmation() {
+        #[component]
+        fn VpnDuringRefresh() -> impl IntoElement {
+            let mut snapshot = member(false);
+            snapshot.message = "已启用虚拟组网。".into();
+            let state = signal(snapshot);
+            element::set_interval(Duration::from_secs(1), move || {
+                state.update(|snapshot| {
+                    refresh_vpn(snapshot, false, VpnAuthorizationState::NoRevocation);
+                });
+            });
+            network_v3::network_view(
+                state,
+                signal(NetworkTab::VirtualNetwork),
+                |_| {},
+                QR,
+                UiPalette::light(),
+            )
+        }
+
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(720.0)));
+        core.set_content_culling(false);
+        core.mount_root(&element::Root::of::<VpnDuringRefresh>());
+        let initial = core.commit().expect("virtual network page");
+        let banner = initial
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == "已启用虚拟组网。" => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .expect("enable banner before refresh");
+        core.run_component_tasks();
+        clock.advance_to(clock.now() + Duration::from_secs(1));
+        core.run_component_tasks();
+        let refreshed = core
+            .commit()
+            .expect("network page after notification disable");
+        assert!(refreshed.items.iter().any(|item| matches!(
+            item, MountItem::Delete { id } if *id == banner
+        )));
+        assert!(refreshed.items.iter().any(|item| matches!(
+            item, MountItem::Text { text, .. } if text.text == "未启用"
+        )));
+        assert!(!refreshed.items.iter().any(|item| matches!(
+            item, MountItem::Text { text, .. } if text.text == "已启用虚拟组网。"
+        )));
+    }
+
+    struct Host(Mutex<HostState>);
+
+    struct HostState {
+        status: VirtualNetworkStatusDto,
+        rules: Vec<VirtualIpRuleDto>,
+        wrong_owner: Option<VerifyingKeyId>,
+        reject_peer: Option<VerifyingKeyId>,
+        calls: usize,
+        next_acl: Option<tokio::sync::oneshot::Receiver<()>>,
+    }
+
+    impl Host {
+        fn new(snapshot: &Snapshot) -> Self {
+            Self(Mutex::new(HostState {
+                status: snapshot.virtual_network.clone().unwrap(),
+                rules: vec![VirtualIpRuleDto {
+                    provider: NAS,
+                    peer: LOCAL,
+                    selector: tcp(443),
+                    effect: VirtualNetworkRuleEffect::Allow,
+                }],
+                wrong_owner: None,
+                reject_peer: None,
+                calls: 0,
+                next_acl: None,
+            }))
+        }
+    }
+
+    impl HostControl for Host {
+        fn call(&self, request: Request) -> HostControlCall<'_> {
+            let mut host = self.0.lock().unwrap();
+            host.calls += 1;
+            let mut gate = None;
+            let response = match request {
+                Request::VirtualNetworkStatus => Response::VirtualNetworkStatus {
+                    status: host.status.clone(),
+                },
+                Request::VirtualNetworkAcl { provider } => {
+                    gate = host.next_acl.take();
+                    let provider = host.wrong_owner.or(provider).unwrap_or(LOCAL);
+                    Response::VirtualNetworkAcl {
+                        snapshot: VirtualNetworkAclSnapshotDto {
+                            provider,
+                            virtual_ip_rules: host
+                                .rules
+                                .iter()
+                                .filter(|r| r.provider == provider)
+                                .cloned()
+                                .collect(),
+                            subnet_rules: vec![],
+                        },
+                    }
+                }
+                Request::SetVirtualIpRule {
+                    provider,
+                    peer,
+                    selector,
+                    effect: Some(effect),
+                } => {
+                    if host.reject_peer == Some(peer) {
+                        Response::Error {
+                            message: "write rejected".into(),
+                        }
+                    } else {
+                        host.rules.push(VirtualIpRuleDto {
+                            provider: provider.unwrap_or(LOCAL),
+                            peer,
+                            selector,
+                            effect,
+                        });
+                        Response::Ok
+                    }
+                }
+                request => panic!("unexpected ACL request: {request:?}"),
+            };
+            Box::pin(async move {
+                if let Some(gate) = gate {
+                    gate.await.unwrap();
+                }
+                Ok(response)
+            })
+        }
+
+        fn try_force_release_desktop_input(&self) -> bool {
+            false
+        }
+    }
+
+    struct Harness {
+        host: Host,
+        state: Mutex<Snapshot>,
+    }
+
+    impl Harness {
+        fn new(remote_writer: bool) -> Self {
+            let state = member(remote_writer);
+            Self {
+                host: Host::new(&state),
+                state: Mutex::new(state),
+            }
+        }
+
+        fn snapshot(&self) -> Snapshot {
+            self.state.lock().unwrap().clone()
+        }
+
+        fn host(&self) -> std::sync::MutexGuard<'_, HostState> {
+            self.host.0.lock().unwrap()
+        }
+
+        async fn run(
+            &self,
+            action: Action,
+        ) -> Result<(), miopunch_native_probe::native_client::ClientError> {
+            NodeBackend::Service(&self.host)
+                .perform_virtual_network(&self.state, action)
+                .await
+        }
+    }
+
+    fn select(provider: VerifyingKeyId) -> Action {
+        Action::RefreshVirtualNetworkAcl {
+            provider: Some(provider),
+        }
+    }
+
+    fn save(provider: VerifyingKeyId, peers: Vec<VerifyingKeyId>) -> Action {
+        Action::SetVirtualIpRule {
+            provider: Some(provider),
+            peers,
+            selector: tcp(8443),
+            effect: Some(VirtualNetworkRuleEffect::Allow),
+        }
+    }
+
+    #[test]
+    fn physical_ipv6_conflict_disables_the_mounted_4via6_button() {
+        #[component]
+        fn RoutePanel() -> impl IntoElement {
+            use miocube_types::virtual_network::{
+                SubnetOfferApproval, SubnetOfferDto, SubnetRouteBlockReason,
+                SubnetRoutePreflightDto, SubnetRouteViewDto,
+            };
+            let mut snapshot = member(false);
+            let mut bare = SubnetRoutePreflightDto::Available;
+            bare.block(
+                SubnetRouteBlockReason::PhysicalPrecedenceUnavailable,
+                vec![],
+            );
+            let mut via6 = SubnetRoutePreflightDto::Available;
+            via6.block(
+                SubnetRouteBlockReason::LocalOverlap,
+                vec!["fd12:3456:789a::/48".into()],
+            );
+            snapshot
+                .virtual_network
+                .as_mut()
+                .unwrap()
+                .routes
+                .push(SubnetRouteViewDto {
+                    route_id: "office".into(),
+                    site_id: 7,
+                    prefix: "192.168.10.0/24".into(),
+                    via6_prefix: "fd12:3456:789a:4601:0:7::/96".into(),
+                    label: None,
+                    primary_provider: Some(NAS),
+                    active_provider: None,
+                    offers: vec![SubnetOfferDto {
+                        offer_id: miocube_types::DigestId::from_bytes([4; 32]),
+                        provider: NAS,
+                        prefix: "192.168.10.0/24".into(),
+                        route_id: Some("office".into()),
+                        backup_for_route_id: None,
+                        site_id: Some(7),
+                        priority: 1,
+                        label: None,
+                        approval: SubnetOfferApproval::Approved,
+                        provider_online: true,
+                    }],
+                    local_accepted: false,
+                    accept_mode: None,
+                    installed: false,
+                    blocked_reason: Some(SubnetRouteBlockReason::Disabled),
+                    overlapping_local_subnets: vec![],
+                    bare_ipv4_preflight: bare,
+                    via6_preflight: via6,
+                });
+            network_v3::network_view(
+                signal(snapshot),
+                signal(NetworkTab::VirtualNetwork),
+                |_| {},
+                QR,
+                UiPalette::light(),
+            )
+        }
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(720.0)));
+        core.set_content_culling(false);
+        core.mount_root(&element::Root::of::<RoutePanel>());
+        let mounted = core.commit().unwrap();
+        let via6 = find_accessible_view(&mounted.items, "以 4via6 接受");
+        assert!(mounted.items.iter().any(|item| matches!(item,
+            MountItem::ViewProps {id, props, ..} if *id == via6 && props.accessibility.state.disabled
+        )));
+        assert!(mounted.items.iter().any(|item| matches!(item,
+            MountItem::Text {text, ..} if text.text.contains("本机物理 IPv6 网段重叠：fd12:3456:789a::/48")
+        )));
+        assert!(!mounted.items.iter().any(|item| matches!(item,
+            MountItem::Text {text, ..} if text.text.contains("请使用 4via6") || text.text.contains("可使用 4via6")
+        )));
+    }
+
+    #[test]
+    fn member_can_pick_a_remote_provider_and_read_its_rules_without_edit_controls() {
+        #[component]
+        fn MemberAcl() -> impl IntoElement {
+            let app = Harness::new(false);
+            let state = signal(app.snapshot());
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            network_v3::network_view(
+                state,
+                signal(NetworkTab::VirtualNetwork),
+                move |action| {
+                    runtime.block_on(app.run(action)).unwrap();
+                    state.set(app.snapshot());
+                },
+                QR,
+                UiPalette::light(),
+            )
+        }
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(720.0)));
+        core.set_content_culling(false);
+        core.mount_root(&element::Root::of::<MemberAcl>());
+        let initial = core.commit().unwrap();
+        let picker = find_press_node(&initial.items, "选择提供者");
+        assert!(core.component_event(picker, EventKind::Press, &EventPayload::None));
+        let menu = core.commit().unwrap();
+        let nas = format!("NAS · {}", ui_kit::short_node_id(&NAS.to_string()));
+        let select = find_press_node(&menu.items, &nas);
+        assert!(core.component_event(select, EventKind::Press, &EventPayload::None));
+        let remote = core.commit().unwrap();
+        for label in ["tcp · 443", "只读：没有修改其他设备访问规则的权限。"] {
+            assert!(
+                remote
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == label))
+            );
+        }
+        for label in ["添加规则", "删除规则", "保存规则"] {
+            assert!(find_all_press_nodes(&remote.items, label).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn member_can_save_local_rules_but_cannot_write_a_remote_or_stale_snapshot() {
+        let app = Harness::new(false);
+        app.run(select(LOCAL)).await.unwrap();
+        app.run(save(LOCAL, vec![NAS])).await.unwrap();
+        let local = app.snapshot().acl_view().rules().unwrap().clone();
+        assert_eq!(local.provider, LOCAL);
+        assert_eq!(local.virtual_ip_rules[0].selector, tcp(8443));
+
+        app.host().wrong_owner = Some(NAS);
+        assert!(app.run(select(LOCAL)).await.is_err());
+        assert_eq!(app.snapshot().acl_view().rules(), Some(&local));
+        let calls = app.host().calls;
+        assert!(app.run(save(LOCAL, vec![NAS])).await.is_err());
+        assert_eq!(app.host().calls, calls);
+
+        app.host().wrong_owner = None;
+        app.run(select(NAS)).await.unwrap();
+        let calls = app.host().calls;
+        for action in [
+            save(NAS, vec![LOCAL]),
+            Action::SetSubnetRule {
+                provider: Some(NAS),
+                route_id: "office".into(),
+                peers: vec![LOCAL],
+                sub_prefix: None,
+                selector: tcp(443),
+                effect: None,
+            },
+        ] {
+            assert!(app.run(action).await.is_err());
+        }
+        assert_eq!(app.host().calls, calls);
+    }
+
+    #[tokio::test]
+    async fn permission_loss_preserves_remote_rules_but_stops_writes_before_ipc() {
+        let app = Harness::new(true);
+        app.run(select(NAS)).await.unwrap();
+        app.run(save(NAS, vec![LOCAL])).await.unwrap();
+        let before = app.snapshot().acl_view().rules().unwrap().clone();
+        assert_eq!(before.virtual_ip_rules.len(), 2);
+
+        app.host().status.can_edit_remote_acl = false;
+        app.run(Action::RefreshVirtualNetwork).await.unwrap();
+        assert_eq!(app.snapshot().acl_view().rules(), Some(&before));
+        assert!(app.snapshot().acl_view().can_save(Some(NAS)).is_err());
+        let calls = app.host().calls;
+        assert!(app.run(save(NAS, vec![LOCAL])).await.is_err());
+        assert_eq!(app.host().calls, calls);
+    }
+
+    #[tokio::test]
+    async fn a_provider_switch_never_displays_or_submits_the_previous_rules() {
+        let app = Harness::new(true);
+        app.run(select(NAS)).await.unwrap();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        {
+            let mut host = app.host();
+            host.next_acl = Some(gate);
+            host.wrong_owner = Some(NAS);
+        }
+        let mut switch = std::pin::pin!(app.run(select(LAPTOP)));
+        tokio::select! {
+            biased;
+            _ = &mut switch => panic!("read completed before host replied"),
+            _ = std::future::ready(()) => {}
+        }
+        {
+            let state = app.snapshot();
+            assert_eq!(state.acl_view().selected(), Some(LAPTOP));
+            assert!(state.acl_view().rules().is_none());
+            assert!(state.acl_view().can_save(Some(LAPTOP)).is_err());
+        }
+        release.send(()).unwrap();
+        assert!(switch.await.is_err());
+        {
+            let state = app.snapshot();
+            assert_eq!(state.acl_view().selected(), Some(LAPTOP));
+            assert!(state.acl_view().rules().is_none());
+        }
+        let calls = app.host().calls;
+        for provider in [NAS, LAPTOP] {
+            assert!(app.run(save(provider, vec![LOCAL])).await.is_err());
+        }
+        assert_eq!(app.host().calls, calls);
+
+        app.host().wrong_owner = None;
+        app.run(select(LAPTOP)).await.unwrap();
+        assert!(
+            app.snapshot()
+                .acl_view()
+                .rules()
+                .unwrap()
+                .virtual_ip_rules
+                .is_empty()
+        );
+        let calls = app.host().calls;
+        assert!(app.run(save(NAS, vec![LOCAL])).await.is_err());
+        assert_eq!(app.host().calls, calls);
+    }
+
+    #[tokio::test]
+    async fn partial_write_refreshes_the_selected_provider_from_the_host() {
+        let app = Harness::new(true);
+        app.run(select(NAS)).await.unwrap();
+        app.host().reject_peer = Some(LAPTOP);
+        let error = app.run(save(NAS, vec![LOCAL, LAPTOP])).await.unwrap_err();
+        assert!(error.to_string().contains("已更新 1 条规则"));
+        let state = app.snapshot();
+        let result = state.acl_view().rules().unwrap();
+        assert_eq!(result.provider, NAS);
+        assert_eq!(result.virtual_ip_rules.len(), 2);
+        assert_eq!(result.virtual_ip_rules[1].peer, LOCAL);
+        assert_eq!(result.virtual_ip_rules[1].selector, tcp(8443));
+    }
+
+    #[tokio::test]
+    async fn guest_offline_and_removed_members_cannot_reuse_a_loaded_acl() {
+        let app = Harness::new(true);
+        app.run(select(NAS)).await.unwrap();
+        let loaded = app.snapshot();
+        let calls = app.host().calls;
+        for snapshot in [
+            Snapshot {
+                guest_mode: true,
+                ..loaded.clone()
+            },
+            Snapshot {
+                stage: Stage::Down,
+                ..loaded.clone()
+            },
+            Snapshot {
+                devices: loaded.devices.iter().filter(|d| !d.own).cloned().collect(),
+                ..loaded.clone()
+            },
+        ] {
+            assert!(snapshot.acl_view().providers().next().is_none());
+            assert!(snapshot.acl_view().rules().is_none());
+            *app.state.lock().unwrap() = snapshot;
+            assert!(app.run(select(NAS)).await.is_err());
+            assert!(app.run(save(NAS, vec![LOCAL])).await.is_err());
+        }
+        assert_eq!(app.host().calls, calls);
+    }
 }
 
 #[test]
@@ -190,7 +822,14 @@ fn offline_recovery_verification_masks_the_pasted_card_and_dispatches_it_as_text
                 active_client: Default::default(),
             }
         });
-        Ui::new(worker, Snapshot { stage: Stage::New, ..Default::default() }).screen_region()
+        Ui::new(
+            worker,
+            Snapshot {
+                stage: Stage::New,
+                ..Default::default()
+            },
+        )
+        .screen_region()
     }
 
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(720.0)));
@@ -201,12 +840,20 @@ fn offline_recovery_verification_masks_the_pasted_card_and_dispatches_it_as_text
     assert!(core.component_event(open, EventKind::Press, &EventPayload::None));
     let modal = core.commit().expect("recovery verification form");
     let (card, config) = find_input_config(&modal.items, "恢复卡内容");
-    assert!(config.secure, "pasted cards must not be readable via UI Automation");
+    assert!(
+        config.secure,
+        "pasted cards must not be readable via UI Automation"
+    );
     // Path-like pasted text is still a payload, never a request to read a file.
     let payload = "C:\\fixture\\not-a-file.txt";
-    assert!(core.component_event(card, EventKind::ChangeText, &EventPayload::Text {
-        text: payload.into(), count: 1,
-    }));
+    assert!(core.component_event(
+        card,
+        EventKind::ChangeText,
+        &EventPayload::Text {
+            text: payload.into(),
+            count: 1,
+        }
+    ));
     let filled = core.commit().expect("recovery verification enabled");
     let verify = find_press_node(&filled.items, "验证恢复卡");
     assert!(core.component_event(verify, EventKind::Press, &EventPayload::None));
@@ -288,6 +935,346 @@ fn recovery_export_requires_a_masked_passphrase() {
     ));
 }
 
+fn assert_primary_navigation(items: &[MountItem]) {
+    let labels = ["设备", "跨屏", "网络", "设置"];
+    assert_eq!(NAVIGATION.map(|(label, _, _)| label), labels);
+    for label in labels {
+        assert_eq!(find_all_press_nodes(items, label).len(), 1, "{label}");
+    }
+    for old in ["文件传输", "桌面串流", "链路信息", "文件", "链路"] {
+        assert!(find_all_press_nodes(items, old).is_empty(), "{old}");
+    }
+}
+
+fn assert_no_developer_ui(items: &[MountItem]) {
+    for item in items {
+        if let MountItem::Text { text, .. } = item {
+            assert_ne!(text.text, "实时诊断");
+            for marker in [
+                "复制诊断摘要",
+                "链路：会话",
+                "服务：文件",
+                "条数据路径",
+                "文件传输诊断",
+                "传输路径：",
+                "(活动 ",
+                "/收",
+                "供数 ",
+                "当前格式：",
+                "粘贴速率：",
+                "布局 v",
+                "最近中断原因：无",
+                "拖放：无",
+                "解码及绘制",
+                "解码帧 ",
+            ] {
+                assert!(!text.text.contains(marker), "unexpected {}", text.text);
+            }
+        }
+    }
+}
+
+fn press(core: &mut Core<ApproxTextEngine>, node: u32) -> Vec<MountItem> {
+    assert!(core.component_event(node, EventKind::Press, &EventPayload::None));
+    core.commit().expect("interaction changed the UI").items
+}
+
+fn product_ui() -> Ui {
+    use miocube_types::desktop_stream::{ViewerPhase, ViewerStatus};
+    use node::AclService::{Clipboard, DesktopInput, DesktopStream, Files};
+
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| Worker {
+        sender: tokio::sync::mpsc::unbounded_channel().0,
+        state: Arc::new(Mutex::new(Snapshot::default())),
+        #[cfg(all(windows, feature = "host-runtime"))]
+        active_client: Default::default(),
+    });
+    let local = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    let peer = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+    let mut snapshot = Snapshot {
+        stage: Stage::Ready,
+        devices: vec![
+            node::Device {
+                id: local.into(),
+                display_name: Some("Local".into()),
+                own: true,
+                administrator: true,
+            },
+            node::Device {
+                id: peer.into(),
+                display_name: Some("Remote".into()),
+                own: false,
+                administrator: false,
+            },
+        ],
+        administrator: true,
+        host_features: Some(node::HostFeaturesSnapshot {
+            local_acl: Some(node::LocalAclSnapshot {
+                provider: local.parse().unwrap(),
+                services: [Files, DesktopStream, DesktopInput, Clipboard]
+                    .map(|service| node::AclServiceSummary {
+                        service,
+                        enabled: false,
+                        supported: true,
+                        active: None,
+                        peer_rules: BTreeMap::new(),
+                    })
+                    .into(),
+            }),
+            remote_acl: Some(node::RemoteAclSnapshot {
+                subject: local.parse().unwrap(),
+                services: [Files, DesktopStream]
+                    .map(|service| node::RemoteAclServiceSummary {
+                        provider: peer.parse().unwrap(),
+                        service,
+                        enabled: Some(true),
+                        supported: Some(true),
+                        allowed: true,
+                        saved_revision: None,
+                    })
+                    .into(),
+            }),
+            ..Default::default()
+        }),
+        clipboard: Some(clipboard::Panel::from_test_status(ClipboardStatus {
+            capability: clipboard_capability(),
+            enabled: true,
+            announced: 1,
+            received: 0,
+            installed: 0,
+            served: 0,
+            body_bytes: 0,
+            rendered: 0,
+            failed: 0,
+            paste_rate_bytes_per_sec: 0,
+            paste_active: false,
+            current_formats: vec![Format::PlainUtf8],
+            last_error: None,
+        })),
+        ..Default::default()
+    };
+    #[cfg(feature = "host-runtime")]
+    {
+        snapshot.links = links::Snapshot::from_test_parts(
+            Some(MemberLinks {
+                network: links::tests::test_network(0),
+                peers: vec![MemberLink {
+                    peer: links::tests::test_peer(1),
+                    display_name: Some("Remote".into()),
+                    session: None,
+                }],
+                member_data_relay_enabled: true,
+                member_data_relay_available: true,
+            }),
+            None,
+        );
+    }
+    snapshot.desktop_input =
+        desktop_input::ViewState::with_status(input_values::DesktopInputStatus {
+            capable: true,
+            enabled: true,
+            available: true,
+            layout_version: Some((7, local.parse().unwrap())),
+            layout_pending_peers: Some(0),
+            ..Default::default()
+        });
+    snapshot.desktop_stream.set_test_playback(ViewerStatus {
+        phase: ViewerPhase::Live,
+        fps: 57,
+        kbps: 1200,
+        decode_present_ms: Some(16),
+        ..Default::default()
+    });
+    Ui::new(worker, snapshot)
+}
+
+#[component]
+fn ProductWorkbench() -> impl IntoElement {
+    product_ui().screen_region()
+}
+
+#[test]
+fn product_navigation_reaches_service_and_peer_tools_without_debug() {
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1080.), Points(920.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<ProductWorkbench>());
+    let home = core.commit().unwrap().items;
+    assert_primary_navigation(&home);
+    assert_no_developer_ui(&home);
+    let [cross, network, settings] =
+        ["跨屏", "网络", "设置"].map(|label| find_press_node(&home, label));
+
+    let services = press(&mut core, find_press_node(&home, "管理服务 ›"));
+    assert_no_developer_ui(&services);
+    for label in [
+        "文件接收开关",
+        "被看桌面（桌面串流）开关",
+        "剪贴板同步开关",
+        "跨屏键鼠接力开关",
+    ] {
+        find_accessible_view(&services, label);
+    }
+    let grants = find_all_press_nodes(&services, "授权设备");
+    assert_eq!(grants.len(), 4);
+    let expanded = press(&mut core, grants[0]);
+    find_accessible_view(
+        &expanded,
+        "允许 Remote 使用被看桌面（桌面串流） · 3d4017…f4660c",
+    );
+    find_press_node(&services, "观看与串流设置");
+    let tasks = press(&mut core, find_press_node(&services, "全部传输任务"));
+    assert_no_developer_ui(&tasks);
+    find_press_node(&tasks, "开启文件接收");
+    find_press_node(&tasks, "选择文件…");
+    let home = press(&mut core, find_press_node(&tasks, "← 返回全部设备"));
+    let details = find_all_press_nodes(&home, "详情 ›");
+    assert_eq!(details.len(), 2);
+    let local = press(&mut core, details[0]);
+    assert_no_developer_ui(&local);
+    find_press_node(&local, "开放服务");
+    let home = press(&mut core, find_press_node(&local, "← 返回全部设备"));
+    let peer = press(&mut core, find_all_press_nodes(&home, "详情 ›")[1]);
+    let watch = find_press_node(&peer, "看桌面");
+    let files = press(&mut core, find_press_node(&peer, "文件"));
+    assert_no_developer_ui(&files);
+    assert!(files.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "文件 · Remote"
+    )));
+    let links = press(&mut core, find_press_node(&files, "连接与权限"));
+    assert_no_developer_ui(&links);
+    find_press_node(&links, "刷新权限");
+    #[cfg(feature = "host-runtime")]
+    for label in ["Ping", "通道 1流", "通道 4流", "裸TCP 1流", "裸TCP 4流"] {
+        find_press_node(&links, label);
+    }
+    let stream = press(&mut core, watch);
+    assert_no_developer_ui(&stream);
+    find_press_node(&stream, "打开观看窗口");
+    find_press_node(&stream, "← 返回全部设备");
+    let input = press(&mut core, cross);
+    assert_no_developer_ui(&input);
+    assert!(input.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "布局已同步"
+    )));
+    let clipboard = press(&mut core, find_press_node(&input, "剪贴板"));
+    assert_no_developer_ui(&clipboard);
+    find_press_node(&clipboard, "关闭剪贴板接力");
+    let members = press(&mut core, network);
+    assert_no_developer_ui(&members);
+    find_press_node(&members, "成员与审批");
+    let page = press(&mut core, settings);
+    assert_no_developer_ui(&page);
+    let all_links = press(&mut core, find_press_node(&page, "链路与测速"));
+    assert_no_developer_ui(&all_links);
+    #[cfg(feature = "host-runtime")]
+    find_press_node(&all_links, "成员数据中继已开启 · 关闭");
+    let page = press(&mut core, find_press_node(&all_links, "← 返回设置"));
+    let diagnostics = press(&mut core, find_press_node(&page, "诊断与身份"));
+    assert_no_developer_ui(&diagnostics);
+    find_press_node(&diagnostics, "复制脱敏诊断摘要");
+    find_press_node(&diagnostics, "← 返回设置");
+}
+
+#[test]
+fn settings_switch_mounts_and_removes_debug_and_survives_reload() {
+    static STORE: OnceLock<ui_preferences::UiPreferencesStore> = OnceLock::new();
+
+    #[component]
+    fn ProfileWorkbench() -> impl IntoElement {
+        let ui = product_ui();
+        ui.load_preferences(STORE.get().cloned(), false);
+        ui.screen_region()
+    }
+
+    let profile = ui_preferences::tests::TestProfile::new();
+    STORE.set(profile.store()).unwrap();
+    let mount = || {
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(960.), Points(900.)));
+        core.set_content_culling(false);
+        core.mount_root(&element::Root::of::<ProfileWorkbench>());
+        let home = core.commit().unwrap().items;
+        assert_primary_navigation(&home);
+        (core, home)
+    };
+    let (mut core, home) = mount();
+    assert_no_developer_ui(&home);
+    let settings = press(&mut core, find_press_node(&home, "设置"));
+    let toggle = find_accessible_view(&settings, "开发者诊断（Debug）开关");
+    let enabled = press(&mut core, toggle);
+    find_press_node(&enabled, "实时诊断");
+    find_press_node(&enabled, "复制诊断摘要");
+    assert!(profile.store().load().developer_debug);
+    let devices = press(&mut core, find_press_node(&home, "设备"));
+    let services = press(&mut core, find_press_node(&devices, "管理服务 ›"));
+    let tasks = press(&mut core, find_press_node(&services, "全部传输任务"));
+    assert!(tasks.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text.starts_with("文件传输诊断 · 接收：")
+    )));
+    drop(core);
+
+    let (mut core, home) = mount();
+    let copy = find_press_node(&home, "复制诊断摘要");
+    find_press_node(&home, "实时诊断");
+    let local = press(&mut core, find_all_press_nodes(&home, "详情 ›")[0]);
+    assert!(local.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text.contains("公1/收0/装0/供0/呈0/败0")
+    )));
+    let settings = press(&mut core, find_press_node(&home, "设置"));
+    let toggle = find_accessible_view(&settings, "开发者诊断（Debug）开关");
+    let disabled = press(&mut core, toggle);
+    assert!(disabled.iter().any(|item| matches!(
+        item, MountItem::Delete { id } | MountItem::Remove { id } if *id == copy
+    )));
+    assert!(!profile.store().load().developer_debug);
+}
+
+#[test]
+fn temporary_debug_does_not_leak_into_saved_preferences() {
+    #[component]
+    fn TemporaryDebug() -> impl IntoElement {
+        let profile = ui_preferences::tests::TestProfile::new();
+        let ui = product_ui();
+        ui.load_preferences(Some(profile.store()), true);
+        assert!(ui.save_preference(|prefs| prefs.close_to_tray = false));
+        let saved = profile.store().load();
+        assert!(!saved.close_to_tray);
+        assert!(!saved.developer_debug);
+        ui.screen_region()
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(960.), Points(900.)));
+    core.mount_root(&element::Root::of::<TemporaryDebug>());
+    let home = core.commit().unwrap().items;
+    assert_primary_navigation(&home);
+    find_press_node(&home, "实时诊断");
+}
+
+#[test]
+fn compact_navigation_keeps_four_tabs_with_or_without_debug() {
+    #[derive(Clone, PartialEq, Props)]
+    struct CompactFixture {
+        debug: bool,
+    }
+
+    #[component]
+    fn CompactBar(props: CompactFixture) -> impl IntoElement {
+        let ui = product_ui();
+        ui.load_preferences(None, props.debug);
+        ui.compact_navigation(UiPalette::light())
+    }
+
+    for debug in [false, true] {
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(390.), Points(844.)));
+        core.set_content_culling(false);
+        core.mount_root(&element::Root::new::<CompactBar>(move || CompactFixture {
+            debug,
+        }));
+        let mounted = core.commit().unwrap();
+        assert_primary_navigation(&mounted.items);
+    }
+}
+
 #[test]
 fn ready_screen_keeps_unchanged_controls_during_refresh() {
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
@@ -297,6 +1284,7 @@ fn ready_screen_keeps_unchanged_controls_during_refresh() {
     core.set_content_culling(false);
     core.mount_root(&element::Root::of::<ReadyDuringRefresh>());
     let initial = core.commit().expect("ready screen mounted");
+    assert_primary_navigation(&initial.items);
     let controls = ["跨屏", "管理服务 ›", "批准加入", "复制诊断摘要"]
         .map(|label| find_press_node(&initial.items, label));
     let detail_controls = find_all_press_nodes(&initial.items, "详情 ›");
@@ -318,12 +1306,9 @@ fn ready_screen_keeps_unchanged_controls_during_refresh() {
         matches!(item, MountItem::Text { text, .. } if text.text == "Updated status")
     }));
     assert!(
-        !refreshed
-            .items
-            .iter()
-            .any(|item| matches!(
-                item, MountItem::Delete { id } if controls.contains(id) || detail_controls.contains(id)
-            )),
+        !refreshed.items.iter().any(|item| matches!(
+            item, MountItem::Delete { id } if controls.contains(id) || detail_controls.contains(id)
+        )),
         "status refresh deleted unchanged controls"
     );
 
@@ -493,22 +1478,8 @@ fn launch_deep_link_prefills_join_and_ready_waits_for_explicit_entry() {
     let enter = find_press_node(&ready.items, "进入 MioCube 工作台");
     assert!(core.component_event(enter, EventKind::Press, &EventPayload::None));
     let workbench = core.commit().expect("explicitly entered workbench");
-    for label in [
-        "设备",
-        "跨屏",
-        "网络",
-        "设置",
-        "文件传输",
-        "桌面串流",
-        "链路信息",
-        "复制诊断摘要",
-    ] {
-        assert_eq!(
-            find_all_press_nodes(&workbench.items, label).len(),
-            1,
-            "{label}"
-        );
-    }
+    assert_primary_navigation(&workbench.items);
+    assert_no_developer_ui(&workbench.items);
 }
 
 #[cfg(feature = "host-runtime")]
@@ -528,7 +1499,9 @@ fn pasting_an_invitation_link_preserves_precode_mode_and_requires_a_token() {
     token[..96].copy_from_slice(&material);
     let make_link = |precode| {
         ClientInvitation::new(material, endpoint.into(), precode, Default::default())
-            .unwrap().text().unwrap()
+            .unwrap()
+            .text()
+            .unwrap()
     };
 
     #[component]
@@ -543,7 +1516,14 @@ fn pasting_an_invitation_link_preserves_precode_mode_and_requires_a_token() {
                 active_client: Default::default(),
             }
         });
-        Ui::new(worker, Snapshot { stage: Stage::New, ..Default::default() }).screen_region()
+        Ui::new(
+            worker,
+            Snapshot {
+                stage: Stage::New,
+                ..Default::default()
+            },
+        )
+        .screen_region()
     }
 
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(720.0)));
@@ -565,17 +1545,33 @@ fn pasting_an_invitation_link_preserves_precode_mode_and_requires_a_token() {
 
     let precode_link = make_link(Some(token));
     for (count, link) in [(1, make_link(None)), (2, precode_link.clone())] {
-        assert!(core.component_event(input, EventKind::ChangeText, &EventPayload::Text { text: link, count }));
-        assert!(!core.commit().is_some_and(|edited| edited.items.iter().any(|item| matches!(
-            item, MountItem::Delete { id } if *id == input || *id == redeem
-        ))));
+        assert!(core.component_event(
+            input,
+            EventKind::ChangeText,
+            &EventPayload::Text { text: link, count }
+        ));
+        assert!(
+            !core
+                .commit()
+                .is_some_and(|edited| edited.items.iter().any(|item| matches!(
+                    item, MountItem::Delete { id } if *id == input || *id == redeem
+                )))
+        );
         assert!(core.component_event(redeem, EventKind::Press, &EventPayload::None));
         if count == 1 {
             let validation = core.commit().expect("missing-token feedback");
             assert!(validation.items.iter().any(|item| matches!(
                 item, MountItem::Text { text, .. } if text.text.contains("不含有效的免审批入网码")
             )));
-            assert!(ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().is_err());
+            assert!(
+                ACTIONS
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .try_recv()
+                    .is_err()
+            );
         }
     }
     assert!(matches!(
@@ -604,11 +1600,14 @@ fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
                 active_client: Default::default(),
             }
         });
-        let ui = Ui::new(worker, Snapshot {
-            stage: Stage::Down,
-            network_paused: true,
-            ..Default::default()
-        });
+        let ui = Ui::new(
+            worker,
+            Snapshot {
+                stage: Stage::Down,
+                network_paused: true,
+                ..Default::default()
+            },
+        );
         element::set_interval(Duration::from_secs(1), move || {
             ui.state.update(|state| {
                 state.netcheck = node::NetcheckState::Ready(node::NetcheckReport {
@@ -648,7 +1647,13 @@ fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
     let run = find_press_node(&paused.items, "运行网络体检");
     assert!(core.component_event(run, EventKind::Press, &EventPayload::None));
     assert!(matches!(
-        ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        ACTIONS
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .unwrap(),
         Action::RunNetcheck
     ));
 
@@ -660,7 +1665,12 @@ fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
         item, MountItem::Text { text, .. } if text.text.starts_with("未观测到外网连接")
     )));
     find_press_node(&result.items, "复制脱敏详情");
-    assert!(!result.items.iter().any(|item| matches!(item, MountItem::Delete { id } if *id == resume)));
+    assert!(
+        !result
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Delete { id } if *id == resume))
+    );
 }
 
 #[cfg(windows)]
@@ -852,6 +1862,7 @@ fn LinksPingDuringRefresh() -> impl IntoElement {
         }
     });
     let ui = Ui::new(worker, with_local_member(initial));
+    ui.developer_debug.set(true);
     ui.navigate(Route::Links);
     let live_sample = LinkThroughputSample {
         mode: LinkThroughputMode::Channel4,
@@ -1155,8 +2166,10 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
         "round 1 ping refresh deleted unchanged controls"
     );
     assert!(round1.items.iter().any(|item| match item {
-        MountItem::AccessibilityLabel { id, label } => *id == ping_btn && label.as_deref() == Some("停止 Ping"),
-        MountItem::ViewProps { id, props, .. } => *id == ping_btn && props.accessibility.label.as_deref() == Some("停止 Ping"),
+        MountItem::AccessibilityLabel { id, label } =>
+            *id == ping_btn && label.as_deref() == Some("停止 Ping"),
+        MountItem::ViewProps { id, props, .. } =>
+            *id == ping_btn && props.accessibility.label.as_deref() == Some("停止 Ping"),
         _ => false,
     }));
     for button in [ch1, ch4, tcp1, tcp4] {
@@ -1215,7 +2228,13 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     }));
     assert!(core.component_event(tcp1, EventKind::Press, &EventPayload::None));
     assert!(matches!(
-        PING_ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap(),
+        PING_ACTIONS
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .unwrap(),
         Action::StartThroughput(_, _, LinkThroughputMode::RawTcp1)
     ));
 
@@ -1581,6 +2600,7 @@ fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
         }
     });
     let ui = Ui::new(worker, with_local_member(initial));
+    ui.developer_debug.set(true);
     ui.navigate(Route::Files(None));
 
     let step = signal(0u32);
@@ -1851,14 +2871,19 @@ fn FilesWorkbenchDuringRefresh() -> impl IntoElement {
         });
     });
 
-    view().child(ui.screen_region()).child(text(move || {
-        let message = ui.message.get();
-        if message.is_empty() {
-            ui.state.with(|state| state.message.clone())
-        } else {
-            message
-        }
-    }))
+    view()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(ui.screen_region())
+        .child(text(move || {
+            let message = ui.message.get();
+            if message.is_empty() {
+                ui.state.with(|state| state.message.clone())
+            } else {
+                message
+            }
+        }))
 }
 
 #[cfg(feature = "host-runtime")]
@@ -2103,6 +3128,7 @@ fn FilesErrorRecencyDuringRefresh() -> impl IntoElement {
         }),
         with_local_member(initial),
     );
+    ui.developer_debug.set(true);
     ui.navigate(Route::Files(None));
 
     let step = signal(0u32);
@@ -2340,6 +3366,7 @@ fn ClipboardDuringRefresh() -> impl IntoElement {
     });
     let ui = Ui::new(worker, with_local_member(initial));
     ui.cross_tab.set(cross_v3::CrossTab::Clipboard);
+    ui.developer_debug.set(true);
     ui.navigate(Route::Cross);
 
     let tick = std::cell::Cell::new(0u8);
@@ -2665,6 +3692,7 @@ fn DesktopInputDuringRefresh(props: DesktopInputFixture) -> impl IntoElement {
         }),
         initial,
     );
+    ui.developer_debug.set(true);
     ui.navigate(Route::Cross);
 
     let tick = std::cell::Cell::new(0u32);
@@ -3182,8 +4210,11 @@ fn desktop_input_reconcile_saved_draft_clears_unchanged_and_rebases_edited_draft
 }
 
 #[cfg(feature = "host-runtime")]
-#[test]
-fn external_share_timeout_preserves_existing_user_draft() {
+#[tokio::test]
+async fn external_share_timeout_preserves_existing_user_draft() {
+    use miopunch_native_probe::native_client::NativeClient;
+    use node::backend::{FileController, NodeBackend};
+
     let dir = std::env::temp_dir().join(format!("miocube-ext-share-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -3192,50 +4223,95 @@ fn external_share_timeout_preserves_existing_user_draft() {
     std::fs::write(&user_file, b"user").unwrap();
     std::fs::write(&external_file, b"explorer").unwrap();
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let mut controller = node::backend::FileController::default();
-    let user_selection = rt
-        .block_on(node::backend::FileController::open_external_selection(
-            vec![user_file],
-        ))
+    let client = NativeClient::create_named(dir.join("node"), std::net::Ipv4Addr::LOCALHOST, None)
+        .await
         .unwrap();
-    controller.set_selection(user_selection);
-    assert_eq!(
-        controller.selection_names(),
-        Some(&["user_draft.txt".to_string()][..])
-    );
+    let host = NodeBackend::Standalone(&client);
+    let (completed, mut scans) = tokio::sync::mpsc::unbounded_channel();
+    let mut controller = FileController::new(completed);
+    controller
+        .perform(&host, shares::Action::Select(vec![user_file]))
+        .await
+        .unwrap();
+    controller
+        .finish_scan(scans.recv().await.unwrap())
+        .await
+        .unwrap();
+    let draft = controller.selected().unwrap().clone();
+    assert_eq!(draft.names, ["user_draft.txt"]);
 
-    // Simulate caller timing out (dropping receiver) before commit_external_selection runs.
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    drop(done_rx);
-    let external_selection = rt.block_on(node::backend::FileController::open_external_selection(
-        vec![external_file.clone()],
-    ));
+    let (done, receiver) = std::sync::mpsc::channel();
+    controller
+        .select_external(
+            Ok(NodeBackend::Standalone(&client)),
+            vec![external_file.clone()],
+            done,
+        )
+        .unwrap();
+    let expired = scans.recv().await.unwrap();
+    drop(receiver);
+    assert!(controller.finish_scan(expired).await.is_err());
     assert!(
-        controller
-            .commit_external_selection(external_selection, done_tx)
-            .is_err()
-    );
-    assert_eq!(
-        controller.selection_names(),
-        Some(&["user_draft.txt".to_string()][..]),
+        controller.selected() == Some(&draft),
         "timed-out external share must not overwrite existing user draft"
     );
 
-    // When receiver is still waiting, commit succeeds and updates selection.
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let external_selection = rt.block_on(node::backend::FileController::open_external_selection(
-        vec![external_file],
-    ));
+    // A successful open may already have posted its completion when Explorer
+    // replaces it. Only the latest handoff can publish a draft or report success.
+    let (old_done, old_receiver) = std::sync::mpsc::channel();
     controller
-        .commit_external_selection(external_selection, done_tx)
+        .select_external(
+            Ok(NodeBackend::Standalone(&client)),
+            vec![dir.join("user_draft.txt")],
+            old_done,
+        )
         .unwrap();
-    assert_eq!(done_rx.try_recv().unwrap(), Ok(()));
-    assert_eq!(
-        controller.selection_names(),
-        Some(&["explorer_share.txt".to_string()][..])
-    );
-    let _ = std::fs::remove_dir_all(&dir);
+    let late = scans.recv().await.unwrap();
+    let (done, receiver) = std::sync::mpsc::channel();
+    controller
+        .select_external(Ok(host), vec![external_file], done)
+        .unwrap();
+    assert!(old_receiver.try_recv().unwrap().is_err());
+    assert!(controller.finish_scan(late).await.unwrap().is_none());
+    assert!(controller.selected() == Some(&draft));
+
+    controller
+        .finish_scan(scans.recv().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(receiver.try_recv().unwrap(), Ok(()));
+    let selected = controller.selected().unwrap().clone();
+    assert_ne!(selected.id, draft.id);
+    assert_eq!(selected.names, ["explorer_share.txt"]);
+    assert!(controller.finish_scan(late).await.unwrap().is_none());
+    assert!(controller.selected() == Some(&selected));
+
+    // Closing a session must release both a finished but undelivered scan
+    // and the replacement waiting behind it.
+    let (closing, active_receipt) = std::sync::mpsc::channel();
+    controller
+        .select_external(
+            Ok(NodeBackend::Standalone(&client)),
+            vec![dir.join("user_draft.txt")],
+            closing,
+        )
+        .unwrap();
+    let undelivered = scans.recv().await.unwrap();
+    let (queued, queued_receipt) = std::sync::mpsc::channel();
+    controller
+        .select_external(
+            Ok(NodeBackend::Standalone(&client)),
+            vec![dir.join("explorer_share.txt")],
+            queued,
+        )
+        .unwrap();
+    controller.shutdown().await;
+    assert!(active_receipt.try_recv().unwrap().is_err());
+    assert!(queued_receipt.try_recv().unwrap().is_err());
+    assert!(controller.finish_scan(undelivered).await.unwrap().is_none());
+    assert!(controller.selected().is_none());
+    client.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -3251,8 +4327,8 @@ fn launch_profile_keys_isolate_same_basename_distinct_dirs_and_keep_default_unch
         std::env::temp_dir().join(format!("miocube-profile-key-test-{}", std::process::id()));
     let dir_a = root.join("alpha").join("work-1");
     let dir_b = root.join("beta").join("work-1");
-    let key_a = crate::launch::profile_key_for_path(&dir_a, "work-1", false);
-    let key_b = crate::launch::profile_key_for_path(&dir_b, "work-1", false);
+    let key_a = crate::launch::validate_data_dir(&dir_a).unwrap();
+    let key_b = crate::launch::validate_data_dir(&dir_b).unwrap();
     assert_ne!(
         key_a, key_b,
         "same basename in different dirs must not collide"
@@ -3275,59 +4351,27 @@ fn launch_profile_keys_isolate_same_basename_distinct_dirs_and_keep_default_unch
     );
 
     // Windows case-folding produces identical keys for paths differing only in case.
-    let win_upper = crate::launch::profile_key_for_path(
+    let win_upper = miocube_types::profile_key::profile_key_for_path(
         std::path::Path::new(r"C:\Users\Alice\Work-1"),
         "Work-1",
         true,
     );
-    let win_lower = crate::launch::profile_key_for_path(
+    let win_lower = miocube_types::profile_key::profile_key_for_path(
         std::path::Path::new(r"c:\users\alice\work-1"),
         "Work-1",
         true,
     );
     assert_eq!(win_upper, win_lower);
+    #[cfg(windows)]
+    assert_eq!(
+        crate::launch::validate_data_dir(std::path::Path::new(r"C:\Users\Alice\Work-1")).unwrap(),
+        "Work-1-da51904d4141"
+    );
 }
 
 #[cfg(feature = "host-runtime")]
 #[test]
 fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node_ids() {
-    use miopunch_native_probe::{
-        admission_progress::ApplicationProgress, manual_admission::AdmissionStage,
-    };
-
-    assert_eq!(
-        node::stage_from_status(
-            true,
-            false,
-            false,
-            AdmissionStage::AwaitingApproval,
-            Some(ApplicationProgress::Created),
-        ),
-        Stage::Contacting
-    );
-    assert_eq!(
-        node::stage_from_status(
-            true,
-            false,
-            false,
-            AdmissionStage::AwaitingApproval,
-            Some(ApplicationProgress::Delivered),
-        ),
-        Stage::AwaitingApproval
-    );
-    assert_eq!(
-        node::stage_from_status(true, false, false, AdmissionStage::PendingMaterials, None,),
-        Stage::Saving
-    );
-    assert_eq!(
-        node::stage_from_status(true, false, false, AdmissionStage::Approved, None,),
-        Stage::Saving
-    );
-    assert_eq!(
-        node::stage_from_status(true, false, false, AdmissionStage::Complete, None,),
-        Stage::Ready
-    );
-
     const FULL_LOCAL: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
     const FULL_MEMBER: &str = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025";
     const FULL_PENDING: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
@@ -3335,6 +4379,7 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
     fn build_stage_view(initial: Stage) -> impl IntoElement {
         static WORKER: OnceLock<Worker> = OnceLock::new();
         let snapshot = Snapshot {
+            guest_mode: initial == Stage::GuestEnded,
             stage: initial,
             devices: vec![
                 node::Device {
@@ -3382,6 +4427,11 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
     }
 
     #[component]
+    fn GuestEndedScreen() -> impl IntoElement {
+        build_stage_view(Stage::GuestEnded)
+    }
+
+    #[component]
     fn ReadyFullIdsScreen() -> impl IntoElement {
         build_stage_view(Stage::Ready)
     }
@@ -3408,6 +4458,17 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
     let texts = collect_texts(&mounted.items);
     assert!(texts.iter().any(|t| t == "等待管理员批准"), "{texts:?}");
 
+    let mut ended = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
+    ended.mount_root(&element::Root::of::<GuestEndedScreen>());
+    let mounted = ended.commit().expect("guest end page mounted");
+    let texts = collect_texts(&mounted.items);
+    assert!(texts.iter().any(|t| t == "访客访问已结束"), "{texts:?}");
+    assert!(
+        !texts.iter().any(|t| t == "本机已退出或被移出私有网"),
+        "{texts:?}"
+    );
+    assert!(find_all_press_nodes(&mounted.items, "重新申请加入原私有网").is_empty());
+
     let mut ready = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
     ready.set_content_culling(false);
     ready.mount_root(&element::Root::of::<ReadyFullIdsScreen>());
@@ -3425,7 +4486,9 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
 
     let network = find_press_node(&mounted.items, "网络");
     assert!(ready.component_event(network, EventKind::Press, &EventPayload::None));
-    let members = ready.commit().expect("network members and approvals mounted");
+    let members = ready
+        .commit()
+        .expect("network members and approvals mounted");
     let disclosures = find_all_press_nodes(&members.items, "展开完整节点 ID");
     assert_eq!(disclosures.len(), 3, "local, remote, and pending devices");
     let mut expanded_ids = Vec::new();
@@ -3642,6 +4705,7 @@ fn desktop_stream_audio_degradation_and_host_mute_format_in_panel_and_diagnostic
             active_client: Default::default(),
         });
         let ui = Ui::new(worker, with_local_member(snapshot));
+        ui.developer_debug.set(true);
         ui.navigate(Route::Stream);
         ui.screen_region()
     }
@@ -3950,6 +5014,7 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
             active_client: Default::default(),
         });
         let ui = Ui::new(worker, with_local_member(snapshot));
+        ui.developer_debug.set(true);
         let state = ui.state.get();
         let mode_badge = state.runtime_mode.badge_label().to_owned();
         view()
@@ -4068,19 +5133,116 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
 }
 
 #[test]
-fn tray_menu_labels_distinguish_service_mode_from_standalone() {
-    let service_labels = crate::tray_menu_labels(true);
-    assert!(service_labels.contains(&"打开 MioCube"));
-    assert!(service_labels.contains(&"退出界面（保持后台服务运行）"));
-    assert!(service_labels.contains(&"启动后台服务（需要管理员）"));
-    assert!(service_labels.contains(&"停止后台服务（需要管理员）"));
-    assert!(
-        !service_labels.contains(&"退出 MioCube"),
-        "service mode must clarify that quitting UI keeps the background service running"
-    );
+fn settings_service_exit_tracks_the_callers_local_access_tier() {
+    use miocube_types::host_ipc::LocalApiAccessTier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let standalone_labels = crate::tray_menu_labels(false);
-    assert_eq!(standalone_labels, vec!["打开 MioCube", "退出 MioCube"]);
+    static SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    static EXITS: AtomicUsize = AtomicUsize::new(0);
+
+    #[component]
+    fn ExitSettings() -> impl IntoElement {
+        let worker = WORKER.get_or_init(|| {
+            let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+            Worker {
+                sender,
+                state: Arc::new(Mutex::new(Snapshot::default())),
+                #[cfg(all(windows, feature = "host-runtime"))]
+                active_client: Default::default(),
+            }
+        });
+        let ui = Ui::new(worker, SNAPSHOT.lock().unwrap().clone().unwrap());
+        crate::settings_v3::settings_page(
+            ui,
+            crate::settings_v3::SettingsCallbacks {
+                set_close_to_tray: None,
+                close_interface: None,
+                open_logs: Rc::new(|| {}),
+                quit: Some(Rc::new(|| {
+                    EXITS.fetch_add(1, Ordering::Relaxed);
+                })),
+                open_diagnostics: Rc::new(|| {}),
+                open_safety: Rc::new(|| {}),
+            },
+            ui.close_to_tray,
+            ui.netcheck_expanded,
+        )
+    }
+
+    for (service, tier, enabled) in [
+        (true, Some(LocalApiAccessTier::ReadOnly), false),
+        (true, Some(LocalApiAccessTier::Operator), true),
+        (true, Some(LocalApiAccessTier::Admin), true),
+        (true, None, false),
+        (false, None, true),
+    ] {
+        let (runtime_mode, label) = if service {
+            (
+                node::RuntimeMode::ServiceAttached {
+                    service_name: "MioCubeService".into(),
+                    pipe_connected: true,
+                    agent_active: true,
+                    agent_session_id: Some(1),
+                },
+                "退出应用（仅保持底层连接）",
+            )
+        } else {
+            (node::RuntimeMode::Standalone, "退出 MioCube")
+        };
+        *SNAPSHOT.lock().unwrap() = Some(Snapshot {
+            runtime_mode,
+            service_access_tier: tier,
+            ..Snapshot::default()
+        });
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(720.0), Points(960.0)));
+        core.set_content_culling(false);
+        core.mount_root(&element::Root::of::<ExitSettings>());
+        let mounted = core.commit().expect("settings mounted");
+        let button = find_accessible_view(&mounted.items, label);
+        assert!(
+            mounted.items.iter().any(|item| matches!(
+                item, MountItem::ViewProps { id, props, .. }
+                    if *id == button && props.accessibility.state.disabled == !enabled
+            )),
+            "wrong exit button state for service={service}, tier={tier:?}"
+        );
+        assert_eq!(
+            mounted.items.iter().any(|item| matches!(
+                item, MountItem::Text { text, .. }
+                    if text.text.contains("Operator") && text.text.contains("联系本机管理员委派")
+            )),
+            tier == Some(LocalApiAccessTier::ReadOnly)
+        );
+        let exits = EXITS.load(Ordering::Relaxed);
+        let _ = core.component_event(button, EventKind::Press, &EventPayload::None);
+        assert_eq!(EXITS.load(Ordering::Relaxed), exits + usize::from(enabled));
+    }
+}
+
+#[test]
+fn tray_menu_labels_distinguish_service_mode_from_standalone() {
+    use crate::TrayMenuAction::*;
+    for (paused, network) in [
+        (false, ("暂停节点（断开连接）", PauseNetwork)),
+        (true, ("恢复节点（重新连接）", ResumeNetwork)),
+    ] {
+        assert_eq!(
+            crate::tray_menu_descriptors(true, paused),
+            [
+                ("打开 MioCube", Open),
+                network,
+                ("启动后台服务（需要管理员）", StartService),
+                ("停止后台服务（需要管理员）", StopService),
+                ("退出应用（仅保持底层连接）", Quit),
+            ]
+        );
+        assert_eq!(
+            crate::tray_menu_labels(false, paused),
+            ["打开 MioCube", "退出 MioCube"]
+        );
+    }
 }
 
 #[test]
@@ -4175,8 +5337,10 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     struct StubBackend {
         host_enabled: AtomicBool,
         host_mute_enabled: AtomicBool,
+        suspended_on_quit: AtomicBool,
         card: RecoveryCard,
         return_plaintext: AtomicBool,
+        replaced: AtomicBool,
         mark_exported: AtomicBool,
         card_path: PathBuf,
     }
@@ -4195,8 +5359,12 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
                         snapshot: Box::new(ServiceUiSnapshot {
                             runtime,
                             stage: ServiceNodeStage::Ready,
-                            node_id: Some("local-service-node".into()),
-                            network_anchor: None,
+                            node_id: Some(if self.replaced.load(Ordering::Acquire) {
+                                "replacement-node".into()
+                            } else {
+                                "local-service-node".into()
+                            }),
+                            network_anchor: Some(self.card.anchor().into()),
                             display_name: Some("Service PC".into()),
                             has_device_alias: true,
                             administrator: true,
@@ -4238,6 +5406,10 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
                         self.host_mute_enabled.store(enabled, Ordering::Release);
                         UserControlResponse::Ok
                     }
+                    UserControlRequest::SuspendDesktopAppsForTrayExit => {
+                        self.suspended_on_quit.store(true, Ordering::Release);
+                        UserControlResponse::Ok
+                    }
                     UserControlRequest::ExportRecoveryCard { passphrase } => {
                         assert_eq!(passphrase, PASSPHRASE);
                         let card_text = if self.return_plaintext.load(Ordering::Acquire) {
@@ -4247,9 +5419,13 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
                         } else {
                             self.card.export_encrypted(&passphrase).unwrap()
                         };
-                        UserControlResponse::RecoveryCard { card_text }
+                        UserControlResponse::RecoveryCard {
+                            card_text,
+                            origin: miocube_types::host_ipc::RecoveryExportOrigin([7; 16]),
+                        }
                     }
-                    UserControlRequest::MarkRecoveryExported => {
+                    UserControlRequest::MarkRecoveryExported { origin } => {
+                        assert_eq!(origin.0, [7; 16]);
                         assert!(
                             self.card_path.is_file(),
                             "mark must follow a successful write"
@@ -4320,8 +5496,10 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     let backend = Arc::new(StubBackend {
         host_enabled: AtomicBool::new(false),
         host_mute_enabled: AtomicBool::new(false),
+        suspended_on_quit: AtomicBool::new(false),
         card: RecoveryCard::new([7; 32], links::tests::test_network(0).genesis),
         return_plaintext: AtomicBool::new(false),
+        replaced: AtomicBool::new(false),
         mark_exported: AtomicBool::new(false),
         card_path: card_path.clone(),
     });
@@ -4400,20 +5578,40 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
 
     // The worker must reject empty input before requesting ciphertext, and must
     // only mark a successful write. The fake host uses the real encrypted format.
-    let export = |path, passphrase: &str| {
-        let (receipt, result) = tokio::sync::oneshot::channel();
+    let prepare = |passphrase: &str| {
+        let (receipt, prepared) = tokio::sync::oneshot::channel();
         worker_1
             .sender
-            .send(Action::ExportRecovery {
-                path,
+            .send(Action::PrepareRecoveryFile {
                 passphrase: passphrase.to_owned().into(),
-                receipt: Some(receipt),
+                receipt,
             })
-            .expect("send ExportRecovery");
-        rt.block_on(async { tokio::time::timeout(Duration::from_secs(15), result).await })
-            .expect("recovery export timeout")
-            .expect("recovery export receipt")
+            .expect("request encrypted recovery file");
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), prepared)
+                .await
+                .expect("recovery preparation timeout")
+                .expect("encrypted recovery file")
+        })
     };
+    let deliver = |destination, file| {
+        rt.block_on(async {
+            let (receipt, result) = tokio::sync::oneshot::channel();
+            worker_1
+                .sender
+                .send(Action::SaveRecoveryFile {
+                    file,
+                    destination,
+                    receipt,
+                })
+                .expect("send recovery file destination");
+            tokio::time::timeout(Duration::from_secs(15), result)
+                .await
+                .expect("recovery export timeout")
+                .expect("recovery export receipt")
+        })
+    };
+    let export = |destination, passphrase: &str| deliver(destination, prepare(passphrase)?);
     assert_eq!(
         export(card_path.clone(), ""),
         Err(node::RECOVERY_PASSPHRASE_REQUIRED.into())
@@ -4428,6 +5626,15 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
 
     assert!(export(temp_dir.clone(), PASSPHRASE).is_err());
     assert!(!backend.mark_exported.load(Ordering::Acquire));
+
+    let file = prepare(PASSPHRASE).unwrap();
+    backend.replaced.store(true, Ordering::Release);
+    let stale = temp_dir.join("old-service-card.txt");
+    let _ = std::fs::remove_file(&stale);
+    assert!(deliver(stale.clone(), file).is_err());
+    assert!(stale.is_file());
+    assert!(!backend.mark_exported.load(Ordering::Acquire));
+    backend.replaced.store(false, Ordering::Release);
 
     export(card_path.clone(), PASSPHRASE).unwrap();
     assert!(backend.mark_exported.load(Ordering::Acquire));
@@ -4475,7 +5682,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         "HostMuteEnabled in ServiceAttached mode must not persist into per-user ViewerPrefsStore"
     );
 
-    // 2. Quit Companion UI #1 ("退出界面（保持后台服务运行）"):
+    // 2. Explicit quit suspends desktop apps before releasing Conn #1:
     //    must cleanly release UserCompanion lease WITHOUT stopping background service!
     let (quit_tx, quit_rx) = tokio::sync::oneshot::channel();
     worker_1
@@ -4487,6 +5694,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         .expect("quit timeout")
         .expect("quit oneshot");
     assert_eq!(quit_res, Ok(()));
+    assert!(backend.suspended_on_quit.load(Ordering::Acquire));
     let _ =
         rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), server_task_1).await });
 
@@ -4595,6 +5803,99 @@ fn android_recovery_staging_paths_are_unique_and_cleanup_removes_stale_plaintext
     assert!(unrelated.exists(), "cleanup must preserve unrelated files");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "host-runtime")]
+#[tokio::test]
+async fn android_document_result_commits_only_a_delivered_card_from_the_current_runtime() {
+    use miopunch_native_probe::{native_client::NativeClient, recovery_card::RecoveryCard};
+    use recovery_document::{Document, SaveSlot};
+    use std::net::Ipv4Addr;
+
+    const PASSWORD: &str = "Android document export passphrase";
+    let dir = std::env::temp_dir().join(format!("miocube-document-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let node_dir = dir.join("node");
+    let client = NativeClient::create_named(&node_dir, Ipv4Addr::LOCALHOST, None)
+        .await
+        .unwrap();
+    let mut slot = SaveSlot::new();
+    let destination = dir.join("system-document.txt");
+
+    async fn stage(
+        client: &NativeClient,
+        directory: &std::path::Path,
+        slot: &mut SaveSlot,
+    ) -> (String, tokio::sync::oneshot::Receiver<Result<(), String>>) {
+        let (ciphertext, origin) = client.prepare_recovery_file(PASSWORD).await.unwrap();
+        let file = node::PreparedRecoveryFile {
+            ciphertext,
+            #[cfg(target_os = "android")]
+            android_client: std::sync::Weak::new(),
+            origin: node::RecoveryFileOrigin::Standalone(origin),
+        };
+        let (receipt, result) = tokio::sync::oneshot::channel();
+        let doc = Document::stage(directory, file, receipt).unwrap();
+        let key = doc.key().to_owned();
+        slot.open(doc).unwrap();
+        (key, result)
+    }
+
+    let (cancelled, result) = stage(&client, &dir, &mut slot).await;
+    let private = slot.claim(&cancelled).unwrap().to_owned();
+    assert_eq!(client.status().await.recovery_exported, Some(false));
+    slot.completed(&cancelled)
+        .unwrap()
+        .complete(false, Some(&client))
+        .await;
+    assert!(result.await.unwrap().is_err());
+    assert!(!private.exists());
+    assert_eq!(client.status().await.recovery_exported, Some(false));
+
+    let (key, result) = stage(&client, &dir, &mut slot).await;
+    let private = slot.claim(&key).unwrap().to_owned();
+    assert!(slot.completed(&cancelled).is_none());
+    slot.cancel_unclaimed(&key); // Closing the form cannot cancel a claimed document.
+    std::fs::copy(&private, &destination).unwrap();
+    client.close().await.unwrap();
+    let client = NativeClient::open(&node_dir, Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    slot.completed(&key)
+        .unwrap()
+        .complete(true, Some(&client))
+        .await;
+    assert!(result.await.unwrap().is_err());
+    assert!(!private.exists());
+    assert_eq!(client.status().await.recovery_exported, Some(false));
+
+    let (key, closed_form) = stage(&client, &dir, &mut slot).await;
+    let private = slot.claim(&key).unwrap().to_owned();
+    drop(closed_form);
+    std::fs::copy(&private, &destination).unwrap();
+    slot.completed(&key)
+        .unwrap()
+        .complete(true, Some(&client))
+        .await;
+    assert!(!private.exists());
+    let card = std::fs::read_to_string(&destination).unwrap();
+    assert!(RecoveryCard::import(&card, None).is_err());
+    assert!(RecoveryCard::import_encrypted(&card, PASSWORD).is_ok());
+    let status = client.status().await;
+    assert_eq!(status.recovery_exported, Some(true));
+    assert!(!status.recovery_saved);
+
+    let (key, result) = stage(&client, &dir, &mut slot).await;
+    assert!(slot.claim(&key).is_some());
+    slot.completed(&key)
+        .unwrap()
+        .complete(false, Some(&client))
+        .await;
+    assert!(result.await.unwrap().is_err());
+    assert_eq!(client.status().await.recovery_exported, Some(true));
+    client.close().await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(feature = "host-runtime")]
@@ -4866,4 +6167,346 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
     shutdown.cancel();
     let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), server_task).await });
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn android_vpn_runtime_owns_running_and_reauthorization() {
+    use miocube_types::virtual_network::{VirtualNetworkRuntimeDto, VpnAuthorizationState};
+    use network_v3::virtual_network::android_vpn_display;
+
+    let status: miocube_types::virtual_network::VirtualNetworkStatusDto =
+        serde_json::from_value(serde_json::json!({
+            "supported": true,
+            "unsupported_reason": null,
+            "enabled": true,
+            "running": true,
+            "interface_name": null,
+            "mtu": 1280,
+            "pool": {"ipv4_cidr":"100.64.0.0/10", "ipv6_ula_cidr":"fd12:3456:789a::/48", "is_custom":false},
+            "local_ipv4": null,
+            "local_ipv6": null,
+            "local_conflict_unresolved": false,
+            "peers": [],
+            "routes": [],
+            "local_physical_subnets": [],
+            "active_conntrack_flows": 0,
+            "active_snat_flows": 0,
+            "can_edit_pool": false,
+            "can_manage_routes": false,
+            "guarantees_physical_precedence": false,
+            "can_manage_local": true,
+            "can_manage_pool": false,
+            "can_approve_routes": false,
+            "can_edit_remote_acl": false,
+        })).unwrap();
+    let mut snapshot = Snapshot {
+        virtual_network_runtime: Some(VirtualNetworkRuntimeDto {
+            authorization_state: VpnAuthorizationState::Revoked,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        android_vpn_display(snapshot.virtual_network_runtime.as_ref(), &status),
+        (false, Some("系统已撤销 VPN 授权，点此重新授权"), None)
+    );
+    let runtime = snapshot.virtual_network_runtime.as_mut().unwrap();
+    runtime.running = true;
+    runtime.authorization_state = VpnAuthorizationState::NoRevocation;
+    assert_eq!(
+        android_vpn_display(snapshot.virtual_network_runtime.as_ref(), &status),
+        (true, None, Some("接口标识待确认".into()))
+    );
+    assert!(!android_vpn_display(None, &status).0);
+}
+
+#[test]
+fn android_via6_install_badges_do_not_gate_acceptance() {
+    use miocube_types::virtual_network::{
+        SubnetAcceptMode, SubnetRouteBlockReason, SubnetRouteInstallability as Install,
+        SubnetRoutePreflightDto, SubnetRouteViewDto, VirtualNetworkRuntimeDto,
+    };
+    use network_v3::virtual_network::{android_install_label, route_accept_enabled};
+
+    let mut route = SubnetRouteViewDto {
+        route_id: "office".into(),
+        site_id: 7,
+        prefix: "192.168.10.0/24".into(),
+        via6_prefix: "fd12:3456:789a:4601:0:7::/96".into(),
+        label: None,
+        primary_provider: None,
+        active_provider: None,
+        offers: Vec::new(),
+        local_accepted: false,
+        accept_mode: None,
+        installed: false,
+        blocked_reason: None,
+        overlapping_local_subnets: Vec::new(),
+        bare_ipv4_preflight: SubnetRoutePreflightDto::Available,
+        via6_preflight: SubnetRoutePreflightDto::Available,
+    };
+    for (state, expected) in [
+        (Install::NotAccepted, "尚未安装"),
+        (
+            Install::PolicyBlocked(SubnetRouteBlockReason::LocalOverlap),
+            "本地网段重叠",
+        ),
+        (Install::Disabled, "虚拟组网已关闭"),
+        (Install::Revoked, "VPN 授权已撤销"),
+        (Install::PoolConflict, "虚拟地址池冲突"),
+        (Install::MissingLocalIpv4, "缺少本机 IPv4"),
+        (Install::MissingLocalIpv6, "缺少本机 IPv6"),
+        (Install::TunNotReady, "虚拟网卡尚未就绪"),
+        (Install::Installed, "生效中"),
+    ] {
+        let runtime = VirtualNetworkRuntimeDto {
+            routes: [
+                ("other".into(), Install::Installed),
+                (route.route_id.clone(), state),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        assert!(
+            android_install_label(&runtime.routes[&route.route_id])
+                .0
+                .contains(expected)
+        );
+        assert!(route_accept_enabled(&route, SubnetAcceptMode::Via6, true));
+        assert!(!route_accept_enabled(&route, SubnetAcceptMode::Via6, false));
+    }
+    route.via6_preflight.block(
+        SubnetRouteBlockReason::SiteIdCollision,
+        vec!["other".into()],
+    );
+    assert!(!route_accept_enabled(&route, SubnetAcceptMode::Via6, true));
+}
+
+#[test]
+fn android_host_controls_keep_stopping_and_failed_distinct() {
+    use node::AndroidHostState::*;
+    use settings_v3::{ANDROID_BACKGROUND_DETAIL, android_boot_control, android_host_controls};
+
+    for (state, label, action) in [
+        (Starting, "正在启动", None),
+        (Running, "运行中", Some(false)),
+        (Stopping, "正在停止", None),
+        (Stopped, "已停止", Some(true)),
+        (Failed("停止清理失败".into()), "停止清理失败", Some(true)),
+    ] {
+        let snapshot = Snapshot {
+            android_host_state: state,
+            ..Default::default()
+        };
+        let (detail, control) =
+            android_host_controls(&snapshot.android_host_state, snapshot.android_host_attached);
+        assert!(detail.contains(label), "{detail}");
+        assert_eq!(control, action);
+    }
+    assert_eq!(
+        android_host_controls(&Failed("未能停止".into()), true).1,
+        Some(false)
+    );
+    assert!(ANDROID_BACKGROUND_DETAIL.contains("关闭界面不会停止节点"));
+    assert_eq!(
+        android_boot_control(Some(&Ok(true)), None),
+        (Some(true), None)
+    );
+    assert_eq!(
+        android_boot_control(Some(&Ok(false)), None),
+        (Some(false), None)
+    );
+    assert!(
+        android_boot_control(Some(&Err("读取失败".into())), None)
+            .1
+            .unwrap()
+            .contains("读取失败")
+    );
+    let (checked, error) = android_boot_control(Some(&Ok(true)), Some("写入失败"));
+    assert_eq!(checked, Some(true));
+    assert!(error.unwrap().contains("写入失败"));
+}
+
+#[test]
+fn android_download_workbench_uses_only_published_names_and_locations() {
+    use node::{DownloadExportStage as Stage, DownloadExportState::*};
+    use shares::download_export_text;
+
+    let pending = "content://media/pending/17";
+    let candidate = "candidate.txt";
+    let states = [
+        (PrivateReceived, "等待导出"),
+        (
+            Reserved {
+                pending_uri: pending.into(),
+                candidate_name: candidate.into(),
+            },
+            "已预留",
+        ),
+        (
+            Copied {
+                pending_uri: pending.into(),
+                candidate_name: candidate.into(),
+                bytes: 42,
+            },
+            "已复制 42 字节",
+        ),
+    ];
+    let mut snapshot = Snapshot::default();
+    for (state, label) in states {
+        snapshot.downloads_export.insert("transfer".into(), state);
+        let text = download_export_text(&snapshot.downloads_export["transfer"]);
+        assert!(text.contains(label), "{text}");
+        assert!(!text.contains(pending));
+        assert!(!text.contains(candidate));
+    }
+    let published = download_export_text(&Published {
+        uri: "content://media/downloads/42".into(),
+        display_name: "actual (2).txt".into(),
+        relative_path: "Download/MioCube/".into(),
+    });
+    for part in [
+        "content://media/downloads/42",
+        "actual (2).txt",
+        "Download/MioCube/",
+    ] {
+        assert!(published.contains(part), "{published}");
+    }
+    for (stage, label) in [
+        (Stage::ReadSource, "读取源文件"),
+        (Stage::Reserve, "预留下载位置"),
+        (Stage::Copy, "复制"),
+        (Stage::Publish, "发布"),
+        (Stage::Journal, "记录导出状态"),
+    ] {
+        for cleanup_attempted in [true, false] {
+            let text = download_export_text(&Failed {
+                stage,
+                error: "provider rejected request".into(),
+                pending_uri: Some(pending.into()),
+                cleanup_attempted,
+            });
+            assert!(text.contains(label) && text.contains("provider rejected request"));
+            assert!(text.contains(if cleanup_attempted {
+                "已尝试清理"
+            } else {
+                "未尝试清理"
+            }));
+            assert!(!text.contains(pending));
+        }
+    }
+}
+
+#[test]
+fn android_guest_inbound_prompt_uses_the_waiting_task_id() {
+    let incoming = make_file_task(
+        "guest-transfer-22",
+        "receive",
+        "guest-device",
+        "report.txt",
+        false,
+        FileState::AwaitingApproval,
+        0,
+        27,
+        None,
+        None,
+    );
+    let outgoing = make_file_task(
+        "wrong-direction",
+        "send",
+        "guest-device",
+        "report.txt",
+        false,
+        FileState::AwaitingApproval,
+        0,
+        27,
+        None,
+        None,
+    );
+    let files = shares::Snapshot::for_test(
+        true,
+        vec![],
+        vec![],
+        vec![incoming, outgoing],
+        Default::default(),
+    );
+    let offer = files
+        .inbound_offer()
+        .expect("guest file awaiting a per-transfer decision");
+    assert_eq!(offer.task_id, "guest-transfer-22");
+    let approve = devices_v3::inbound_decision(&offer, true);
+    let reject = devices_v3::inbound_decision(&offer, false);
+    assert!(
+        matches!(approve, Action::Files(shares::Action::Decide { task, approve: true }) if task == offer.task_id)
+    );
+    assert!(
+        matches!(reject, Action::Files(shares::Action::Decide { task, approve: false }) if task == offer.task_id)
+    );
+}
+
+#[test]
+fn android_export_and_guest_errors_keep_the_actionable_diagnosis() {
+    let error = recovery_v3::android_export_failure(
+        "保存文档与原恢复卡内容不一致。文档为空、损坏或不完整，不可用作恢复卡备份；请手动删除：content://example/document/1",
+    );
+    assert!(error.contains("内容不一致"));
+    assert!(error.contains("请勿使用未完成的文档恢复私有网"));
+    assert!(error.contains("请手动删除"));
+    assert_eq!(
+        network_v3::guest_issue_error("guest sharing disabled by effective rule"),
+        "当前有效规则未允许访客共享",
+    );
+    assert!(
+        network_v3::guest_issue_error("guest deadline must be in the future").contains("deadline")
+    );
+}
+
+#[test]
+fn android_back_closes_layers_first_and_compact_controls_keep_touch_size() {
+    let detail = Route::Device("peer".into());
+    assert_eq!(
+        back_action(true, &detail, NetworkTab::Members),
+        Some(BackAction::CloseOverlay)
+    );
+    assert_eq!(
+        back_action(false, &detail, NetworkTab::Members),
+        Some(BackAction::Navigate(Route::Devices))
+    );
+    assert_eq!(
+        back_action(false, &Route::Diagnostics, NetworkTab::Members),
+        Some(BackAction::Navigate(Route::Settings))
+    );
+    assert_eq!(
+        back_action(false, &Route::Network, NetworkTab::Recovery),
+        Some(BackAction::NetworkHome)
+    );
+    for route in [
+        Route::Files(None),
+        Route::Files(Some("peer".into())),
+        Route::Stream,
+    ] {
+        assert_eq!(
+            back_action(false, &route, NetworkTab::Members),
+            Some(BackAction::Navigate(Route::Devices))
+        );
+    }
+    assert_eq!(
+        back_action(false, &Route::Links, NetworkTab::Members),
+        Some(BackAction::Navigate(Route::Settings))
+    );
+    for root in [
+        Route::Devices,
+        Route::Cross,
+        Route::Network,
+        Route::Settings,
+    ] {
+        assert_eq!(back_action(false, &root, NetworkTab::Members), None);
+    }
+    assert!(ui_kit::compact_android(true, 411.0));
+    assert!(!ui_kit::compact_android(false, 411.0));
+    assert!(!ui_kit::compact_android(true, 600.0));
+    for desktop in [0.0, 24.0, 25.0, 27.0, 29.0, 34.0, 48.0, 54.0] {
+        assert_eq!(ui_kit::touch_height(false, desktop), desktop);
+        assert!(ui_kit::touch_height(true, desktop) >= 48.0);
+    }
 }

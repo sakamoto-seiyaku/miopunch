@@ -36,7 +36,9 @@ fn browser_configuration(settings: &PortableSettings) -> Result<Configuration, J
             member_data_relay_disabled: bool,
         }
 
-        let denials: NativeDenials = settings.native.as_ref()
+        let denials: NativeDenials = settings
+            .native
+            .as_ref()
             .map(|native| serde_json::from_value(native.clone()))
             .transpose()
             .map_err(error)?
@@ -173,7 +175,9 @@ impl SavedNode {
             material_generations: admission.material_generations,
             native_rotation: node.native_rotation.clone(),
             rotation: rotation::RotationState::from_portable(
-                &node.native_rotation, node.network, node.generation,
+                &node.native_rotation,
+                node.network,
+                node.generation,
             )?,
             migration: None,
         };
@@ -225,7 +229,11 @@ impl BrowserNetwork {
                 ),
                 settings,
             };
-            let text = self.saved.node_backup(&source)?.export_encrypted(&passphrase).map_err(error)?;
+            let text = self
+                .saved
+                .node_backup(&source)?
+                .export_encrypted(&passphrase)
+                .map_err(error)?;
             let mut next = self.saved.clone();
             next.replacement_source = Some(source);
             self.commit(next).await?;
@@ -247,7 +255,10 @@ impl BrowserNetwork {
                 .replacement_source
                 .as_ref()
                 .ok_or_else(|| error("source is not paused for replacement"))?;
-            saved.node_backup(source)?.export_encrypted(&passphrase).map_err(error)
+            saved
+                .node_backup(source)?
+                .export_encrypted(&passphrase)
+                .map_err(error)
         }
         .await;
         let released = release_node_and_wait(lease.0).await;
@@ -294,14 +305,11 @@ impl BrowserNetwork {
                 .write(&mut stream)
                 .await
                 .map_err(error)?;
-            let incoming = ServiceBundle::read_verified(&mut stream, self.saved.invitation()?.anchor).await.map_err(error)?;
-            self.refresh_service_snapshot().await?;
-            let (next, policy_error) = self.saved.with_service_bundle(&incoming)?;
-            self.commit(next).await?;
-            self.files.enforce_access();
-            if let Some(policy_error) = policy_error {
-                return Err(error(policy_error));
-            }
+            let incoming =
+                ServiceBundle::read_verified(&mut stream, self.saved.invitation()?.anchor)
+                    .await
+                    .map_err(error)?;
+            self.apply_exchange_history(&incoming).await?;
             stream.finish().map_err(error)?;
         }
         self.refresh_service_snapshot().await?;

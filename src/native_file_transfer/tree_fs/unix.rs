@@ -2,17 +2,22 @@ use super::component;
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::{fs::File, io};
 
-pub(crate) fn names(dir: &File) -> io::Result<Vec<String>> {
+pub(super) fn read_names(
+    dir: &File,
+    mut claim_entry: impl FnMut() -> io::Result<()>,
+) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in fs::Dir::read_from(dir)? {
         let entry = entry?;
-        let name = entry
-            .file_name()
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        claim_entry()?;
+        let name = name
             .to_str()
             .map_err(|_| io::Error::other("non-UTF-8 filename"))?;
-        if name != "." && name != ".." {
-            names.push(component(name)?.to_owned())
-        }
+        names.push(component(name)?.to_owned());
     }
     names.sort();
     Ok(names)
@@ -27,10 +32,22 @@ pub(crate) fn open_child(dir: &File, name: &str) -> io::Result<File> {
     .into())
 }
 pub(in super::super) fn open_staging(dir: &File, name: &str) -> io::Result<File> {
-    Ok(fs::openat(dir, component(name)?, OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?.into())
+    Ok(fs::openat(
+        dir,
+        component(name)?,
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into())
 }
 pub(in super::super) fn open_partial(dir: &File, name: &str) -> io::Result<File> {
-    Ok(fs::openat(dir, component(name)?, OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?.into())
+    Ok(fs::openat(
+        dir,
+        component(name)?,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into())
 }
 pub(in super::super) fn create_dir(dir: &File, name: &str) -> io::Result<File> {
     let name = component(name)?;

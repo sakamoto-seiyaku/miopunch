@@ -3,13 +3,195 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+use n0_watcher::{Direct, Watchable};
 
 use crate::{
     interfaces::{Interface, IpNet, State},
     ip::LocalAddresses,
 };
+
+/// Runtime exclusions for MioCube interfaces and active virtual routes.
+/// Invalid CIDR prefix lengths are ignored; zero interface indices never match.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VirtualNetworkExclusionSpec {
+    /// Case-insensitive exact OS or friendly interface names.
+    pub interface_names: Vec<String>,
+    /// Non-zero OS interface indices.
+    pub interface_indices: Vec<u32>,
+    /// Active virtual IPv4 pools and installed routes.
+    pub ipv4_cidrs: Vec<(Ipv4Addr, u8)>,
+    /// Active virtual IPv6 pools and installed routes.
+    pub ipv6_cidrs: Vec<(Ipv6Addr, u8)>,
+}
+
+#[derive(Default)]
+struct ExclusionRegistry {
+    next_id: u64,
+    entries: HashMap<u64, VirtualNetworkExclusionSpec>,
+}
+
+fn exclusions() -> &'static RwLock<ExclusionRegistry> {
+    static REGISTRY: OnceLock<RwLock<ExclusionRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| RwLock::new(ExclusionRegistry::default()))
+}
+
+static EXCLUSION_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn exclusion_epoch_watchable() -> &'static Watchable<u64> {
+    static EPOCH: OnceLock<Watchable<u64>> = OnceLock::new();
+    EPOCH.get_or_init(|| Watchable::new(0))
+}
+
+// Called with the registry write lock so notifications cannot arrive out of order.
+fn advance_exclusion_epoch() {
+    let epoch = EXCLUSION_EPOCH
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    exclusion_epoch_watchable().set(epoch).ok();
+}
+
+/// Revision of the active exclusion registry, including guard updates and removals.
+pub fn virtual_network_exclusion_epoch() -> u64 {
+    EXCLUSION_EPOCH.load(Ordering::Acquire)
+}
+
+/// Subscribe to exclusion changes even when the OS interface snapshot is unchanged.
+pub fn watch_virtual_network_exclusion_epoch() -> Direct<u64> {
+    exclusion_epoch_watchable().watch()
+}
+
+/// Owns one registration; dropping it removes that registration.
+#[derive(Debug)]
+pub struct VirtualNetworkExclusionGuard {
+    id: u64,
+}
+
+impl VirtualNetworkExclusionGuard {
+    /// Atomically replaces this registration's exclusions.
+    pub fn update(&self, spec: VirtualNetworkExclusionSpec) {
+        let mut registry = exclusions()
+            .write()
+            .expect("virtual exclusion registry poisoned");
+        let current = registry
+            .entries
+            .get_mut(&self.id)
+            .expect("live registration");
+        if *current != spec {
+            *current = spec;
+            advance_exclusion_epoch();
+        }
+    }
+}
+
+impl Drop for VirtualNetworkExclusionGuard {
+    fn drop(&mut self) {
+        let mut registry = exclusions()
+            .write()
+            .expect("virtual exclusion registry poisoned");
+        if registry.entries.remove(&self.id).is_some() {
+            advance_exclusion_epoch();
+        }
+    }
+}
+
+/// Registers exclusions until the returned guard is dropped.
+#[must_use]
+pub fn register_virtual_network_exclusion(
+    spec: VirtualNetworkExclusionSpec,
+) -> VirtualNetworkExclusionGuard {
+    let mut registry = exclusions()
+        .write()
+        .expect("virtual exclusion registry poisoned");
+    let id = registry.next_id;
+    registry.next_id = id.checked_add(1).expect("virtual exclusion IDs exhausted");
+    registry.entries.insert(id, spec);
+    advance_exclusion_epoch();
+    VirtualNetworkExclusionGuard { id }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn exclusions_active() -> bool {
+    !exclusions()
+        .read()
+        .expect("virtual exclusion registry poisoned")
+        .entries
+        .is_empty()
+}
+
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn excluded_egress(index: u32, names: &[&str]) -> bool {
+    exclusions()
+        .read()
+        .expect("virtual exclusion registry poisoned")
+        .entries
+        .values()
+        .any(|spec| {
+            spec.interface_indices.contains(&index)
+                || spec
+                    .interface_names
+                    .iter()
+                    .any(|n| names.iter().any(|actual| n.eq_ignore_ascii_case(actual)))
+        })
+}
+
+/// Returns whether an IP belongs to any registered virtual prefix.
+pub fn is_excluded_virtual_ip(ip: IpAddr) -> bool {
+    let registry = exclusions()
+        .read()
+        .expect("virtual exclusion registry poisoned");
+    registry
+        .entries
+        .values()
+        .any(|spec| match ip.to_canonical() {
+            IpAddr::V4(addr) => spec.ipv4_cidrs.iter().any(|(network, prefix)| {
+                *prefix <= 32
+                    && (u32::from(addr) ^ u32::from(*network))
+                        .checked_shr(u32::from(32 - *prefix))
+                        .unwrap_or(0)
+                        == 0
+            }),
+            IpAddr::V6(addr) => spec.ipv6_cidrs.iter().any(|(network, prefix)| {
+                *prefix <= 128
+                    && (u128::from(addr) ^ u128::from(*network))
+                        .checked_shr(u32::from(128 - *prefix))
+                        .unwrap_or(0)
+                        == 0
+            }),
+        })
+}
+
+/// Returns whether an interface is registered or is a reserved MioCube tunnel.
+pub fn is_excluded_virtual_interface(iface: &Interface) -> bool {
+    let reserved_name = |name: &str| name.to_ascii_lowercase().starts_with("miocube");
+    let reserved = (iface.is_tunnel()
+        && (reserved_name(iface.name()) || iface.friendly_name().is_some_and(reserved_name)))
+        || iface.description().is_some_and(|description| {
+            let description = description.to_ascii_lowercase();
+            description.contains("wintun") && description.contains("miocube")
+        });
+    if reserved {
+        return true;
+    }
+    let registry = exclusions()
+        .read()
+        .expect("virtual exclusion registry poisoned");
+    registry.entries.values().any(|spec| {
+        (iface.index() != 0 && spec.interface_indices.contains(&iface.index()))
+            || spec.interface_names.iter().any(|name| {
+                name.eq_ignore_ascii_case(iface.name())
+                    || iface
+                        .friendly_name()
+                        .is_some_and(|friendly| name.eq_ignore_ascii_case(friendly))
+            })
+    })
+}
 
 /// Unified three-tier address scope for path prioritization, candidate advertisement
 /// and diagnostics.
@@ -176,6 +358,9 @@ pub(crate) fn is_private_lan_ip(ip: IpAddr) -> bool {
 ///   `fec0::/10` (deprecated site-local), `ff00::/8` (multicast), and any IPv4-mapped IPv6
 ///   whose embedded IPv4 fails the IPv4 rules above.
 pub fn is_advertisable_ip(ip: IpAddr) -> bool {
+    if is_excluded_virtual_ip(ip) {
+        return false;
+    }
     let ip = ip.to_canonical();
     match ip {
         IpAddr::V4(v4) => {
@@ -232,9 +417,12 @@ pub fn classify_ip_scope(ip: IpAddr) -> Option<AddressScope> {
 
 /// Classifies an IP address assigned to a known local [`Interface`].
 ///
-/// Any address on a virtual tunnel interface is unconditionally classified as
-/// [`AddressScope::Overlay`], even if its IP falls inside RFC 1918 or IPv6 ULA.
+/// Advertisable addresses on non-excluded virtual tunnel interfaces are classified
+/// as [`AddressScope::Overlay`], even inside RFC 1918 or IPv6 ULA.
 pub(crate) fn classify_interface_ip_scope(iface: &Interface, ip: IpAddr) -> Option<AddressScope> {
+    if is_excluded_virtual_interface(iface) || is_excluded_virtual_ip(ip) {
+        return None;
+    }
     let ip = ip.to_canonical();
     if !is_advertisable_ip(ip) {
         return None;
@@ -484,8 +672,13 @@ impl State {
             return None;
         }
         let mut found_scope: Option<AddressScope> = None;
+        let mut found_excluded = false;
         for iface in self.interfaces.values().filter(|i| i.is_up()) {
             if iface.addrs().any(|net| net.addr().to_canonical() == ip) {
+                if is_excluded_virtual_interface(iface) {
+                    found_excluded = true;
+                    continue;
+                }
                 let scope = classify_interface_ip_scope(iface, ip)?;
                 // Tunnel classification wins if the same IP appears on both a tunnel and regular interface.
                 if scope == AddressScope::Overlay {
@@ -494,7 +687,7 @@ impl State {
                 found_scope = Some(scope);
             }
         }
-        found_scope.or_else(|| classify_ip_scope(ip))
+        found_scope.or_else(|| (!found_excluded).then(|| classify_ip_scope(ip)).flatten())
     }
 
     /// Classifies a remote (or local) IP address using this snapshot's tunnel interfaces
@@ -510,7 +703,7 @@ impl State {
         for iface in self
             .interfaces
             .values()
-            .filter(|i| i.is_up() && i.is_tunnel())
+            .filter(|i| i.is_up() && i.is_tunnel() && !is_excluded_virtual_interface(i))
         {
             if iface.addrs().any(|net| ip_net_contains(&net, ip)) {
                 return Some(AddressScope::Overlay);
@@ -523,6 +716,11 @@ impl State {
     /// `PrivateLan` (default-route physical -> other physical -> local virtual bridges)
     /// -> `Public` -> `Overlay`.
     pub fn ordered_local_candidates(&self) -> Vec<LocalCandidate> {
+        self.local_candidates()
+    }
+
+    /// Returns advertisable local candidates in canonical priority order.
+    pub fn local_candidates(&self) -> Vec<LocalCandidate> {
         self.ordered_local_candidates_for_peer(None)
     }
 
@@ -667,7 +865,7 @@ fn order_interface_candidates(
     for iface in interfaces
         .iter()
         .copied()
-        .filter(|i| i.is_up() && i.is_tunnel())
+        .filter(|i| i.is_up() && i.is_tunnel() && !is_excluded_virtual_interface(i))
     {
         for net in iface.addrs() {
             tunnel_ips.insert(net.addr().to_canonical());
@@ -675,7 +873,11 @@ fn order_interface_candidates(
     }
 
     let mut ranked: Vec<((u8, u8, u8, u8, IpAddr), LocalCandidate)> = Vec::new();
-    for iface in interfaces.iter().copied().filter(|i| i.is_up()) {
+    for iface in interfaces
+        .iter()
+        .copied()
+        .filter(|i| i.is_up() && !is_excluded_virtual_interface(i))
+    {
         let is_default = is_default_route_match(iface, default_route_interface);
         let is_bridge = iface.is_virtual_bridge();
         for net in iface.addrs() {
@@ -769,6 +971,186 @@ mod tests {
 
     use super::*;
     use crate::interfaces::{Ipv4Net, Ipv6AddrFlags, Ipv6Net};
+
+    #[test]
+    fn virtual_exclusions_are_scoped_and_preserve_other_tunnels() {
+        let v4 = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let v6 = |s: &str| s.parse::<Ipv6Addr>().unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let iface = |name: &str, index, kind, addrs: &[&str]| {
+            Interface::from_spec(InterfaceSpec {
+                name: name.to_string(),
+                index,
+                kind,
+                is_up: true,
+                addrs: addrs
+                    .iter()
+                    .map(|addr| match ip(addr) {
+                        IpAddr::V4(addr) => IpNet::V4(Ipv4Net::new(addr, 32).unwrap()),
+                        IpAddr::V6(addr) => IpNet::V6 {
+                            net: Ipv6Net::new(addr, 128).unwrap(),
+                            scope_id: 0,
+                            flags: Ipv6AddrFlags::default(),
+                        },
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        };
+        let tailscale = iface("tailscale0", 10, InterfaceKind::Tunnel, &["100.64.1.2"]);
+        assert_eq!(
+            classify_interface_ip_scope(&tailscale, ip("100.64.1.2")),
+            Some(AddressScope::Overlay)
+        );
+        let tunnel = iface("miocube0", 77, InterfaceKind::Tunnel, &["198.51.101.2"]);
+        let regular = iface(
+            "exclusion-test-physical",
+            4_000_000_001,
+            InterfaceKind::Regular,
+            &[
+                "100.127.250.2",
+                "192.168.249.2",
+                "fd99:dead:beef:1::1",
+                "192.168.1.10",
+                "198.51.101.1",
+            ],
+        );
+        let state = State::from_interfaces(vec![tailscale, tunnel, regular], None);
+        let spec = VirtualNetworkExclusionSpec {
+            interface_names: vec!["MIOCUBE0".into()],
+            interface_indices: vec![77],
+            ipv4_cidrs: vec![(v4("100.127.250.0"), 24), (v4("192.168.249.0"), 24)],
+            ipv6_cidrs: vec![(v6("fd99:dead:beef::"), 48)],
+        };
+        let epoch = virtual_network_exclusion_epoch();
+        let guard = register_virtual_network_exclusion(spec);
+        assert!(virtual_network_exclusion_epoch() > epoch);
+        for address in [
+            "100.127.250.2",
+            "::ffff:100.127.250.2",
+            "192.168.249.2",
+            "fd99:dead:beef::1",
+            "fd99:dead:beef:1234:5678::c000:201",
+        ] {
+            assert!(is_excluded_virtual_ip(ip(address)), "{address}");
+            assert!(!is_advertisable_ip(ip(address)), "{address}");
+        }
+        for address in ["192.168.1.10", "198.51.101.1", "1.1.1.1", "100.64.1.2"] {
+            assert!(is_advertisable_ip(ip(address)), "{address}");
+        }
+        let expected = vec![ip("192.168.1.10"), ip("198.51.101.1"), ip("100.64.1.2")];
+        assert_eq!(state.ordered_local_ips(), expected);
+        assert_eq!(
+            state
+                .local_candidates()
+                .iter()
+                .map(|c| c.ip)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(state.classify_local_ip_scope(ip("198.51.101.2")), None);
+        assert_eq!(state.classify_local_ip_scope(ip("100.127.250.2")), None);
+
+        let second = register_virtual_network_exclusion(VirtualNetworkExclusionSpec {
+            ipv4_cidrs: vec![(v4("100.127.250.0"), 24)],
+            ..Default::default()
+        });
+        guard.update(VirtualNetworkExclusionSpec::default());
+        assert!(is_excluded_virtual_ip(ip("100.127.250.2")));
+        assert!(!is_excluded_virtual_ip(ip("192.168.249.2")));
+        drop(second);
+        assert!(!is_excluded_virtual_ip(ip("100.127.250.2")));
+        drop(guard);
+        assert!(state.ordered_local_ips().contains(&ip("100.127.250.2")));
+        assert!(is_advertisable_ip(ip("fd99:dead:beef::1")));
+        assert!(
+            state
+                .ordered_local_ips()
+                .contains(&ip("fd99:dead:beef:1::1"))
+        );
+        assert_eq!(
+            state.classify_local_ip_scope(ip("100.64.1.2")),
+            Some(AddressScope::Overlay)
+        );
+    }
+
+    #[test]
+    fn reserved_miocube_tunnels_and_registered_interface_identifiers() {
+        let make = |name: &str, friendly: Option<&str>, description: Option<&str>, index, kind| {
+            Interface::from_spec(InterfaceSpec {
+                name: name.into(),
+                friendly_name: friendly.map(str::to_string),
+                description: description.map(str::to_string),
+                index,
+                kind,
+                ..Default::default()
+            })
+        };
+        assert!(is_excluded_virtual_interface(&make(
+            "MiOcUbE0",
+            None,
+            None,
+            1,
+            InterfaceKind::Tunnel
+        )));
+        assert!(is_excluded_virtual_interface(&make(
+            "guid",
+            None,
+            Some("MioCube Wintun adapter"),
+            2,
+            InterfaceKind::Regular
+        )));
+        assert!(!is_excluded_virtual_interface(&make(
+            "miocube-regular",
+            None,
+            None,
+            3,
+            InterfaceKind::Regular
+        )));
+        for name in ["tailscale0", "wg0", "utun0"] {
+            assert!(!is_excluded_virtual_interface(&make(
+                name,
+                None,
+                None,
+                3,
+                InterfaceKind::Tunnel
+            )));
+        }
+        let guard = register_virtual_network_exclusion(VirtualNetworkExclusionSpec {
+            interface_names: vec!["unIque-test-friendly-name".into()],
+            interface_indices: vec![0, 4_000_000_002],
+            ..Default::default()
+        });
+        assert!(is_excluded_virtual_interface(&make(
+            "guid",
+            Some("UNIQUE-TEST-FRIENDLY-NAME"),
+            None,
+            4,
+            InterfaceKind::Regular
+        )));
+        assert!(is_excluded_virtual_interface(&make(
+            "unique-test-index",
+            None,
+            None,
+            4_000_000_002,
+            InterfaceKind::Regular
+        )));
+        assert!(!is_excluded_virtual_interface(&make(
+            "unique-test-zero",
+            None,
+            None,
+            0,
+            InterfaceKind::Regular
+        )));
+        drop(guard);
+        assert!(!is_excluded_virtual_interface(&make(
+            "unique-test-index",
+            None,
+            None,
+            4_000_000_002,
+            InterfaceKind::Regular
+        )));
+    }
 
     #[test]
     fn address_scope_classifies_three_tiers_and_blocks_forbidden_ips() {

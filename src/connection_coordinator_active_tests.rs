@@ -1,12 +1,15 @@
 //! Common active-commit regression on admitted loopback Native SDK members.
 //! Uses actual protected M/C and fresh Noq IP-path ACKs; no RTC/WAN claim.
 use super::*;
+use crate::connection_coordinator::connection_diagnostic::AttemptLog;
+use crate::control_protocol::AuthenticatedControl;
 use crate::{
     admission_gate::ProtocolScope, manual_admission::ManualExchange, native_network::NativeNetwork,
 };
-use crate::connection_coordinator::connection_diagnostic::AttemptLog;
-use crate::control_protocol::AuthenticatedControl;
-use iroh::{Endpoint, EndpointAddr, TransportAddr, endpoint::{Connection, ControlMessageFormat}};
+use iroh::{
+    Endpoint, EndpointAddr, TransportAddr,
+    endpoint::{Connection, ControlMessageFormat},
+};
 use serde_json::{Value, json};
 use std::io;
 use std::{
@@ -211,7 +214,10 @@ async fn maintenance_fairness_fixture() {
         .unwrap();
     let rtc = crate::rtc_transport::RtcTransport::new();
     rtc.set_resource_allowed(false);
-    let caller = caller.maintain_network_with_rtc(Ipv4Addr::LOCALHOST, rtc, |b| b, |r| r).await.unwrap();
+    let caller = caller
+        .maintain_network_with_rtc(Ipv4Addr::LOCALHOST, rtc, |b| b, |r| r)
+        .await
+        .unwrap();
     udp.config().set_udp_enabled(false);
     let peer_endpoint = Arc::new(
         peer.bind_configured_endpoint(Ipv4Addr::LOCALHOST)
@@ -370,7 +376,12 @@ async fn repair_window_expiry_preserves_the_original_relay_stream() {
         .endpoint()
         .set_alpns(vec![MEMBER_ALPN.to_vec(), ACTIVE_IMPROVEMENT_ALPN.to_vec()]);
     let caller = caller
-        .maintain_network_with_rtc(Ipv4Addr::LOCALHOST, crate::rtc_transport::RtcTransport::new(), |b| b, |router| router)
+        .maintain_network_with_rtc(
+            Ipv4Addr::LOCALHOST,
+            crate::rtc_transport::RtcTransport::new(),
+            |b| b,
+            |router| router,
+        )
         .await
         .unwrap();
     timeout(Duration::from_secs(8), async {
@@ -500,7 +511,12 @@ async fn withdrawing_rtc_permission_closes_only_members_without_an_allowed_backu
         .endpoint()
         .set_alpns(vec![MEMBER_ALPN.to_vec()]);
     let caller = caller
-        .maintain_network_with_rtc(Ipv4Addr::LOCALHOST, local_rtc.clone(), |b| b, |router| router)
+        .maintain_network_with_rtc(
+            Ipv4Addr::LOCALHOST,
+            local_rtc.clone(),
+            |b| b,
+            |router| router,
+        )
         .await
         .unwrap();
     let target = iroh::EndpointAddr::new(peer_endpoint.endpoint().id()).with_addrs(
@@ -778,7 +794,13 @@ impl MemberPathAdapter<iroh::endpoint::ControlHandle> for ProbeAdapter {
             if self.production_native {
                 if self.expect_parallel {
                     assert!(
-                        matches!(plan, PathPlan::Native { tcp: true, udp: true }),
+                        matches!(
+                            plan,
+                            PathPlan::Native {
+                                tcp: true,
+                                udp: true
+                            }
+                        ),
                         "parallel race test requires both TCP and UDP enabled in plan: {plan:?}"
                     );
                 }
@@ -993,16 +1015,16 @@ async fn production_native_active_scenario(udp_enabled: bool, reverse: bool) {
     use crate::resources::ContactClass;
     use crate::session_maintenance::{Completion, MaintenanceDeferral, Reservation};
     let (_directory, a, b) = admitted_pair().await;
-    let ae = Arc::new(
-        a.bind_configured_endpoint(Ipv4Addr::LOCALHOST)
-            .await
-            .unwrap(),
-    );
-    let be = Arc::new(
-        b.bind_configured_endpoint(Ipv4Addr::LOCALHOST)
-            .await
-            .unwrap(),
-    );
+    // Keep this loopback fixture on one route while the two maintenance owners
+    // verify the exact committed path. Minimal also supplies wildcard sockets.
+    let loopback = || {
+        Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+    };
+    let ae = Arc::new(a.bind_configured_endpoint_with(loopback()).await.unwrap());
+    let be = Arc::new(b.bind_configured_endpoint_with(loopback()).await.unwrap());
     let (original, remote) = ordinary_pair(&ae, &be).await;
     let (a, b, ae, be, original, remote) = if reverse {
         (b, a, be, ae, remote, original)
@@ -1346,14 +1368,22 @@ async fn active_native_budget_deferral_preserves_another_members_original_stream
     let ids = (original.stable_id(), remote.stable_id());
     let a_original = ae.endpoint().control_handle(&original);
     let b_original = be.endpoint().control_handle(&remote);
-    a_original.open_data_transport_path(relay_route.clone()).await.unwrap();
+    a_original
+        .open_data_transport_path(relay_route.clone())
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
-        while ![&original, &remote].iter().all(|member|
-            member.paths().iter().any(|path| path.is_relay() && path.stats().acknowledgment.is_some())
-        ) {
+        while ![&original, &remote].iter().all(|member| {
+            member
+                .paths()
+                .iter()
+                .any(|path| path.is_relay() && path.stats().acknowledgment.is_some())
+        }) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("the controlled relay path is usable before retiring direct paths");
+    })
+    .await
+    .expect("the controlled relay path is usable before retiring direct paths");
     tokio::try_join!(
         a_original.test_limit_transport_paths(vec![relay_route.clone()]),
         b_original.test_limit_transport_paths(vec![relay_route]),
@@ -1371,7 +1401,9 @@ async fn active_native_budget_deferral_preserves_another_members_original_stream
         }) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("both originals are carried only by the controlled relay");
+    })
+    .await
+    .expect("both originals are carried only by the controlled relay");
     let hold = ControlSession::from_control(be.endpoint().control_handle(&held_remote));
     let held = b
         .control_udp()
@@ -1550,7 +1582,8 @@ async fn scripted_native_udp_result(offer_count: Option<u16>, reverse: bool) {
     } else {
         (a, b, ae, be, original, peer)
     };
-    be.endpoint().set_alpns(vec![ACTIVE_IMPROVEMENT_ALPN.to_vec()]);
+    be.endpoint()
+        .set_alpns(vec![ACTIVE_IMPROVEMENT_ALPN.to_vec()]);
     let ids = (original.stable_id(), peer.stable_id());
     let (mut send, mut receive) = original.open_bi().await.unwrap();
     send.write_all(b"before").await.unwrap();
@@ -2169,7 +2202,9 @@ async fn colliding_active_hello_hands_off_to_the_original_dialer() {
         .unwrap();
     let (original, remote) = ordinary_pair(&ae, &be).await;
     for endpoint in [&ae, &be] {
-        endpoint.endpoint().set_alpns(vec![ACTIVE_IMPROVEMENT_ALPN.to_vec()]);
+        endpoint
+            .endpoint()
+            .set_alpns(vec![ACTIVE_IMPROVEMENT_ALPN.to_vec()]);
     }
     let ids = (original.stable_id(), remote.stable_id());
     assert!(original.side().is_client() && !remote.side().is_client());
@@ -2392,7 +2427,13 @@ async fn scenario_with_native(
     production_native: bool,
     tcp_observer: Option<std::net::SocketAddr>,
 ) {
-    scenario_with_native_mode(fault, production_native, tcp_observer, tcp_observer.is_some()).await;
+    scenario_with_native_mode(
+        fault,
+        production_native,
+        tcp_observer,
+        tcp_observer.is_some(),
+    )
+    .await;
 }
 
 async fn scenario_with_native_mode(
@@ -2468,7 +2509,8 @@ async fn scenario_with_native_mode(
         initiator.expect_parallel = tcp_observer.is_some() && !force_tcp_only;
         responder.expect_parallel = tcp_observer.is_some() && !force_tcp_only;
     }
-    be.endpoint().set_alpns(vec![ACTIVE_IMPROVEMENT_ALPN.to_vec()]);
+    be.endpoint()
+        .set_alpns(vec![ACTIVE_IMPROVEMENT_ALPN.to_vec()]);
     let deadline = n0_future::time::Instant::now() + Duration::from_secs(5);
     let cancellation = tokio_util::sync::CancellationToken::new();
     let options = iroh::endpoint::ConnectOptions::new()
@@ -2718,7 +2760,8 @@ async fn drain_cancelled_udp_exchanges_over_real_quic_control_handle_leaves_next
         .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
         .await
         .unwrap();
-    be.endpoint().set_alpns(vec![ACTIVE_IMPROVEMENT_ALPN.to_vec()]);
+    be.endpoint()
+        .set_alpns(vec![ACTIVE_IMPROVEMENT_ALPN.to_vec()]);
     let deadline = n0_future::time::Instant::now() + Duration::from_secs(5);
     let cancellation = tokio_util::sync::CancellationToken::new();
     let options = iroh::endpoint::ConnectOptions::new()
@@ -2809,7 +2852,13 @@ async fn drain_cancelled_udp_exchanges_over_real_quic_control_handle_leaves_next
 
     control.close(0u32.into(), b"drain test done");
     peer_control.close(0u32.into(), b"drain test done");
-    drop((init_sync, control, peer_control, control_owner, peer_control_owner));
+    drop((
+        init_sync,
+        control,
+        peer_control,
+        control_owner,
+        peer_control_owner,
+    ));
     tokio::join!(ae.close(), be.close());
     tokio::join!(a.close(), b.close());
 }
@@ -3174,9 +3223,13 @@ async fn first_contact_relay_fixture() {
     let caller = caller
         .maintain_network_with_endpoint(
             Ipv4Addr::LOCALHOST,
-            |builder| builder.hooks(pause.clone()).transport_config(
-                iroh::endpoint::QuicTransportConfig::builder().test_without_nat_traversal().build()
-            ),
+            |builder| {
+                builder.hooks(pause.clone()).transport_config(
+                    iroh::endpoint::QuicTransportConfig::builder()
+                        .test_without_nat_traversal()
+                        .build(),
+                )
+            },
             |router| router,
         )
         .await
@@ -3278,7 +3331,9 @@ async fn first_contact_relay_fixture() {
                 break incoming;
             }
         }
-    }).await.expect("the responder received the warmup connection");
+    })
+    .await
+    .expect("the responder received the warmup connection");
     // Keep the warmup connection on the proxy rather than letting iroh
     // advertise and migrate to the responders' unproxied loopback sockets.
     let responder_handle = responder.endpoint().control_handle(&original_remote);
@@ -3290,8 +3345,15 @@ async fn first_contact_relay_fixture() {
     responder_mask.unwrap();
     tokio::time::timeout(window, echo_member(&original))
         .await
-        .unwrap_or_else(|_| panic!("warmup direct={direct:?} caller={:?} responder={:?} close={:?}/{:?}",
-            original.paths(), original_remote.paths(), original.close_reason(), original_remote.close_reason()));
+        .unwrap_or_else(|_| {
+            panic!(
+                "warmup direct={direct:?} caller={:?} responder={:?} close={:?}/{:?}",
+                original.paths(),
+                original_remote.paths(),
+                original.close_reason(),
+                original_remote.close_reason()
+            )
+        });
     require_active().await;
     if let Some(ready) = &netem_ready {
         // A disposable namespace adds latency after endpoint registration and

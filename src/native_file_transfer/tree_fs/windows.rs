@@ -71,7 +71,12 @@ pub(crate) fn open_child(parent: &File, name: &str) -> io::Result<File> {
 pub(crate) fn open_clipboard_reader(file: &File) -> io::Result<File> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     let handle = unsafe {
-        ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0)
+        ReOpenFile(
+            file.as_raw_handle(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            0,
+        )
     };
     if handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -80,10 +85,22 @@ pub(crate) fn open_clipboard_reader(file: &File) -> io::Result<File> {
 }
 
 pub(in super::super) fn open_staging(parent: &File, name: &str) -> io::Result<File> {
-    child(parent, name, GENERIC_READ | GENERIC_WRITE | DELETE, nt::FILE_OPEN, nt::FILE_DIRECTORY_FILE)
+    child(
+        parent,
+        name,
+        GENERIC_READ | GENERIC_WRITE | DELETE,
+        nt::FILE_OPEN,
+        nt::FILE_DIRECTORY_FILE,
+    )
 }
 pub(in super::super) fn open_partial(parent: &File, name: &str) -> io::Result<File> {
-    child(parent, name, GENERIC_READ | GENERIC_WRITE, nt::FILE_OPEN, nt::FILE_NON_DIRECTORY_FILE)
+    child(
+        parent,
+        name,
+        GENERIC_READ | GENERIC_WRITE,
+        nt::FILE_OPEN,
+        nt::FILE_NON_DIRECTORY_FILE,
+    )
 }
 pub(in super::super) fn create_dir(parent: &File, name: &str) -> io::Result<File> {
     child(
@@ -105,7 +122,10 @@ pub(in super::super) fn create_file(parent: &File, name: &str) -> io::Result<Fil
         nt::FILE_NON_DIRECTORY_FILE,
     )
 }
-pub(crate) fn names(dir: &File) -> io::Result<Vec<String>> {
+pub(super) fn read_names(
+    dir: &File,
+    mut claim_entry: impl FnMut() -> io::Result<()>,
+) -> io::Result<Vec<String>> {
     let mut buf = vec![0u64; 4096];
     let mut class = FileFullDirectoryRestartInfo;
     let mut names = Vec::new();
@@ -135,7 +155,12 @@ pub(crate) fn names(dir: &File) -> io::Result<Vec<String>> {
             }
             // Derive the trailing UTF-16 pointer from the full allocation, not
             // from a reference to the one-element FileName field.
-            let record = unsafe { buf.as_ptr().cast::<u8>().add(at).cast::<FILE_FULL_DIR_INFO>() };
+            let record = unsafe {
+                buf.as_ptr()
+                    .cast::<u8>()
+                    .add(at)
+                    .cast::<FILE_FULL_DIR_INFO>()
+            };
             let len = unsafe { ptr::addr_of!((*record).FileNameLength).read() } as usize;
             if len % 2 != 0 || at + offset_of!(FILE_FULL_DIR_INFO, FileName) + len > capacity {
                 return Err(io::Error::other("invalid directory name"));
@@ -143,9 +168,12 @@ pub(crate) fn names(dir: &File) -> io::Result<Vec<String>> {
             let wide = unsafe {
                 std::slice::from_raw_parts(ptr::addr_of!((*record).FileName).cast::<u16>(), len / 2)
             };
-            let name = String::from_utf16(wide).map_err(io::Error::other)?;
-            if name != "." && name != ".." {
-                names.push(component(&name)?.to_owned())
+            const DOT: u16 = b'.' as u16;
+            if !matches!(wide, [DOT] | [DOT, DOT]) {
+                claim_entry()?;
+                let name = String::from_utf16(wide).map_err(io::Error::other)?;
+                component(&name)?;
+                names.push(name);
             }
             let next = unsafe { ptr::addr_of!((*record).NextEntryOffset).read() };
             if next == 0 {

@@ -3,9 +3,10 @@
 use std::rc::Rc;
 
 use miocube_types::NodeId;
-use nsh_base::input;
+use nsh_base::{ButtonElement, input};
 use nsh_core::prelude::*;
 
+use crate::node::virtual_network_key;
 use crate::{
     node::{AclService, Action, Device, PendingRequest, RuntimeMode, Snapshot, Stage},
     ui_icons::*,
@@ -37,6 +38,7 @@ pub struct DeviceActions {
 pub struct DevicesCallbacks {
     pub actions: DeviceActions,
     pub open_detail: Rc<dyn Fn(String, DeviceDetailTab)>,
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     pub show_inbound_offer: Rc<dyn Fn(&InboundFileOffer)>,
     pub add_or_share: Option<Rc<dyn Fn()>>,
 }
@@ -104,6 +106,7 @@ pub fn devices_view(
                 .collect::<Vec<_>>()
         })
     });
+    let other_count = computed(move || other.with(Vec::len));
     let columns = computed(move || columns_for_width(home.width.get()));
     let padding = move || px(if home.width.get() < 780.0 { 15.0 } else { 28.0 });
     let has_query = computed(move || home.search.with(|query| !query.is_empty()));
@@ -137,7 +140,7 @@ pub fn devices_view(
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
-                .px(padding)
+                .px(px(24.0))
                 .py(px(14.0))
                 .border_b_1()
                 .border_b_color(p.border)
@@ -150,7 +153,8 @@ pub fn devices_view(
                         .gap(px(10.0))
                         .child(
                             text("我的设备")
-                                .text_size(px(18.0))
+                                .text_size(px(17.5))
+                                .text_color(p.text_1)
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
                         .child(
@@ -160,7 +164,7 @@ pub fn devices_view(
                                 format!("{count} 台在线")
                             })
                             .text_size(px(12.5))
-                            .text_color(p.text_2),
+                            .text_color(p.text_3),
                         ),
                 )
                 .child(
@@ -171,12 +175,11 @@ pub fn devices_view(
                         .gap(px(8.0))
                         .child(search_field(home.search, has_query, p))
                         .child(add.map(|add| {
-                            action_button(
+                            action_button_sm(
                                 "添加 / 分享",
                                 ButtonVariant::Primary,
-                                true,
-                                move || add(),
                                 p,
+                                move || add(),
                             )
                         })),
                 ),
@@ -207,7 +210,12 @@ pub fn devices_view(
                             })
                             .otherwise(move || {
                                 let callbacks = offer_callbacks.clone();
-                                #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                                #[cfg(any(
+                                    windows,
+                                    target_os = "android",
+                                    test,
+                                    not(feature = "host-runtime")
+                                ))]
                                 {
                                     let offers = computed(move || {
                                         inbound.get().into_iter().collect::<Vec<_>>()
@@ -220,7 +228,12 @@ pub fn devices_view(
                                         },
                                     )
                                 }
-                                #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+                                #[cfg(not(any(
+                                    windows,
+                                    target_os = "android",
+                                    test,
+                                    not(feature = "host-runtime")
+                                )))]
                                 {
                                     let _ = (inbound, callbacks);
                                     Vec::<AnyElement>::new()
@@ -230,28 +243,28 @@ pub fn devices_view(
                         .child(when(
                             move || matching.with(|rows| rows.is_empty()),
                             move || {
-                                view().flex_col().items_center().child(
-                                    when(has_query, move || {
-                                        view()
-                                            .flex_col()
-                                            .items_center()
-                                            .child(empty_state(
+                                when(has_query, move || {
+                                    card(p)
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            empty_state(
                                                 "未找到匹配…",
                                                 "试试设备名称或节点 ID。",
                                                 p,
-                                            ))
-                                            .child(action_button(
-                                                "清空搜索",
-                                                ButtonVariant::Secondary,
-                                                true,
-                                                move || home.search.set(String::new()),
-                                                p,
-                                            ))
-                                    })
-                                    .otherwise(move || {
-                                        empty_state("暂无设备", "加入的设备会显示在这里。", p)
-                                    }),
-                                )
+                                            )
+                                            .py(px(4.0)),
+                                        )
+                                        .child(action_button_sm(
+                                            "清空搜索",
+                                            ButtonVariant::Secondary,
+                                            p,
+                                            move || home.search.set(String::new()),
+                                        ))
+                                })
+                                .otherwise(move || {
+                                    empty_state("暂无设备", "加入的设备会显示在这里。", p)
+                                })
                             },
                         ))
                         .child(when(
@@ -279,11 +292,13 @@ pub fn devices_view(
                                     .flex_col()
                                     .gap(px(10.0))
                                     .child(section_header("连接未就绪", None, p))
-                                    .child(each(
+                                    .child(row_list(p).child(each(
                                         other,
                                         |row| row.device.id.clone(),
-                                        move |row, _| device_row(row, &callbacks, p),
-                                    ))
+                                        move |row, i| {
+                                            device_row(row, i, other_count, &callbacks, p)
+                                        },
+                                    )))
                             },
                         )),
                 ),
@@ -305,7 +320,7 @@ fn search_field(search: Signal<String>, has_query: Memo<bool>, p: UiPalette) -> 
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .w(px(224.0))
+        .w(px(220.0))
         .max_w(relative(1.0))
         .px(px(8.0))
         .rounded(px(8.0))
@@ -319,7 +334,7 @@ fn search_field(search: Signal<String>, has_query: Memo<bool>, p: UiPalette) -> 
                 .placeholder("搜索设备名称或节点 ID")
                 .value(move || search.get())
                 .on_change(move |value: &str| search.set(value.to_owned()))
-                .h(px(34.0))
+                .h(px(crate::ui_kit::control_height(34.0)))
                 .min_w(px(0.0))
                 .flex_1(),
         )
@@ -346,51 +361,59 @@ fn approval_strip(
             Action::Decide(request.applicant.clone(), request.id.clone(), approve)
         })
     };
-    card(p)
-        .bg(p.accent_soft)
-        .border_color(p.accent_border)
-        .child(section_header("入网申请", None, p))
-        .child(text(move || {
-            request.with(|request| {
-                format!(
-                    "设备 {} 请求加入",
-                    request.display_name.as_deref().unwrap_or("未命名设备")
+    knock_bar(Tone::Amber, p)
+        .child(
+            view()
+                .flex_col()
+                .flex_1()
+                .min_w(px(170.0))
+                .gap(px(2.0))
+                .child(
+                    text(move || {
+                        request.with(|request| {
+                            format!(
+                                "设备 {} 请求加入",
+                                request.display_name.as_deref().unwrap_or("未命名设备")
+                            )
+                        })
+                    })
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD),
                 )
-            })
-        }))
-        .child(node_id_text(
-            move || request.with(|request| canonical_id(&request.applicant)),
-            p,
-        ))
+                .child(node_id_text(
+                    move || request.with(|request| canonical_id(&request.applicant)),
+                    p,
+                )),
+        )
         .child(
             view()
                 .flex_row()
-                .flex_wrap()
-                .gap(px(8.0))
+                .items_center()
+                .gap(px(6.0))
                 .child(
-                    action_button(
-                        "批准加入",
-                        ButtonVariant::Primary,
-                        true,
-                        move || approve(decide(true)),
-                        p,
-                    )
+                    action_button_sm("批准加入", ButtonVariant::Primary, p, move || {
+                        approve(decide(true))
+                    })
                     .disabled(move || !available.get()),
                 )
                 .child(
-                    action_button(
-                        "拒绝",
-                        ButtonVariant::Danger,
-                        true,
-                        move || dispatch(decide(false)),
-                        p,
-                    )
+                    action_button_sm("拒绝", ButtonVariant::Secondary, p, move || {
+                        dispatch(decide(false))
+                    })
                     .disabled(move || !available.get()),
                 ),
         )
 }
 
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
+#[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+pub(super) fn inbound_decision(offer: &InboundFileOffer, approve: bool) -> Action {
+    Action::Files(crate::shares::Action::Decide {
+        task: offer.task_id.clone(),
+        approve,
+    })
+}
+
+#[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
 fn inbound_strip(
     state: Signal<Snapshot>,
     offer: ReadSignal<InboundFileOffer>,
@@ -401,66 +424,73 @@ fn inbound_strip(
     let reject = callbacks.actions.dispatch;
     let details = callbacks.show_inbound_offer;
     let available = computed(move || state.with(network_available));
-    let decision = move |approve| {
-        Action::Files(crate::shares::Action::Decide {
-            task: offer.with_untracked(|offer| offer.task_id.clone()),
-            approve,
-        })
-    };
-    card(p)
-        .border_color(p.accent_border)
-        .child(section_header("待接收文件", None, p))
-        .child(text(move || {
-            offer.with(|offer| {
-                let sender = state.with(|s| crate::peer_label(&s.devices, &offer.peer_id));
-                format!(
-                    "{} · 来自设备 {sender} · {} 字节",
-                    offer.name, offer.size_bytes
-                )
-            })
-        }))
+    let decision = move |approve| offer.with_untracked(|offer| inbound_decision(offer, approve));
+    knock_bar(Tone::Accent, p)
         .child(
-            text(move || {
-                offer.with(|offer| {
-                    offer.save_destination.as_ref().map_or_else(
-                        || "接收目录尚未报告".to_owned(),
-                        |path| format!("接收目录 · {path}"),
-                    )
-                })
-            })
-            .text_color(p.text_2),
+            view()
+                .flex_col()
+                .flex_1()
+                .min_w(px(170.0))
+                .gap(px(2.0))
+                .child(
+                    text(move || {
+                        offer.with(|offer| {
+                            let sender =
+                                state.with(|s| crate::peer_label(&s.devices, &offer.peer_id));
+                            format!(
+                                "{} · 来自设备 {sender} · {} 字节",
+                                offer.name, offer.size_bytes
+                            )
+                        })
+                    })
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(
+                    text(move || {
+                        offer.with(|offer| {
+                            offer.save_destination.as_ref().map_or_else(
+                                || {
+                                    #[cfg(target_os = "android")]
+                                    {
+                                        "同意后先私有接收，再发布到系统下载".to_owned()
+                                    }
+                                    #[cfg(not(target_os = "android"))]
+                                    {
+                                        "接收目录尚未报告".to_owned()
+                                    }
+                                },
+                                |path| format!("接收目录 · {path}"),
+                            )
+                        })
+                    })
+                    .text_size(px(12.0))
+                    .text_color(p.text_2),
+                ),
         )
         .child(
             view()
                 .flex_row()
                 .flex_wrap()
-                .gap(px(8.0))
+                .items_center()
+                .gap(px(6.0))
                 .child(
-                    action_button(
-                        "接收保存",
-                        ButtonVariant::Primary,
-                        true,
-                        move || approve(decision(true)),
-                        p,
-                    )
+                    action_button_sm("接收保存", ButtonVariant::Primary, p, move || {
+                        approve(decision(true))
+                    })
                     .disabled(move || !available.get()),
                 )
                 .child(
-                    action_button(
-                        "拒收",
-                        ButtonVariant::Danger,
-                        true,
-                        move || reject(decision(false)),
-                        p,
-                    )
+                    action_button_sm("拒收", ButtonVariant::Secondary, p, move || {
+                        reject(decision(false))
+                    })
                     .disabled(move || !available.get()),
                 )
-                .child(action_button(
+                .child(action_button_xs(
                     "详情",
-                    ButtonVariant::Secondary,
-                    true,
-                    move || offer.with_untracked(|offer| details(offer)),
+                    ButtonVariant::Ghost,
                     p,
+                    move || offer.with_untracked(|offer| details(offer)),
                 )),
         )
 }
@@ -472,6 +502,7 @@ struct DeviceCardState {
     current: bool,
     online: bool,
     connection: String,
+    virtual_addresses: Option<DeviceVirtualAddresses>,
     tone: Option<Tone>,
     default_deny: bool,
     active_forwards: usize,
@@ -523,6 +554,7 @@ fn device_card_state(snapshot: &Snapshot, device: &Device) -> DeviceCardState {
         current: device.own || online,
         online,
         connection,
+        virtual_addresses: device_virtual_addresses(snapshot, device),
         tone,
         default_deny,
         active_forwards,
@@ -540,26 +572,109 @@ fn device_card(
         .min_w(px(0.0))
         .justify_between()
         .child(card_identity(row, p))
-        .child(card_tags(row, p))
         .child(card_actions(row, callbacks, p))
 }
 
 fn device_row(
     row: ReadSignal<DeviceCardState>,
+    index: ReadSignal<usize>,
+    count: Memo<usize>,
     callbacks: &DevicesCallbacks,
     p: UiPalette,
 ) -> View {
-    card(p)
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
+    // Bind the divider, not the row: appending a peer must preserve the existing controls.
+    row_item(p, false)
+        .border_b(move || {
+            px(if index.get() + 1 < count.get() {
+                1.0
+            } else {
+                0.0
+            })
+        })
+        .border_color(p.border)
+        .opacity(0.78)
         .child(card_identity(row, p))
-        .child(card_tags(row, p))
-        .child(card_actions(row, callbacks, p))
+        .child(detail_link(row, callbacks, p))
 }
 
 fn card_identity(row: ReadSignal<DeviceCardState>, p: UiPalette) -> View {
+    let identity = view()
+        .flex_col()
+        .min_w(px(0.0))
+        .gap(px(2.0))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text(move || row.with(|row| row.label.clone()))
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate(),
+                )
+                .child(when(
+                    move || row.with(|row| row.device.own),
+                    move || badge("本机", Tone::Blue, p),
+                ))
+                .child(dynamic(move || {
+                    row.with(|row| {
+                        (!row.device.own && row.online)
+                            .then(|| badge(&row.connection, Tone::Green, p))
+                    })
+                }))
+                .child(when(
+                    move || row.with(|row| row.default_deny),
+                    move || badge("默认未共享", Tone::Neutral, p),
+                ))
+                .child(dynamic(move || {
+                    row.with(|row| {
+                        (row.active_forwards > 0).then(|| {
+                            badge(
+                                format!("{} 项转发监听中", row.active_forwards),
+                                Tone::Blue,
+                                p,
+                            )
+                        })
+                    })
+                }))
+                .child(when(
+                    move || row.with(|row| !row.current),
+                    move || {
+                        text(move || row.with(|row| row.connection.clone()))
+                            .text_size(px(12.0))
+                            .text_color(p.text_2)
+                    },
+                )),
+        )
+        .child(when(
+            move || row.with(|row| row.device.own),
+            move || {
+                text(move || row.with(|row| row.connection.clone()))
+                    .text_size(px(12.0))
+                    .text_color(p.text_2)
+            },
+        ));
+    let identity = identity.child(dynamic(move || {
+        row.with(|row| {
+            row.virtual_addresses.as_ref().map(|addresses| {
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(addresses.preferred_address().map(|ip| {
+                        text(ip.to_owned())
+                            .font_family("monospace")
+                            .text_size(px(11.0))
+                            .text_color(p.text_3)
+                    }))
+                    .child(addresses.conflict.then(|| badge("IP 冲突", Tone::Amber, p)))
+                    .child(addresses.stale.then(|| badge("上次读取", Tone::Neutral, p)))
+            })
+        })
+    }));
     view()
         .flex_row()
         .items_center()
@@ -568,42 +683,21 @@ fn card_identity(row: ReadSignal<DeviceCardState>, p: UiPalette) -> View {
         .child(dynamic(move || {
             row.with(|row| device_mark(row.device.own, row.tone, p))
         }))
-        .child(
-            view()
-                .flex_col()
-                .min_w(px(0.0))
-                .gap(px(2.0))
-                .child(
-                    text(move || row.with(|row| row.label.clone()))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .truncate(),
-                )
-                .child(
-                    text(move || row.with(|row| row.connection.clone()))
-                        .text_size(px(12.0))
-                        .text_color(p.text_2),
-                ),
-        )
+        .child(identity)
 }
 
-fn card_tags(row: ReadSignal<DeviceCardState>, p: UiPalette) -> View {
-    let active = computed(move || row.with(|row| row.active_forwards));
-    view()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(6.0))
-        .child(when(
-            move || row.with(|row| row.device.own),
-            move || badge("本机", Tone::Blue, p),
-        ))
-        .child(when(
-            move || row.with(|row| row.default_deny),
-            move || badge("默认未共享", Tone::Neutral, p),
-        ))
-        .child(dynamic(move || {
-            let active = active.get();
-            (active > 0).then(|| badge(format!("{active} 项转发监听中"), Tone::Blue, p))
-        }))
+fn detail_link(
+    row: ReadSignal<DeviceCardState>,
+    callbacks: &DevicesCallbacks,
+    p: UiPalette,
+) -> ButtonElement {
+    let open = callbacks.open_detail.clone();
+    link_button("详情 ›", p.text_2, p, move || {
+        open(
+            row.with_untracked(|row| row.device.id.clone()),
+            DeviceDetailTab::Overview,
+        )
+    })
 }
 
 fn card_actions(
@@ -611,91 +705,66 @@ fn card_actions(
     callbacks: &DevicesCallbacks,
     p: UiPalette,
 ) -> View {
-    let open = callbacks.open_detail.clone();
     let manage = callbacks.open_detail.clone();
     let actions = callbacks.actions.clone();
+    let peer = move || row.with_untracked(|row| row.device.id.clone());
     view()
         .flex_row()
         .flex_wrap()
-        .gap(px(6.0))
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .pt(px(10.0))
+        .border_t_1()
+        .border_color(p.border)
         .child(
             when(
                 move || row.with(|row| row.device.own),
                 move || {
                     let manage = manage.clone();
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .child(action_button(
-                            "管理服务 ›",
-                            ButtonVariant::Primary,
-                            true,
-                            move || {
-                                manage(
-                                    row.with_untracked(|row| row.device.id.clone()),
-                                    DeviceDetailTab::LocalServices,
-                                )
-                            },
-                            p,
-                        ))
+                    action_button_sm("管理服务 ›", ButtonVariant::Secondary, p, move || {
+                        manage(peer(), DeviceDetailTab::LocalServices)
+                    })
                 },
             )
             .otherwise(move || {
-                let view_available = computed(move || row.with(|row| row.can_view));
-                let file_available = computed(move || row.with(|row| row.can_send));
-                let has_viewer = actions.view_desktop.is_some();
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .child(actions.view_desktop.clone().map(|view| {
-                        action_button(
-                            "看桌面",
-                            ButtonVariant::Primary,
-                            true,
-                            move || view(row.with_untracked(|row| row.device.id.clone())),
-                            p,
-                        )
-                        .disabled(move || !view_available.get())
-                    }))
-                    .child(dynamic({
-                        let send_files = actions.send_files.clone();
-                        move || {
-                            let primary = !has_viewer || !view_available.get();
-                            send_files.clone().map(|send_files| {
-                                let variant = if primary {
-                                    ButtonVariant::Primary
-                                } else {
-                                    ButtonVariant::Secondary
-                                };
-                                action_button(
-                                    "发文件",
-                                    variant,
-                                    true,
-                                    move || {
-                                        send_files(row.with_untracked(|row| row.device.id.clone()))
-                                    },
-                                    p,
-                                )
-                                .disabled(move || !file_available.get())
-                            })
-                        }
-                    }))
+                remote_buttons(
+                    &actions,
+                    peer,
+                    move || row.with(|row| row.can_view),
+                    move || row.with(|row| row.can_send),
+                    p,
+                )
             }),
         )
-        .child(action_button(
-            "详情 ›",
-            ButtonVariant::Ghost,
-            true,
-            move || {
-                open(
-                    row.with_untracked(|row| row.device.id.clone()),
-                    DeviceDetailTab::Overview,
-                )
-            },
-            p,
-        ))
+        .child(detail_link(row, callbacks, p))
+}
+
+pub(super) fn remote_buttons(
+    actions: &DeviceActions,
+    peer: impl Fn() -> String + Clone + 'static,
+    can_view: impl Fn() -> bool + 'static,
+    can_send: impl Fn() -> bool + 'static,
+    p: UiPalette,
+) -> View {
+    let desktop_peer = peer.clone();
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(actions.view_desktop.clone().map(|view| {
+            action_button_sm("看桌面", ButtonVariant::Primary, p, move || {
+                view(desktop_peer())
+            })
+            .disabled(move || !can_view())
+        }))
+        .child(actions.send_files.clone().map(|send| {
+            action_button_sm("发文件", ButtonVariant::Secondary, p, move || {
+                send(peer())
+            })
+            .disabled(move || !can_send())
+        }))
 }
 
 fn matches_device(device: &Device, folded_query: &str) -> bool {
@@ -771,7 +840,7 @@ pub(super) fn labeled_icon_button(
         .role(AccessibilityRole::Button)
         .label(label)
         .on_press(on_press)
-        .size(px(34.0))
+        .size(px(crate::ui_kit::control_height(34.0)))
         .flex_shrink_0()
         .items_center()
         .justify_center()
@@ -797,6 +866,49 @@ pub(super) fn network_available(snapshot: &Snapshot) -> bool {
     host_ready(snapshot) && !snapshot.network_paused
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DeviceVirtualAddresses {
+    pub ipv4: Option<String>,
+    pub ipv6: Option<String>,
+    pub conflict: bool,
+    pub stale: bool,
+}
+
+impl DeviceVirtualAddresses {
+    fn preferred_address(&self) -> Option<&str> {
+        self.ipv4.as_deref().or(self.ipv6.as_deref())
+    }
+}
+
+pub(super) fn device_virtual_addresses(
+    snapshot: &Snapshot,
+    device: &Device,
+) -> Option<DeviceVirtualAddresses> {
+    if snapshot.guest_mode || !network_available(snapshot) {
+        return None;
+    }
+    let status = snapshot.virtual_network.as_ref()?;
+    let addresses = if device.own {
+        DeviceVirtualAddresses {
+            ipv4: status.local_ipv4.clone(),
+            ipv6: status.local_ipv6.clone(),
+            conflict: status.local_conflict_unresolved,
+            stale: snapshot.virtual_network_stale,
+        }
+    } else {
+        let id = virtual_network_key(&device.id).ok()?;
+        let peer = status.peers.iter().find(|peer| peer.peer == id)?;
+        DeviceVirtualAddresses {
+            ipv4: peer.ipv4.clone(),
+            ipv6: peer.ipv6.clone(),
+            conflict: peer.conflict_unresolved,
+            stale: snapshot.virtual_network_stale,
+        }
+    };
+    (addresses.conflict || addresses.ipv4.is_some() || addresses.ipv6.is_some())
+        .then_some(addresses)
+}
+
 pub(super) fn device_connection(
     snapshot: &Snapshot,
     device: &Device,
@@ -810,7 +922,7 @@ pub(super) fn device_connection(
     if device.own {
         return ("在线".to_owned(), true, Some(Tone::Green));
     }
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     {
         let route = snapshot
             .links
@@ -825,7 +937,7 @@ pub(super) fn device_connection(
         };
         (route, tone == Some(Tone::Green), tone)
     }
-    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+    #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
     {
         ("链路状态未报告".to_owned(), false, None)
     }
@@ -860,6 +972,90 @@ pub(super) fn remote_action_available(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_card_shows_the_available_address_and_reports_conflict_independently() {
+        use miocube_types::{
+            VerifyingKeyId,
+            virtual_network::{
+                OverlayProbeState, PeerVirtualIpDto, VirtualNetworkPoolDto, VirtualNetworkStatusDto,
+            },
+        };
+
+        let peer = VerifyingKeyId::from_bytes([7; 32]);
+        let device = Device {
+            id: peer.to_string(),
+            display_name: None,
+            own: false,
+            administrator: false,
+        };
+        let mut snapshot = Snapshot {
+            stage: Stage::Ready,
+            devices: vec![device.clone()],
+            virtual_network: Some(VirtualNetworkStatusDto {
+                supported: true,
+                unsupported_reason: None,
+                enabled: true,
+                running: true,
+                interface_name: Some("mio0".into()),
+                mtu: 1280,
+                pool: VirtualNetworkPoolDto {
+                    ipv4_cidr: "100.64.0.0/10".into(),
+                    ipv6_ula_cidr: "fd12:3456:789a::/48".into(),
+                    is_custom: false,
+                },
+                local_ipv4: None,
+                local_ipv6: None,
+                local_conflict_unresolved: false,
+                peers: vec![PeerVirtualIpDto {
+                    peer,
+                    alias: "test peer".into(),
+                    ipv4: Some("100.64.1.7".into()),
+                    ipv6: Some("fd12:3456:789a::7".into()),
+                    conflict_unresolved: false,
+                    online: true,
+                }],
+                routes: Vec::new(),
+                local_physical_subnets: Vec::new(),
+                active_conntrack_flows: 0,
+                active_snat_flows: 0,
+                can_edit_pool: false,
+                can_manage_routes: true,
+                guarantees_physical_precedence: true,
+                overlay_probe_state: OverlayProbeState::Checked,
+                pool_overlay_warnings: Vec::new(),
+                can_manage_local: true,
+                can_manage_pool: false,
+                can_approve_routes: false,
+                can_edit_remote_acl: false,
+            }),
+            ..Snapshot::default()
+        };
+        let card_addresses =
+            |s: &Snapshot| device_card_state(s, &device).virtual_addresses.unwrap();
+        let addresses = card_addresses(&snapshot);
+        assert_eq!(addresses.preferred_address(), Some("100.64.1.7"));
+        assert!(!addresses.conflict);
+        assert!(!addresses.stale);
+
+        for (ipv4, ipv6, expected) in [
+            (None, Some("fd12:3456:789a::7"), Some("fd12:3456:789a::7")),
+            (Some("100.64.1.7"), None, Some("100.64.1.7")),
+            (None, None, None),
+        ] {
+            let peer = &mut snapshot.virtual_network.as_mut().unwrap().peers[0];
+            peer.ipv4 = ipv4.map(str::to_owned);
+            peer.ipv6 = ipv6.map(str::to_owned);
+            peer.conflict_unresolved = true;
+            let addresses = card_addresses(&snapshot);
+            assert_eq!(addresses.preferred_address(), expected);
+            assert!(addresses.conflict);
+        }
+        snapshot.virtual_network_stale = true;
+        assert!(card_addresses(&snapshot).stale);
+        snapshot.guest_mode = true;
+        assert!(device_virtual_addresses(&snapshot, &device).is_none());
+    }
 
     #[test]
     fn uses_exact_grid_breakpoints() {

@@ -742,9 +742,27 @@ impl Connection {
     pub fn send_datagram_wait(&self, data: Bytes) -> SendDatagram<'_> {
         SendDatagram {
             conn: &self.0,
+            tag: None,
             data: Some(data),
             notify: self.0.shared.datagrams_unblocked.notified(),
         }
+    }
+
+    /// Queue a tagged normal-priority datagram, waiting for its class budget.
+    pub fn send_normal_datagram_wait(&self, data: Bytes, tag: u64) -> SendDatagram<'_> {
+        SendDatagram {
+            tag: Some(tag),
+            ..self.send_datagram_wait(data)
+        }
+    }
+
+    /// Retract matching unpacketized normal datagrams and wake blocked senders.
+    pub fn purge_datagrams_by_tag(&self, tag: u64) -> usize {
+        self.0
+            .lock_and_wake("purge_datagrams_by_tag")
+            .inner
+            .datagrams()
+            .purge_datagrams_by_tag(tag)
     }
 
     /// Compute the maximum size of datagrams that may be passed to [`send_datagram()`].
@@ -1284,6 +1302,7 @@ pin_project! {
     /// Future produced by [`Connection::send_datagram_wait`]
     pub struct SendDatagram<'a> {
         conn: &'a ConnectionRef,
+        tag: Option<u64>,
         data: Option<Bytes>,
         #[pin]
         notify: Notified<'a>,
@@ -1299,11 +1318,13 @@ impl Future for SendDatagram<'_> {
             return Poll::Ready(Err(SendDatagramError::ConnectionLost(e.clone())));
         }
         use proto::SendDatagramError::*;
-        match state
-            .inner
-            .datagrams()
-            .send(this.data.take().unwrap(), false)
-        {
+        let data = this.data.take().unwrap();
+        let mut datagrams = state.inner.datagrams();
+        let result = match *this.tag {
+            Some(tag) => datagrams.send_normal(data, tag),
+            None => datagrams.send(data, false),
+        };
+        match result {
             Ok(()) => Poll::Ready(Ok(())),
             Err(e) => Poll::Ready(Err(match e {
                 Blocked(data) => {

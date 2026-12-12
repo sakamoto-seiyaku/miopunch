@@ -1,5 +1,10 @@
 //! Cross-platform Conn #3 (`PipeRole::UserCollab`) integration tests over `tokio::io::duplex`.
 
+// Exercise the OLE reader without COM on non-Windows test hosts.
+#[cfg(not(windows))]
+#[path = "../clipboard_file_reader.rs"]
+mod clipboard_file_reader;
+
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -19,8 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     clipboard::{
-        ClipboardError, EntryRef, EntryVersion, FileSelectionEntry, FileSelectionManifest, Format,
-        HostRevision, PASTE_TIMEOUT,
+        ClipboardError, ENTRY_TTL, EntryRef, EntryVersion, FileSelectionEntry,
+        FileSelectionManifest, Format, HostRevision,
     },
     clipboard_files::SelectionRoots,
     desktop_input::Point,
@@ -44,8 +49,8 @@ use crate::{
             start_companion_drag,
         },
         collab_clipboard::{
-            ClipboardFileReader, CompanionClipboardBackend, CompanionClipboardRunner,
-            CompanionRemoteClipboardBridge, ServiceClipboardHost,
+            CompanionClipboardBackend, CompanionClipboardRunner, CompanionRemoteClipboardBridge,
+            ServiceClipboardHost,
         },
         collab_drag::{
             CompanionDesktopDragHost, CompanionDragBackend, CompanionDragRunner,
@@ -338,26 +343,15 @@ async fn service_snapshot(control: &UserControlClient) -> ServiceUiSnapshot {
     *snapshot
 }
 
-#[tokio::test]
-async fn conn1_files_access_updates_policy_and_snapshot() -> Result<(), ClientError> {
+async fn admitted_file_peers(
+    directory: &std::path::Path,
+) -> Result<(iroh_relay::server::Server, NativeClient, NativeClient), ClientError> {
     use std::net::Ipv4Addr;
 
     use iroh_relay::server::{RelayConfig, Server, ServerConfig};
 
     use crate::resources::{Resource, ResourceConfig, ResourceTable, ResourceUse};
 
-    let temp = tempfile::tempdir()?;
-    let shutdown = CancellationToken::new();
-    let hub = UserBridgeHub::with_service_node_host(
-        ServiceConfig::new(Some("MioCubeFilesAclTest".into()), Some(temp.path().into()))?,
-        AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
-            (CtrlAltDelOutcome::Unavailable, None)
-        }))),
-        LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
-        shutdown.clone(),
-    );
     let mut relay_config = ServerConfig::default();
     relay_config.relay = Some(RelayConfig::new((Ipv4Addr::LOCALHOST, 0)));
     let relay = Server::spawn(relay_config).await?;
@@ -373,19 +367,17 @@ async fn conn1_files_access_updates_policy_and_snapshot() -> Result<(), ClientEr
             }],
         })
     };
-    let client = Arc::new(
-        NativeClient::create_with_resources(
-            temp.path().join("node"),
-            Ipv4Addr::LOCALHOST,
-            resources.clone(),
-        )
-        .await?,
-    );
+    let client = NativeClient::create_with_resources(
+        directory.join("node"),
+        Ipv4Addr::LOCALHOST,
+        resources.clone(),
+    )
+    .await?;
     client.mark_recovery_exported().await?;
     client.acknowledge_recovery_saved().await?;
     let invitation = client.invitation().await?;
     let peer = NativeClient::join_with_resources(
-        temp.path().join("peer"),
+        directory.join("peer"),
         &invitation,
         Ipv4Addr::LOCALHOST,
         resources,
@@ -401,6 +393,25 @@ async fn conn1_files_access_updates_policy_and_snapshot() -> Result<(), ClientEr
         peer.request_admission(&invitation).await?,
         AdmissionStage::Complete
     );
+    Ok((relay, client, peer))
+}
+
+#[tokio::test]
+async fn conn1_files_access_updates_policy_and_snapshot() -> Result<(), ClientError> {
+    let temp = tempfile::tempdir()?;
+    let shutdown = CancellationToken::new();
+    let hub = UserBridgeHub::with_service_node_host(
+        ServiceConfig::new(Some("MioCubeFilesAclTest".into()), Some(temp.path().into()))?,
+        AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
+            (CtrlAltDelOutcome::Unavailable, None)
+        }))),
+        LeaseRegistry::new(),
+        None,
+        Arc::new(Mutex::new(None)),
+        shutdown.clone(),
+    );
+    let (relay, client, peer) = admitted_file_peers(temp.path()).await?;
+    let client = Arc::new(client);
     let provider_id = client.status().await.node.node_id;
     let peer_id = peer.status().await.node.node_id;
 
@@ -504,7 +515,10 @@ async fn recovery_export_upgrade_rejects_legacy_on_live_conn1_and_exports_encryp
         Arc::new(Mutex::new(None)),
         shutdown.clone(),
     );
-    let (control, server) = hub.connect_control_duplex(4242, 1, shutdown.clone()).await.unwrap();
+    let (control, server) = hub
+        .connect_control_duplex(4242, 1, shutdown.clone())
+        .await
+        .unwrap();
     assert!(control.supports_encrypted_recovery_export());
     let legacy = control
         .call(UserControlRequest::LegacyExportRecoveryCard {
@@ -515,7 +529,10 @@ async fn recovery_export_upgrade_rejects_legacy_on_live_conn1_and_exports_encryp
     assert!(matches!(legacy, UserControlResponse::Error { message }
         if message.starts_with("upgrade_required:")));
     assert!(matches!(
-        control.call(UserControlRequest::Ping { seq: 42 }).await.unwrap(),
+        control
+            .call(UserControlRequest::Ping { seq: 42 })
+            .await
+            .unwrap(),
         UserControlResponse::Pong { seq: 42 },
     ));
 
@@ -531,12 +548,15 @@ async fn recovery_export_upgrade_rejects_legacy_on_live_conn1_and_exports_encryp
         })
         .await
         .unwrap();
-    let UserControlResponse::RecoveryCard { card_text } = result else {
+    let UserControlResponse::RecoveryCard { card_text, origin } = result else {
         panic!("expected encrypted recovery card, got {result:?}");
     };
     assert!(crate::recovery_card::RecoveryCard::import_encrypted(&card_text, passphrase).is_ok());
     assert!(matches!(
-        control.call(UserControlRequest::AcknowledgeRecoverySaved).await.unwrap(),
+        control
+            .call(UserControlRequest::AcknowledgeRecoverySaved)
+            .await
+            .unwrap(),
         UserControlResponse::Error { .. },
     ));
     let waiting = service_snapshot(&control).await;
@@ -544,9 +564,55 @@ async fn recovery_export_upgrade_rejects_legacy_on_live_conn1_and_exports_encryp
     assert!(!waiting.desktop_input.unwrap().capable);
     assert!(!waiting.desktop_stream.unwrap().enabled);
 
+    // Reopen the very same profile on the same connection. Neither node ID nor
+    // network anchor distinguishes this runtime from the one that rendered the card.
+    let host = hub.service_node_host().unwrap();
+    let original = host.active_client().unwrap();
+    let directory = original.runtime().node.lock().await.directory.clone();
+    host.set_external_client(None).await;
+    original.retire_runtime().await.unwrap();
+    drop(original);
+    let reopened = NativeClient::open(directory, std::net::Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    host.set_external_client(Some(Arc::new(reopened))).await;
+    let current = service_snapshot(&control).await;
+    assert_eq!(current.node_id, waiting.node_id);
+    assert_eq!(current.network_anchor, waiting.network_anchor);
+    assert!(matches!(
+        control.call(UserControlRequest::MarkRecoveryExported { origin }).await.unwrap(),
+        UserControlResponse::Error { message } if message.contains("节点已切换")
+    ));
+    assert_eq!(
+        host.active_client()
+            .unwrap()
+            .status()
+            .await
+            .recovery_exported,
+        Some(false)
+    );
+    assert!(matches!(
+        control.call(UserControlRequest::AcknowledgeRecoverySaved).await.unwrap(),
+        UserControlResponse::Error { message } if message.contains("export the recovery card first")
+    ));
+    let UserControlResponse::RecoveryCard {
+        origin: current_origin,
+        ..
+    } = control
+        .call(UserControlRequest::ExportRecoveryCard {
+            passphrase: passphrase.to_owned().into(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected recovery card after reopen")
+    };
+    assert_ne!(origin, current_origin);
     assert!(matches!(
         control
-            .call(UserControlRequest::MarkRecoveryExported)
+            .call(UserControlRequest::MarkRecoveryExported {
+                origin: current_origin
+            })
             .await
             .unwrap(),
         UserControlResponse::Ok,
@@ -558,7 +624,6 @@ async fn recovery_export_upgrade_rejects_legacy_on_live_conn1_and_exports_encryp
             .unwrap(),
         UserControlResponse::Ok,
     ));
-    let host = hub.service_node_host().unwrap();
     #[cfg(windows)]
     {
         use crate::local_api::LocalApiHostHooks as _;
@@ -589,7 +654,10 @@ async fn old_service_welcome_never_receives_an_encrypted_export_request() {
         let mut reader = FrameReader::new();
         assert!(matches!(
             reader.read_control(&mut service).await.unwrap(),
-            ControlMessage::Hello { role: PipeRole::UserCompanion, .. },
+            ControlMessage::Hello {
+                role: PipeRole::UserCompanion,
+                ..
+            },
         ));
         let deadline = Duration::from_secs(2);
         write_control_with_timeout(
@@ -606,7 +674,10 @@ async fn old_service_welcome_never_receives_an_encrypted_export_request() {
         .unwrap();
         let (_, payload) = reader.read_raw_frame(&mut service).await.unwrap();
         let request: UserControlEnvelope = serde_json::from_slice(&payload).unwrap();
-        assert!(matches!(request.request, UserControlRequest::Ping { seq: 9 }));
+        assert!(matches!(
+            request.request,
+            UserControlRequest::Ping { seq: 9 }
+        ));
         write_json_frame_with_timeout(
             &mut service,
             &UserControlServerMessage::Response {
@@ -620,7 +691,9 @@ async fn old_service_welcome_never_receives_an_encrypted_export_request() {
         // Keep the old service's pipe alive through the client's response read.
         let _ = reader.read_raw_frame(&mut service).await;
     });
-    let control = UserControlClient::connect_stream(client, 4242, 1).await.unwrap();
+    let control = UserControlClient::connect_stream(client, 4242, 1)
+        .await
+        .unwrap();
     assert!(!control.supports_encrypted_recovery_export());
     let error = control
         .call(UserControlRequest::ExportRecoveryCard {
@@ -630,7 +703,10 @@ async fn old_service_welcome_never_receives_an_encrypted_export_request() {
         .unwrap_err();
     assert!(error.to_string().contains("upgrade_required"));
     assert!(matches!(
-        control.call(UserControlRequest::Ping { seq: 9 }).await.unwrap(),
+        control
+            .call(UserControlRequest::Ping { seq: 9 })
+            .await
+            .unwrap(),
         UserControlResponse::Pong { seq: 9 },
     ));
     control.disconnect();
@@ -747,7 +823,7 @@ fn make_test_delayed_entry(generation: u64) -> Arc<DelayedEntry> {
                 generation,
             },
         },
-        Instant::now() + PASTE_TIMEOUT,
+        Instant::now() + ENTRY_TTL,
         permit,
     ))
 }
@@ -1200,7 +1276,6 @@ async fn no_companion_explicit_decline_clipboard_and_drag() {
 
 // ============================================================================
 // Test 2: Bridged Clipboard Text + >64 KiB PNG + 6 MiB Virtual File Stream
-//         (Zero-Spool Sequential Read + Backward-Seek Lazy Spool Cleanup)
 // ============================================================================
 
 #[tokio::test]
@@ -1476,13 +1551,13 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
         }],
     };
     let remote_manifest_wire = remote_manifest.to_wire().unwrap();
-    let verified_count = Arc::new(AtomicUsize::new(0));
+    let file_verified = Arc::new(Notify::new());
 
     // Spawn a simulated remote clipboard provider servicing `render_rx`.
     let provider_vfile = vfile_bytes.clone();
     let provider_text = remote_text.clone();
     let provider_png = remote_png.clone();
-    let provider_verified = verified_count.clone();
+    let provider_verified = file_verified.clone();
     let provider_cancel = cancel.clone();
     let render_provider = tokio::spawn(async move {
         loop {
@@ -1512,7 +1587,7 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
                     lease,
                     reply,
                 } => {
-                    lease.set_id("lease-1".into());
+                    lease.commit("lease-1".into(), None);
                     entry.set_paste(lease);
                     let _ = reply.send(Ok(()));
                 }
@@ -1525,7 +1600,7 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
                 } => {
                     assert_eq!(expected_size, provider_vfile.len() as u64);
                     let bytes = provider_vfile.clone();
-                    let verified_counter = provider_verified.clone();
+                    let file_verified = provider_verified.clone();
                     tokio::spawn(async move {
                         let mut pos = 0usize;
                         while pos < bytes.len() {
@@ -1543,7 +1618,7 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
                             pos = end;
                         }
                         if chunks.send(FileChunk::Eof).await.is_ok() && verified.await.is_ok() {
-                            verified_counter.fetch_add(1, Ordering::AcqRel);
+                            file_verified.notify_one();
                         }
                     });
                 }
@@ -1586,68 +1661,20 @@ async fn bridged_clipboard_text_and_virtual_file_stream_roundtrip() {
         .await
         .expect("check_selection");
 
-    // 6 MiB Virtual File: sequential zero-spool read!
     let lease = remote_bridge
         .begin_paste(entry_id, Format::FileSelection)
         .await
         .expect("begin_paste");
-    let mut reader: ClipboardFileReader = remote_bridge
-        .open_virtual_file(&lease, 0, 0)
-        .await
-        .expect("open_virtual_file");
-    assert_eq!(reader.size(), vfile_size as u64);
-    assert!(
-        reader.spooled_path().is_none(),
-        "sequential open must not create a %TEMP% spool"
-    );
-
-    let sequential = reader.read_all().await.expect("sequential 6 MiB read");
-    assert_eq!(sequential.len(), vfile_size);
+    let mut stream = lease.open_file(0).await.expect("open leased file");
+    let mut sequential = Vec::new();
+    while let Some(chunk) = stream.next_chunk().await.expect("sequential paste stream") {
+        sequential.extend(chunk);
+    }
     assert_eq!(sequential, *vfile_bytes);
-    assert!(
-        reader.spooled_path().is_none(),
-        "full 6 MiB sequential read must stay zero-spool (no %TEMP% file created)"
-    );
-
-    // Backward seek triggers lazy %TEMP% spool!
-    reader.seek(4096).await.expect("backward seek to 4096");
-    let spool_path = reader
-        .spooled_path()
-        .expect("backward seek must allocate lazy %TEMP% spool")
-        .to_path_buf();
-    assert!(
-        spool_path.exists(),
-        "spool file must exist while reader is alive"
-    );
-
-    let mut slice_a = vec![0u8; 8192];
-    let mut got_a = 0;
-    while got_a < slice_a.len() {
-        let n = reader.read(&mut slice_a[got_a..]).await.unwrap();
-        assert!(n > 0);
-        got_a += n;
-    }
-    assert_eq!(slice_a, vfile_bytes[4096..4096 + 8192]);
-
-    // Seek forward inside lazy spool and read at 3 MiB.
-    let mid = 3 * 1024 * 1024;
-    reader.seek(mid as u64).await.expect("seek to 3 MiB");
-    let mut slice_b = vec![0u8; 4096];
-    let mut got_b = 0;
-    while got_b < slice_b.len() {
-        let n = reader.read(&mut slice_b[got_b..]).await.unwrap();
-        assert!(n > 0);
-        got_b += n;
-    }
-    assert_eq!(slice_b, vfile_bytes[mid..mid + 4096]);
-
-    // Drop reader -> %TEMP% spool MUST be unlinked!
-    drop(reader);
-    assert!(
-        !spool_path.exists(),
-        "lazy %TEMP% spool file must be removed on ClipboardFileReader::Drop"
-    );
-
+    tokio::time::timeout(Duration::from_secs(2), file_verified.notified())
+        .await
+        .expect("file provider receives the verified read receipt");
+    drop(stream);
     drop(lease);
     cancel.cancel();
     client.close("test_done").await;
@@ -1925,6 +1952,117 @@ async fn companion_drag_accepts_more_files_than_the_concurrent_rpc_limit() {
     live.cancel();
     client.close("done").await;
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn dropped_groups_report_a_broken_middle_root_and_save_both_siblings()
+-> Result<(), ClientError> {
+    use crate::{
+        file_transfer::{FileError, FileState},
+        native_file_transfer::{FileShareItemOutcome, OwnedFileSelection},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let (_relay, sender, receiver) = admitted_file_peers(dir.path()).await?;
+    let inbox = dir.path().join("inbox");
+    receiver
+        .set_local_service_peer_rule(Service::Files, sender.status().await.node.node_id, true)
+        .await?;
+    receiver.enable_files(&inbox).await?;
+    sender.sync_services(receiver.address()).await?;
+
+    let hub = Arc::new(CollabHub::new());
+    let host = CompanionDesktopDragHost::new(hub.clone());
+    let captures = Arc::new(CaptureQueue::default());
+    host.set_outgoing_capture(captures.clone());
+    hub.register_handler(host);
+    let cancel = CancellationToken::new();
+    let (client, mut inbox_rx, server) = connect_collab_pair(hub, cancel.clone()).await;
+    let runner = CompanionDragRunner::new(
+        client.conn().clone(),
+        MockCompanionDragBackend::new(dir.path().into()),
+    );
+    let dispatch = {
+        let runner = runner.clone();
+        tokio::spawn(async move {
+            while let Some(control) = inbox_rx.recv().await {
+                runner.handle_control(control).await;
+            }
+        })
+    };
+
+    let first = dir.path().join("first.txt");
+    let broken = dir.path().join("broken");
+    let last = dir.path().join("last.txt");
+    std::fs::create_dir(&broken)?;
+    std::fs::write(&first, b"first body")?;
+    std::fs::write(&last, b"last body")?;
+    for origin in ["local", "companion"] {
+        let child = broken.join("removed-after-selection");
+        std::fs::write(&child, b"selected body")?;
+        let paths = vec![first.clone(), broken.clone(), last.clone()];
+        let files = if origin == "local" {
+            OwnedFileSelection::open(paths).await?
+        } else {
+            runner
+                .emit_stream_selection(
+                    Point::new(10, 10),
+                    Point::new(1, 0),
+                    paths,
+                    cancel.child_token(),
+                )
+                .await?;
+            let Capture::FileDrag {
+                source: FileDragSource::Companion(file),
+                ..
+            } = tokio::time::timeout(Duration::from_secs(2), captures.recv()).await?
+            else {
+                panic!("expected a streamed selection")
+            };
+            OwnedFileSelection::from_companion(file.descriptor, file.source)
+        };
+        let selection = files.drag_descriptor()?;
+        std::fs::remove_file(child)?;
+        let target = dir.path().join(origin);
+        std::fs::create_dir(&target)?;
+        crate::native_desktop_input::assert_failed_drop_roundtrip(
+            &sender,
+            &receiver,
+            files,
+            target.clone(),
+        )
+        .await?;
+        let group = sender
+            .file_shares()
+            .into_iter()
+            .find(|group| group.items[0].task_id == selection.id())
+            .expect("Files retains the dropped group");
+        assert_eq!(group.items.len(), 3);
+        for (index, item) in group.items.iter().enumerate() {
+            assert_eq!(item.task_id, selection.items[index].id);
+            let FileShareItemOutcome::Task { status } = &item.outcome else {
+                panic!("each root must have its own task");
+            };
+            if index == 1 {
+                assert_eq!(status.state, FileState::Failed);
+                assert_eq!(status.error, Some(FileError::SourceFailed));
+            } else {
+                assert_eq!(status.state, FileState::Complete);
+                assert!(status.receipt.is_some());
+            }
+        }
+        assert_eq!(std::fs::read(target.join("first.txt"))?, b"first body");
+        assert_eq!(std::fs::read(target.join("last.txt"))?, b"last body");
+        assert!(!target.join("broken").exists());
+    }
+    assert_eq!(std::fs::read_dir(inbox)?.count(), 0);
+    client.close("done").await;
+    cancel.cancel();
+    server.await?;
+    dispatch.await?;
+    receiver.close().await?;
+    sender.close().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -2437,14 +2575,18 @@ async fn failed_companion_drag_start_detaches_conn3_and_allows_reattach() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-struct TruncatedVirtualFile {
-    opens: AtomicUsize,
-    first_offset: u64,
-    advertised_size: u64,
+const PINNED_OFFSET: u64 = 17;
+
+// The same wire script answers requests at either end of a duplex Conn #3.
+struct ClipboardStreamReply {
+    len: u64,
+    prefix_offset: u64,
+    after_prefix: Option<(u64, &'static [u8])>,
     end_error: Option<&'static str>,
+    resume: Option<Arc<Notify>>,
 }
 
-impl CollabSubsystemHandler for TruncatedVirtualFile {
+impl CollabSubsystemHandler for ClipboardStreamReply {
     fn capabilities(&self) -> &'static [&'static str] {
         &[CAP_CLIPBOARD_V1]
     }
@@ -2458,124 +2600,282 @@ impl CollabSubsystemHandler for TruncatedVirtualFile {
         conn: &Arc<CollabConn>,
         message: &CollabControl,
     ) -> bool {
-        let CollabControl::ClipboardVirtualFileOpenRequest {
-            req_id, stream_id, ..
-        } = message
-        else {
-            return false;
+        use crate::windows_service::{
+            collab_proto::{ClipboardChunkSubkind::*, ClipboardPayloadRef},
+            ipc::BinaryChannelKind,
         };
-        let (req_id, stream_id) = (*req_id, *stream_id);
-        let first = self.opens.fetch_add(1, Ordering::SeqCst) == 0;
-        let first_offset = self.first_offset;
-        let advertised_size = self.advertised_size;
-        let end_error = self.end_error;
+
+        let payload = |stream_id| ClipboardPayloadRef::Stream {
+            stream_id,
+            total_len: self.len,
+        };
+        let (stream_id, start, subkind, reply) = match *message {
+            CollabControl::ClipboardReadRequest {
+                req_id, stream_id, ..
+            } => (
+                stream_id,
+                0,
+                CompanionToService,
+                CollabControl::ClipboardReadResponse {
+                    req_id,
+                    result: Ok(payload(stream_id)),
+                },
+            ),
+            CollabControl::ClipboardRenderFormatRequest {
+                req_id, stream_id, ..
+            } => (
+                stream_id,
+                0,
+                RemoteToCompanion,
+                CollabControl::ClipboardRenderFormatResponse {
+                    req_id,
+                    result: Ok(payload(stream_id)),
+                },
+            ),
+            CollabControl::ClipboardPinFilesRequest { req_id, .. } => {
+                return conn.send_control_reliable(CollabControl::ClipboardPinFilesResponse {
+                    req_id,
+                    result: Ok((
+                        1,
+                        FileSelectionManifest {
+                            entries: vec![FileSelectionEntry {
+                                path: "pinned.bin".into(),
+                                directory: false,
+                                size: PINNED_OFFSET + self.len,
+                            }],
+                        },
+                    )),
+                });
+            }
+            CollabControl::ClipboardPinnedFileStreamOpen {
+                req_id,
+                selection_id: 1,
+                file_index: 0,
+                offset: PINNED_OFFSET,
+                stream_id,
+            } => (
+                stream_id,
+                PINNED_OFFSET,
+                CompanionToService,
+                CollabControl::ClipboardPinnedFileStreamOpenResponse {
+                    req_id,
+                    result: Ok(PINNED_OFFSET + self.len),
+                },
+            ),
+            CollabControl::ClipboardBeginPasteRequest { req_id, .. } => {
+                return conn.send_control_reliable(CollabControl::ClipboardBeginPasteResponse {
+                    req_id,
+                    result: Ok(42),
+                });
+            }
+            CollabControl::ClipboardVirtualFileOpenRequest {
+                req_id,
+                lease_id: 42,
+                file_index: 0,
+                offset: 0,
+                stream_id,
+            } => (
+                stream_id,
+                0,
+                RemoteToCompanion,
+                CollabControl::ClipboardVirtualFileOpenResponse {
+                    req_id,
+                    result: Ok(self.len),
+                },
+            ),
+            _ => return false,
+        };
         let conn = Arc::clone(conn);
         tokio::spawn(async move {
-            if !first {
-                let _ = conn
-                    .send_control(CollabControl::ClipboardVirtualFileOpenResponse {
-                        req_id,
-                        result: Err(ClipboardError::Gone),
-                    })
-                    .await;
-                return;
-            }
             let outgoing = conn
-                .open_outgoing_stream(
-                    stream_id,
-                    crate::windows_service::ipc::BinaryChannelKind::ClipboardChunk,
-                    crate::windows_service::collab_proto::ClipboardChunkSubkind::RemoteToCompanion
-                        as u8,
-                )
+                .open_outgoing_stream(stream_id, BinaryChannelKind::ClipboardChunk, subkind as u8)
                 .unwrap();
-            conn.send_control(CollabControl::ClipboardVirtualFileOpenResponse {
-                req_id,
-                result: Ok(advertised_size),
-            })
-            .await
-            .unwrap();
-            outgoing.send_chunk(first_offset, b"abc").await.unwrap();
-            outgoing.finish(end_error.map(str::to_owned)).await.unwrap();
+            outgoing
+                .send_chunk(start + self.prefix_offset, b"abc")
+                .await
+                .unwrap();
+            if let Some(resume) = &self.resume {
+                conn.send_control(reply.clone()).await.unwrap();
+                resume.notified().await;
+            }
+            if let Some((offset, chunk)) = self.after_prefix {
+                outgoing.send_chunk(start + offset, chunk).await.unwrap();
+            }
+            outgoing
+                .finish(self.end_error.map(str::to_owned))
+                .await
+                .unwrap();
+            if self.resume.is_none() {
+                conn.send_control(reply).await.unwrap();
+            }
         });
         true
     }
 }
 
 #[tokio::test]
-async fn virtual_file_reports_truncation_and_failed_seek_keeps_previous_reader() {
-    let hub = Arc::new(CollabHub::new());
-    hub.register_handler(Arc::new(TruncatedVirtualFile {
-        opens: AtomicUsize::new(0),
-        first_offset: 0,
-        advertised_size: 6,
-        end_error: None,
-    }));
-    let cancel = CancellationToken::new();
-    let (client, _inbox, server) = connect_collab_pair(hub, cancel.clone()).await;
-    let mut reader = ClipboardFileReader::open(Arc::clone(client.conn()), 1, 0, 0)
+async fn clipboard_reads_require_contiguous_offsets_and_a_clean_end_in_both_directions() {
+    use std::io::ErrorKind::{InvalidData, Other, UnexpectedEof};
+
+    use ClipboardError::{Protocol, SourceUnavailable};
+
+    // Each gap/overlap has the right total byte count. The two errors name
+    // the representation result and the file reader's io::ErrorKind.
+    let invalid_range = Some((Protocol, InvalidData));
+    let past_end = Some((SourceUnavailable, InvalidData));
+    let truncated = Some((SourceUnavailable, UnexpectedEof));
+    let failed_end = Some((Protocol, Other));
+    for (len, prefix_offset, after_prefix, end_error, failure) in [
+        (6, 0, Some((3, &b"def"[..])), None, None),
+        (6, 1, Some((3, &b"def"[..])), None, invalid_range),
+        (6, 0, Some((4, &b"def"[..])), None, invalid_range),
+        (6, 0, Some((2, &b"def"[..])), None, invalid_range),
+        (3, 0, Some((3, &b""[..])), None, invalid_range),
+        (3, 0, Some((3, &b"x"[..])), None, past_end),
+        (6, 0, None, None, truncated),
+        (3, 0, None, Some("source did not finish"), failed_end),
+    ] {
+        let reply = Arc::new(ClipboardStreamReply {
+            len,
+            prefix_offset,
+            after_prefix,
+            end_error,
+            resume: None,
+        });
+        let hub = Arc::new(CollabHub::new());
+        hub.register_handler(reply.clone());
+        let (render_tx, _) = mpsc::channel(1);
+        let (host, mut snapshots) = ServiceClipboardHost::new(
+            hub.clone(),
+            render_tx,
+            Arc::new(Notify::new()),
+            Arc::new(|_| {}),
+        );
+        hub.register_handler(host.clone());
+        let cancel = CancellationToken::new();
+        let (client, mut inbox, server) = connect_collab_pair(hub, cancel.clone()).await;
+        let conn = client.conn().clone();
+        let companion = tokio::spawn(async move {
+            while let Some(message) = inbox.recv().await {
+                reply
+                    .clone()
+                    .handle_message(conn.bridge_id(), &conn, &message);
+            }
+        });
+        client
+            .conn()
+            .send_control(CollabControl::ClipboardSnapshot {
+                revision: 1,
+                formats: vec![Format::PlainUtf8, Format::FileSelection],
+                owned: false,
+            })
+            .await
+            .unwrap();
+        let revision = tokio::time::timeout(
+            Duration::from_secs(2),
+            snapshots.wait_for(|snap| snap.formats.contains(&Format::FileSelection)),
+        )
         .await
-        .unwrap();
-    let mut first = [0; 1];
-    assert_eq!(reader.read(&mut first).await.unwrap(), 1);
-    assert_eq!(&first, b"a");
-    assert_eq!(reader.seek(0).await, Err(ClipboardError::Gone));
-    assert_eq!(reader.seek(5).await, Err(ClipboardError::Gone));
-    assert_eq!(reader.position(), 1);
-    assert!(reader.spooled_path().is_none());
-    let mut tail = [0; 2];
-    assert_eq!(reader.read(&mut tail).await.unwrap(), 2);
-    assert_eq!(&tail, b"bc");
-    assert_eq!(
-        reader.read(&mut first).await.unwrap_err().kind(),
-        std::io::ErrorKind::UnexpectedEof
-    );
-    client.close("test_complete").await;
-    cancel.cancel();
-    server.await.unwrap();
+        .expect("clipboard snapshot propagated")
+        .unwrap()
+        .revision;
+        let bridge = CompanionRemoteClipboardBridge::new(client.conn().clone());
+
+        let expected = failure.map_or(Ok(b"abcdef".to_vec()), |(err, _)| Err(err));
+        let read = host
+            .read_if_current(SourceRead {
+                revision,
+                format: Format::PlainUtf8,
+                permit: Arc::new(PeerPermit::companion_local()),
+                cancel: cancel.clone(),
+            })
+            .await;
+        assert_eq!(read, expected);
+        assert_eq!(bridge.render_format(1, Format::PlainUtf8).await, expected);
+
+        let selection = host.pin_file_selection(revision).await.unwrap();
+        let mut pinned = selection.open_stream(0, PINNED_OFFSET).await.unwrap();
+        assert_eq!(pinned.size(), PINNED_OFFSET + len);
+        let lease = bridge.begin_paste(1, Format::FileSelection).await.unwrap();
+        let mut paste = lease.open_file(0).await.unwrap();
+        if prefix_offset == 0 {
+            assert_eq!(&pinned.next_chunk().await.unwrap().unwrap()[..], b"abc");
+            assert_eq!(&paste.next_chunk().await.unwrap().unwrap()[..], b"abc");
+        }
+        if let Some((_, kind)) = failure {
+            let expected = if kind == UnexpectedEof {
+                SourceUnavailable
+            } else {
+                Protocol
+            };
+            // A second read after an error must not turn it into a clean EOF.
+            for _ in 0..2 {
+                assert_eq!(pinned.next_chunk().await.unwrap_err(), expected);
+                let err = paste.next_chunk().await.unwrap_err();
+                assert_eq!(err.kind(), kind);
+                if kind == Other {
+                    assert_eq!(
+                        err.get_ref()
+                            .and_then(|e| e.downcast_ref::<ClipboardError>()),
+                        Some(&Protocol)
+                    );
+                }
+            }
+        } else {
+            assert_eq!(&pinned.next_chunk().await.unwrap().unwrap()[..], b"def");
+            assert_eq!(&paste.next_chunk().await.unwrap().unwrap()[..], b"def");
+            assert!(pinned.next_chunk().await.unwrap().is_none());
+            assert!(paste.next_chunk().await.unwrap().is_none());
+        }
+        drop(lease);
+        drop(selection);
+        client.close("test_complete").await;
+        cancel.cancel();
+        server.await.unwrap();
+        companion.await.unwrap();
+    }
 }
 
-#[tokio::test]
-async fn virtual_file_rejects_noncontiguous_chunk_offset() {
-    let hub = Arc::new(CollabHub::new());
-    hub.register_handler(Arc::new(TruncatedVirtualFile {
-        opens: AtomicUsize::new(0),
-        first_offset: 1,
-        advertised_size: 6,
-        end_error: None,
-    }));
-    let cancel = CancellationToken::new();
-    let (client, _inbox, server) = connect_collab_pair(hub, cancel.clone()).await;
-    let mut reader = ClipboardFileReader::open(Arc::clone(client.conn()), 1, 0, 0)
-        .await
-        .unwrap();
-    let mut buf = [0; 8];
-    assert_eq!(
-        reader.read(&mut buf).await.unwrap_err().kind(),
-        std::io::ErrorKind::InvalidData
-    );
-    assert_eq!(reader.position(), 0);
-    client.close("test_complete").await;
-    cancel.cancel();
-    server.await.unwrap();
-}
-
-#[tokio::test]
-async fn virtual_file_propagates_terminal_error_after_the_advertised_bytes() {
-    let hub = Arc::new(CollabHub::new());
-    hub.register_handler(Arc::new(TruncatedVirtualFile {
-        opens: AtomicUsize::new(0),
-        first_offset: 0,
-        advertised_size: 3,
-        end_error: Some("source did not finish"),
-    }));
-    let cancel = CancellationToken::new();
-    let (client, _inbox, server) = connect_collab_pair(hub, cancel.clone()).await;
-    let mut reader = ClipboardFileReader::open(Arc::clone(client.conn()), 1, 0, 0)
-        .await
-        .unwrap();
-    assert!(reader.read_all().await.is_err());
-    assert_eq!(reader.position(), 3);
-    client.close("test_complete").await;
-    cancel.cancel();
-    server.await.unwrap();
+#[tokio::test(start_paused = true)]
+async fn remote_virtual_file_waits_for_the_business_channel_result() {
+    for (outage, recovered) in [(45, true), (61, false)] {
+        let resume = Arc::new(Notify::new());
+        let reply = Arc::new(ClipboardStreamReply {
+            len: 6,
+            prefix_offset: 0,
+            after_prefix: recovered.then_some((3, b"def")),
+            end_error: (!recovered).then_some("clipboard_transport_failed"),
+            resume: Some(resume.clone()),
+        });
+        let hub = Arc::new(CollabHub::new());
+        hub.register_handler(reply);
+        let (client, _inbox, server) = connect_collab_pair(hub, CancellationToken::new()).await;
+        let bridge = CompanionRemoteClipboardBridge::new(client.conn().clone());
+        let lease = bridge.begin_paste(1, Format::FileSelection).await.unwrap();
+        let mut file = lease.open_file(0).await.unwrap();
+        assert_eq!(&file.next_chunk().await.unwrap().unwrap()[..], b"abc");
+        {
+            let mut next = std::pin::pin!(file.next_chunk());
+            assert!(futures_util::poll!(&mut next).is_pending());
+            tokio::time::advance(Duration::from_secs(outage)).await;
+            assert!(futures_util::poll!(&mut next).is_pending());
+            resume.notify_one();
+            if recovered {
+                assert_eq!(&next.await.unwrap().unwrap()[..], b"def");
+            } else {
+                let err = next.await.unwrap_err();
+                assert_eq!(
+                    err.get_ref()
+                        .and_then(|e| e.downcast_ref::<ClipboardError>()),
+                    Some(&ClipboardError::Transport)
+                );
+            }
+        }
+        if recovered {
+            assert!(file.next_chunk().await.unwrap().is_none());
+        }
+        drop(lease);
+        client.close("test_complete").await;
+        server.await.unwrap();
+    }
 }

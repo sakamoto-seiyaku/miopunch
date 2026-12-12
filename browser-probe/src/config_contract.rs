@@ -3,16 +3,9 @@
 use std::collections::BTreeSet;
 
 use iroh::RelayUrl;
+use miocube_core::resource_origin::ResourceOrigin;
+pub(crate) use miocube_core::resource_origin::ResourceUse;
 use serde::{Deserialize, Serialize};
-
-/// Match native purpose names. Signaling is restricted contact, not a data path.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub(crate) enum ResourceUse {
-    Observation,
-    Lookup,
-    Signaling,
-    DataRelay,
-}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -37,12 +30,6 @@ impl ResourcePermissions {
         !self.disabled_uses.contains(&usage)
     }
 
-    pub(crate) fn denied(&self, origin: &str, usage: ResourceUse) -> bool {
-        self.disabled
-            .iter()
-            .any(|(url, purpose)| *purpose == usage && (url == origin || same_origin(url, origin)))
-    }
-
     /// The implicit grant is supplied only by the owning typed configuration
     /// (relay list or explicit ICE profile).
     pub(crate) fn allows(
@@ -52,17 +39,25 @@ impl ResourcePermissions {
         implicit_grant: bool,
         legacy_denies: &[String],
     ) -> bool {
+        let Some(origin) = ResourceOrigin::browser(url) else {
+            return false;
+        };
         self.enabled(usage)
-            && resource_origin(url).is_some()
-            && !self.denied(url, usage)
-            && !legacy_denies.iter().any(|denied| same_origin(denied, url))
+            && !self.disabled.iter().any(|(url, purpose)| {
+                ResourceOrigin::browser(url)
+                    .is_some_and(|deny| deny.denies(*purpose, &origin, usage))
+            })
+            && !legacy_denies.iter().any(|url| {
+                ResourceOrigin::browser(url).is_some_and(|deny| deny.same_contact(&origin))
+            })
             && self
                 .replacement
                 .as_ref()
                 .map_or(implicit_grant, |resources| {
-                    resources
-                        .iter()
-                        .any(|item| item.uses.contains(&usage) && same_origin(&item.url, url))
+                    resources.iter().any(|item| {
+                        ResourceOrigin::browser(&item.url)
+                            .is_some_and(|grant| grant.grants(&item.uses, &origin, usage))
+                    })
                 })
     }
 
@@ -71,7 +66,7 @@ impl ResourcePermissions {
             resources.len() > 64
                 || resources
                     .iter()
-                    .any(|item| resource_origin(&item.url).is_none())
+                    .any(|item| ResourceOrigin::browser(&item.url).is_none())
         }) || self.disabled.len() > 64
         {
             return Err("invalid or too many browser resource permissions");
@@ -103,8 +98,8 @@ pub(crate) fn effective_relays(
         }
     } else {
         for value in configured {
-            if !resource_origin(value)
-                .is_some_and(|(scheme, _, _)| matches!(scheme.as_str(), "http" | "https"))
+            if !ResourceOrigin::browser(value)
+                .is_some_and(|origin| matches!(origin.scheme(), "http" | "https"))
             {
                 return Err("invalid relay origin");
             }
@@ -140,37 +135,11 @@ pub(crate) fn effective_ice_profile(
     Ok(Some(profile))
 }
 
+#[cfg(all(target_arch = "wasm32", feature = "probe-demo"))]
 pub(crate) fn same_origin(left: &str, right: &str) -> bool {
-    resource_origin(left).is_some_and(|left| resource_origin(right).as_ref() == Some(&left))
-}
-
-/// The path/query, DNS absolute-name spelling and explicit default port do
-/// not distinguish permission scopes. Reject credentials rather than trim them.
-fn resource_origin(value: &str) -> Option<(String, String, Option<u16>)> {
-    let stun;
-    let value = if let Some((scheme, authority)) = value.split_once(':')
-        && scheme.eq_ignore_ascii_case("stun")
-        && !authority.starts_with("//")
-    {
-        stun = format!("stun://{authority}");
-        &stun
-    } else {
-        value
-    };
-    let url = value.parse::<RelayUrl>().ok()?;
-    if !url.username().is_empty() || url.password().is_some() {
-        return None;
-    }
-    let scheme = url.scheme();
-    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
-        return None;
-    }
-    let port = url.port_or_known_default().or(match scheme {
-        "stun" | "stun+tcp" => Some(3478),
-        _ => None,
-    });
-    Some((scheme.to_owned(), host, port))
+    ResourceOrigin::browser(left).is_some_and(|left| {
+        ResourceOrigin::browser(right).is_some_and(|right| left.same_contact(&right))
+    })
 }
 
 // Only stored node material is migrated. New input is deserialized directly
@@ -271,6 +240,27 @@ mod tests {
     }
 
     #[test]
+    fn ice_replacement_matches_browser_spelling_without_adding_observers() {
+        let first = "stun:192.0.2.1:3478".to_owned();
+        let profile = miocube_core::rtc_ice_profile::RtcIceProfile {
+            stun_servers: vec![first.clone(), "stun:192.0.2.2:5349".into()],
+            ..Default::default()
+        };
+        let policy: ResourcePermissions = serde_json::from_value(serde_json::json!({
+            "replacement": [
+                {"url": "STUN://192.0.2.1", "uses": ["Observation"]},
+                {"url": "stun:192.0.2.2", "uses": ["Observation"]},
+                {"url": "stun:192.0.2.3", "uses": ["Observation"]}
+            ]
+        }))
+        .unwrap();
+        let effective = effective_ice_profile(profile, &policy, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(effective.stun_servers, [first]);
+    }
+
+    #[test]
     fn channel_defaults_override_and_invalid_zero() {
         let default: ChannelPolicy = serde_json::from_str("{}").unwrap();
         assert_eq!(default.recovery_ms, 60_000);
@@ -343,7 +333,8 @@ mod tests {
                 "recovery_ms": 4321, "channel_bytes": 10, "node_bytes_per_direction": 20
             }},
             "replacement_source": {"package": package}
-        }).to_string();
+        })
+        .to_string();
         let saved: Snapshot = serde_json::from_str(&raw).unwrap();
         assert_eq!(saved.resources.unwrap().business_channel.recovery_ms, 4321);
         assert_eq!(saved.replacement_source.package, package);

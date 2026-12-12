@@ -1,10 +1,12 @@
 //! Shared bounded LogSync snapshot and manifest used on native and browser.
 use crate::codec::{Codec, CodecError};
-use crate::management_auth::{ManagementExtension, NetworkAnchor};
-use crate::management_record::ManagementRecord;
-use crate::management_record::{MAX_PAGE_BYTES, MAX_PAGE_RECORDS, history_page};
-use futures_util::{Sink, Stream, StreamExt};
+use crate::management_auth::{AuthError, ManagementExtension, NetworkAnchor};
+use crate::management_record::{
+    HistoryRecord, MAX_PAGE_BYTES, MAX_PAGE_RECORDS, ManagementRecord, history_page,
+};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use iroh::endpoint::{ControlExchange, ControlMessageFormat};
+use iroh_base::EndpointId;
 use p2panda_core::{AnyOperation, Body, Hash, Header, Operation, SeqNum, VerifyingKey};
 use p2panda_store::logs::{LogEntry, LogStore, LogStream};
 use p2panda_sync::protocols::LogSyncMessage;
@@ -17,32 +19,32 @@ use tokio_util::{
 };
 #[derive(Debug, thiserror::Error)]
 #[error("replica snapshot rejected")]
-pub struct SnapshotError;
+struct SnapshotError;
 type ManagementOperation = Operation<ManagementExtension>;
 type Logs = p2panda_core::logs::Logs<VerifyingKey, [u8; 16]>;
 type Entry = (ManagementOperation, Vec<u8>);
 type Entries = BTreeMap<(VerifyingKey, [u8; 16]), Vec<Entry>>;
-pub const MAX_RECORDS: usize = MAX_PAGE_RECORDS;
+const MAX_RECORDS: usize = MAX_PAGE_RECORDS;
 pub const MAX_BYTES: usize = MAX_PAGE_BYTES;
 #[derive(Serialize, Deserialize)]
-pub struct Manifest {
-    pub(crate) anchor: NetworkAnchor,
-    pub(crate) logs: Logs,
-    pub ids: Vec<Hash>,
+struct Manifest {
+    anchor: NetworkAnchor,
+    logs: Logs,
+    ids: Vec<Hash>,
     /// Absent for the original one-page wire. A continuation is another
     /// manifest and LogSync, never a successful final receipt acknowledgement.
     #[serde(default, skip_serializing_if = "is_false")]
-    pub more: bool,
+    more: bool,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Receipt {
-    pub records_saved: bool,
-    pub view_applied: bool,
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Receipt {
+    records_saved: bool,
+    view_applied: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -53,31 +55,120 @@ pub struct ReplicaProgress {
     pub reused: usize,
 }
 
-/// Receiving a complete transfer is distinct from saving or applying every record.
-#[derive(Default)]
-pub struct ReceivedHistory {
-    pub scope: Vec<Hash>,
-    pub saved: Vec<Hash>,
-    seen: BTreeSet<Hash>,
+/// The source and live authorization belong to this exchange, not to the
+/// durable store. Recheck the gate as each commit can change membership.
+pub struct ExchangeScope<F> {
+    pub source: EndpointId,
+    pub anchor: NetworkAnchor,
+    pub allowed: F,
 }
 
-impl ReceivedHistory {
-    pub fn append(&mut self, page: ReceivedHistory) {
-        let saved: BTreeSet<_> = page.saved.into_iter().collect();
-        for id in page.scope {
-            if self.seen.insert(id) {
-                self.scope.push(id);
-                if saved.contains(&id) {
-                    self.saved.push(id);
-                }
-            }
+/// One committed view of the originals still present after causal settlement.
+/// Pending records count as saved, but never advertise a LogSync height.
+#[derive(Default)]
+pub struct RetainedIds {
+    pub applied: BTreeSet<Hash>,
+    pub pending: BTreeSet<Hash>,
+}
+
+/// Keep the verified header paired with the original until the host commits it.
+pub struct VerifiedOriginal {
+    record: ManagementRecord,
+    header: Header<ManagementExtension>,
+}
+
+impl VerifiedOriginal {
+    pub fn into_parts(self) -> (ManagementRecord, Header<ManagementExtension>) {
+        (self.record, self.header)
+    }
+}
+
+/// Futures are local on the browser. Native implementations can still be Send.
+pub trait ReplicaStore {
+    type Error;
+
+    fn applied_record(
+        &self,
+        id: Hash,
+    ) -> impl Future<Output = Result<Option<ManagementRecord>, Self::Error>>;
+
+    /// Commit one complete original, drain ready records and publish the view
+    /// before returning.
+    fn commit(
+        &mut self,
+        original: VerifiedOriginal,
+    ) -> impl Future<Output = Result<(), Self::Error>>;
+
+    fn settle(&mut self) -> impl Future<Output = Result<RetainedIds, Self::Error>>;
+}
+
+#[derive(Debug)]
+pub enum ReplicaFault<E> {
+    Exchange(ExchangeError),
+    Invalid(AuthError),
+    Store(E),
+}
+
+impl<E> From<ExchangeError> for ReplicaFault<E> {
+    fn from(error: ExchangeError) -> Self {
+        Self::Exchange(error)
+    }
+}
+
+/// Transport Done, retained originals and applied authority are distinct
+/// facts, all scoped to this source's manifests in first appearance order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplicaOutcome {
+    pub source: EndpointId,
+    pub scope: Vec<Hash>,
+    pub transport_done: bool,
+    pub saved: Vec<Hash>,
+    pub applied: Vec<Hash>,
+    pub received: usize,
+    pub reused: usize,
+    pub completed_pages: usize,
+}
+
+impl ReplicaOutcome {
+    fn receipt(&self) -> Receipt {
+        Receipt {
+            records_saved: self.saved == self.scope,
+            view_applied: self.applied == self.scope,
         }
     }
 
-    pub fn receipt(&self, applied: &[Hash]) -> Receipt {
-        Receipt {
-            records_saved: self.saved == self.scope,
-            view_applied: applied == self.scope,
+    pub fn complete(&self) -> bool {
+        let receipt = self.receipt();
+        self.transport_done && receipt.records_saved && receipt.view_applied
+    }
+}
+
+impl RetainedIds {
+    fn outcome(
+        &self,
+        source: EndpointId,
+        scope: Vec<Hash>,
+        progress: &ReplicaProgress,
+    ) -> ReplicaOutcome {
+        let mut saved = Vec::new();
+        let mut applied = Vec::new();
+        for &id in &scope {
+            if self.applied.contains(&id) {
+                applied.push(id);
+                saved.push(id);
+            } else if self.pending.contains(&id) {
+                saved.push(id);
+            }
+        }
+        ReplicaOutcome {
+            source,
+            scope,
+            transport_done: true,
+            saved,
+            applied,
+            received: progress.received,
+            reused: progress.reused,
+            completed_pages: progress.completed_pages,
         }
     }
 }
@@ -88,24 +179,34 @@ pub enum ExchangeError {
     Transport,
 }
 
-pub struct IncomingRecords<F> {
+struct IncomingRecords<F> {
     protocol: Option<std::pin::Pin<Box<F>>>,
     completion: Option<Result<(), ExchangeError>>,
-    events: tokio::sync::mpsc::Receiver<
-        p2panda_sync::protocols::LogSyncEvent<ManagementExtension>,
-    >,
+    events: tokio::sync::mpsc::Receiver<p2panda_sync::protocols::LogSyncEvent<ManagementExtension>>,
     expected: BTreeSet<Hash>,
-    bytes: usize,
 }
 
 impl Manifest {
-    pub fn receive<'a, S, R, SE, RE>(
-        &mut self,
-        anchor: NetworkAnchor,
+    fn validate(&self, anchor: NetworkAnchor) -> Result<(), ExchangeError> {
+        if self.anchor != anchor
+            || self.ids.is_empty()
+            || self.ids.len() > MAX_RECORDS
+            || self.logs.len() > MAX_RECORDS
+            || self.logs.values().map(Vec::len).sum::<usize>() > MAX_RECORDS
+            || self.ids.iter().collect::<BTreeSet<_>>().len() != self.ids.len()
+        {
+            return Err(ExchangeError::Rejected);
+        }
+        Ok(())
+    }
+
+    fn receive<'a, S, R, SE, RE>(
+        &self,
         known: Snapshot,
+        mut budget: PageBudget,
         sink: &'a mut S,
         stream: &'a mut R,
-    ) -> Result<IncomingRecords<impl Future<Output = Result<(), ExchangeError>> + 'a>, ExchangeError>
+    ) -> IncomingRecords<impl Future<Output = Result<(), ExchangeError>> + 'a>
     where
         S: Sink<LogSyncMessage<[u8; 16]>, Error = SE> + Unpin,
         R: Stream<Item = Result<LogSyncMessage<[u8; 16]>, RE>> + Unpin,
@@ -113,53 +214,54 @@ impl Manifest {
         RE: std::fmt::Debug + 'a,
     {
         use p2panda_sync::{protocols::LogSync, traits::Protocol};
-        let expected: BTreeSet<_> = self.ids.iter().copied().collect();
-        if self.anchor != anchor
-            || self.ids.is_empty()
-            || self.ids.len() > MAX_RECORDS
-            || expected.len() != self.ids.len()
-            || self.logs.values().map(Vec::len).sum::<usize>() > MAX_RECORDS
-        {
-            return Err(ExchangeError::Rejected);
-        }
-        let (sender, events) = tokio::sync::mpsc::channel(MAX_RECORDS + 1);
-        let sync = LogSync::<[u8; 16], ManagementExtension, _, _>::new(
-            known,
-            std::mem::take(&mut self.logs),
-            sender,
-        );
+        let (sender, events) = tokio::sync::mpsc::channel(1);
+        let sync =
+            LogSync::<[u8; 16], ManagementExtension, _, _>::new(known, self.logs.clone(), sender);
         let protocol = async move {
-            sync.run(sink, stream)
-                .await
-                .map(|_| ())
-                .map_err(|_| ExchangeError::Transport)
+            // Charge wire operations before LogSync deduplicates them. Reused
+            // originals and incoming bytes must fit the same page.
+            let mut exceeded = false;
+            let mut input = stream.map(|message| {
+                let message = message.map_err(|_| ExchangeError::Transport)?;
+                if let LogSyncMessage::Operation(record) = &message
+                    && !budget.charge(record.byte_len())
+                {
+                    exceeded = true;
+                    return Err(ExchangeError::Rejected);
+                }
+                Ok(message)
+            });
+            let result = sync.run(sink, &mut input).await;
+            if exceeded {
+                return Err(ExchangeError::Rejected);
+            }
+            result.map(|_| ()).map_err(|_| ExchangeError::Transport)
         };
-        Ok(IncomingRecords {
+        IncomingRecords {
             protocol: Some(Box::pin(protocol)),
             completion: None,
             events,
-            expected,
-            bytes: 0,
-        })
-    }
-
-    pub fn received(self, saved: BTreeSet<Hash>) -> ReceivedHistory {
-        let saved = self
-            .ids
-            .iter()
-            .filter(|id| saved.contains(id))
-            .copied()
-            .collect();
-        ReceivedHistory {
-            scope: self.ids,
-            saved,
-            seen: BTreeSet::new(),
+            expected: self.ids.iter().copied().collect(),
         }
     }
 }
 
+#[derive(Default)]
+struct PageBudget {
+    records: usize,
+    bytes: usize,
+}
+
+impl PageBudget {
+    fn charge(&mut self, bytes: usize) -> bool {
+        self.records += 1;
+        self.bytes += bytes;
+        self.records <= MAX_RECORDS && self.bytes <= MAX_BYTES
+    }
+}
+
 impl<F: Future<Output = Result<(), ExchangeError>>> IncomingRecords<F> {
-    pub async fn next(&mut self) -> Result<Option<ManagementRecord>, ExchangeError> {
+    async fn next(&mut self) -> Result<Option<ManagementRecord>, ExchangeError> {
         use p2panda_sync::protocols::LogSyncEvent;
         loop {
             let event = if let Some(protocol) = &mut self.protocol {
@@ -186,10 +288,6 @@ impl<F: Future<Output = Result<(), ExchangeError>>> IncomingRecords<F> {
                         operation.header,
                         operation.body.map(|body| body.to_bytes()),
                     );
-                    self.bytes += record.header().len() + record.body().map_or(0, <[u8]>::len);
-                    if self.bytes > MAX_BYTES {
-                        return Err(ExchangeError::Rejected);
-                    }
                     return Ok(Some(record));
                 }
                 Some(_) => {}
@@ -210,9 +308,9 @@ impl<F: Future<Output = Result<(), ExchangeError>>> IncomingRecords<F> {
 /// Read-only LogStore projection of one durable, authorized snapshot. Pending
 /// records never advertise heights; pruning has no implementation here.
 #[derive(Clone, Default)]
-pub struct Snapshot(Arc<Entries>);
+struct Snapshot(Arc<Entries>);
 
-pub(crate) struct SnapshotPages<'a> {
+struct SnapshotPages<'a> {
     anchor: NetworkAnchor,
     remaining: &'a [ManagementRecord],
 }
@@ -239,7 +337,7 @@ impl Iterator for SnapshotPages<'_> {
         let mut bytes = 0;
         let mut count = 0;
         for record in page {
-            let size = record.header().len() + record.body().map_or(0, <[u8]>::len);
+            let size = record.byte_len();
             if count != 0 && bytes + size > TARGET_BYTES {
                 break;
             }
@@ -270,14 +368,12 @@ where
     SE: std::fmt::Debug,
     RE: std::fmt::Debug,
 {
-    use futures_util::StreamExt;
     use p2panda_sync::{
         protocols::{LogSync, LogSyncEvent},
         traits::Protocol,
     };
 
-    let (events, mut metrics) =
-        tokio::sync::mpsc::channel::<LogSyncEvent<ManagementExtension>>(1);
+    let (events, mut metrics) = tokio::sync::mpsc::channel::<LogSyncEvent<ManagementExtension>>(1);
     let sync = LogSync::<[u8; 16], ManagementExtension, _, _>::new(snapshot, logs, events);
     let mut wrong_direction = false;
     let result = {
@@ -307,6 +403,150 @@ where
     result.map(|_| ()).map_err(|_| ExchangeError::Transport)
 }
 
+impl<F: Fn() -> bool> ExchangeScope<F> {
+    fn check(&self) -> Result<(), ExchangeError> {
+        if !(self.allowed)() {
+            return Err(ExchangeError::Rejected);
+        }
+        Ok(())
+    }
+}
+
+async fn receive_page<S: ReplicaStore>(
+    exchange: &ControlExchange,
+    store: &mut S,
+    scope: &ExchangeScope<impl Fn() -> bool>,
+    manifest: &Manifest,
+    progress: &mut ReplicaProgress,
+) -> Result<bool, ReplicaFault<S::Error>> {
+    manifest.validate(scope.anchor)?;
+    let mut budget = PageBudget::default();
+    let mut known = Vec::new();
+    let mut covered = BTreeSet::new();
+    for &id in &manifest.ids {
+        if let Some(record) = store
+            .applied_record(id)
+            .await
+            .map_err(ReplicaFault::Store)?
+        {
+            if !budget.charge(record.byte_len()) || Hash::digest(record.header()) != id {
+                return Err(ExchangeError::Rejected.into());
+            }
+            known.push(record);
+            covered.insert(id);
+        }
+    }
+    progress.reused += known.len();
+    let (snapshot, _) =
+        Snapshot::from_records(scope.anchor, &known).map_err(|_| ExchangeError::Rejected)?;
+    drop(known);
+    scope.check()?;
+    let mut sink = codec_sink(exchange, MAX_BYTES);
+    let mut stream = codec_stream(exchange, MAX_BYTES);
+    let mut incoming = manifest.receive(snapshot, budget, &mut sink, &mut stream);
+    while let Some(record) = incoming.next().await? {
+        scope.check()?;
+        let header = record
+            .verify_complete(scope.anchor)
+            .map_err(ReplicaFault::Invalid)?;
+        let id = header.hash();
+        store
+            .commit(VerifiedOriginal { record, header })
+            .await
+            .map_err(ReplicaFault::Store)?;
+        covered.insert(id);
+        progress.received += 1;
+    }
+    Ok(covered.len() == manifest.ids.len())
+}
+
+async fn send_receipt(exchange: &ControlExchange, receipt: Receipt) -> Result<(), ExchangeError> {
+    codec_sink(exchange, 64)
+        .send(receipt)
+        .await
+        .map_err(|_| ExchangeError::Transport)?;
+    if !receipt.records_saved {
+        // A negative receipt earns no ACK. Flush it before the host closes.
+        let _ = exchange.finish_send_confirmed().await;
+        return Err(ExchangeError::Rejected);
+    }
+    Ok(())
+}
+
+async fn read_receipt(exchange: &ControlExchange) -> Result<Receipt, ExchangeError> {
+    codec_stream(exchange, 64)
+        .next()
+        .await
+        .ok_or(ExchangeError::Transport)?
+        .map_err(|_| ExchangeError::Transport)
+}
+
+/// Drive a complete pull under the host's single deadline. Progress remains
+/// observable if the future is cancelled or the next page never arrives.
+pub async fn receive_snapshot<S: ReplicaStore>(
+    exchange: &ControlExchange,
+    store: &mut S,
+    scope: ExchangeScope<impl Fn() -> bool>,
+    progress: &mut ReplicaProgress,
+) -> Result<ReplicaOutcome, ReplicaFault<S::Error>> {
+    *progress = ReplicaProgress::default();
+    scope.check()?;
+    exchange
+        .send_message(ControlMessageFormat::Fixed { length: 4 }, b"REPL")
+        .await
+        .map_err(|_| ExchangeError::Transport)?;
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    loop {
+        scope.check()?;
+        let bytes = exchange
+            .recv_message(ControlMessageFormat::LengthPrefixed32 { maximum: MAX_BYTES })
+            .await
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::InvalidData => ExchangeError::Rejected,
+                _ => ExchangeError::Transport,
+            })?;
+        let manifest: Manifest = p2panda_core::cbor::decode_cbor_strict(bytes.as_slice())
+            .map_err(|_| ExchangeError::Rejected)?;
+        let covered = receive_page(exchange, store, &scope, &manifest, progress).await?;
+        progress.completed_pages += usize::from(covered);
+        ids.extend(manifest.ids.into_iter().filter(|id| seen.insert(*id)));
+        if !manifest.more && covered {
+            break;
+        }
+        // Continuation only: do not wait for an ACK before the next manifest.
+        scope.check()?;
+        send_receipt(
+            exchange,
+            Receipt {
+                records_saved: covered,
+                view_applied: false,
+            },
+        )
+        .await?;
+    }
+
+    // A later predecessor can retire an earlier page's pending original.
+    // Reconcile the entire scope against one final committed view.
+    let retained = store.settle().await.map_err(ReplicaFault::Store)?;
+    let outcome = retained.outcome(scope.source, ids, progress);
+    let receipt = outcome.receipt();
+    scope.check()?;
+    send_receipt(exchange, receipt).await?;
+    if read_receipt(exchange).await? != receipt {
+        return Err(ExchangeError::Rejected.into());
+    }
+    exchange
+        .finish_send()
+        .await
+        .map_err(|_| ExchangeError::Transport)?;
+    exchange
+        .recv_finished()
+        .await
+        .map_err(|_| ExchangeError::Transport)?;
+    Ok(outcome)
+}
+
 /// Serve a frozen, applied snapshot. The host owns the operation deadline
 /// and re-reads live admission wherever this exchange releases data.
 pub async fn send_snapshot(
@@ -315,8 +555,6 @@ pub async fn send_snapshot(
     records: &[ManagementRecord],
     allowed: impl Fn() -> bool,
 ) -> Result<(), ExchangeError> {
-    use futures_util::{SinkExt, StreamExt};
-
     let request = exchange
         .recv_message(ControlMessageFormat::Fixed { length: 4 })
         .await
@@ -330,8 +568,8 @@ pub async fn send_snapshot(
         }
         let (snapshot, manifest) = page.map_err(|_| ExchangeError::Rejected)?;
         let more = manifest.more;
-        let bytes = p2panda_core::cbor::encode_cbor(&manifest)
-            .map_err(|_| ExchangeError::Rejected)?;
+        let bytes =
+            p2panda_core::cbor::encode_cbor(&manifest).map_err(|_| ExchangeError::Rejected)?;
         if bytes.len() > MAX_BYTES {
             return Err(ExchangeError::Rejected);
         }
@@ -347,9 +585,7 @@ pub async fn send_snapshot(
             codec_sink::<LogSyncMessage<[u8; 16]>>(exchange, MAX_BYTES).with(
                 |message| async move {
                     if !allowed() {
-                        return Err(CodecError::Io(
-                            std::io::ErrorKind::PermissionDenied.into(),
-                        ));
+                        return Err(CodecError::Io(std::io::ErrorKind::PermissionDenied.into()));
                     }
                     Ok(message)
                 },
@@ -359,11 +595,7 @@ pub async fn send_snapshot(
         provide_page(snapshot, manifest.logs, &mut sink, &mut input).await?;
         drop(input);
         drop(sink);
-        let receipt = codec_stream::<Receipt>(exchange, 64)
-            .next()
-            .await
-            .ok_or(ExchangeError::Transport)?
-            .map_err(|_| ExchangeError::Transport)?;
+        let receipt = read_receipt(exchange).await?;
         if !receipt.records_saved || !allowed() {
             return Err(ExchangeError::Rejected);
         }
@@ -371,13 +603,7 @@ pub async fn send_snapshot(
         // An old one-page reader cannot accept the next CBOR manifest
         // as a postcard Receipt, and therefore cannot report completion.
         if !more {
-            codec_sink::<Receipt>(exchange, 64)
-                .send(Receipt {
-                    records_saved: true,
-                    view_applied: receipt.view_applied,
-                })
-                .await
-                .map_err(|_| ExchangeError::Transport)?;
+            send_receipt(exchange, receipt).await?;
         }
     }
     exchange
@@ -388,14 +614,14 @@ pub async fn send_snapshot(
 }
 
 impl Snapshot {
-    pub(crate) fn pages(anchor: NetworkAnchor, records: &[ManagementRecord]) -> SnapshotPages<'_> {
+    fn pages(anchor: NetworkAnchor, records: &[ManagementRecord]) -> SnapshotPages<'_> {
         SnapshotPages {
             anchor,
             remaining: records,
         }
     }
 
-    pub fn from_records(
+    fn from_records(
         anchor: NetworkAnchor,
         records: &[ManagementRecord],
     ) -> Result<(Self, Manifest), SnapshotError> {
@@ -404,7 +630,7 @@ impl Snapshot {
         let mut logs = Logs::new();
         let mut bytes = 0;
         for record in records {
-            bytes += record.header().len() + record.body().map_or(0, |body| body.len());
+            bytes += record.byte_len();
             if ids.len() >= MAX_RECORDS || bytes > MAX_BYTES {
                 return Err(SnapshotError);
             }
@@ -466,9 +692,10 @@ impl Snapshot {
         let start = after.map_or(0, |seq| {
             entries.partition_point(|(op, _)| op.header.seq_num <= seq)
         });
-        let end = start + until.map_or(entries.len() - start, |seq| {
-            entries[start..].partition_point(|(op, _)| op.header.seq_num <= seq)
-        });
+        let end = start
+            + until.map_or(entries.len() - start, |seq| {
+                entries[start..].partition_point(|(op, _)| op.header.seq_num <= seq)
+            });
         start..end
     }
 }
@@ -493,7 +720,11 @@ impl LogStore<AnyOperation, VerifyingKey, [u8; 16], SeqNum, Hash> for Snapshot {
     ) -> Result<Option<BTreeMap<[u8; 16], SeqNum>>, Self::Error> {
         let mut heights = BTreeMap::new();
         for log in logs {
-            if let Some((op, _)) = self.0.get(&(*author, *log)).and_then(|entries| entries.last()) {
+            if let Some((op, _)) = self
+                .0
+                .get(&(*author, *log))
+                .and_then(|entries| entries.last())
+            {
                 heights.insert(*log, op.header.seq_num);
             }
         }
@@ -531,14 +762,16 @@ impl LogStore<AnyOperation, VerifyingKey, [u8; 16], SeqNum, Hash> for Snapshot {
             .get(&key)
             .map(|log| Self::range_indices(log, after, until))
             .unwrap_or(0..0);
-        Ok(Box::pin(futures_util::stream::iter(range).map(move |index| {
-            let (operation, bytes) = &entries[&key][index];
-            Ok(LogEntry {
-                entry: operation.clone().into(),
-                log_id: key.1,
-                bytes: bytes.clone(),
-            })
-        })))
+        Ok(Box::pin(futures_util::stream::iter(range).map(
+            move |index| {
+                let (operation, bytes) = &entries[&key][index];
+                Ok(LogEntry {
+                    entry: operation.clone().into(),
+                    log_id: key.1,
+                    bytes: bytes.clone(),
+                })
+            },
+        )))
     }
     async fn prune_entries_tx(
         &self,
@@ -552,7 +785,7 @@ impl LogStore<AnyOperation, VerifyingKey, [u8; 16], SeqNum, Hash> for Snapshot {
 
 // Reuse the original p2panda postcard codec and LogSync algorithm. Complete
 // messages replace raw streams; no read-ahead crosses the LogSync/receipt boundary.
-pub fn codec_sink<M: serde::Serialize + Send>(
+fn codec_sink<M: serde::Serialize + Send>(
     exchange: &ControlExchange,
     maximum: usize,
 ) -> impl futures_util::Sink<M, Error = CodecError> + Unpin + Send {
@@ -573,7 +806,7 @@ pub fn codec_sink<M: serde::Serialize + Send>(
         },
     ))
 }
-pub fn codec_stream<M: serde::de::DeserializeOwned + Send>(
+fn codec_stream<M: serde::de::DeserializeOwned + Send>(
     exchange: &ControlExchange,
     maximum: usize,
 ) -> impl futures_util::Stream<Item = Result<M, CodecError>> + Unpin + Send {
@@ -612,9 +845,13 @@ mod direction_tests {
     use super::*;
     use futures_util::{sink, stream};
 
-    #[tokio::test]
-    async fn log_metadata_matches_the_requested_originals() {
-        use p2panda_auth::{Access, GroupsExtensionArgs, group::{GroupAction, GroupMember}};
+    fn signed_log(
+        sizes: impl IntoIterator<Item = usize>,
+    ) -> (NetworkAnchor, Vec<ManagementRecord>) {
+        use p2panda_auth::{
+            Access, GroupsExtensionArgs,
+            group::{GroupAction, GroupMember},
+        };
         use p2panda_core::SigningKey;
 
         let key = SigningKey::from_bytes(&[3; 32]);
@@ -622,26 +859,106 @@ mod direction_tests {
         let log = [4; 16];
         let mut records = Vec::new();
         let mut previous = None;
-        for (seq, size) in [0, 4 * 1024 * 1024, 6 * 1024 * 1024].into_iter().enumerate() {
+        for (seq, size) in sizes.into_iter().enumerate() {
             let body = (size > 0).then(|| vec![seq as u8; size]);
             let mut builder = Header::builder().seq_num(seq as u32).backlink(previous);
             if let Some(body) = &body {
                 builder = builder.body(body);
             }
-            let header = builder.build(&key, ManagementExtension {
-                version: 1, log_id: log,
-                group: GroupsExtensionArgs {
-                    group_id: author,
-                    action: GroupAction::Add { member: GroupMember::Individual(author), access: Access::read() },
-                    dependencies: previous.into_iter().collect(),
+            let header = builder.build(
+                &key,
+                ManagementExtension {
+                    version: 1,
+                    log_id: log,
+                    group: GroupsExtensionArgs {
+                        group_id: author,
+                        action: GroupAction::Add {
+                            member: GroupMember::Individual(author),
+                            access: Access::read(),
+                        },
+                        dependencies: previous.into_iter().collect(),
+                    },
                 },
-            });
+            );
             previous = Some(header.hash());
             records.push(ManagementRecord::from_parts(header.encode(), body));
         }
-        let anchor = NetworkAnchor { root: author, genesis: Hash::digest(records[0].header()) };
+        let anchor = NetworkAnchor {
+            root: author,
+            genesis: Hash::digest(records[0].header()),
+        };
+        (anchor, records)
+    }
+
+    #[test]
+    fn pages_split_at_129_and_keep_oversized_originals_whole() {
+        let pages = |anchor, records: &[ManagementRecord]| {
+            Snapshot::pages(anchor, records)
+                .map(|page| {
+                    let (_, manifest) = page.unwrap();
+                    (manifest.ids.len(), manifest.more)
+                })
+                .collect::<Vec<_>>()
+        };
+        let (anchor, records) = signed_log([0; 129]);
+        assert_eq!(pages(anchor, &records[..128]), [(128, false)]);
+        assert_eq!(pages(anchor, &records), [(128, true), (1, false)]);
+
+        let mib = 1024 * 1024;
+        let (anchor, records) = signed_log([mib, mib, 2 * mib, 5 * mib, 0]);
+        // Signed headers tip the first three over the 4 MiB target.
+        assert_eq!(
+            pages(anchor, &records),
+            [(2, true), (1, true), (1, true), (1, false)]
+        );
+    }
+
+    #[test]
+    fn page_budget_counts_reused_and_wire_originals_together() {
+        let mut bytes = PageBudget::default();
+        assert!(bytes.charge(6 * 1024 * 1024));
+        assert!(bytes.charge(10 * 1024 * 1024));
+        assert!(!bytes.charge(1));
+        let mut records = PageBudget::default();
+        for _ in 0..4096 {
+            assert!(records.charge(1));
+        }
+        assert!(!records.charge(1));
+    }
+
+    #[test]
+    fn final_receipt_counts_pending_but_excludes_retired_originals() {
+        let source = iroh_base::SecretKey::from_bytes(&[3; 32]).public();
+        let pending = Hash::digest(b"pending");
+        let applied = Hash::digest(b"applied");
+        let retired = Hash::digest(b"retired");
+        let retained = RetainedIds {
+            applied: BTreeSet::from([applied, Hash::digest(b"other source")]),
+            pending: BTreeSet::from([pending]),
+        };
+        let progress = ReplicaProgress::default();
+        let held = retained.outcome(source, vec![pending, applied], &progress);
+        assert_eq!(held.saved, [pending, applied]);
+        assert_eq!(held.applied, [applied]);
+        assert!(held.receipt().records_saved && !held.receipt().view_applied);
+        assert!(!held.complete());
+        let lost = retained.outcome(source, vec![pending, retired, applied], &progress);
+        assert_eq!(lost.saved, [pending, applied]);
+        assert_eq!(lost.applied, [applied]);
+        assert!(!lost.receipt().records_saved && !lost.complete());
+    }
+
+    #[tokio::test]
+    async fn log_metadata_matches_the_requested_originals() {
+        let (anchor, records) = signed_log([0, 4 * 1024 * 1024, 6 * 1024 * 1024]);
+        let author = anchor.root;
+        let log = [4; 16];
         let (snapshot, _) = Snapshot::from_records(anchor, &records).unwrap();
-        let heights = snapshot.get_log_heights(&author, &[log, [9; 16]]).await.unwrap().unwrap();
+        let heights = snapshot
+            .get_log_heights(&author, &[log, [9; 16]])
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(heights, BTreeMap::from([(log, 2)]));
         for (after, until, expected) in [
             (None, None, &records[..]),
@@ -649,11 +966,17 @@ mod direction_tests {
             (Some(1), None, &records[2..]),
             (Some(2), Some(1), &records[..0]),
         ] {
-            let bytes: usize = expected.iter()
+            let bytes: usize = expected
+                .iter()
                 .map(|record| record.header().len() + record.body().map_or(0, <[u8]>::len))
                 .sum();
-            assert_eq!(snapshot.get_log_size(&author, &log, after, until).await.unwrap(),
-                Some((expected.len() as u32, bytes as u32)));
+            assert_eq!(
+                snapshot
+                    .get_log_size(&author, &log, after, until)
+                    .await
+                    .unwrap(),
+                Some((expected.len() as u32, bytes as u32))
+            );
             let mut entries = snapshot.log_entries(&author, &log, after, until).unwrap();
             for record in expected {
                 let entry = entries.next().await.unwrap().unwrap();
@@ -664,8 +987,21 @@ mod direction_tests {
             }
             assert!(entries.next().await.is_none());
         }
-        assert_eq!(snapshot.get_log_size(&author, &[9; 16], None, None).await.unwrap(), None);
-        assert!(snapshot.log_entries(&author, &[9; 16], None, None).unwrap().next().await.is_none());
+        assert_eq!(
+            snapshot
+                .get_log_size(&author, &[9; 16], None, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            snapshot
+                .log_entries(&author, &[9; 16], None, None)
+                .unwrap()
+                .next()
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -703,7 +1039,7 @@ mod direction_tests {
         };
         let record = ManagementRecord::from_parts(raw.clone(), Some(body.clone()));
         for interrupted in [false, true] {
-            let (_, mut manifest) =
+            let (_, manifest) =
                 Snapshot::from_records(anchor, std::slice::from_ref(&record)).unwrap();
             let mut output = sink::drain();
             let end = if interrupted {
@@ -723,14 +1059,21 @@ mod direction_tests {
                 Ok(LogSyncMessage::Operation((raw.clone(), Some(body.clone())))),
                 end,
             ]);
-            let mut incoming = manifest
-                .receive(anchor, Snapshot::default(), &mut output, &mut input)
-                .unwrap();
+            manifest.validate(anchor).unwrap();
+            let mut incoming = manifest.receive(
+                Snapshot::default(),
+                PageBudget::default(),
+                &mut output,
+                &mut input,
+            );
             let received = incoming.next().await.unwrap().unwrap();
             assert_eq!(received.header(), raw);
             assert_eq!(received.body(), Some(body.as_slice()));
             if interrupted {
-                assert!(matches!(incoming.next().await, Err(ExchangeError::Transport)));
+                assert!(matches!(
+                    incoming.next().await,
+                    Err(ExchangeError::Transport)
+                ));
             } else {
                 assert!(incoming.next().await.unwrap().is_none());
             }

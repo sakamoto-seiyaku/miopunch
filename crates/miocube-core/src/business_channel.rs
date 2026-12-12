@@ -21,13 +21,23 @@ use crate::{
     channel_stream::{ChannelStream, END_CHANNEL, RECOVERY_EXPIRED, REPLACE_CARRIER},
     data_stream::CHUNK_BYTES,
     forwarding::{ChannelRequest, TcpMode},
+    transport_flow::{self, FlowEnd, classify_error},
 };
 
 pub type ChannelFailure = Box<dyn std::error::Error + Send + Sync>;
 
 /// Carrier lifetime and recoverable termination are supplied by each host adapter.
 pub trait ChannelTransport {
-    fn network_interrupted(&self) -> bool;
+    fn session_end(&self) -> Option<FlowEnd> {
+        None
+    }
+
+    fn network_interrupted(&self) -> bool {
+        matches!(
+            self.session_end(),
+            Some(FlowEnd::Lost | FlowEnd::Superseded)
+        )
+    }
 
     fn application_stop(&self, _code: u64) -> bool {
         false
@@ -201,11 +211,12 @@ impl std::fmt::Display for OpenReceiptLost {
 impl std::error::Error for OpenReceiptLost {}
 
 pub(crate) fn opening_io(error: io::Error) -> ChannelFailure {
-    let stop = peer_stop(&error).map(iroh::endpoint::VarInt::into_inner);
-    if stop == Some(u64::from(RECOVERY_EXPIRED)) {
+    let end = classify_error(&error);
+    if end == FlowEnd::PeerStop(u64::from(RECOVERY_EXPIRED)) {
         return RecoveryExpired.into();
     }
-    if stop == Some(u64::from(END_CHANNEL))
+    if end == FlowEnd::AdmissionDenied
+        || end == FlowEnd::PeerStop(u64::from(END_CHANNEL))
         || matches!(
             error.kind(),
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
@@ -220,13 +231,14 @@ pub(crate) fn opening_io(error: io::Error) -> ChannelFailure {
 pub fn retryable(error: &ChannelFailure) -> bool {
     error.is::<n0_future::time::Elapsed>()
         || error.downcast_ref::<io::Error>().is_some_and(|e| {
-            !matches!(
-                e.kind(),
-                io::ErrorKind::PermissionDenied
-                    | io::ErrorKind::InvalidData
-                    | io::ErrorKind::InvalidInput
-                    | io::ErrorKind::Unsupported
-            )
+            classify_error(e) != FlowEnd::AdmissionDenied
+                && !matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::InvalidData
+                        | io::ErrorKind::InvalidInput
+                        | io::ErrorKind::Unsupported
+                )
         })
 }
 
@@ -247,72 +259,49 @@ impl ChannelError {
     }
 }
 
-pub(crate) fn peer_stop(error: &io::Error) -> Option<iroh::endpoint::VarInt> {
-    use iroh::endpoint::{ReadError, WriteError};
-
-    let cause = error.get_ref()?;
-    if let Some(ReadError::Reset(code)) = cause.downcast_ref::<ReadError>() {
-        return Some(*code);
-    }
-    if let Some(WriteError::Stopped(code)) = cause.downcast_ref::<WriteError>() {
-        return Some(*code);
-    }
-    None
+pub fn carrier_error(transport: &impl ChannelTransport, error: io::Error) -> ChannelError {
+    let end = classify_error(&error);
+    carrier_outcome(transport, end, Some(error))
 }
 
-pub fn carrier_error(transport: &impl ChannelTransport, error: io::Error) -> ChannelError {
-    use iroh::endpoint::{ReadError, WriteError};
+pub fn carrier_end(transport: &impl ChannelTransport, end: FlowEnd) -> ChannelError {
+    carrier_outcome(transport, end, None)
+}
 
-    if let Some(code) = peer_stop(&error) {
-        return match u32::try_from(code.into_inner()) {
-            Ok(END_CHANNEL) => ChannelError::Business(error),
-            Ok(RECOVERY_EXPIRED) => ChannelError::RecoveryExpired,
-            Ok(code) if transport.application_stop(u64::from(code)) => {
-                ChannelError::Business(error)
+fn carrier_outcome(
+    transport: &impl ChannelTransport,
+    end: FlowEnd,
+    error: Option<io::Error>,
+) -> ChannelError {
+    match end {
+        FlowEnd::PeerStop(code) if code == u64::from(RECOVERY_EXPIRED) => {
+            return ChannelError::RecoveryExpired;
+        }
+        FlowEnd::PeerStop(code) => {
+            if code != u64::from(END_CHANNEL) && !transport.application_stop(code) {
+                return ChannelError::NetworkInterrupted;
             }
-            _ => ChannelError::NetworkInterrupted,
-        };
+        }
+        FlowEnd::ClosedStream | FlowEnd::Eof | FlowEnd::Lost | FlowEnd::Superseded => {
+            return ChannelError::NetworkInterrupted;
+        }
+        FlowEnd::AdmissionDenied => {}
+        _ if transport.network_interrupted() => return ChannelError::NetworkInterrupted,
+        _ => {}
     }
-    let local_stream_closed = error.get_ref().is_some_and(|cause| {
-        matches!(
-            cause.downcast_ref::<ReadError>(),
-            Some(ReadError::ClosedStream)
-        ) || matches!(
-            cause.downcast_ref::<WriteError>(),
-            Some(WriteError::ClosedStream)
-        ) || cause.is::<iroh::endpoint::ClosedStream>()
-    });
-    if local_stream_closed
-        || error.kind() == io::ErrorKind::UnexpectedEof
-        || transport.network_interrupted()
-    {
-        ChannelError::NetworkInterrupted
-    } else {
-        ChannelError::Business(error)
-    }
+    ChannelError::Business(error.unwrap_or_else(|| io::Error::other(end)))
 }
 
 async fn stopped(
     stream: &iroh::endpoint::StreamControl,
     transport: &impl ChannelTransport,
 ) -> ChannelError {
-    use iroh::endpoint::WriteError;
-
-    match stream.stopped().await {
-        Ok(Some(code)) => carrier_error(transport, WriteError::Stopped(code).into()),
-        Ok(None) => std::future::pending().await,
-        Err(error) => carrier_error(transport, WriteError::from(error).into()),
+    match transport_flow::stopped(stream).await {
+        FlowEnd::ClosedCleanly => std::future::pending().await,
+        end => carrier_end(transport, end),
     }
 }
 
-fn read_exact_error(error: iroh::endpoint::ReadExactError) -> io::Error {
-    use iroh::endpoint::ReadExactError;
-
-    match error {
-        ReadExactError::ReadError(error) => error.into(),
-        ReadExactError::FinishedEarly(_) => io::Error::new(io::ErrorKind::UnexpectedEof, error),
-    }
-}
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -581,6 +570,129 @@ impl Drop for BusinessChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoopTransport;
+    impl ChannelTransport for NoopTransport {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn control_only_stop_replaces_the_pair_on_the_same_session() {
+        use crate::{
+            channel_stream::MemberPair,
+            member_service::{MemberService, tests::pair_with_receive_window},
+        };
+
+        let (client, server, local, remote) = pair_with_receive_window(None).await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let service = MemberService::FileChannel;
+            let (pair, request) = MemberPair::open(&local, service, None).await.unwrap();
+            let first = remote.accept_bi().await.unwrap();
+            let second = remote.accept_bi().await.unwrap();
+            let (data, mut control) = if first.is_business_control() {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            assert!(data.is_business() && control.is_business_control());
+            control.streams().1.stop(REPLACE_CARRIER.into()).unwrap();
+            let end = transport_flow::observe_end(
+                &local,
+                &pair.data.control(),
+                Some(&pair.control.control()),
+            )
+            .await;
+            assert_eq!(end, FlowEnd::PeerStop(u64::from(REPLACE_CARRIER)));
+            assert_eq!(transport_flow::peer_stop(&pair.data.control(), None), None);
+            assert!(matches!(
+                carrier_end(&NoopTransport, end),
+                ChannelError::NetworkInterrupted
+            ));
+            assert_eq!(transport_flow::member_end(&local), None);
+
+            let (mut next, retry) = MemberPair::open(&local, service, Some(&request))
+                .await
+                .unwrap();
+            assert!(retry.resume);
+            assert_eq!(retry.id, request.id);
+            assert_eq!(retry.generation, request.generation + 1);
+            let mut first = remote.accept_bi().await.unwrap();
+            let mut second = remote.accept_bi().await.unwrap();
+            let control = if first.is_business_control() {
+                &mut first
+            } else {
+                &mut second
+            };
+            control.streams().0.finish().unwrap();
+            let channel = BusinessChannel::new(
+                ChannelContext::new(Default::default()).unwrap(),
+                ChannelClass::File,
+            );
+            assert!(matches!(
+                channel
+                    .receive_progress(next.control.streams().1, &NoopTransport)
+                    .await,
+                Err(ChannelError::NetworkInterrupted)
+            ));
+            assert!(!channel.state.lock().unwrap().progress.fin);
+            assert_eq!(transport_flow::member_end(&local), None);
+        })
+        .await
+        .unwrap();
+        tokio::join!(client.close(), server.close());
+    }
+
+    #[test]
+    fn superseded_session_and_stream_loss_share_one_recovery_deadline() {
+        struct Replaced;
+        impl ChannelTransport for Replaced {
+            fn session_end(&self) -> Option<FlowEnd> {
+                Some(FlowEnd::Superseded)
+            }
+        }
+
+        let budget = ChannelContext::new(Default::default()).unwrap();
+        assert_eq!(budget.policy.recovery_ms, 60_000);
+        let channel = BusinessChannel::new(budget, ChannelClass::File);
+        let deadline = channel.begin_recovery();
+        for end in [
+            FlowEnd::LocallyClosed,
+            FlowEnd::Superseded,
+            FlowEnd::Lost,
+            FlowEnd::ClosedStream,
+            FlowEnd::Eof,
+        ] {
+            assert!(matches!(
+                carrier_end(&Replaced, end),
+                ChannelError::NetworkInterrupted
+            ));
+            assert_eq!(channel.begin_recovery(), deadline);
+        }
+        let state = channel.state.lock().unwrap();
+        assert!(!state.progress.fin && !state.local_fin && !state.fin_acknowledged);
+        assert!(matches!(
+            carrier_end(&NoopTransport, FlowEnd::LocallyClosed),
+            ChannelError::Business(_)
+        ));
+        assert!(matches!(
+            carrier_end(&Replaced, FlowEnd::AdmissionDenied),
+            ChannelError::Business(_)
+        ));
+    }
+
+    #[test]
+    fn opening_distinguishes_denial_expiry_and_lost_receipt() {
+        let denied = opening_io(io::Error::other(FlowEnd::AdmissionDenied));
+        assert!(!denied.is::<OpenReceiptLost>() && !retryable(&denied));
+        let expired = FlowEnd::PeerStop(u64::from(RECOVERY_EXPIRED));
+        assert!(opening_io(io::Error::other(expired)).is::<RecoveryExpired>());
+        for end in [
+            FlowEnd::Eof,
+            FlowEnd::Lost,
+            FlowEnd::PeerStop((1 << 40) + 1),
+        ] {
+            assert!(opening_io(io::Error::other(end)).is::<OpenReceiptLost>());
+        }
+    }
 
     #[tokio::test]
     async fn abort_interrupts_a_pending_carrier_write() {
@@ -1072,13 +1184,6 @@ mod tests {
     #[tokio::test]
     async fn dropping_channel_reader_before_or_after_peer_fin_wakes_report_progress() {
         use tokio::io::AsyncReadExt;
-
-        struct NoopTransport;
-        impl ChannelTransport for NoopTransport {
-            fn network_interrupted(&self) -> bool {
-                false
-            }
-        }
 
         // Case 1: ChannelReader dropped BEFORE peer FIN arrives (e.g. FileTransfer
         // read `Saved` and returned while peer FIN arrives later).
@@ -1655,7 +1760,7 @@ impl BusinessChannel {
                     control_recv
                         .read_exact(&mut record)
                         .await
-                        .map_err(|error| carrier_error(transport, read_exact_error(error)))?;
+                        .map_err(|error| carrier_end(transport, classify_error(&error)))?;
                     self.acknowledge(Progress::decode(record).map_err(ChannelError::Business)?)?;
                     #[cfg(feature = "nat-lab-test-hooks")]
                     self.hooks
@@ -1669,7 +1774,7 @@ impl BusinessChannel {
                     control_recv
                         .read_exact(&mut confirmation)
                         .await
-                        .map_err(|error| carrier_error(transport, read_exact_error(error)))?;
+                        .map_err(|error| carrier_end(transport, classify_error(&error)))?;
                     if confirmation != [APPLIED] {
                         return Err(ChannelError::Business(invalid()));
                     }
@@ -1898,18 +2003,10 @@ impl BusinessChannel {
                 return Ok(());
             }
             if available == 0 {
-                use iroh::endpoint::ReadError;
                 tokio::select! {
                     biased;
                     _ = &mut notified => continue,
-                    reset = recv.received_reset() => match reset {
-                        Ok(Some(code)) => return Err(carrier_error(transport, ReadError::Reset(code).into())),
-                        Ok(None) => {
-                            notified.await;
-                            continue;
-                        }
-                        Err(error) => return Err(carrier_error(transport, ReadError::from(error).into())),
-                    },
+                    Some(end) = transport_flow::received_reset(recv) => return Err(carrier_end(transport, end)),
                 }
             }
             let chunk_count = match recv.read_many_chunks_bounded(&mut chunks, available).await {
@@ -2077,7 +2174,7 @@ impl BusinessChannel {
             };
             recv.read_exact(&mut record[first..])
                 .await
-                .map_err(|error| carrier_error(transport, read_exact_error(error)))?;
+                .map_err(|error| carrier_end(transport, classify_error(&error)))?;
             self.acknowledge(Progress::decode(record).map_err(ChannelError::Business)?)?;
         }
     }

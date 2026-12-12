@@ -549,18 +549,14 @@ impl Transfer {
                 Err(mpsc::error::TryRecvError::Empty) => {}
             }
             let access = self.access.clone();
-            let (queue, chunk) = wait_pumping(
-                runtime,
-                access.deadline.min(Instant::now() + STREAM_IDLE),
-                async move {
-                    let chunk = tokio::select! {
-                        biased;
-                        error = access.interrupted() => Err(error),
-                        chunk = chunks.recv() => Ok(chunk),
-                    };
-                    (chunks, chunk)
-                },
-            )
+            let (queue, chunk) = wait_pumping(runtime, Instant::now() + STREAM_IDLE, async move {
+                let chunk = tokio::select! {
+                    biased;
+                    error = access.interrupted() => Err(error),
+                    chunk = chunks.recv() => Ok(chunk),
+                };
+                (chunks, chunk)
+            })
             .map_err(io::Error::other)?;
             self.chunks = Some(queue);
             self.access.check().map_err(io::Error::other)?;
@@ -681,26 +677,21 @@ impl ClipboardFileStream {
             }
             while total < count {
                 let limit = (count - total).min(scratch.len() as u32) as usize;
-                transfer
-                    .as_ref()
-                    .expect("transfer started")
-                    .access
-                    .check()
-                    .map_err(io::Error::other)?;
-                if reader.needs_rewind() {
-                    let rewound = self.start().map_err(io::Error::other)?;
-                    reader.prepare_rewind(temporary_backing)?;
-                    *transfer = Some(rewound);
-                }
+                let transfer = transfer.as_mut().expect("transfer started");
+                transfer.access.check().map_err(io::Error::other)?;
                 let length = reader.read(
                     &mut scratch[..limit],
-                    || Err(io::Error::other("only prepare_rewind creates spool")),
-                    || transfer.as_mut().expect("transfer active").next(&self.tokio),
+                    transfer,
+                    || {
+                        Ok((
+                            self.start().map_err(io::Error::other)?,
+                            temporary_backing()?,
+                        ))
+                    },
+                    |active| active.next(&self.tokio),
                 )?;
                 // Fence buffered/spooled bytes at the actual COM write.
                 transfer
-                    .as_ref()
-                    .expect("transfer active")
                     .access
                     .apply(|| {
                         unsafe { copy_chunk(&scratch[..length], buffer, total as usize) };
@@ -921,6 +912,9 @@ fn map_hresult(error: ClipboardError) -> HRESULT {
         | ClipboardError::FilesDenied
         | ClipboardError::FilesDisabled
         | ClipboardError::Disabled => STG_E_ACCESSDENIED,
+        ClipboardError::Transport => {
+            HRESULT::from_win32(windows::Win32::Foundation::ERROR_NETWORK_UNREACHABLE.0)
+        }
         _ => STG_E_READFAULT,
     }
 }

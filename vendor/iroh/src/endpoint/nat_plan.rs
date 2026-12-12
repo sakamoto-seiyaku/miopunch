@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use netwatch::interfaces::is_excluded_virtual_ip;
 use serde::{Deserialize, Serialize};
 
 use super::nat_selector::{
@@ -86,25 +87,30 @@ impl SnapshotWire {
     ) -> io::Result<(Self, Instant)> {
         let now = Instant::now();
         let mut destinations = HashSet::new();
-        if sequence.samples.len() < minimum
+        let samples: Vec<_> = sequence
+            .samples
+            .iter()
+            .filter(|s| {
+                !is_excluded_virtual_ip(s.mapped.ip())
+                    && !is_excluded_virtual_ip(s.destination.ip())
+            })
+            .collect();
+        if samples.is_empty()
+            || samples.len() < minimum
             || sequence.samples.len() > MAX_OBSERVATIONS
             || !sequence.is_current_generation()
-            || sequence.samples.iter().enumerate().any(|(i, s)| {
+            || samples.iter().enumerate().any(|(i, s)| {
                 !destinations.insert(s.destination)
                     || now
                         .checked_duration_since(s.observed_at.into())
                         .is_none_or(|age| age > SNAPSHOT_LIFETIME)
-                    || (i > 0 && s.observed_at < sequence.samples[i - 1].observed_at)
+                    || (i > 0 && s.observed_at < samples[i - 1].observed_at)
             })
         {
             return Err(invalid("invalid mapping observation input"));
         }
-        let observed_at = sequence.samples[0].observed_at.into();
-        let mapped: Vec<_> = sequence
-            .samples
-            .iter()
-            .map(|sample| sample.mapped)
-            .collect();
+        let observed_at = samples[0].observed_at.into();
+        let mapped: Vec<_> = samples.iter().map(|sample| sample.mapped).collect();
         // The classifier only asks whether a reported IP belongs to a local
         // interface. Unrelated interfaces cannot affect that decision.
         let mut seen_local_ips = HashSet::new();
@@ -142,7 +148,7 @@ impl SnapshotWire {
             UdpObservation::Fresh { addresses, .. } if observation.is_fresh() => addresses
                 .iter()
                 .copied()
-                .filter(|address| family.matches(*address))
+                .filter(|address| family.matches(*address) && !is_excluded_virtual_ip(address.ip()))
                 .take(1)
                 .collect(),
             _ => Vec::new(),
@@ -294,7 +300,12 @@ impl PhasePlan {
         assisted: &[SocketAddr],
         difference: u16,
     ) -> Self {
-        let range = mapped
+        let mut candidates: Vec<_> = mapped
+            .iter()
+            .copied()
+            .filter(|address| !is_excluded_virtual_ip(address.ip()))
+            .collect();
+        let range = candidates
             .last()
             .filter(|_| behavior.ports_range > 0)
             .map(|last| {
@@ -306,11 +317,15 @@ impl PhasePlan {
                     (p + d + 5).min(p + r).min(65535) as u16,
                 )
             });
-        let mut candidates = mapped.to_vec();
         candidates.dedup();
         let mut explicit = match behavior.role {
-            Role::Sender => assisted.iter().chain(mapped).copied().collect::<Vec<_>>(),
-            Role::Receiver if range.is_none() => mapped.to_vec(),
+            Role::Sender => assisted
+                .iter()
+                .copied()
+                .filter(|address| !is_excluded_virtual_ip(address.ip()))
+                .chain(candidates.iter().copied())
+                .collect(),
+            Role::Receiver if range.is_none() => candidates.clone(),
             Role::Receiver => Vec::new(),
         };
         explicit.dedup();
@@ -366,3 +381,36 @@ impl PhasePlan {
 /// the full 38s, 257 physical bindings and all literal legacy parameters.
 /// It is an allowance, never a promise to transmit this many datagrams.
 pub const DEFAULT_LEGACY_PEER_ALLOWANCE: usize = 257 * (128 * 191 + 64 * 21 + 1000 * 64 + 3);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netwatch::interfaces::{VirtualNetworkExclusionSpec, register_virtual_network_exclusion};
+
+    #[test]
+    fn phase_does_not_use_an_excluded_mapping_for_targets_or_port_range() {
+        let good = "192.0.2.174:4000".parse().unwrap();
+        let excluded = "192.0.2.173:9999".parse().unwrap();
+        let _guard = register_virtual_network_exclusion(VirtualNetworkExclusionSpec {
+            ipv4_cidrs: vec![("192.0.2.173".parse().unwrap(), 32)],
+            ..Default::default()
+        });
+        let plan = PhasePlan::new(
+            Behavior {
+                role: Role::Sender,
+                ttl: 0,
+                send_delay_ms: 0,
+                ports_range: 20,
+                ports_random: 0,
+                listen_random: 0,
+            },
+            0,
+            &[good, excluded],
+            &[excluded],
+            0,
+        );
+        assert_eq!(plan.candidates, [good]);
+        assert_eq!(plan.explicit, [good]);
+        assert_eq!(plan.range, Some((3995, 4005)));
+    }
+}

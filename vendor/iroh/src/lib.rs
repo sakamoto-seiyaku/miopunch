@@ -310,8 +310,11 @@ pub mod address_scope {
     pub use crate::socket::transports::verify_relay_send_route_does_not_substitute_other_active_relay;
     pub use netwatch::interfaces::{
         AddressScope, Interface, InterfaceKind, InterfaceSpec, LocalCandidate,
-        State as InterfaceState, classify_ip_scope, is_advertisable_ip, socket_addr_scope_rank,
-        sort_socket_addrs_by_scope,
+        State as InterfaceState, VirtualNetworkExclusionGuard, VirtualNetworkExclusionSpec,
+        classify_ip_scope, is_advertisable_ip, is_excluded_virtual_interface,
+        is_excluded_virtual_ip, register_virtual_network_exclusion, socket_addr_scope_rank,
+        sort_socket_addrs_by_scope, virtual_network_exclusion_epoch,
+        watch_virtual_network_exclusion_epoch,
     };
 }
 

@@ -421,6 +421,63 @@ pub enum ViewerAudioEvent {
     },
 }
 
+/// Pending work for the render thread. Host state is a session snapshot, so
+/// it survives an epoch change; only queued frames belong to the retired epoch.
+#[cfg(any(windows, test))]
+pub(super) struct AudioRenderHandoff {
+    epoch: u64,
+    reset: Option<(ViewerAudioEvent, Instant)>,
+    host_state: Option<(ViewerAudioEvent, Instant)>,
+    frames: VecDeque<(ViewerAudioEvent, Instant)>,
+}
+
+#[cfg(any(windows, test))]
+impl AudioRenderHandoff {
+    const FRAME_CAPACITY: usize = 64;
+
+    pub(super) fn new(epoch: u64) -> Self {
+        Self {
+            epoch,
+            reset: None,
+            host_state: None,
+            frames: VecDeque::with_capacity(Self::FRAME_CAPACITY),
+        }
+    }
+
+    pub(super) fn push(&mut self, event: ViewerAudioEvent, arrived_at: Instant) {
+        match event {
+            ViewerAudioEvent::EpochReset { audio_epoch, .. } => {
+                if audio_epoch > self.epoch {
+                    self.epoch = audio_epoch;
+                    self.frames.clear();
+                    self.reset = Some((event, arrived_at));
+                }
+            }
+            ViewerAudioEvent::StateChanged { .. } => {
+                self.host_state = Some((event, arrived_at));
+            }
+            ViewerAudioEvent::Frame { audio_epoch, .. } => {
+                if audio_epoch == self.epoch {
+                    if self.frames.len() == Self::FRAME_CAPACITY {
+                        self.frames.pop_front();
+                    }
+                    self.frames.push_back((event, arrived_at));
+                }
+            }
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.reset.is_none() && self.host_state.is_none() && self.frames.is_empty()
+    }
+
+    pub(super) fn drain_into(&mut self, batch: &mut Vec<(ViewerAudioEvent, Instant)>) {
+        batch.extend(self.reset.take());
+        batch.extend(self.host_state.take());
+        batch.extend(self.frames.drain(..));
+    }
+}
+
 struct AudioStreamWriter {
     writer: DataWriter,
     _lease: MemberStreamLease,
@@ -1903,12 +1960,7 @@ impl AudioTelemetryBridge {
                     self.record_payload_bytes_at(now, frame.payload.len());
                     if let Some(pcm) = decode_opus(&frame.payload) {
                         let unwrapped_seq = self.seq_unwrapper.unwrap(*audio_epoch, frame.seq);
-                        jitter.push_audio_in_epoch(
-                            *audio_epoch,
-                            unwrapped_seq,
-                            &pcm,
-                            arrival_us,
-                        );
+                        jitter.push_audio_in_epoch(*audio_epoch, unwrapped_seq, &pcm, arrival_us);
                     }
                 }
                 if let Some(status) = status {
@@ -1929,6 +1981,88 @@ impl AudioTelemetryBridge {
 mod tests {
     use super::*;
     use crate::desktop_stream_wire::{AUDIO_FLAG_SILENCE_HEARTBEAT, MAX_AUDIO_FRAME_BYTES};
+
+    fn render_frame(audio_epoch: u64, seq: u32) -> ViewerAudioEvent {
+        ViewerAudioEvent::Frame {
+            audio_epoch,
+            frame: AudioFrame::opus(seq, u64::from(seq) * 20_000, vec![1]),
+        }
+    }
+
+    #[test]
+    fn render_handoff_preserves_reset_state_and_frame_arrivals_under_load() {
+        let mut handoff = AudioRenderHandoff::new(1);
+        let start = Instant::now();
+        let at = |us| start + Duration::from_micros(us);
+        let reset = ViewerAudioEvent::EpochReset {
+            audio_epoch: 2,
+            reason: Some(AudioResetReason::SendBacklog),
+        };
+        handoff.push(render_frame(1, 0), at(0));
+        handoff.push(reset.clone(), at(1));
+        for i in 0..80 {
+            handoff.push(
+                ViewerAudioEvent::StateChanged {
+                    state: AudioHostState::ProcessLoopback,
+                    host_muted: i % 2 == 1,
+                },
+                at(2 + i),
+            );
+        }
+        let capacity = AudioRenderHandoff::FRAME_CAPACITY as u32;
+        for seq in 0..capacity + 3 {
+            handoff.push(render_frame(2, seq), at(100 + u64::from(seq)));
+        }
+        handoff.push(render_frame(1, 1), at(200));
+
+        let mut batch = Vec::new();
+        handoff.drain_into(&mut batch);
+        assert_eq!(batch.len(), capacity as usize + 2);
+        assert_eq!(batch[0], (reset, at(1)));
+        assert_eq!(
+            batch[1],
+            (
+                ViewerAudioEvent::StateChanged {
+                    state: AudioHostState::ProcessLoopback,
+                    host_muted: true,
+                },
+                at(81),
+            )
+        );
+        for (item, seq) in batch[2..].iter().zip(3..capacity + 3) {
+            assert_eq!(*item, (render_frame(2, seq), at(100 + u64::from(seq))));
+        }
+        assert!(handoff.is_empty());
+    }
+
+    #[test]
+    fn render_handoff_folds_resets_and_retires_intermediate_frames() {
+        let mut handoff = AudioRenderHandoff::new(1);
+        let at = Instant::now();
+        let reset = |audio_epoch| ViewerAudioEvent::EpochReset {
+            audio_epoch,
+            reason: None,
+        };
+        let state = ViewerAudioEvent::StateChanged {
+            state: AudioHostState::EndpointLoopbackNoMute,
+            host_muted: false,
+        };
+        handoff.push(reset(2), at);
+        handoff.push(render_frame(2, 0), at);
+        handoff.push(state.clone(), at);
+        handoff.push(reset(3), at);
+        handoff.push(render_frame(3, 0), at);
+        handoff.push(reset(2), at);
+
+        let mut batch = Vec::new();
+        handoff.drain_into(&mut batch);
+        assert_eq!(
+            batch,
+            [(reset(3), at), (state, at), (render_frame(3, 0), at)]
+        );
+        handoff.push(render_frame(2, 1), at);
+        assert!(handoff.is_empty());
+    }
 
     #[test]
     fn production_audio_frame_header_codec_validates_all_bounds() {
@@ -2123,7 +2257,10 @@ mod tests {
             });
         }
         assert_eq!(jitter.stats().dropped_stale_seq_count, 0);
-        assert_eq!(jitter.buffered_samples_per_ch(), 4 * AUDIO_FRAME_SAMPLES_PER_CH);
+        assert_eq!(
+            jitter.buffered_samples_per_ch(),
+            4 * AUDIO_FRAME_SAMPLES_PER_CH
+        );
 
         // Stale pre-wrap seq (u32::MAX) after wrapping to 1 must still be rejected.
         let stale = ViewerAudioEvent::Frame {

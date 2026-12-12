@@ -909,6 +909,8 @@ async fn physical_tcp_loss_ends_old_stream_and_later_contact_is_a_new_connection
     admin.close().await;
 }
 
+// This fixture delivers POSIX SIGINT to the CLI child by PID.
+#[cfg(unix)]
 #[tokio::test]
 async fn normal_cli_starts_with_tcp_only_and_exits_on_interrupt() {
     use std::{
@@ -1755,5 +1757,6 @@ async fn shared_member_session_coordinates_primary_path_and_bidirectional_backup
     .expect("dual-peer member session primary coordination and bidirectional backup veto");
 }
 
+#[cfg(unix)]
 #[path = "../support/cli.rs"]
 mod test_cli;

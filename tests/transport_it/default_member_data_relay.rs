@@ -2,18 +2,30 @@
 
 use iroh::{EndpointAddr, EndpointId, TransportAddr, endpoint::MemberConnection};
 use miopunch_native_probe::{
+    desktop_stream::{
+        Codec, ConnectionTelemetry, DesktopStreamHost, Frame, HostSession, MaxBitrate,
+        StreamSettings, TargetFps, effective_ceiling_kbps,
+    },
     device_operation::{DeviceAction, DeviceOperation},
     manual_admission::AdmissionStage,
     native_client::{MemberPathKind, NativeClient},
     resources::{LanDiscovery, Resource, ResourceConfig, ResourceTable, ResourceUse},
     service_policy,
 };
+use p2panda_core::VerifyingKey;
 use std::{
+    future::Future,
+    io,
     net::{Ipv4Addr, TcpListener},
     path::Path,
+    pin::Pin,
+    sync::Arc,
     time::Duration,
 };
-use tokio::time::{sleep, timeout};
+use tokio::{
+    sync::mpsc,
+    time::{sleep, timeout},
+};
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
@@ -221,6 +233,93 @@ async fn cold(members: &Members) -> MemberConnection {
         miopunch_native_probe::native_network::member_fusion_attempt_id(&incoming).unwrap(),
     );
     outgoing
+}
+
+struct TelemetryHost(mpsc::Sender<ConnectionTelemetry>);
+
+impl DesktopStreamHost for TelemetryHost {
+    fn serve(
+        &self,
+        _codec: Codec,
+        session: HostSession,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            self.0
+                .try_send(session.telemetry())
+                .map_err(io::Error::other)?;
+            let (frames, source) = mpsc::channel(1);
+            frames
+                .try_send(Ok(Frame {
+                    sequence: 0,
+                    capture_us: 0,
+                    random_access: true,
+                    data: vec![
+                        0, 0, 0, 1, 0x67, 0x42, // SPS
+                        0, 0, 0, 1, 0x68, 0xce, // PPS
+                        0, 0, 0, 1, 0x65, 0x88, // IDR
+                    ],
+                }))
+                .map_err(io::Error::other)?;
+            session.serve_frames(source, |_| Ok(())).await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn desktop_stream_observes_the_selected_member_relay() {
+    let members = prepare(None).await;
+    cold(&members).await;
+    let host = &members.a;
+    let (tx, mut rx) = mpsc::channel(1);
+    host.set_desktop_stream_host_enabled(true, Some(Arc::new(TelemetryHost(tx))))
+        .await
+        .unwrap();
+    let peer = VerifyingKey::from_bytes(members.id_b.as_bytes()).unwrap();
+    host.set_desktop_stream_member_allowed(peer, true)
+        .await
+        .unwrap();
+    let settings = StreamSettings {
+        codec: Codec::H264,
+        target_fps: TargetFps::Fps60,
+        max_bitrate: MaxBitrate::Auto,
+        ..StreamSettings::default()
+    };
+    let viewer = members
+        .b
+        .open_desktop_stream_with_settings(members.id_a, settings)
+        .await
+        .unwrap();
+
+    let links = host.member_links().await;
+    let path = links
+        .peers
+        .iter()
+        .find(|peer| peer.peer == members.id_b)
+        .and_then(|peer| peer.session.as_ref())
+        .and_then(|session| session.paths.iter().find(|path| path.selected))
+        .expect("selected path for the active desktop session");
+    assert_eq!(path.relay_via, Some(members.id_c));
+    assert_eq!(path.kind, MemberPathKind::Relay);
+
+    let mut telemetry = rx.try_recv().unwrap();
+    let sample = telemetry.sample();
+    assert_eq!(sample.path_id.unwrap().to_string(), path.id);
+    assert_eq!(sample.route, Some(path.kind));
+    assert_eq!(telemetry.route(), sample.route);
+    assert_eq!(host.desktop_stream_status().route, sample.route);
+    let (viewer_kind, viewer_rtt) = viewer.route().unwrap();
+    assert_eq!(viewer_kind, path.kind);
+    assert!(viewer_rtt.is_some() && sample.rtt_ms.is_some());
+    assert_eq!(sample.packet_loss_delta, 0);
+    assert_eq!(
+        effective_ceiling_kbps(settings, 1920, 1080, sample.route),
+        20_000
+    );
+
+    drop(viewer);
+    // A host can retain its telemetry handle while the client shuts down.
+    members.close().await;
+    drop(telemetry);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

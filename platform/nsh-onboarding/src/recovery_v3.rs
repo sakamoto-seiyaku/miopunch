@@ -14,8 +14,10 @@ use crate::{
     node::{Action, BackupExportState, RecoveryCardSource, Snapshot, VerifyRecoveryOutcome},
     ui_icons::{UiIcon, icon_view},
     ui_kit::{
-        ButtonVariant, ProgressTone, Tone, UiPalette, action_button, badge, card, grouped_node_id,
-        inline_note, modal_backdrop_card, password_strength_score, progress_bar, section_header,
+        ButtonVariant, ProgressTone, Tone, UiPalette, action_button, action_button_sm,
+        action_button_xs, badge, grouped_node_id, inline_note, modal_backdrop_card,
+        password_strength_score, progress_bar, row_item, row_list, row_sub_item,
+        section_block_header, section_header,
     },
 };
 
@@ -41,145 +43,201 @@ pub fn recovery_view(
     let holds_genesis = computed(move || state.with(|s| s.holds_genesis));
     let backup = computed(move || state.with(|s| s.backup_export.clone()));
 
-    view()
-        .flex_col()
-        .gap(px(16.0))
+    let close = move || dialog.set(None);
+    let backup_send = send.clone();
+    let export_send = send.clone();
+    let verify_send = send.clone();
+
+    let backups = row_list(p)
         .child(
-            card(p)
-                .child(section_header("创世保管设备", None, p))
+            row_item(p, true)
+                .child(recovery_detail(
+                    "创世保管设备",
+                    "创世凭证用于签名确认受保护的管理操作。",
+                    p,
+                ))
                 .child(dynamic(move || {
                     if holds_genesis.get() {
                         view()
                             .flex_col()
-                            .gap(px(6.0))
+                            .items_end()
+                            .gap(px(3.0))
                             .child(badge("本机持有创世凭证", Tone::Blue, p))
                             .child(local.get().map(|d| {
-                                text(grouped_node_id(&d.id)).font_family("Consolas, monospace")
+                                text(grouped_node_id(&d.id))
+                                    .font_family("Consolas, monospace")
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_3)
                             }))
                     } else {
                         view().child(badge("本机不持有创世凭证", Tone::Neutral, p))
                     }
-                }))
-                .child(
-                    text("创世凭证用于确认受保护的管理操作。当前界面只能查看本机的保管状态。")
-                        .text_color(p.text_2),
-                ),
-        )
-        .child(
-            card(p)
-                .child(section_header("换机加密包", None, p))
-                .child(
-                    text("备份本机身份和状态。换机加密包与用于找回网络管理权的恢复卡用途不同。")
-                        .text_color(p.text_2),
-                )
-                .child(dynamic(move || backup_status(&backup.get(), p)))
-                .child(dynamic(move || {
-                    action_button(
-                        "导出换机加密包",
-                        ButtonVariant::Primary,
-                        !secret_job_running(state),
-                        move || dialog.set(Some(Dialog::Backup)),
-                        p,
-                    )
-                    .self_start()
                 })),
         )
         .child(
-            card(p)
-                .child(section_header("离线恢复卡", None, p))
+            row_item(p, true)
                 .child(
-                    text("验证恢复卡只检查卡片及其网络 ID，不会恢复网络权限或替换本机。")
-                        .text_color(p.text_2),
+                    recovery_detail("换机加密包", "备份本机身份和状态，用于换机或重装。", p)
+                        .child(dynamic(move || backup_status(&backup.get(), p))),
                 )
-                .child(verification_result(state, p))
                 .child(
-                    button_row()
-                        .child(when(
-                            move || holds_genesis.get(),
-                            move || {
-                                action_button(
-                                    "导出恢复卡",
-                                    ButtonVariant::Secondary,
-                                    true,
-                                    move || dialog.set(Some(Dialog::RecoveryCard)),
-                                    p,
-                                )
-                            },
-                        ))
-                        .child(dynamic(move || {
-                            action_button(
-                                "验证恢复卡",
-                                ButtonVariant::Secondary,
-                                !secret_job_running(state),
-                                move || dialog.set(Some(Dialog::Verify)),
-                                p,
-                            )
-                        })),
+                    action_button_sm(
+                        "导出换机加密包",
+                        ButtonVariant::Primary,
+                        p,
+                        move || dialog.set(Some(Dialog::Backup)),
+                    )
+                    .disabled(move || secret_job_running(state)),
                 ),
         )
         .child(when(
-            move || local.with(Option::is_some),
+            move || dialog.get() == Some(Dialog::Backup),
             move || {
-                card(p)
-                    .border_color(p.red_border)
-                    .child(section_header("退出私有网", None, p))
-                    .child(
-                        text("退出将结束本机的成员资格和连接，已保存的文件不受影响。")
-                            .text_color(p.text_2),
-                    )
-                    .child(dynamic(move || {
-                        let allowed = local.with(|d| {
-                            d.as_ref()
-                                .is_some_and(|d| !d.administrator || holds_genesis.get())
-                        });
-                        view()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child((!allowed).then(|| {
-                                inline_note(
-                                    "管理员退出需要创世确认。本机没有可用于签名的创世凭证。",
-                                    Tone::Amber,
-                                    p,
-                                )
-                            }))
-                            .child(
-                                action_button(
-                                    "退出私有网",
-                                    ButtonVariant::Danger,
-                                    allowed,
-                                    move || dialog.set(Some(Dialog::Leave)),
-                                    p,
-                                )
-                                .self_start(),
-                            )
-                    }))
+                expanded_flow("导出换机加密包", close, true, p).child(backup_form(
+                    state,
+                    backup_send.clone(),
+                    close,
+                    p,
+                ))
             },
         ))
-        .child(dynamic(move || {
-            let open = dialog.get()?;
-            let close = move || dialog.set(None);
-            let dispatch = send.clone();
-            Some(match open {
-                Dialog::Backup => modal_backdrop_card("导出换机加密包", close, p)
-                    .child(backup_form(state, dispatch, close, p))
-                    .into_element(),
-                Dialog::RecoveryCard => modal_backdrop_card("导出离线恢复卡", close, p)
-                    .child(recovery_save_view(
-                        state,
-                        move |action| dispatch(action),
-                        false,
+        .child(
+            row_item(p, false)
+                .child(
+                    recovery_detail(
+                        "离线恢复卡",
+                        "验证仅检查卡片和网络 ID，不会恢复权限或替换本机。",
                         p,
-                    ))
-                    .into_element(),
-                Dialog::Verify => modal_backdrop_card("验证离线恢复卡", close, p)
-                    .child(verification_form(state, dispatch, close, p))
-                    .into_element(),
-                Dialog::Leave => modal_backdrop_card("确认退出私有网", close, p)
-                    .child(leave_confirmation(state, dispatch, close, p))
-                    .into_element(),
-            })
+                    )
+                    .child(verification_result(state, p)),
+                )
+                .child(
+                    button_row()
+                        .child(when(holds_genesis, move || {
+                            action_button_sm(
+                                "导出恢复卡",
+                                ButtonVariant::Secondary,
+                                p,
+                                move || dialog.set(Some(Dialog::RecoveryCard)),
+                            )
+                        }))
+                        .child(
+                            action_button_sm(
+                                "验证恢复卡",
+                                ButtonVariant::Secondary,
+                                p,
+                                move || dialog.set(Some(Dialog::Verify)),
+                            )
+                            .disabled(move || secret_job_running(state)),
+                        ),
+                ),
+        )
+        .child(when(
+            move || dialog.get() == Some(Dialog::RecoveryCard),
+            move || {
+                let dispatch = export_send.clone();
+                expanded_flow("导出离线恢复卡", close, false, p).child(recovery_save_view(
+                    state,
+                    move |action| dispatch(action),
+                    false,
+                    p,
+                ))
+            },
+        ))
+        .child(when(
+            move || dialog.get() == Some(Dialog::Verify),
+            move || {
+                expanded_flow("验证离线恢复卡", close, false, p).child(verification_form(
+                    state,
+                    verify_send.clone(),
+                    close,
+                    p,
+                ))
+            },
+        ));
+
+    view().flex_col().gap(px(16.0))
+        .child(view().flex_col().gap(px(8.0))
+            .child(section_block_header("备份与恢复", p))
+            .child(backups))
+        .child(when(move || local.with(Option::is_some), move || {
+            let allowed = computed(move || local.with(|d| {
+                d.as_ref().is_some_and(|d| !d.administrator || holds_genesis.get())
+            }));
+            let send = send.clone();
+            view().flex_col().gap(px(8.0))
+                .child(section_block_header("危险操作", p))
+                .child(row_list(p).border_color(p.red_border)
+                    .child(row_item(p, false)
+                        .child(recovery_detail("退出私有网", "退出将结束本机的成员资格和连接，已保存的文件不受影响。", p)
+                            .child(when(move || !allowed.get(), move || {
+                                inline_note("管理员退出需要创世确认。本机没有可用于签名的创世凭证。", Tone::Amber, p)
+                            })))
+                        .child(action_button_sm("退出私有网", ButtonVariant::Danger, p, move || dialog.set(Some(Dialog::Leave)))
+                            .disabled(move || !allowed.get())))
+                    .child(when(move || dialog.get() == Some(Dialog::Leave), move || {
+                        expanded_flow("确认退出私有网", close, false, p)
+                            .child(leave_confirmation(state, send.clone(), close, p))
+                    })))
         }))
         .into_element()
+}
+
+fn recovery_detail(title: &'static str, detail: &'static str, p: UiPalette) -> View {
+    view()
+        .flex_col()
+        .flex_1()
+        .min_w(px(160.0))
+        .gap(px(3.0))
+        .child(
+            text(title)
+                .text_size(px(13.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_1),
+        )
+        .child(text(detail).text_size(px(12.0)).text_color(p.text_2))
+}
+
+fn expanded_flow(
+    title: &'static str,
+    close: impl Fn() + 'static,
+    divider: bool,
+    p: UiPalette,
+) -> View {
+    #[cfg(target_os = "android")]
+    let close = {
+        let close = Rc::new(close);
+        let back = close.clone();
+        nsh_core::element::on_back_press(move || {
+            back();
+            true
+        });
+        move || close()
+    };
+    row_sub_item(p, divider)
+        .flex_col()
+        .items_stretch()
+        .gap(px(10.0))
+        .child(
+            button_row()
+                .justify_between()
+                .child(
+                    text(title)
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(action_button_xs("关闭", ButtonVariant::Ghost, p, close)),
+        )
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(super) fn android_export_failure(detail: &str) -> String {
+    let message = crate::sanitize_diagnostic_text(detail);
+    if detail.contains("不可用作恢复卡备份") {
+        format!("请勿使用未完成的文档恢复私有网。{message}")
+    } else {
+        message
+    }
 }
 
 /// Export to a user-selected file using the host's real write receipt. On
@@ -196,52 +254,47 @@ pub fn recovery_save_view(
     let confirm = secret_signal();
     let choosing_or_saving = signal(false);
     let result = signal(None::<Result<(), String>>);
-    // The form, not the reactive export button, owns the picker and its
-    // write receipt. The host removes the file if the form abandons its receipt.
     let owner = Owner::current();
     let send_export = send.clone();
     let choose = move || {
         choosing_or_saving.set(true);
         result.set(None);
+        let passphrase = take_secret(passphrase);
+        confirm.set(LocalApiSecret::default());
         let send = send_export.clone();
+        let (done, prepared) = tokio::sync::oneshot::channel();
+        send(Action::PrepareRecoveryFile {
+            passphrase,
+            receipt: done,
+        });
         owner.run(|| {
             spawn(async move {
-                #[cfg(not(target_os = "android"))]
-                let path = {
-                    let dialog = SaveDialog::new()
-                        .title("保存恢复卡")
-                        .file_name("MioCube-恢复卡.txt");
-                    match pick_save_path(dialog).await {
-                        Ok(Some(path)) => path,
-                        Ok(None) => {
-                            let _ = choosing_or_saving.try_set(false);
-                            return;
-                        }
-                        Err(_) => {
-                            let _ = result.try_set(Some(Err("无法打开保存窗口。".into())));
-                            let _ = choosing_or_saving.try_set(false);
-                            return;
-                        }
+                let receipt = async {
+                    // Bind the card to the node before opening either picker.
+                    let file = prepared.await.map_err(|_| "未收到恢复卡生成结果。")??;
+                    #[cfg(target_os = "android")]
+                    {
+                        crate::android::save_recovery_card(file).await
                     }
-                };
-                let Some(passphrase) = take_secret_if_open(passphrase) else {
-                    return;
-                };
-                confirm.set(String::new().into());
-                #[cfg(target_os = "android")]
-                let receipt = crate::android::save_recovery_card(send, passphrase).await;
-                #[cfg(not(target_os = "android"))]
-                let receipt = {
-                    let (done, saved) = tokio::sync::oneshot::channel();
-                    send(Action::ExportRecovery {
-                        path,
-                        passphrase,
-                        receipt: Some(done),
-                    });
-                    saved
-                        .await
-                        .unwrap_or_else(|_| Err("未收到恢复卡写入结果。".into()))
-                };
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let dialog = SaveDialog::new()
+                            .title("保存恢复卡")
+                            .file_name("MioCube-恢复卡.txt");
+                        let destination = pick_save_path(dialog)
+                            .await
+                            .map_err(|_| "无法打开保存窗口。")?
+                            .ok_or("恢复卡尚未保存。")?;
+                        let (done, saved) = tokio::sync::oneshot::channel();
+                        send(Action::SaveRecoveryFile {
+                            file,
+                            destination,
+                            receipt: done,
+                        });
+                        saved.await.map_err(|_| "未收到恢复卡写入结果。")?
+                    }
+                }
+                .await;
                 let _ = result.try_set(Some(receipt));
                 let _ = choosing_or_saving.try_set(false);
             })
@@ -280,18 +333,26 @@ pub fn recovery_save_view(
         .child(dynamic(move || {
             result.get().map(|result| match result {
                 Ok(()) => inline_note("恢复卡文件已写入所选位置。", Tone::Green, p),
-                Err(error) => inline_note(crate::sanitize_diagnostic_text(&error), Tone::Red, p),
+                Err(error) => {
+                    #[cfg(target_os = "android")]
+                    let message = android_export_failure(&error);
+                    #[cfg(not(target_os = "android"))]
+                    let message = crate::sanitize_diagnostic_text(&error);
+                    inline_note(message, Tone::Red, p)
+                }
             })
         }))
         .child(require_ack.then(|| {
             dynamic(move || {
                 let send = send.clone();
-                let saved = !cfg!(target_os = "android")
-                    || result.with(|value| matches!(value, Some(Ok(()))));
+                #[cfg(target_os = "android")]
+                let exported = state.with(|snapshot| snapshot.recovery_exported);
+                #[cfg(not(target_os = "android"))]
+                let exported = true; // The host checks any previously recorded export.
                 action_button(
                     "我已妥善保存",
                     ButtonVariant::Secondary,
-                    saved && !choosing_or_saving.get(),
+                    exported && !choosing_or_saving.get(),
                     move || {
                         passphrase.set(String::new().into());
                         confirm.set(String::new().into());
@@ -693,12 +754,6 @@ fn take_secret(secret: Signal<LocalApiSecret>) -> LocalApiSecret {
     let mut value = LocalApiSecret::default();
     secret.update(|source| std::mem::swap(&mut value, source));
     value
-}
-
-fn take_secret_if_open(secret: Signal<LocalApiSecret>) -> Option<LocalApiSecret> {
-    let value = secret.try_get()?;
-    secret.set(LocalApiSecret::default());
-    Some(value)
 }
 
 fn secret_field(label: &'static str, value: Signal<LocalApiSecret>, p: UiPalette) -> View {

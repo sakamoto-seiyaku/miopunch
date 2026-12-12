@@ -1,3 +1,5 @@
+#[cfg(not(target_os = "android"))]
+use std::path::Path;
 #[cfg(any(test, feature = "host-runtime"))]
 use std::{
     collections::VecDeque,
@@ -5,33 +7,37 @@ use std::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
+#[cfg(all(not(feature = "host-runtime"), any(not(target_os = "android"), test)))]
+use miocube_types::host_ipc::FileShareItemDto as FileShareItem;
 #[cfg(not(feature = "host-runtime"))]
 use miocube_types::{
     files::FileError,
     host_ipc::{
-        FileReceiveFolderDto as FileReceiveFolder, FileShareItemDto as FileShareItem,
-        FileShareItemOutcomeDto as FileShareItemOutcome, FileShareStatusDto as FileShareStatus,
-        FileStateDto as FileState, FileTaskStatusDto as FileTaskStatus,
+        FileReceiveFolderDto as FileReceiveFolder, FileShareItemOutcomeDto as FileShareItemOutcome,
+        FileShareStatusDto as FileShareStatus, FileStateDto as FileState,
+        FileTaskStatusDto as FileTaskStatus,
     },
 };
+#[cfg(all(any(not(target_os = "android"), test), feature = "host-runtime"))]
+use miopunch_native_probe::native_client::{ClientError, FileShareItem};
 #[cfg(feature = "host-runtime")]
 use miopunch_native_probe::{
     file_transfer::{FileError, FileState, FileTaskStatus},
-    native_client::{
-        ClientError, FileReceiveFolder, FileShareItem, FileShareItemOutcome, FileShareStatus,
-    },
+    native_client::{FileReceiveFolder, FileShareItemOutcome, FileShareStatus},
 };
-#[cfg(not(feature = "host-runtime"))]
+#[cfg(all(not(target_os = "android"), not(feature = "host-runtime")))]
 type ClientError = Box<dyn std::error::Error + Send + Sync>;
 use nsh_core::{
     Color,
-    element::{self, dynamic, each, when},
-    file_dialog::OpenDialog,
+    element::{dynamic, each, when},
     prelude::*,
 };
+#[cfg(not(target_os = "android"))]
+use nsh_core::{element, file_dialog::OpenDialog};
+#[cfg(any(not(target_os = "android"), test))]
 use tokio::sync::oneshot;
 
 #[cfg(any(test, feature = "host-runtime"))]
@@ -39,49 +45,34 @@ use crate::diagnostics;
 use crate::{
     Ui,
     diagnostics::{DiagnosticError, ServiceDiagnostic, ServiceSlot, sanitize_diagnostic_text},
-    file_picker,
-    launch::file_action_error,
-    peer_label, shell_path,
+    peer_label,
 };
 
 use crate::{
     devices_v3::InboundFileOffer,
-    ui_icons::{UiIcon, icon_view},
-    ui_kit::{self, ProgressTone, UiPalette},
+    ui_kit::{self, ButtonVariant, ProgressTone, UiPalette},
 };
+
+#[cfg(any(not(target_os = "android"), test))]
+use crate::launch::file_action_error;
+#[cfg(not(target_os = "android"))]
+use crate::ui_icons::{UiIcon, icon_view};
+#[cfg(not(target_os = "android"))]
+use crate::{file_picker, shell_path};
 
 const LIGHT: UiPalette = UiPalette::light();
 
-fn card() -> View {
-    ui_kit::card(LIGHT)
-        .gap(px(13.0))
-        .p(px(16.0))
-        .rounded(px(10.0))
+fn action_row() -> View {
+    view().flex_row().flex_wrap().items_center().gap(px(6.0))
 }
 
-pub(super) fn file_control(
-    label: impl IntoReactive<SharedString>,
-    action: impl Fn() + 'static,
-) -> AnyElement {
-    nsh_base::button()
-        .on_press(action)
-        .h(px(34.0))
-        .px(px(14.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(LIGHT.border_strong)
-        .bg(LIGHT.bg_card)
-        .text_color(LIGHT.text_1)
-        .text_size(px(13.0))
-        .hover(|style| style.bg(LIGHT.bg_subtle))
-        .active(|style| style.opacity(0.85))
-        .focus_visible(|style| style.outline(px(2.0)).outline_color(LIGHT.accent))
-        .child(text(label))
-        .into_element()
+#[cfg(not(target_os = "android"))]
+pub(super) fn file_control(label: &'static str, action: impl Fn() + 'static) -> AnyElement {
+    ui_kit::action_button_sm(label, ButtonVariant::Secondary, LIGHT, action).into_element()
 }
 
-fn control(label: impl IntoReactive<SharedString>, action: impl Fn() + 'static) -> AnyElement {
-    file_control(label, action)
+fn task_button(label: &'static str, action: impl Fn() + 'static) -> AnyElement {
+    ui_kit::action_button_xs(label, ButtonVariant::Secondary, LIGHT, action).into_element()
 }
 
 fn progress_tone(state: FileState) -> ProgressTone {
@@ -229,6 +220,7 @@ impl Snapshot {
         (active, total)
     }
 
+    #[cfg(not(target_os = "android"))]
     fn referenced_peers(&self) -> Vec<String> {
         let mut peers = Vec::new();
         let mut push_unique = |peer: &str| {
@@ -320,6 +312,16 @@ impl Snapshot {
         self.active_errors = active;
     }
 
+    pub(crate) fn overview(&self, debug: bool) -> String {
+        if debug {
+            self.diagnostic().slot.status
+        } else if self.receiving {
+            "已开启文件接收".into()
+        } else {
+            "已关闭文件接收".into()
+        }
+    }
+
     pub(crate) fn diagnostic(&self) -> ServiceDiagnostic {
         let (active, total) = self.counts();
         let toggle = if self.receiving { "开" } else { "关" };
@@ -402,6 +404,7 @@ pub(crate) fn format_rate(bytes_per_sec: u64) -> String {
     }
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 fn parent_open_target(path: &Path) -> PathBuf {
     let normalized = shell_path(path);
     normalized
@@ -413,16 +416,24 @@ fn parent_open_target(path: &Path) -> PathBuf {
 
 #[cfg_attr(not(feature = "host-runtime"), allow(dead_code))]
 pub enum Action {
+    #[cfg(any(not(target_os = "android"), test))]
     Select(Vec<PathBuf>),
+    #[cfg(any(not(target_os = "android"), test))]
     Clear(u64),
+    #[cfg(any(not(target_os = "android"), test))]
     Submit {
         selection: u64,
         peer: String,
     },
+    #[cfg(not(target_os = "android"))]
     CancelShare(u64),
+    #[cfg(any(not(target_os = "android"), test))]
     Receive(bool),
+    #[cfg(any(not(target_os = "android"), test))]
     Access(String, bool),
+    #[cfg(any(not(target_os = "android"), test))]
     SetReceiveFolder(FileReceiveFolder),
+    #[cfg(any(not(target_os = "android"), test))]
     SavedPath {
         task: String,
         reply: oneshot::Sender<Result<PathBuf, ClientError>>,
@@ -441,7 +452,7 @@ pub enum Action {
     },
 }
 
-#[cfg(all(feature = "host-runtime", any(windows, test)))]
+#[cfg(all(feature = "host-runtime", any(windows, target_os = "android", test)))]
 pub(crate) struct Inventory {
     pub(crate) targets: Vec<String>,
     pub(crate) receiving: bool,
@@ -451,7 +462,7 @@ pub(crate) struct Inventory {
     pub(crate) tasks: Vec<FileTaskStatus>,
 }
 
-#[cfg(all(feature = "host-runtime", any(windows, test)))]
+#[cfg(all(feature = "host-runtime", any(windows, target_os = "android", test)))]
 impl RateTracker {
     pub(crate) fn snapshot(
         &mut self,
@@ -476,9 +487,14 @@ impl RateTracker {
             targets: inventory.targets,
             receiving: inventory.receiving,
             allowed_peers: inventory.allowed_peers,
-            receive_folder: inventory
-                .receive_folder
-                .map(|result| result.map_err(|error| file_action_error(&error))),
+            receive_folder: inventory.receive_folder.map(|result| {
+                result.map_err(|error| {
+                    #[cfg(not(target_os = "android"))]
+                    return file_action_error(&error);
+                    #[cfg(target_os = "android")]
+                    sanitize_diagnostic_text(&error)
+                })
+            }),
             shares: inventory.shares,
             tasks: inventory.tasks,
             task_rates,
@@ -504,6 +520,7 @@ pub(crate) fn accept_drop(ui: Ui, event: &element::FileDropEvent) {
     }
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 #[derive(Clone, PartialEq)]
 struct ReceiveAccess {
     peer: String,
@@ -511,6 +528,7 @@ struct ReceiveAccess {
     allowed: bool,
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 impl ReceiveAccess {
     fn label(&self) -> String {
         let verb = if self.allowed { "禁止" } else { "允许" };
@@ -523,14 +541,116 @@ impl ReceiveAccess {
 }
 
 pub(crate) fn panel(ui: Ui) -> AnyElement {
-    files_view(ui, None)
+    #[cfg(not(target_os = "android"))]
+    return files_view(ui, None);
+    #[cfg(target_os = "android")]
+    android_files_view(ui, None)
 }
 
 /// Files workbench scoped to one full node ID, for the device-detail Files tab.
 pub fn peer_files_view(ui: Ui, peer_node_id: impl Into<String>) -> AnyElement {
-    files_view(ui, Some(peer_node_id.into()))
+    #[cfg(not(target_os = "android"))]
+    return files_view(ui, Some(peer_node_id.into()));
+    #[cfg(target_os = "android")]
+    android_files_view(ui, Some(peer_node_id.into()))
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(super) fn download_export_text(state: &crate::node::DownloadExportState) -> String {
+    use crate::node::{DownloadExportStage as Stage, DownloadExportState as State};
+    match state {
+        State::PrivateReceived => "已私有接收 · 等待导出到系统下载".into(),
+        State::Reserved { .. } => "已预留导出位置".into(),
+        State::Copied { bytes, .. } => format!("已复制 {bytes} 字节 · 等待发布"),
+        State::Published {
+            uri,
+            display_name,
+            relative_path,
+        } => format!("已发布到下载目录 · {display_name}\n{relative_path}\n{uri}"),
+        State::Failed {
+            stage,
+            error,
+            cleanup_attempted,
+            ..
+        } => {
+            let stage = match stage {
+                Stage::ReadSource => "读取源文件",
+                Stage::Reserve => "预留下载位置",
+                Stage::Copy => "复制",
+                Stage::Publish => "发布",
+                Stage::Journal => "记录导出状态",
+            };
+            let cleanup = if *cleanup_attempted {
+                "已尝试清理"
+            } else {
+                "未尝试清理"
+            };
+            format!(
+                "导出失败 · {stage} · {} · {cleanup}",
+                sanitize_diagnostic_text(error)
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_files_view(ui: Ui, peer: Option<String>) -> AnyElement {
+    let pick = peer.clone();
+    let tasks = computed(move || {
+        ui.state.with(|state| {
+            let files = &state.files;
+            let mut tasks: Vec<_> = all_tasks(&files.tasks, &files.shares)
+                .filter(|task| peer.as_ref().is_none_or(|peer| &task.peer == peer))
+                .cloned()
+                .collect();
+            tasks.reverse();
+            tasks
+        })
+    });
+    view()
+        .flex_col()
+        .gap(px(12.0))
+        .child(pick.and_then(|peer| {
+            let send = ui.device_actions().send_files?;
+            let device = peer.clone();
+            Some(when(
+                move || {
+                    ui.state.with(|state| {
+                        state
+                            .devices
+                            .iter()
+                            .any(|entry| !entry.own && entry.id == peer)
+                    })
+                },
+                move || {
+                    let (send, device) = (send.clone(), device.clone());
+                    action_row().child(ui_kit::action_button_sm(
+                        "发文件",
+                        ButtonVariant::Primary,
+                        LIGHT,
+                        move || send(device.clone()),
+                    ))
+                },
+            ))
+        }))
+        .child(ui_kit::section_block_header("传输记录", LIGHT))
+        .child(when(
+            move || tasks.with(Vec::is_empty),
+            || text("暂无传输记录。"),
+        ))
+        .child(ui_kit::row_list(LIGHT).child(each(
+            tasks,
+            |task| task.id.clone(),
+            move |task, _| {
+                task_row(ui, task, move |action| {
+                    ui.send(crate::node::Action::Files(action))
+                })
+            },
+        )))
+        .into_element()
+}
+
+#[cfg(not(target_os = "android"))]
 fn files_view(ui: Ui, peer: Option<String>) -> AnyElement {
     let send = move |action| ui.send(crate::node::Action::Files(action));
     let folder = computed(move || ui.state.with(|state| state.files.receive_folder.clone()));
@@ -597,59 +717,155 @@ fn files_view(ui: Ui, peer: Option<String>) -> AnyElement {
     );
     #[cfg(not(windows))]
     let preparing = None::<AnyElement>;
+    let title = computed(move || {
+        ui.state.with(|state| match &peer {
+            Some(peer) => format!("文件 · {}", peer_label(&state.devices, peer)),
+            None => "文件传输".to_owned(),
+        })
+    });
+    let standalone = ui
+        .route
+        .with_untracked(|route| matches!(route, crate::Route::Files(_)));
     let body = view()
         .flex_col()
-        .gap(px(16.0))
-        .child(
-            text(move || {
-                ui.state.with(|state| match &peer {
-                    Some(peer) => format!("文件 · {}", peer_label(&state.devices, peer)),
-                    None => "发送与接收文件".to_owned(),
+        .gap(px(14.0))
+        .child(dynamic(move || {
+            ui_kit::page_header(title.get(), None, None, LIGHT).when(standalone, |header| {
+                header.sticky().top(px(0.0)).mt(px(-18.0)).mx(move || {
+                    px(if ui.devices_home.width.get() < 780.0 {
+                        -14.0
+                    } else {
+                        -28.0
+                    })
                 })
             })
-            .text_size(px(18.0))
-            .font_weight(FontWeight::SEMIBOLD),
-        )
-        .child(files_diagnostics(ui))
+        }))
+        .child(when(ui.developer_debug, move || files_diagnostics(ui)))
         .child(
-            card()
-                .bg(rgb(0xf8faff))
-                .border_color(LIGHT.accent_border)
+            ui_kit::row_list(LIGHT).child(
+                ui_kit::row_item(LIGHT, false)
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(icon_view(UiIcon::Upload, 20.0, LIGHT.accent))
+                            .child(
+                                view()
+                                    .gap(px(2.0))
+                                    .child(
+                                        text("将文件或文件夹拖到这里")
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(
+                                        text("选择文件或文件夹，保留文件夹层级。")
+                                            .text_color(LIGHT.text_2)
+                                            .text_size(px(12.0)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        action_row()
+                            .child(file_picker::button(
+                                "选择文件…",
+                                OpenDialog::files().multiple(true),
+                                ui.owner,
+                                move |paths| send(Action::Select(paths)),
+                                move |error| {
+                                    ui.message.set(format!(
+                                        "无法打开文件选择窗口：{}",
+                                        sanitize_diagnostic_text(&error)
+                                    ))
+                                },
+                            ))
+                            .child(file_picker::button(
+                                "选择文件夹…",
+                                OpenDialog::folders().multiple(true),
+                                ui.owner,
+                                move |paths| send(Action::Select(paths)),
+                                move |error| {
+                                    ui.message.set(format!(
+                                        "无法打开文件夹选择窗口：{}",
+                                        sanitize_diagnostic_text(&error)
+                                    ))
+                                },
+                            )),
+                    ),
+            ),
+        )
+        .child(preparing)
+        .child(each(
+            selections,
+            |selection| selection.id,
+            move |selection, _| selection_controls(ui, selection, send, selection_peer.clone()),
+        ))
+        .child(
+            ui_kit::row_list(LIGHT)
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(icon_view(UiIcon::Upload, 20.0, LIGHT.accent))
-                        .child(text("将文件或文件夹拖到这里").font_weight(FontWeight::SEMIBOLD)),
+                    ui_kit::row_item(LIGHT, true)
+                        .child(text("文件接收设置").font_weight(FontWeight::SEMIBOLD))
+                        .child(
+                            when(receiving, move || {
+                                file_control("关闭文件接收", move || {
+                                    send(Action::Receive(false))
+                                })
+                            })
+                            .otherwise(move || {
+                                file_control("开启文件接收", move || {
+                                    send(Action::Receive(true))
+                                })
+                            }),
+                        ),
                 )
                 .child(
-                    text("选择文件或文件夹，保留文件夹层级。")
-                        .text_color(LIGHT.text_2)
-                        .text_size(px(12.5)),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .child(file_picker::button(
-                            "选择文件…",
-                            OpenDialog::files().multiple(true),
-                            ui.owner,
-                            move |paths| send(Action::Select(paths)),
-                            move |error| {
-                                ui.message.set(format!(
-                                    "无法打开文件选择窗口：{}",
-                                    sanitize_diagnostic_text(&error)
-                                ))
+                    ui_kit::row_item(LIGHT, true)
+                        .justify_start()
+                        .child(
+                            text("允许以下设备发送文件")
+                                .text_color(LIGHT.text_2)
+                                .text_size(px(12.0)),
+                        )
+                        .child(action_row().child(each(
+                            receive_access,
+                            |access| access.peer.clone(),
+                            move |access, _| {
+                                let label = computed(move || access.with(ReceiveAccess::label));
+                                dynamic(move || {
+                                    ui_kit::action_button_xs(
+                                        label.get(),
+                                        ButtonVariant::Secondary,
+                                        LIGHT,
+                                        move || send(access.with(ReceiveAccess::toggle)),
+                                    )
+                                })
                             },
-                        ))
+                        ))),
+                )
+                .child(
+                    ui_kit::row_item(LIGHT, false)
+                        .child(
+                            view()
+                                .gap(px(4.0))
+                                .child(text("接收目录").font_weight(FontWeight::SEMIBOLD))
+                                .child(dynamic(move || {
+                                    folder.with(|folder| {
+                                        folder.clone().map_or_else(
+                                            || vec![text("接收目录尚未就绪。").into_element()],
+                                            |folder| receive_destination(folder, send),
+                                        )
+                                    })
+                                })),
+                        )
                         .child(file_picker::button(
-                            "选择文件夹…",
-                            OpenDialog::folders().multiple(true),
+                            "选择接收文件夹…",
+                            OpenDialog::folders().title("选择接收文件夹"),
                             ui.owner,
-                            move |paths| send(Action::Select(paths)),
+                            move |paths| match <[PathBuf; 1]>::try_from(paths) {
+                                Ok([path]) => {
+                                    send(Action::SetReceiveFolder(chosen_directory(path)))
+                                }
+                                Err(_) => ui.message.set("请选择一个接收文件夹。".into()),
+                            },
                             move |error| {
                                 ui.message.set(format!(
                                     "无法打开文件夹选择窗口：{}",
@@ -659,74 +875,7 @@ fn files_view(ui: Ui, peer: Option<String>) -> AnyElement {
                         )),
                 ),
         )
-        .child(preparing)
-        .child(each(
-            selections,
-            |selection| selection.id,
-            move |selection, _| {
-                card().child(selection_controls(
-                    ui,
-                    selection,
-                    send,
-                    selection_peer.clone(),
-                ))
-            },
-        ))
-        .child(
-            card()
-                .child(text("文件接收").font_weight(FontWeight::SEMIBOLD))
-                .child(
-                    when(receiving, move || {
-                        control("关闭文件接收", move || send(Action::Receive(false)))
-                    })
-                    .otherwise(move || {
-                        control("开启文件接收", move || send(Action::Receive(true)))
-                    }),
-                )
-                .child(
-                    text("允许以下设备发送文件")
-                        .text_color(LIGHT.text_2)
-                        .text_size(px(12.5)),
-                )
-                .child(each(
-                    receive_access,
-                    |access| access.peer.clone(),
-                    move |access, _| {
-                        control(
-                            move || access.with(ReceiveAccess::label),
-                            move || send(access.with(ReceiveAccess::toggle)),
-                        )
-                    },
-                )),
-        )
-        .child(
-            card()
-                .child(text("接收目录").font_weight(FontWeight::SEMIBOLD))
-                .child(dynamic(move || {
-                    folder.with(|folder| {
-                        folder.clone().map_or_else(
-                            || vec![text("接收目录尚未就绪。").into_element()],
-                            |folder| receive_destination(folder, send),
-                        )
-                    })
-                }))
-                .child(file_picker::button(
-                    "选择接收文件夹…",
-                    OpenDialog::folders().title("选择接收文件夹"),
-                    ui.owner,
-                    move |paths| match <[PathBuf; 1]>::try_from(paths) {
-                        Ok([path]) => send(Action::SetReceiveFolder(chosen_directory(path))),
-                        Err(_) => ui.message.set("请选择一个接收文件夹。".into()),
-                    },
-                    move |error| {
-                        ui.message.set(format!(
-                            "无法打开文件夹选择窗口：{}",
-                            sanitize_diagnostic_text(&error)
-                        ))
-                    },
-                )),
-        )
-        .child(text("传输记录").font_weight(FontWeight::SEMIBOLD))
+        .child(ui_kit::section_block_header("传输记录", LIGHT))
         .child(when(
             move || groups.with(Vec::is_empty) && tasks.with(Vec::is_empty),
             || text("暂无传输记录。").text_color(LIGHT.text_3),
@@ -736,23 +885,34 @@ fn files_view(ui: Ui, peer: Option<String>) -> AnyElement {
             |group| group.id,
             move |group, _| share_group(ui, group, send),
         ))
-        .child(each(
-            tasks,
-            |task| task.id.clone(),
-            move |task, _| task_row(ui, task, send),
+        .child(when(
+            move || tasks.with(|tasks| !tasks.is_empty()),
+            move || {
+                ui_kit::row_list(LIGHT).child(each(
+                    tasks,
+                    |task| task.id.clone(),
+                    move |task, _| task_row(ui, task, send),
+                ))
+            },
         ));
     #[cfg(windows)]
     let body = body.on_file_drop(move |event: &element::FileDropEvent| accept_drop(ui, event));
     body.into_element()
 }
 
+#[cfg(not(target_os = "android"))]
 fn files_diagnostics(ui: Ui) -> AnyElement {
     let has_error = computed(move || ui.state.with(|state| state.files.latest_error.is_some()));
-    card()
-        .gap(px(4.0))
+    view()
+        .gap(px(3.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .border_1()
+        .border_color(LIGHT.border)
+        .rounded(px(8.0))
         .bg(LIGHT.bg_subtle)
         .text_color(LIGHT.text_2)
-        .text_size(px(12.0))
+        .text_size(px(11.5))
         .child(text(move || {
             ui.state.with(|state| {
                 let (active, total) = state.files.counts();
@@ -799,14 +959,17 @@ fn files_diagnostics(ui: Ui) -> AnyElement {
 }
 
 #[cfg(feature = "host-runtime")]
+#[cfg(not(target_os = "android"))]
 fn chosen_directory(path: PathBuf) -> FileReceiveFolder {
     FileReceiveFolder::ChosenDirectory(path)
 }
 #[cfg(not(feature = "host-runtime"))]
+#[cfg(not(target_os = "android"))]
 fn chosen_directory(path: PathBuf) -> FileReceiveFolder {
     FileReceiveFolder::ChosenDirectory { path }
 }
 
+#[cfg(not(target_os = "android"))]
 fn receive_destination(
     folder: Result<(FileReceiveFolder, PathBuf), String>,
     send: impl Fn(Action) + Copy + 'static,
@@ -823,19 +986,20 @@ fn receive_destination(
     };
     let mut elements = vec![text(location).into_element()];
     if chosen {
-        elements.push(control("使用系统下载目录", move || {
+        elements.push(task_button("使用系统下载目录", move || {
             send(Action::SetReceiveFolder(FileReceiveFolder::SystemDownloads))
         }));
     }
     elements
 }
 
+#[cfg(not(target_os = "android"))]
 fn selection_controls(
     ui: Ui,
     selection: ReadSignal<SelectionRef>,
     send: impl Fn(Action) + Copy + 'static,
     peer: Option<String>,
-) -> Vec<AnyElement> {
+) -> View {
     let id = selection.get_untracked().id;
     let targets = computed(move || {
         ui.state.with(|state| {
@@ -848,41 +1012,54 @@ fn selection_controls(
                 .collect::<Vec<_>>()
         })
     });
-    vec![
-        dynamic(move || {
-            selection.with(|selection| {
-                selection
-                    .names
-                    .iter()
-                    .cloned()
-                    .map(text)
-                    .collect::<Vec<_>>()
-            })
-        }),
-        control("取消选择", move || send(Action::Clear(id))),
-        when(
-            move || targets.with(Vec::is_empty),
-            || text("没有可接收文件的设备。"),
-        )
-        .into_element(),
-        each(targets, String::clone, move |target, _| {
-            // The row is owned by the exact selection and destination.
-            let peer = target.get_untracked();
-            let label = peer.clone();
-            control(
-                move || {
-                    ui.state
-                        .with(|state| format!("发送给 {}", peer_label(&state.devices, &label)))
-                },
-                move || {
-                    send(Action::Submit {
-                        selection: id,
-                        peer: peer.clone(),
+    ui_kit::row_list(LIGHT)
+        .child(
+            ui_kit::row_item(LIGHT, true)
+                .justify_start()
+                .child(dynamic(move || {
+                    selection.with(|selection| {
+                        selection
+                            .names
+                            .iter()
+                            .cloned()
+                            .map(text)
+                            .collect::<Vec<_>>()
                     })
-                },
-            )
-        }),
-    ]
+                })),
+        )
+        .child(
+            ui_kit::row_item(LIGHT, false)
+                .justify_start()
+                .gap(px(6.0))
+                .child(task_button("取消选择", move || send(Action::Clear(id))))
+                .child(when(
+                    move || targets.with(Vec::is_empty),
+                    || text("没有可接收文件的设备。"),
+                ))
+                .child(each(targets, String::clone, move |target, _| {
+                    // The row is owned by the exact selection and destination.
+                    let peer = target.get_untracked();
+                    let label = peer.clone();
+                    let label = computed(move || {
+                        ui.state
+                            .with(|state| format!("发送给 {}", peer_label(&state.devices, &label)))
+                    });
+                    dynamic(move || {
+                        let peer = peer.clone();
+                        ui_kit::action_button_sm(
+                            label.get(),
+                            ButtonVariant::Primary,
+                            LIGHT,
+                            move || {
+                                send(Action::Submit {
+                                    selection: id,
+                                    peer: peer.clone(),
+                                })
+                            },
+                        )
+                    })
+                })),
+        )
 }
 
 fn task_row(
@@ -893,15 +1070,17 @@ fn task_row(
     let id = task.get_untracked().id;
     let status_note = computed(move || task.with(task_error));
     let resumed = computed(move || task.with(|task| resumed_text(task.resumed_bytes)));
+    #[cfg(not(target_os = "android"))]
     let saved_path =
         computed(move || task.with(|task| task.saved_receive_path().map(PathBuf::from)));
     let actions = computed(move || {
         task.with(|task| {
             let mut actions = Vec::new();
+            #[cfg(not(target_os = "android"))]
             if task.saved_receive_path().is_some() {
-                actions.push(TaskAction::Open(task.directory));
-                actions.push(TaskAction::OpenParent);
-            } else if task.state == FileState::AwaitingApproval && task.direction == "receive" {
+                return vec![TaskAction::Open(task.directory), TaskAction::OpenParent];
+            }
+            if task.state == FileState::AwaitingApproval && task.direction == "receive" {
                 actions.extend([TaskAction::Approve, TaskAction::Reject]);
             } else if task.state.active() && task.state != FileState::Cancelling {
                 actions.push(TaskAction::Cancel);
@@ -910,10 +1089,15 @@ fn task_row(
         })
     });
     let retained = computed(move || task.with(retained_actions));
-    card()
-        .gap(px(8.0))
+    ui_kit::row_item(LIGHT, true)
+        .flex_col()
+        .items_stretch()
+        .gap(px(6.0))
         .child(text(move || {
             task.with(|task| {
+                #[cfg(target_os = "android")]
+                let name = &task.name;
+                #[cfg(not(target_os = "android"))]
                 let name = task
                     .receipt
                     .as_ref()
@@ -946,17 +1130,47 @@ fn task_row(
         .child(dynamic(move || task.with(task_bar)))
         .child(dynamic(move || status_note.get().map(text)))
         .child(dynamic(move || resumed.get().map(text)))
-        .child(dynamic(move || {
-            saved_path.with(|path| {
-                path.as_ref()
-                    .map(|path| text(shell_path(path).display().to_string()))
-            })
-        }))
-        .child(task_controls(ui, id.clone(), actions, send))
-        .child(view().gap_1().child(task_controls(ui, id, retained, send)))
+        .child({
+            #[cfg(not(target_os = "android"))]
+            {
+                dynamic(move || {
+                    saved_path.with(|path| {
+                        path.as_ref()
+                            .map(|path| text(shell_path(path).display().to_string()))
+                    })
+                })
+            }
+            #[cfg(target_os = "android")]
+            {
+                dynamic(move || {
+                    task.with(|task| {
+                        (task.direction == "receive")
+                            .then(|| {
+                                ui.state.with(|state| {
+                                    state
+                                        .downloads_export
+                                        .get(&task.id)
+                                        .map(download_export_text)
+                                })
+                            })
+                            .flatten()
+                            .map(text)
+                    })
+                })
+            }
+        })
+        .child(when(
+            move || actions.with(|a| !a.is_empty()) || retained.with(|a| !a.is_empty()),
+            move || {
+                action_row()
+                    .child(task_controls(ui, id.clone(), actions, send))
+                    .child(task_controls(ui, id.clone(), retained, send))
+            },
+        ))
         .into_element()
 }
 
+#[cfg(not(target_os = "android"))]
 fn share_group(
     ui: Ui,
     group: ReadSignal<FileShareStatus>,
@@ -976,22 +1190,36 @@ fn share_group(
             })
         })
     });
-    card().gap(px(8.0))
-        .child(text(move || group.with(|group| {
+    let summary = text(move || {
+        group.with(|group| {
             let peer = ui.state.with(|state| peer_label(&state.devices, &group.peer));
             let saved = group.items.iter().filter(|item| {
                 matches!(&item.outcome, FileShareItemOutcome::Task { status } if status.receipt.is_some())
             }).count();
             let unit = if group.items.iter().any(|item| item.directory) { "项" } else { "个文件" };
             format!("发给设备 {peer} · 已保存 {saved} / {} {unit}", group.items.len())
-        })))
-        .child(view().gap_2().child(each(items, |item| item.entry_id, move |item, _| {
-            share_item(ui, peer_id.clone(), item, send)
-        })))
-        .child(when(can_cancel, move || control("取消这次发送", move || send(Action::CancelShare(id)))))
+        })
+    })
+    .font_weight(FontWeight::SEMIBOLD);
+    ui_kit::row_list(LIGHT)
+        .child(ui_kit::row_item(LIGHT, true).child(summary))
+        .child(each(
+            items,
+            |item| item.entry_id,
+            move |item, _| share_item(ui, peer_id.clone(), item, send),
+        ))
+        .child(when(can_cancel, move || {
+            ui_kit::row_item(LIGHT, false).child(ui_kit::action_button_xs(
+                "取消这次发送",
+                ButtonVariant::Danger,
+                LIGHT,
+                move || send(Action::CancelShare(id)),
+            ))
+        }))
         .into_element()
 }
 
+#[cfg(not(target_os = "android"))]
 fn share_item(
     ui: Ui,
     peer_id: String,
@@ -1012,12 +1240,10 @@ fn share_item(
             _ => Vec::new(),
         })
     });
-    view()
+    ui_kit::row_sub_item(LIGHT, true)
         .flex_col()
+        .items_stretch()
         .gap(px(6.0))
-        .p(px(10.0))
-        .rounded(px(8.0))
-        .bg(LIGHT.bg_subtle)
         .child(text(move || {
             item.with(|item| {
                 if let FileShareItemOutcome::Task { status } = &item.outcome
@@ -1070,7 +1296,10 @@ fn share_item(
         }))
         .child(dynamic(move || resumed.get().map(text)))
         .child(dynamic(move || error_note.get().map(text)))
-        .child(view().gap_1().child(task_controls(ui, id, actions, send)))
+        .child(when(
+            move || actions.with(|a| !a.is_empty()),
+            move || action_row().child(task_controls(ui, id.clone(), actions, send)),
+        ))
         .into_element()
 }
 
@@ -1091,6 +1320,7 @@ fn task_progress(
     format_task_progress(task, rate, route.as_deref())
 }
 
+#[cfg(not(target_os = "android"))]
 fn share_item_progress(
     outcome: &FileShareItemOutcome,
     peer_id: &str,
@@ -1218,7 +1448,9 @@ fn task_error(task: &FileTaskStatus) -> Option<String> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum TaskAction {
+    #[cfg(not(target_os = "android"))]
     Open(bool),
+    #[cfg(not(target_os = "android"))]
     OpenParent,
     Approve,
     Reject,
@@ -1226,6 +1458,7 @@ enum TaskAction {
     ClearPartial,
     CheckSaved,
     Continue,
+    #[cfg(not(target_os = "android"))]
     Reselect(bool),
     CheckOriginal,
     Abandon,
@@ -1248,10 +1481,9 @@ fn retained_actions(task: &FileTaskStatus) -> Vec<TaskAction> {
                 task.error,
                 Some(FileError::SourceFailed | FileError::IntegrityMismatch)
             ) {
-                actions.extend([
-                    TaskAction::Reselect(task.directory),
-                    TaskAction::CheckOriginal,
-                ]);
+                #[cfg(not(target_os = "android"))]
+                actions.push(TaskAction::Reselect(task.directory));
+                actions.push(TaskAction::CheckOriginal);
             } else {
                 actions.push(TaskAction::Continue);
             }
@@ -1266,7 +1498,7 @@ fn retained_actions(task: &FileTaskStatus) -> Vec<TaskAction> {
 }
 
 fn task_controls(
-    ui: Ui,
+    #[cfg_attr(target_os = "android", allow(unused_variables))] ui: Ui,
     id: String,
     actions: Memo<Vec<TaskAction>>,
     send: impl Fn(Action) + Copy + 'static,
@@ -1279,7 +1511,8 @@ fn task_controls(
             let id = id.clone();
             let action = action.get_untracked();
             match action {
-                TaskAction::Open(directory) => control(
+                #[cfg(not(target_os = "android"))]
+                TaskAction::Open(directory) => task_button(
                     if directory {
                         "打开文件夹"
                     } else {
@@ -1287,12 +1520,13 @@ fn task_controls(
                     },
                     move || open_saved_path(ui, id.clone(), false),
                 ),
-                TaskAction::OpenParent => control("打开所在目录", move || {
+                #[cfg(not(target_os = "android"))]
+                TaskAction::OpenParent => task_button("打开所在目录", move || {
                     open_saved_path(ui, id.clone(), true)
                 }),
                 TaskAction::Approve | TaskAction::Reject => {
                     let approve = action == TaskAction::Approve;
-                    control(
+                    task_button(
                         if approve {
                             "接收文件"
                         } else {
@@ -1307,20 +1541,21 @@ fn task_controls(
                     )
                 }
                 TaskAction::Cancel => {
-                    control("取消传输", move || send(Action::Cancel(id.clone())))
+                    task_button("取消传输", move || send(Action::Cancel(id.clone())))
                 }
-                TaskAction::ClearPartial => control("清理半文件", move || {
+                TaskAction::ClearPartial => task_button("清理半文件", move || {
                     send(Action::ClearPartial(id.clone()))
                 }),
-                TaskAction::CheckSaved => control("核查保存结果", move || {
+                TaskAction::CheckSaved => task_button("核查保存结果", move || {
                     send(Action::CheckResult(id.clone()))
                 }),
-                TaskAction::Continue => control("继续", move || {
+                TaskAction::Continue => task_button("继续", move || {
                     send(Action::Continue {
                         task: id.clone(),
                         source: None,
                     })
                 }),
+                #[cfg(not(target_os = "android"))]
                 TaskAction::Reselect(directory) => file_picker::button(
                     "重新选择源文件…",
                     if directory {
@@ -1344,18 +1579,21 @@ fn task_controls(
                         ))
                     },
                 ),
-                TaskAction::CheckOriginal => control("核对原任务", move || {
+                TaskAction::CheckOriginal => task_button("核对原任务", move || {
                     send(Action::CheckResult(id.clone()))
                 }),
-                TaskAction::Abandon => control("放弃", move || send(Action::Abandon(id.clone()))),
+                TaskAction::Abandon => {
+                    task_button("放弃", move || send(Action::Abandon(id.clone())))
+                }
                 TaskAction::Remove => {
-                    control("移除记录", move || send(Action::Abandon(id.clone())))
+                    task_button("移除记录", move || send(Action::Abandon(id.clone())))
                 }
             }
         },
     )
 }
 
+#[cfg(any(not(target_os = "android"), test))]
 fn format_open_saved_error(open_parent: bool, error: &str) -> String {
     let label = if open_parent {
         "所在目录"
@@ -1365,6 +1603,7 @@ fn format_open_saved_error(open_parent: bool, error: &str) -> String {
     format!("无法打开{label}：{}", file_action_error(error))
 }
 
+#[cfg(not(target_os = "android"))]
 fn open_saved_path(ui: Ui, task: String, open_parent: bool) {
     ui.owner.run(|| {
         spawn(async move {

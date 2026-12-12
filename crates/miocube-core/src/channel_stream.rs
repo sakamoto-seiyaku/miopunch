@@ -1,4 +1,4 @@
-//! Pair the raw QUIC data stream and reserved control stream of one attempt.
+//! Pair each carrier attempt and admit replacements to the original business channel.
 use std::io;
 
 use iroh::endpoint::{Connection, MemberConnection, MemberStream, RecvStream, SendStream};
@@ -6,11 +6,11 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     data_stream::DataStream,
-    forwarding::{ChannelOrigin, ChannelRequest},
+    forwarding::{ChannelOrigin, ChannelReady, ChannelRequest},
     member_service::MemberService,
 };
 
@@ -232,9 +232,76 @@ impl ChannelStream {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn unavailable_replacement<T>(error: tokio::sync::mpsc::error::TrySendError<T>) -> crate::forwarding::ChannelReady {
-    use crate::forwarding::ChannelReady;
+/// Retained by one authorized business object across paired carrier attempts.
+/// The caller looks up that object and checks its business identity before reserving.
+pub struct ReplacementSlot<T> {
+    origin: ChannelOrigin,
+    generation: u64,
+    sender: mpsc::Sender<T>,
+}
+
+/// TCP must report the original target socket's outcome for a duplicate Open.
+#[derive(Debug)]
+pub enum ReplacementDenied {
+    Duplicate,
+    Reply(ChannelReady),
+}
+
+impl ReplacementDenied {
+    pub fn into_ready(self) -> ChannelReady {
+        match self {
+            Self::Duplicate => ChannelReady::Connected { attached: false },
+            Self::Reply(ready) => ready,
+        }
+    }
+}
+
+impl<T> ReplacementSlot<T> {
+    pub fn open(
+        actual: ChannelOrigin,
+        request: &ChannelRequest,
+    ) -> Result<(Self, mpsc::Receiver<T>), ChannelReady> {
+        if request.resume || actual != request.origin {
+            return Err(ChannelReady::OpenOutcomeUnknown);
+        }
+        let (sender, receiver) = mpsc::channel(1);
+        Ok((
+            Self {
+                origin: actual,
+                generation: request.generation,
+                sender,
+            },
+            receiver,
+        ))
+    }
+
+    /// The business object may be stopped or temporarily block replacement.
+    /// Check its refusal after the origin, but before allocating a permit.
+    pub fn reserve(
+        &mut self,
+        request: &ChannelRequest,
+        refusal: Option<ChannelReady>,
+    ) -> Result<mpsc::OwnedPermit<T>, ReplacementDenied> {
+        if self.origin != request.origin {
+            return Err(ReplacementDenied::Reply(ChannelReady::Rejected));
+        }
+        if let Some(ready) = refusal {
+            return Err(ReplacementDenied::Reply(ready));
+        }
+        if !request.resume || request.generation <= self.generation {
+            return Err(ReplacementDenied::Duplicate);
+        }
+        let slot = self
+            .sender
+            .clone()
+            .try_reserve_owned()
+            .map_err(|error| ReplacementDenied::Reply(unavailable_replacement(error)))?;
+        self.generation = request.generation;
+        Ok(slot)
+    }
+}
+
+pub fn unavailable_replacement<T>(error: mpsc::error::TrySendError<T>) -> ChannelReady {
     use tokio::sync::mpsc::error::TrySendError;
 
     match error {
@@ -539,6 +606,90 @@ impl Drop for Pending<'_> {
         {
             waiting.remove(&self.key);
         }
+    }
+}
+
+#[cfg(test)]
+mod replacement_tests {
+    use super::*;
+
+    fn original() -> ChannelRequest {
+        ChannelRequest::new(ChannelOrigin {
+            connection: [7; 32],
+            stream: 3,
+        })
+    }
+
+    #[test]
+    fn only_a_first_open_on_its_original_stream_can_create_the_slot() {
+        let first = original();
+        let other_stream = ChannelOrigin {
+            stream: 4,
+            ..first.origin.clone()
+        };
+        assert!(matches!(
+            ReplacementSlot::<()>::open(other_stream, &first),
+            Err(ChannelReady::OpenOutcomeUnknown)
+        ));
+        assert!(matches!(
+            ReplacementSlot::<()>::open(first.origin.clone(), &first.next_attempt().unwrap()),
+            Err(ChannelReady::OpenOutcomeUnknown)
+        ));
+    }
+
+    #[test]
+    fn wrong_origin_and_business_refusal_leave_the_attempt_available() {
+        let first = original();
+        let (mut slot, mut incoming) = ReplacementSlot::open(first.origin.clone(), &first).unwrap();
+        let next = first.next_attempt().unwrap();
+        let mut wrong = next.clone();
+        wrong.origin.connection = [8; 32];
+        assert!(matches!(
+            slot.reserve(&wrong, Some(ChannelReady::Ended)),
+            Err(ReplacementDenied::Reply(ChannelReady::Rejected))
+        ));
+        assert!(matches!(
+            slot.reserve(&next, Some(ChannelReady::Connected { attached: false })),
+            Err(ReplacementDenied::Reply(ChannelReady::Connected {
+                attached: false
+            }))
+        ));
+        slot.reserve(&next, None).unwrap().send(1);
+        assert_eq!(incoming.try_recv().unwrap(), 1);
+    }
+
+    #[test]
+    fn only_reserving_the_single_slot_advances_the_generation() {
+        let first = original();
+        let (mut slot, mut incoming) = ReplacementSlot::open(first.origin.clone(), &first).unwrap();
+        let next = first.next_attempt().unwrap();
+        let later = next.next_attempt().unwrap();
+
+        let permit = slot.reserve(&next, None).unwrap();
+        assert!(matches!(
+            slot.reserve(&next, None),
+            Err(ReplacementDenied::Duplicate)
+        ));
+        assert!(matches!(
+            slot.reserve(&later, None),
+            Err(ReplacementDenied::Reply(ChannelReady::Connected {
+                attached: false
+            }))
+        ));
+        permit.send("first replacement");
+        assert_eq!(incoming.try_recv().unwrap(), "first replacement");
+        slot.reserve(&later, None).unwrap().send("next replacement");
+        assert_eq!(incoming.try_recv().unwrap(), "next replacement");
+        assert!(matches!(
+            slot.reserve(&next, None),
+            Err(ReplacementDenied::Duplicate)
+        ));
+
+        drop(incoming);
+        assert!(matches!(
+            slot.reserve(&later.next_attempt().unwrap(), None),
+            Err(ReplacementDenied::Reply(ChannelReady::Ended))
+        ));
     }
 }
 

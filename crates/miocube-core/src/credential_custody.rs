@@ -5,11 +5,13 @@ use std::io;
 
 use p2panda_core::{Hash, Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::management_auth::{ManagementAuth, NetworkAnchor};
 
 pub const CUSTODY_ALPN: &[u8] = b"miopunch/credential-custody/1";
 pub const MAX_CUSTODY_OFFERS: usize = 4096;
+pub const CUSTODY_CHECK_SECONDS: u64 = 60;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CustodyDescription {
@@ -264,6 +266,93 @@ impl CustodyProof {
     }
 }
 
+/// Result of authorizing a single stop. The host must durably consume the
+/// check before (or atomically with) retiring the local copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CustodyStop {
+    ConfirmedOtherMember,
+    ForcedWithoutConfirmation,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CustodyCheck {
+    pub id: Hash,
+    network: NetworkAnchor,
+    local: VerifyingKey,
+    checked_at: u64,
+    proofs: Vec<CustodyProof>,
+    observations: Vec<Value>,
+}
+
+impl CustodyCheck {
+    pub fn new(
+        network: NetworkAnchor,
+        local: VerifyingKey,
+        checked_at: u64,
+        proofs: Vec<CustodyProof>,
+        observations: Vec<Value>,
+    ) -> Self {
+        Self {
+            id: Hash::digest(rand::random::<[u8; 32]>()),
+            network,
+            local,
+            checked_at,
+            proofs,
+            observations,
+        }
+    }
+
+    pub fn view(&self) -> Value {
+        json!({"check":self.id,"network":self.network,"observations":self.observations,
+            "confirmed_other_member":!self.proofs.is_empty(),"valid_for_seconds":CUSTODY_CHECK_SECONDS,
+            "warning":"unconfirmed or offline members may still retain a copy; deletion can permanently lose genesis recovery if all copies are gone; an external card is not confirmed member custody"})
+    }
+
+    pub fn authorize_stop(
+        &self,
+        id: Hash,
+        network: NetworkAnchor,
+        local: VerifyingKey,
+        now: u64,
+        auth: &ManagementAuth,
+        force_without_confirmed_copy: bool,
+    ) -> io::Result<CustodyStop> {
+        if self.id != id || self.network != network || self.local != local {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "custody check belongs to another operation",
+            ));
+        }
+        if now
+            .checked_sub(self.checked_at)
+            .is_none_or(|age| age > CUSTODY_CHECK_SECONDS)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "custody check expired; check again before confirming deletion",
+            ));
+        }
+        let tips = auth.tips();
+        if self.proofs.iter().any(|proof| {
+            let probe = &proof.probe;
+            probe.network == network
+                && probe.member != local
+                && auth.authorization_origin_at(probe.member, &tips, false)
+                    == Some(probe.member_authorization)
+                && proof.verify(probe).is_ok()
+        }) {
+            Ok(CustodyStop::ConfirmedOtherMember)
+        } else if force_without_confirmed_copy {
+            Ok(CustodyStop::ForcedWithoutConfirmation)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "no recent confirmed member copy; explicit risk force-delete required",
+            ))
+        }
+    }
+}
+
 fn statement(domain: &[u8], value: &impl Serialize) -> io::Result<Vec<u8>> {
     let mut bytes = b"miopunch/credential-custody/1\0".to_vec();
     bytes.extend_from_slice(domain);
@@ -282,4 +371,173 @@ fn rejected() -> io::Error {
         io::ErrorKind::PermissionDenied,
         "credential custody request is invalid or no longer current",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::management_auth::ManagementExtension;
+    use p2panda_auth::group::{GroupAction, GroupMember};
+    use p2panda_auth::{Access, GroupsExtensionArgs};
+    use p2panda_core::Header;
+
+    fn signed(
+        signer: &SigningKey,
+        root: VerifyingKey,
+        action: GroupAction<VerifyingKey>,
+        dependencies: Vec<Hash>,
+    ) -> Vec<u8> {
+        Header::<ManagementExtension>::builder()
+            .build(
+                signer,
+                ManagementExtension {
+                    version: 1,
+                    log_id: rand::random(),
+                    group: GroupsExtensionArgs {
+                        group_id: root,
+                        action,
+                        dependencies,
+                    },
+                },
+            )
+            .encode()
+    }
+
+    fn checked_copy() -> (CustodyCheck, ManagementAuth, SigningKey, SigningKey) {
+        let root = SigningKey::generate();
+        let admin = SigningKey::generate();
+        let local = admin.verifying_key();
+        let member = SigningKey::generate().verifying_key();
+        let create = signed(
+            &root,
+            root.verifying_key(),
+            GroupAction::Create {
+                initial_members: vec![
+                    (
+                        GroupMember::Individual(root.verifying_key()),
+                        Access::manage(),
+                    ),
+                    (GroupMember::Individual(local), Access::manage()),
+                ],
+            },
+            vec![],
+        );
+        let network = NetworkAnchor {
+            root: root.verifying_key(),
+            genesis: Hash::digest(&create),
+        };
+        let mut auth = ManagementAuth::replay(network, &[create]).unwrap();
+        let add = signed(
+            &admin,
+            network.root,
+            GroupAction::Add {
+                member: GroupMember::Individual(member),
+                access: Access::read(),
+            },
+            auth.tips(),
+        );
+        let probe = CustodyProbe {
+            network,
+            member,
+            member_authorization: auth.accept(&add).unwrap(),
+            challenge: [1; 32],
+        };
+        let proof = CustodyProof::sign(probe, &root).unwrap();
+        (
+            CustodyCheck::new(network, local, 100, vec![proof], vec![]),
+            auth,
+            root,
+            admin,
+        )
+    }
+
+    #[test]
+    fn only_a_fresh_matching_check_can_authorize_stop_even_with_force() {
+        let (check, auth, _, _) = checked_copy();
+        for force in [false, true] {
+            for now in [100, 160] {
+                assert_eq!(
+                    check
+                        .authorize_stop(check.id, check.network, check.local, now, &auth, force)
+                        .unwrap(),
+                    CustodyStop::ConfirmedOtherMember
+                );
+            }
+            for now in [99, 161] {
+                assert!(
+                    check
+                        .authorize_stop(check.id, check.network, check.local, now, &auth, force)
+                        .is_err()
+                );
+            }
+        }
+        let other_network = NetworkAnchor {
+            genesis: Hash::digest(b"another Create"),
+            ..check.network
+        };
+        for (id, network, local) in [
+            (Hash::digest(b"another check"), check.network, check.local),
+            (check.id, other_network, check.local),
+            (check.id, check.network, check.proofs[0].probe.member),
+        ] {
+            assert!(
+                check
+                    .authorize_stop(id, network, local, 100, &auth, true)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn unconfirmed_observations_require_explicit_force_and_a_fresh_check() {
+        let (mut check, auth, _, _) = checked_copy();
+        check.proofs.clear();
+        check
+            .observations
+            .push(json!({"status":"unconfirmed_unreachable"}));
+        let stop = |now, force| {
+            check.authorize_stop(check.id, check.network, check.local, now, &auth, force)
+        };
+        assert!(stop(160, false).is_err());
+        assert_eq!(
+            stop(160, true).unwrap(),
+            CustodyStop::ForcedWithoutConfirmation
+        );
+        assert!(stop(161, true).is_err());
+        assert!(stop(99, true).is_err());
+    }
+
+    #[test]
+    fn confirmation_rechecks_signature_other_member_and_current_grant() {
+        let (mut check, mut auth, root, admin) = checked_copy();
+        let original = check.proofs[0].clone();
+        let confirmed = |check: &CustodyCheck, auth: &ManagementAuth| {
+            check
+                .authorize_stop(check.id, check.network, check.local, 100, auth, false)
+                .is_ok()
+        };
+        check.proofs[0].signature[0] ^= 1;
+        assert!(!confirmed(&check, &auth));
+        let local_probe = CustodyProbe {
+            member: check.local,
+            member_authorization: check.network.genesis,
+            ..original.probe.clone()
+        };
+        check.proofs[0] = CustodyProof::sign(local_probe, &root).unwrap();
+        assert!(!confirmed(&check, &auth));
+
+        let member = GroupMember::Individual(original.probe.member);
+        check.proofs[0] = original;
+        for action in [
+            GroupAction::Remove { member },
+            GroupAction::Add {
+                member,
+                access: Access::read(),
+            },
+        ] {
+            let record = signed(&admin, check.network.root, action, auth.tips());
+            auth.accept(&record).unwrap();
+            assert!(!confirmed(&check, &auth));
+        }
+    }
 }

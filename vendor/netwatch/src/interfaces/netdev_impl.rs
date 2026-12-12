@@ -104,6 +104,11 @@ fn to_interface(iface: netdev::Interface) -> Interface {
 
 /// Enumerates the machine's network interfaces and assembles the [`State`].
 pub(super) async fn get_state() -> State {
+    #[cfg(target_os = "android")]
+    if let Some(snapshot) = super::linux::android_interfaces() {
+        let default = super::linux::android_default(&snapshot);
+        return State::from_interfaces(snapshot, default);
+    }
     #[cfg(target_os = "linux")]
     let raw = match super::linux::interface_snapshot().await {
         Ok(snapshot) => snapshot,
@@ -136,6 +141,10 @@ async fn enumerate() -> Vec<Interface> {
 /// gateway, so they provide their own implementation.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 pub(super) fn home_router() -> Option<super::HomeRouter> {
+    #[cfg(target_os = "android")]
+    if let Some(snapshot) = super::linux::android_interfaces() {
+        super::linux::android_default(&snapshot)?;
+    }
     let gateway = netdev::get_default_gateway().ok()?;
     let gateway = gateway
         .ipv4
@@ -153,12 +162,25 @@ pub(super) fn home_router() -> Option<super::HomeRouter> {
 
 /// The local IP address of this machine, as reported by `netdev`.
 pub(super) fn local_ip() -> Option<IpAddr> {
+    #[cfg(target_os = "android")]
+    if let Some(snapshot) = super::linux::android_interfaces() {
+        let default = super::linux::android_default(&snapshot);
+        return build_local_addresses(&snapshot, default.as_deref())
+            .regular
+            .into_iter()
+            .next();
+    }
     netdev::net::ip::get_local_ipaddr()
 }
 
 impl LocalAddresses {
     /// Returns the machine's IP addresses ordered by unified [`super::AddressScope`] priority.
     pub fn new() -> Self {
+        #[cfg(target_os = "android")]
+        if let Some(snapshot) = super::linux::android_interfaces() {
+            let default = super::linux::android_default(&snapshot);
+            return build_local_addresses(&snapshot, default.as_deref());
+        }
         let interfaces: Vec<Interface> = netdev::interface::get_interfaces()
             .into_iter()
             .map(to_interface)

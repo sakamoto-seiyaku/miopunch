@@ -1784,7 +1784,7 @@ impl Connection {
                     && (can_send.other || can_send.space_specific)
                     && builder.buf.segment_size()
                         == self.path_data(path_id).current_mtu() as usize
-                    && self.datagrams.outgoing.is_empty()),
+                    && self.datagrams.next_frame().is_none()),
                 "SendableFrames was {can_send:?}, but only ACKs have been written"
             );
             if builder.sent_frames().requires_padding {
@@ -7563,7 +7563,10 @@ impl Connection {
                 .streams
                 .can_send_stream_data(path_id, scheduling.may_send_data);
         let other = (stream_data && scheduling.may_send_data)
-            || self.datagrams.outgoing.can_send_1rtt(max_size);
+            || self
+                .datagrams
+                .next_frame()
+                .is_some_and(|frame| frame.size(true) <= max_size);
 
         // All `false` fields are set in PacketSpace::can_send.
         SendableFrames {

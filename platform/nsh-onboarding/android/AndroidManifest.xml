@@ -3,12 +3,24 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- A connectedDevice foreground service needs one qualifying permission on API 34+. -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <application android:label="MioCube" android:extractNativeLibs="false"
-        android:allowBackup="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        android:allowBackup="false" android:usesCleartextTraffic="false"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <meta-data android:name="com.longbridge.nsh.RUST" android:value="true" />
-        <activity android:name="com.longbridge.nsh.AppActivity" android:exported="true"
-            android:launchMode="singleTop" android:windowSoftInputMode="adjustResize">
+        <!-- NSH v0.6.1 handles back through Activity.onBackPressed before falling back to Android. -->
+        <activity android:name=".MioCubeAppActivity" android:exported="true"
+            android:enableOnBackInvokedCallback="false"
+            android:launchMode="singleTop" android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -18,8 +30,33 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="miocube-onboarding" android:host="invite" />
+                <data android:scheme="miocube-onboarding" android:host="pair" />
+                <data android:scheme="miocube-onboarding" android:host="guest" />
+                <data android:scheme="miopunch" android:host="invite" />
+                <data android:scheme="miopunch" android:host="pair" />
+                <data android:scheme="miopunch" android:host="guest" />
             </intent-filter>
         </activity>
+        <service android:name=".HostService" android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+        <service android:name=".MioCubeVpnService" android:permission="android.permission.BIND_VPN_SERVICE"
+            android:exported="false" android:foregroundServiceType="specialUse">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="miocube_virtual_network_vpn" />
+        </service>
+        <receiver android:name=".BootReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+        <activity android:name=".StreamViewerActivity" android:exported="false"
+            android:screenOrientation="fullUser"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
         <activity android:name=".ScanActivity" android:exported="true" android:screenOrientation="portrait">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />

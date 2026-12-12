@@ -729,13 +729,20 @@ impl RestrictedEndpoint {
 
     /// Lifetime of an actual local source binding.
     #[cfg(not(wasm_browser))]
-    pub fn binding_network_generation(&self, binding: std::net::SocketAddr) -> io::Result<super::ObservationValidity> {
+    pub fn binding_network_generation(
+        &self,
+        binding: std::net::SocketAddr,
+    ) -> io::Result<super::ObservationValidity> {
         self.inner.binding_network_generation(binding)
     }
 
     /// Lifetime of the actual source and the route to its observation destination.
     #[cfg(not(wasm_browser))]
-    pub fn binding_route_generation(&self, binding: std::net::SocketAddr, destination: std::net::SocketAddr) -> std::io::Result<super::ObservationValidity> {
+    pub fn binding_route_generation(
+        &self,
+        binding: std::net::SocketAddr,
+        destination: std::net::SocketAddr,
+    ) -> std::io::Result<super::ObservationValidity> {
         self.inner.binding_route_generation(binding, destination)
     }
 
@@ -1142,6 +1149,7 @@ impl IntoFuture for ControlAccepting {
 #[derive(Debug)]
 pub struct ControlConnection {
     control: ControlHandle,
+    initial_carrier: Option<TransportAddr>,
     close_on_drop: bool,
     #[cfg(not(wasm_browser))]
     incoming_member_attempt_id: Option<usize>,
@@ -1169,6 +1177,12 @@ impl std::ops::Deref for ControlConnection {
 }
 
 impl ControlConnection {
+    /// Contact observed at registration, even if it retires during admission.
+    /// A missing original path is never inferred from the current selection.
+    pub fn initial_carrier(&self) -> Option<&TransportAddr> {
+        self.initial_carrier.as_ref()
+    }
+
     /// Local diagnostic ID for the active inbound member setup, when present.
     #[cfg(not(wasm_browser))]
     pub fn diagnostic_incoming_member_attempt(&self) -> Option<usize> {
@@ -1212,9 +1226,12 @@ impl ControlHandle {
         destination: std::net::SocketAddr,
         tcp: bool,
     ) -> io::Result<super::member_fusion::MemberPunching> {
-        let binding = crate::socket::binding_scope::BindingScope::route_binding(binding, destination)?;
+        let binding =
+            crate::socket::binding_scope::BindingScope::route_binding(binding, destination)?;
         let scope = self.endpoint.inner.punching_scope(binding, tcp)?;
-        let validity = self.endpoint.binding_route_generation(binding, destination)?;
+        let validity = self
+            .endpoint
+            .binding_route_generation(binding, destination)?;
         let owner = self
             .endpoint
             .inner
@@ -1429,13 +1446,20 @@ impl ControlHandle {
 
     /// Lifetime of an actual local source binding.
     #[cfg(not(wasm_browser))]
-    pub fn binding_network_generation(&self, binding: std::net::SocketAddr) -> io::Result<super::ObservationValidity> {
+    pub fn binding_network_generation(
+        &self,
+        binding: std::net::SocketAddr,
+    ) -> io::Result<super::ObservationValidity> {
         self.endpoint.binding_network_generation(binding)
     }
 
     /// Lifetime of the actual source and the route to its observation destination.
     #[cfg(not(wasm_browser))]
-    pub fn binding_route_generation(&self, binding: std::net::SocketAddr, destination: std::net::SocketAddr) -> std::io::Result<super::ObservationValidity> {
+    pub fn binding_route_generation(
+        &self,
+        binding: std::net::SocketAddr,
+        destination: std::net::SocketAddr,
+    ) -> std::io::Result<super::ObservationValidity> {
         self.endpoint.binding_route_generation(binding, destination)
     }
 
@@ -1691,6 +1715,39 @@ impl ControlHandle {
         Ok(message)
     }
 
+    /// Prefer the currently selected path among the permitted candidates.
+    /// Only retirement of an observed path on a live connection permits
+    /// re-selection, after the caller rechecks its admission decision.
+    pub async fn qualify_permitted_data_path(
+        &self,
+        allowed_data_custom_ids: Vec<u64>,
+        permits: impl Fn(&TransportAddr) -> bool,
+    ) -> Result<DataPathPermit, DataPathQualificationError> {
+        if self.close_reason().is_some() {
+            return Err(DataPathQualificationError::ConnectionClosed);
+        }
+        let paths = self.paths();
+        let path = paths
+            .iter()
+            .filter(|path| {
+                permits(path.remote_addr())
+                    && match path.remote_addr() {
+                        TransportAddr::Custom(address) => {
+                            allowed_data_custom_ids.contains(&address.id())
+                        }
+                        _ => true,
+                    }
+            })
+            .max_by_key(|path| path.is_selected())
+            .ok_or(DataPathQualificationError::NoPermittedPath)?;
+        self.qualify_observed_path(
+            path.id(),
+            path.remote_addr().clone(),
+            allowed_data_custom_ids,
+        )
+        .await
+    }
+
     /// Freshly confirm an explicitly permitted data path on this connection.
     ///
     /// The returned proof cannot be constructed from cached reachability or
@@ -1702,40 +1759,29 @@ impl ControlHandle {
         path_id: PathId,
         allowed_data_custom_ids: Vec<u64>,
     ) -> io::Result<DataPathPermit> {
-        let remote = self
-            .connection
-            .paths()
-            .iter()
-            .find(|path| path.id() == path_id)
-            .map(|path| path.remote_addr().clone())
-            .ok_or_else(|| io::Error::other(noq::ClosedPath::default()))?;
+        let paths = self.paths();
+        let path = paths
+            .get(path_id)
+            .ok_or(DataPathQualificationError::NoPermittedPath)?;
+        self.qualify_observed_path(path_id, path.remote_addr().clone(), allowed_data_custom_ids)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn qualify_observed_path(
+        &self,
+        path_id: PathId,
+        remote: TransportAddr,
+        allowed_data_custom_ids: Vec<u64>,
+    ) -> Result<DataPathPermit, DataPathQualificationError> {
         loop {
-            let paths = self.connection.paths();
-            let path = paths
-                .iter()
-                .find(|path| path.id() == path_id)
-                .ok_or_else(|| io::Error::other(noq::ClosedPath::default()))?;
-            if path.remote_addr() != &remote {
-                return Err(io::Error::other(
-                    "data path address changed during confirmation",
-                ));
-            }
-            if !self
-                .endpoint
-                .inner
-                .qualifies_admission_data_path(
-                    self.remote_id(),
-                    self.stable_id(),
-                    &remote,
-                    &allowed_data_custom_ids,
-                )
-                .await
-            {
-                return Err(io::Error::other(
-                    "data path is not currently permitted and qualified",
-                ));
-            }
-            let probe = path.start_fresh_probe()?;
+            self.check_data_path(path_id, &remote, &allowed_data_custom_ids)
+                .await?;
+            let paths = self.paths();
+            let path = self.observed_path(&paths, path_id, &remote)?;
+            let probe = path
+                .start_fresh_probe()
+                .map_err(|error| self.probe_failure(path_id, &remote, error))?;
             loop {
                 match probe.is_acknowledged() {
                     Ok(true) => {
@@ -1753,10 +1799,63 @@ impl ControlHandle {
                     // The first inbound custom packet can supply the concrete local
                     // binding after this path's initial probe was queued. Discard
                     // that proof and qualify the current binding from scratch.
-                    Err(_) => break,
+                    Err(_) if matches!(remote, TransportAddr::Custom(_)) => break,
+                    Err(error) => {
+                        return Err(self.probe_failure(path_id, &remote, io::Error::other(error)));
+                    }
                 }
                 time::sleep(Duration::from_millis(5)).await;
             }
+        }
+    }
+
+    fn observed_path<'a>(
+        &self,
+        paths: &'a PathList<'_>,
+        path_id: PathId,
+        remote: &TransportAddr,
+    ) -> Result<super::Path<'a>, DataPathQualificationError> {
+        if self.close_reason().is_some() {
+            return Err(DataPathQualificationError::ConnectionClosed);
+        }
+        let path = paths
+            .get(path_id)
+            .ok_or(DataPathQualificationError::Retired)?;
+        if path.remote_addr() != remote {
+            return Err(DataPathQualificationError::AddressChanged);
+        }
+        Ok(path)
+    }
+
+    async fn check_data_path(
+        &self,
+        path_id: PathId,
+        remote: &TransportAddr,
+        allowed: &[u64],
+    ) -> Result<(), DataPathQualificationError> {
+        self.observed_path(&self.paths(), path_id, remote)?;
+        if !self
+            .endpoint
+            .inner
+            .qualifies_admission_data_path(self.remote_id(), self.stable_id(), remote, allowed)
+            .await
+        {
+            return Err(DataPathQualificationError::NotPermitted);
+        }
+        Ok(())
+    }
+
+    // A probe may also fail on a live path whose binding generation changed.
+    // Only a new snapshot can distinguish that from actual retirement.
+    fn probe_failure(
+        &self,
+        path_id: PathId,
+        remote: &TransportAddr,
+        error: io::Error,
+    ) -> DataPathQualificationError {
+        match self.observed_path(&self.paths(), path_id, remote) {
+            Err(reason) => reason,
+            Ok(_) => DataPathQualificationError::ProbeFailed(error),
         }
     }
 
@@ -1871,10 +1970,60 @@ impl Drop for DataCandidatePath {
     }
 }
 
+/// Failure to qualify a data path, before any business delivery.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DataPathQualificationError {
+    /// A previously observed path disappeared on the live original connection.
+    Retired,
+    /// No eligible path was observed in the first place.
+    NoPermittedPath,
+    /// The connection is no longer live.
+    ConnectionClosed,
+    /// An existing path no longer has the authorized remote address.
+    AddressChanged,
+    /// Live carrier or resource permission failed.
+    NotPermitted,
+    /// A proof is stale or belongs to a different connection.
+    InvalidProof,
+    /// Probe failure without evidence of retirement.
+    ProbeFailed(io::Error),
+}
+
+impl DataPathQualificationError {
+    /// Only this failure allows a fresh selection under current admission.
+    pub fn is_retired(&self) -> bool {
+        matches!(self, Self::Retired)
+    }
+
+    /// No candidate met the supplied permissions or a live check rejected it.
+    pub fn is_not_permitted(&self) -> bool {
+        matches!(self, Self::NoPermittedPath | Self::NotPermitted)
+    }
+}
+
+impl From<DataPathQualificationError> for io::Error {
+    fn from(error: DataPathQualificationError) -> Self {
+        use DataPathQualificationError::*;
+        match error {
+            Retired => io::Error::other("data path retired during confirmation"),
+            NoPermittedPath => {
+                io::Error::new(io::ErrorKind::NotConnected, "no permitted member data path")
+            }
+            ConnectionClosed => io::ErrorKind::ConnectionAborted.into(),
+            AddressChanged => io::Error::other("data path address changed during confirmation"),
+            NotPermitted => io::Error::other("data path is not currently permitted and qualified"),
+            InvalidProof => io::Error::other("data-path confirmation is no longer current"),
+            ProbeFailed(error) => error,
+        }
+    }
+}
+
 /// A fresh authenticated acknowledgment bound to one original data path.
 ///
-/// Created only through [`ControlConnection::qualify_data_path`]. It grants no
-/// application authorization by itself and exposes no underlying connection.
+/// Created by [`ControlHandle::qualify_data_path`] or
+/// [`ControlHandle::qualify_permitted_data_path`]. It grants no application
+/// authorization by itself and exposes no underlying connection.
 #[derive(Debug)]
 pub struct DataPathPermit {
     connection_id: usize,
@@ -1889,31 +2038,20 @@ impl DataPathPermit {
         self.path_id
     }
 
-    pub(super) async fn check(&self, control: &ControlHandle) -> io::Result<()> {
-        let path_matches = control
-            .connection
-            .paths()
-            .get(self.path_id)
-            .ok_or_else(|| io::Error::other(noq::ClosedPath::default()))?
-            .remote_addr() == &self.remote;
-        if self.connection_id != control.stable_id()
-            || control.connection.close_reason().is_some()
-            || !path_matches
-            || !control
-                .endpoint
-                .inner
-                .qualifies_admission_data_path(
-                    control.remote_id(),
-                    self.connection_id,
-                    &self.remote,
-                    &self.allowed_data_custom_ids,
-                )
-                .await
-            || !self.probe.is_acknowledged().map_err(io::Error::other)?
-        {
-            return Err(io::Error::other(
-                "data-path confirmation is no longer current",
-            ));
+    pub(super) async fn check(
+        &self,
+        control: &ControlHandle,
+    ) -> Result<(), DataPathQualificationError> {
+        if self.connection_id != control.stable_id() {
+            return Err(DataPathQualificationError::InvalidProof);
+        }
+        control
+            .check_data_path(self.path_id, &self.remote, &self.allowed_data_custom_ids)
+            .await?;
+        if !self.probe.is_acknowledged().map_err(|error| {
+            control.probe_failure(self.path_id, &self.remote, io::Error::other(error))
+        })? {
+            return Err(DataPathQualificationError::InvalidProof);
         }
         Ok(())
     }
@@ -2129,6 +2267,10 @@ pub(super) async fn finish_admission(
     };
     let result = async {
         let mut control = ControlConnection {
+            initial_carrier: connection
+                .paths()
+                .get(PathId::ZERO)
+                .map(|path| path.remote_addr().clone()),
             control: ControlHandle {
                 channel: Arc::new(
                     ControlChannel::new(&connection, policy.application_protocol()).await?,
@@ -2140,7 +2282,9 @@ pub(super) async fn finish_admission(
             },
             close_on_drop: true,
             #[cfg(not(wasm_browser))]
-            incoming_member_attempt_id: member.as_ref().and_then(|candidate| candidate.incoming_attempt_id),
+            incoming_member_attempt_id: member
+                .as_ref()
+                .and_then(|candidate| candidate.incoming_attempt_id),
         };
         let (permit, confirmation) = match policy.admit(&control).await.map_err(&report)? {
             AdmissionOutcome::Accept(permit) => (Some(permit), None),
@@ -2252,9 +2396,17 @@ pub(super) async fn finish_admission(
             return Err(changed("admission changed during delivery"));
         }
         if let Some((fusion, selection)) = fusion.zip(selection) {
-            fusion.publish(selection, &connection, &control, policy, permit, bootstrap, || {
-                changed("member admission changed during delivery")
-            }).await?;
+            fusion
+                .publish(
+                    selection,
+                    &connection,
+                    &control,
+                    policy,
+                    permit,
+                    bootstrap,
+                    || changed("member admission changed during delivery"),
+                )
+                .await?;
         }
         if run_legacy_hook {
             policy.business_released(&connection);
@@ -2440,15 +2592,20 @@ mod custom_data_limit_tests {
         );
         assert_eq!(limited.member_direct().map(|d| d.transport_id()), Some(10));
         assert_eq!(limited.member_relay_transport(), None);
-        assert!(limited.permits_member_data_path(&TransportAddr::Custom(
-            CustomAddr::from_parts(10, b"a")
-        )));
-        assert!(!limited.permits_member_data_path(&TransportAddr::Custom(
-            CustomAddr::from_parts(20, b"b")
-        )));
-        assert!(limited.permits_member_data_path(&TransportAddr::Ip(
-            std::net::SocketAddr::from(([127, 0, 0, 1], 4433))
-        )));
+        assert!(
+            limited
+                .permits_member_data_path(&TransportAddr::Custom(CustomAddr::from_parts(10, b"a")))
+        );
+        assert!(
+            !limited
+                .permits_member_data_path(&TransportAddr::Custom(CustomAddr::from_parts(20, b"b")))
+        );
+        assert!(
+            limited.permits_member_data_path(&TransportAddr::Ip(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                4433
+            ))))
+        );
         assert!(!limited.shares_member_relay(
             &CustomAddr::from_parts(20, b"l"),
             &CustomAddr::from_parts(20, b"r"),

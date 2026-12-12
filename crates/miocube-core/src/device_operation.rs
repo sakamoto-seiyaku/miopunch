@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     management_action::ManagementAction,
-    management_auth::{ManagementAuth, ManagementExtension, NetworkAnchor},
+    management_auth::{ManagementAuth, ManagementExtension, NetworkAnchor, ServiceFrontierCutoff},
+    service_policy::ServiceAccess,
     service_protocol::ManagementRecords,
 };
 
@@ -56,6 +57,8 @@ pub struct OperationDescription {
     pub target: VerifyingKey,
     pub target_role: DeviceRole,
     pub target_authorization: Hash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_frontier_cutoff: Option<ServiceFrontierCutoff>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -65,6 +68,33 @@ pub struct DeviceOperation {
 }
 
 impl DeviceOperation {
+    /// Create a proposal from one verified projection of management and service history.
+    pub fn propose_from_access(
+        network: NetworkAnchor,
+        access: &ServiceAccess,
+        action: DeviceAction,
+        target: VerifyingKey,
+    ) -> io::Result<Self> {
+        let cutoff = if action == DeviceAction::DemoteAdministrator {
+            Some(access.ledger.service_frontier_cutoff().map_err(|cause| {
+                io::Error::other(format!(
+                    "cannot capture the demotion frontier; sync and retry: {cause}"
+                ))
+            })?)
+        } else {
+            None
+        };
+        Self::propose_with_service_cutoff(
+            network,
+            &access.auth,
+            access.local,
+            action,
+            target,
+            cutoff,
+        )
+    }
+
+    /// For operations such as migration departure that need only management history.
     pub fn propose(
         network: NetworkAnchor,
         auth: &ManagementAuth,
@@ -72,10 +102,27 @@ impl DeviceOperation {
         action: DeviceAction,
         target: VerifyingKey,
     ) -> io::Result<Self> {
+        if action == DeviceAction::DemoteAdministrator {
+            return Err(io::Error::other(
+                "demotion requires a verified service view",
+            ));
+        }
+        Self::propose_with_service_cutoff(network, auth, initiator, action, target, None)
+    }
+
+    fn propose_with_service_cutoff(
+        network: NetworkAnchor,
+        auth: &ManagementAuth,
+        initiator: VerifyingKey,
+        action: DeviceAction,
+        target: VerifyingKey,
+        service_frontier_cutoff: Option<ServiceFrontierCutoff>,
+    ) -> io::Result<Self> {
         let target_role = DeviceRole::of(auth, target).ok_or_else(rejected)?;
         let description = OperationDescription {
             network,
             nonce: rand::random(),
+            service_frontier_cutoff,
             initiator,
             initiator_authorization: auth
                 .authorization_origin_at(initiator, &auth.tips(), false)
@@ -102,6 +149,12 @@ impl DeviceOperation {
     pub fn check_description(&self, network: NetworkAnchor) -> io::Result<()> {
         let d = &self.description;
         if d.network != network || self.id != Hash::digest(serde_json::to_vec(d)?) {
+            return Err(rejected());
+        }
+        if d.service_frontier_cutoff
+            .as_ref()
+            .is_some_and(|c| d.action != DeviceAction::DemoteAdministrator || !c.valid())
+        {
             return Err(rejected());
         }
         match d.action {
@@ -135,10 +188,8 @@ impl DeviceOperation {
     }
 
     pub fn requires_genesis(&self) -> bool {
-        matches!(
-            self.description.action,
-            DeviceAction::AppointAdministrator | DeviceAction::DemoteAdministrator
-        ) || self.description.target_role == DeviceRole::Administrator
+        self.management_action()
+            .requires_genesis(self.current_access())
     }
 
     /// Secret-free, stable impact text for a host's confirmation surface.
@@ -183,26 +234,38 @@ impl DeviceOperation {
         author: &SigningKey,
     ) -> io::Result<DeviceApproval> {
         self.check_current(network, auth)?;
-        if self.requires_genesis() && author.verifying_key() != network.root
-            || !self.requires_genesis() && author.verifying_key() != self.description.initiator
+        self.sign_current(auth, author)
+    }
+
+    fn approval_author(&self) -> VerifyingKey {
+        if self.requires_genesis() {
+            self.description.network.root
+        } else {
+            self.description.initiator
+        }
+    }
+
+    fn sign_current(
+        &self,
+        auth: &ManagementAuth,
+        author: &SigningKey,
+    ) -> io::Result<DeviceApproval> {
+        if author.verifying_key() != self.approval_author()
             || auth.has_author_log_id(author.verifying_key(), self.description.nonce)
         {
             return Err(rejected());
         }
-        let record = Header::<ManagementExtension>::builder()
-            .build(
-                author,
-                ManagementExtension {
-                    version: 1,
-                    log_id: self.description.nonce,
-                    group: GroupsExtensionArgs {
-                        group_id: network.root,
-                        action: self.management_action().group_action(self.current_access()),
-                        dependencies: auth.tips(),
-                    },
-                },
-            )
-            .encode();
+        let record = ManagementExtension {
+            version: 1,
+            log_id: self.description.nonce,
+            group: GroupsExtensionArgs {
+                group_id: self.description.network.root,
+                action: self.management_action().group_action(self.current_access()),
+                dependencies: auth.tips(),
+            },
+        }
+        .sign_with_service_cutoff(author, self.description.service_frontier_cutoff.clone())
+        .map_err(io::Error::other)?;
         let mut check = auth.clone();
         check.accept(&record).map_err(io::Error::other)?;
         let signature = author
@@ -236,15 +299,15 @@ impl DeviceApproval {
             .as_slice()
             .try_into()
             .map_err(|_| rejected())?;
-        if header.extensions.log_id != expected.description.nonce
+        if ManagementExtension::service_cutoff(&self.record).map_err(io::Error::other)?
+            != expected.description.service_frontier_cutoff
+            || header.extensions.log_id != expected.description.nonce
             || header.extensions.group.group_id != network.root
             || header.extensions.group.action
                 != expected
                     .management_action()
                     .group_action(expected.current_access())
-            || expected.requires_genesis() && header.verifying_key != network.root
-            || !expected.requires_genesis()
-                && header.verifying_key != expected.description.initiator
+            || header.verifying_key != expected.approval_author()
             || !header.verifying_key.verify(
                 &approval_statement(expected, &self.record)?,
                 &Signature::from_bytes(&signature),
@@ -334,14 +397,31 @@ impl OperationEntry {
         }
         view
     }
+}
 
-    /// Queries of an existing result are valid for both ordinary and genesis
-    /// actions. Only a new genesis decision belongs on the confirm interface.
-    pub fn confirmation(&self) -> io::Result<Option<&DeviceApproval>> {
-        if self.approval.is_none() && !self.operation.requires_genesis() {
-            return Err(rejected());
-        }
-        Ok(self.approval.as_ref())
+/// A custodian may confirm another node's request. Daily execution is always
+/// restricted to the initiating node, even when retrying a signed result.
+#[derive(Clone, Copy)]
+pub enum ApprovalContext {
+    Daily,
+    ConfirmGenesis,
+}
+
+pub enum ApprovalDecision<'a> {
+    Reuse(&'a DeviceApproval),
+    SignDaily(PendingApproval<'a>),
+    SignGenesis(PendingApproval<'a>),
+}
+
+/// An exact operation checked against the authorization state borrowed here.
+pub struct PendingApproval<'a> {
+    operation: &'a DeviceOperation,
+    auth: &'a ManagementAuth,
+}
+
+impl PendingApproval<'_> {
+    pub fn sign(self, key: &SigningKey) -> io::Result<DeviceApproval> {
+        self.operation.sign_current(self.auth, key)
     }
 }
 
@@ -379,6 +459,43 @@ impl OperationJournal {
             .find(|e| e.operation.id == id)
             .ok_or_else(rejected)
     }
+    /// Reuse a verified decision without requiring its already-spent prestate.
+    /// Only a new signature requires current authority and a host-held key.
+    pub fn approval_decision<'a>(
+        &'a self,
+        id: Hash,
+        network: NetworkAnchor,
+        auth: &'a ManagementAuth,
+        local: VerifyingKey,
+        context: ApprovalContext,
+    ) -> io::Result<ApprovalDecision<'a>> {
+        let entry = self.get(id)?;
+        let operation = &entry.operation;
+        if matches!(context, ApprovalContext::Daily)
+            && (operation.description.initiator != local || operation.requires_genesis())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "this operation requires its own genesis confirmation",
+            ));
+        }
+        // A retry can follow the change it installed (including a departure).
+        // Verify the exact signed result, not a precondition already spent.
+        if let Some(approval) = &entry.approval {
+            approval.verify(operation, network)?;
+            return Ok(ApprovalDecision::Reuse(approval));
+        }
+        operation.check_current(network, auth)?;
+        let pending = PendingApproval { operation, auth };
+        match context {
+            ApprovalContext::Daily => Ok(ApprovalDecision::SignDaily(pending)),
+            ApprovalContext::ConfirmGenesis if operation.requires_genesis() => {
+                Ok(ApprovalDecision::SignGenesis(pending))
+            }
+            ApprovalContext::ConfirmGenesis => Err(rejected()),
+        }
+    }
+
     pub fn retain(&mut self, operation: DeviceOperation) -> io::Result<()> {
         if let Ok(existing) = self.get(operation.id) {
             return if existing.operation == operation {
@@ -507,7 +624,9 @@ mod operations_tests {
         credential_custody::{
             CustodyJournal, CustodyOffer, CustodyProbe, CustodyProof, CustodyReceipt,
         },
-        device_operation::{DeviceAction, DeviceOperation, OperationJournal},
+        device_operation::{
+            ApprovalContext, ApprovalDecision, DeviceAction, DeviceOperation, OperationJournal,
+        },
         management_auth::{ManagementAuth, ManagementExtension, NetworkAnchor},
     };
     use p2panda_auth::{
@@ -628,6 +747,81 @@ mod operations_tests {
     }
 
     #[test]
+    fn only_a_new_demotion_requires_a_service_frontier() {
+        let (_, admin, member, anchor, auth) = network();
+        let local = admin.verifying_key();
+        assert!(
+            DeviceOperation::propose(
+                anchor,
+                &auth,
+                local,
+                DeviceAction::DemoteAdministrator,
+                local
+            )
+            .is_err()
+        );
+        let access = crate::service_policy::ServiceAccess {
+            local,
+            ledger: crate::service_policy::ServiceLedger::replay(anchor, &auth, &[]).unwrap(),
+            auth,
+        };
+        for (action, target) in [
+            (DeviceAction::AppointAdministrator, member.verifying_key()),
+            (DeviceAction::RemoveMember, member.verifying_key()),
+            (DeviceAction::Leave, local),
+        ] {
+            let operation =
+                DeviceOperation::propose_from_access(anchor, &access, action, target).unwrap();
+            assert_eq!(operation.description.service_frontier_cutoff, None);
+        }
+    }
+
+    #[test]
+    fn legacy_demotion_id_and_signed_cutoff_round_trip() {
+        let (root, admin, member, anchor, auth) = network();
+        // Recreate the historical wire fixture, not a new host proposal.
+        let old = DeviceOperation::propose_with_service_cutoff(
+            anchor,
+            &auth,
+            member.verifying_key(),
+            DeviceAction::DemoteAdministrator,
+            admin.verifying_key(),
+            None,
+        )
+        .unwrap();
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("service_frontier_cutoff"));
+        let restored: DeviceOperation = serde_json::from_str(&json).unwrap();
+        restored.check_description(anchor).unwrap();
+        let signed = old.approve(anchor, &auth, &root).unwrap();
+        let replayed: super::DeviceApproval =
+            serde_json::from_slice(&serde_json::to_vec(&signed).unwrap()).unwrap();
+        replayed.verify(&restored, anchor).unwrap();
+        assert_eq!(replayed, signed);
+        let cutoff =
+            crate::management_auth::ServiceFrontierCutoff::from_heads([Hash::digest(b"observed")])
+                .unwrap();
+        let bound = DeviceOperation::propose_with_service_cutoff(
+            anchor,
+            &auth,
+            member.verifying_key(),
+            DeviceAction::DemoteAdministrator,
+            admin.verifying_key(),
+            Some(cutoff.clone()),
+        )
+        .unwrap();
+        let approval = bound.approve(anchor, &auth, &root).unwrap();
+        assert_eq!(
+            ManagementExtension::service_cutoff(&approval.record).unwrap(),
+            Some(cutoff)
+        );
+        approval.verify(&bound, anchor).unwrap();
+        let mut tampered = bound;
+        tampered.description.service_frontier_cutoff = None;
+        assert!(tampered.check_description(anchor).is_err());
+    }
+
+    #[test]
     fn pending_confirmation_and_custody_offer_do_not_survive_removed_rejoined_episode() {
         let (root, admin, member, anchor, mut auth) = network();
         let operation = DeviceOperation::propose(
@@ -671,8 +865,20 @@ mod operations_tests {
             auth.nodes()
                 .contains(&(member.verifying_key(), Access::read()))
         );
-        assert!(operation.check_current(anchor, &auth).is_err());
-        assert!(operation.approve(anchor, &auth, &root).is_err());
+        let id = operation.id;
+        let mut journal = OperationJournal::default();
+        journal.retain(operation).unwrap();
+        assert!(
+            journal
+                .approval_decision(
+                    id,
+                    anchor,
+                    &auth,
+                    admin.verifying_key(),
+                    ApprovalContext::ConfirmGenesis
+                )
+                .is_err()
+        );
         assert!(offer.check_current(anchor, &auth).is_err());
         DeviceOperation::propose(
             anchor,
@@ -748,10 +954,47 @@ mod operations_tests {
             member.verifying_key(),
         )
         .unwrap();
-        let approval = operation.approve(anchor, &auth, &root).unwrap();
-        let original = approval.record_id();
         let mut journal = OperationJournal::default();
         journal.retain(operation.clone()).unwrap();
+        let initiator = admin.verifying_key();
+        let custodian = member.verifying_key();
+        assert!(
+            journal
+                .approval_decision(
+                    operation.id,
+                    anchor,
+                    &auth,
+                    initiator,
+                    ApprovalContext::Daily
+                )
+                .is_err()
+        );
+        let ApprovalDecision::SignGenesis(pending) = journal
+            .approval_decision(
+                operation.id,
+                anchor,
+                &auth,
+                custodian,
+                ApprovalContext::ConfirmGenesis,
+            )
+            .unwrap()
+        else {
+            panic!("a new appointment needs its own genesis signature")
+        };
+        assert!(pending.sign(&member).is_err());
+        let ApprovalDecision::SignGenesis(pending) = journal
+            .approval_decision(
+                operation.id,
+                anchor,
+                &auth,
+                custodian,
+                ApprovalContext::ConfirmGenesis,
+            )
+            .unwrap()
+        else {
+            panic!("no approval has been committed")
+        };
+        let approval = pending.sign(&root).unwrap();
         auth.accept(&approval.record).unwrap();
         let receipt = auth
             .headers()
@@ -761,41 +1004,44 @@ mod operations_tests {
             .collect::<Vec<_>>();
         journal.approve(approval.clone(), receipt.clone()).unwrap();
         journal.approve(approval.clone(), receipt).unwrap();
-        let demotion = DeviceOperation::propose(
+        let access = crate::service_policy::ServiceAccess {
+            local: admin.verifying_key(),
+            auth: auth.clone(),
+            ledger: crate::service_policy::ServiceLedger::replay(anchor, &auth, &[]).unwrap(),
+        };
+        let demotion = DeviceOperation::propose_from_access(
             anchor,
-            &auth,
-            admin.verifying_key(),
+            &access,
             DeviceAction::DemoteAdministrator,
             member.verifying_key(),
         )
         .unwrap();
+        assert_eq!(
+            demotion.description.service_frontier_cutoff,
+            Some(access.ledger.service_frontier_cutoff().unwrap())
+        );
         auth.accept(&demotion.approve(anchor, &auth, &root).unwrap().record)
             .unwrap();
         assert!(!approval.effect_current(&auth));
-        assert_eq!(
-            journal
-                .get(operation.id)
-                .unwrap()
-                .approval
-                .as_ref()
-                .unwrap()
-                .record_id(),
-            original
-        );
         journal.verify(anchor).unwrap();
         let restored: OperationJournal =
             serde_json::from_str(&serde_json::to_string(&journal).unwrap()).unwrap();
         restored.verify(anchor).unwrap();
         assert_eq!(restored.entries.len(), 1);
-        assert_eq!(
+        assert!(matches!(
+            restored.approval_decision(operation.id, anchor, &auth, custodian, ApprovalContext::ConfirmGenesis).unwrap(),
+            ApprovalDecision::Reuse(original) if original == &approval
+        ));
+        assert!(
             restored
-                .get(operation.id)
-                .unwrap()
-                .approval
-                .as_ref()
-                .unwrap()
-                .record_id(),
-            original
+                .approval_decision(
+                    operation.id,
+                    anchor,
+                    &auth,
+                    initiator,
+                    ApprovalContext::Daily
+                )
+                .is_err()
         );
     }
 
@@ -895,35 +1141,94 @@ mod operations_tests {
     }
 
     #[test]
-    fn confirmation_queries_share_ordinary_and_genesis_result_eligibility() {
-        let (_root, _admin, member, anchor, auth) = network();
-        let operation = DeviceOperation::propose(
-            anchor,
-            &auth,
-            member.verifying_key(),
-            DeviceAction::Leave,
-            member.verifying_key(),
-        )
-        .unwrap();
+    fn daily_leave_retries_reuse_the_original_only_for_the_initiator() {
+        let (_root, admin, member, anchor, mut auth) = network();
+        let local = member.verifying_key();
+        let other = admin.verifying_key();
+        let operation =
+            DeviceOperation::propose(anchor, &auth, local, DeviceAction::Leave, local).unwrap();
+        let id = operation.id;
         let mut journal = OperationJournal::default();
-        journal.retain(operation.clone()).unwrap();
-        assert!(journal.get(operation.id).unwrap().confirmation().is_err());
-        let approval = operation.approve(anchor, &auth, &member).unwrap();
-        let mut completed_auth = auth.clone();
-        completed_auth.accept(&approval.record).unwrap();
-        let history = completed_auth
-            .headers()
-            .iter()
-            .cloned()
-            .map(|r| (r, None))
-            .collect();
+        journal.retain(operation).unwrap();
+        assert!(
+            journal
+                .approval_decision(id, anchor, &auth, other, ApprovalContext::Daily)
+                .is_err()
+        );
+        assert!(
+            journal
+                .approval_decision(id, anchor, &auth, local, ApprovalContext::ConfirmGenesis)
+                .is_err()
+        );
+        let ApprovalDecision::SignDaily(pending) = journal
+            .approval_decision(id, anchor, &auth, local, ApprovalContext::Daily)
+            .unwrap()
+        else {
+            panic!("a new ordinary leave is signed by the initiator")
+        };
+        let approval = pending.sign(&member).unwrap();
+        auth.accept(&approval.record).unwrap();
+        let history = auth.headers().iter().cloned().map(|r| (r, None)).collect();
         journal.approve(approval.clone(), history).unwrap();
         let reopened: OperationJournal =
             serde_json::from_slice(&serde_json::to_vec(&journal).unwrap()).unwrap();
         reopened.verify(anchor).unwrap();
-        assert_eq!(
-            reopened.get(operation.id).unwrap().confirmation().unwrap(),
-            Some(&approval)
+        for context in [ApprovalContext::Daily, ApprovalContext::ConfirmGenesis] {
+            assert!(
+                matches!(reopened.approval_decision(id, anchor, &auth, local, context).unwrap(),
+                    ApprovalDecision::Reuse(original) if original == &approval
+                )
+            );
+        }
+        assert!(
+            reopened
+                .approval_decision(id, anchor, &auth, other, ApprovalContext::Daily)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn another_operation_or_a_damaged_signature_cannot_supply_a_retry() {
+        let (root, admin, member, anchor, auth) = network();
+        let local = admin.verifying_key();
+        let propose = || {
+            DeviceOperation::propose(
+                anchor,
+                &auth,
+                local,
+                DeviceAction::AppointAdministrator,
+                member.verifying_key(),
+            )
+            .unwrap()
+        };
+        let first = propose();
+        let another = propose();
+        let id = first.id;
+        let other_id = another.id;
+        let signed = first.approve(anchor, &auth, &root).unwrap();
+        let mut journal = OperationJournal::default();
+        journal.retain(first).unwrap();
+        journal.retain(another).unwrap();
+        // Exercise the decision on mismatched and corrupt persisted entries.
+        journal.entries[1].approval = Some(signed.clone());
+        assert!(
+            journal
+                .approval_decision(
+                    other_id,
+                    anchor,
+                    &auth,
+                    local,
+                    ApprovalContext::ConfirmGenesis
+                )
+                .is_err()
+        );
+        let mut corrupt = signed;
+        corrupt.signature[0] ^= 1;
+        journal.entries[0].approval = Some(corrupt);
+        assert!(
+            journal
+                .approval_decision(id, anchor, &auth, local, ApprovalContext::ConfirmGenesis)
+                .is_err()
         );
     }
 

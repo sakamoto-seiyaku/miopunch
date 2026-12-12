@@ -1,3 +1,6 @@
+#[path = "relay_gate.rs"]
+mod relay_gate;
+
 use super::*;
 use crate::common::MemberSignalingFixture;
 use miopunch_native_probe::member_transport::MemberSignalingTransport;
@@ -106,7 +109,7 @@ async fn physical_relays_leave_one_contact_opportunity_in_the_original_dial() {
         Duration::from_millis(100),
     )
     .await;
-    let late_gate = delayed_relay::RelayGate::new(healthy_server.http_addr().unwrap()).await;
+    let late_gate = relay_gate::RelayGate::new(healthy_server.http_addr().unwrap()).await;
     let late_relay: RelayUrl = format!("http://{}", late_gate.address).parse().unwrap();
     late_gate.hold_new();
     let cases = [

@@ -62,6 +62,9 @@ mod defaults;
 mod metrics;
 mod options;
 mod probes;
+#[cfg(not(wasm_browser))]
+#[path = "net_report_qad.rs"]
+mod qad_round;
 mod report;
 mod reportgen;
 
@@ -70,6 +73,8 @@ mod reportgen;
 #[stack_error(derive, add_meta)]
 #[non_exhaustive]
 enum QadProbeError {
+    #[error("Relay destination is excluded from physical UDP")]
+    ExcludedAddress,
     #[error("Failed to resolve relay address")]
     GetRelayAddr {
         source: self::reportgen::GetRelayAddrError,
@@ -263,6 +268,8 @@ impl Client {
         opts: Options,
         metrics: Arc<Metrics>,
     ) -> Self {
+        #[cfg(not(wasm_browser))]
+        iroh_relay::client::set_dial_ip_filter(netwatch::interfaces::is_excluded_virtual_ip);
         let probes = opts.as_protocols();
 
         #[cfg(not(wasm_browser))]
@@ -440,166 +447,16 @@ impl Client {
         do_full: bool,
         shutdown_token: CancellationToken,
     ) -> Vec<ProbeReport> {
-        let Some(ref quic_client) = self.socket_state.quic_client else {
-            return Vec::new();
-        };
-
-        if do_full {
-            // clear out existing connections if we are doing a full reset
-            self.qad_conns.clear();
-        }
-
-        if let Some((url, conn)) = &self.qad_conns.v4 {
-            // verify conn is still around
-            if let Some(reason) = conn.conn.close_reason() {
-                trace!(?url, "QAD v4 conn closed: {}", reason);
-                self.qad_conns.v4.take();
-            }
-        }
-        if let Some((url, conn)) = &self.qad_conns.v6 {
-            // verify conn is still around
-            if let Some(reason) = conn.conn.close_reason() {
-                trace!(?url, "QAD v6 conn closed: {}", reason);
-                self.qad_conns.v6.take();
-            }
-        }
-
-        let v4_report = self.qad_conns.current_v4();
-        let v6_report = self.qad_conns.current_v6();
-        let needs_v4_probe = v4_report.is_none();
-        let needs_v6_probe = v6_report.is_some() != if_state.have_v6;
-
-        let mut reports = Vec::new();
-
-        if let Some(report) = v4_report {
-            reports.push(report);
-        }
-        if let Some(report) = v6_report {
-            reports.push(report);
-        }
-
-        if !needs_v4_probe && !needs_v6_probe {
-            return reports;
-        }
-
-        trace!("spawning QAD probes");
-
-        // A bounded window permits later approved stations to replace failed
-        // ones without extending this periodic observation opportunity.
-        const MAX_RELAYS: usize = 5;
-        let mut jobs = Vec::new();
-        for relay in self.relay_map.relays::<Vec<_>>() {
-            // Host interfaces alone do not imply that this endpoint has a
-            // transport for both families.
-            if if_state.have_v4 && needs_v4_probe && self.probes.contains(&Probe::QadIpv4) {
-                jobs.push((relay.clone(), iroh_relay::ObservationFamily::Ipv4));
-            }
-            if if_state.have_v6 && needs_v6_probe && self.probes.contains(&Probe::QadIpv6) {
-                jobs.push((relay, iroh_relay::ObservationFamily::Ipv6));
-            }
-        }
-        let mut v4_jobs = Vec::new();
-        let mut v6_jobs = Vec::new();
-        for job in jobs {
-            if job.1 == iroh_relay::ObservationFamily::Ipv4 {
-                v4_jobs.push(job);
-            } else {
-                v6_jobs.push(job);
-            }
-        }
-        let counts = [v4_jobs.len(), v6_jobs.len()];
-        let destinations: [_; 2] = std::array::from_fn(|_| {
-            ObservationDestinations::new(crate::endpoint::nat_plan::MAX_OBSERVATIONS)
-        });
-        let deadline = Instant::now() + QAD_PROBE_TIMEOUT;
-        let probe = |(relay, family)| {
-            let index = usize::from(family == iroh_relay::ObservationFamily::Ipv6);
-            let waves = counts[index]
-                .min(crate::endpoint::nat_plan::MAX_OBSERVATIONS)
-                .div_ceil(MAX_RELAYS)
-                .max(1) as u32;
-            let probe_budget = QAD_PROBE_TIMEOUT / waves;
-            let client = quic_client.clone();
-            let dns = self.socket_state.dns_resolver.clone();
-            let cancel = shutdown_token.child_token();
-            let destinations = &destinations[index];
-            async move {
-                let operation = async {
-                    let (relay, destination) =
-                        resolve_mapping_observer(relay, &dns, family).await?;
-                    if Instant::now() >= deadline {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "periodic QAD round expired before dial",
-                        ));
-                    }
-                    if !destinations.admit(destination) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::AlreadyExists,
-                            "duplicate or over-budget periodic observer",
-                        ));
-                    }
-                    match family {
-                        iroh_relay::ObservationFamily::Ipv4 => {
-                            run_probe_v4(relay, client, dns, cancel, None)
-                                .await
-                                .map_err(std::io::Error::other)
-                        }
-                        iroh_relay::ObservationFamily::Ipv6 => {
-                            run_probe_v6(relay, client, dns, cancel, None)
-                                .await
-                                .map_err(std::io::Error::other)
-                        }
-                    }
-                };
-                let result = periodic_qad_probe(deadline, probe_budget, operation).await;
-                (family, result)
-            }
-        };
-        let v4 = futures_util::StreamExt::buffer_unordered(
-            futures_util::stream::iter(v4_jobs).map(&probe),
-            MAX_RELAYS,
-        );
-        let v6 = futures_util::StreamExt::buffer_unordered(
-            futures_util::stream::iter(v6_jobs).map(&probe),
-            MAX_RELAYS,
-        );
-        let mut probes = futures_util::stream::select(v4, v6);
-        loop {
-            let result = tokio::select! {
-                biased;
-                _ = shutdown_token.cancelled() => break,
-                result = futures_util::StreamExt::next(&mut probes) => result,
-            };
-            let Some((family, result)) = result else {
-                break;
-            };
-            match result {
-                Some(Ok((report, conn))) => {
-                    let url = report.relay.clone();
-                    let slot = match family {
-                        iroh_relay::ObservationFamily::Ipv4 => {
-                            reports.push(ProbeReport::QadIpv4(report));
-                            &mut self.qad_conns.v4
-                        }
-                        iroh_relay::ObservationFamily::Ipv6 => {
-                            reports.push(ProbeReport::QadIpv6(report));
-                            &mut self.qad_conns.v6
-                        }
-                    };
-                    if slot.is_none() {
-                        *slot = Some((url, conn));
-                    } else {
-                        conn.conn
-                            .close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
-                    }
-                }
-                Some(Err(error)) => debug!(?family, "QAD station failed: {error:#}"),
-                None => debug!(?family, "QAD station time slice expired"),
-            }
-        }
-
-        reports
+        qad_round::run(
+            &mut self.qad_conns,
+            &self.socket_state,
+            &self.relay_map,
+            &self.probes,
+            if_state,
+            do_full,
+            &shutdown_token,
+        )
+        .await
     }
 
     /// Check if we have enough information to consider the current report "good enough".
@@ -767,21 +624,6 @@ impl Client {
     }
 }
 
-/// Do not start a queued station after the round has expired. Tokio's timeout
-/// polls the operation first, even when given a zero duration.
-#[cfg(not(wasm_browser))]
-async fn periodic_qad_probe<F: std::future::Future>(
-    deadline: Instant,
-    budget: Duration,
-    operation: F,
-) -> Option<F::Output> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return None;
-    }
-    time::timeout(remaining.min(budget), operation).await.ok()
-}
-
 /// One physical-observation budget, shared by QAD and STUN before submission.
 #[cfg(not(wasm_browser))]
 pub(crate) struct ObservationDestinations {
@@ -819,6 +661,9 @@ async fn resolve_mapping_observer(
             .map(SocketAddr::V6),
     }
     .map_err(std::io::Error::other)?;
+    if netwatch::interfaces::is_excluded_virtual_ip(destination.ip()) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
     let mut relay = (*relay).clone();
     if let Some(quic) = &mut relay.quic {
         match destination.ip() {
@@ -981,6 +826,9 @@ async fn run_probe_v4(
         .await
         .map_err(|source| e!(QadProbeError::GetRelayAddr { source }))?;
 
+    if netwatch::interfaces::is_excluded_virtual_ip((*relay_addr.ip()).into()) {
+        return Err(e!(QadProbeError::ExcludedAddress));
+    }
     trace!(?relay_addr, "resolved relay server address");
     let host = relay_tls_server_name(&relay).ok_or_else(|| e!(QadProbeError::MissingHost))?;
     let started = Instant::now();
@@ -1056,6 +904,9 @@ async fn run_probe_v6(
         .await
         .map_err(|source| e!(QadProbeError::GetRelayAddr { source }))?;
 
+    if netwatch::interfaces::is_excluded_virtual_ip((*relay_addr.ip()).into()) {
+        return Err(e!(QadProbeError::ExcludedAddress));
+    }
     trace!(?relay_addr, "resolved relay server address");
     let host = relay_tls_server_name(&relay).ok_or_else(|| e!(QadProbeError::MissingHost))?;
     let context: &(dyn std::any::Any + Sync) = qad.map_or(&(), |qad| qad);
@@ -1181,159 +1032,6 @@ mod tests {
             let relay = RelayConfig::from(url.parse::<RelayUrl>().unwrap());
             assert_eq!(relay_tls_server_name(&relay).as_deref(), Some(expected));
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn periodic_qad_respects_station_and_round_deadlines() {
-        let started = Instant::now();
-        let deadline = started + Duration::from_secs(8);
-        let slice = Duration::from_secs(4);
-        let slow = periodic_qad_probe(deadline, slice, async {
-            time::sleep(Duration::from_secs(5)).await;
-            true
-        })
-        .await;
-        assert_eq!(slow, None);
-        assert!(Instant::now() >= started + slice);
-        assert_eq!(
-            periodic_qad_probe(deadline, slice, async { true }).await,
-            Some(true)
-        );
-
-        time::sleep_until(deadline).await;
-        let mut polled = false;
-        let late = periodic_qad_probe(deadline, slice, async {
-            polled = true;
-            true
-        })
-        .await;
-        assert_eq!(late, None);
-        assert!(!polled, "an expired round must not start another station");
-    }
-
-    #[tokio::test]
-    async fn qad_skips_disabled_family_but_keeps_dns_fallback_when_enabled() {
-        use std::{
-            net::Ipv6Addr,
-            sync::atomic::{AtomicUsize, Ordering},
-        };
-
-        use iroh_dns::dns::{BoxIter, DnsError, Resolver, TxtRecordData};
-        use n0_future::boxed::BoxFuture;
-        use tokio::sync::Notify;
-
-        #[derive(Clone, Debug)]
-        struct PendingResolver {
-            v4_lookups: Arc<AtomicUsize>,
-            v6_lookups: Arc<AtomicUsize>,
-            v6_started: Arc<Notify>,
-        }
-
-        impl Resolver for PendingResolver {
-            fn lookup_ipv4(&self, _host: String) -> BoxFuture<Result<BoxIter<Ipv4Addr>, DnsError>> {
-                self.v4_lookups.fetch_add(1, Ordering::Relaxed);
-                Box::pin(std::future::pending())
-            }
-
-            fn lookup_ipv6(&self, _host: String) -> BoxFuture<Result<BoxIter<Ipv6Addr>, DnsError>> {
-                self.v6_lookups.fetch_add(1, Ordering::Relaxed);
-                self.v6_started.notify_one();
-                Box::pin(std::future::pending())
-            }
-
-            fn lookup_txt(
-                &self,
-                _host: String,
-            ) -> BoxFuture<Result<BoxIter<TxtRecordData>, DnsError>> {
-                panic!("QAD does not use TXT lookups")
-            }
-
-            fn clear_cache(&self) {}
-
-            fn reset(&self) -> Box<dyn Resolver> {
-                Box::new(self.clone())
-            }
-        }
-
-        let resolver = PendingResolver {
-            v4_lookups: Arc::new(AtomicUsize::new(0)),
-            v6_lookups: Arc::new(AtomicUsize::new(0)),
-            v6_started: Arc::new(Notify::new()),
-        };
-        let dns = DnsResolver::custom(resolver.clone());
-        let (server, mut relay) = test_utils::relay().await;
-        relay.url = "https://localhost/".parse().unwrap();
-        relay.quic.as_mut().unwrap().dial_addresses.ipv4 = Some(Ipv4Addr::LOCALHOST);
-        let mut v6_relay = relay.clone();
-        let v6_addresses = &mut v6_relay.quic.as_mut().unwrap().dial_addresses;
-        v6_addresses.ipv4 = None;
-        v6_addresses.ipv6 = Some(Ipv6Addr::LOCALHOST);
-        let relay_map = RelayMap::from(relay);
-        let ep = noq::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        let tls = CaTlsConfig::insecure_skip_verify()
-            .client_config(default_provider())
-            .unwrap();
-        let qad = QuicConfig {
-            client: QuicClient::new(ep.clone(), tls.clone()),
-            ipv4: true,
-            ipv6: false,
-        };
-        let options = Options::new(tls.clone()).quic_config(Some(qad.clone()));
-        let mut client = Client::new(dns.clone(), relay_map.clone(), options, Default::default());
-        let if_state = IfStateDetails::fake();
-        let reports = time::timeout(
-            Duration::from_secs(5),
-            client.spawn_qad_probes(&if_state, true, CancellationToken::new()),
-        )
-        .await
-        .expect("an unavailable family must not delay the IPv4 result");
-        assert!(
-            reports
-                .iter()
-                .any(|report| matches!(report, ProbeReport::QadIpv4(_)))
-        );
-        assert_eq!(resolver.v4_lookups.load(Ordering::Relaxed), 0);
-        assert_eq!(resolver.v6_lookups.load(Ordering::Relaxed), 0);
-        drop(client);
-
-        let options = Options::new(tls.clone()).quic_config(Some(QuicConfig {
-            ipv6: true,
-            ..qad.clone()
-        }));
-        let mut client = Client::new(dns.clone(), relay_map, options, Default::default());
-        let cancel = CancellationToken::new();
-        let stop_after_dns = async {
-            time::timeout(Duration::from_secs(5), resolver.v6_started.notified())
-                .await
-                .expect("enabled IPv6 must use DNS when no address is configured");
-            cancel.cancel();
-        };
-        let (reports, ()) = tokio::join!(
-            client.spawn_qad_probes(&if_state, true, cancel.clone()),
-            stop_after_dns,
-        );
-        assert!(resolver.v6_lookups.load(Ordering::Relaxed) > 0);
-        drop(reports);
-        drop(client);
-
-        let options = Options::new(tls).quic_config(Some(QuicConfig {
-            ipv4: false,
-            ipv6: true,
-            ..qad
-        }));
-        let mut client = Client::new(dns, RelayMap::from(v6_relay), options, Default::default());
-        let reports = time::timeout(
-            Duration::from_secs(5),
-            client.spawn_qad_probes(&if_state, true, CancellationToken::new()),
-        )
-        .await
-        .expect("a disabled IPv4 family must not start a DNS lookup");
-        assert!(reports.is_empty());
-        assert_eq!(resolver.v4_lookups.load(Ordering::Relaxed), 0);
-        drop(client);
-        ep.close(0u32.into(), b"QAD family test complete");
-        ep.wait_idle().await;
-        server.shutdown().await.unwrap();
     }
 
     #[tokio::test]

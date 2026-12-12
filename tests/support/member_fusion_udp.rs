@@ -1832,9 +1832,14 @@ async fn accepting_side_can_probe_a_locally_known_address_and_reuse_it() {
     let pair = Pair::new(LOOPBACK, LOW_RELAY_DELAY, PathPreference::Quality).await;
     let sockets = pair.addresses();
     wait_for("initial standby candidate exchange", BUSINESS_LIMIT, || {
-        exchanges(&pair.connections)
-            .into_iter()
-            .all(|frames| frames > 0)
+        // A transmitted advertisement may still be in flight on the delayed
+        // relay. Measure additional exchanges only after both sides saw it
+        // and the corresponding reach-out.
+        let [client, server] = pair.connections.each_ref().map(|conn| conn.stats());
+        client.frame_tx.reach_out > 0
+            && server.frame_tx.add_address > 0
+            && server.frame_rx.reach_out >= client.frame_tx.reach_out
+            && client.frame_rx.add_address >= server.frame_tx.add_address
     })
     .await;
     let initial_exchanges = exchanges(&pair.connections);

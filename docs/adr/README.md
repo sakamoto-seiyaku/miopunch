@@ -6,7 +6,7 @@
 
 - [0001 · 网络身份绑定创世凭证](0001-network-identity-genesis-credential.md)
 - [0008 · 创世恢复凭证同时固定根私钥与 canonical Create](0008-genesis-recovery-credential-pins-create.md)
-- [0013 · 创世恢复卡不强制额外密码，加密文件作为可选导出](0013-genesis-recovery-card-without-mandatory-password.md)
+- [0013 · 创世恢复卡默认以口令加密，明文仅用于显式纸质冷备](0013-genesis-recovery-card-without-mandatory-password.md)
 - [0015 · 创世高权限操作逐项确认](0015-confirm-each-genesis-operation.md)
 - [0002 · 所有 precode 绑定唯一核销节点](0002-precode-single-redemption-node.md)
 - [0004 · 用共同准入秘密限制恢复引导](0004-network-admission-secret.md)
@@ -29,6 +29,8 @@
 - [0023 · 成员数据中继默认开启](0023-default-member-data-relay.md)
 - [0024 · 成员文件保留中继吞吐门槛，不设文件专用发送窗口](0024-file-channel-window.md)
 - [0026 · 全双工同路径确认、统一地址作用域与双端协同选路](0026-symmetric-multipath-ack-and-path-coordination.md)
+- [0029 · 虚拟组网采用共享成员 QUIC DATAGRAM、L1 确定性 VIP、L3 子网路由与 4via6](0029-virtual-network-l1-tun-and-l3-subnet-routing.md)
+- [0030 · 无人值守启动信任 OS，受保护传输只接受 256-bit 流量套件](0030-local-trust-boundary-and-256bit-transport-security.md)
 
 ## 客户端与宿主
 
@@ -37,6 +39,8 @@
 - [0025 · 桌面串流使用独立实时成员流、原生硬解窗口并与跨屏输入自动互斥](0025-desktop-stream-session-and-input-arbitration.md)
 - [0027 · 桌面串流采用四通道低延迟 QUIC、D3D11 零拷贝呈像、系统音频回环与 Parsec 风格控制策略](0027-parsec-aligned-desktop-stream-pipeline.md)
 - [0028 · Windows 宿主采用后台服务、高权限桌面代理与用户伴随进程分离](0028-windows-service-desktop-agent-and-user-companion.md)
+- [0031 · 宿主共用类型化本地控制契约，CLI 与节点同版交付](0031-unified-local-api-and-cross-platform-cli.md)
+- [0032 · Android 原生宿主持有节点，VPN 仅作成员和子网消费端](0032-android-client-vpn-and-platform-bridges.md)
 
 ## 已取代的选型
 

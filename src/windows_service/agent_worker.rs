@@ -335,39 +335,6 @@ pub trait AgentBackend: Send + Sync + 'static {
     fn on_exclude_pid_changed(&self, _pid: Option<u32>) {}
 }
 
-struct RunningStream {
-    stream_id: u64,
-    input_generation: u64,
-    cancel: CancellationToken,
-    settings_tx: watch::Sender<StreamSettings>,
-    telemetry_tx: watch::Sender<TransportSample>,
-    media_backlog_resets: Arc<AtomicU64>,
-    audio_enabled: Arc<AtomicBool>,
-    keyframe_requested: Arc<AtomicBool>,
-    handle: Option<Box<dyn AgentStreamHandle>>,
-}
-
-impl RunningStream {
-    async fn stop(self, egress: &PriorityEgressTx) {
-        self.finish(egress, None).await;
-    }
-
-    async fn finish(mut self, egress: &PriorityEgressTx, failure: Option<String>) {
-        self.cancel.cancel();
-        egress.bind_idr_rearm_flag(None);
-        egress.close_media_session(SessionScope {
-            stream_id: self.stream_id,
-        });
-        if let Some(message) = failure {
-            AgentDesktopEvents::new(egress.clone()).send_stream_failed(self.stream_id, message);
-        }
-        if let Some(mut handle) = self.handle.take() {
-            report_stream_release(egress, self.stream_id, handle.release_inputs());
-            handle.shutdown().await;
-        }
-    }
-}
-
 #[cfg(any(windows, test))]
 async fn wait_for_capture_worker(
     worker_done: &mut Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
@@ -382,7 +349,17 @@ async fn wait_for_capture_worker(
     result.unwrap_or_else(|_| Err(io::Error::other("desktop capture worker panicked")))
 }
 
-struct StartingStream {
+type StreamHandle = Box<dyn AgentStreamHandle>;
+
+enum StreamWorker {
+    Starting(tokio::task::JoinHandle<io::Result<StreamHandle>>),
+    Active {
+        input_generation: u64,
+        handle: StreamHandle,
+    },
+}
+
+struct CurrentStream {
     stream_id: u64,
     cancel: CancellationToken,
     settings_tx: watch::Sender<StreamSettings>,
@@ -390,37 +367,273 @@ struct StartingStream {
     media_backlog_resets: Arc<AtomicU64>,
     audio_enabled: Arc<AtomicBool>,
     keyframe_requested: Arc<AtomicBool>,
-    task: tokio::task::JoinHandle<io::Result<Box<dyn AgentStreamHandle>>>,
+    worker: StreamWorker,
 }
 
-async fn cancel_and_join_starting(starting: StartingStream, egress_tx: &PriorityEgressTx) {
-    starting.cancel.cancel();
-    egress_tx.bind_idr_rearm_flag(None);
-    egress_tx.close_media_session(SessionScope {
-        stream_id: starting.stream_id,
-    });
-    let mut task = starting.task;
-    match timeout(STREAM_START_CANCEL_JOIN_TIMEOUT, &mut task).await {
-        Ok(Ok(Ok(mut handle))) => {
-            report_stream_release(egress_tx, starting.stream_id, handle.release_inputs());
-            handle.shutdown().await;
+enum StreamControl {
+    Settings(StreamSettings),
+    Keyframe,
+    Telemetry(TransportSample, u64),
+    Audio(bool),
+}
+
+struct RetiredCapture {
+    stream_id: u64,
+    egress: PriorityEgressTx,
+    handle: StreamHandle,
+}
+
+impl RetiredCapture {
+    async fn shutdown(mut self) {
+        let stream_id = self.stream_id;
+        if let Err(error) = self.handle.release_inputs() {
+            warn!(stream_id, %error, "could not schedule release of stream input");
+            self.egress.send_input_feedback(AgentInputFeedback::Status {
+                stream_id: Some(stream_id),
+                desktop: None,
+                result: Err(InputFailure::new("schedule stream input release", error)),
+            });
         }
-        Ok(_) => {}
-        Err(_) => {
-            task.abort();
-            let _ = task.await;
-        }
+        self.handle.shutdown().await;
     }
 }
 
-fn report_stream_release(egress: &PriorityEgressTx, stream_id: u64, result: io::Result<()>) {
-    if let Err(error) = result {
-        warn!(stream_id, %error, "could not schedule release of stream input");
-        egress.send_input_feedback(AgentInputFeedback::Status {
-            stream_id: Some(stream_id),
-            desktop: None,
-            result: Err(InputFailure::new("schedule stream input release", error)),
+struct DesktopStreamSession<B> {
+    backend: Arc<B>,
+    events: AgentDesktopEvents,
+    connection: CancellationToken,
+    host_mute: watch::Sender<bool>,
+    exclude_pid: watch::Sender<Option<u32>>,
+    current: Option<CurrentStream>,
+}
+
+impl<B: AgentBackend> DesktopStreamSession<B> {
+    fn new(backend: Arc<B>, events: AgentDesktopEvents, connection: CancellationToken) -> Self {
+        Self {
+            backend,
+            events,
+            connection,
+            // Match the host auto-mute default until the Service sends its preference.
+            host_mute: watch::channel(true).0,
+            exclude_pid: watch::channel(None).0,
+            current: None,
+        }
+    }
+
+    fn set_host_mute(&self, enabled: bool) {
+        let _ = self.host_mute.send_replace(enabled);
+    }
+
+    fn set_exclude_pid(&self, pid: Option<u32>) {
+        let _ = self.exclude_pid.send_replace(pid);
+        self.backend.on_exclude_pid_changed(pid);
+    }
+
+    async fn start(&mut self, stream_id: u64, settings: StreamSettings, host_mute: bool) {
+        self.stop().await;
+        self.set_host_mute(host_mute);
+        let (settings_tx, settings_rx) = watch::channel(settings);
+        let (telemetry_tx, telemetry_rx) = watch::channel(TransportSample::default());
+        let media_backlog_resets = Arc::new(AtomicU64::new(0));
+        let keyframe_requested = Arc::new(AtomicBool::new(false));
+        let audio_enabled = Arc::new(AtomicBool::new(true));
+        let cancel = self.connection.child_token();
+        let egress = self.events.egress();
+        egress.open_media_session(SessionScope { stream_id });
+        egress.bind_idr_rearm_flag(Some(keyframe_requested.clone()));
+        let req = AgentStreamStartRequest {
+            stream_id,
+            settings,
+            host_mute_rx: self.host_mute.subscribe(),
+            exclude_pid_rx: self.exclude_pid.subscribe(),
+            settings_rx,
+            telemetry_rx,
+            media_backlog_resets: media_backlog_resets.clone(),
+            keyframe_requested: keyframe_requested.clone(),
+            audio_enabled: audio_enabled.clone(),
+            egress: egress.clone(),
+            cancel: cancel.clone(),
+        };
+        let backend = self.backend.clone();
+        let task = tokio::spawn(async move { backend.start_stream(req).await });
+        self.current = Some(CurrentStream {
+            stream_id,
+            cancel,
+            settings_tx,
+            telemetry_tx,
+            media_backlog_resets,
+            audio_enabled,
+            keyframe_requested,
+            worker: StreamWorker::Starting(task),
         });
+    }
+
+    fn matching(&mut self, stream_id: u64) -> Option<&mut CurrentStream> {
+        self.current.as_mut().filter(|s| s.stream_id == stream_id)
+    }
+
+    fn control(&mut self, stream_id: u64, control: StreamControl) {
+        let Some(stream) = self.matching(stream_id) else {
+            return;
+        };
+        // Both phases share the same watches and flags: promotion cannot lose an update.
+        match control {
+            StreamControl::Settings(settings) => {
+                let _ = stream.settings_tx.send(settings);
+            }
+            StreamControl::Keyframe => stream.keyframe_requested.store(true, Ordering::Release),
+            StreamControl::Telemetry(sample, backlog_resets) => {
+                stream
+                    .media_backlog_resets
+                    .store(backlog_resets, Ordering::Release);
+                let _ = stream.telemetry_tx.send(sample);
+            }
+            StreamControl::Audio(enabled) => stream.audio_enabled.store(enabled, Ordering::Release),
+        }
+    }
+
+    // Promotion is synchronous after the join. Only return from this cancellable wait
+    // when a retired handle needs uninterrupted release and shutdown outside select!.
+    async fn wait_for_retired_capture(&mut self) -> RetiredCapture {
+        loop {
+            let Some(stream) = &mut self.current else {
+                return std::future::pending().await;
+            };
+            let stream_id = stream.stream_id;
+            let handle = match &mut stream.worker {
+                StreamWorker::Starting(task) => {
+                    let result = task
+                        .await
+                        .unwrap_or_else(|_| Err(io::Error::other("stream startup task panicked")));
+                    let cancelled = stream.cancel.is_cancelled();
+                    match result {
+                        Ok(handle) if !cancelled => {
+                            stream.worker = StreamWorker::Active {
+                                input_generation: 1,
+                                handle,
+                            };
+                            continue;
+                        }
+                        Ok(handle) => {
+                            drop(self.retire());
+                            handle
+                        }
+                        Err(err) => {
+                            drop(self.retire());
+                            if !cancelled {
+                                self.events.send_stream_failed(stream_id, err.to_string());
+                            }
+                            continue;
+                        }
+                    }
+                }
+                StreamWorker::Active { handle, .. } => {
+                    let message = match handle.wait_for_capture_exit().await {
+                        Ok(()) => "desktop capture worker exited unexpectedly".to_owned(),
+                        Err(err) => err.to_string(),
+                    };
+                    let retired = self.retire().expect("capture belonged to current stream");
+                    self.events.send_stream_failed(stream_id, message);
+                    let StreamWorker::Active { handle, .. } = retired.worker else {
+                        unreachable!("only an active stream can report capture exit");
+                    };
+                    handle
+                }
+            };
+            return RetiredCapture {
+                stream_id,
+                egress: self.events.egress().clone(),
+                handle,
+            };
+        }
+    }
+
+    async fn release_input(&mut self, stream_id: u64, generation: u64) {
+        if let Some(StreamWorker::Active {
+            input_generation,
+            handle,
+        }) = self.matching(stream_id).map(|s| &mut s.worker)
+        {
+            *input_generation = generation.max(*input_generation);
+            if let Err(err) = handle.release_inputs() {
+                self.fail_input(stream_id, format!("stream input release failed: {err}"))
+                    .await;
+            }
+        }
+    }
+
+    async fn viewer_event(&mut self, stream_id: u64, generation: u64, event: ViewerEvent) {
+        if let Some(StreamWorker::Active {
+            input_generation,
+            handle,
+        }) = self.matching(stream_id).map(|s| &mut s.worker)
+            && generation >= *input_generation
+            && let Err(err) = handle.apply_viewer_event(event)
+        {
+            if err.kind() == io::ErrorKind::WouldBlock {
+                // The input queue already fenced the burst and scheduled its release.
+                warn!(stream_id, %err, "stream input queue saturated; released held inputs and dropped burst");
+            } else {
+                self.fail_input(stream_id, format!("stream input apply failed: {err}"))
+                    .await;
+            }
+        }
+    }
+
+    async fn fail_input(&mut self, stream_id: u64, reason: String) {
+        warn!(stream_id, %reason, "stopping stream after input error without tearing down Agent IPC");
+        self.stop().await;
+        self.events.send_stream_failed(stream_id, reason);
+    }
+
+    async fn stop_if_current(&mut self, stream_id: u64) {
+        if self.matching(stream_id).is_some() {
+            self.stop().await;
+        }
+    }
+
+    fn retire(&mut self) -> Option<CurrentStream> {
+        let stream = self.current.take()?;
+        stream.cancel.cancel();
+        let egress = self.events.egress();
+        egress.bind_idr_rearm_flag(None);
+        egress.close_media_session(SessionScope {
+            stream_id: stream.stream_id,
+        });
+        Some(stream)
+    }
+
+    async fn stop(&mut self) {
+        if let Some(stream) = self.retire() {
+            self.shutdown_worker(stream).await;
+        }
+    }
+
+    async fn shutdown_worker(&mut self, stream: CurrentStream) {
+        let handle = match stream.worker {
+            StreamWorker::Active { handle, .. } => handle,
+            StreamWorker::Starting(mut task) => {
+                let result = match timeout(STREAM_START_CANCEL_JOIN_TIMEOUT, &mut task).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        // Completion can win the race with abort; its handle still needs teardown.
+                        task.abort();
+                        task.await
+                    }
+                };
+                match result {
+                    Ok(Ok(handle)) => handle,
+                    _ => return,
+                }
+            }
+        };
+        RetiredCapture {
+            stream_id: stream.stream_id,
+            egress: self.events.egress().clone(),
+            handle,
+        }
+        .shutdown()
+        .await;
     }
 }
 
@@ -1121,13 +1334,7 @@ where
     )?;
     backend.start_desktop_input_forwarding(events.clone(), session_cancel.clone());
 
-    // Match docs/specs/services/stream.md default (host auto-mute enabled when unset)
-    // until Service pushes the persisted preference via StreamHostMuteChanged / StreamStart.
-    let (host_mute_tx, _) = watch::channel(true);
-    let (exclude_pid_tx, _) = watch::channel(None::<u32>);
-
-    let mut active_stream: Option<RunningStream> = None;
-    let mut starting_stream: Option<StartingStream> = None;
+    let mut stream = DesktopStreamSession::new(backend, events, session_cancel.clone());
     let mut ping_seq = 0u64;
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1162,68 +1369,7 @@ where
                 }
                 break;
             }
-            ready_res = async {
-                match starting_stream.as_mut() {
-                    Some(starting) => (&mut starting.task).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let Some(starting) = starting_stream.take() else {
-                    continue;
-                };
-                match ready_res {
-                    Ok(Ok(handle)) => {
-                        if starting.cancel.is_cancelled() {
-                            egress_tx.close_media_session(SessionScope { stream_id: starting.stream_id });
-                            let mut h = handle;
-                            report_stream_release(&egress_tx, starting.stream_id, h.release_inputs());
-                            h.shutdown().await;
-                        } else {
-                            active_stream = Some(RunningStream {
-                                stream_id: starting.stream_id,
-                                input_generation: 1,
-                                cancel: starting.cancel,
-                                settings_tx: starting.settings_tx,
-                                telemetry_tx: starting.telemetry_tx,
-                                media_backlog_resets: starting.media_backlog_resets,
-                                audio_enabled: starting.audio_enabled,
-                                keyframe_requested: starting.keyframe_requested,
-                                handle: Some(handle),
-                            });
-                        }
-                    }
-                    Ok(Err(err)) => {
-                        egress_tx.bind_idr_rearm_flag(None);
-                        egress_tx.close_media_session(SessionScope { stream_id: starting.stream_id });
-                        if !starting.cancel.is_cancelled() {
-                            events.send_stream_failed(starting.stream_id, err.to_string());
-                        }
-                    }
-                    Err(_) => {
-                        egress_tx.bind_idr_rearm_flag(None);
-                        egress_tx.close_media_session(SessionScope { stream_id: starting.stream_id });
-                        if !starting.cancel.is_cancelled() {
-                            events.send_stream_failed(
-                                starting.stream_id,
-                                "stream startup task panicked".to_owned(),
-                            );
-                        }
-                    }
-                }
-            }
-            capture_exit = async {
-                match active_stream.as_mut().and_then(|stream| stream.handle.as_mut()) {
-                    Some(handle) => handle.wait_for_capture_exit().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let active = active_stream.take().expect("capture worker belonged to an active stream");
-                let message = match capture_exit {
-                    Ok(()) => "desktop capture worker exited unexpectedly".to_owned(),
-                    Err(err) => err.to_string(),
-                };
-                active.finish(&egress_tx, Some(message)).await;
-            }
+            retired = stream.wait_for_retired_capture() => retired.shutdown().await,
             frame_res = reader.read_frame(&mut read_half) => {
                 match frame_res {
                     Ok(IpcFrame::Control(msg)) => {
@@ -1240,102 +1386,16 @@ where
                                 settings,
                                 host_mute_enabled,
                             } => {
-                                if let Some(prev) = starting_stream.take() {
-                                    cancel_and_join_starting(prev, &egress_tx).await;
-                                }
-                                if let Some(prev) = active_stream.take() {
-                                    prev.stop(&egress_tx).await;
-                                }
-                                let _ = host_mute_tx.send_replace(host_mute_enabled);
-                                let (settings_tx, settings_rx) = watch::channel(settings);
-                                let (telemetry_tx, telemetry_rx) =
-                                    watch::channel(TransportSample::default());
-                                let media_backlog_resets = Arc::new(AtomicU64::new(0));
-                                let keyframe_requested = Arc::new(AtomicBool::new(false));
-                                let audio_flag = Arc::new(AtomicBool::new(true));
-                                let stream_cancel = session_cancel.child_token();
-                                egress_tx.open_media_session(SessionScope { stream_id });
-                                egress_tx.bind_idr_rearm_flag(Some(Arc::clone(
-                                    &keyframe_requested,
-                                )));
-                                let req = AgentStreamStartRequest {
-                                    stream_id,
-                                    settings,
-                                    host_mute_rx: host_mute_tx.subscribe(),
-                                    exclude_pid_rx: exclude_pid_tx.subscribe(),
-                                    settings_rx,
-                                    telemetry_rx,
-                                    media_backlog_resets: Arc::clone(&media_backlog_resets),
-                                    keyframe_requested: Arc::clone(&keyframe_requested),
-                                    audio_enabled: Arc::clone(&audio_flag),
-                                    egress: egress_tx.clone(),
-                                    cancel: stream_cancel.clone(),
-                                };
-                                let backend_ref = Arc::clone(&backend);
-                                let task = tokio::spawn(async move {
-                                    backend_ref.start_stream(req).await
-                                });
-                                starting_stream = Some(StartingStream {
-                                    stream_id,
-                                    cancel: stream_cancel,
-                                    settings_tx,
-                                    telemetry_tx,
-                                    media_backlog_resets,
-                                    audio_enabled: audio_flag,
-                                    keyframe_requested,
-                                    task,
-                                });
+                                stream.start(stream_id, settings, host_mute_enabled).await;
                             }
                             ControlMessage::StreamStop { stream_id } => {
-                                if starting_stream
-                                    .as_ref()
-                                    .is_some_and(|s| s.stream_id == stream_id)
-                                {
-                                    if let Some(starting) = starting_stream.take() {
-                                        cancel_and_join_starting(starting, &egress_tx).await;
-                                    }
-                                }
-                                if active_stream
-                                    .as_ref()
-                                    .is_some_and(|s| s.stream_id == stream_id)
-                                {
-                                    if let Some(active) = active_stream.take() {
-                                        active.stop(&egress_tx).await;
-                                    }
-                                }
+                                stream.stop_if_current(stream_id).await;
                             }
-                            ControlMessage::StreamUpdateSettings {
-                                stream_id,
-                                settings,
-                            } => {
-                                if let Some(active) = active_stream
-                                    .as_ref()
-                                    .filter(|s| s.stream_id == stream_id)
-                                {
-                                    let _ = active.settings_tx.send(settings);
-                                } else if let Some(starting) = starting_stream
-                                    .as_ref()
-                                    .filter(|s| s.stream_id == stream_id)
-                                {
-                                    let _ = starting.settings_tx.send(settings);
-                                }
+                            ControlMessage::StreamUpdateSettings { stream_id, settings } => {
+                                stream.control(stream_id, StreamControl::Settings(settings));
                             }
                             ControlMessage::StreamRequestKeyframe { stream_id, .. } => {
-                                if let Some(active) = active_stream
-                                    .as_ref()
-                                    .filter(|s| s.stream_id == stream_id)
-                                {
-                                    active
-                                        .keyframe_requested
-                                        .store(true, Ordering::Release);
-                                } else if let Some(starting) = starting_stream
-                                    .as_ref()
-                                    .filter(|s| s.stream_id == stream_id)
-                                {
-                                    starting
-                                        .keyframe_requested
-                                        .store(true, Ordering::Release);
-                                }
+                                stream.control(stream_id, StreamControl::Keyframe);
                             }
                             ControlMessage::StreamTelemetry {
                                 stream_id,
@@ -1351,74 +1411,17 @@ where
                                     route,
                                     path_id,
                                 };
-                                if let Some(active) = active_stream
-                                    .as_ref()
-                                    .filter(|s| s.stream_id == stream_id)
-                                {
-                                    active
-                                        .media_backlog_resets
-                                        .store(backlog_resets, Ordering::Release);
-                                    let _ = active.telemetry_tx.send(sample);
-                                } else if let Some(starting) = starting_stream
-                                    .as_ref()
-                                    .filter(|s| s.stream_id == stream_id)
-                                {
-                                    starting
-                                        .media_backlog_resets
-                                        .store(backlog_resets, Ordering::Release);
-                                    let _ = starting.telemetry_tx.send(sample);
-                                }
+                                stream.control(stream_id, StreamControl::Telemetry(sample, backlog_resets));
                             }
                             ControlMessage::StreamAudioEnabled { stream_id, enabled } => {
-                                if let Some(active) = active_stream
-                                    .as_ref()
-                                    .filter(|s| s.stream_id == stream_id)
-                                {
-                                    active.audio_enabled.store(enabled, Ordering::Release);
-                                } else if let Some(starting) = starting_stream
-                                    .as_ref()
-                                    .filter(|s| s.stream_id == stream_id)
-                                {
-                                    starting.audio_enabled.store(enabled, Ordering::Release);
-                                }
+                                stream.control(stream_id, StreamControl::Audio(enabled));
                             }
                             ControlMessage::StreamHostMuteChanged { host_mute_enabled } => {
-                                let _ = host_mute_tx.send_replace(host_mute_enabled);
+                                stream.set_host_mute(host_mute_enabled);
                             }
-                            ControlMessage::StreamAudioExcludePid { pid } => {
-                                let _ = exclude_pid_tx.send_replace(pid);
-                                backend.on_exclude_pid_changed(pid);
-                            }
-                            ControlMessage::StreamInputRelease {
-                                stream_id,
-                                input_generation,
-                            } => {
-                                let mut failed_stream: Option<String> = None;
-                                if let Some(active) = active_stream
-                                    .as_mut()
-                                    .filter(|s| s.stream_id == stream_id)
-                                {
-                                    active.input_generation =
-                                        active.input_generation.max(input_generation);
-                                    if let Some(handle) = active.handle.as_mut()
-                                        && let Err(err) = handle.release_inputs()
-                                    {
-                                        failed_stream =
-                                            Some(format!("stream input release failed: {err}"));
-                                    }
-                                }
-                                if let Some(reason) = failed_stream
-                                    && let Some(active) = active_stream.take()
-                                {
-                                    let failed_id = active.stream_id;
-                                    warn!(
-                                        stream_id = failed_id,
-                                        %reason,
-                                        "stopping stream after input release failure without tearing down Agent IPC"
-                                    );
-                                    active.stop(&egress_tx).await;
-                                    let _ = events.send_stream_failed(failed_id, reason);
-                                }
+                            ControlMessage::StreamAudioExcludePid { pid } => stream.set_exclude_pid(pid),
+                            ControlMessage::StreamInputRelease { stream_id, input_generation } => {
+                                stream.release_input(stream_id, input_generation).await;
                             }
                             ControlMessage::DesktopInputCapture { enabled } => {
                                 desktop_ops.push_p0(DesktopP0Op::SetCapture(enabled));
@@ -1474,49 +1477,12 @@ where
                                     input_generation,
                                     event,
                                 }) => {
-                                    let mut failed_stream: Option<String> = None;
-                                    if let Some(active) = active_stream
-                                        .as_mut()
-                                        .filter(|s| s.stream_id == stream_id)
-                                    {
-                                        // Generation fence: drop any P1 key/button/pointer event
-                                        // that predates a P0 StreamInputRelease!
-                                        if input_generation < active.input_generation
-                                            || !input_reconciled.load(Ordering::Acquire)
-                                        {
-                                            continue;
-                                        }
-                                        if let Some(handle) = active.handle.as_mut()
-                                            && let Err(err) =
-                                                handle.apply_viewer_event(event.into_viewer_event())
-                                        {
-                                            if err.kind() == io::ErrorKind::WouldBlock {
-                                                // StreamInputQueue already fenced, dropped stale
-                                                // backlog, and triggered release_pending; isolate
-                                                // to the stream without tearing down Agent IPC.
-                                                warn!(
-                                                    stream_id,
-                                                    %err,
-                                                    "stream input queue saturated; released held inputs and dropped burst"
-                                                );
-                                            } else {
-                                                failed_stream = Some(format!(
-                                                    "stream input apply failed: {err}"
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    if let Some(reason) = failed_stream
-                                        && let Some(active) = active_stream.take()
-                                    {
-                                        let failed_id = active.stream_id;
-                                        warn!(
-                                            stream_id = failed_id,
-                                            %reason,
-                                            "stopping stream after input error without tearing down Agent IPC"
-                                        );
-                                        active.stop(&egress_tx).await;
-                                        let _ = events.send_stream_failed(failed_id, reason);
+                                    if input_reconciled.load(Ordering::Acquire) {
+                                        stream.viewer_event(
+                                            stream_id,
+                                            input_generation,
+                                            event.into_viewer_event(),
+                                        ).await;
                                     }
                                 }
                                 Ok(AgentInputPacket::DesktopInject {
@@ -1581,12 +1547,7 @@ where
     // task so it cannot orphan DXGI/display/audio state, stop active stream
     // (restoring display mode + host audio mute), release all held DesktopInput
     // keys and buttons, and finish the single-writer egress task cleanly.
-    if let Some(starting) = starting_stream.take() {
-        cancel_and_join_starting(starting, &egress_tx).await;
-    }
-    if let Some(active) = active_stream.take() {
-        active.stop(&egress_tx).await;
-    }
+    stream.stop().await;
     desktop_ops.shutdown().await;
     session_cancel.cancel();
     egress_tx.close();
@@ -2993,7 +2954,10 @@ mod desktop_queue_tests {
             assert!(matches!(q.p0.back(), Some(DesktopP0Op::ReleaseAll)));
         }
 
-        let frame = egress_rx.recv().await.expect("DesktopInputFocusEnded frame");
+        let frame = egress_rx
+            .recv()
+            .await
+            .expect("DesktopInputFocusEnded frame");
         assert!(matches!(
             frame,
             IpcFrame::Control(ControlMessage::DesktopInputFocusEnded {

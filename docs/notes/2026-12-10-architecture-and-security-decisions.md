@@ -1,8 +1,6 @@
 # MioCube 已锁定架构与产品决策总表（2026-12-10）
 
-> **文档效力**：本文件仅收录**已讨论完毕并正式锁定（`DECIDED`）**的最终决策，不保留讨论过程与废弃草稿选项。后续全部设计、规格、代码实现与多路 Codex 并行执行均以此为硬契约；**除非实施阶段遇到实质技术阻碍，否则不再回调复议。**
->
-> *(注：待第 0 层 `layer0-lead` 完成当前工作树本地 commit 后，本文件将同步归档入仓库 `docs/` 并关联更新对应 Plane 工单。)*
+> **归档说明（2026-12-11）**：本页保留 2026-12-10 的决策快照。当前约束以正式 [ADR](../adr/README.md) 和[模块规范](../specs/README.md)为准；安全、宿主／CLI、UI 与虚拟组网分别见 [ADR 0030](../adr/0030-local-trust-boundary-and-256bit-transport-security.md)、[ADR 0031](../adr/0031-unified-local-api-and-cross-platform-cli.md)、[ADR 0022](../adr/0022-native-shell-ux.md) 和 [ADR 0029](../adr/0029-virtual-network-l1-tun-and-l3-subnet-routing.md)。
 
 ---
 
@@ -109,7 +107,7 @@
 
 ## 五、产品级 UI 与交互体验（`MIOPUNCH-300`）
 
-**状态**：`PARTIAL-DECIDED`（2026-12-10：技术栈与迭代原则已锁定；正在盘点 `scheme-2-v2` → `scheme-2-v3` 必补清单）
+**状态**：`DECIDED`（2026-12-11 归档）。Windows NSH UI v3 以[定稿原型](../prototypes/ui-bench/scheme-2-v3.html)为基线，现行宿主约束见 [ADR 0022](../adr/0022-native-shell-ux.md) 和[客户端与平台宿主](../specs/client/hosts.md)。下列跨端覆盖目标保留为历史规划。
 
 1. **技术栈坚定锁定 Longbridge NSH**：
    - 不动摇、不换壳、不引入 WebView/Electron/Tauri。
@@ -119,7 +117,7 @@
    - UI 实现阶段允许与后端/安全/CLI 充分并行推进。
 3. **跨端覆盖目标**：
    - 依托 NSH 跨平台能力统筹推进 **Windows 桌面 + 浏览器（NSH Web）+ Android（移动端仍需专项精修）+ Linux 桌面**。
-4. **`scheme-2-v3` 必补基础能力清单**：*盘点确认中*
+4. **`scheme-2-v3` 必补基础能力清单**：已随[定稿原型](../prototypes/ui-bench/scheme-2-v3.html)与[宿主规范](../specs/client/hosts.md)归档。
 
 ---
 

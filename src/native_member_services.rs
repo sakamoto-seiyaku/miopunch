@@ -1,5 +1,8 @@
 //! Ordinary native application streams on the node-owned member connection.
+pub(crate) mod datagram_scheduler;
+
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     future::Future,
     io,
@@ -12,12 +15,14 @@ use futures_util::StreamExt;
 use iroh::{
     EndpointAddr, EndpointId,
     endpoint::{
-        Connection, ConnectionError, MemberConnection, MemberStream, MemberStreamLease, RecvStream,
-        SendStream, StreamControl, VarInt,
+        Connection, MemberConnection, MemberStream, MemberStreamLease, RecvStream, SendStream,
+        StreamControl,
     },
 };
+use miocube_core::transport_flow::{self, FlowEnd, classify_connection_error};
 use serde_json::{Value, json};
 use tokio::{sync::broadcast, task::JoinSet, time::Instant};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     channel_stream::{Attempt, ChannelStream, MemberPair, Pairings},
@@ -28,24 +33,59 @@ use crate::{
 };
 
 pub(crate) use crate::member_service::MemberService;
+use datagram_scheduler::DatagramScheduler;
+pub(crate) use datagram_scheduler::{DatagramLease, ServiceDatagramSender};
 
 pub(crate) const DESKTOP_INPUT_DATAGRAM: [u8; 2] = *b"DI";
 pub(crate) const DESKTOP_STREAM_DATAGRAM: [u8; 2] = *b"DS";
 
-pub(crate) struct ServiceDatagramSender(MemberConnection);
+pub(crate) const VIRTUAL_NETWORK_DATAGRAM: [u8; 2] = *b"VN";
 
-impl ServiceDatagramSender {
-    pub(crate) fn send(&self, bytes: &[u8]) -> io::Result<()> {
-        let connection = self.0.connection();
-        if !connection
-            .max_datagram_size()
-            .is_some_and(|max| bytes.len() <= max)
-        {
-            return Err(io::ErrorKind::Unsupported.into());
+pub(crate) struct MemberDatagramOwner {
+    pub(crate) stable_id: usize,
+    pub(crate) scheduler: DatagramScheduler,
+}
+
+impl MemberDatagramOwner {
+    pub(crate) fn mount(connection: &MemberConnection, cancel: CancellationToken) -> Self {
+        Self {
+            stable_id: connection.stable_id(),
+            scheduler: DatagramScheduler::spawn_for_connection(
+                connection.connection().clone(),
+                cancel,
+            ),
         }
-        connection
-            .send_datagram(Bytes::copy_from_slice(bytes))
-            .map_err(io::Error::other)
+    }
+}
+
+impl Drop for MemberDatagramOwner {
+    fn drop(&mut self) {
+        // VN can still hold a strong scheduler while its old session drains.
+        self.scheduler.shutdown();
+    }
+}
+
+// connect_member invokes the installer synchronously before returning either
+// a reused or a fresh connection. Its callback returns (), so pass the weak
+// lease back in a single slot scoped to this dial future, never to the thread.
+tokio::task_local! {
+    static DIAL_DATAGRAMS: Cell<Option<(usize, DatagramLease)>>;
+}
+
+pub(crate) fn hand_off_datagrams(stable_id: usize, lease: DatagramLease) {
+    let _ = DIAL_DATAGRAMS.try_with(|slot| slot.set(Some((stable_id, lease))));
+}
+
+struct VirtualNetworkPeer {
+    vn: Arc<crate::virtual_network::NativeVirtualNetwork>,
+    peer: EndpointId,
+    stable_id: usize,
+}
+
+impl Drop for VirtualNetworkPeer {
+    fn drop(&mut self) {
+        self.vn
+            .unregister_peer_connection(self.peer, self.stable_id);
     }
 }
 
@@ -103,7 +143,12 @@ impl PeerDials {
         service: MemberService,
     ) -> Result<ServiceTransport, ClientError> {
         let dial = self.dial(target.id);
-        let _setup = dial.mutex.as_ref().expect("peer setup queue owner").lock().await;
+        let _setup = dial
+            .mutex
+            .as_ref()
+            .expect("peer setup queue owner")
+            .lock()
+            .await;
         resources.connect_service(target, service).await
     }
 }
@@ -112,10 +157,12 @@ fn retryable_channel_contact(error: &ClientError) -> bool {
     use crate::{connection_coordinator::ConnectError, resources::ResourceContactError};
 
     match error.downcast_ref::<ResourceContactError>() {
-        Some(ResourceContactError::TemporarilyUnreachable { .. }
+        Some(
+            ResourceContactError::TemporarilyUnreachable { .. }
             | ResourceContactError::PathBudget(
                 ConnectError::PathDeferred { .. } | ConnectError::LocalNatBudget(_),
-            )) => true,
+            ),
+        ) => true,
         _ => crate::business_channel::retryable(error),
     }
 }
@@ -146,7 +193,9 @@ impl ResourceEndpoint {
                 let result = match self.dial_service(target.clone(), service).await {
                     Ok(contact) => {
                         let result = contact.channel(service, Some(&previous)).await;
-                        if result.is_err() { previous = previous.next_attempt()?; }
+                        if result.is_err() {
+                            previous = previous.next_attempt()?;
+                        }
                         result
                     }
                     Err(error) => Err(error),
@@ -181,14 +230,26 @@ impl ResourceEndpoint {
         };
         let deadline = Instant::now() + crate::connection_budget::DEFAULT;
         tokio::time::timeout_at(deadline, async {
+            if matches!(
+                service,
+                MemberService::DesktopInput | MemberService::DesktopStream
+            ) {
+                return DIAL_DATAGRAMS
+                    .scope(Cell::new(None), async {
+                        let connection = self.connect_member(target, deadline).await?;
+                        let lease = DIAL_DATAGRAMS
+                            .with(Cell::take)
+                            .filter(|(id, _)| *id == connection.stable_id())
+                            .map(|(_, lease)| lease)
+                            .unwrap_or_default();
+                        Ok(ServiceContact::Desktop(connection, lease))
+                    })
+                    .await;
+            }
             if !matches!(
                 service,
-                MemberService::DesktopInput
-                    | MemberService::DesktopStream
-                    | MemberService::DesktopStreamMedia
-                    | MemberService::DesktopStreamAudio
-            )
-                && !gate.member_contact_allowed(target.id)
+                MemberService::DesktopStreamMedia | MemberService::DesktopStreamAudio
+            ) && !gate.member_contact_allowed(target.id)
                 && gate.scoped_guest_contact_allowed(target.id, alpn)
             {
                 return Ok(ServiceContact::Legacy(self.connect(target, alpn).await?));
@@ -212,6 +273,7 @@ impl ResourceEndpoint {
 pub(crate) enum ServiceContact {
     Legacy(Connection),
     Member(MemberConnection),
+    Desktop(MemberConnection, DatagramLease),
 }
 
 impl ServiceContact {
@@ -223,15 +285,21 @@ impl ServiceContact {
         match self {
             Self::Member(connection) => {
                 let (pair, request) = MemberPair::open(connection, service, previous).await?;
-                let transport = ServiceTransport::paired(connection, pair);
-                let stream = transport.take_channel()?.expect("constructed paired channel");
+                let transport =
+                    ServiceTransport::paired(connection, pair, DatagramLease::default());
+                let stream = transport
+                    .take_channel()?
+                    .expect("constructed paired channel");
                 Ok((transport, stream, request))
             }
             Self::Legacy(connection) if service == MemberService::TerminalChannel => {
-                let (stream, request) = crate::channel_stream::open_scoped_terminal(connection, previous).await?;
+                let (stream, request) =
+                    crate::channel_stream::open_scoped_terminal(connection, previous).await?;
                 Ok((connection.clone().into(), stream, request))
             }
-            Self::Legacy(_) => Err(io::Error::from(io::ErrorKind::Unsupported).into()),
+            Self::Legacy(_) | Self::Desktop(..) => {
+                Err(io::Error::from(io::ErrorKind::Unsupported).into())
+            }
         }
     }
 
@@ -244,6 +312,12 @@ impl ServiceContact {
             Self::Member(connection) => Ok(ServiceTransport::member(
                 connection,
                 service.open(connection).await?,
+                DatagramLease::default(),
+            )),
+            Self::Desktop(connection, lease) => Ok(ServiceTransport::member(
+                connection,
+                service.open(connection).await?,
+                lease.clone(),
             )),
         }
     }
@@ -251,7 +325,7 @@ impl ServiceContact {
     pub(crate) fn status(&self) -> Value {
         match self {
             Self::Legacy(connection) => crate::native_client::path_status(connection),
-            Self::Member(connection) => path_status(connection),
+            Self::Member(connection) | Self::Desktop(connection, _) => path_status(connection),
         }
     }
 
@@ -278,6 +352,7 @@ pub(crate) struct ServiceStream {
     // Release the unopened fence before either raw QUIC half.
     paired: Option<PairedControl>,
     connection: MemberConnection,
+    datagrams: DatagramLease,
     stream: String,
     halves: Mutex<Option<(SendStream, RecvStream)>>,
     control: StreamControl,
@@ -300,25 +375,45 @@ impl From<Connection> for ServiceTransport {
 }
 
 impl ServiceTransport {
-    fn member(connection: &MemberConnection, stream: MemberStream) -> Self {
-        Self::member_stream(connection, stream, None)
+    fn member(
+        connection: &MemberConnection,
+        stream: MemberStream,
+        datagrams: DatagramLease,
+    ) -> Self {
+        Self::member_stream(connection, stream, None, datagrams)
     }
 
-    fn paired(connection: &MemberConnection, pair: MemberPair) -> Self {
+    fn paired(connection: &MemberConnection, pair: MemberPair, datagrams: DatagramLease) -> Self {
         let control = pair.control.control();
-        let opening = crate::channel_stream::CarrierFence::new(pair.data.control(), control.clone(), crate::channel_stream::REPLACE_CARRIER);
+        let opening = crate::channel_stream::CarrierFence::new(
+            pair.data.control(),
+            control.clone(),
+            crate::channel_stream::REPLACE_CARRIER,
+        );
         let (send, recv, _) = pair.control.into_parts();
         let id = send.id().into();
-        let paired = PairedControl { opening: Mutex::new(Some(opening)), halves: Mutex::new(Some((send, recv))), control, attempt: pair.attempt, id };
-        Self::member_stream(connection, pair.data, Some(paired))
+        let paired = PairedControl {
+            opening: Mutex::new(Some(opening)),
+            halves: Mutex::new(Some((send, recv))),
+            control,
+            attempt: pair.attempt,
+            id,
+        };
+        Self::member_stream(connection, pair.data, Some(paired), datagrams)
     }
 
-    fn member_stream(connection: &MemberConnection, stream: MemberStream, paired: Option<PairedControl>) -> Self {
+    fn member_stream(
+        connection: &MemberConnection,
+        stream: MemberStream,
+        paired: Option<PairedControl>,
+        datagrams: DatagramLease,
+    ) -> Self {
         let control = stream.control();
         let (send, recv, lease) = stream.into_parts();
         let id = (connection.stable_id(), Some(send.id().into()));
         Self::Member(Arc::new(ServiceStream {
             connection: connection.clone(),
+            datagrams,
             stream: send.id().to_string(),
             halves: Mutex::new(Some((send, recv))),
             control,
@@ -329,13 +424,32 @@ impl ServiceTransport {
     }
 
     pub(crate) fn take_channel(&self) -> io::Result<Option<ChannelStream>> {
-        let Self::Member(stream) = self else { return Ok(None); };
-        let Some(paired) = &stream.paired else { return Ok(None); };
-        let data = stream.halves.lock().unwrap().take()
+        let Self::Member(stream) = self else {
+            return Ok(None);
+        };
+        let Some(paired) = &stream.paired else {
+            return Ok(None);
+        };
+        let data = stream
+            .halves
+            .lock()
+            .unwrap()
+            .take()
             .ok_or_else(|| io::Error::other("service channel already opened"))?;
-        let (send, recv) = paired.halves.lock().unwrap().take().expect("paired control");
+        let (send, recv) = paired
+            .halves
+            .lock()
+            .unwrap()
+            .take()
+            .expect("paired control");
         let carrier = ChannelStream::new(data, DataStream::from_parts(send, recv), paired.attempt);
-        paired.opening.lock().unwrap().take().expect("paired opening").disarm();
+        paired
+            .opening
+            .lock()
+            .unwrap()
+            .take()
+            .expect("paired opening")
+            .disarm();
         Ok(Some(carrier))
     }
 
@@ -346,8 +460,12 @@ impl ServiceTransport {
     pub(crate) fn clipboard_transport_version(&self) -> crate::clipboard::WireVersion {
         use crate::clipboard::{VERSION_V1, VERSION_V2, WireVersion};
         match self {
-            Self::Legacy(connection) if connection.alpn() == VERSION_V1.as_bytes() => WireVersion::Text,
-            Self::Legacy(connection) if connection.alpn() == VERSION_V2.as_bytes() => WireVersion::Rich,
+            Self::Legacy(connection) if connection.alpn() == VERSION_V1.as_bytes() => {
+                WireVersion::Text
+            }
+            Self::Legacy(connection) if connection.alpn() == VERSION_V2.as_bytes() => {
+                WireVersion::Rich
+            }
             _ => WireVersion::Files, // Also negotiated by Hello on fused and historical /2 carriers.
         }
     }
@@ -359,20 +477,11 @@ impl ServiceTransport {
         }
     }
 
-    pub(crate) fn datagram_sender(&self, size: usize) -> Option<ServiceDatagramSender> {
-        let member = self.member_connection()?;
-        (member.connection().max_datagram_size()? >= size).then_some(ServiceDatagramSender(member))
-    }
-
-    pub(crate) fn network_interrupted(&self) -> bool {
-        let reason = match self {
-            Self::Legacy(connection) => connection.close_reason(),
-            Self::Member(stream) => stream.connection.close_reason(),
+    pub(crate) fn datagrams(&self, min_size: usize) -> Option<ServiceDatagramSender> {
+        let Self::Member(stream) = self else {
+            return None;
         };
-        matches!(
-            reason,
-            Some(ConnectionError::TimedOut | ConnectionError::Reset)
-        ) || matches!(self, Self::Member(stream) if stream.connection.was_superseded())
+        stream.datagrams.sender(min_size)
     }
 
     pub(crate) fn remote_id(&self) -> EndpointId {
@@ -398,18 +507,16 @@ impl ServiceTransport {
 
     #[cfg(feature = "nat-lab-test-hooks")]
     pub(crate) fn test_interrupt_channel_control(&self) -> bool {
-        let Self::Member(flow) = self else { return false };
-        let Some(paired) = &flow.paired else { return false };
-        paired.control.abort(crate::channel_stream::REPLACE_CARRIER.into());
+        let Self::Member(flow) = self else {
+            return false;
+        };
+        let Some(paired) = &flow.paired else {
+            return false;
+        };
+        paired
+            .control
+            .abort(crate::channel_stream::REPLACE_CARRIER.into());
         true
-    }
-
-    pub(crate) fn same_flow(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Legacy(a), Self::Legacy(b)) => a.stable_id() == b.stable_id(),
-            (Self::Member(a), Self::Member(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
     }
 
     pub(crate) fn flow_id(&self) -> (usize, Option<u64>) {
@@ -457,9 +564,10 @@ impl ServiceTransport {
     pub(crate) fn abort(&self, code: u32, legacy_reason: &[u8]) {
         match self {
             Self::Legacy(connection) => {
-                let (code, reason) = crate::file_transfer::legacy_stop(u64::from(code), legacy_reason);
+                let (code, reason) =
+                    crate::file_transfer::legacy_stop(u64::from(code), legacy_reason);
                 connection.close(code, reason);
-            },
+            }
             Self::Member(stream) => {
                 if let Some(paired) = &stream.paired {
                     // Scoped shutdown uses the old code 0 for ordinary streams.
@@ -476,55 +584,32 @@ impl ServiceTransport {
     }
 
     pub(crate) async fn closed(&self) {
-        self.peer_end().await;
+        self.flow_end().await;
     }
 
-    pub(crate) async fn carrier_ended(&self) -> crate::business_channel::ChannelError {
-        use crate::business_channel::{ChannelError, carrier_error};
-        use iroh::endpoint::WriteError;
-
+    async fn flow_end(&self) -> FlowEnd {
         match self {
+            Self::Legacy(connection) => classify_connection_error(&connection.closed().await),
             Self::Member(stream) => {
-                let control = if let Some(paired) = &stream.paired {
-                    tokio::select! {
-                        code = crate::member_service::stream_end(&stream.control) => code,
-                        code = crate::member_service::stream_end(&paired.control) => code,
-                    }
-                } else {
-                    crate::member_service::stream_end(&stream.control).await
-                };
-                if let Some(code) = control {
-                    return carrier_error(self, WriteError::Stopped(code).into());
-                }
-            }
-            Self::Legacy(connection) => {
-                connection.closed().await;
+                transport_flow::observe_end(
+                    &stream.connection,
+                    &stream.control,
+                    stream.paired.as_ref().map(|pair| &pair.control),
+                )
+                .await
             }
         }
-        carrier_error(self, io::ErrorKind::ConnectionAborted.into())
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
+    pub(crate) async fn carrier_ended(&self) -> crate::business_channel::ChannelError {
+        crate::business_channel::carrier_end(self, self.flow_end().await)
     }
 
     pub(crate) async fn peer_end(&self) -> PeerStreamEnd {
-        match self {
-            Self::Legacy(connection) => {
-                connection.closed().await;
-                PeerStreamEnd::Disconnected
-            }
-            Self::Member(stream) => {
-                let ended = async {
-                    match &stream.paired {
-                        Some(paired) => tokio::select! {
-                            code = crate::member_service::stream_end(&stream.control) => code,
-                            code = crate::member_service::stream_end(&paired.control) => code,
-                        },
-                        None => crate::member_service::stream_end(&stream.control).await,
-                    }
-                };
-                match ended.await {
-                    Some(code) if code == 0u32.into() => PeerStreamEnd::ReleasedReader,
-                    _ => PeerStreamEnd::Disconnected,
-                }
-            }
+        match self.flow_end().await {
+            FlowEnd::PeerStop(0) => PeerStreamEnd::ReleasedReader,
+            _ => PeerStreamEnd::Disconnected,
         }
     }
 
@@ -534,8 +619,10 @@ impl ServiceTransport {
         receipt: impl Future<Output = io::Result<Vec<u8>>>,
     ) -> bool {
         match self {
-            Self::Legacy(connection) => matches!(connection.closed().await,
-                ConnectionError::ApplicationClosed(reason) if reason.error_code == 0u32.into() && reason.reason.as_ref() == legacy_reason),
+            Self::Legacy(_) => matches!(
+                self.flow_end().await,
+                FlowEnd::ApplicationClosed { code: 0, reason } if reason.as_ref() == legacy_reason
+            ),
             Self::Member(_) => receipt.await.is_ok_and(|bytes| bytes.is_empty()),
         }
     }
@@ -562,16 +649,19 @@ impl ServiceTransport {
     pub(crate) fn peer_error(&self) -> Option<crate::file_transfer::FileError> {
         match self {
             Self::Legacy(connection) => crate::file_transfer::peer_error(connection),
-            Self::Member(stream) => stream.control.stop_code().and_then(|code| crate::file_transfer::stop_error(code.into_inner())),
+            Self::Member(stream) => transport_flow::peer_stop(&stream.control, None)
+                .and_then(crate::file_transfer::stop_error),
         }
     }
 
     pub(crate) fn peer_stop(&self) -> Option<u64> {
-        let Self::Member(flow) = self else { return None };
-        flow.control
-            .stop_code()
-            .or_else(|| flow.paired.as_ref()?.control.stop_code())
-            .map(VarInt::into_inner)
+        let Self::Member(flow) = self else {
+            return None;
+        };
+        transport_flow::peer_stop(
+            &flow.control,
+            flow.paired.as_ref().map(|pair| &pair.control),
+        )
     }
 }
 
@@ -607,6 +697,7 @@ pub(crate) struct MemberServices {
     pub(crate) clipboard: Arc<crate::native_clipboard::NativeClipboard>,
     pub(crate) desktop_input: Arc<crate::native_desktop_input::NativeDesktopInput>,
     pub(crate) desktop_stream: Arc<crate::desktop_stream::Provider>,
+    pub(crate) virtual_network: Arc<crate::virtual_network::NativeVirtualNetwork>,
     pub(crate) node: Arc<tokio::sync::Mutex<crate::native_network::NativeNetwork>>,
     pub(crate) policies: Arc<tokio::sync::Mutex<crate::native_services::NativeServices>>,
 }
@@ -615,14 +706,18 @@ pub(crate) async fn receive(
     connection: MemberConnection,
     services: MemberServices,
     mut path_events: iroh::endpoint::PathEventStream,
+    scheduler: DatagramScheduler,
 ) {
     use crate::shared_member_relay::{ATTACH, FIND, OFFER, read_operation};
     let relay = &services.member_relay;
     let needs_relay = || !connection.has_qualified_direct() && !relay.forwards_on(&connection);
-    let relay_paths = relay.transport.maintain(&connection, services.relay_budget, needs_relay, |address| {
-        connection.learn_member_relay_candidate(address);
-        std::future::ready(())
-    });
+    let relay_paths =
+        relay
+            .transport
+            .maintain(&connection, services.relay_budget, needs_relay, |address| {
+                connection.learn_member_relay_candidate(address);
+                std::future::ready(())
+            });
     let learning = async {
         while let Some(event) = path_events.next().await {
             if let Some(contacts) = &services.member_contacts
@@ -632,15 +727,65 @@ pub(crate) async fn receive(
             }
         }
     };
+    let peer = connection.remote_id();
+    let stable_id = connection.stable_id();
     let (desktop_datagrams, _) = broadcast::channel::<Bytes>(64);
+    let lease = scheduler.lease();
+    services
+        .virtual_network
+        .register_peer_connection(peer, &connection, scheduler);
+    let _vn_peer = VirtualNetworkPeer {
+        vn: services.virtual_network.clone(),
+        peer,
+        stable_id,
+    };
     let datagrams = async {
         while let Ok(packet) = connection.connection().read_datagram().await {
             if packet.starts_with(&DESKTOP_INPUT_DATAGRAM) {
                 let _ = desktop_datagrams.send(packet);
             } else if packet.starts_with(&DESKTOP_STREAM_DATAGRAM) {
+                services.desktop_stream.receive_datagram(peer, packet);
+            } else if packet.starts_with(&VIRTUAL_NETWORK_DATAGRAM) {
                 services
-                    .desktop_stream
-                    .receive_datagram(connection.remote_id(), packet);
+                    .virtual_network
+                    .try_receive_datagram(peer, stable_id, packet);
+            }
+        }
+    };
+    const VN_CONTROL: &[u8] = b"VNCTRL\x02";
+    const MAX_CONTROL_BYTES: usize = 256 * 1024;
+    let vn_control = async {
+        let mut changed = services.virtual_network.subscribe_vn_control();
+        let mut previously_advertised = false;
+        loop {
+            let Some(snapshot) = services.virtual_network.control_snapshot(peer, stable_id) else {
+                break;
+            };
+            // An empty maintenance exchange would consume the first-business
+            // handoff on an overflow connection, even with VN disabled.
+            let active = snapshot.advertises_handles();
+            if (active || previously_advertised)
+                && let Ok(body) = serde_json::to_vec(&snapshot)
+                && body.len() <= MAX_CONTROL_BYTES
+            {
+                let publish = async {
+                    let mut stream = connection.open_maintenance_bi().await?;
+                    let (send, _) = stream.streams();
+                    send.write_all(VN_CONTROL).await.map_err(io::Error::other)?;
+                    send.write_all(&body).await.map_err(io::Error::other)?;
+                    send.finish().map_err(io::Error::other)
+                };
+                tokio::select! {
+                    _ = connection.closed() => break,
+                    result = tokio::time::timeout(Duration::from_secs(2), publish) => {
+                        previously_advertised = active || (previously_advertised && !matches!(result, Ok(Ok(()))));
+                    }
+                }
+            }
+            tokio::select! {
+                _ = connection.closed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                _ = changed.changed() => {},
             }
         }
     };
@@ -657,6 +802,7 @@ pub(crate) async fn receive(
                     let services = services.clone();
                     let pairs = pairs.clone();
                     let desktop_datagrams = desktop_datagrams.clone();
+                    let lease = lease.clone();
                     handlers.spawn(async move {
                         let budget = Duration::from_secs(60);
                         let opening = tokio::time::Instant::now();
@@ -673,6 +819,20 @@ pub(crate) async fn receive(
                                 }
                                 _ => {}
                             }
+                            return;
+                        }
+                        if !stream.is_business() && !stream.is_business_control() {
+                            let consume = async {
+                                let (_, recv) = stream.streams();
+                                let mut magic = [0; 7];
+                                recv.read_exact(&mut magic).await.ok()?;
+                                if magic != VN_CONTROL { return None; }
+                                let bytes = recv.read_to_end(MAX_CONTROL_BYTES).await.ok()?;
+                                let snapshot = serde_json::from_slice(&bytes).ok()?;
+                                services.virtual_network.receive_control(peer, stable_id, snapshot);
+                                Some(())
+                            };
+                            let _ = tokio::time::timeout(Duration::from_secs(2), consume).await;
                             return;
                         }
                         let Ok(Ok((service, stream))) = tokio::time::timeout(
@@ -694,9 +854,9 @@ pub(crate) async fn receive(
                                     &services.terminal.pairing_fault,
                                 )
                             ).await else { return };
-                            ServiceTransport::paired(&connection, pair)
+                            ServiceTransport::paired(&connection, pair, lease)
                         } else {
-                            ServiceTransport::member(&connection, stream)
+                            ServiceTransport::member(&connection, stream, lease)
                         };
                         match service {
                             MemberService::FileChannel => services.files.receive(stream),
@@ -712,7 +872,7 @@ pub(crate) async fn receive(
                                 services.clipboard.receive_file_channel(stream);
                             }
                             MemberService::DesktopInput => { let _ = services.desktop_input.receive(stream, &desktop_datagrams).await; }
-                            MemberService::DesktopStream => services.desktop_stream.receive(stream).await,
+                            MemberService::DesktopStream => services.desktop_stream.receive(stream, &services.resources).await,
                             MemberService::DesktopStreamMedia => services.desktop_stream.receive_media(stream).await,
                             MemberService::DesktopStreamAudio => services.desktop_stream.receive_audio(stream).await,
                             MemberService::LinkThroughputChannel => services.link_probes.serve_channel(stream).await,
@@ -726,7 +886,14 @@ pub(crate) async fn receive(
     // Connection closure wakes business before the remote actor publishes its
     // final path statistics. Let the existing event stream finish naturally.
     let clipboard = services.clipboard.member_connected(connection.remote_id());
-    tokio::join!(business, learning, clipboard, relay_paths, datagrams);
+    tokio::join!(
+        business,
+        learning,
+        clipboard,
+        relay_paths,
+        datagrams,
+        vn_control
+    );
 }
 
 pub(crate) fn path_status(connection: &MemberConnection) -> Value {
@@ -765,7 +932,13 @@ pub(crate) fn path_status(connection: &MemberConnection) -> Value {
 }
 
 impl crate::business_channel::ChannelTransport for ServiceTransport {
-    fn network_interrupted(&self) -> bool {
-        ServiceTransport::network_interrupted(self)
+    fn session_end(&self) -> Option<FlowEnd> {
+        match self {
+            Self::Legacy(connection) => connection
+                .close_reason()
+                .as_ref()
+                .map(classify_connection_error),
+            Self::Member(stream) => transport_flow::member_end(&stream.connection),
+        }
     }
 }

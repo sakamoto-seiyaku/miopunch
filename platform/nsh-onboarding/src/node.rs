@@ -1,4 +1,5 @@
 use crate::diagnostics::DiagnosticError;
+use miocube_types::host_ipc::LocalApiAccessTier;
 pub use miocube_types::host_ipc::{
     AclService, AclServiceSummary, ForwardProtocol, ForwardRuleSummary, GuestSummary,
     HostFeaturesSnapshot, LocalAclSnapshot, NetcheckReport, PrecodeState, PrecodeSummary,
@@ -7,10 +8,18 @@ pub use miocube_types::host_ipc::{
 };
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 use miocube_types::links::LinkThroughputMode;
-use miocube_types::{DigestId, NodeId, device::DeviceAction, host_ipc::LocalApiSecret};
+use miocube_types::virtual_network::{
+    SubnetAcceptMode, VirtualNetworkAclSnapshotDto, VirtualNetworkRuleEffect,
+    VirtualNetworkSelectorDto, VirtualNetworkStatusDto,
+};
+use miocube_types::{
+    DigestId, IdParseError, NodeId, VerifyingKeyId, device::DeviceAction, host_ipc::LocalApiSecret,
+};
 #[cfg(not(feature = "host-runtime"))]
 use miocube_types::{NetworkId as NetworkAnchor, NodeId as EndpointId};
-#[cfg(all(feature = "host-runtime", any(windows, test)))]
+#[cfg(all(feature = "host-runtime", any(not(target_os = "android"), test)))]
+use miopunch_native_probe::windows_service::user_bridge::UserControlClient;
+#[cfg(all(feature = "host-runtime", any(windows, target_os = "android", test)))]
 use miopunch_native_probe::{management_auth::NetworkAnchor, native_client::EndpointId};
 use std::{
     path::PathBuf,
@@ -34,6 +43,14 @@ pub struct Device {
     pub display_name: Option<String>,
     pub own: bool,
     pub administrator: bool,
+}
+
+pub(super) fn virtual_network_key(id: &str) -> Result<VerifyingKeyId, IdParseError> {
+    id.trim().parse().or_else(|_| {
+        id.trim()
+            .parse::<NodeId>()
+            .map(|id| VerifyingKeyId::from_bytes(*id.as_bytes()))
+    })
 }
 
 #[derive(Clone, PartialEq)]
@@ -201,13 +218,93 @@ impl PartialEq for OneShotSecret {
     }
 }
 
+#[cfg(target_os = "android")]
+pub(crate) use crate::android_bridge::{
+    AndroidHostState, DownloadExportStage, DownloadExportState,
+};
+
+// The bridge types are Android-only; these fixtures exercise the same UI matches on host.
+#[cfg(all(test, not(target_os = "android")))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum AndroidHostState {
+    Running,
+    Starting,
+    Stopping,
+    Stopped,
+    Failed(String),
+}
+#[cfg(any(target_os = "android", test))]
+impl Default for AndroidHostState {
+    fn default() -> Self {
+        Self::Stopped
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DownloadExportStage {
+    ReadSource,
+    Reserve,
+    Copy,
+    Publish,
+    Journal,
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DownloadExportState {
+    PrivateReceived,
+    Reserved {
+        pending_uri: String,
+        candidate_name: String,
+    },
+    Copied {
+        pending_uri: String,
+        candidate_name: String,
+        bytes: u64,
+    },
+    Published {
+        uri: String,
+        display_name: String,
+        relative_path: String,
+    },
+    Failed {
+        stage: DownloadExportStage,
+        error: String,
+        pending_uri: Option<String>,
+        cleanup_attempted: bool,
+    },
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) virtual_network_runtime:
+        Option<miocube_types::virtual_network::VirtualNetworkRuntimeDto>,
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) android_host_state: AndroidHostState,
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) android_host_attached: bool,
+    #[cfg(target_os = "android")]
+    pub(crate) android_has_identity: bool,
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) auto_start_on_boot: Option<Result<bool, String>>,
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) auto_start_write_error: Option<String>,
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) downloads_export: std::collections::BTreeMap<String, DownloadExportState>,
     pub stage: Stage,
     pub runtime_mode: RuntimeMode,
+    pub(crate) service_access_tier: Option<LocalApiAccessTier>,
     pub network_paused: bool,
+    pub guest_mode: bool,
+    pub virtual_network: Option<VirtualNetworkStatusDto>,
+    pub(crate) provider_acl: ProviderAcl,
+    pub virtual_network_stale: bool,
     pub netcheck: NetcheckState,
     pub host_features: Option<HostFeaturesSnapshot>,
+    #[cfg(target_os = "android")]
+    pub recovery_exported: bool,
     pub recovery_verification_running: bool,
     pub recovery_verification: Option<VerifyRecoveryOutcome>,
     pub backup_export: BackupExportState,
@@ -222,7 +319,7 @@ pub struct Snapshot {
     pub message: String,
     pub(crate) last_error: Option<DiagnosticError>,
     pub(crate) service_last_error: Option<DiagnosticError>,
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     pub(crate) files: crate::shares::Snapshot,
     #[cfg(windows)]
     pub external_share: u64,
@@ -230,9 +327,136 @@ pub struct Snapshot {
     pub(crate) desktop_input: crate::desktop_input::ViewState,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     pub(crate) desktop_stream: crate::desktop_stream::ViewState,
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     pub(crate) links: crate::links::Snapshot,
     pub clipboard: Option<crate::clipboard::Panel>,
+}
+
+impl Snapshot {
+    pub(crate) fn desktop_exit_blocker(&self) -> Option<&'static str> {
+        if !self.runtime_mode.is_service_attached() {
+            return None;
+        }
+        match self.service_access_tier {
+            Some(LocalApiAccessTier::Admin | LocalApiAccessTier::Operator) => None,
+            Some(LocalApiAccessTier::ReadOnly) => {
+                Some("暂停并退出桌面应用需要操作员（Operator）权限，请联系本机管理员委派。")
+            }
+            None => Some("等待后台服务确认退出权限。"),
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct ProviderAcl {
+    // None selects this device, including before its first successful read.
+    remote: Option<VerifyingKeyId>,
+    rules: Option<VirtualNetworkAclSnapshotDto>,
+    freshness: AclFreshness,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum AclFreshness {
+    #[default]
+    Pending,
+    #[cfg(feature = "host-runtime")]
+    Current,
+    Stale,
+}
+
+impl ProviderAcl {
+    #[cfg(feature = "host-runtime")]
+    fn begin_read(&mut self, remote: Option<VerifyingKeyId>) {
+        if self.remote != remote {
+            self.rules = None;
+        }
+        self.remote = remote;
+        self.freshness = AclFreshness::Pending;
+    }
+}
+
+impl Snapshot {
+    pub(crate) fn virtual_network_member(&self) -> Result<(), &'static str> {
+        if self.guest_mode {
+            return Err("访客模式不提供虚拟组网。");
+        }
+        if self.stage != Stage::Ready
+            || self.network_paused
+            || matches!(
+                self.runtime_mode,
+                RuntimeMode::ServiceAttached {
+                    pipe_connected: false,
+                    ..
+                }
+            )
+        {
+            return Err("请先上线并加入网络。");
+        }
+        if !self.devices.iter().any(|device| device.own) {
+            return Err("当前设备不是网络成员。");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn acl_view(&self) -> ProviderAclView<'_> {
+        ProviderAclView(self)
+    }
+}
+
+pub(crate) struct ProviderAclView<'a>(&'a Snapshot);
+
+impl<'a> ProviderAclView<'a> {
+    pub(crate) fn providers(&self) -> impl Iterator<Item = (VerifyingKeyId, &'a Device)> {
+        let devices = if self.0.virtual_network_member().is_ok() {
+            self.0.devices.as_slice()
+        } else {
+            &[]
+        };
+        devices
+            .iter()
+            .filter_map(|device| Some((virtual_network_key(&device.id).ok()?, device)))
+    }
+
+    fn resolve(&self, target: Option<VerifyingKeyId>) -> Option<VerifyingKeyId> {
+        self.providers()
+            .find(|(id, device)| target.map_or(device.own, |key| key == *id))
+            .map(|(id, _)| id)
+    }
+
+    pub(crate) fn selected(&self) -> Option<VerifyingKeyId> {
+        self.resolve(self.0.provider_acl.remote)
+    }
+
+    pub(crate) fn rules(&self) -> Option<&'a VirtualNetworkAclSnapshotDto> {
+        let rules = self.0.provider_acl.rules.as_ref()?;
+        (self.selected() == Some(rules.provider)).then_some(rules)
+    }
+
+    // Both the editor and queued commands consult the current state. A form
+    // stays bound to its provider even if the selection changes before dispatch.
+    pub(crate) fn can_save(&self, provider: Option<VerifyingKeyId>) -> Result<(), &'static str> {
+        self.0.virtual_network_member()?;
+        let cache = &self.0.provider_acl;
+        let reload = "请先刷新当前提供者的访问规则再保存。";
+        if self.0.virtual_network_stale || cache.freshness == AclFreshness::Stale {
+            return Err(reload);
+        }
+        if cache.freshness == AclFreshness::Pending {
+            return Err("正在读取当前提供者的访问规则。");
+        }
+        let rules = self.rules().ok_or(reload)?;
+        if Some(rules.provider) != self.resolve(provider) {
+            return Err(reload);
+        }
+        let status = self.0.virtual_network.as_ref().ok_or(reload)?;
+        if cache.remote.is_some() && !status.can_edit_remote_acl {
+            return Err("只读：没有修改其他设备访问规则的权限。");
+        }
+        if cache.remote.is_none() && !status.can_manage_local {
+            return Err("只读：没有修改本机访问规则的权限。");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -254,6 +478,7 @@ pub enum Stage {
     GuestEnded,
 }
 
+#[cfg(feature = "host-runtime")]
 pub(crate) const RECOVERY_PASSPHRASE_REQUIRED: &str = "请输入口令以加密恢复卡。";
 
 #[cfg_attr(not(feature = "host-runtime"), allow(dead_code))]
@@ -262,11 +487,85 @@ pub enum RecoveryCardSource {
     Pasted(LocalApiSecret),
 }
 
+#[cfg_attr(not(feature = "host-runtime"), allow(dead_code))]
+pub struct PreparedRecoveryFile {
+    pub ciphertext: String,
+    #[cfg(all(target_os = "android", feature = "host-runtime"))]
+    pub(crate) android_client: std::sync::Weak<miopunch_native_probe::native_client::NativeClient>,
+    #[cfg(feature = "host-runtime")]
+    pub origin: RecoveryFileOrigin,
+}
+
+#[cfg(feature = "host-runtime")]
+pub enum RecoveryFileOrigin {
+    Standalone(miopunch_native_probe::native_client::RecoveryExportOrigin),
+    #[cfg(any(not(target_os = "android"), test))]
+    Service {
+        connection: std::sync::Weak<UserControlClient>,
+        origin: miocube_types::host_ipc::RecoveryExportOrigin,
+        node: String,
+        network: miocube_types::NetworkId,
+    },
+}
+
 #[cfg_attr(not(feature = "host-runtime"), allow(dead_code))] // The offline worker only acknowledges shutdown.
 pub enum Action {
     PauseNetwork,
     ResumeNetwork,
+    #[cfg(target_os = "android")]
+    SetAutoStartOnBoot(bool),
     RunNetcheck,
+    RefreshVirtualNetwork,
+    SetVirtualNetworkEnabled(bool),
+    SetVirtualNetworkPool {
+        ipv4_cidr: String,
+        ipv6_ula: Option<String>,
+    },
+    ClaimVirtualIpConflict {
+        ipv4: Option<String>,
+        ipv6: Option<String>,
+    },
+    AdvertiseSubnetRoute {
+        cidr: String,
+        label: Option<String>,
+        backup_for: Option<String>,
+    },
+    WithdrawSubnetRoute {
+        offer_id: DigestId,
+    },
+    ApproveSubnetRoute {
+        offer_id: DigestId,
+        route_id: Option<String>,
+        priority: Option<u16>,
+    },
+    RevokeSubnetRoute {
+        offer_id: DigestId,
+    },
+    AcceptSubnetRoute {
+        route_id: String,
+        mode: SubnetAcceptMode,
+        preferred_provider: Option<String>,
+    },
+    UnacceptSubnetRoute {
+        route_id: String,
+    },
+    RefreshVirtualNetworkAcl {
+        provider: Option<VerifyingKeyId>,
+    },
+    SetVirtualIpRule {
+        provider: Option<VerifyingKeyId>,
+        peers: Vec<VerifyingKeyId>,
+        selector: VirtualNetworkSelectorDto,
+        effect: Option<VirtualNetworkRuleEffect>,
+    },
+    SetSubnetRule {
+        provider: Option<VerifyingKeyId>,
+        route_id: String,
+        peers: Vec<VerifyingKeyId>,
+        sub_prefix: Option<String>,
+        selector: VirtualNetworkSelectorDto,
+        effect: Option<VirtualNetworkRuleEffect>,
+    },
     SetLocalServiceEnabled {
         service: AclService,
         enabled: bool,
@@ -330,10 +629,15 @@ pub enum Action {
     },
     ClearOneShotSecret,
     Create(String),
-    ExportRecovery {
-        path: PathBuf,
+    PrepareRecoveryFile {
         passphrase: LocalApiSecret,
-        receipt: Option<oneshot::Sender<Result<(), String>>>,
+        receipt: oneshot::Sender<Result<PreparedRecoveryFile, String>>,
+    },
+    #[cfg(any(not(target_os = "android"), test))]
+    SaveRecoveryFile {
+        file: PreparedRecoveryFile,
+        destination: PathBuf,
+        receipt: oneshot::Sender<Result<(), String>>,
     },
     #[cfg(all(feature = "host-runtime", any(windows, test)))]
     ExportDiagnosticLog {
@@ -357,7 +661,7 @@ pub enum Action {
     Retry,
     ClipboardEnabled(bool),
     ClipboardAccess(String, bool),
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     Files(crate::shares::Action),
     #[cfg(all(windows, feature = "host-runtime"))]
     ExternalShare(
@@ -368,9 +672,9 @@ pub enum Action {
     DesktopInput(crate::desktop_input::Action),
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     DesktopStream(crate::desktop_stream::Action),
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     StartPing(NetworkAnchor, EndpointId),
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     StopPing(NetworkAnchor, EndpointId),
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     StartThroughput(NetworkAnchor, EndpointId, LinkThroughputMode),

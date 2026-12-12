@@ -170,6 +170,80 @@ impl SavedNode {
     }
 }
 
+/// The store applies this edit to the snapshot whose version it will commit.
+/// Only the reconciled node goes to storage; the exchange reports the deferred
+/// policy error after the installed permissions have been enforced.
+struct ExchangeHistory<'a> {
+    incoming: &'a ServiceBundle,
+    policy_error: &'a mut Option<std::io::Error>,
+}
+
+impl ExchangeHistory<'_> {
+    fn merge(self, saved: &SavedNode) -> Result<SavedNode, JsValue> {
+        let (next, policy_error) = saved.with_service_bundle(self.incoming)?;
+        *self.policy_error = policy_error;
+        Ok(next)
+    }
+}
+
+async fn apply_exchange_history(
+    incoming: &ServiceBundle,
+    commit: impl AsyncFnOnce(ExchangeHistory<'_>) -> Result<(), JsValue>,
+    enforce_access: impl FnOnce(),
+) -> Result<(), JsValue> {
+    let mut policy_error = None;
+    commit(ExchangeHistory {
+        incoming,
+        policy_error: &mut policy_error,
+    })
+    .await?;
+    enforce_access();
+    if let Some(policy_error) = policy_error {
+        return Err(error(policy_error));
+    }
+    Ok(())
+}
+
+impl BrowserNetwork {
+    pub(super) async fn apply_exchange_history(
+        &mut self,
+        incoming: &ServiceBundle,
+    ) -> Result<(), JsValue> {
+        self.refresh_service_snapshot().await?;
+        let files = self.files.clone();
+        apply_exchange_history(
+            incoming,
+            async |history| {
+                let next = history.merge(&self.saved)?;
+                self.commit(next).await
+            },
+            || files.enforce_access(),
+        )
+        .await
+    }
+}
+
+impl BrowserGate {
+    pub(super) async fn apply_exchange_history(
+        &self,
+        incoming: &ServiceBundle,
+        files: &Rc<files::BrowserFiles>,
+    ) -> Result<(), JsValue> {
+        apply_exchange_history(
+            incoming,
+            async |history| {
+                self.update_saved(|saved| {
+                    *saved = history.merge(saved)?;
+                    Ok(())
+                })
+                .await
+            },
+            || files.enforce_access(),
+        )
+        .await
+    }
+}
+
 #[derive(Clone)]
 struct MemberSyncAdmission {
     anchor: NetworkAnchor,
@@ -1268,5 +1342,107 @@ impl BrowserNetwork {
             .await
             .map_err(error)?;
         Ok(Arc::new(connection).retain_control())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_transfer::{FileError, FileState, FileTaskStatus, FileTasks};
+    use crate::management_action::ManagementAction;
+
+    #[test]
+    fn mixed_history_revokes_running_file_access_before_reporting_policy_error() {
+        let local = SigningKey::generate();
+        let peer_key = SigningKey::generate();
+        let peer = peer_key.verifying_key();
+        let mut saved = SavedNode::fresh(*local.as_bytes());
+        saved.create().unwrap();
+        let grant = saved
+            .author_action(
+                &saved.service_access().unwrap().auth,
+                &local,
+                ManagementAction::AddMember(peer),
+            )
+            .unwrap();
+        let saved = saved.merge_records(vec![(grant, None)]).unwrap();
+        let (saved, _) = saved
+            .with_service_action(ServiceAction::SetRule {
+                provider: saved.identity(),
+                service: Service::Files,
+                previous: None,
+                rule: ServiceRule {
+                    allowed: [peer].into(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let access = saved.service_access().unwrap();
+        assert!(access.can_receive(peer));
+
+        // The peer signed a declaration while still a member. Its signature
+        // remains valid, but the removal in this exchange ends its authority.
+        let anchor = saved.invitation().unwrap().anchor;
+        let declaration = access
+            .ledger
+            .author(
+                anchor,
+                &access.auth,
+                &peer_key,
+                ServiceAction::Declare {
+                    provider: peer,
+                    service: Service::Files,
+                    previous: None,
+                    capable: true,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        let removal = saved
+            .author_action(&access.auth, &local, ManagementAction::RemoveMember(peer))
+            .unwrap();
+        let removal_id = Hash::digest(&removal);
+        let mut incoming = saved.service_bundle();
+        incoming.management.push((removal, None));
+        incoming.services.push(declaration);
+        incoming.verify(anchor).unwrap();
+
+        let tasks = FileTasks::default();
+        let id = "ab".repeat(16);
+        let mut task =
+            FileTaskStatus::new(id.clone(), "receive", peer.to_string(), "a.txt".into(), 1);
+        task.state = FileState::Transferring;
+        let transfer = tasks.begin(task).unwrap();
+        let mut disk = serde_json::to_string(&saved).unwrap();
+        let installed = RefCell::new(saved.clone());
+        let result = apply_exchange_history(
+            &incoming,
+            async |history| {
+                let next = history.merge(&saved)?;
+                disk = serde_json::to_string(&next).unwrap();
+                installed.replace(next);
+                Ok(())
+            },
+            || {
+                let access = installed.borrow().service_access().unwrap();
+                if !access.can_receive(peer) {
+                    tasks.stop(&id, FileError::AccessRevoked).unwrap();
+                }
+            },
+        )
+        .now_or_never()
+        .unwrap();
+
+        assert_eq!(
+            result.unwrap_err().as_string().as_deref(),
+            Some("invalid service history")
+        );
+        assert!(transfer.is_cancelled());
+        assert_eq!(tasks.stop_reason(&id), FileError::AccessRevoked);
+        let reopened: SavedNode = serde_json::from_str(&disk).unwrap();
+        let access = reopened.service_access().unwrap();
+        assert!(access.auth.contains_operation(removal_id));
+        assert!(!access.member(peer));
+        assert_eq!(reopened.services.to_vec(), saved.services.to_vec());
     }
 }

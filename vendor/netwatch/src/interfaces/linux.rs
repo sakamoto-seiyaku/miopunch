@@ -44,7 +44,38 @@ pub enum Error {
     },
 }
 
+#[cfg(target_os = "android")]
+static ANDROID_SNAPSHOT: std::sync::Mutex<Option<Vec<super::Interface>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "android")]
+impl super::State {
+    /// Android host inventory. None restores system probing; Some(empty) means offline.
+    pub fn publish_android_interfaces(snapshot: Option<Vec<super::Interface>>) {
+        *ANDROID_SNAPSHOT.lock().unwrap() = snapshot;
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn android_interfaces() -> Option<Vec<super::Interface>> {
+    ANDROID_SNAPSHOT.lock().unwrap().clone()
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn android_default(interfaces: &[super::Interface]) -> Option<String> {
+    interfaces
+        .iter()
+        .find(|iface| iface.is_default_route())
+        .map(|iface| iface.name().to_owned())
+}
+
 pub async fn default_route() -> Option<DefaultRouteDetails> {
+    #[cfg(target_os = "android")]
+    if let Some(snapshot) = android_interfaces() {
+        return android_default(&snapshot)
+            .map(|interface_name| DefaultRouteDetails { interface_name });
+    }
+
     // /proc/net/route only contains IPv4 routes. If it finds one, return it.
     // If it returns Ok(None) (no IPv4 default route) or Err (file unreadable),
     // fall through to netlink which checks both IPv4 and IPv6.

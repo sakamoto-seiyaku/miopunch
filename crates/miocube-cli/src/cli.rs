@@ -1,7 +1,11 @@
-use std::path::PathBuf;
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    path::PathBuf,
+};
 
 use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
-use miocube_types::host_ipc::MemberRoleDto;
+use miocube_core::virtual_network::ip_pool::{Ipv4Cidr, Ipv6Cidr};
+use miocube_types::{DigestId, host_ipc::MemberRoleDto};
 
 #[derive(Parser)]
 #[command(name = "miocube", version, about = "Manage and use a MioCube node")]
@@ -64,7 +68,8 @@ pub(crate) enum Command {
         #[arg(long)]
         cancel: bool,
     },
-    /// Update the node alias or local operator.
+    /// Update the node alias, local operator, or virtual networking.
+    #[command(override_usage = "miocube set <SETTING-OPTION>...")]
     Set(SetArgs),
     /// Create a one-time invitation, pre-authorization code, or guest pass.
     Invite(InviteArgs),
@@ -124,9 +129,12 @@ pub(crate) enum Command {
     /// Transfer files and manage transfer tasks.
     #[command(subcommand)]
     File(FileCommand),
-    /// View or change service access.
+    /// View or change service and virtual network access.
     #[command(subcommand)]
     Acl(Acl),
+    /// Inspect virtual networking and manage subnet routes.
+    #[command(subcommand)]
+    Route(Route),
     /// Import or export an encrypted node backup.
     #[command(subcommand)]
     Backup(Backup),
@@ -138,6 +146,17 @@ pub(crate) enum Command {
     Admin(Admin),
 }
 
+fn pool_ula(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let cidr = value.parse::<Ipv6Cidr>().map_err(|e| e.to_string())?;
+    if cidr.prefix_len() != 48 || cidr.addr().octets()[0] != 0xfd {
+        return Err("expected an fd00::/8 ULA with prefix length 48".into());
+    }
+    Ok(cidr.to_string())
+}
+
 #[derive(Args)]
 #[group(required = true, multiple = true)]
 pub(crate) struct SetArgs {
@@ -147,6 +166,27 @@ pub(crate) struct SetArgs {
     pub operator: Option<String>,
     #[arg(long)]
     pub clear_operator: bool,
+    /// Switch the local virtual network on or off.
+    #[arg(long, value_enum, conflicts_with_all = ["alias", "operator", "clear_operator", "vnet_pool", "claim_vip", "claim_vip6"])]
+    pub vnet: Option<Switch>,
+    /// Change the shared IPv4 pool. Existing virtual IP connections may disconnect.
+    #[arg(long, value_name = "IPV4_CIDR", conflicts_with_all = ["alias", "operator", "clear_operator", "claim_vip", "claim_vip6"])]
+    pub vnet_pool: Option<Ipv4Cidr>,
+    /// Change the shared IPv6 ULA with --vnet-pool. Defaults to the current ULA.
+    #[arg(long, value_name = "IPV6_ULA", value_parser = pool_ula, requires = "vnet_pool")]
+    pub vnet_ula: Option<String>,
+    /// Claim a replacement IPv4 address (requires host support for IP claims).
+    #[arg(long, hide = true, value_name = "IPV4", conflicts_with_all = ["alias", "operator", "clear_operator"])]
+    pub claim_vip: Option<Ipv4Addr>,
+    /// Claim a replacement IPv6 address (requires host support for IP claims).
+    #[arg(long, hide = true, value_name = "IPV6", conflicts_with_all = ["alias", "operator", "clear_operator"])]
+    pub claim_vip6: Option<Ipv6Addr>,
+    /// Claim a replacement virtual IPv4 address using this derivation salt.
+    #[arg(long, value_name = "SALT", conflicts_with_all = ["alias", "operator", "clear_operator", "vnet", "vnet_pool", "claim_vip", "claim_vip6"])]
+    pub vnet_claim_ipv4_salt: Option<u32>,
+    /// Claim a replacement virtual IPv6 address. If both salts are supplied, they must match.
+    #[arg(long, value_name = "SALT", conflicts_with_all = ["alias", "operator", "clear_operator", "vnet", "vnet_pool", "claim_vip", "claim_vip6"])]
+    pub vnet_claim_ipv6_salt: Option<u32>,
 }
 
 #[derive(Args)]
@@ -262,6 +302,116 @@ pub(crate) enum Acl {
         service: String,
         rule: Rule,
     },
+    /// Show a provider's L1 virtual IP and L3 subnet rules.
+    Vnet {
+        /// Provider alias or signing-key ID. Defaults to this node.
+        #[arg(long, value_name = "PEER")]
+        provider: Option<String>,
+    },
+    /// Set or clear one L1 virtual IP rule.
+    VnetSet {
+        #[command(flatten)]
+        target: VirtualAclTarget,
+        /// <allow|deny>:<peer>:<any|tcp|udp|icmp>[:<port|start-end>], e.g. allow:alice:tcp:22
+        #[arg(long, required = true, value_name = "SPEC")]
+        rule: String,
+    },
+    /// Set or clear one L3 subnet rule.
+    SubnetSet {
+        #[command(flatten)]
+        target: VirtualAclTarget,
+        /// <allow|deny>:<peer>:<route_id>:<cidr|any>:<any|tcp|udp|icmp>[:<port|start-end>]
+        #[arg(long, required = true, value_name = "SPEC")]
+        rule: String,
+    },
+}
+
+#[derive(Args)]
+pub(crate) struct VirtualAclTarget {
+    /// Provider alias or signing-key ID. Defaults to this node.
+    #[arg(long, value_name = "PEER")]
+    pub provider: Option<String>,
+    /// Remove the selector named by --rule; its allow/deny effect is ignored.
+    #[arg(long)]
+    pub clear: bool,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Route {
+    /// Show the virtual network, pools, peer addresses, and subnet routes.
+    Status,
+    /// List logical subnet routes.
+    #[command(visible_alias = "list")]
+    Ls,
+    /// Advertise a local IPv4 subnet.
+    Advertise {
+        #[arg(value_name = "CIDR")]
+        cidr: Ipv4Cidr,
+        #[arg(long)]
+        label: Option<String>,
+        /// Name a new logical route, without requesting a backup association.
+        #[arg(long, conflicts_with = "backup_for", value_name = "ROUTE_ID")]
+        site_route_id: Option<String>,
+        /// Advertise as a backup for this logical route.
+        #[arg(long, alias = "route-id", value_name = "ROUTE_ID")]
+        backup_for: Option<String>,
+    },
+    /// Withdraw a local subnet offer.
+    Withdraw(OfferSelection),
+    /// Approve a provider's subnet offer.
+    Approve {
+        #[command(flatten)]
+        selection: OfferSelection,
+        /// Attach the offer to this logical route.
+        #[arg(long, value_name = "ROUTE_ID")]
+        route_id: Option<String>,
+        #[arg(long)]
+        priority: Option<u16>,
+    },
+    /// Revoke approval of a provider's subnet offer.
+    Revoke {
+        #[arg(value_name = "OFFER_ID")]
+        offer_id: DigestId,
+    },
+    /// Accept a route on this node, or stop accepting it.
+    Accept {
+        #[arg(value_name = "ROUTE_ID")]
+        route_id: String,
+        #[arg(value_enum)]
+        state: Option<Switch>,
+        /// Stop accepting the route (equivalent to positional 'off').
+        #[arg(long, conflicts_with = "state")]
+        off: bool,
+        /// Accept the IPv6-mapped form of the IPv4 subnet.
+        #[arg(long, conflicts_with = "mode")]
+        via6: bool,
+        #[arg(long, value_enum, hide = true)]
+        mode: Option<RouteMode>,
+        /// Legacy preference; rejected with migration guidance.
+        #[arg(long, hide = true, value_name = "PEER")]
+        provider: Option<String>,
+    },
+    /// Stop accepting a route on this node.
+    Unaccept {
+        #[arg(value_name = "ROUTE_ID")]
+        route_id: String,
+    },
+}
+
+#[derive(Args)]
+pub(crate) struct OfferSelection {
+    /// Logical route ID, unambiguous digest, or offer:<digest> for exact selection.
+    #[arg(value_name = "OFFER_ID_OR_ROUTE_ID")]
+    pub offer: String,
+    /// Require this provider alias or signing-key ID for any offer selection.
+    #[arg(long, value_name = "PEER")]
+    pub provider: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum RouteMode {
+    Bare,
+    Via6,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

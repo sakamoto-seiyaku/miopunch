@@ -25,7 +25,6 @@ pub const SUSTAINED_INTERVALS: u32 = 2;
 
 pub const MIN_BITRATE_KBPS: u32 = 2_000;
 pub const MAX_BITRATE_KBPS: u32 = 50_000;
-pub const AUTO_RELAY_CAP_KBPS: u32 = 8_000;
 
 /// Minimum tight VBV buffer size in bits (256 kbits = 32 KiB).
 pub const MIN_VBV_BUFFER_BITS: u32 = 256_000;
@@ -70,13 +69,13 @@ pub fn tight_vbv_buffer_bits(bitrate_kbps: u32, fps: u32) -> u32 {
     ) as u32
 }
 
-/// Compute the effective bitrate ceiling (kbps) for `settings`, encoded
-/// `(width, height)`, and current transport `route`.
+/// Compute the bitrate ceiling (kbps) from stream settings and encoded
+/// dimensions. Direct and relay paths use the same ceiling.
 pub fn effective_ceiling_kbps(
     settings: StreamSettings,
     width: u32,
     height: u32,
-    route: Option<MemberPathKind>,
+    _route: Option<MemberPathKind>,
 ) -> u32 {
     if let Some(explicit) = settings.max_bitrate.cap_kbps() {
         return explicit.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
@@ -99,11 +98,7 @@ pub fn effective_ceiling_kbps(
         TargetFps::Fps60 => base,
         TargetFps::Fps120 => (u64::from(base) * 5 / 4) as u32,
     };
-    let routed = match route {
-        Some(MemberPathKind::Relay) => fps_scaled.min(AUTO_RELAY_CAP_KBPS),
-        _ => fps_scaled,
-    };
-    routed.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
+    fps_scaled.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -134,8 +129,6 @@ pub enum RateAction {
 #[derive(Clone, Debug)]
 pub struct CongestionRateController {
     settings: StreamSettings,
-    width: u32,
-    height: u32,
     route: Option<MemberPathKind>,
     path_id: Option<u32>,
     ceiling_kbps: u32,
@@ -165,8 +158,6 @@ impl CongestionRateController {
         let ceiling_kbps = effective_ceiling_kbps(settings, width, height, route);
         Self {
             settings,
-            width,
-            height,
             route,
             path_id: None,
             ceiling_kbps,
@@ -222,8 +213,6 @@ impl CongestionRateController {
         let old_ceiling = self.ceiling_kbps;
         let max_bitrate_changed = self.settings.max_bitrate != settings.max_bitrate;
         self.settings = settings;
-        self.width = width;
-        self.height = height;
         self.route = route;
         self.ceiling_kbps = effective_ceiling_kbps(settings, width, height, route);
         self.effective_fps = settings.target_fps;
@@ -260,11 +249,6 @@ impl CongestionRateController {
         }
         if route_switched {
             self.route = sample.route;
-            self.ceiling_kbps =
-                effective_ceiling_kbps(self.settings, self.width, self.height, self.route);
-            if self.target_bitrate_kbps > self.ceiling_kbps {
-                self.target_bitrate_kbps = self.ceiling_kbps;
-            }
         }
         if path_switched || route_switched {
             // Re-anchor RTT baseline and streaks on path/route change so a
@@ -467,7 +451,7 @@ mod tests {
     use crate::desktop_stream_wire::{EncodeResolutionCap, MaxBitrate};
 
     #[test]
-    fn auto_ceiling_scales_by_resolution_codec_fps_and_relay_and_caps_at_50mbps() {
+    fn auto_ceiling_scales_by_resolution_codec_and_fps_regardless_of_route() {
         let mut s = StreamSettings {
             codec: Codec::Av1,
             resolution_cap: EncodeResolutionCap::Original,
@@ -495,10 +479,9 @@ mod tests {
             effective_ceiling_kbps(s, 1280, 720, Some(MemberPathKind::Direct)),
             10_000
         );
-        // Relay caps Auto bitrate cleanly at 8 Mbps.
         assert_eq!(
             effective_ceiling_kbps(s, 3840, 2160, Some(MemberPathKind::Relay)),
-            AUTO_RELAY_CAP_KBPS
+            30_000
         );
         // H.264 4K @ 120 FPS stays capped at 50 Mbps.
         s.codec = Codec::H264;
@@ -1005,41 +988,27 @@ mod tests {
             },
         );
 
-        // Switch to an 80 ms Overlay direct path (path_id = 2): baseline RTT
-        // must re-anchor to 80 ms and streaks clear, so sustained 80-85 ms
-        // samples never step bitrate/FPS down.
-        for _ in 0..8 {
-            t += tick;
-            rc.on_transport_sample(
-                t,
-                TransportSample {
-                    rtt_ms: Some(82),
-                    packet_loss_delta: 0,
-                    route: Some(MemberPathKind::Direct),
-                    path_id: Some(2),
-                },
-            );
+        // Change just the path ID or just the route. One lost packet on each
+        // side of the switch is not sustained loss on the new path.
+        for (route, path_id) in [(MemberPathKind::Direct, 2), (MemberPathKind::Relay, 1)] {
+            let mut switched = rc.clone();
+            let mut now = t;
+            for packet_loss_delta in [1, 0, 0] {
+                now += tick;
+                switched.on_transport_sample(
+                    now,
+                    TransportSample {
+                        rtt_ms: Some(80),
+                        packet_loss_delta,
+                        route: Some(route),
+                        path_id: Some(path_id),
+                    },
+                );
+                assert_eq!(switched.baseline_rtt_ms, Some(80));
+                assert_eq!(switched.ceiling_kbps(), 18_750);
+                assert_eq!(switched.target_bitrate_kbps(), 18_750);
+                assert_eq!(switched.effective_fps(), TargetFps::Fps120);
+            }
         }
-        assert_eq!(rc.target_bitrate_kbps(), rc.ceiling_kbps());
-        assert_eq!(rc.effective_fps(), TargetFps::Fps120);
-
-        // Now switch to an 80 ms Relay path (path_id = 3): ceiling caps at
-        // AUTO_RELAY_CAP_KBPS (8 Mbps), but steady 80 ms RTT never triggers
-        // congestion collapse down to 2 Mbps / 30 FPS.
-        for _ in 0..8 {
-            t += tick;
-            rc.on_transport_sample(
-                t,
-                TransportSample {
-                    rtt_ms: Some(80),
-                    packet_loss_delta: 0,
-                    route: Some(MemberPathKind::Relay),
-                    path_id: Some(3),
-                },
-            );
-        }
-        assert_eq!(rc.ceiling_kbps(), AUTO_RELAY_CAP_KBPS);
-        assert_eq!(rc.target_bitrate_kbps(), AUTO_RELAY_CAP_KBPS);
-        assert_eq!(rc.effective_fps(), TargetFps::Fps120);
     }
 }

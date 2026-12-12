@@ -16,6 +16,13 @@ use miocube_types::{
         LocalApiEvent, LocalApiHostMode, LocalApiRequest, LocalApiResponse, LocalApiServerMessage,
         LocalApiStreamSpec, MemberPingDto,
     },
+    virtual_network::{
+        OverlayProbeState, PeerVirtualIpDto, SubnetAcceptMode, SubnetOfferApproval, SubnetOfferDto,
+        SubnetRouteBlockReason, SubnetRouteBlockerDto, SubnetRoutePreflightDto, SubnetRouteViewDto,
+        SubnetRuleDto, VirtualIpRuleDto, VirtualNetworkAclSnapshotDto, VirtualNetworkPoolDto,
+        VirtualNetworkProto, VirtualNetworkRuleEffect, VirtualNetworkSelectorDto,
+        VirtualNetworkStatusDto,
+    },
 };
 use miopunch_native_probe::{
     local_api::{LocalApiConnectionContext, LocalApiServer},
@@ -27,11 +34,15 @@ use miopunch_native_probe::{
 use tokio::io::{AsyncReadExt as _, DuplexStream};
 
 use crate::{
-    Cli,
-    cli::{Command, ForwardAction, Protocol, RecoveryCard},
+    Cli, acl_rule_request,
+    cli::{
+        Acl, Command, Endpoint, ForwardAction, OfferSelection, Protocol, RecoveryCard, Route,
+        RouteMode, Switch,
+    },
     dispatch_request,
     file_stream::Upload,
     output::{CliError, Exit, Output},
+    parse_virtual_acl_rule, select_route_offer, set_request, vnet_peer,
 };
 
 pub(crate) struct Scratch(PathBuf);
@@ -78,6 +89,13 @@ fn command_tree_accepts_all_commands_and_global_json() {
         "pair --cancel",
         "set --alias office --operator 1000",
         "set --clear-operator",
+        "set --vnet on",
+        "set --vnet off",
+        "set --vnet-pool 100.64.0.0/10",
+        "set --vnet-pool 100.64.0.0/10 --vnet-ula fd12:3456:789a::/48",
+        "set --claim-vip 100.64.0.12 --claim-vip6 fd12:3456:789a::12",
+        "set --claim-vip6 fd12:3456:789a::12",
+        "set --vnet-claim-ipv4-salt 81 --vnet-claim-ipv6-salt 81",
         "invite",
         "invite --precode --uses 3 --ttl 900",
         "invite --guest --service terminal --service files --ttl 900 --alias guest",
@@ -111,6 +129,26 @@ fn command_tree_accepts_all_commands_and_global_json() {
         "acl service terminal on",
         "acl service terminal off",
         "acl peer office terminal deny",
+        "acl vnet",
+        "acl vnet --provider office",
+        "acl vnet-set --rule allow:alice:tcp:22",
+        "acl subnet-set --provider office --rule allow:alice:office:192.168.10.0/24:tcp:443",
+        "route status",
+        "route ls",
+        "route list",
+        "route advertise 192.168.10.0/24 --label office --route-id backup",
+        "route advertise 192.168.10.0/24 --backup-for backup",
+        "route withdraw office",
+        "route withdraw office --provider alice",
+        "route approve office",
+        "route approve office --provider alice",
+        "route accept office",
+        "route accept office on --via6",
+        "route accept office off",
+        "route accept office --off",
+        "route accept office --mode via6",
+        "route accept office --provider alice",
+        "route unaccept office",
         "backup export backup --passphrase-file pw",
         "backup import backup --passphrase-file pw",
         "recovery-card export recovery --paper-plaintext --confirm-plaintext-paper",
@@ -209,6 +247,27 @@ fn malformed_or_incomplete_arguments_are_usage_errors() {
         "",
         "set",
         "set --operator 1000 --clear-operator",
+        "set --alias office --vnet on",
+        "set --alias office --vnet-pool 100.64.0.0/10",
+        "set --operator 1000 --claim-vip 100.64.0.12",
+        "set --clear-operator --claim-vip6 fd12:3456:789a::12",
+        "set --vnet off --claim-vip6 fd12:3456:789a::12",
+        "set --vnet-pool 100.64.0.0/10 --vnet on",
+        "set --vnet-pool 100.64.0.0/10 --claim-vip 100.64.0.12",
+        "set --vnet-ula fd12:3456:789a::/48",
+        "set --vnet enabled",
+        "set --vnet-pool 100.64.0.0/33",
+        "set --claim-vip 2001:db8::1",
+        "set --vnet-claim-ipv4-salt 4294967296",
+        "set --vnet-claim-ipv6-salt 1 --alias office",
+        "set --vnet on --vnet-claim-ipv4-salt 1",
+        "route advertise 192.168.10.0/33",
+        "route revoke office",
+        "route accept office on --off",
+        "route accept office --mode automatic",
+        "acl vnet-set --clear",
+        "acl subnet-set",
+        "acl vnet-set --rule allow:alice:tcp:22 --rule deny:bob:any",
         "join --precode",
         "pair --cancel --alias name",
         "forward",
@@ -233,6 +292,837 @@ fn malformed_or_incomplete_arguments_are_usage_errors() {
             Err(error) => assert_eq!(error.exit_code(), Exit::Usage as i32, "{case}: {error}"),
         }
     }
+}
+
+#[tokio::test]
+async fn virtual_network_set_builds_typed_requests() {
+    let cases = [
+        (
+            "set --vnet on",
+            serde_json::json!({"op":"set_virtual_network_enabled","enabled":true}),
+        ),
+        (
+            "set --vnet off",
+            serde_json::json!({"op":"set_virtual_network_enabled","enabled":false}),
+        ),
+        (
+            "set --vnet-claim-ipv4-salt 0",
+            serde_json::json!({"op":"claim_virtual_ip","ipv4_salt":0,"ipv6_salt":null}),
+        ),
+        (
+            "set --vnet-claim-ipv4-salt 4294967295 --vnet-claim-ipv6-salt 4294967295",
+            serde_json::json!({"op":"claim_virtual_ip","ipv4_salt":4294967295_u32,"ipv6_salt":4294967295_u32}),
+        ),
+        (
+            "set --vnet-pool 100.64.0.0/10",
+            serde_json::json!({"op":"set_virtual_network_pool","ipv4_cidr":"100.64.0.0/10","ipv6_ula_cidr":null}),
+        ),
+        (
+            "set --vnet-pool 100.64.0.0/10 --vnet-ula=",
+            serde_json::json!({"op":"set_virtual_network_pool","ipv4_cidr":"100.64.0.0/10","ipv6_ula_cidr":null}),
+        ),
+        (
+            "set --vnet-pool 100.64.0.0/10 --vnet-ula fd12:3456:789a::/48",
+            serde_json::json!({
+                "op":"set_virtual_network_pool", "ipv4_cidr":"100.64.0.0/10",
+                "ipv6_ula_cidr":"fd12:3456:789a::/48"
+            }),
+        ),
+        (
+            "set --alias office --operator 1000",
+            serde_json::json!({"op":"set_config","alias":"office","operator":"1000","clear_operator":false}),
+        ),
+    ];
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut out = Output::new(true, &mut stdout, &mut stderr);
+    for (line, expected) in cases {
+        let Cli {
+            command: Command::Set(args),
+            ..
+        } = parse(line).unwrap()
+        else {
+            panic!("expected set for {line}");
+        };
+        let request = set_request(args, &mut out).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), expected);
+    }
+
+    let Cli {
+        command: Command::Set(args),
+        ..
+    } = parse("set --claim-vip 100.64.0.12 --claim-vip6 fd12:3456:789a::12").unwrap()
+    else {
+        panic!("expected a parsed IP claim");
+    };
+    assert_eq!(args.claim_vip.unwrap().to_string(), "100.64.0.12");
+    assert_eq!(args.claim_vip6.unwrap().to_string(), "fd12:3456:789a::12");
+    let error = set_request(args, &mut out).unwrap_err();
+    assert_eq!(error.exit, Exit::Usage);
+    assert_eq!(
+        error.to_string(),
+        "claim by salt using --vnet-claim-ipv4-salt or --vnet-claim-ipv6-salt"
+    );
+    assert!(stdout.is_empty());
+    let notice: serde_json::Value = serde_json::from_str(
+        std::str::from_utf8(&stderr)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(notice["event"], "notice");
+    assert!(notice["message"].as_str().unwrap().contains("disconnect"));
+}
+
+#[test]
+fn help_only_lists_supported_claim_and_provider_options() {
+    let help = |args: &str| parse(args).err().unwrap().to_string();
+    let set = help("set --help");
+    assert!(!set.contains("--claim-vip"));
+    assert!(set.contains("--vnet-claim-ipv4-salt"));
+    assert!(!help("route accept --help").contains("--provider"));
+    for command in ["route approve --help", "route withdraw --help"] {
+        assert!(help(command).contains("--provider"));
+    }
+}
+
+#[test]
+fn subnet_route_arguments_keep_the_logical_route_and_mode() {
+    assert!(matches!(
+        parse("route status").unwrap().command,
+        Command::Route(Route::Status)
+    ));
+    assert!(matches!(
+        parse("route list").unwrap().command,
+        Command::Route(Route::Ls)
+    ));
+    assert!(matches!(
+        parse("route advertise 192.168.10.0/24 --label office --backup-for backup").unwrap().command,
+        Command::Route(Route::Advertise { cidr, label: Some(label), backup_for: Some(backup_for), .. })
+            if cidr.to_string() == "192.168.10.0/24" && label == "office" && backup_for == "backup"
+    ));
+    assert!(matches!(
+        parse("route withdraw office --provider alice").unwrap().command,
+        Command::Route(Route::Withdraw(OfferSelection { offer, provider: Some(provider) }))
+            if offer == "office" && provider == "alice"
+    ));
+    assert!(matches!(
+        parse("route accept office --mode via6").unwrap().command,
+        Command::Route(Route::Accept { route_id, mode: Some(RouteMode::Via6), provider: None, .. })
+            if route_id == "office"
+    ));
+    assert!(matches!(
+        parse("route accept office on --via6").unwrap().command,
+        Command::Route(Route::Accept {
+            state: Some(Switch::On),
+            via6: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse("route accept office off").unwrap().command,
+        Command::Route(Route::Accept {
+            state: Some(Switch::Off),
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse("route accept office --off").unwrap().command,
+        Command::Route(Route::Accept {
+            state: None,
+            off: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse("route unaccept office").unwrap().command,
+        Command::Route(Route::Unaccept { route_id }) if route_id == "office"
+    ));
+}
+
+fn vnet_status_fixture() -> VirtualNetworkStatusDto {
+    let alice = VerifyingKeyId::from_bytes([1; 32]);
+    let bob = VerifyingKeyId::from_bytes([2; 32]);
+    let make_offer = |id, provider, approval| SubnetOfferDto {
+        offer_id: DigestId::from_bytes([id; 32]),
+        provider,
+        prefix: "192.168.10.0/24".into(),
+        route_id: Some("office".into()),
+        backup_for_route_id: None,
+        site_id: None,
+        priority: 100,
+        label: None,
+        approval,
+        provider_online: true,
+    };
+    VirtualNetworkStatusDto {
+        supported: false,
+        unsupported_reason: Some("Driver unavailable".into()),
+        enabled: true,
+        running: false,
+        interface_name: Some("mio0".into()),
+        mtu: 1280,
+        pool: VirtualNetworkPoolDto {
+            ipv4_cidr: "100.64.0.0/10".into(),
+            ipv6_ula_cidr: "fd12:3456:789a::/48".into(),
+            is_custom: false,
+        },
+        local_ipv4: Some("100.64.0.1".into()),
+        local_ipv6: Some("fd12:3456:789a::1".into()),
+        local_conflict_unresolved: false,
+        peers: vec![
+            PeerVirtualIpDto {
+                peer: alice,
+                alias: "alice".into(),
+                ipv4: Some("100.64.0.2".into()),
+                ipv6: Some("fd12:3456:789a::2".into()),
+                conflict_unresolved: false,
+                online: true,
+            },
+            PeerVirtualIpDto {
+                peer: bob,
+                alias: "bob".into(),
+                ipv4: None,
+                ipv6: None,
+                conflict_unresolved: true,
+                online: false,
+            },
+        ],
+        routes: vec![SubnetRouteViewDto {
+            route_id: "office".into(),
+            site_id: 7,
+            prefix: "192.168.10.0/24".into(),
+            via6_prefix: "fd12:3456:789a:1:0:7::/96".into(),
+            label: Some("Office".into()),
+            primary_provider: None,
+            active_provider: None,
+            offers: vec![
+                make_offer(3, alice, SubnetOfferApproval::Pending),
+                make_offer(4, bob, SubnetOfferApproval::Pending),
+            ],
+            local_accepted: false,
+            accept_mode: None,
+            installed: false,
+            blocked_reason: Some(SubnetRouteBlockReason::NotApproved),
+            overlapping_local_subnets: Vec::new(),
+            bare_ipv4_preflight: SubnetRoutePreflightDto::Blocked {
+                blockers: vec![SubnetRouteBlockerDto {
+                    reason: SubnetRouteBlockReason::NotApproved,
+                    conflicts: vec![],
+                }],
+            },
+            via6_preflight: SubnetRoutePreflightDto::Blocked {
+                blockers: vec![SubnetRouteBlockerDto {
+                    reason: SubnetRouteBlockReason::NotApproved,
+                    conflicts: vec![],
+                }],
+            },
+        }],
+        local_physical_subnets: Vec::new(),
+        active_conntrack_flows: 0,
+        active_snat_flows: 0,
+        can_edit_pool: false,
+        can_manage_routes: true,
+        guarantees_physical_precedence: true,
+        overlay_probe_state: OverlayProbeState::Checked,
+        pool_overlay_warnings: Vec::new(),
+        can_manage_local: true,
+        can_manage_pool: false,
+        can_approve_routes: false,
+        can_edit_remote_acl: false,
+    }
+}
+
+#[test]
+fn logical_route_and_exact_digest_share_one_provider_filter() {
+    let mut status = vnet_status_fixture();
+    let a = status.routes[0].offers[0].offer_id;
+    let b = status.routes[0].offers[1].offer_id;
+    status.routes[0].offers[1].route_id = Some(a.to_string());
+    let select = |name: String, provider: Option<&str>| {
+        select_route_offer(
+            &OfferSelection {
+                offer: name,
+                provider: provider.map(str::to_owned),
+            },
+            &status,
+        )
+    };
+    assert_eq!(select(a.to_string(), Some("bob")).unwrap(), b);
+    assert_eq!(select(a.to_string(), Some("alice")).unwrap(), a);
+    assert_eq!(
+        select(a.to_string(), None).unwrap_err().exit,
+        Exit::AmbiguousPeer
+    );
+    assert_eq!(
+        select(a.to_string(), Some("unknown")).unwrap_err().exit,
+        Exit::Failed
+    );
+    assert_eq!(
+        select(format!("offer:{a}"), Some("bob")).unwrap_err().exit,
+        Exit::Failed
+    );
+    assert_eq!(select(format!("offer:{a}"), None).unwrap(), a);
+    assert_eq!(select(b.to_string(), None).unwrap(), b);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn omitted_ula_sends_one_write_without_a_status_query() {
+    let scratch = Scratch::new();
+    let socket = scratch.path().join("control.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let cli = parse(&format!(
+        "set --vnet-pool 10.1.0.0/16 --socket {}",
+        socket.display()
+    ))
+    .unwrap();
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut out = Output::new(false, &mut stdout, &mut stderr);
+    let serve = async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let env = read_envelope(&mut stream).await;
+        assert!(
+            matches!(&env.request, LocalApiRequest::SetVirtualNetworkPool { ipv4_cidr, ula_prefix: None } if ipv4_cidr == "10.1.0.0/16")
+        );
+        message(
+            &mut stream,
+            LocalApiServerMessage::Response {
+                request_id: env.request_id,
+                result: LocalApiResponse::Ok,
+            },
+        )
+        .await;
+    };
+    let (exit, ()) = tokio::join!(super::dispatch(cli, &mut out), serve);
+    assert_eq!(exit.unwrap(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn offer_selection_writes_only_the_selected_digest() {
+    let scratch = Scratch::new();
+    let socket = scratch.path().join("control.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let mut status = vnet_status_fixture();
+    let a = status.routes[0].offers[0].offer_id;
+    let b = status.routes[0].offers[1].offer_id;
+    status.routes[0].offers[1].route_id = Some(a.to_string());
+    for (command, expected, reads, error) in [
+        (
+            format!("route approve {a} --provider bob"),
+            Some(b),
+            1,
+            None,
+        ),
+        (
+            format!("route withdraw {a} --provider bob"),
+            Some(b),
+            1,
+            None,
+        ),
+        (format!("route approve offer:{a}"), Some(a), 0, None),
+        (
+            format!("route approve {a}"),
+            None,
+            1,
+            Some((5, "ambiguous_peer")),
+        ),
+        (
+            "route approve no-such-site --provider bob".into(),
+            None,
+            1,
+            Some((1, "not_found")),
+        ),
+        (
+            format!("route withdraw {a} --provider unknown"),
+            None,
+            1,
+            Some((1, "not_found")),
+        ),
+        (
+            format!("route approve offer:{a} --provider bob"),
+            None,
+            1,
+            Some((1, "not_found")),
+        ),
+        (
+            "route accept office off --via6".into(),
+            None,
+            0,
+            Some((2, "usage")),
+        ),
+        (
+            "route accept office --off --via6".into(),
+            None,
+            0,
+            Some((2, "usage")),
+        ),
+        (
+            "route accept office off --mode via6".into(),
+            None,
+            0,
+            Some((2, "usage")),
+        ),
+        (
+            "route accept office --off --mode via6".into(),
+            None,
+            0,
+            Some((2, "usage")),
+        ),
+    ] {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut out = Output::new(true, &mut stdout, &mut stderr);
+        let mut writes = Vec::new();
+        let mut queries = 0;
+        let cli = parse(&format!("{command} --socket {} --json", socket.display())).unwrap();
+        let serve = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let env = read_envelope(&mut stream).await;
+                let result = match env.request {
+                    LocalApiRequest::VirtualNetworkStatus => {
+                        queries += 1;
+                        LocalApiResponse::VirtualNetworkStatus {
+                            status: status.clone(),
+                        }
+                    }
+                    LocalApiRequest::ApproveSubnetRoute { offer_id, .. }
+                        if command.starts_with("route approve") =>
+                    {
+                        writes.push(offer_id);
+                        LocalApiResponse::SubnetRouteApproved {
+                            route_id: "office".into(),
+                            site_id: 7,
+                        }
+                    }
+                    LocalApiRequest::WithdrawSubnetRoute { offer_id }
+                        if command.starts_with("route withdraw") =>
+                    {
+                        writes.push(offer_id);
+                        LocalApiResponse::Ok
+                    }
+                    other => panic!("unexpected write: {other:?}"),
+                };
+                message(
+                    &mut stream,
+                    LocalApiServerMessage::Response {
+                        request_id: env.request_id,
+                        result,
+                    },
+                )
+                .await;
+            }
+        };
+        let result = tokio::select! {
+            result = super::dispatch(cli, &mut out) => result,
+            () = serve => unreachable!(),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("stalled: {command}"),
+        };
+        if let Some((exit, code)) = error {
+            let err = result.unwrap_err();
+            assert_eq!(err.exit as i32, exit, "{command}");
+            out.error(&err);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&stderr).unwrap()["code"],
+                code
+            );
+        } else {
+            assert_eq!(result.unwrap(), 0, "{command}");
+        }
+        assert_eq!(queries, reads, "{command}");
+        assert_eq!(
+            writes,
+            expected.into_iter().collect::<Vec<_>>(),
+            "{command}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn virtual_acl_rules_build_single_selector_requests() {
+    let provider = VerifyingKeyId::from_bytes([1; 32]);
+    let peer = VerifyingKeyId::from_bytes([2; 32]);
+    let status = vnet_status_fixture();
+    assert_eq!(vnet_peer("alice", &status.peers).unwrap(), provider);
+    assert_eq!(vnet_peer("bob", &status.peers).unwrap(), peer);
+    assert_eq!(
+        vnet_peer("bob", &[status.peers[1].clone(), status.peers[1].clone()])
+            .unwrap_err()
+            .exit,
+        Exit::AmbiguousPeer
+    );
+    assert!(matches!(
+        parse("acl vnet --provider alice").unwrap().command, Command::Acl(Acl::Vnet { provider: Some(alias) })
+            if alias == "alice"
+    ));
+
+    let endpoint = Endpoint::default();
+    let (mut stdout, mut stderr) = (std::io::sink(), std::io::sink());
+    let mut out = Output::new(false, &mut stdout, &mut stderr);
+    let Command::Acl(Acl::VnetSet { target, rule }) =
+        parse(&format!("acl vnet-set --rule allow:{peer}:tcp:22"))
+            .unwrap()
+            .command
+    else {
+        panic!("expected virtual IP rule");
+    };
+    let request = acl_rule_request(target, &rule, false, &endpoint, &mut out)
+        .await
+        .unwrap();
+    assert!(matches!(&request, LocalApiRequest::SetVirtualIpRule {
+        provider: None,
+        peer: actual,
+        selector: VirtualNetworkSelectorDto {
+            proto: Some(VirtualNetworkProto::Tcp), port_start: Some(22), port_end: Some(22)
+        },
+        effect: Some(VirtualNetworkRuleEffect::Allow),
+    } if *actual == peer));
+
+    let Command::Acl(Acl::SubnetSet { target, rule }) =
+        parse(&format!("acl subnet-set --provider {provider} --rule deny:{peer}:office:192.168.10.0/24:udp:443-444 --clear"))
+            .unwrap().command
+    else {
+        panic!("expected subnet rule");
+    };
+    let request = acl_rule_request(target, &rule, true, &endpoint, &mut out)
+        .await
+        .unwrap();
+    assert!(matches!(&request, LocalApiRequest::SetSubnetRule {
+        provider: Some(actual_provider), peer: actual_peer, route_id, sub_prefix: Some(prefix),
+        selector: VirtualNetworkSelectorDto {
+            proto: Some(VirtualNetworkProto::Udp), port_start: Some(443), port_end: Some(444)
+        },
+        effect: None,
+    } if *actual_provider == provider && *actual_peer == peer && route_id == "office" && prefix == "192.168.10.0/24"));
+
+    let rule = parse_virtual_acl_rule("deny:bob:office:any:any", true).unwrap();
+    assert_eq!(rule.subnet, Some(("office", None)));
+    assert_eq!(rule.selector.proto, None);
+    assert_eq!(rule.effect, VirtualNetworkRuleEffect::Deny);
+    let rule = parse_virtual_acl_rule("allow:alice:icmp", false).unwrap();
+    assert_eq!(rule.selector.proto, Some(VirtualNetworkProto::Icmp));
+    assert_eq!(rule.selector.port_start, None);
+}
+
+#[test]
+fn invalid_virtual_acl_rules_report_usage_errors_before_lookup() {
+    for (subnet, spec) in [
+        (false, "permit:alice:tcp:22"),
+        (false, "allow::tcp:22"),
+        (false, "allow:all:icmp"),
+        (false, "allow:alice:quic"),
+        (false, "allow:alice:icmp:22"),
+        (false, "allow:alice:any:22"),
+        (false, "allow:alice:tcp:0"),
+        (false, "allow:alice:tcp:65536"),
+        (false, "allow:alice:tcp:443-80"),
+        (false, "allow:alice:tcp:80-"),
+        (false, "allow:alice:tcp:80:90"),
+        (true, "allow:alice::any:tcp"),
+        (true, "allow:alice:office:192.168.10.1:tcp"),
+        (true, "deny:alice:office"),
+        (true, "allow:all:office:any:tcp"),
+    ] {
+        let Err(error) = parse_virtual_acl_rule(spec, subnet) else {
+            panic!("accepted invalid rule: {spec}");
+        };
+        assert_eq!(error.exit, Exit::Usage, "{spec}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn route_accept_displays_reconciled_state_from_the_rpc_response() {
+    for (enabled, via6, blocked, ipv6_overlap) in [
+        (true, false, true, false),
+        (true, false, true, true),
+        (true, true, false, false),
+        (false, false, false, false),
+    ] {
+        for json in [false, true] {
+            let (mut client, mut daemon) = tokio::io::duplex(8192);
+            let mut route = vnet_status_fixture().routes.remove(0);
+            route.local_accepted = enabled;
+            route.installed = via6;
+            route.bare_ipv4_preflight = SubnetRoutePreflightDto::Available;
+            route.via6_preflight = SubnetRoutePreflightDto::Available;
+            if blocked {
+                route.bare_ipv4_preflight.block(
+                    SubnetRouteBlockReason::PhysicalPrecedenceUnavailable,
+                    vec![],
+                );
+            }
+            if ipv6_overlap {
+                route.via6_preflight.block(
+                    SubnetRouteBlockReason::LocalOverlap,
+                    vec!["fd12:3456:789a::/48".into()],
+                );
+            }
+            route.accept_mode = enabled.then_some(if via6 {
+                SubnetAcceptMode::Via6
+            } else {
+                SubnetAcceptMode::BareIpv4
+            });
+            route.blocked_reason =
+                blocked.then_some(SubnetRouteBlockReason::PhysicalPrecedenceUnavailable);
+            let request = LocalApiRequest::AcceptSubnetRoute {
+                route_id: route.route_id.clone(),
+                enabled,
+                via6,
+            };
+            let serve = async {
+                let env = read_envelope(&mut daemon).await;
+                assert!(
+                    matches!(env.request, LocalApiRequest::AcceptSubnetRoute { enabled: e, via6: v, .. } if (e, v) == (enabled, via6))
+                );
+                message(
+                    &mut daemon,
+                    LocalApiServerMessage::Response {
+                        request_id: env.request_id,
+                        result: LocalApiResponse::SubnetRouteAcceptance { route },
+                    },
+                )
+                .await;
+            };
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let mut out = Output::new(json, &mut stdout, &mut stderr);
+            let (result, ()) =
+                tokio::join!(dispatch_request(&mut client, request, &mut out), serve);
+            assert_eq!(result.unwrap(), Exit::Ok);
+            if json {
+                let value: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+                assert_eq!(value["route"]["local_accepted"], enabled);
+                assert_eq!(value["route"]["installed"], via6);
+                assert_eq!(
+                    value["route"]["blocked_reason"].as_str(),
+                    blocked.then_some("physical_precedence_unavailable")
+                );
+            } else {
+                let text = String::from_utf8(stdout).unwrap();
+                assert!(text.contains(&format!(
+                    "local_accepted={enabled} installed={via6} blocked_reason="
+                )));
+                assert_eq!(text.contains("physical_precedence_unavailable"), blocked);
+                assert_eq!(text.contains("--via6"), blocked && !ipv6_overlap);
+                assert_eq!(
+                    text.contains("local_overlap (fd12:3456:789a::/48)"),
+                    ipv6_overlap
+                );
+                assert_eq!(text.contains("cancelled"), !enabled);
+            }
+        }
+    }
+}
+
+#[test]
+fn overlay_probe_failure_and_pool_warnings_are_visible_in_both_formats() {
+    let mut status = vnet_status_fixture();
+    status.overlay_probe_state = OverlayProbeState::Unavailable {
+        reason: "interface scan failed".into(),
+    };
+    status.pool_overlay_warnings =
+        vec!["enabled: wg0 overlaps 100.64.0.0/10; change the pool".into()];
+    let response = LocalApiResponse::VirtualNetworkStatus { status };
+    for json in [false, true] {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        Output::new(json, &mut stdout, &mut stderr)
+            .response(&response, false)
+            .unwrap();
+        if json {
+            let value: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            let status = &value["network_status"];
+            assert_eq!(
+                status["overlay_probe_state"],
+                serde_json::json!({"state":"unavailable","reason":"interface scan failed"})
+            );
+            assert_eq!(
+                status["pool_overlay_warnings"][0],
+                "enabled: wg0 overlaps 100.64.0.0/10; change the pool"
+            );
+        } else {
+            let text = String::from_utf8(stdout).unwrap();
+            assert!(text.contains("Overlay probe: unavailable (interface scan failed)"));
+            assert!(
+                text.contains("Pool warning: enabled: wg0 overlaps 100.64.0.0/10; change the pool")
+            );
+        }
+    }
+}
+
+#[test]
+fn virtual_network_outputs_show_routes_and_acl_without_changing_the_wire_shape() {
+    let mut status = vnet_status_fixture();
+    let mut blocked = status.routes[0].clone();
+    blocked.route_id = "overlap".into();
+    blocked.local_accepted = true;
+    blocked.accept_mode = Some(SubnetAcceptMode::BareIpv4);
+    blocked.blocked_reason = Some(SubnetRouteBlockReason::LocalOverlap);
+    blocked.bare_ipv4_preflight = SubnetRoutePreflightDto::Available;
+    blocked.bare_ipv4_preflight.block(
+        SubnetRouteBlockReason::LocalOverlap,
+        vec!["192.168.10.0/24".into()],
+    );
+    blocked.via6_preflight = SubnetRoutePreflightDto::Available;
+    let mut active = blocked.clone();
+    active.route_id = "connected".into();
+    active.accept_mode = Some(SubnetAcceptMode::Via6);
+    active.primary_provider = Some(status.peers[0].peer);
+    active.active_provider = Some(status.peers[1].peer);
+    active.installed = true;
+    active.blocked_reason = None;
+    let mut withdrawn = status.routes[0].clone();
+    withdrawn.route_id = "old".into();
+    for offer in &mut withdrawn.offers {
+        offer.approval = SubnetOfferApproval::Withdrawn;
+    }
+    status.routes.extend([blocked, active, withdrawn]);
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    Output::new(false, &mut stdout, &mut stderr)
+        .subnet_routes(&status.routes)
+        .unwrap();
+    let rows = String::from_utf8(std::mem::take(&mut stdout)).unwrap();
+    let mut lines = rows.lines();
+    assert!(lines.next().unwrap().contains("4VIA6 PREFIX"));
+    assert!(lines.next().unwrap().contains("pending-approval"));
+    let overlap = lines.next().unwrap();
+    assert!(
+        overlap.contains("blocked(local-overlap)")
+            && overlap.contains("local_overlap (192.168.10.0/24)")
+            && overlap.contains("available")
+    );
+    let active = lines.next().unwrap();
+    assert!(active.contains("via6") && active.contains("active"));
+    assert!(active.contains(&status.peers[0].peer.to_string()));
+    assert!(active.contains(&status.peers[1].peer.to_string()));
+    assert!(lines.next().unwrap().contains("withdrawn"));
+    Output::new(true, &mut stdout, &mut stderr)
+        .subnet_routes(&status.routes)
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&std::mem::take(&mut stdout)).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"status":"subnet_routes","routes":status.routes})
+    );
+
+    let vnet = LocalApiResponse::VirtualNetworkStatus { status };
+    Output::new(false, &mut stdout, &mut stderr)
+        .response(&vnet, false)
+        .unwrap();
+    let human = String::from_utf8(std::mem::take(&mut stdout)).unwrap();
+    for fragment in [
+        "Enabled: true",
+        "Supported: false",
+        "Driver unavailable",
+        "mio0",
+        "1280",
+        "100.64.0.1",
+        "fd12:3456:789a::1",
+        "100.64.0.0/10",
+        "Guarantees physical route precedence: yes",
+        "alice",
+        "100.64.0.2",
+        "Overlay probe: checked",
+        "Subnet routes:",
+        "Subnet offers:",
+    ] {
+        assert!(human.contains(fragment), "missing {fragment}: {human}");
+    }
+    Output::new(true, &mut stdout, &mut stderr)
+        .response(&vnet, false)
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&std::mem::take(&mut stdout)).unwrap();
+    assert_eq!(json["status"], "virtual_network_status");
+    assert_eq!(json["network_status"]["routes"][0]["route_id"], "office");
+    assert_eq!(
+        json["network_status"]["pool"]["ipv6_ula_cidr"],
+        "fd12:3456:789a::/48"
+    );
+
+    let provider = VerifyingKeyId::from_bytes([1; 32]);
+    let peer = VerifyingKeyId::from_bytes([2; 32]);
+    let selector = VirtualNetworkSelectorDto {
+        proto: Some(VirtualNetworkProto::Tcp),
+        port_start: Some(443),
+        port_end: Some(444),
+    };
+    let acl = LocalApiResponse::VirtualNetworkAcl {
+        snapshot: VirtualNetworkAclSnapshotDto {
+            provider,
+            virtual_ip_rules: vec![VirtualIpRuleDto {
+                provider,
+                peer,
+                selector: selector.clone(),
+                effect: VirtualNetworkRuleEffect::Allow,
+            }],
+            subnet_rules: vec![SubnetRuleDto {
+                provider,
+                peer,
+                route_id: "office".into(),
+                sub_prefix: Some("192.168.10.0/24".into()),
+                selector,
+                effect: VirtualNetworkRuleEffect::Deny,
+            }],
+        },
+    };
+    Output::new(false, &mut stdout, &mut stderr)
+        .response(&acl, false)
+        .unwrap();
+    let human = String::from_utf8(std::mem::take(&mut stdout)).unwrap();
+    let (vip, subnet) = human.split_once("L3 Subnet ACL:").unwrap();
+    assert!(vip.contains("L1 Virtual IP ACL:") && vip.contains("allow") && vip.contains("443-444"));
+    assert!(
+        subnet.contains("deny") && subnet.contains("office") && subnet.contains("192.168.10.0/24")
+    );
+    Output::new(true, &mut stdout, &mut stderr)
+        .response(&acl, false)
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(json["status"], "virtual_network_acl");
+    assert_eq!(json["snapshot"]["subnet_rules"][0]["effect"], "deny");
+    assert!(stderr.is_empty());
+}
+
+#[test]
+fn virtual_network_tables_escape_controls_without_changing_json() {
+    let mut status = vnet_status_fixture();
+    status.guarantees_physical_precedence = false;
+    status.pool_overlay_warnings = vec!["Overlay\tconflict\u{1b}[2J".into()];
+    status.peers[0].alias = "台北\u{1b}[31m".into();
+    status.routes[0].route_id = "office\nsecond row".into();
+    status.routes[0].label = Some("branch\u{7}".into());
+    status.routes[0].offers[0].label = Some("offer\u{9b}c".into());
+    let raw = serde_json::to_value(&status).unwrap();
+    let response = LocalApiResponse::VirtualNetworkStatus { status };
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+
+    Output::new(false, &mut stdout, &mut stderr)
+        .response(&response, false)
+        .unwrap();
+    let human = String::from_utf8(std::mem::take(&mut stdout)).unwrap();
+    for escaped in [
+        r"台北\u{1b}[31m",
+        r"office\nsecond row",
+        r"branch\u{7}",
+        r"offer\u{9b}c",
+        r"Pool warning: Overlay\tconflict\u{1b}[2J",
+        "Guarantees physical route precedence: no",
+    ] {
+        assert!(
+            human.contains(escaped),
+            "missing {escaped:?} from {human:?}"
+        );
+    }
+    assert!(!human.chars().any(|ch| ch != '\n' && ch.is_control()));
+
+    Output::new(true, &mut stdout, &mut stderr)
+        .response(&response, false)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&stdout).unwrap(),
+        serde_json::json!({"status":"virtual_network_status","network_status":raw}),
+    );
 }
 
 #[test]
@@ -326,18 +1216,23 @@ async fn status_dispatch_uses_the_real_local_api_server() {
     result.unwrap();
     assert_eq!(exit.unwrap(), Exit::Unavailable);
     let json: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(json["status"], "status");
+    assert_eq!(json.as_object().unwrap().len(), 2);
     assert_eq!(json["snapshot"]["stage"], "unconfigured");
     assert_eq!(json["snapshot"]["access_tier"], "read_only");
     assert!(stderr.is_empty());
 }
 
-async fn read_envelope(stream: &mut DuplexStream) -> LocalApiEnvelope {
+async fn read_envelope(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> LocalApiEnvelope {
     let (kind, body) = FrameReader::new().read_raw_frame(stream).await.unwrap();
     assert_eq!(kind, FrameKind::ControlJson);
     serde_json::from_slice(&body).unwrap()
 }
 
-async fn message(stream: &mut DuplexStream, message: LocalApiServerMessage) {
+async fn message(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    message: LocalApiServerMessage,
+) {
     write_json_frame_with_timeout(stream, &message, WRITE_TIMEOUT)
         .await
         .unwrap();

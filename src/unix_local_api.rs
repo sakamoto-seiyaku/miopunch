@@ -27,8 +27,8 @@ pub use tokio_util::sync::CancellationToken;
 use crate::{
     client_host::HostLease,
     local_api::{LocalApiConnectionContext, LocalApiServer, OperatorTransportPolicy},
+    local_frame::LeaseRegistry,
     native_client::NativeClient,
-    windows_service::LeaseRegistry,
 };
 
 const MAX_CONNECTIONS: usize = 64;
@@ -585,7 +585,7 @@ pub async fn run_unix_daemon(
                     node_dir.display()
                 )
             })?;
-        LocalApiServer::new_with_client(
+        LocalApiServer::with_client(
             Arc::new(client),
             config.data_dir,
             LocalApiHostMode::UnixDaemon,
@@ -593,7 +593,7 @@ pub async fn run_unix_daemon(
             LeaseRegistry::new(),
         )
     } else {
-        LocalApiServer::new_unconfigured(
+        LocalApiServer::unconfigured(
             config.data_dir,
             LocalApiHostMode::UnixDaemon,
             operator,
@@ -747,7 +747,11 @@ mod tests {
         let operator = if owner == 1000 { 1001 } else { 1000 };
         assert!(socket_mode(owner, false, Some(operator)).is_err());
         assert_eq!(socket_mode(owner, true, Some(operator)).unwrap(), 0o666);
-        let public_mode = if cfg!(target_os = "linux") { 0o666 } else { 0o600 };
+        let public_mode = if cfg!(target_os = "linux") {
+            0o666
+        } else {
+            0o600
+        };
         assert_eq!(socket_mode(owner, true, Some(owner)).unwrap(), public_mode);
         assert_eq!(socket_mode(owner, true, None).unwrap(), public_mode);
         assert_eq!(socket_mode(owner, false, None).unwrap(), 0o600);
@@ -855,7 +859,7 @@ mod tests {
             separate: true,
         };
         socket.update_permissions(Some(old)).unwrap();
-        let server = LocalApiServer::new_unconfigured(
+        let server = LocalApiServer::unconfigured(
             data.clone(),
             LocalApiHostMode::UnixDaemon,
             Some(old.to_string()),
@@ -961,7 +965,7 @@ mod tests {
             listener: _private_listener,
             guard,
         } = bind_test_socket(&private_path).await.unwrap();
-        let private = LocalApiServer::new_unconfigured(
+        let private = LocalApiServer::unconfigured(
             data.clone(),
             LocalApiHostMode::UnixDaemon,
             None,
@@ -1020,7 +1024,7 @@ mod tests {
             separate: true,
         };
         socket.update_permissions(Some(operator)).unwrap();
-        let server = LocalApiServer::new_with_client(
+        let server = LocalApiServer::with_client(
             Arc::new(native),
             data.clone(),
             LocalApiHostMode::UnixDaemon,
@@ -1079,7 +1083,21 @@ mod tests {
             LocalApiResponse::Netcheck { report } if report.diagnostics_redacted
                 && report.ipv4.iter().chain(&report.ipv6).all(|endpoint| endpoint.address.port() == 0)
         ));
+        assert!(matches!(
+            connect_and_call(&mut caller, LocalApiRequest::VirtualNetworkStatus).await.unwrap(),
+            LocalApiResponse::VirtualNetworkStatus { status } if !status.can_manage_local && !status.can_manage_pool
+        ));
+        assert!(matches!(
+            connect_and_call(
+                &mut caller,
+                LocalApiRequest::VirtualNetworkAcl { provider: None }
+            )
+            .await
+            .unwrap(),
+            LocalApiResponse::VirtualNetworkAcl { .. }
+        ));
         for request in [
+            LocalApiRequest::SetVirtualNetworkEnabled { enabled: true },
             LocalApiRequest::Down,
             LocalApiRequest::AclGet,
             LocalApiRequest::ServeAdd {

@@ -252,6 +252,15 @@ async fn dial_happy_eyeballs(
     url: &Url,
     prefer_ipv6: bool,
 ) -> Result<TcpStream, DialError> {
+    dial_filtered(dns_resolver, url, prefer_ipv6, dial_ip_excluded).await
+}
+
+async fn dial_filtered(
+    dns_resolver: &DnsResolver,
+    url: &Url,
+    prefer_ipv6: bool,
+    excluded: fn(IpAddr) -> bool,
+) -> Result<TcpStream, DialError> {
     let port = url_port(url).ok_or_else(|| e!(DialError::InvalidTargetPort))?;
 
     // Stream of resolved addresses.
@@ -284,9 +293,18 @@ async fn dial_happy_eyeballs(
         if next_dial_delayed_until.is_none()
             && let Some(ip) = pop_family(&mut queue, &mut next_prefer_v6)
         {
+            if excluded(ip) {
+                last_err = Some(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+                continue;
+            }
             let addr = SocketAddr::new(ip, port);
             dials.push(
                 async move {
+                    if excluded(ip) {
+                        return Err(
+                            std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()
+                        );
+                    }
                     trace!("connecting TCP stream");
                     let stream = time::timeout(DIAL_ENDPOINT_TIMEOUT, TcpStream::connect(addr))
                         .await
@@ -324,6 +342,10 @@ async fn dial_happy_eyeballs(
             addr = resolve_stream.next(), if !resolve_stream_finished => {
                 match addr {
                     Some(Ok(ip)) => {
+                        if excluded(ip) {
+                            last_err = Some(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+                            continue;
+                        }
                         queue.push_back(ip);
                         if !started {
                             // If no connection attempt has been started, and a non-preferred
@@ -422,6 +444,24 @@ mod tests {
         let stream = dial_happy_eyeballs(&resolver, &relay_url(port), false)
             .await
             .expect("should skip the invalid addrs and still connect");
+        assert_eq!(stream.peer_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+    }
+
+    #[tokio::test]
+    async fn excludes_candidates_before_the_first_hop_connect() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let resolver = static_resolver(vec![Ipv4Addr::LOCALHOST], vec![]);
+        assert!(matches!(
+            dial_filtered(&resolver, &relay_url(port), false, |_| true).await,
+            Err(DialError::Io { .. })
+        ));
+        let resolver = static_resolver(vec![dead_v4(1), Ipv4Addr::LOCALHOST], vec![]);
+        let stream = dial_filtered(&resolver, &relay_url(port), false, |ip| {
+            ip != Ipv4Addr::LOCALHOST
+        })
+        .await
+        .unwrap();
         assert_eq!(stream.peer_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
     }
 

@@ -347,19 +347,18 @@ impl LocalApiServer {
     ) -> ApiResult {
         validate_passphrase(&passphrase)?;
         let worker = reserve_worker()?;
-        {
+        let target = {
             let mut state = self.state.write().await;
-            if !matches!(state.node, Node::Unconfigured) || self.node_dir().exists() {
+            if !matches!(state.node, Node::Unconfigured) {
                 return Err(error(
                     Code::Conflict,
                     "backup import requires an empty node directory",
                 ));
             }
+            let dir = self.fresh_node_dir()?;
             state.node = Node::Starting;
-        }
-
-        let dir = self.node_dir();
-        let target = dir.clone();
+            dir
+        };
         let bytes = Zeroizing::new(bytes.to_owned());
         let handle = tokio::runtime::Handle::current();
         let imported = tokio::task::spawn_blocking(move || {
@@ -395,7 +394,7 @@ impl LocalApiServer {
                 Ok(Response::Ok)
             }
             Err(err) => {
-                self.restore_idle(&dir).await;
+                self.restore_idle().await?;
                 Err(err)
             }
         }
@@ -404,8 +403,7 @@ impl LocalApiServer {
     pub(super) async fn export_replacement(&self, passphrase: RecoveryPassphrase) -> ApiResult {
         validate_passphrase(&passphrase)?;
         let worker = reserve_worker()?;
-        let dir = self.node_dir();
-        match self.active().await {
+        let dir = match self.active().await {
             Ok(active) => {
                 let identity = Identity::from(&active.client.status().await);
                 // This is the SDK's durable source-pause format. The LocalAPI
@@ -433,7 +431,7 @@ impl LocalApiServer {
                 runtime
                     .require_ready()
                     .map_err(failed("source is not ready for replacement"))?;
-                {
+                let dir = {
                     let node = runtime.node.lock().await;
                     node.store.ensure_admissions_open().await.map_err(|_| {
                         error(Code::Conflict, "admissions are not ready for replacement")
@@ -461,18 +459,20 @@ impl LocalApiServer {
                             "could not persist the replacement source pause",
                         )
                     })?;
-                }
+                    node.directory.clone()
+                };
                 self.take_running().await?;
                 drop(migration);
                 let retired = retire(&active.client).await;
                 self.state.write().await.node = Node::Down(Some(identity));
                 retired.map_err(failed("could not completely stop the replacement source"))?;
+                dir
             }
             Err(_) if !matches!(self.state.read().await.node, Node::Down(_)) => {
                 return Err(error(Code::NotRunning, "there is no replacement source"));
             }
-            Err(_) => {} // Retry the durable paused export, without reopening it.
-        }
+            Err(_) => self.saved_node_dir()?, // Retry the paused export without reopening it.
+        };
 
         let handle = tokio::runtime::Handle::current();
         let scratch_dir = self.data_dir.clone();

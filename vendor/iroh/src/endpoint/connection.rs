@@ -529,9 +529,7 @@ pub enum ConnectingError {
     LocallyRejected,
     /// The explicitly selected admission policy or its delivery checks failed.
     #[error("Explicit admission failed ({reason})")]
-    AdmissionFailed {
-        reason: Arc<std::io::Error>,
-    },
+    AdmissionFailed { reason: Arc<std::io::Error> },
     /// Membership succeeded, but the protected data path hook refused release.
     #[error("temporarily unreachable: protected member data path unavailable ({reason})")]
     DataPathUnavailable { reason: Arc<std::io::Error> },
@@ -1077,6 +1075,16 @@ impl<T: ConnectionState> Connection<T> {
     #[inline]
     pub fn send_datagram_wait(&self, data: Bytes) -> SendDatagram<'_> {
         self.inner.send_datagram_wait(data)
+    }
+
+    /// Queue a retractable normal-priority datagram with backpressure.
+    pub fn send_normal_datagram_wait(&self, data: Bytes, tag: u64) -> SendDatagram<'_> {
+        self.inner.send_normal_datagram_wait(data, tag)
+    }
+
+    /// Remove only unpacketized normal datagrams with this exact tag.
+    pub fn purge_datagrams_by_tag(&self, tag: u64) -> usize {
+        self.inner.purge_datagrams_by_tag(tag)
     }
 
     /// Computes the maximum size of datagrams that may be passed to [`send_datagram`].

@@ -13,3 +13,5 @@ mod part_b;
 mod part_c;
 #[path = "services_it/revocation_teardown.rs"]
 mod revocation_teardown;
+#[path = "services_it/virtual_network.rs"]
+mod virtual_network;

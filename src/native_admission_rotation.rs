@@ -13,6 +13,7 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::{
     admission_rotation::{ROTATION_DELIVERY_ALPN, RotationError, RotationProgress, RotationStage},
+    admission_rotation_wire::ProbeOutcome,
     control_protocol::AuthenticatedControl,
     daily_management::{ManagementError, ManagementSession},
     genesis_recovery::GenesisCredential,
@@ -81,9 +82,12 @@ impl NativeClient {
     ) -> Result<RotationProgress, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.require_ready()?;
-        let (credential, candidates) = {
+        let (credential, mut search) = {
             let node = client_runtime.node.lock().await;
-            let progress = node.rotation_progress().await?.ok_or(RotationError::Rejected)?;
+            let progress = node
+                .rotation_progress()
+                .await?
+                .ok_or(RotationError::Rejected)?;
             if progress.id != id {
                 return Err(RotationError::Rejected.into());
             }
@@ -94,43 +98,70 @@ impl NativeClient {
             if credential.anchor() != node.anchor {
                 return Err(RotationError::Management(ManagementError::InvalidCredential).into());
             }
-            let candidates = if progress.initiator != node.node_key.verifying_key() {
-                let peer = iroh::EndpointId::from_bytes(progress.initiator.as_bytes())?;
-                let mut candidates = node.rotation_reconciliation_plan(false).await?;
-                let initiator = candidates.remove(&peer).map(|proposals| (peer, proposals));
-                initiator.into_iter().chain(candidates).collect::<Vec<_>>()
+            let search = if progress.initiator != node.node_key.verifying_key() {
+                Some(node.takeover_search(id, &progress.retained).await?)
             } else {
-                Vec::new()
+                None
             };
-            (credential, candidates)
+            (credential, search)
         };
-        // Check the original initiator and any other peer holding its decision
-        // within one contact budget. Offline peers cannot block takeover;
-        // maintenance can still reconcile any previously acknowledged round.
-        if !candidates.is_empty() {
-            let (node, resources) = (&client_runtime.node, &client_runtime.resources);
-            let _ = tokio::time::timeout_at(resources.contact_deadline(), async {
-                let mut probes = stream::iter(candidates)
-                    .map(|(peer, proposals)| async move {
-                        reconcile_peer(node, resources, peer, &proposals).await
-                    })
-                    .buffer_unordered(4);
-                while let Some(reconciled) = probes.next().await {
-                    if reconciled {
-                        break;
+        if let Some(search) = &mut search {
+            let peers = search.peers().to_vec();
+            let proposals = [search.binding()];
+            let mut probes = stream::iter(peers)
+                .map(|peer| {
+                    let proposals = &proposals;
+                    let runtime = &client_runtime;
+                    async move {
+                        let endpoint = iroh::EndpointId::from_bytes(peer.as_bytes())
+                            .map_err(|_| RotationError::Rejected)?;
+                        let outcome = reconcile_peer(
+                            &runtime.node,
+                            &runtime.resources,
+                            endpoint,
+                            proposals,
+                            ContactClass::Foreground,
+                        )
+                        .await?;
+                        Ok::<_, RotationError>((peer, outcome))
                     }
+                })
+                .buffer_unordered(4);
+            let mut failure = None;
+            while let Some(result) = probes.next().await {
+                match result {
+                    Ok((peer, outcome)) => {
+                        if search.record(peer, outcome) {
+                            break;
+                        }
+                    }
+                    Err(error) => failure = Some(error),
                 }
-            }).await;
+            }
+            if let Some(error) = failure
+                && !client_runtime
+                    .node
+                    .lock()
+                    .await
+                    .rotation_progress()
+                    .await?
+                    .is_some_and(|p| p.id == id && p.stage == RotationStage::Complete)
+            {
+                return Err(error.into());
+            }
         }
         let mut node = client_runtime.node.lock().await;
         let mut session = node.begin_management_session();
         let progress = node
-            .resume_admission_rotation(&mut session, credential, id)
+            .confirm_rotation(&mut session, credential, Some(id), false, search.as_ref())
             .await?;
         if progress.stage == RotationStage::Complete {
             client_runtime.rotation_confirmation.clear().await;
         } else {
-            client_runtime.rotation_confirmation.arm(progress.id, session).await;
+            client_runtime
+                .rotation_confirmation
+                .arm(progress.id, session)
+                .await;
         }
         Ok(progress)
     }
@@ -203,13 +234,9 @@ async fn push_rotations(
         else {
             continue;
         };
-        let result = NativeNetwork::deliver_current_rotation(
-            node,
-            &connection,
-            progress.id,
-            progress.stage,
-        )
-        .await;
+        let result =
+            NativeNetwork::deliver_current_rotation(node, &connection, progress.id, progress.stage)
+                .await;
         connection.close(0u32.into(), b"rotation exchange ended");
         match result {
             Ok(delivered) => {
@@ -245,10 +272,14 @@ async fn reconcile_rotations(
         let Ok(plan) = node.lock().await.rotation_reconciliation_plan(true).await else {
             continue;
         };
-        let peers = plan.keys().copied().filter(|peer| resources.contact_ready(*peer, ContactClass::Rotation));
+        let peers = plan
+            .keys()
+            .copied()
+            .filter(|peer| resources.contact_ready(*peer, ContactClass::Rotation));
         if let Some(peer) = next_member_sync_peer(peers, last) {
             last = Some(peer);
-            reconcile_peer(node, resources, peer, &plan[&peer]).await;
+            let _ =
+                reconcile_peer(node, resources, peer, &plan[&peer], ContactClass::Rotation).await;
         }
     }
 }
@@ -258,20 +289,47 @@ async fn reconcile_peer(
     resources: &ResourceEndpoint,
     peer: iroh::EndpointId,
     proposals: &[[u8; 32]],
-) -> bool {
-    let Ok((connection, attempt)) = resources
-        .connect_control_attempt(EndpointAddr::new(peer), ROTATION_DELIVERY_ALPN, ContactClass::Rotation)
-        .await else { return false };
+    class: ContactClass,
+) -> Result<ProbeOutcome, RotationError> {
+    if !resources.contact_ready(peer, class) {
+        return Err(RotationError::PathUnavailable);
+    }
+    let (connection, attempt) = match resources
+        .connect_control_attempt(EndpointAddr::new(peer), ROTATION_DELIVERY_ALPN, class)
+        .await
+    {
+        Ok(contact) => contact,
+        // This contact API retains the dial cause as text. A busy quota,
+        // local rejection or protocol failure is not an offline member.
+        Err(crate::resources::ResourceContactError::TemporarilyUnreachable {
+            cause: Some(cause),
+            ..
+        }) if matches!(
+            cause.as_str(),
+            "bounded contact attempt timed out"
+                | "Restricted connection attempt deadline elapsed"
+                | "timed out"
+                | "No addressing information available"
+        ) =>
+        {
+            return Ok(ProbeOutcome::Unreachable);
+        }
+        Err(_) => return Err(RotationError::PathUnavailable),
+    };
     let result = NativeNetwork::query_rotation_completion(node, &connection, proposals).await;
     connection.close(0u32.into(), b"rotation reconciliation ended");
     match result {
         Ok(reconciled) => {
             attempt.succeeded();
-            reconciled
+            Ok(if reconciled {
+                ProbeOutcome::Adopted
+            } else {
+                ProbeOutcome::Miss
+            })
         }
         Err(error) => {
             attempt.failed(error.to_string());
-            false
+            Err(error)
         }
     }
 }

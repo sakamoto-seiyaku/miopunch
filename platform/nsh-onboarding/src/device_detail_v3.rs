@@ -3,16 +3,17 @@
 use std::rc::Rc;
 
 use nsh_base::input;
-use nsh_core::{Color, element, prelude::*};
+use nsh_core::{element, prelude::*};
 
 use crate::{
     device_services_v3::{forwarding_view, local_services_view, remote_acl_view, service_name},
     devices_v3::{
-        DeviceActions, DeviceDetailTab, canonical_id, device_connection, device_mark, device_name,
-        host_ready, labeled_icon_button, node_id_text, remote_action_available,
+        DeviceActions, DeviceDetailTab, DeviceVirtualAddresses, canonical_id, device_connection,
+        device_mark, device_name, device_virtual_addresses, host_ready, labeled_icon_button,
+        node_id_text, remote_action_available, remote_buttons,
     },
     node::{AclService, Action, Device, RuntimeMode, Snapshot},
-    ui_icons::*,
+    ui_icons::UiIcon,
     ui_kit::*,
 };
 
@@ -22,7 +23,10 @@ pub enum DeviceDetailMode {
     Member,
     /// The shell must use the live guest grant's provider as the detail peer,
     /// and unmount this route on expiry or revocation.
-    #[allow(dead_code, reason = "The host snapshot does not yet expose guest route metadata")]
+    #[allow(
+        dead_code,
+        reason = "The host snapshot does not yet expose guest route metadata"
+    )]
     Guest {
         service: AclService,
         expires_at: String,
@@ -32,6 +36,8 @@ pub enum DeviceDetailMode {
 #[derive(Clone)]
 pub struct DeviceDetailCallbacks {
     pub actions: DeviceActions,
+    pub developer_debug: Signal<bool>,
+    pub service_tools: Rc<dyn Fn() -> View>,
     pub back: Rc<dyn Fn()>,
     /// Handle guest mode explicitly; this slot must not mount the member workbench for guests.
     pub files: Rc<dyn Fn(&str, &DeviceDetailMode) -> AnyElement>,
@@ -73,7 +79,8 @@ pub fn device_detail_view(
         }
     });
     let back = callbacks.back.clone();
-    let alias = callbacks.actions.dispatch.clone();
+    let header_actions = callbacks.actions.clone();
+    let expanded = signal(false);
     let pane_peer = peer_id.clone();
     let pane_mode = mode.clone();
     let can_render = computed(move || {
@@ -94,35 +101,27 @@ pub fn device_detail_view(
                 .flex_col()
                 .flex_shrink_0()
                 .gap(px(10.0))
-                .px(px(20.0))
+                .px(px(24.0))
                 .pt(px(14.0))
                 .border_b_1()
-                .border_b_color(p.border)
+                .pb(px(0.0))
+                .border_color(p.border)
                 .bg(p.bg_card)
                 .child((!guest).then(|| {
-                    action_button("← 返回全部设备", ButtonVariant::Ghost, true, move || back(), p).self_start()
+                    link_button("← 返回全部设备", p.accent, p, move || back()).self_start()
                 }))
                 .child(when(can_render, move || {
-                    detail_header(state, device, peer_id.clone(), &mode, alias.clone(), p)
+                    detail_header(state, device, peer_id.clone(), guest, selected_tab, header_actions.clone(), p)
                 }))
                 .child(when(can_render, move || {
                     dynamic(move || {
                         let tabs = detail_tabs(guest, local.get());
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .pb(px(8.0))
+                        let selected = active_tab.get();
+                        underline_tab_bar(p)
                             .role(AccessibilityRole::Tablist)
                             .children(tabs.iter().map(|&(id, label)| {
-                                let active = move || active_tab.get() == id;
-                                tab_button(label, false, None, move || selected_tab.set(id), p)
+                                underline_tab_button(label, selected == id, 0, p, move || selected_tab.set(id))
                                     .role(Some(AccessibilityRole::Tab))
-                                    .selected(active)
-                                    .py(px(8.0))
-                                    .border_b(px(2.0))
-                                    .border_b_color(move || if active() { p.accent } else { Color::TRANSPARENT })
-                                    .text_color(move || if active() { p.accent } else { p.text_2 })
                             }))
                     })
                 })),
@@ -135,7 +134,7 @@ pub fn device_detail_view(
                     view()
                         .flex_col()
                         .gap(px(18.0))
-                        .px(px(20.0))
+                        .px(px(24.0))
                         .py(px(16.0))
                         .child(
                             when(can_render, move || {
@@ -147,10 +146,15 @@ pub fn device_detail_view(
                                 dynamic(move || match active_tab.get() {
                                     DeviceDetailTab::Overview => overview(
                                         state, device, peer_id.clone(), &mode, selected_tab,
-                                        callbacks.actions.clone(), p,
+                                        expanded, callbacks.developer_debug, p,
                                     ).into_element(),
                                     DeviceDetailTab::LocalServices => {
-                                        local_services_view(state, callbacks.actions.dispatch.clone(), p)
+                                        view()
+                                            .flex_col()
+                                            .gap(px(12.0))
+                                            .child((callbacks.service_tools)())
+                                            .child(local_services_view(state, callbacks.actions.dispatch.clone(), p))
+                                            .into_element()
                                     }
                                     DeviceDetailTab::Files => {
                                         if matches!(&mode, DeviceDetailMode::Guest { service, .. } if *service != AclService::Files) {
@@ -189,14 +193,14 @@ fn detail_tabs(guest: bool, local: bool) -> &'static [(DeviceDetailTab, &'static
     } else if local {
         &[
             (Overview, "概览"),
-            (LocalServices, "本机服务与白名单"),
+            (LocalServices, "开放服务"),
             (Diagnostics, "诊断与身份"),
         ]
     } else {
         &[
             (Overview, "概览"),
             (Files, "文件"),
-            (Forwarding, "内网与转发"),
+            (Forwarding, "端口转发"),
             (ConnectionAcl, "连接与权限"),
         ]
     }
@@ -210,49 +214,43 @@ fn detail_header(
     state: Signal<Snapshot>,
     device: Memo<Option<Device>>,
     peer_id: String,
-    mode: &DeviceDetailMode,
-    dispatch: Rc<dyn Fn(Action)>,
+    guest: bool,
+    tab: Signal<DeviceDetailTab>,
+    actions: DeviceActions,
     p: UiPalette,
 ) -> View {
-    let expanded = signal(false);
-    let id = canonical_id(&peer_id);
-    let copy_id = id.clone();
-    let guest = matches!(mode, DeviceDetailMode::Guest { .. });
-    let local = computed(move || {
-        !guest && device.with(|device| device.as_ref().is_some_and(|row| row.own))
-    });
+    let local = computed(move || !guest && device.with(|d| d.as_ref().is_some_and(|d| d.own)));
     let rename = signal(false);
     let name = computed(move || {
-        device.with(|device| {
-            device
-                .as_ref()
+        device.with(|d| {
+            d.as_ref()
                 .map_or_else(|| "受邀设备".to_owned(), device_name)
         })
     });
-    let short = short_node_id(&id);
-    view()
+    let dispatch = actions.dispatch.clone();
+    let identity = view()
         .flex_col()
-        .gap(px(8.0))
+        .min_w(px(0.0))
+        .gap(px(2.0))
         .child(
             view()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .gap(px(10.0))
-                .child(dynamic(move || {
-                    device.with(|device| match device {
-                        Some(device) => {
-                            let (_, _, tone) = state.with(|s| device_connection(s, device));
-                            device_mark(device.own, tone, p)
-                        }
-                        None => device_mark(false, None, p),
-                    })
-                }))
+                .gap(px(6.0))
                 .child(
-                    text(move || name.get())
-                        .text_size(px(17.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_1),
+                    when(
+                        move || local.get() && rename.get(),
+                        move || {
+                            rename_form(state, name.get_untracked(), rename, dispatch.clone(), p)
+                        },
+                    )
+                    .otherwise(move || {
+                        text(move || name.get())
+                            .text_size(px(17.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_1)
+                    }),
                 )
                 .child(dynamic(move || {
                     if guest {
@@ -262,64 +260,149 @@ fn detail_header(
                     } else {
                         badge("远端设备", Tone::Neutral, p)
                     }
-                }))
-                .child(when(local, move || {
-                    action_button(
-                        "修改名称",
-                        ButtonVariant::Ghost,
-                        true,
-                        move || rename.set(true),
-                        p,
-                    )
-                    .disabled(move || rename.get() || !state.with(host_ready))
                 })),
+        )
+        .child(
+            text(move || {
+                device.with(|d| {
+                    d.as_ref().map_or_else(
+                        || "仅限受邀服务".to_owned(),
+                        |d| {
+                            let (status, _, _) = state.with(|s| device_connection(s, d));
+                            if d.own {
+                                format!("{} · {status}", device_os(d))
+                            } else {
+                                status
+                            }
+                        },
+                    )
+                })
+            })
+            .text_size(px(12.0))
+            .text_color(p.text_2),
+        );
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            view()
+                .flex_row()
+                .min_w(px(0.0))
+                .items_center()
+                .gap(px(12.0))
+                .child(dynamic(move || {
+                    device.with(|d| {
+                        let mark = match d {
+                            Some(d) => {
+                                device_mark(d.own, state.with(|s| device_connection(s, d).2), p)
+                            }
+                            None => device_mark(false, None, p),
+                        };
+                        mark.size(px(42.0))
+                    })
+                }))
+                .child(identity),
+        )
+        .child((!guest).then(|| {
+            when(local, move || {
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(action_button_sm(
+                        "管理服务",
+                        ButtonVariant::Primary,
+                        p,
+                        move || tab.set(DeviceDetailTab::LocalServices),
+                    ))
+                    .child(when(
+                        move || !rename.get(),
+                        move || {
+                            action_button_xs("修改名称", ButtonVariant::Ghost, p, move || {
+                                rename.set(true)
+                            })
+                            .disabled(move || !state.with(host_ready))
+                        },
+                    ))
+            })
+            .otherwise(move || {
+                let peer = peer_id.clone();
+                let available = move |service| {
+                    state.with(|s| {
+                        device.with(|d| {
+                            d.as_ref()
+                                .is_some_and(|d| remote_action_available(s, d, service))
+                        })
+                    })
+                };
+                remote_buttons(
+                    &actions,
+                    move || peer.clone(),
+                    move || available(AclService::DesktopStream),
+                    move || available(AclService::Files),
+                    p,
+                )
+            })
+        }))
+}
+
+fn device_os(device: &Device) -> &'static str {
+    if !device.own {
+        return "未报告";
+    }
+    match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        "android" => "Android",
+        os => os,
+    }
+}
+
+fn node_identity_row(peer: &str, expanded: Signal<bool>, p: UiPalette) -> View {
+    let id = canonical_id(peer);
+    let copy_id = id.clone();
+    row_item(p, false)
+        .child(
+            text(format!("节点 ID：{}", short_node_id(&id)))
+                .font_family("monospace")
+                .text_size(px(12.5))
+                .text_color(p.text_2),
         )
         .child(
             view()
                 .flex_row()
-                .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
                 .child(
-                    text(format!("节点 ID：{short}"))
-                        .text_size(px(12.0))
-                        .text_color(p.text_2),
-                )
-                .child(
                     when(expanded, move || {
-                        action_button(
-                            "收起节点 ID",
-                            ButtonVariant::Ghost,
-                            true,
-                            move || expanded.set(false),
-                            p,
-                        )
+                        action_button_xs("收起节点 ID", ButtonVariant::Ghost, p, move || {
+                            expanded.set(false)
+                        })
                     })
                     .otherwise(move || {
-                        action_button(
-                            "展开节点 ID",
-                            ButtonVariant::Ghost,
-                            true,
-                            move || expanded.set(true),
-                            p,
-                        )
+                        action_button_xs("展开节点 ID", ButtonVariant::Ghost, p, move || {
+                            expanded.set(true)
+                        })
                     }),
                 )
-                .child(labeled_icon_button(
-                    UiIcon::Copy,
+                .child(action_button_xs(
                     "复制节点 ID",
-                    move || element::set_clipboard(copy_id.clone()),
+                    ButtonVariant::Secondary,
                     p,
+                    move || element::set_clipboard(copy_id.clone()),
                 )),
         )
         .child(when(expanded, move || {
             let id = id.clone();
-            surface_box(p).child(node_id_text(move || id.clone(), p))
+            node_id_text(move || id.clone(), p)
+                .font_family("monospace")
+                .w_full()
         }))
-        .child(when(
-            move || local.get() && rename.get(),
-            move || rename_form(state, name.get_untracked(), rename, dispatch.clone(), p),
-        ))
 }
 
 fn rename_form(
@@ -358,10 +441,15 @@ fn rename_form(
         dispatch_system(Action::UseSystemName);
         open.set(false);
     };
-    surface_box(p)
-        .child(section_header("修改名称", None, p))
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
         .child(
             input()
+                .w(px(160.0))
+                .h(px(crate::ui_kit::control_height(29.0)))
                 .label("新名称")
                 .placeholder("新名称")
                 .auto_focus(true)
@@ -378,28 +466,26 @@ fn rename_form(
                 .flex_wrap()
                 .gap(px(8.0))
                 .child(
-                    action_button("保存", ButtonVariant::Primary, true, save, p)
+                    action_button_sm("保存", ButtonVariant::Primary, p, save)
                         .disabled(move || !ready.get()),
                 )
                 .child(when(
                     move || state.with(|snapshot| snapshot.has_device_alias),
                     move || {
-                        action_button(
+                        action_button_xs(
                             "使用机器名",
                             ButtonVariant::Secondary,
-                            true,
-                            use_system.clone(),
                             p,
+                            use_system.clone(),
                         )
                         .disabled(move || !state.with(host_ready))
                     },
                 ))
-                .child(action_button(
+                .child(action_button_xs(
                     "取消",
-                    ButtonVariant::Secondary,
-                    true,
-                    move || open.set(false),
+                    ButtonVariant::Ghost,
                     p,
+                    move || open.set(false),
                 )),
         )
 }
@@ -410,147 +496,227 @@ fn overview(
     peer_id: String,
     mode: &DeviceDetailMode,
     tab: Signal<DeviceDetailTab>,
-    actions: DeviceActions,
+    expanded: Signal<bool>,
+    developer_debug: Signal<bool>,
     p: UiPalette,
 ) -> View {
+    let identity = node_identity_row(&peer_id, expanded, p);
     if let DeviceDetailMode::Guest {
         service,
         expires_at,
     } = mode
     {
         let files = *service == AclService::Files;
-        return card(p)
-            .child(section_header("访问范围", None, p))
-            .child(kv_row("受邀服务", service_name(*service), p))
-            .child(kv_row("有效期至", expires_at, p))
-            .child(inline_note("访问仅限此设备和受邀服务。", Tone::Neutral, p))
-            .child(files.then(|| {
-                action_button(
-                    "查看文件",
-                    ButtonVariant::Primary,
-                    true,
-                    move || tab.set(DeviceDetailTab::Files),
-                    p,
-                )
-                .self_start()
-            }))
+        return view()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                kv_grid(p)
+                    .child(kv_grid_cell("受邀服务", service_name(*service), None, p))
+                    .child(kv_grid_cell("有效期至", expires_at.clone(), None, p))
+                    .child(kv_grid_cell("虚拟组网", "访客模式不可用", None, p)),
+            )
+            .child(section_block_header("访问范围", p))
+            .child(
+                row_list(p)
+                    .child(
+                        row_item(p, true)
+                            .child(
+                                text("访问仅限此设备和受邀服务。")
+                                    .text_size(px(12.5))
+                                    .text_color(p.text_2),
+                            )
+                            .child(files.then(|| {
+                                action_button_sm(
+                                    "查看文件",
+                                    ButtonVariant::Primary,
+                                    p,
+                                    move || tab.set(DeviceDetailTab::Files),
+                                )
+                            })),
+                    )
+                    .child(identity),
+            )
             .child(
                 (!files)
                     .then(|| inline_note("当前界面未提供此受邀服务的操作入口。", Tone::Neutral, p)),
             );
     }
 
-    let local = computed(move || device.with(|device| device.as_ref().is_some_and(|row| row.own)));
     let summary = computed(move || {
         state.with(|snapshot| {
             device.with(|device| {
                 device
                     .as_ref()
-                    .map(|device| overview_summary(snapshot, device))
+                    .map(|device| overview_summary(snapshot, device, developer_debug.get()))
             })
         })
     });
-    let can_view = computed(move || {
-        state.with(|snapshot| {
-            device.with(|device| {
-                device.as_ref().is_some_and(|device| {
-                    remote_action_available(snapshot, device, AclService::DesktopStream)
-                })
-            })
-        })
-    });
-    let can_send = computed(move || {
-        state.with(|snapshot| {
-            device.with(|device| {
-                device.as_ref().is_some_and(|device| {
-                    remote_action_available(snapshot, device, AclService::Files)
-                })
-            })
-        })
-    });
-    view()
-        .flex_col()
-        .gap(px(18.0))
+    let identity_list = row_list(p)
         .child(dynamic(move || {
-            summary.get().map(|summary| {
-                card(p)
-                    .child(section_header("设备状态", None, p))
-                    .child(kv_row(summary.connection_label, summary.connection, p))
-                    .child(
-                        summary
-                            .runtime
-                            .map(|runtime| kv_row("运行模式", runtime, p)),
-                    )
-                    .child(kv_row("通用剪贴板", summary.clipboard, p))
-                    .child(kv_row(summary.sharing_label, summary.sharing, p))
-                    .child(summary.files.map(|files| kv_row("文件", files, p)))
+            device.with(|d| {
+                d.as_ref()
+                    .map(|d| row_kv("操作系统", device_os(d), true, p))
             })
         }))
-        .child(
-            when(local, move || {
-                action_button(
-                    "管理服务",
-                    ButtonVariant::Primary,
-                    true,
-                    move || tab.set(DeviceDetailTab::LocalServices),
-                    p,
-                )
-                .self_start()
+        .child(dynamic(move || {
+            summary.with(|s| s.as_ref().map(|s| row_kv("在线状态", &s.presence, true, p)))
+        }))
+        .child(dynamic(move || {
+            summary
+                .with(|s| s.as_ref().and_then(|s| s.runtime))
+                .map(|runtime| row_kv("运行模式", runtime, true, p))
+        }));
+    let identity_list = {
+        let addresses = computed(move || {
+            summary.with(|s| s.as_ref().and_then(|s| s.virtual_addresses.clone()))
+        });
+        identity_list.child(dynamic(move || {
+            addresses
+                .get()
+                .map(|addresses| virtual_address_row(addresses, p))
+        }))
+    };
+    let remote = computed(move || device.with(|d| d.as_ref().is_some_and(|d| !d.own)));
+    let files = computed(move || summary.with(|s| s.as_ref().and_then(|s| s.files.clone())));
+    view()
+        .flex_col()
+        .gap(px(12.0))
+        .child(dynamic(move || {
+            summary.with(|s| {
+                s.as_ref().map(|s| {
+                    kv_grid(p)
+                        .child(kv_grid_cell(s.connection_label, &s.connection, None, p))
+                        .child(kv_grid_cell("通用剪贴板", &s.clipboard, None, p))
+                        .child(kv_grid_cell(s.sharing_label, &s.sharing, None, p))
+                })
             })
-            .otherwise(move || {
-                let file_peer = peer_id.clone();
-                let desktop_peer = peer_id.clone();
+        }))
+        .child(section_block_header("设备身份", p))
+        .child(identity_list.child(identity))
+        .child(when(
+            move || remote.get() || files.with(Option::is_some),
+            move || {
                 view()
-                    .flex_row()
-                    .flex_wrap()
+                    .flex_col()
                     .gap(px(8.0))
-                    .child(actions.view_desktop.clone().map(|view| {
-                        action_button(
-                            "看桌面",
-                            ButtonVariant::Primary,
-                            true,
-                            move || view(desktop_peer.clone()),
-                            p,
-                        )
-                        .disabled(move || !can_view.get())
-                    }))
-                    .child(actions.send_files.clone().map(|send| {
-                        action_button(
-                            "发文件",
-                            ButtonVariant::Secondary,
-                            true,
-                            move || send(file_peer.clone()),
-                            p,
-                        )
-                        .disabled(move || !can_send.get())
-                    }))
-                    .child(action_button(
-                        "连接与权限 ›",
-                        ButtonVariant::Ghost,
-                        true,
-                        move || tab.set(DeviceDetailTab::ConnectionAcl),
-                        p,
-                    ))
-            }),
-        )
+                    .child(section_block_header("设备能力", p))
+                    .child(
+                        row_list(p)
+                            .child(dynamic(move || {
+                                files
+                                    .get()
+                                    .map(|status| row_kv("文件", status, remote.get(), p))
+                            }))
+                            .child(when(remote, move || {
+                                row_item(p, false)
+                                    .child(
+                                        text("服务授权与链路状态")
+                                            .text_size(px(12.5))
+                                            .text_color(p.text_2),
+                                    )
+                                    .child(link_button(
+                                        "连接与权限 ›",
+                                        p.accent,
+                                        p,
+                                        move || tab.set(DeviceDetailTab::ConnectionAcl),
+                                    ))
+                            })),
+                    )
+            },
+        ))
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct OverviewSummary {
     connection_label: &'static str,
     connection: String,
+    presence: String,
     runtime: Option<&'static str>,
     clipboard: String,
     sharing_label: &'static str,
     sharing: String,
     files: Option<String>,
+    virtual_addresses: Option<DeviceVirtualAddresses>,
 }
 
-fn overview_summary(snapshot: &Snapshot, device: &Device) -> OverviewSummary {
-    let (connection, _, _) = device_connection(snapshot, device);
+fn virtual_address_row(addresses: DeviceVirtualAddresses, p: UiPalette) -> View {
+    let row = row_item(p, true).py(px(10.0)).child(
+        text("虚拟组网地址")
+            .text_size(px(12.5))
+            .text_color(p.text_2),
+    );
+    row.child(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                addresses
+                    .ipv4
+                    .map(|address| copy_virtual_address("IPv4", address, p)),
+            )
+            .child(
+                addresses
+                    .ipv6
+                    .map(|address| copy_virtual_address("IPv6", address, p)),
+            )
+            .child(addresses.stale.then(|| badge("上次读取", Tone::Neutral, p)))
+            .child(
+                addresses
+                    .conflict
+                    .then(|| badge("地址冲突", Tone::Amber, p)),
+            )
+            .child(addresses.conflict.then(|| {
+                text(if addresses.stale {
+                    "请在「虚拟组网」中刷新状态。"
+                } else {
+                    "请在该设备的「虚拟组网」中重新申领地址，或通过 CLI 提交新的 salt。"
+                })
+                .text_size(px(12.0))
+                .text_color(p.text_2)
+            })),
+    )
+}
+
+pub(super) fn copy_virtual_address(family: &'static str, address: String, p: UiPalette) -> View {
+    let label = if family == "IPv4" {
+        "复制 IPv4 地址"
+    } else {
+        "复制 IPv6 地址"
+    };
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .child(
+            text(format!("{family}  {address}"))
+                .font_family("Consolas, monospace")
+                .text_color(p.text_1),
+        )
+        .child(labeled_icon_button(
+            UiIcon::Copy,
+            label,
+            move || element::set_clipboard(address.clone()),
+            p,
+        ))
+}
+
+fn overview_summary(snapshot: &Snapshot, device: &Device, debug: bool) -> OverviewSummary {
+    let (connection, online, _) = device_connection(snapshot, device);
+    let presence = if online {
+        "在线".to_owned()
+    } else {
+        connection.clone()
+    };
     let features = snapshot.host_features.as_ref();
+    let virtual_addresses = device_virtual_addresses(snapshot, device);
     if device.own {
         let runtime = match &snapshot.runtime_mode {
+            #[cfg(target_os = "android")]
+            RuntimeMode::Standalone => "Android 后台服务",
+            #[cfg(not(target_os = "android"))]
             RuntimeMode::Standalone => "单进程模式",
             RuntimeMode::ServiceAttached {
                 pipe_connected: false,
@@ -566,7 +732,7 @@ fn overview_summary(snapshot: &Snapshot, device: &Device) -> OverviewSummary {
         let clipboard = snapshot
             .clipboard
             .as_ref()
-            .map(|clipboard| clipboard.diagnostic().slot.status)
+            .map(|clipboard| clipboard.overview(debug))
             .unwrap_or_else(|| "状态未报告".to_owned());
         let sharing = local_acl.map_or_else(
             || "未读取本机服务".to_owned(),
@@ -579,18 +745,20 @@ fn overview_summary(snapshot: &Snapshot, device: &Device) -> OverviewSummary {
                 format!("{enabled} 项服务已开启")
             },
         );
-        #[cfg(any(windows, test, not(feature = "host-runtime")))]
-        let files = Some(snapshot.files.diagnostic().slot.status);
-        #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        let files = Some(snapshot.files.overview(debug));
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
         let files = None;
         OverviewSummary {
             connection_label: "本机运行状态",
             connection,
+            presence,
             runtime: Some(runtime),
             clipboard,
             sharing_label: "对外共享服务",
             sharing,
             files,
+            virtual_addresses,
         }
     } else {
         let id = device.id.parse().ok();
@@ -623,11 +791,13 @@ fn overview_summary(snapshot: &Snapshot, device: &Device) -> OverviewSummary {
         OverviewSummary {
             connection_label: "数据路径",
             connection,
+            presence,
             runtime: None,
             clipboard,
             sharing_label: "访问权限状态",
             sharing,
             files: None,
+            virtual_addresses,
         }
     }
 }

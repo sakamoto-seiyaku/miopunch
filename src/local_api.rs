@@ -27,20 +27,26 @@ use tokio_util::{
 };
 use zeroize::Zeroizing;
 
-pub use iroh::EndpointAddr as NodeAddress;
+pub use EndpointAddress as NodeAddress;
+pub use iroh::EndpointAddr as EndpointAddress;
+
+#[cfg(test)]
+use crate::windows_service::LeaseRegistry;
 
 use crate::{
+    local_frame::{
+        self, ConnectionLeaseGuard, FrameFault as IpcError, FrameKind, FrameLimit, FrameReader,
+        MAX_FRAME_BYTES, WRITE_TIMEOUT, is_clean_eof, write_json_frame_with_timeout,
+    },
     manual_admission::AdmissionStage,
     native_client::{ClientError, ClientStatus, NativeClient},
     native_pairing::NativePairing,
     resources::ContactClass,
-    windows_service::{
-        ConnectionLeaseGuard, FrameKind, FrameReader, IpcError, LeaseRegistry, MAX_FRAME_BYTES,
-        ServiceConfig, WRITE_TIMEOUT, ipc::write_json_frame_with_timeout,
-    },
+    windows_service::config::{NodeDirectory, resolve_node_directory},
 };
 
 mod commands;
+pub(crate) use commands::call_virtual_network;
 mod secrets;
 mod streams;
 #[cfg(test)]
@@ -207,7 +213,7 @@ pub trait LocalApiHostHooks: Send + Sync {
     /// directory. Return the native task ID so LocalAPI can track completion.
     fn send_cli_staged_file<'a>(
         &'a self,
-        _target: NodeAddress,
+        _target: EndpointAddress,
         _relative_name: &'a str,
         _staged_path: &'a Path,
     ) -> Option<Pin<Box<dyn Future<Output = Result<String, LocalApiError>> + Send + 'a>>> {
@@ -243,7 +249,7 @@ pub struct LocalApiServer {
     host_hooks: Option<Arc<dyn LocalApiHostHooks>>,
     #[cfg(unix)]
     operator_transport: Option<Arc<dyn OperatorTransportPolicy>>,
-    leases: LeaseRegistry,
+    leases: local_frame::LeaseRegistry,
     state: Arc<RwLock<State>>,
     transition: Arc<AtomicBool>,
     serve_update: Arc<AtomicBool>,
@@ -412,6 +418,13 @@ pub(crate) fn failed(message: &'static str) -> impl FnOnce(ClientError) -> Failu
     }
 }
 
+pub(crate) fn access_tier_allows(caller: LocalApiAccessTier, required: LocalApiAccessTier) -> bool {
+    matches!(
+        (caller, required),
+        (Admin, _) | (_, ReadOnly) | (Operator, Operator)
+    )
+}
+
 fn authorize(host: LocalApiHostMode, tier: LocalApiAccessTier, req: &Request) -> ApiResult<()> {
     if unix_diagnostics_only(host, tier)
         && !matches!(
@@ -421,6 +434,8 @@ fn authorize(host: LocalApiHostMode, tier: LocalApiAccessTier, req: &Request) ->
                 | Request::Peers
                 | Request::PeerPing { .. }
                 | Request::Netcheck
+                | Request::VirtualNetworkStatus
+                | Request::VirtualNetworkAcl { .. }
         )
     {
         return Err(error(
@@ -442,7 +457,9 @@ fn authorize(host: LocalApiHostMode, tier: LocalApiAccessTier, req: &Request) ->
         | Request::ServeList
         | Request::ForwardList
         | Request::FilesList
-        | Request::ExportRedactedLog { .. } => ReadOnly,
+        | Request::ExportRedactedLog { .. }
+        | Request::VirtualNetworkStatus
+        | Request::VirtualNetworkAcl { .. } => ReadOnly,
 
         Request::Up
         | Request::Down
@@ -469,7 +486,15 @@ fn authorize(host: LocalApiHostMode, tier: LocalApiAccessTier, req: &Request) ->
         | Request::FileResume { .. }
         | Request::OpenStream { .. }
         | Request::StreamResize { .. }
-        | Request::StreamClose { .. } => Operator,
+        | Request::StreamClose { .. }
+        | Request::SetVirtualNetworkEnabled { .. }
+        | Request::ClaimVirtualIp { .. }
+        | Request::AcceptSubnetRoute { .. }
+        | Request::AdvertiseSubnetRoute { .. }
+        | Request::WithdrawSubnetRoute { .. }
+        // The dispatcher requires Admin if the provider is not this client.
+        | Request::SetVirtualIpRule { .. }
+        | Request::SetSubnetRule { .. } => Operator,
 
         Request::Init { .. }
         | Request::AcknowledgeRecoverySaved
@@ -484,11 +509,14 @@ fn authorize(host: LocalApiHostMode, tier: LocalApiAccessTier, req: &Request) ->
         | Request::LeaveNetwork { .. }
         | Request::ReapplyAfterRemoval
         | Request::AdminAction { .. }
+        | Request::SetVirtualNetworkPool { .. }
+        | Request::ApproveSubnetRoute { .. }
+        | Request::RevokeSubnetRoute { .. }
         | Request::Links {
             throughput: true, ..
         } => Admin,
     };
-    if tier == Admin || required == ReadOnly || tier == Operator && required == Operator {
+    if access_tier_allows(tier, required) {
         Ok(())
     } else {
         Err(error(
@@ -502,24 +530,48 @@ fn unix_diagnostics_only(host: LocalApiHostMode, tier: LocalApiAccessTier) -> bo
     host == LocalApiHostMode::UnixDaemon && tier == ReadOnly
 }
 
+fn local_node_directory(data_dir: &Path, pinned: Option<&Path>) -> ApiResult<NodeDirectory> {
+    let probe = if let Some(path) = pinned {
+        // The Unix listener already selected and leased this exact path.
+        path.try_exists().map(|exists| {
+            let node_dir = path.to_owned();
+            if exists {
+                NodeDirectory::Existing { node_dir }
+            } else {
+                NodeDirectory::Fresh { node_dir }
+            }
+        })
+    } else {
+        resolve_node_directory(data_dir)
+    };
+    probe.map_err(|err| failed("could not inspect the saved node")(err.into()))
+}
+
+fn idle_node(probe: &ApiResult<NodeDirectory>) -> Node {
+    match probe {
+        Ok(NodeDirectory::Fresh { .. }) => Node::Unconfigured,
+        Ok(NodeDirectory::Existing { .. }) | Err(_) => Node::Down(None),
+    }
+}
+
 impl LocalApiServer {
-    pub fn new_unconfigured(
+    pub fn unconfigured(
         data_dir: PathBuf,
         host_mode: LocalApiHostMode,
         operator: Option<String>,
-        leases: LeaseRegistry,
+        leases: local_frame::LeaseRegistry,
     ) -> Self {
         Self::new(data_dir, host_mode, operator, leases, Node::Unconfigured)
     }
 
-    pub fn new_with_client(
+    pub fn with_client(
         client: Arc<NativeClient>,
         data_dir: PathBuf,
         host_mode: LocalApiHostMode,
         operator: Option<String>,
-        leases: LeaseRegistry,
+        leases: local_frame::LeaseRegistry,
     ) -> Self {
-        let mut server = Self::new_unconfigured(data_dir, host_mode, operator, leases);
+        let mut server = Self::unconfigured(data_dir, host_mode, operator, leases);
         let active = server.generation(client);
         // Standalone hosts can start before the first LocalAPI connection.
         // A server constructed outside Tokio starts at its async entry point.
@@ -540,16 +592,20 @@ impl LocalApiServer {
         data_dir: PathBuf,
         host_mode: LocalApiHostMode,
         operator: Option<String>,
-        leases: LeaseRegistry,
+        leases: local_frame::LeaseRegistry,
         node: Node,
     ) -> Self {
-        let (operator, operator_is_configured) = match Self::load_operator(&data_dir) {
-            Ok(Some(persisted)) => (persisted, true),
-            Ok(None) => {
-                let configured = operator.is_some();
-                (operator, configured)
+        let (operator, operator_is_configured) = if host_mode == LocalApiHostMode::WindowsService {
+            (None, false)
+        } else {
+            match Self::load_operator(&data_dir) {
+                Ok(Some(persisted)) => (persisted, true),
+                Ok(None) => {
+                    let configured = operator.is_some();
+                    (operator, configured)
+                }
+                Err(_) => (None, true), // Fail closed on an unreadable stored policy.
             }
-            Err(_) => (None, true), // Fail closed on an unreadable stored policy.
         };
         Self {
             data_dir,
@@ -618,15 +674,48 @@ impl LocalApiServer {
         }
     }
 
-    fn node_dir(&self) -> PathBuf {
-        self.node_dir_override
-            .clone()
-            .unwrap_or_else(|| ServiceConfig::canonical_node_dir(&self.data_dir))
+    fn node_directory(&self) -> ApiResult<NodeDirectory> {
+        local_node_directory(&self.data_dir, self.node_dir_override.as_deref())
+    }
+
+    fn fresh_node_dir(&self) -> ApiResult<PathBuf> {
+        match self.node_directory()? {
+            NodeDirectory::Fresh { node_dir } => Ok(node_dir),
+            NodeDirectory::Existing { .. } => Err(error(
+                Code::Conflict,
+                "saved node state exists; reopen or recover it before onboarding",
+            )),
+        }
+    }
+
+    fn saved_node_dir(&self) -> ApiResult<PathBuf> {
+        match self.node_directory()? {
+            NodeDirectory::Existing { node_dir } => Ok(node_dir),
+            NodeDirectory::Fresh { .. } => {
+                Err(error(Code::Unconfigured, "initialize or join a node first"))
+            }
+        }
+    }
+
+    fn live_windows_operator(&self) -> Option<String> {
+        crate::windows_service::config::resolve_effective_operator_sid(&self.data_dir)
+            .ok()
+            .and_then(|op| op.sid().map(str::to_owned))
     }
 
     async fn effective_tier(&self, context: &LocalApiConnectionContext) -> LocalApiAccessTier {
         if context.tier != Operator {
             return context.tier;
+        }
+        if self.host_mode == LocalApiHostMode::WindowsService {
+            return if self
+                .live_windows_operator()
+                .is_some_and(|sid| sid.eq_ignore_ascii_case(&context.caller_id))
+            {
+                Operator
+            } else {
+                ReadOnly
+            };
         }
         let state = self.state.read().await;
         // An older listener may cache its initial classification. The engine
@@ -689,7 +778,11 @@ impl LocalApiServer {
             operator: if unix_diagnostics_only(self.host_mode, tier) {
                 None
             } else {
-                state.operator.clone()
+                if self.host_mode == LocalApiHostMode::WindowsService {
+                    self.live_windows_operator()
+                } else {
+                    state.operator.clone()
+                }
             },
             alias: None,
             active_services: Vec::new(),
@@ -775,7 +868,7 @@ impl LocalApiServer {
     pub(crate) fn new_down(
         data_dir: PathBuf,
         operator: Option<String>,
-        leases: LeaseRegistry,
+        leases: local_frame::LeaseRegistry,
     ) -> Self {
         Self::new(
             data_dir,
@@ -799,6 +892,7 @@ impl LocalApiServer {
     }
 
     fn generation(&self, client: Arc<NativeClient>) -> Active {
+        client.set_virtual_network_service_mode(self.host_mode == LocalApiHostMode::WindowsService);
         Active {
             client,
             cancel: self.lifecycle.stop.child_token(),
@@ -876,7 +970,7 @@ impl LocalApiServer {
 
     async fn initialize(&self, request: &Request) -> ApiResult {
         let initialization = LocalApiInitialization::parse(request)?;
-        {
+        let dir = {
             let mut state = self.state.write().await;
             if !matches!(state.node, Node::Unconfigured) {
                 return Err(error(
@@ -884,43 +978,43 @@ impl LocalApiServer {
                     "the node already exists or is pairing",
                 ));
             }
+            let dir = self.fresh_node_dir()?;
             state.node = Node::Starting;
-        }
-        let dir = self.node_dir();
+            dir
+        };
         match initialization.open(&dir).await {
             Ok(client) => {
                 self.publish_client(client).await;
                 Ok(Response::Ok)
             }
             Err(_) => {
-                self.restore_idle(&dir).await;
+                self.restore_idle().await?;
                 Err(error(Code::Internal, "could not initialize the node"))
             }
         }
     }
 
-    async fn restore_idle(&self, dir: &Path) {
-        self.state.write().await.node = if dir.exists() {
-            Node::Down(None)
-        } else {
-            Node::Unconfigured
-        };
+    async fn restore_idle(&self) -> ApiResult<()> {
+        let probe = self.node_directory();
+        self.state.write().await.node = idle_node(&probe);
+        probe.map(|_| ())
     }
 
     async fn up(&self) -> ApiResult {
-        let previous = {
+        let (dir, previous) = {
             let mut state = self.state.write().await;
             match &state.node {
                 Node::Running(_) => return Ok(Response::Ok),
-                Node::Down(_) | Node::Unconfigured if self.node_dir().exists() => {}
-                Node::Down(_) | Node::Unconfigured => {
-                    return Err(error(Code::Unconfigured, "initialize or join a node first"));
-                }
+                Node::Down(_) | Node::Unconfigured => {}
                 _ => return Err(error(Code::Conflict, "finish or cancel pairing first")),
             }
-            std::mem::replace(&mut state.node, Node::Starting)
+            (
+                self.saved_node_dir()?,
+                std::mem::replace(&mut state.node, Node::Starting),
+            )
         };
-        match NativeClient::open(self.node_dir(), BIND).await {
+        let service_mode = self.host_mode == LocalApiHostMode::WindowsService;
+        match NativeClient::open_with_service_mode(dir, BIND, service_mode).await {
             Ok(client) => {
                 self.publish_client(client).await;
                 Ok(Response::Ok)
@@ -963,11 +1057,11 @@ impl LocalApiServer {
 
     async fn pair_start(&self, alias: &Option<String>) -> ApiResult {
         let alias = commands::alias(alias)?;
-        {
+        let dir = {
             let mut state = self.state.write().await;
             match &state.node {
                 Node::Pairing(pairing) => return pairing_code(pairing),
-                Node::Unconfigured => state.node = Node::Starting,
+                Node::Unconfigured => {}
                 _ => {
                     return Err(error(
                         Code::Conflict,
@@ -975,28 +1069,33 @@ impl LocalApiServer {
                     ));
                 }
             }
-        }
-        let dir = self.node_dir();
+            let dir = self.fresh_node_dir()?;
+            state.node = Node::Starting;
+            dir
+        };
         match NativePairing::start_named(&dir, BIND, Default::default(), alias).await {
             Ok(pairing) => {
                 let result = pairing_code(&pairing);
                 self.state.write().await.node = Node::Pairing(pairing);
-                self.watch_pairing(dir);
+                self.watch_pairing();
                 result
             }
             Err(_) => {
-                self.restore_idle(&dir).await;
+                self.restore_idle().await?;
                 Err(error(Code::Internal, "could not start pairing"))
             }
         }
     }
 
-    fn watch_pairing(&self, dir: PathBuf) {
+    fn watch_pairing(&self) {
         let lifecycle = self.lifecycle.clone();
         let stop = lifecycle.stop.clone();
         let generation_tasks = lifecycle.clone();
+        let data_dir = self.data_dir.clone();
+        let pinned = self.node_dir_override.clone();
         let state = Arc::downgrade(&self.state);
         let transition = self.transition.clone();
+        let service_mode = self.host_mode == LocalApiHostMode::WindowsService;
         // Shutdown closes registration under the same lock. If it wins the race,
         // it will close the stored pairing itself.
         let _ = lifecycle.spawn(async move {
@@ -1031,14 +1130,14 @@ impl LocalApiServer {
                 };
                 let node = match pairing.join(BIND).await {
                     Ok(client) => {
+                        client.set_virtual_network_service_mode(service_mode);
                         let active = Active {
                             client: Arc::new(client),
                             cancel: stop.child_token(),
                         };
                         Node::Running(active)
                     }
-                    Err(_) if dir.exists() => Node::Down(None),
-                    Err(_) => Node::Unconfigured,
+                    Err(_) => idle_node(&local_node_directory(&data_dir, pinned.as_deref())),
                 };
                 let active = match &node {
                     Node::Running(active) => Some(active.clone()),
@@ -1065,7 +1164,7 @@ impl LocalApiServer {
             pairing
         };
         let stopped = pairing.close().await;
-        self.restore_idle(&self.node_dir()).await;
+        self.restore_idle().await?;
         stopped.map_err(failed("could not stop pairing"))?;
         Ok(Response::Ok)
     }
@@ -1079,7 +1178,10 @@ impl LocalApiServer {
         if clear && operator.is_some() {
             return Err(invalid("operator cannot be set and cleared together"));
         }
-        let operator_update = operator.as_deref().map(parse_operator).transpose()?;
+        let operator_update = operator
+            .as_deref()
+            .map(|value| parse_operator(self.host_mode, value))
+            .transpose()?;
         #[cfg(unix)]
         if let Some(transport) = &self.operator_transport
             && (clear || operator_update.is_some())
@@ -1186,7 +1288,7 @@ impl LocalApiServer {
                 biased;
                 _ = shutdown.cancelled() => return Ok(()),
                 _ = &mut revoked => return Ok(()),
-                frame = reader.read_zeroizing_frame_with_limit(&mut stream, MAX_FRAME_BYTES) => {
+                frame = reader.read_zeroizing_frame_with_limit(&mut stream, FrameLimit::MAX) => {
                     let Some(frame) = connected_frame(frame)? else { return Ok(()) };
                     frame
                 }
@@ -1345,9 +1447,8 @@ fn operator_uid(value: Option<&str>) -> Option<u32> {
     value.and_then(|uid| uid.parse().ok())
 }
 
-fn parse_operator(value: &str) -> ApiResult<String> {
-    #[cfg(windows)]
-    {
+fn parse_operator(host: LocalApiHostMode, value: &str) -> ApiResult<String> {
+    if cfg!(windows) || host == LocalApiHostMode::WindowsService {
         let invalid_sid = || invalid("operator must be a Windows SID");
         let fields = value
             .strip_prefix("S-")
@@ -1389,9 +1490,7 @@ fn parse_operator(value: &str) -> ApiResult<String> {
             return Err(invalid_sid());
         }
         Ok(sid)
-    }
-    #[cfg(not(windows))]
-    {
+    } else {
         value
             .parse::<u32>()
             .map(|uid| uid.to_string())
@@ -1475,8 +1574,8 @@ pub(crate) use commands::leave_network;
 
 fn pairing_code(pairing: &NativePairing) -> ApiResult {
     let code = pairing
-        .information()
-        .text()
+        .information_snapshot()
+        .and_then(|info| info.text())
         .map_err(|_| error(Code::Internal, "could not encode pairing information"))?;
     Ok(Response::PairingStarted {
         pairing_text: code.into(),
@@ -1519,18 +1618,10 @@ async fn sync_member_services(Active { client, cancel }: Active) {
         {
             let runtime = client.runtime();
             let prepare = async {
-                if runtime.files.has_external_backend() {
-                    use crate::native_services::NativeServices;
-
-                    let _writer = NativeServices::lock_policy_writer(&runtime.services).await;
-                    let node = runtime.node.lock().await;
-                    let mut services = runtime.services.lock().await;
-                    if let Some(enabled) = runtime.files.external_receive_enabled()
-                        && let Err(error) =
-                            services.declare_files(&node, &runtime.files, enabled).await
-                    {
-                        tracing::warn!(%error, "could not publish live Files availability");
-                    }
+                if runtime.files.has_external_backend()
+                    && let Err(error) = runtime.policy.refresh_external_file_receiver().await
+                {
+                    tracing::warn!(%error, "could not publish live Files availability");
                 }
                 client.member_contact_peers().await
             };
@@ -1556,7 +1647,7 @@ async fn sync_member_services(Active { client, cancel }: Active) {
                     let runtime = Arc::clone(&runtime);
                     async move {
                         let _ = runtime
-                            .sync_full_services(NodeAddress::new(peer), ContactClass::Background)
+                            .sync_full_services(EndpointAddress::new(peer), ContactClass::Background)
                             .await;
                     }
                 }) => {}
@@ -1693,10 +1784,6 @@ fn decode_envelope(payload: &Zeroizing<Vec<u8>>) -> Result<LocalApiEnvelope, Ipc
     serde_json::from_slice(payload).map_err(|_| protocol("invalid LocalAPI request"))
 }
 
-fn is_clean_eof(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::UnexpectedEof && err.to_string() == "IPC stream closed cleanly"
-}
-
 fn connected_frame<T>(frame: Result<T, IpcError>) -> Result<Option<T>, IpcError> {
     match frame {
         Ok(frame) => Ok(Some(frame)),
@@ -1771,7 +1858,7 @@ pub async fn connect_and_call<S: AsyncRead + AsyncWrite + Unpin>(
     let mut reader = FrameReader::new();
     loop {
         let (kind, payload) = reader
-            .read_zeroizing_frame_with_limit(stream, MAX_FRAME_BYTES)
+            .read_zeroizing_frame_with_limit(stream, FrameLimit::MAX)
             .await?;
         if kind != FrameKind::ControlJson {
             return Err(IpcError::ProtocolViolation(

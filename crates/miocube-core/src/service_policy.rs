@@ -1,19 +1,49 @@
 //! Signed node/service policies and temporary, single-identity invitations.
 //! Native and WASM replay the same records against the existing management
 //! graph. Platform adapters commit the complete verified record set before use.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
+    sync::Arc,
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+pub use miocube_types::host_ipc::GuestPhase;
 use p2panda_auth::Access;
 use p2panda_core::{Hash, Header, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-use crate::management_auth::{ManagementAuth, NetworkAnchor};
+use crate::{
+    management_auth::{ManagementAuth, ManagementExtension, NetworkAnchor, ServiceFrontierCutoff},
+    virtual_network::{
+        acl_conntrack::{
+            EffectiveSubnetAcl, EffectiveVirtualIpAcl, SubnetRule, VirtualIpRule,
+            VirtualIpSelector, VnPolicySnapshot, VnRuleEffect,
+        },
+        ip_pool::{
+            ConflictClaim, Ipv4Cidr, Ipv6Cidr, PeerVirtualIpAssignment, VirtualNetworkPool,
+            derive_site_id, resolve_network_vips,
+        },
+        packet::VnProto,
+        route_table::{SubnetApproval, SubnetOfferRecord},
+    },
+};
 
 pub const POLICY_ALPN: &[u8] = b"miopunch/service-policy/1";
 pub const GUEST_ALPN: &[u8] = b"miopunch/guest-invitation/1";
 pub const MAX_RECORDS: usize = 4096;
+const MAX_RECORD_BYTES: usize = 16 * 1024;
+// A single signed update can observe a full frontier of 4,096 digests.
+const MAX_VIRTUAL_RECORD_BYTES: usize = MAX_RECORD_BYTES + MAX_RECORDS * 40;
+const MAX_HISTORY_BYTES: usize = MAX_RECORD_BYTES * MAX_RECORDS;
+const MAX_PENDING_VIRTUAL: usize = 256;
+const EMERGENCY_SLOTS: usize = 64;
+const EMERGENCY_BYTES: usize = EMERGENCY_SLOTS * MAX_RECORD_BYTES;
+
+// 0xff is not a valid CBOR header start. Each witness is still an original,
+// independently signed service header, with its original digest.
+const WITNESS_BLOCK: &[u8] = b"\xffMIO-SVC\x01";
 
 /// Private, short-lived bearer material. It contains neither a genesis seed
 /// nor the network admission secret, and deliberately has no Debug output.
@@ -169,7 +199,15 @@ pub enum Service {
 impl Service {
     /// One supported invitation boundary shared by encoders and platform APIs.
     pub fn guest_supported(self) -> bool {
-        matches!(self, Self::Files | Self::Clipboard | Self::TcpForward | Self::UdpForward | Self::Web | Self::Terminal)
+        matches!(
+            self,
+            Self::Files
+                | Self::Clipboard
+                | Self::TcpForward
+                | Self::UdpForward
+                | Self::Web
+                | Self::Terminal
+        )
     }
 }
 
@@ -189,6 +227,17 @@ pub struct ServiceRule {
 impl ServiceRule {
     pub fn allows_member(&self, peer: VerifyingKey) -> bool {
         self.allowed.contains(&peer) && !self.denied.contains(&peer)
+    }
+
+    /// Replace this device's explicit exception, including in overlapping legacy lists.
+    pub fn set_peer_allowed(&mut self, peer: VerifyingKey, allowed: bool) {
+        if allowed {
+            self.denied.remove(&peer);
+            self.allowed.insert(peer);
+        } else {
+            self.allowed.remove(&peer);
+            self.denied.insert(peer);
+        }
     }
 }
 impl Default for ServiceRule {
@@ -232,6 +281,61 @@ pub enum ServiceAction {
     EndGuest {
         invitation: Hash,
     },
+    SetVirtualNetworkPool {
+        ipv4: Ipv4Cidr,
+        ipv6_ula: Ipv6Cidr,
+    },
+    ClaimVirtualIpConflict {
+        peer: VerifyingKey,
+        salt: u32,
+    },
+    SetVirtualIpRule {
+        provider: VerifyingKey,
+        peer: VerifyingKey,
+        selector: VirtualIpSelector,
+        effect: Option<VnRuleEffect>,
+    },
+    AdvertiseSubnetOffer {
+        provider: VerifyingKey,
+        prefix: Ipv4Cidr,
+        #[serde(default, alias = "route_id")]
+        site_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backup_for_route_id: Option<String>,
+        priority: u16,
+        label: Option<String>,
+    },
+    WithdrawSubnetOffer {
+        provider: VerifyingKey,
+        offer_id: Hash,
+    },
+    ApproveSubnetOffer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backup_for_route_id: Option<String>,
+        offer_id: Hash,
+        route_id: String,
+        site_id: u32,
+        priority: u16,
+    },
+    RevocationReceipt {
+        provider: VerifyingKey,
+        revocation: Hash,
+    },
+    RevokeSubnetOffer {
+        offer_id: Hash,
+    },
+    SetSubnetRule {
+        provider: VerifyingKey,
+        route_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        site_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approved_prefix: Option<Ipv4Cidr>,
+        peer: VerifyingKey,
+        sub_prefix: Option<Ipv4Cidr>,
+        selector: VirtualIpSelector,
+        effect: Option<VnRuleEffect>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -241,6 +345,43 @@ struct Extension {
     nonce: [u8; 16],
     management: Vec<Hash>,
     command: ServiceAction,
+    /// Signed service history observed by this virtual network write. Legacy
+    /// actions retain their original encoding and predecessor rules.
+    #[serde(
+        default,
+        deserialize_with = "present_dependencies",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    vn_dependencies: Vec<Hash>,
+    #[serde(
+        default,
+        deserialize_with = "present_chunks",
+        skip_serializing_if = "Option::is_none"
+    )]
+    vn_dependency_chunks: Option<Vec<Vec<Hash>>>,
+}
+
+fn present_dependencies<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Hash>, D::Error> {
+    let ids = Vec::<Hash>::deserialize(d)?;
+    if ids.is_empty() {
+        return Err(serde::de::Error::custom("omit empty dependencies"));
+    }
+    Ok(ids)
+}
+
+fn present_chunks<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<Vec<Hash>>>, D::Error> {
+    Vec::<Vec<Hash>>::deserialize(d).map(Some)
+}
+
+type DecodedRecord<'a> = (&'a [u8], Header<Extension>);
+type VirtualRecords<'a> = BTreeMap<Hash, DecodedRecord<'a>>;
+
+#[derive(Clone)]
+struct VirtualRecord {
+    bytes: Vec<u8>,
+    header: Header<Extension>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -272,6 +413,24 @@ pub struct GuestStatus {
     pub ended: bool,
 }
 
+/// Effective state of the local guest for this invitation, including its scope.
+pub struct LocalGuestStatus {
+    pub phase: GuestPhase,
+    pub scope: GuestStatus,
+}
+
+impl LocalGuestStatus {
+    pub fn to_json(&self) -> serde_json::Value {
+        let stage = match self.phase {
+            GuestPhase::Pending => "GuestPending",
+            GuestPhase::Active => "GuestActive",
+            GuestPhase::Ended => "GuestEnded",
+            GuestPhase::Expired => "GuestExpired",
+        };
+        serde_json::json!({"stage":stage,"role":"guest","scope":self.scope})
+    }
+}
+
 #[derive(Clone)]
 struct Guest {
     status: GuestStatus,
@@ -295,14 +454,651 @@ enum PolicyStream {
     Guest(Hash),
 }
 
+// A write replaces only versions it has actually observed. In particular,
+// identical management heads do not order independently signed ACL edits.
+#[derive(Clone)]
+struct CausalRegister<T> {
+    frontier: BTreeMap<Hash, T>,
+}
+
+impl<T> Default for CausalRegister<T> {
+    fn default() -> Self {
+        Self {
+            frontier: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> CausalRegister<T> {
+    fn write(&mut self, id: Hash, observed: &BTreeSet<Hash>, value: T) {
+        if observed.len() < self.frontier.len() {
+            for id in observed {
+                self.frontier.remove(id);
+            }
+        } else {
+            self.frontier
+                .retain(|version, _| !observed.contains(version));
+        }
+        self.frontier.insert(id, value);
+    }
+}
+
+type VirtualRuleKey = (VerifyingKey, VerifyingKey, VirtualIpSelector);
+type SubnetRuleKey = (
+    VerifyingKey,
+    String,
+    u32,
+    Ipv4Cidr,
+    VerifyingKey,
+    Option<Ipv4Cidr>,
+    VirtualIpSelector,
+);
+
+fn approved_route(offer: &SubnetOfferRecord) -> Option<((VerifyingKey, &str), (u32, Ipv4Cidr))> {
+    let approval = offer.approval.as_ref()?;
+    (!offer.withdrawn && !offer.conflicted).then_some((
+        (offer.provider, &approval.route_id),
+        (approval.site_id, offer.prefix),
+    ))
+}
+
+#[derive(Clone)]
+struct SubnetOffer {
+    record: SubnetOfferRecord,
+    withdrawals: BTreeSet<Hash>,
+    approvals: CausalRegister<Option<SubnetApproval>>,
+    // Needed to validate an approval against the approvals at its own signed
+    // causal view, including versions later replaced in the local projection.
+    approval_history: BTreeMap<Hash, Option<SubnetApproval>>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct ApprovalHeads {
+    withdrawn: bool,
+    versions: BTreeSet<Hash>,
+}
+type ApprovalView = BTreeMap<Hash, ApprovalHeads>;
+
+#[derive(Clone, Default)]
+struct VirtualNetworkState {
+    pool: CausalRegister<VirtualNetworkPool>,
+    claims: BTreeMap<VerifyingKey, CausalRegister<ConflictClaim>>,
+    virtual_rules: BTreeMap<VirtualRuleKey, CausalRegister<Option<VnRuleEffect>>>,
+    subnet_rules: BTreeMap<SubnetRuleKey, CausalRegister<Option<VnRuleEffect>>>,
+    offers: BTreeMap<Hash, SubnetOffer>,
+    parents: BTreeMap<Hash, Vec<Hash>>,
+    qualified_roots: BTreeSet<Hash>,
+    awaiting_cutoff: bool,
+    revocation_owners: BTreeMap<Hash, VerifyingKey>,
+    approval_views: BTreeMap<Hash, Arc<ApprovalView>>,
+    members: Option<BTreeSet<VerifyingKey>>,
+}
+
+#[derive(Clone, Copy)]
+enum VirtualAuthority {
+    Genesis,
+    Provider(VerifyingKey),
+    Administrator,
+    MemberOrAdministrator(VerifyingKey),
+}
+
+impl ServiceAction {
+    fn virtual_authority(&self) -> Option<(VirtualAuthority, Option<VerifyingKey>)> {
+        use VirtualAuthority::*;
+        let authority = match self {
+            Self::SetVirtualNetworkPool { .. } => (Genesis, None),
+            Self::ClaimVirtualIpConflict { peer, .. } => (MemberOrAdministrator(*peer), None),
+            Self::SetVirtualIpRule { provider, peer, .. }
+            | Self::SetSubnetRule { provider, peer, .. } => {
+                (MemberOrAdministrator(*provider), Some(*peer))
+            }
+            Self::AdvertiseSubnetOffer { provider, .. }
+            | Self::RevocationReceipt { provider, .. } => (Provider(*provider), None),
+            Self::WithdrawSubnetOffer { provider, .. } => (MemberOrAdministrator(*provider), None),
+            Self::ApproveSubnetOffer { .. } | Self::RevokeSubnetOffer { .. } => {
+                (Administrator, None)
+            }
+            _ => return None,
+        };
+        Some(authority)
+    }
+
+    fn is_virtual_network(&self) -> bool {
+        self.virtual_authority().is_some()
+    }
+
+    fn can_carry_virtual_history(&self, ancestor: &Self, ancestor_id: Hash) -> bool {
+        if let Some(offer_id) = self.virtual_offer_target() {
+            return ancestor.virtual_offer_target() == Some(offer_id)
+                || (ancestor_id == offer_id
+                    && matches!(ancestor, Self::AdvertiseSubnetOffer { .. }));
+        }
+        match (self, ancestor) {
+            (Self::SetVirtualNetworkPool { .. }, Self::SetVirtualNetworkPool { .. }) => true,
+            (
+                Self::ClaimVirtualIpConflict { peer, .. },
+                Self::ClaimVirtualIpConflict { peer: former, .. },
+            ) => peer == former,
+            (
+                Self::SetVirtualIpRule {
+                    provider,
+                    peer,
+                    selector,
+                    ..
+                },
+                Self::SetVirtualIpRule {
+                    provider: former_provider,
+                    peer: former_peer,
+                    selector: former_selector,
+                    ..
+                },
+            ) => (provider, peer, selector) == (former_provider, former_peer, former_selector),
+            (
+                Self::SetSubnetRule {
+                    provider,
+                    route_id,
+                    site_id,
+                    approved_prefix,
+                    peer,
+                    sub_prefix,
+                    selector,
+                    ..
+                },
+                Self::SetSubnetRule {
+                    provider: former_provider,
+                    route_id: former_route,
+                    site_id: former_site,
+                    approved_prefix: former_approved,
+                    peer: former_peer,
+                    sub_prefix: former_prefix,
+                    selector: former_selector,
+                    ..
+                },
+            ) => {
+                (
+                    provider,
+                    route_id,
+                    site_id,
+                    approved_prefix,
+                    peer,
+                    sub_prefix,
+                    selector,
+                ) == (
+                    former_provider,
+                    former_route,
+                    former_site,
+                    former_approved,
+                    former_peer,
+                    former_prefix,
+                    former_selector,
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn virtual_offer_target(&self) -> Option<Hash> {
+        match self {
+            Self::WithdrawSubnetOffer { offer_id, .. }
+            | Self::ApproveSubnetOffer { offer_id, .. }
+            | Self::RevokeSubnetOffer { offer_id } => Some(*offer_id),
+            _ => None,
+        }
+    }
+
+    fn reserve_candidate(&self) -> bool {
+        matches!(
+            self,
+            Self::SetVirtualNetworkPool { .. }
+                | Self::RevokeSubnetOffer { .. }
+                | Self::WithdrawSubnetOffer { .. }
+                | Self::RevocationReceipt { .. }
+                | Self::SetVirtualIpRule {
+                    effect: None | Some(VnRuleEffect::Deny),
+                    ..
+                }
+                | Self::SetSubnetRule {
+                    effect: None | Some(VnRuleEffect::Deny),
+                    ..
+                }
+        )
+    }
+}
+
+impl Extension {
+    fn check_frontier(&self) -> Result<(), PolicyError> {
+        let canonical = match &self.vn_dependency_chunks {
+            None => {
+                self.vn_dependencies.len() <= 512
+                    && self.vn_dependencies.windows(2).all(|p| p[0] < p[1])
+            }
+            Some(chunks) => {
+                let total: usize = chunks.iter().map(Vec::len).sum();
+                self.vn_dependencies.is_empty()
+                    && (513..=MAX_RECORDS).contains(&total)
+                    && chunks.iter().enumerate().all(|(i, chunk)| {
+                        chunk.len()
+                            == if i + 1 == chunks.len() {
+                                (total - 1) % 256 + 1
+                            } else {
+                                256
+                            }
+                    })
+                    && chunks
+                        .iter()
+                        .flatten()
+                        .zip(chunks.iter().flatten().skip(1))
+                        .all(|(a, b)| a < b)
+            }
+        };
+        let target = self.implicit_parent();
+        if target.is_some_and(|id| {
+            self.vn_dependencies.contains(&id)
+                || self
+                    .vn_dependency_chunks
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .any(|digest| *digest == id)
+        }) {
+            return Err(PolicyError::Rejected);
+        }
+        (canonical && self.virtual_parents().count() <= MAX_RECORDS)
+            .then_some(())
+            .ok_or(PolicyError::Rejected)
+    }
+
+    fn implicit_parent(&self) -> Option<Hash> {
+        match self.command {
+            ServiceAction::RevocationReceipt { revocation, .. } => Some(revocation),
+            _ => self.command.virtual_offer_target(),
+        }
+    }
+
+    fn virtual_parents(&self) -> impl Iterator<Item = Hash> + '_ {
+        self.implicit_parent()
+            .into_iter()
+            .chain(self.vn_dependencies.iter().copied())
+            .chain(
+                self.vn_dependency_chunks
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .copied(),
+            )
+    }
+}
+
+fn unpack_records(entry: &[u8]) -> Result<Vec<&[u8]>, PolicyError> {
+    let Some(mut block) = entry.strip_prefix(WITNESS_BLOCK) else {
+        return (entry.len() <= MAX_VIRTUAL_RECORD_BYTES)
+            .then(|| vec![entry])
+            .ok_or(PolicyError::History);
+    };
+    if entry.len() > MAX_RECORD_BYTES {
+        return Err(PolicyError::History);
+    }
+    let mut records = Vec::new();
+    while let Some((size, rest)) = block.split_at_checked(2) {
+        let len = usize::from(u16::from_be_bytes([size[0], size[1]]));
+        let (record, rest) = rest.split_at_checked(len).ok_or(PolicyError::History)?;
+        if record.is_empty() || record.starts_with(WITNESS_BLOCK) {
+            return Err(PolicyError::History);
+        }
+        records.push(record);
+        block = rest;
+    }
+    if !block.is_empty() || records.is_empty() {
+        return Err(PolicyError::History);
+    }
+    Ok(records)
+}
+
+fn flush_witnesses(output: &mut Vec<Vec<u8>>, block: &mut Vec<u8>) {
+    if !block.is_empty() {
+        output.push(std::mem::take(block));
+    }
+}
+
+fn pack_witness(output: &mut Vec<Vec<u8>>, block: &mut Vec<u8>, record: &[u8]) {
+    if block.len() + 2 + record.len() > MAX_RECORD_BYTES {
+        flush_witnesses(output, block);
+    }
+    if WITNESS_BLOCK.len() + 2 + record.len() > MAX_RECORD_BYTES {
+        output.push(record.to_vec());
+        return;
+    }
+    if block.is_empty() {
+        block.extend_from_slice(WITNESS_BLOCK);
+    }
+    block.extend_from_slice(&(record.len() as u16).to_be_bytes());
+    block.extend_from_slice(record);
+}
+
+// Missing parents are checked by the verifier. For known parents, a stable
+// Kahn traversal emits the same order no matter how the batch was delivered.
+fn topological_order<K: Copy + Ord>(graph: &BTreeMap<K, BTreeSet<K>>) -> Vec<K> {
+    let mut children = BTreeMap::<_, Vec<_>>::new();
+    let mut waiting = BTreeMap::new();
+    let mut ready = BTreeSet::new();
+    for (&id, parents) in graph {
+        let mut count = 0;
+        for &parent in parents.iter().filter(|parent| graph.contains_key(*parent)) {
+            children.entry(parent).or_default().push(id);
+            count += 1;
+        }
+        if count == 0 {
+            ready.insert(id);
+        } else {
+            waiting.insert(id, count);
+        }
+    }
+    let mut order = Vec::with_capacity(graph.len());
+    while let Some(id) = ready.pop_first() {
+        order.push(id);
+        for child in children.remove(&id).into_iter().flatten() {
+            let count = waiting.get_mut(&child).expect("known dependent");
+            *count -= 1;
+            if *count == 0 {
+                ready.insert(child);
+            }
+        }
+    }
+    order
+}
+
+fn order_legacy_records(records: &[DecodedRecord<'_>]) -> Vec<usize> {
+    let index: BTreeMap<_, _> = records
+        .iter()
+        .enumerate()
+        .map(|(index, (_, header))| (header.hash(), index))
+        .collect();
+    let mut bindings = BTreeMap::<_, Vec<_>>::new();
+    for (index, (_, header)) in records.iter().enumerate() {
+        if let ServiceAction::BindGuest { invitation, .. } = &header.extensions.command {
+            bindings.entry(*invitation).or_default().push(index);
+        }
+    }
+    let graph = records
+        .iter()
+        .enumerate()
+        .map(|(position, (_, header))| {
+            use ServiceAction::*;
+            let predecessor = match &header.extensions.command {
+                Declare { previous, .. } | SetRule { previous, .. } => *previous,
+                BindGuest { invitation, .. } | EndGuest { invitation } => Some(*invitation),
+                _ => None,
+            };
+            let mut parents: BTreeSet<_> = predecessor
+                .and_then(|id| index.get(&id).copied())
+                .into_iter()
+                .collect();
+            if let EndGuest { invitation } = &header.extensions.command {
+                parents.extend(bindings.get(invitation).into_iter().flatten().copied());
+            }
+            (position, parents)
+        })
+        .collect();
+    topological_order(&graph)
+}
+
+pub fn validate_subnet_route_label(label: &str) -> bool {
+    label.chars().count() <= 64 && !label.chars().any(char::is_control)
+}
+pub fn validate_subnet_offer_prefix(prefix: Ipv4Cidr) -> bool {
+    prefix.is_unicast_route()
+}
+
+/// Validate local offer input before mapping separately checked authority errors.
+pub fn validate_subnet_offer_fields(
+    prefix: Ipv4Cidr,
+    site_label: Option<&str>,
+    backup_for_route_id: Option<&str>,
+    label: Option<&str>,
+) -> bool {
+    validate_subnet_offer_prefix(prefix)
+        && !(site_label.is_some() && backup_for_route_id.is_some())
+        && site_label
+            .into_iter()
+            .chain(backup_for_route_id)
+            .all(valid_route_id)
+        && label.is_none_or(validate_subnet_route_label)
+}
+
+pub fn valid_route_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+}
+
+fn effective_approval<'a>(
+    revisions: impl IntoIterator<Item = &'a Option<SubnetApproval>>,
+) -> Option<&'a SubnetApproval> {
+    let mut resolved: Option<&SubnetApproval> = None;
+    for revision in revisions {
+        // A concurrent revoke, or concurrent approvals assigning different
+        // identities to one offer, leave it unusable until reconciled.
+        let candidate = revision.as_ref()?;
+        if let Some(previous) = resolved {
+            if (previous.route_id.as_str(), previous.site_id)
+                != (candidate.route_id.as_str(), candidate.site_id)
+            {
+                return None;
+            }
+        } else {
+            // The input is ordered by record ID for deterministic priority.
+            resolved = Some(candidate);
+        }
+    }
+    resolved
+}
+
+impl VirtualNetworkState {
+    fn revocation_owner(&self, command: &ServiceAction) -> Option<VerifyingKey> {
+        use ServiceAction::*;
+        match command {
+            SetVirtualIpRule {
+                provider,
+                effect: Some(VnRuleEffect::Deny),
+                ..
+            }
+            | SetSubnetRule {
+                provider,
+                site_id: Some(_),
+                effect: Some(VnRuleEffect::Deny),
+                ..
+            } => Some(*provider),
+            RevokeSubnetOffer { offer_id } => {
+                self.offers.get(offer_id).map(|offer| offer.record.provider)
+            }
+            _ => None,
+        }
+    }
+
+    fn dependencies_for(&self, command: &ServiceAction) -> Vec<Hash> {
+        let own_versions: Vec<Hash> = match command {
+            ServiceAction::SetVirtualNetworkPool { .. } => {
+                self.pool.frontier.keys().copied().collect()
+            }
+            ServiceAction::ClaimVirtualIpConflict { peer, .. } => self
+                .claims
+                .get(peer)
+                .into_iter()
+                .flat_map(|register| register.frontier.keys().copied())
+                .collect(),
+            ServiceAction::SetVirtualIpRule {
+                provider,
+                peer,
+                selector,
+                ..
+            } => self
+                .virtual_rules
+                .get(&(*provider, *peer, *selector))
+                .into_iter()
+                .flat_map(|register| register.frontier.keys().copied())
+                .collect(),
+            ServiceAction::SetSubnetRule {
+                provider,
+                route_id,
+                site_id: Some(site),
+                approved_prefix: Some(prefix),
+                peer,
+                sub_prefix,
+                selector,
+                ..
+            } => {
+                let key = (
+                    *provider,
+                    route_id.clone(),
+                    *site,
+                    *prefix,
+                    *peer,
+                    *sub_prefix,
+                    *selector,
+                );
+                let mut deps: Vec<Hash> = self
+                    .subnet_rules
+                    .get(&key)
+                    .into_iter()
+                    .flat_map(|reg| reg.frontier.keys().copied())
+                    .collect();
+                for offer in self.offers.values().filter(|o| {
+                    o.record.provider == *provider
+                        && o.record.prefix == *prefix
+                        && o.withdrawals.is_empty()
+                }) {
+                    if effective_approval(offer.approvals.frontier.values())
+                        .is_some_and(|a| a.route_id == *route_id && a.site_id == *site)
+                    {
+                        deps.extend(offer.approvals.frontier.keys().copied());
+                    }
+                }
+                deps
+            }
+            _ => Vec::new(),
+        };
+        let mut dependencies: BTreeSet<_> = own_versions.into_iter().collect();
+        if let Some(offer) = command
+            .virtual_offer_target()
+            .and_then(|id| self.offers.get(&id))
+        {
+            dependencies.extend(offer.approvals.frontier.keys().copied());
+            dependencies.extend(offer.withdrawals.iter().copied());
+        }
+        if let ServiceAction::ApproveSubnetOffer {
+            route_id, site_id, ..
+        } = command
+        {
+            // Bind the new approval to any matching logical route the signer
+            // already sees, not to unrelated advertisements.
+            for offer in self.offers.values() {
+                if offer.approval_history.values().any(|revision| {
+                    revision.as_ref().is_some_and(|approval| {
+                        approval.route_id == *route_id || approval.site_id == *site_id
+                    })
+                }) {
+                    dependencies.extend(offer.approvals.frontier.keys().copied());
+                    dependencies.extend(offer.withdrawals.iter().copied());
+                }
+            }
+        }
+        dependencies.into_iter().collect()
+    }
+
+    fn ancestors(&self, parents: impl IntoIterator<Item = Hash>) -> BTreeSet<Hash> {
+        let mut pending = parents.into_iter().collect::<Vec<_>>();
+        let mut observed = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if observed.insert(id)
+                && let Some(parents) = self.parents.get(&id)
+            {
+                pending.extend(parents.iter().copied());
+            }
+        }
+        observed
+    }
+
+    fn superseded<T>(
+        &self,
+        register: Option<&CausalRegister<T>>,
+        parents: &[Hash],
+    ) -> BTreeSet<Hash> {
+        let Some(register) = register else {
+            return BTreeSet::new();
+        };
+        // Most writes refer directly to the whole current frontier. Avoid
+        // walking the entire retained history for every write in a long chain.
+        if register.frontier.keys().all(|id| parents.contains(id)) {
+            register.frontier.keys().copied().collect()
+        } else {
+            self.ancestors(parents.iter().copied())
+        }
+    }
+
+    fn approval_view(&self, parents: &[Hash]) -> Arc<ApprovalView> {
+        let mut views = parents
+            .iter()
+            .filter_map(|p| self.approval_views.get(p))
+            .filter(|v| !v.is_empty());
+        let Some(first) = views.next() else {
+            return Arc::default();
+        };
+        let mut result = first.clone();
+        for other in views {
+            if Arc::ptr_eq(&result, other) {
+                continue;
+            }
+            for (&offer, heads) in other.iter() {
+                if result.get(&offer) == Some(heads) {
+                    continue;
+                }
+                let merged = Arc::make_mut(&mut result).entry(offer).or_default();
+                merged.withdrawn |= heads.withdrawn;
+                if !heads.versions.is_subset(&merged.versions) {
+                    merged.versions.extend(&heads.versions);
+                    if merged.versions.len() > 1 {
+                        let older = self.ancestors(
+                            merged
+                                .versions
+                                .iter()
+                                .flat_map(|id| self.parents[id].iter().copied()),
+                        );
+                        merged.versions.retain(|id| !older.contains(id));
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn rule_effect(&self, register: &CausalRegister<Option<VnRuleEffect>>) -> Option<VnRuleEffect> {
+        let effect = register.frontier.values().copied().flatten().max()?;
+        (!self.awaiting_cutoff || effect == VnRuleEffect::Deny).then_some(effect)
+    }
+
+    fn member(&self, peer: VerifyingKey) -> bool {
+        self.members
+            .as_ref()
+            .is_some_and(|members| members.contains(&peer))
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ServiceLedger {
     records: Vec<Vec<u8>>,
+    legacy_records: Vec<Vec<u8>>,
     ids: BTreeSet<Hash>,
     management: BTreeMap<Hash, Vec<Hash>>,
     rules: BTreeMap<(VerifyingKey, Service), (Hash, ServiceRule)>,
     declarations: BTreeMap<(VerifyingKey, Service), ServiceDeclaration>,
     guests: BTreeMap<Hash, Guest>,
+    anchor: Option<NetworkAnchor>,
+    virtual_network: VirtualNetworkState,
+    virtual_history: BTreeMap<Hash, VirtualRecord>,
+    pending_virtual: BTreeMap<Hash, VirtualRecord>,
+    previously_approved_offers: BTreeSet<Hash>,
 }
 
 #[derive(Clone)]
@@ -325,7 +1121,10 @@ impl ServiceAccess {
     /// direction. Opening a local target still requires the provider's ACL.
     pub fn can_contact_service(&self, service: Service, peer: VerifyingKey) -> bool {
         self.member(self.local) && self.member(peer)
-            || self.guest_pairs_for(service).iter().any(|(id, _)| id == peer.as_bytes())
+            || self
+                .guest_pairs_for(service)
+                .iter()
+                .any(|(id, _)| id == peer.as_bytes())
     }
 
     /// One signed provider rule, including a guest's exact invited service.
@@ -400,10 +1199,17 @@ impl ServiceAccess {
             })
     }
     pub fn declaration_is_current(&self, declaration: &ServiceDeclaration) -> bool {
-        self.ledger.management.get(&declaration.revision).is_some_and(|dependencies| {
-            self.auth.authorization_origin_at(declaration.provider, dependencies, false)
-                .is_some_and(|grant| self.auth.membership_authorization_valid(grant, declaration.provider))
-        })
+        self.ledger
+            .management
+            .get(&declaration.revision)
+            .is_some_and(|dependencies| {
+                self.auth
+                    .authorization_origin_at(declaration.provider, dependencies, false)
+                    .is_some_and(|grant| {
+                        self.auth
+                            .membership_authorization_valid(grant, declaration.provider)
+                    })
+            })
     }
     pub fn local_service_status(
         &self,
@@ -446,7 +1252,21 @@ impl ServiceAccess {
         &self,
         invitation: &GuestInvitation,
     ) -> Result<serde_json::Value, PolicyError> {
-        let current = now();
+        Ok(self.local_guest_status(invitation)?.to_json())
+    }
+
+    pub fn local_guest_status(
+        &self,
+        invitation: &GuestInvitation,
+    ) -> Result<LocalGuestStatus, PolicyError> {
+        self.local_guest_status_at(invitation, now())
+    }
+
+    fn local_guest_status_at(
+        &self,
+        invitation: &GuestInvitation,
+        current: u64,
+    ) -> Result<LocalGuestStatus, PolicyError> {
         let entry = self.ledger.guests.get(&invitation.id());
         let status = match entry {
             Some(entry) => entry.status.clone(),
@@ -456,16 +1276,19 @@ impl ServiceAccess {
             entry.status.guest == Some(self.local)
                 && self.ledger.invitation_live(entry, &self.auth, current)
         });
-        let stage = if active {
-            "GuestActive"
+        let phase = if active {
+            GuestPhase::Active
         } else if status.ended {
-            "GuestEnded"
+            GuestPhase::Ended
         } else if current >= status.expires {
-            "GuestExpired"
+            GuestPhase::Expired
         } else {
-            "GuestPending"
+            GuestPhase::Pending
         };
-        Ok(serde_json::json!({"stage":stage,"role":"guest","scope":status}))
+        Ok(LocalGuestStatus {
+            phase,
+            scope: status,
+        })
     }
     pub fn member(&self, peer: VerifyingKey) -> bool {
         self.auth.nodes().iter().any(|(id, _)| *id == peer)
@@ -496,7 +1319,9 @@ impl ServiceAccess {
         }
         self.ledger.guests.get(&grant).is_some_and(|entry| {
             let guest = &entry.status;
-            let Some(node) = guest.guest else { return false };
+            let Some(node) = guest.guest else {
+                return false;
+            };
             guest.service == Service::Files
                 && (self.local == guest.provider && peer == node
                     || self.local == node && peer == guest.provider)
@@ -540,6 +1365,328 @@ impl ServiceAccess {
     }
 }
 
+impl ServiceAccess {
+    fn network_anchor(&self) -> Result<NetworkAnchor, PolicyError> {
+        // The first retained management record is the verified canonical Create.
+        // Deriving this from auth also works with a legacy unbound empty ledger.
+        let bytes = self.auth.headers().first().ok_or(PolicyError::History)?;
+        let genesis = Header::<ManagementExtension>::decode(bytes)?;
+        Ok(NetworkAnchor {
+            root: genesis.verifying_key,
+            genesis: genesis.hash(),
+        })
+    }
+
+    /// Virtual networking has no guest invitation or ordinary service branch.
+    pub fn can_negotiate_virtual_network(&self, peer: VerifyingKey) -> bool {
+        self.member(self.local) && self.member(peer)
+    }
+
+    /// Check before allocating tunnel reassembly or conntrack state.
+    pub fn can_receive_virtual_network_from(&self, peer: VerifyingKey) -> bool {
+        self.can_negotiate_virtual_network(peer)
+    }
+
+    pub fn permits_virtual_ip(
+        &self,
+        peer: VerifyingKey,
+        proto: VnProto,
+        dst_port: Option<u16>,
+    ) -> bool {
+        self.can_receive_virtual_network_from(peer)
+            && self
+                .ledger
+                .effective_virtual_ip_acl(self.local, peer)
+                .is_allowed(proto, dst_port)
+    }
+
+    /// Provider-side authorization on the original route and IPv4 destination.
+    /// The caller still owns the local TUN and forwarding switches.
+    pub fn permits_subnet(
+        &self,
+        peer: VerifyingKey,
+        route_id: &str,
+        dst: Ipv4Addr,
+        proto: VnProto,
+        dst_port: Option<u16>,
+    ) -> bool {
+        self.can_receive_virtual_network_from(peer)
+            && self
+                .ledger
+                .effective_subnet_acl(self.local, route_id, peer)
+                .is_allowed(dst, proto, dst_port)
+    }
+
+    fn sign_virtual_action(
+        &self,
+        key: &SigningKey,
+        command: ServiceAction,
+    ) -> Result<Vec<u8>, PolicyError> {
+        if key.verifying_key() != self.local {
+            return Err(PolicyError::Rejected);
+        }
+        self.ledger
+            .author(self.network_anchor()?, &self.auth, key, command)
+    }
+
+    pub fn sign_virtual_network_pool(
+        &self,
+        genesis_key: &SigningKey,
+        ipv4: Ipv4Cidr,
+        ipv6_ula: Ipv6Cidr,
+    ) -> Result<Vec<u8>, PolicyError> {
+        let anchor = self.network_anchor()?;
+        if genesis_key.verifying_key() != anchor.root {
+            return Err(PolicyError::Rejected);
+        }
+        self.ledger.author(
+            anchor,
+            &self.auth,
+            genesis_key,
+            ServiceAction::SetVirtualNetworkPool { ipv4, ipv6_ula },
+        )
+    }
+
+    pub fn sign_claim_virtual_ip_conflict(
+        &self,
+        key: &SigningKey,
+        peer: VerifyingKey,
+        salt: u32,
+    ) -> Result<Vec<u8>, PolicyError> {
+        self.sign_virtual_action(key, ServiceAction::ClaimVirtualIpConflict { peer, salt })
+    }
+
+    pub fn sign_set_virtual_ip_rule(
+        &self,
+        key: &SigningKey,
+        provider: VerifyingKey,
+        peer: VerifyingKey,
+        selector: VirtualIpSelector,
+        effect: Option<VnRuleEffect>,
+    ) -> Result<Vec<u8>, PolicyError> {
+        self.sign_virtual_action(
+            key,
+            ServiceAction::SetVirtualIpRule {
+                provider,
+                peer,
+                selector,
+                effect,
+            },
+        )
+    }
+
+    pub fn sign_advertise_subnet_offer(
+        &self,
+        key: &SigningKey,
+        provider: VerifyingKey,
+        prefix: Ipv4Cidr,
+        route_id: Option<String>,
+        priority: u16,
+        label: Option<String>,
+    ) -> Result<Vec<u8>, PolicyError> {
+        self.sign_subnet_offer(key, provider, prefix, route_id, None, priority, label)
+    }
+
+    pub fn sign_subnet_offer(
+        &self,
+        key: &SigningKey,
+        provider: VerifyingKey,
+        prefix: Ipv4Cidr,
+        site_label: Option<String>,
+        backup_for_route_id: Option<String>,
+        priority: u16,
+        label: Option<String>,
+    ) -> Result<Vec<u8>, PolicyError> {
+        self.sign_virtual_action(
+            key,
+            ServiceAction::AdvertiseSubnetOffer {
+                provider,
+                prefix,
+                site_label,
+                backup_for_route_id,
+                priority,
+                label,
+            },
+        )
+    }
+
+    pub fn sign_withdraw_subnet_offer(
+        &self,
+        key: &SigningKey,
+        provider: VerifyingKey,
+        offer_id: Hash,
+    ) -> Result<Vec<u8>, PolicyError> {
+        self.sign_virtual_action(
+            key,
+            ServiceAction::WithdrawSubnetOffer { provider, offer_id },
+        )
+    }
+
+    pub fn sign_approve_subnet_offer(
+        &self,
+        key: &SigningKey,
+        offer_id: Hash,
+        route_id: String,
+        site_id: u32,
+        priority: u16,
+    ) -> Result<Vec<u8>, PolicyError> {
+        self.sign_subnet_approval(key, offer_id, route_id, site_id, priority, None)
+    }
+
+    pub fn sign_subnet_approval(
+        &self,
+        key: &SigningKey,
+        offer_id: Hash,
+        route_id: String,
+        site_id: u32,
+        priority: u16,
+        backup_for_route_id: Option<String>,
+    ) -> Result<Vec<u8>, PolicyError> {
+        self.sign_virtual_action(
+            key,
+            ServiceAction::ApproveSubnetOffer {
+                backup_for_route_id,
+                offer_id,
+                route_id,
+                site_id,
+                priority,
+            },
+        )
+    }
+
+    /// Sign and merge missing receipts for this provider in original-hash order.
+    /// On error, receipts already merged remain in the ledger for the caller to save.
+    pub fn add_provider_receipts(&mut self, key: &SigningKey) -> Result<bool, PolicyError> {
+        if !self.member(self.local) {
+            return Ok(false);
+        }
+        if key.verifying_key() != self.local {
+            return Err(PolicyError::Rejected);
+        }
+        let mut targets = BTreeSet::new();
+        let mut acknowledged = BTreeSet::new();
+        let ledger = &self.ledger;
+        for (&id, record) in &ledger.virtual_history {
+            match &record.header.extensions.command {
+                ServiceAction::RevocationReceipt {
+                    provider,
+                    revocation,
+                } if *provider == self.local => {
+                    acknowledged.insert(*revocation);
+                }
+                // Resolve offer ownership in the current projection, not the
+                // historical owner index used to verify an incoming receipt.
+                command if ledger.virtual_network.revocation_owner(command) == Some(self.local) => {
+                    targets.insert(id);
+                }
+                _ => {}
+            }
+        }
+        let mut changed = false;
+        for &id in targets.difference(&acknowledged) {
+            let anchor = self.ledger.anchor.ok_or(PolicyError::History)?;
+            let receipt = match self.sign_revocation_receipt(anchor, key, id) {
+                Ok(receipt) => receipt,
+                // A verified original may belong to a superseded appointment.
+                Err(PolicyError::Rejected) => continue,
+                Err(error) => return Err(error),
+            };
+            self.ledger = self.ledger.merge(anchor, &self.auth, &[receipt])?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    fn sign_revocation_receipt(
+        &self,
+        anchor: NetworkAnchor,
+        key: &SigningKey,
+        revocation: Hash,
+    ) -> Result<Vec<u8>, PolicyError> {
+        let target = self
+            .ledger
+            .virtual_history
+            .get(&revocation)
+            .ok_or(PolicyError::History)?;
+        self.ledger
+            .validate_current_virtual_authority(anchor, &self.auth, &target.header)?;
+        self.ledger.author(
+            anchor,
+            &self.auth,
+            key,
+            ServiceAction::RevocationReceipt {
+                provider: self.local,
+                revocation,
+            },
+        )
+    }
+
+    pub fn sign_revoke_subnet_offer(
+        &self,
+        key: &SigningKey,
+        offer_id: Hash,
+    ) -> Result<Vec<u8>, PolicyError> {
+        self.sign_virtual_action(key, ServiceAction::RevokeSubnetOffer { offer_id })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_set_subnet_rule(
+        &self,
+        key: &SigningKey,
+        provider: VerifyingKey,
+        route_id: String,
+        peer: VerifyingKey,
+        sub_prefix: Option<Ipv4Cidr>,
+        selector: VirtualIpSelector,
+        effect: Option<VnRuleEffect>,
+    ) -> Result<Vec<u8>, PolicyError> {
+        let (site_id, approved_prefix) = self
+            .ledger
+            .approved_subnet_identity(provider, &route_id)
+            .ok_or(PolicyError::Rejected)?;
+        self.sign_bound_subnet_rule(
+            key,
+            provider,
+            route_id,
+            site_id,
+            approved_prefix,
+            peer,
+            sub_prefix,
+            selector,
+            effect,
+        )
+    }
+
+    /// Keep a transaction's selected site and prefix bound to the signed edit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_bound_subnet_rule(
+        &self,
+        key: &SigningKey,
+        provider: VerifyingKey,
+        route_id: String,
+        site_id: u32,
+        approved_prefix: Ipv4Cidr,
+        peer: VerifyingKey,
+        sub_prefix: Option<Ipv4Cidr>,
+        selector: VirtualIpSelector,
+        effect: Option<VnRuleEffect>,
+    ) -> Result<Vec<u8>, PolicyError> {
+        self.sign_virtual_action(
+            key,
+            ServiceAction::SetSubnetRule {
+                site_id: Some(site_id),
+                approved_prefix: Some(approved_prefix),
+                provider,
+                route_id,
+                peer,
+                sub_prefix,
+                selector,
+                effect,
+            },
+        )
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     #[error("invalid signed service header: {0}")]
@@ -553,6 +1700,15 @@ pub enum PolicyError {
 }
 
 impl ServiceLedger {
+    /// An empty ledger bound to a verified network. The legacy Default
+    /// constructor remains available for callers that bind on replay or merge.
+    pub fn for_network(anchor: NetworkAnchor) -> Self {
+        Self {
+            anchor: Some(anchor),
+            ..Self::default()
+        }
+    }
+
     pub fn declaration(
         &self,
         provider: VerifyingKey,
@@ -579,14 +1735,36 @@ impl ServiceLedger {
         auth: &ManagementAuth,
         records: &[Vec<u8>],
     ) -> Result<Self, PolicyError> {
-        let mut ledger = Self::default();
-        for record in records {
-            ledger.accept(anchor, auth, record)?;
+        let mut ledger = Self::for_network(anchor);
+        ledger.refresh_virtual_members(auth);
+        let mut error = None;
+        let (legacy, virtual_records) = Self::decode_records(records, &mut error);
+        if let Some(error) = error {
+            return Err(error);
+        }
+        for index in order_legacy_records(&legacy) {
+            let (bytes, header) = &legacy[index];
+            ledger.accept_decoded(anchor, auth, bytes, header)?;
+        }
+        ledger.reconcile_virtual_records(anchor, auth, virtual_records, true, &mut error);
+        if let Some(error) = error {
+            return Err(error);
+        }
+        ledger.pack_records();
+        if !ledger.history_fits() {
+            return Err(PolicyError::History);
         }
         Ok(ledger)
     }
+    /// Opaque replay and replication entries. At capacity, an entry may
+    /// pack a block of independently signed historical witnesses.
     pub fn records(&self) -> &[Vec<u8>] {
         &self.records
+    }
+
+    /// Number of verified signed records represented by the replay entries.
+    pub fn signed_record_count(&self) -> usize {
+        self.legacy_records.len() + self.virtual_history.len()
     }
     pub fn rule(&self, provider: VerifyingKey, service: Service) -> RuleStatus {
         let (revision, mut rule) = self
@@ -618,7 +1796,7 @@ impl ServiceLedger {
         })
     }
     pub fn guest_end_record(&self, invitation: Hash) -> Option<Vec<u8>> {
-        self.records.iter().rev().find(|bytes| Header::<Extension>::decode(bytes).is_ok_and(|header|
+        self.legacy_records.iter().rev().find(|bytes| Header::<Extension>::decode(bytes).is_ok_and(|header|
             matches!(header.extensions.command, ServiceAction::EndGuest { invitation: id } if id == invitation))).cloned()
     }
     pub fn author(
@@ -628,25 +1806,58 @@ impl ServiceLedger {
         key: &SigningKey,
         command: ServiceAction,
     ) -> Result<Vec<u8>, PolicyError> {
+        if let ServiceAction::SetSubnetRule {
+            site_id,
+            approved_prefix,
+            ..
+        } = &command
+            && (site_id.is_none() || approved_prefix.is_none())
+        {
+            // An unbound record is only readable as historical, inert evidence.
+            return Err(PolicyError::Rejected);
+        }
+        let virtual_action = command.is_virtual_network();
+        let vn_dependencies = self.virtual_network.dependencies_for(&command);
+        if vn_dependencies.len() > MAX_RECORDS {
+            return Err(PolicyError::History);
+        }
+        let (vn_dependencies, vn_dependency_chunks) = if vn_dependencies.len() > 512 {
+            (
+                Vec::new(),
+                Some(vn_dependencies.chunks(256).map(<[Hash]>::to_vec).collect()),
+            )
+        } else {
+            (vn_dependencies, None)
+        };
         let extension = Extension {
-            version: 1,
+            version: if matches!(command, ServiceAction::ApproveSubnetOffer { .. }) {
+                2
+            } else {
+                1
+            },
             anchor,
             nonce: rand::random(),
             management: auth.tips(),
             command,
+            vn_dependencies,
+            vn_dependency_chunks,
         };
         let bytes = Header::<Extension>::builder()
             .build(key, extension)
             .encode();
-        self.merge(anchor, auth, std::slice::from_ref(&bytes))?;
-        Ok(bytes)
-    }
-    fn stream_of(bytes: &[u8]) -> Result<(PolicyStream, bool), PolicyError> {
-        if bytes.len() > 16 * 1024 {
+        let next = self.merge(anchor, auth, std::slice::from_ref(&bytes))?;
+        if virtual_action
+            && !next
+                .virtual_network
+                .parents
+                .contains_key(&Hash::digest(&bytes))
+        {
             return Err(PolicyError::History);
         }
-        let header = Header::<Extension>::decode(bytes)?;
-        let (stream, is_end_guest) = match &header.extensions.command {
+        Ok(bytes)
+    }
+    fn stream_of(header: &Header<Extension>) -> (PolicyStream, bool) {
+        match &header.extensions.command {
             ServiceAction::Declare {
                 provider, service, ..
             } => (PolicyStream::Declaration(*provider, *service), false),
@@ -658,8 +1869,8 @@ impl ServiceLedger {
                 (PolicyStream::Guest(*invitation), false)
             }
             ServiceAction::EndGuest { invitation } => (PolicyStream::Guest(*invitation), true),
-        };
-        Ok((stream, is_end_guest))
+            _ => unreachable!("virtual records use their signed service dependencies"),
+        }
     }
     pub fn merge(
         &self,
@@ -679,27 +1890,28 @@ impl ServiceLedger {
         auth: &ManagementAuth,
         records: &[Vec<u8>],
     ) -> (Self, Option<PolicyError>) {
+        if self.anchor.is_some_and(|existing| existing != anchor) {
+            return (self.clone(), Some(PolicyError::Rejected));
+        }
         let mut committed = self.clone();
+        committed.anchor = Some(anchor);
+        committed.refresh_virtual_members(auth);
         let mut first_error = None;
+        let (legacy, virtual_records) = Self::decode_records(records, &mut first_error);
         let mut stream_indices: BTreeMap<PolicyStream, usize> = BTreeMap::new();
         let mut streams: Vec<Vec<(&[u8], bool)>> = Vec::new();
-        for record in records {
-            if record.len() <= 16 * 1024 && committed.ids.contains(&Hash::digest(record)) {
+        for index in order_legacy_records(&legacy) {
+            let (record, header) = &legacy[index];
+            if committed.ids.contains(&header.hash()) {
                 continue;
             }
-            match Self::stream_of(record) {
-                Ok((stream, is_end_guest)) => {
-                    let index = *stream_indices.entry(stream).or_insert_with(|| {
-                        let next_index = streams.len();
-                        streams.push(Vec::new());
-                        next_index
-                    });
-                    streams[index].push((record.as_slice(), is_end_guest));
-                }
-                Err(err) => {
-                    first_error.get_or_insert(err);
-                }
-            }
+            let (stream, is_end_guest) = Self::stream_of(header);
+            let index = *stream_indices.entry(stream).or_insert_with(|| {
+                let next_index = streams.len();
+                streams.push(Vec::new());
+                next_index
+            });
+            streams[index].push((record, is_end_guest));
         }
         // Replay preserves accepted history. Each independent service stream
         // converges on its own: an obsolete or invalid newly arriving record is
@@ -778,7 +1990,1484 @@ impl ServiceLedger {
                 }
             }
         }
+        committed.reconcile_virtual_records(anchor, auth, virtual_records, false, &mut first_error);
+        committed.pack_records();
+        if !committed.history_fits()
+            || committed.spends_reserve(self)
+            || !committed.has_revocation_budget()
+        {
+            let full = committed;
+            committed = self.clone();
+            committed.anchor = Some(anchor);
+            committed.refresh_virtual_members(auth);
+            // Pending writes are not admitted witnesses. They participate in
+            // the isolated full verification above, never implicitly in a trial.
+            let pending = std::mem::take(&mut committed.pending_virtual);
+            committed.reconcile_virtual_records(
+                anchor,
+                auth,
+                BTreeMap::new(),
+                false,
+                &mut first_error,
+            );
+            for index in order_legacy_records(&legacy) {
+                let (bytes, header) = &legacy[index];
+                let id = header.hash();
+                if committed.ids.contains(&id) || !full.ids.contains(&id) {
+                    continue;
+                }
+                let tightening = committed.legacy_tightens(&header.extensions.command, auth);
+                let mut trial = committed.clone();
+                if trial.validate_current_authority(auth, bytes).is_err()
+                    || trial.accept_decoded(anchor, auth, bytes, header).is_err()
+                {
+                    continue;
+                }
+                trial.pack_records();
+                if (tightening && trial.can_pay_close(&committed))
+                    || (!trial.spends_reserve(&committed)
+                        && trial.has_revocation_budget()
+                        && trial.history_fits())
+                {
+                    committed = trial;
+                }
+            }
+            let graph: BTreeMap<_, _> = full
+                .virtual_network
+                .parents
+                .iter()
+                .map(|(&id, parents)| (id, parents.iter().copied().collect()))
+                .collect();
+            for id in topological_order(&graph) {
+                if committed.virtual_history.contains_key(&id)
+                    || !full.virtual_network.qualified_roots.contains(&id)
+                {
+                    continue;
+                }
+                let record = &full.virtual_history[&id];
+                if !record.header.extensions.command.reserve_candidate() {
+                    continue;
+                }
+                let Some(closure) = full.emergency_closure(id, &committed) else {
+                    continue;
+                };
+                // A previously unseen open can be necessary evidence for a close.
+                // Bound that exception per signer, across batches and cold replay.
+                if closure.len() > 1
+                    && !committed.virtual_tightens(
+                        &record.header.extensions.command,
+                        &record.header.extensions,
+                        &full,
+                    )
+                {
+                    let signer = record.header.verifying_key;
+                    if closure.len() > EMERGENCY_SLOTS / 8
+                        || closure
+                            .iter()
+                            .map(|p| full.virtual_history[p].bytes.len())
+                            .sum::<usize>()
+                            > EMERGENCY_BYTES / 8
+                        || committed.virtual_history.values().any(|r| {
+                            r.header.verifying_key == signer
+                                && r.header.extensions.command.reserve_candidate()
+                        })
+                    {
+                        continue;
+                    }
+                }
+                let mut trial = committed.clone();
+                let mut err = None;
+                let ancestors = closure
+                    .iter()
+                    .filter(|parent| **parent != id)
+                    .map(|p| {
+                        let r = &full.virtual_history[p];
+                        (*p, (r.bytes.as_slice(), r.header.clone()))
+                    })
+                    .collect();
+                trial.reconcile_virtual_records(anchor, auth, ancestors, false, &mut err);
+                let command = &record.header.extensions.command;
+                if !trial.virtual_tightens(command, &record.header.extensions, &full) {
+                    continue;
+                }
+                let root = BTreeMap::from([(id, (record.bytes.as_slice(), record.header.clone()))]);
+                trial.reconcile_virtual_records(anchor, auth, root, false, &mut err);
+                if !trial.virtual_network.qualified_roots.contains(&id)
+                    || !closure
+                        .iter()
+                        .all(|p| trial.virtual_history.contains_key(p))
+                {
+                    continue;
+                }
+                trial.pack_records();
+                // A closure without a prepaid object may not consume space
+                // owed to another provider's still-open grants.
+                if trial.can_pay_close(&committed) {
+                    committed = trial;
+                }
+            }
+            committed.pending_virtual = pending
+                .into_iter()
+                .filter(|(id, _)| full.pending_virtual.contains_key(id))
+                .collect();
+            committed.pack_records();
+            if committed.legacy_records != full.legacy_records
+                || committed
+                    .virtual_history
+                    .keys()
+                    .ne(full.virtual_history.keys())
+                || committed
+                    .pending_virtual
+                    .keys()
+                    .ne(full.pending_virtual.keys())
+            {
+                first_error.get_or_insert(PolicyError::History);
+            }
+        }
         (committed, first_error)
+    }
+
+    fn refresh_virtual_members(&mut self, auth: &ManagementAuth) {
+        self.virtual_network.members =
+            Some(auth.nodes().into_iter().map(|(peer, _)| peer).collect());
+    }
+
+    /// The current pool on a ledger bound by replay, merge or for_network.
+    pub fn virtual_network_pool(&self) -> VirtualNetworkPool {
+        self.virtual_network
+            .pool
+            .frontier
+            .first_key_value()
+            .map(|(_, pool)| *pool)
+            .unwrap_or_else(|| {
+                VirtualNetworkPool::for_anchor(
+                    &self.anchor.expect("bind the ledger to a network first"),
+                )
+            })
+    }
+
+    /// Assign only verified members requested by the caller, never guests.
+    pub fn virtual_ip_assignments(
+        &self,
+        members: &[VerifyingKey],
+    ) -> BTreeMap<VerifyingKey, PeerVirtualIpAssignment> {
+        let Some(anchor) = self.anchor else {
+            return BTreeMap::new();
+        };
+        let active = members
+            .iter()
+            .copied()
+            .filter(|peer| self.virtual_network.member(*peer))
+            .collect::<Vec<_>>();
+        let claims = self
+            .virtual_network
+            .claims
+            .iter()
+            .filter_map(|(peer, register)| {
+                register
+                    .frontier
+                    .first_key_value()
+                    .map(|(_, claim)| (*peer, *claim))
+            })
+            .collect();
+        resolve_network_vips(&anchor, &self.virtual_network_pool(), &active, &claims)
+    }
+
+    pub fn virtual_ip_conflict_claims(&self) -> BTreeMap<VerifyingKey, ConflictClaim> {
+        self.virtual_network
+            .claims
+            .iter()
+            .filter_map(|(peer, register)| {
+                self.virtual_network.member(*peer).then_some(())?;
+                register
+                    .frontier
+                    .first_key_value()
+                    .map(|(_, claim)| (*peer, *claim))
+            })
+            .collect()
+    }
+
+    pub fn virtual_network_acl(&self, local: VerifyingKey) -> VnPolicySnapshot {
+        let involves_local = |provider, peer| provider == local || peer == local;
+        VnPolicySnapshot::from_rules(
+            local,
+            self.virtual_ip_rules(involves_local),
+            self.subnet_rules(&self.subnet_offers(), involves_local),
+        )
+    }
+
+    fn virtual_ip_rules(
+        &self,
+        include: impl Fn(VerifyingKey, VerifyingKey) -> bool,
+    ) -> impl Iterator<Item = VirtualIpRule> {
+        let vn = &self.virtual_network;
+        vn.virtual_rules
+            .iter()
+            .filter_map(move |(&(provider, peer, selector), register)| {
+                if !include(provider, peer) || !vn.member(provider) || !vn.member(peer) {
+                    return None;
+                }
+                Some(VirtualIpRule {
+                    provider,
+                    peer,
+                    selector,
+                    effect: vn.rule_effect(register)?,
+                })
+            })
+    }
+
+    pub fn virtual_ip_rules_for_provider(&self, provider: VerifyingKey) -> Vec<VirtualIpRule> {
+        self.virtual_ip_rules(|owner, _| owner == provider)
+            .collect()
+    }
+
+    pub fn approved_subnet_identity(
+        &self,
+        provider: VerifyingKey,
+        route_id: &str,
+    ) -> Option<(u32, Ipv4Cidr)> {
+        self.subnet_offers()
+            .iter()
+            .filter_map(approved_route)
+            .find_map(|(key, identity)| (key == (provider, route_id)).then_some(identity))
+    }
+
+    fn subnet_rules(
+        &self,
+        offers: &[SubnetOfferRecord],
+        include: impl Fn(VerifyingKey, VerifyingKey) -> bool,
+    ) -> impl Iterator<Item = SubnetRule> {
+        let vn = &self.virtual_network;
+        let approved: BTreeMap<_, _> = offers.iter().filter_map(approved_route).collect();
+        vn.subnet_rules.iter().filter_map(
+            move |(
+                (provider, route_id, site_id, approved_prefix, peer, sub_prefix, selector),
+                register,
+            )| {
+                if !include(*provider, *peer)
+                    || !vn.member(*provider)
+                    || !vn.member(*peer)
+                    || approved.get(&(*provider, route_id.as_str()))
+                        != Some(&(*site_id, *approved_prefix))
+                {
+                    return None;
+                }
+                let effect = vn.rule_effect(register)?;
+                Some(SubnetRule {
+                    provider: *provider,
+                    route_id: route_id.clone(),
+                    site_id: *site_id,
+                    approved_prefix: *approved_prefix,
+                    peer: *peer,
+                    sub_prefix: *sub_prefix,
+                    selector: *selector,
+                    effect,
+                })
+            },
+        )
+    }
+
+    pub fn subnet_rules_for_provider(&self, provider: VerifyingKey) -> Vec<SubnetRule> {
+        self.subnet_rules(&self.subnet_offers(), |owner, _| owner == provider)
+            .collect()
+    }
+
+    pub fn effective_virtual_ip_acl(
+        &self,
+        provider: VerifyingKey,
+        peer: VerifyingKey,
+    ) -> EffectiveVirtualIpAcl {
+        EffectiveVirtualIpAcl::new(
+            self.virtual_ip_rules(|owner, consumer| (owner, consumer) == (provider, peer))
+                .collect(),
+        )
+    }
+
+    pub fn effective_subnet_acl(
+        &self,
+        provider: VerifyingKey,
+        route_id: &str,
+        peer: VerifyingKey,
+    ) -> EffectiveSubnetAcl {
+        EffectiveSubnetAcl::new(
+            self.subnet_rules(&self.subnet_offers(), |owner, consumer| {
+                (owner, consumer) == (provider, peer)
+            })
+            .filter(|rule| rule.route_id == route_id)
+            .collect(),
+        )
+    }
+
+    pub fn subnet_offers(&self) -> Vec<SubnetOfferRecord> {
+        let mut records: Vec<_> = self
+            .virtual_network
+            .offers
+            .values()
+            .map(|offer| {
+                let mut record = offer.record.clone();
+                record.withdrawn = !offer.withdrawals.is_empty();
+                if !self.virtual_network.awaiting_cutoff
+                    && self.virtual_network.member(record.provider)
+                    && !record.withdrawn
+                {
+                    record.approval =
+                        effective_approval(offer.approvals.frontier.values()).cloned();
+                }
+                record
+            })
+            .collect();
+
+        // Incompatible concurrent approvals cannot attach the same route ACL
+        // to an ambiguous site. An administrator can revoke the wrong offer.
+        let mut primaries = BTreeSet::new();
+        let mut identities = BTreeMap::new();
+        let mut sites = BTreeMap::new();
+        let mut ambiguous = BTreeSet::new();
+        for record in &records {
+            if let Some(approval) = &record.approval {
+                if approval.backup_for_route_id.is_none() && !primaries.insert(&approval.route_id) {
+                    ambiguous.insert(approval.route_id.clone());
+                }
+                let identity = (approval.site_id, record.prefix);
+                let existing = identities
+                    .entry(approval.route_id.as_str())
+                    .or_insert(identity);
+                if *existing != identity {
+                    ambiguous.insert(approval.route_id.clone());
+                }
+                let route_id = approval.route_id.as_str();
+                let owner = sites.entry(approval.site_id).or_insert(route_id);
+                if *owner != route_id {
+                    ambiguous.insert((*owner).to_owned());
+                    ambiguous.insert(approval.route_id.clone());
+                }
+            }
+        }
+        for record in &mut records {
+            if record
+                .approval
+                .as_ref()
+                .is_some_and(|approval| ambiguous.contains(&approval.route_id))
+            {
+                record.approval = None;
+                record.conflicted = true;
+            }
+        }
+        records
+    }
+
+    /// Capture the observed service DAG heads for a signed administrator demotion.
+    pub fn service_frontier_cutoff(&self) -> Result<ServiceFrontierCutoff, PolicyError> {
+        let mut heads: BTreeSet<_> = self.virtual_network.parents.keys().copied().collect();
+        for parents in self.virtual_network.parents.values() {
+            for parent in parents {
+                heads.remove(parent);
+            }
+        }
+        ServiceFrontierCutoff::from_heads(heads).ok_or(PolicyError::History)
+    }
+
+    pub fn has_active_raw_approval(&self, offer_id: Hash) -> bool {
+        self.virtual_network
+            .offers
+            .get(&offer_id)
+            .is_some_and(|offer| offer.approvals.frontier.values().any(Option::is_some))
+    }
+
+    pub fn raw_approval_frontier(&self, offer_id: Hash) -> Vec<Hash> {
+        if !self.virtual_network.offers.contains_key(&offer_id) {
+            return Vec::new();
+        }
+        let mut deps = self
+            .virtual_network
+            .dependencies_for(&ServiceAction::RevokeSubnetOffer { offer_id });
+        deps.push(offer_id);
+        deps.sort_unstable();
+        deps.dedup();
+        deps
+    }
+
+    pub fn previously_approved_subnet_offers(&self) -> &BTreeSet<Hash> {
+        &self.previously_approved_offers
+    }
+
+    fn validate_current_virtual_authority(
+        &self,
+        anchor: NetworkAnchor,
+        auth: &ManagementAuth,
+        header: &Header<Extension>,
+    ) -> Result<(), PolicyError> {
+        let e = &header.extensions;
+        let actor = header.verifying_key;
+        let (authority, peer) = e
+            .command
+            .virtual_authority()
+            .expect("virtual network action");
+        let administrator = match authority {
+            VirtualAuthority::Genesis => {
+                return (actor == anchor.root)
+                    .then_some(())
+                    .ok_or(PolicyError::Rejected);
+            }
+            VirtualAuthority::Provider(owner)
+                if owner == actor && self.virtual_network.member(owner) =>
+            {
+                false
+            }
+            VirtualAuthority::Provider(_) => return Err(PolicyError::Rejected),
+            VirtualAuthority::Administrator => true,
+            VirtualAuthority::MemberOrAdministrator(target) => {
+                if !self.virtual_network.member(target) {
+                    return Err(PolicyError::Rejected);
+                }
+                target != actor
+            }
+        };
+        if peer.is_some_and(|peer| !self.virtual_network.member(peer)) {
+            return Err(PolicyError::Rejected);
+        }
+        let origin = auth
+            .authorization_origin_at(actor, &e.management, administrator)
+            .ok_or(PolicyError::Rejected)?;
+        let valid = if administrator {
+            auth.administrator_authorization_valid(origin, actor)
+        } else {
+            auth.membership_authorization_valid(origin, actor)
+        };
+        valid.then_some(()).ok_or(PolicyError::Rejected)
+    }
+
+    fn decode_records<'a>(
+        entries: &'a [Vec<u8>],
+        first_error: &mut Option<PolicyError>,
+    ) -> (Vec<DecodedRecord<'a>>, VirtualRecords<'a>) {
+        let mut legacy = Vec::new();
+        let mut virtual_records = BTreeMap::new();
+        if entries.len() > MAX_RECORDS
+            || entries.iter().map(Vec::len).sum::<usize>() > MAX_HISTORY_BYTES
+        {
+            first_error.get_or_insert(PolicyError::History);
+            return (legacy, virtual_records);
+        }
+        let mut seen = BTreeSet::new();
+        for entry in entries {
+            match unpack_records(entry) {
+                Ok(records) => {
+                    for bytes in records {
+                        let id = Hash::digest(bytes);
+                        if !seen.insert(id) {
+                            continue;
+                        }
+                        match Header::<Extension>::decode(bytes) {
+                            Ok(header) if header.extensions.command.is_virtual_network() => {
+                                virtual_records.insert(header.hash(), (bytes, header));
+                            }
+                            Ok(header) if bytes.len() <= MAX_RECORD_BYTES => {
+                                legacy.push((bytes, header))
+                            }
+                            Ok(_) => {
+                                first_error.get_or_insert(PolicyError::History);
+                            }
+                            Err(error) => {
+                                first_error.get_or_insert(error.into());
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        (legacy, virtual_records)
+    }
+
+    fn reconcile_virtual_records(
+        &mut self,
+        anchor: NetworkAnchor,
+        auth: &ManagementAuth,
+        incoming: VirtualRecords<'_>,
+        replay: bool,
+        first_error: &mut Option<PolicyError>,
+    ) {
+        let mut candidates = std::mem::take(&mut self.virtual_history);
+        let mut pending_candidates = std::mem::take(&mut self.pending_virtual);
+        let mut arrived = BTreeSet::new();
+        for (id, (bytes, header)) in incoming {
+            if candidates.contains_key(&id) {
+                continue;
+            }
+            arrived.insert(id);
+            pending_candidates
+                .entry(id)
+                .or_insert_with(|| VirtualRecord {
+                    bytes: bytes.to_vec(),
+                    header,
+                });
+        }
+        candidates.append(&mut pending_candidates);
+
+        let graph: BTreeMap<_, BTreeSet<_>> = candidates
+            .iter()
+            .map(|(&id, record)| (id, record.header.extensions.virtual_parents().collect()))
+            .collect();
+        let order = topological_order(&graph);
+        if order.len() != candidates.len() {
+            first_error.get_or_insert(PolicyError::History);
+        }
+        let mut history = Self::for_network(anchor);
+        history.virtual_network.members = self.virtual_network.members.clone();
+        let mut verified = Vec::new();
+        let mut rejected = BTreeSet::new();
+        let mut pending = BTreeSet::new();
+        let mut current = BTreeSet::new();
+        let mut effective = BTreeSet::new();
+
+        for id in order {
+            let header = &candidates[&id].header;
+            if graph[&id].iter().any(|parent| rejected.contains(parent)) {
+                first_error.get_or_insert(PolicyError::Rejected);
+                rejected.insert(id);
+                continue;
+            }
+            match history.accept_virtual_header(anchor, auth, header) {
+                Ok(()) => verified.push(id),
+                Err(PolicyError::History) => {
+                    pending.insert(id);
+                    continue;
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    rejected.insert(id);
+                    continue;
+                }
+            }
+        }
+
+        // Cutoffs and receipts certify only a historically verified negative
+        // write. They can never make a positive write a current root.
+        let mut certified = BTreeSet::new();
+        for (actor, episode, cutoff) in auth.service_cutoffs() {
+            if cutoff
+                .heads()
+                .any(|id| !history.virtual_network.parents.contains_key(&id))
+            {
+                // Management may arrive before the signed service records it cuts off.
+                // Keep accepting history, but never serve a stale positive projection.
+                history.virtual_network.awaiting_cutoff = true;
+            }
+            for id in history.virtual_network.ancestors(cutoff.heads()) {
+                if history.virtual_network.revocation_owners.contains_key(&id)
+                    && candidates[&id].header.verifying_key == actor
+                    && auth.authorization_origin_at(
+                        actor,
+                        &candidates[&id].header.extensions.management,
+                        true,
+                    ) == Some(episode)
+                {
+                    certified.insert(id);
+                }
+            }
+        }
+        for id in &verified {
+            let receipt = &candidates[id].header;
+            if let ServiceAction::RevocationReceipt { revocation, .. } = receipt.extensions.command
+            {
+                let target = &candidates[&revocation].header;
+                let issuer = target.verifying_key;
+                // The provider observed this administrator episode at application.
+                // A receipt issued in a later appointment cannot certify it.
+                if let Some(origin) =
+                    auth.authorization_origin_at(issuer, &target.extensions.management, true)
+                    && auth.authorization_origin_at(issuer, &receipt.extensions.management, true)
+                        == Some(origin)
+                {
+                    certified.insert(revocation);
+                }
+            }
+        }
+        for &id in &verified {
+            let header = &candidates[&id].header;
+            // Both saved and arriving records pass the same current check
+            // against their verified, signed management view. Historical
+            // authority is only usable as evidence in a valid successor.
+            if !certified.contains(&id)
+                && history
+                    .validate_current_virtual_authority(anchor, auth, header)
+                    .is_err()
+            {
+                continue;
+            }
+            let mut carried = BTreeSet::new();
+            let mut stack: Vec<_> = graph[&id].iter().copied().collect();
+            let mut permitted = true;
+            while let Some(parent) = stack.pop() {
+                if current.contains(&parent) || !carried.insert(parent) {
+                    continue;
+                }
+                if !certified.contains(&id)
+                    && !header.extensions.command.can_carry_virtual_history(
+                        &candidates[&parent].header.extensions.command,
+                        parent,
+                    )
+                {
+                    permitted = false;
+                    break;
+                }
+                stack.extend(graph[&parent].iter().copied());
+            }
+            if permitted {
+                current.insert(id);
+                effective.insert(id);
+                effective.extend(carried);
+            }
+        }
+
+        if replay {
+            if !pending.is_empty() {
+                first_error.get_or_insert(PolicyError::History);
+            }
+        } else if arrived
+            .iter()
+            .any(|id| history.virtual_network.parents.contains_key(id) && !effective.contains(id))
+        {
+            first_error.get_or_insert(PolicyError::Rejected);
+        }
+
+        self.previously_approved_offers = history
+            .virtual_network
+            .offers
+            .iter()
+            .filter(|(_, offer)| offer.approval_history.values().any(Option::is_some))
+            .map(|(&id, _)| id)
+            .collect();
+        if current.len() != verified.len() || !certified.is_empty() {
+            // Validate against the historical DAG above, then apply only
+            // authorized writes. Stale parents remain causal evidence, never
+            // writes to a different register merely because a root cites them.
+            let vn = &mut history.virtual_network;
+            vn.pool = CausalRegister::default();
+            vn.claims.clear();
+            vn.virtual_rules.clear();
+            vn.subnet_rules.clear();
+            for offer in vn.offers.values_mut() {
+                offer.approvals = CausalRegister::default();
+                offer.withdrawals.retain(|id| current.contains(id));
+            }
+            for &id in verified.iter().filter(|id| current.contains(*id)) {
+                let parents = &vn.parents[&id];
+                match &candidates[&id].header.extensions.command {
+                    ServiceAction::SetVirtualNetworkPool { ipv4, ipv6_ula } => {
+                        let observed = vn.superseded(Some(&vn.pool), parents);
+                        vn.pool.write(
+                            id,
+                            &observed,
+                            VirtualNetworkPool {
+                                ipv4: *ipv4,
+                                ipv6_ula: *ipv6_ula,
+                            },
+                        );
+                    }
+                    ServiceAction::ClaimVirtualIpConflict { peer, salt } => {
+                        let observed = vn.superseded(vn.claims.get(peer), parents);
+                        vn.claims.entry(*peer).or_default().write(
+                            id,
+                            &observed,
+                            ConflictClaim { salt: *salt },
+                        );
+                    }
+                    ServiceAction::SetVirtualIpRule {
+                        provider,
+                        peer,
+                        selector,
+                        effect,
+                    } => {
+                        let key = (*provider, *peer, *selector);
+                        let mut observed = vn.superseded(vn.virtual_rules.get(&key), parents);
+                        // Clearing a register is not a fresh grant. Preserve a certified
+                        // revocation against concurrent, unobserving positive writes.
+                        if *effect != Some(VnRuleEffect::Allow) {
+                            observed.retain(|head| !certified.contains(head));
+                        }
+                        vn.virtual_rules
+                            .entry(key)
+                            .or_default()
+                            .write(id, &observed, *effect);
+                    }
+                    ServiceAction::SetSubnetRule {
+                        provider,
+                        route_id,
+                        site_id: Some(site),
+                        approved_prefix: Some(prefix),
+                        peer,
+                        sub_prefix,
+                        selector,
+                        effect,
+                    } => {
+                        let key = (
+                            *provider,
+                            route_id.clone(),
+                            *site,
+                            *prefix,
+                            *peer,
+                            *sub_prefix,
+                            *selector,
+                        );
+                        let mut observed = vn.superseded(vn.subnet_rules.get(&key), parents);
+                        // Clearing a register is not a fresh grant. Preserve a certified
+                        // revocation against concurrent, unobserving positive writes.
+                        if *effect != Some(VnRuleEffect::Allow) {
+                            observed.retain(|head| !certified.contains(head));
+                        }
+                        vn.subnet_rules
+                            .entry(key)
+                            .or_default()
+                            .write(id, &observed, *effect);
+                    }
+                    ServiceAction::ApproveSubnetOffer { offer_id, .. }
+                    | ServiceAction::RevokeSubnetOffer { offer_id } => {
+                        let observed = vn.superseded(Some(&vn.offers[offer_id].approvals), parents);
+                        let offer = vn.offers.get_mut(offer_id).expect("verified offer");
+                        offer
+                            .approvals
+                            .write(id, &observed, offer.approval_history[&id].clone());
+                    }
+                    _ => {}
+                }
+            }
+            vn.offers.retain(|id, _| current.contains(id));
+            vn.parents.retain(|id, _| effective.contains(id));
+            vn.approval_views.retain(|id, _| effective.contains(id));
+        }
+        self.virtual_network = history.virtual_network;
+        self.virtual_network.qualified_roots = current;
+        if pending.len() > MAX_PENDING_VIRTUAL {
+            first_error.get_or_insert(PolicyError::History);
+        }
+        self.pending_virtual = pending
+            .into_iter()
+            .take(MAX_PENDING_VIRTUAL)
+            .map(|id| (id, candidates.remove(&id).expect("known pending record")))
+            .collect();
+        self.virtual_history = verified
+            .into_iter()
+            .map(|id| (id, candidates.remove(&id).expect("known verified record")))
+            .collect();
+    }
+
+    fn accept_virtual_header(
+        &mut self,
+        anchor: NetworkAnchor,
+        auth: &ManagementAuth,
+        header: &Header<Extension>,
+    ) -> Result<(), PolicyError> {
+        Self::validate_header(anchor, header)?;
+        let nodes = auth
+            .nodes_at(&header.extensions.management)
+            .map_err(|_| PolicyError::History)?;
+        self.accept_virtual_network(anchor, auth, header, &nodes)?;
+        self.management
+            .insert(header.hash(), header.extensions.management.clone());
+        Ok(())
+    }
+
+    fn pack_records(&mut self) {
+        let compact = self.signed_record_count() > MAX_RECORDS - EMERGENCY_SLOTS;
+        let mut records = Vec::new();
+        let mut block = Vec::new();
+        if compact {
+            let heads: BTreeSet<_> = self
+                .rules
+                .values()
+                .map(|(id, _)| *id)
+                .chain(
+                    self.declarations
+                        .values()
+                        .map(|declaration| declaration.revision),
+                )
+                .collect();
+            for bytes in &self.legacy_records {
+                let header = Header::<Extension>::decode(bytes).expect("verified legacy header");
+                if matches!(
+                    header.extensions.command,
+                    ServiceAction::Declare { .. } | ServiceAction::SetRule { .. }
+                ) && !heads.contains(&header.hash())
+                {
+                    pack_witness(&mut records, &mut block, bytes);
+                } else {
+                    flush_witnesses(&mut records, &mut block);
+                    records.push(bytes.clone());
+                }
+            }
+            flush_witnesses(&mut records, &mut block);
+        } else {
+            records.extend_from_slice(&self.legacy_records);
+        }
+
+        let virtual_start = records.len();
+        let vn = &self.virtual_network;
+        let mut heads: BTreeSet<_> = vn.pool.frontier.keys().copied().collect();
+        heads.extend(
+            vn.claims
+                .values()
+                .flat_map(|register| register.frontier.keys().copied()),
+        );
+        heads.extend(
+            vn.virtual_rules
+                .values()
+                .flat_map(|register| register.frontier.keys().copied()),
+        );
+        heads.extend(
+            vn.subnet_rules
+                .values()
+                .flat_map(|register| register.frontier.keys().copied()),
+        );
+        for (&id, offer) in &vn.offers {
+            if offer.withdrawals.is_empty() {
+                heads.insert(id);
+            }
+            heads.extend(offer.withdrawals.first().copied());
+            heads.extend(offer.approvals.frontier.keys().copied());
+        }
+        for (&id, record) in &self.virtual_history {
+            if compact && !heads.contains(&id) {
+                pack_witness(&mut records, &mut block, &record.bytes);
+            } else {
+                records.push(record.bytes.clone());
+            }
+        }
+        flush_witnesses(&mut records, &mut block);
+        if records.len() > MAX_RECORDS - EMERGENCY_SLOTS && virtual_start < records.len() {
+            // A wide concurrent frontier can use most of the entry budget
+            // by itself. Keep every head, packing rather than dropping it.
+            let mut packed = Vec::new();
+            for record in self.virtual_history.values() {
+                pack_witness(&mut packed, &mut block, &record.bytes);
+            }
+            flush_witnesses(&mut packed, &mut block);
+            if virtual_start + packed.len() < records.len() {
+                records.truncate(virtual_start);
+                records.extend(packed);
+            }
+        }
+        self.records = records;
+    }
+
+    fn history_fits(&self) -> bool {
+        self.records.len() <= MAX_RECORDS && self.history_bytes() <= MAX_HISTORY_BYTES
+    }
+
+    fn history_bytes(&self) -> usize {
+        self.records.iter().map(Vec::len).sum()
+    }
+
+    fn legacy_tightens(&self, action: &ServiceAction, auth: &ManagementAuth) -> bool {
+        match action {
+            ServiceAction::EndGuest { invitation } => self
+                .guests
+                .get(invitation)
+                .is_some_and(|g| self.invitation_live(g, auth, now())),
+            ServiceAction::Declare {
+                provider,
+                service,
+                enabled: false,
+                ..
+            } => self
+                .declarations
+                .get(&(*provider, *service))
+                .is_some_and(|d| d.enabled),
+            ServiceAction::SetRule {
+                provider,
+                service,
+                rule,
+                ..
+            } => {
+                let old = self.rule(*provider, *service).rule;
+                let allowed = |r: &ServiceRule| {
+                    r.allowed
+                        .difference(&r.denied)
+                        .filter(|peer| self.virtual_network.member(**peer))
+                        .copied()
+                        .collect::<BTreeSet<_>>()
+                };
+                let (before, after) = (allowed(&old), allowed(rule));
+                if !after.is_subset(&before) || (!old.guests && rule.guests) {
+                    return false;
+                }
+                let now = now();
+                let mut shrinks = before != after || (old.guests && !rule.guests);
+                for guest in self
+                    .guests
+                    .values()
+                    .filter(|g| g.status.provider == *provider && g.status.service == *service)
+                {
+                    let before = Self::live_under_rule(guest, auth, now, &old);
+                    let after = Self::live_under_rule(guest, auth, now, rule);
+                    if !before && after {
+                        return false;
+                    }
+                    shrinks |= before && !after;
+                }
+                shrinks
+            }
+            _ => false,
+        }
+    }
+
+    /// Keep a close operation encodable for every live object. A wide
+    /// register costs more bytes to close; provider receipts cost a second
+    /// slot. Use the maximum legacy envelope for management heads and framing.
+    fn reserved_cost(&self) -> (usize, usize) {
+        let mut slots = 0;
+        let mut bytes = 0;
+        let mut reserve = |heads: usize, n: usize| {
+            slots += n;
+            bytes += MAX_RECORD_BYTES * n + 40 * heads;
+        };
+        for guest in self.guests.values() {
+            if !guest.status.ended {
+                reserve(0, 1);
+            }
+        }
+        for d in self.declarations.values() {
+            if d.enabled {
+                reserve(0, 1);
+            }
+        }
+        for (_, r) in self.rules.values() {
+            reserve(
+                0,
+                usize::from(r.guests) + r.allowed.difference(&r.denied).count(),
+            );
+        }
+        let vn = &self.virtual_network;
+        let receipted: BTreeSet<_> = self
+            .virtual_history
+            .values()
+            .filter_map(|r| match r.header.extensions.command {
+                ServiceAction::RevocationReceipt { revocation, .. } => Some(revocation),
+                _ => None,
+            })
+            .collect();
+        for r in vn.virtual_rules.values().chain(vn.subnet_rules.values()) {
+            if r.frontier
+                .values()
+                .any(|effect| *effect == Some(VnRuleEffect::Allow))
+            {
+                reserve(r.frontier.len(), 2);
+            }
+            for (id, effect) in &r.frontier {
+                if *effect == Some(VnRuleEffect::Deny) && !receipted.contains(id) {
+                    reserve(0, 1);
+                }
+            }
+        }
+        for offer in vn.offers.values() {
+            if offer.withdrawals.is_empty() {
+                reserve(offer.approvals.frontier.len() + 1, 1);
+            }
+            if offer.approvals.frontier.values().any(Option::is_some) {
+                reserve(offer.approvals.frontier.len() + 1, 2);
+            }
+            for (id, revision) in &offer.approvals.frontier {
+                if revision.is_none() && !receipted.contains(id) {
+                    reserve(0, 1);
+                }
+            }
+        }
+        (slots, bytes)
+    }
+
+    fn budget_deficit(&self) -> (usize, usize) {
+        let (slots, bytes) = self.reserved_cost();
+        (
+            (self.records.len() + slots).saturating_sub(MAX_RECORDS),
+            (self.history_bytes() + bytes).saturating_sub(MAX_HISTORY_BYTES),
+        )
+    }
+
+    fn has_revocation_budget(&self) -> bool {
+        self.budget_deficit() == (0, 0) && self.frontiers_encodable()
+    }
+
+    fn frontiers_encodable(&self) -> bool {
+        self.virtual_network
+            .virtual_rules
+            .values()
+            .chain(self.virtual_network.subnet_rules.values())
+            .all(|r| r.frontier.len() <= MAX_RECORDS)
+            && self
+                .virtual_network
+                .offers
+                .values()
+                .all(|o| o.approvals.frontier.len() + o.withdrawals.len() < MAX_RECORDS)
+    }
+
+    fn can_pay_close(&self, before: &Self) -> bool {
+        let (slots, bytes) = self.budget_deficit();
+        let (old_slots, old_bytes) = before.budget_deficit();
+        self.history_fits()
+            && slots <= old_slots
+            && bytes <= old_bytes
+            && self.frontiers_encodable()
+    }
+
+    fn emergency_closure(&self, root: Hash, base: &Self) -> Option<BTreeSet<Hash>> {
+        let mut needed = BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if base.virtual_history.contains_key(&id) || !needed.insert(id) {
+                continue;
+            }
+            let e = &self.virtual_history.get(&id)?.header.extensions;
+            for parent in e.virtual_parents() {
+                if base.virtual_history.contains_key(&parent) {
+                    continue;
+                }
+                let p = &self.virtual_history.get(&parent)?.header.extensions.command;
+                let same = e.command.can_carry_virtual_history(p, parent);
+                let binding = match (&e.command, p) {
+                    (
+                        ServiceAction::SetSubnetRule {
+                            provider,
+                            route_id,
+                            site_id: Some(site),
+                            approved_prefix: Some(prefix),
+                            ..
+                        },
+                        ServiceAction::ApproveSubnetOffer {
+                            offer_id,
+                            route_id: route,
+                            site_id: approved_site,
+                            ..
+                        },
+                    ) => {
+                        (site, route_id) == (approved_site, route)
+                            && self.virtual_network.offers.get(offer_id).is_some_and(|o| {
+                                (o.record.provider, o.record.prefix) == (*provider, *prefix)
+                            })
+                    }
+                    (ServiceAction::RevocationReceipt { revocation, .. }, _) => {
+                        *revocation == parent
+                    }
+                    _ => false,
+                };
+                if !same && !binding {
+                    return None;
+                }
+                stack.push(parent);
+            }
+        }
+        Some(needed)
+    }
+
+    fn virtual_tightens(&self, command: &ServiceAction, e: &Extension, full: &Self) -> bool {
+        use ServiceAction::*;
+        let vn = &self.virtual_network;
+        match command {
+            SetVirtualNetworkPool { ipv4, ipv6_ula } => {
+                // A genesis emergency pool replacement must not displace
+                // prepaid closes or be used as an unlimited reserve writer.
+                vn.pool.frontier.is_empty()
+                    && self.virtual_network_pool()
+                        != (VirtualNetworkPool {
+                            ipv4: *ipv4,
+                            ipv6_ula: *ipv6_ula,
+                        })
+            }
+            RevocationReceipt { revocation, .. } => !self.virtual_history.values().any(|r| {
+                matches!(r.header.extensions.command,
+                RevocationReceipt { revocation: old, .. } if old == *revocation)
+            }),
+            WithdrawSubnetOffer { offer_id, .. } | RevokeSubnetOffer { offer_id } => {
+                let Some(offer) = vn.offers.get(offer_id) else {
+                    return false;
+                };
+                let parents: Vec<_> = e.virtual_parents().collect();
+                let signed = full.virtual_network.approval_view(&parents);
+                if matches!(command, WithdrawSubnetOffer { .. }) {
+                    offer.withdrawals.is_empty()
+                        && signed.get(offer_id).is_none_or(|h| !h.withdrawn)
+                } else {
+                    signed.get(offer_id).is_some_and(|h| {
+                        h.versions
+                            .iter()
+                            .any(|v| offer.approvals.frontier.get(v).is_some_and(Option::is_some))
+                    })
+                }
+            }
+            SetVirtualIpRule {
+                provider,
+                peer,
+                selector,
+                ..
+            } => Self::closes_rule(
+                vn.virtual_rules.get(&(*provider, *peer, *selector)),
+                e,
+                full,
+            ),
+            SetSubnetRule {
+                provider,
+                route_id,
+                site_id: Some(site),
+                approved_prefix: Some(prefix),
+                peer,
+                sub_prefix,
+                selector,
+                ..
+            } => Self::closes_rule(
+                vn.subnet_rules.get(&(
+                    *provider,
+                    route_id.clone(),
+                    *site,
+                    *prefix,
+                    *peer,
+                    *sub_prefix,
+                    *selector,
+                )),
+                e,
+                full,
+            ),
+            _ => false,
+        }
+    }
+
+    fn closes_rule(
+        reg: Option<&CausalRegister<Option<VnRuleEffect>>>,
+        e: &Extension,
+        full: &Self,
+    ) -> bool {
+        let Some(reg) = reg else {
+            return false;
+        };
+        let observed = full.virtual_network.ancestors(e.virtual_parents());
+        if reg.frontier.values().copied().flatten().max() != Some(VnRuleEffect::Allow) {
+            return false;
+        }
+        // A signed clear of a Deny is never an emergency even when another
+        // branch has since superseded that Deny with an Allow.
+        let mut writes: BTreeSet<_> = observed
+            .iter()
+            .copied()
+            .filter(|id| {
+                e.command.can_carry_virtual_history(
+                    &full.virtual_history[id].header.extensions.command,
+                    *id,
+                )
+            })
+            .collect();
+        let covered = full.virtual_network.ancestors(
+            writes
+                .iter()
+                .flat_map(|id| full.virtual_network.parents[id].iter().copied()),
+        );
+        writes.retain(|id| !covered.contains(id));
+        let signed_effect = writes
+            .iter()
+            .filter_map(
+                |id| match &full.virtual_history[id].header.extensions.command {
+                    ServiceAction::SetVirtualIpRule { effect, .. }
+                    | ServiceAction::SetSubnetRule { effect, .. } => *effect,
+                    _ => None,
+                },
+            )
+            .max();
+        if signed_effect != Some(VnRuleEffect::Allow) {
+            return false;
+        }
+        match e.command {
+            ServiceAction::SetVirtualIpRule { effect: None, .. }
+            | ServiceAction::SetSubnetRule { effect: None, .. } => reg
+                .frontier
+                .iter()
+                .filter(|(_, v)| **v == Some(VnRuleEffect::Allow))
+                .all(|(id, _)| observed.contains(id)),
+            _ => true,
+        }
+    }
+
+    fn spends_reserve(&self, previous: &Self) -> bool {
+        let bytes = self.history_bytes();
+        (self.records.len() > MAX_RECORDS - EMERGENCY_SLOTS
+            && (self.records.len() > previous.records.len() || bytes > previous.history_bytes()))
+            || (bytes > MAX_HISTORY_BYTES - EMERGENCY_BYTES && bytes > previous.history_bytes())
+    }
+
+    fn accept_virtual_network(
+        &mut self,
+        anchor: NetworkAnchor,
+        auth: &ManagementAuth,
+        header: &Header<Extension>,
+        nodes: &[(VerifyingKey, Access)],
+    ) -> Result<(), PolicyError> {
+        use ServiceAction::*;
+        let id = header.hash();
+        let e = &header.extensions;
+        let actor = header.verifying_key;
+        if header.version != 1
+            || !auth.header_by_hash(anchor.genesis).is_some_and(|genesis| {
+                genesis.verifying_key == anchor.root
+                    && matches!(
+                        &genesis.extensions.group.action,
+                        p2panda_auth::group::GroupAction::Create { .. }
+                    )
+            })
+            || !auth.covers(&e.management, &[anchor.genesis])
+        {
+            return Err(PolicyError::Rejected);
+        }
+        // Header::decode has already verified the signature. The root is
+        // intentionally excluded from nodes_at; its custody role is separate.
+        let (authority, peer) = e
+            .command
+            .virtual_authority()
+            .expect("virtual network action");
+        let member = |key| nodes.iter().any(|(id, _)| *id == key);
+        let admin = || nodes.contains(&(actor, Access::manage()));
+        let allowed = match authority {
+            VirtualAuthority::Genesis => actor == anchor.root,
+            VirtualAuthority::Provider(owner) => owner == actor && member(owner),
+            VirtualAuthority::Administrator => admin(),
+            VirtualAuthority::MemberOrAdministrator(target) => {
+                member(target) && (actor == target || admin())
+            }
+        };
+        if !allowed || peer.is_some_and(|peer| !member(peer)) {
+            return Err(PolicyError::Rejected);
+        }
+
+        let parents = e.virtual_parents().collect::<Vec<_>>();
+        let vn = &mut self.virtual_network;
+        for parent in &parents {
+            if !vn.parents.contains_key(parent) {
+                return Err(PolicyError::History);
+            }
+            let required = self.management.get(parent).ok_or(PolicyError::History)?;
+            if !auth.covers(&e.management, required) {
+                return Err(PolicyError::Rejected);
+            }
+        }
+        let mut approval_view = vn.approval_view(&parents);
+        match &e.command {
+            SetVirtualNetworkPool { ipv4, ipv6_ula } => {
+                let pool = VirtualNetworkPool {
+                    ipv4: *ipv4,
+                    ipv6_ula: *ipv6_ula,
+                };
+                pool.validate().map_err(|_| PolicyError::Rejected)?;
+                let observed = vn.superseded(Some(&vn.pool), &parents);
+                vn.pool.write(id, &observed, pool);
+            }
+            ClaimVirtualIpConflict { peer, salt } => {
+                let observed = vn.superseded(vn.claims.get(peer), &parents);
+                vn.claims.entry(*peer).or_default().write(
+                    id,
+                    &observed,
+                    ConflictClaim { salt: *salt },
+                );
+            }
+            SetVirtualIpRule {
+                provider,
+                peer,
+                selector,
+                effect,
+            } => {
+                selector.validate().map_err(|_| PolicyError::Rejected)?;
+                let key = (*provider, *peer, *selector);
+                let observed = vn.superseded(vn.virtual_rules.get(&key), &parents);
+                vn.virtual_rules
+                    .entry(key)
+                    .or_default()
+                    .write(id, &observed, *effect);
+            }
+            AdvertiseSubnetOffer {
+                provider,
+                prefix,
+                site_label,
+                backup_for_route_id,
+                priority,
+                label,
+            } => {
+                if !validate_subnet_offer_fields(
+                    *prefix,
+                    site_label.as_deref(),
+                    backup_for_route_id.as_deref(),
+                    label.as_deref(),
+                ) {
+                    return Err(PolicyError::Rejected);
+                }
+                vn.offers.insert(
+                    id,
+                    SubnetOffer {
+                        record: SubnetOfferRecord {
+                            offer_id: id,
+                            provider: *provider,
+                            prefix: *prefix,
+                            site_label: site_label.clone(),
+                            backup_for_route_id: backup_for_route_id.clone(),
+                            priority: *priority,
+                            label: label.clone(),
+                            withdrawn: false,
+                            approval: None,
+                            conflicted: false,
+                        },
+                        withdrawals: BTreeSet::new(),
+                        approvals: CausalRegister::default(),
+                        approval_history: BTreeMap::new(),
+                    },
+                );
+            }
+            WithdrawSubnetOffer { provider, offer_id } => {
+                let offer = vn.offers.get_mut(offer_id).ok_or(PolicyError::History)?;
+                if offer.record.provider != *provider {
+                    return Err(PolicyError::Rejected);
+                }
+                offer.withdrawals.insert(id);
+                Arc::make_mut(&mut approval_view)
+                    .entry(*offer_id)
+                    .or_default()
+                    .withdrawn = true;
+            }
+            ApproveSubnetOffer {
+                offer_id,
+                route_id,
+                site_id,
+                priority,
+                backup_for_route_id,
+            } => {
+                let offer = vn.offers.get(offer_id).ok_or(PolicyError::History)?;
+                if !valid_route_id(route_id)
+                    || *site_id != derive_site_id(&anchor, route_id)
+                    || !member(offer.record.provider)
+                    || backup_for_route_id != &offer.record.backup_for_route_id
+                    || backup_for_route_id.as_ref().is_some_and(|r| r != route_id)
+                    || approval_view.get(offer_id).is_some_and(|h| h.withdrawn)
+                {
+                    return Err(PolicyError::Rejected);
+                }
+                let renewing = approval_view.get(offer_id).is_some_and(|h| {
+                    effective_approval(h.versions.iter().map(|id| &offer.approval_history[id]))
+                        .is_some_and(|v| v.route_id == *route_id && v.site_id == *site_id)
+                });
+                let mut target = false;
+                for (other_id, heads) in approval_view
+                    .iter()
+                    .filter(|(other, h)| **other != *offer_id && !h.withdrawn)
+                {
+                    let other = &vn.offers[other_id];
+                    for a in heads
+                        .versions
+                        .iter()
+                        .filter_map(|v| other.approval_history[v].as_ref())
+                    {
+                        if a.route_id == *route_id || a.site_id == *site_id {
+                            if (a.route_id.as_str(), a.site_id, other.record.prefix)
+                                != (route_id.as_str(), *site_id, offer.record.prefix)
+                                || (e.version == 2
+                                    && backup_for_route_id.is_none()
+                                    && (a.backup_for_route_id.is_none() || !renewing))
+                            {
+                                return Err(PolicyError::Rejected);
+                            }
+                            target |= effective_approval(
+                                heads.versions.iter().map(|v| &other.approval_history[v]),
+                            )
+                            .is_some();
+                        }
+                    }
+                }
+                if backup_for_route_id.is_some() && !target {
+                    return Err(PolicyError::Rejected);
+                }
+                let approval = Some(SubnetApproval {
+                    route_id: route_id.clone(),
+                    site_id: *site_id,
+                    priority: *priority,
+                    backup_for_route_id: backup_for_route_id.clone(),
+                });
+                let heads = Arc::make_mut(&mut approval_view)
+                    .entry(*offer_id)
+                    .or_default();
+                let offer = vn.offers.get_mut(offer_id).expect("known offer");
+                offer.approvals.write(id, &heads.versions, approval.clone());
+                heads.versions = BTreeSet::from([id]);
+                offer.approval_history.insert(id, approval);
+            }
+            RevokeSubnetOffer { offer_id } => {
+                let heads = Arc::make_mut(&mut approval_view)
+                    .entry(*offer_id)
+                    .or_default();
+                let offer = vn.offers.get_mut(offer_id).ok_or(PolicyError::History)?;
+                offer.approvals.write(id, &heads.versions, None);
+                heads.versions = BTreeSet::from([id]);
+                offer.approval_history.insert(id, None);
+            }
+            SetSubnetRule {
+                provider,
+                route_id,
+                site_id,
+                approved_prefix,
+                peer,
+                sub_prefix,
+                selector,
+                effect,
+            } => {
+                selector.validate().map_err(|_| PolicyError::Rejected)?;
+                if !valid_route_id(route_id) || sub_prefix.is_some_and(|p| !p.is_unicast_route()) {
+                    return Err(PolicyError::Rejected);
+                }
+                match (site_id, approved_prefix) {
+                    // Legacy records retain their digest but confer no rights.
+                    (None, None) => {}
+                    (Some(site), Some(prefix))
+                        if sub_prefix.is_none_or(|p| p.is_subnet_of(prefix))
+                            && approval_view.iter().any(|(id, h)| {
+                                let o = &vn.offers[id];
+                                !h.withdrawn
+                                    && o.record.provider == *provider
+                                    && o.record.prefix == *prefix
+                                    && effective_approval(
+                                        h.versions.iter().map(|v| &o.approval_history[v]),
+                                    )
+                                    .is_some_and(|a| a.route_id == *route_id && a.site_id == *site)
+                            }) =>
+                    {
+                        let key = (
+                            *provider,
+                            route_id.clone(),
+                            *site,
+                            *prefix,
+                            *peer,
+                            *sub_prefix,
+                            *selector,
+                        );
+                        let observed = vn.superseded(vn.subnet_rules.get(&key), &parents);
+                        vn.subnet_rules
+                            .entry(key)
+                            .or_default()
+                            .write(id, &observed, *effect);
+                    }
+                    _ => return Err(PolicyError::Rejected),
+                }
+            }
+            RevocationReceipt {
+                provider,
+                revocation,
+            } => {
+                if parents.as_slice() != [*revocation]
+                    || vn.revocation_owners.get(revocation) != Some(provider)
+                {
+                    return Err(PolicyError::Rejected);
+                }
+            }
+            _ => unreachable!("not a virtual network action"),
+        }
+        if let Some(owner) = vn.revocation_owner(&e.command) {
+            vn.revocation_owners.insert(id, owner);
+        }
+        vn.approval_views.insert(id, approval_view);
+        vn.parents.insert(id, parents);
+        Ok(())
     }
 
     fn validate_current_authority(
@@ -803,6 +3492,7 @@ impl ServiceLedger {
                 }
                 guest.status.provider
             }
+            _ => unreachable!("virtual records use virtual authority"),
         };
         if !auth.nodes().iter().any(|(id, _)| *id == provider) {
             return Err(PolicyError::Rejected);
@@ -827,16 +3517,24 @@ impl ServiceLedger {
         auth: &ManagementAuth,
         bytes: &[u8],
     ) -> Result<(), PolicyError> {
-        if bytes.len() > 16 * 1024 {
+        let header = Header::<Extension>::decode(bytes)?;
+        self.accept_decoded(anchor, auth, bytes, &header)
+    }
+
+    fn validate_header(
+        anchor: NetworkAnchor,
+        header: &Header<Extension>,
+    ) -> Result<(), PolicyError> {
+        let e = &header.extensions;
+        e.check_frontier()?;
+        if header.size() as usize > MAX_RECORD_BYTES + 40 * e.virtual_parents().count() {
             return Err(PolicyError::History);
         }
-        let header = Header::<Extension>::decode(bytes)?;
-        let id = header.hash();
-        if self.ids.contains(&id) {
-            return Ok(());
+        if !e.command.is_virtual_network() && e.virtual_parents().next().is_some() {
+            return Err(PolicyError::Rejected);
         }
-        let e = &header.extensions;
-        if e.version != 1
+        if !(e.version == 1
+            || e.version == 2 && matches!(e.command, ServiceAction::ApproveSubnetOffer { .. }))
             || e.anchor != anchor
             || header.payload_size != 0
             || header.seq_num != 0
@@ -844,6 +3542,22 @@ impl ServiceLedger {
         {
             return Err(PolicyError::Rejected);
         }
+        Ok(())
+    }
+
+    fn accept_decoded(
+        &mut self,
+        anchor: NetworkAnchor,
+        auth: &ManagementAuth,
+        bytes: &[u8],
+        header: &Header<Extension>,
+    ) -> Result<(), PolicyError> {
+        let id = header.hash();
+        if self.ids.contains(&id) {
+            return Ok(());
+        }
+        Self::validate_header(anchor, header)?;
+        let e = &header.extensions;
         let nodes = auth
             .nodes_at(&e.management)
             .map_err(|_| PolicyError::History)?;
@@ -859,6 +3573,7 @@ impl ServiceLedger {
                     .end_predecessor(),
             ),
             ServiceAction::InviteGuest { .. } => None,
+            _ => unreachable!("virtual action already handled"),
         };
         if let Some(previous) = predecessor {
             let required = self.management.get(&previous).ok_or(PolicyError::History)?;
@@ -886,7 +3601,7 @@ impl ServiceLedger {
             if let Some(existing_end) = entry.ended_by {
                 if id.as_bytes() < existing_end.as_bytes() {
                     let slot = self
-                        .records
+                        .legacy_records
                         .iter_mut()
                         .find(|record| Hash::digest(record) == existing_end)
                         .ok_or(PolicyError::History)?;
@@ -900,19 +3615,13 @@ impl ServiceLedger {
                 }
                 return Ok(());
             }
-            if self.records.len() >= MAX_RECORDS {
-                return Err(PolicyError::History);
-            }
             entry.status.ended = true;
             entry.ended_by = Some(id);
             entry.revision = id;
             self.ids.insert(id);
             self.management.insert(id, e.management.clone());
-            self.records.push(bytes.to_vec());
+            self.legacy_records.push(bytes.to_vec());
             return Ok(());
-        }
-        if self.records.len() >= MAX_RECORDS {
-            return Err(PolicyError::History);
         }
         match &e.command {
             ServiceAction::Declare {
@@ -1012,11 +3721,11 @@ impl ServiceLedger {
                 entry.binding = Some(id);
                 entry.revision = id;
             }
-            ServiceAction::EndGuest { .. } => unreachable!(),
+            _ => unreachable!("guest termination and virtual actions already handled"),
         }
         self.ids.insert(id);
         self.management.insert(id, e.management.clone());
-        self.records.push(bytes.to_vec());
+        self.legacy_records.push(bytes.to_vec());
         Ok(())
     }
     pub fn redeem(
@@ -1033,7 +3742,10 @@ impl ServiceLedger {
             || match entry.status.guest {
                 Some(bound) => bound != guest,
                 None => {
-                    self.rule(entry.status.provider, entry.status.service).rule.denied.contains(&guest)
+                    self.rule(entry.status.provider, entry.status.service)
+                        .rule
+                        .denied
+                        .contains(&guest)
                         || auth.nodes().iter().any(|(id, _)| *id == guest)
                         || auth.known_removed(guest)
                 }
@@ -1044,9 +3756,13 @@ impl ServiceLedger {
         Ok(entry.status.guest.is_none())
     }
     fn invitation_live(&self, entry: &Guest, auth: &ManagementAuth, now: u64) -> bool {
+        let rule = self.rule(entry.status.provider, entry.status.service).rule;
+        Self::live_under_rule(entry, auth, now, &rule)
+    }
+
+    fn live_under_rule(entry: &Guest, auth: &ManagementAuth, now: u64, rule: &ServiceRule) -> bool {
         let s = &entry.status;
         let nodes = auth.nodes();
-        let rule = self.rule(s.provider, s.service).rule;
         // Losing the issuing role or membership invalidates its old invitations.
         let issuer_live = if s.issuer == s.provider {
             auth.membership_authorization_valid(entry.authority, s.issuer)
@@ -1122,7 +3838,6 @@ mod tests {
         GroupsExtensionArgs,
         group::{GroupAction, GroupMember},
     };
-    use sha2::{Digest, Sha256};
 
     fn test_auth(root: &SigningKey, provider: &SigningKey) -> (NetworkAnchor, ManagementAuth) {
         let header = Header::<ManagementExtension>::builder()
@@ -1197,13 +3912,15 @@ mod tests {
                 ServiceAction::InviteGuest {
                     provider: provider.verifying_key(),
                     service: Service::Files,
-                    token_hash: Hash::from(<[u8; 32]>::from(Sha256::digest(token_a))),
+                    token_hash: Hash::digest(token_a),
                     created,
                     expires,
                 },
             )
             .unwrap();
-        ledger = ledger.merge(anchor, &auth, &[inv_a_record.clone()]).unwrap();
+        ledger = ledger
+            .merge(anchor, &auth, &[inv_a_record.clone()])
+            .unwrap();
         let inv_a_id = Hash::digest(&inv_a_record);
 
         let inv_b_record = ledger
@@ -1214,52 +3931,20 @@ mod tests {
                 ServiceAction::InviteGuest {
                     provider: provider.verifying_key(),
                     service: Service::Files,
-                    token_hash: Hash::from(<[u8; 32]>::from(Sha256::digest(token_b))),
+                    token_hash: Hash::digest(token_b),
                     created,
                     expires,
                 },
             )
             .unwrap();
-        ledger = ledger.merge(anchor, &auth, &[inv_b_record.clone()]).unwrap();
+        ledger = ledger
+            .merge(anchor, &auth, &[inv_b_record.clone()])
+            .unwrap();
         let inv_b_id = Hash::digest(&inv_b_record);
 
-        let bind_a = ledger
-            .author(
-                anchor,
-                &auth,
-                &provider,
-                ServiceAction::BindGuest {
-                    invitation: inv_a_id,
-                    guest: guest.verifying_key(),
-                },
-            )
-            .unwrap();
-        let bind_b = ledger
-            .author(
-                anchor,
-                &auth,
-                &provider,
-                ServiceAction::BindGuest {
-                    invitation: inv_b_id,
-                    guest: guest.verifying_key(),
-                },
-            )
-            .unwrap();
-        ledger = ledger.merge(anchor, &auth, &[bind_a, bind_b]).unwrap();
-
-        let end_a = ledger
-            .author(
-                anchor,
-                &auth,
-                &provider,
-                ServiceAction::EndGuest {
-                    invitation: inv_a_id,
-                },
-            )
-            .unwrap();
-        ledger = ledger.merge(anchor, &auth, &[end_a]).unwrap();
-
-        let provider_addr = iroh::EndpointAddr::new(iroh_base::EndpointId::from_bytes(&provider.verifying_key().as_bytes()).unwrap());
+        let provider_addr = iroh::EndpointAddr::new(
+            iroh_base::EndpointId::from_bytes(&provider.verifying_key().as_bytes()).unwrap(),
+        );
         let inv_a = GuestInvitation {
             anchor,
             issuer: provider_addr.clone(),
@@ -1277,15 +3962,1977 @@ mod tests {
             token: token_b,
         };
 
-        let access = ServiceAccess {
+        let mut access = ServiceAccess {
             local: guest.verifying_key(),
             auth,
             ledger,
         };
-        let status_a = access.guest_status(&inv_a).unwrap();
-        let status_b = access.guest_status(&inv_b).unwrap();
-        assert_eq!(status_a["stage"], "GuestEnded");
-        assert_eq!(status_b["stage"], "GuestActive");
+        let assert_phase = |access: &ServiceAccess,
+                            invitation: &GuestInvitation,
+                            phase,
+                            stage,
+                            bound: bool,
+                            ended| {
+            let fact = access.local_guest_status(invitation).unwrap();
+            assert_eq!(fact.phase, phase);
+            let mut scope = invitation.details().unwrap();
+            scope.guest = bound.then(|| guest.verifying_key());
+            scope.ended = ended;
+            assert_eq!(
+                access.guest_status(invitation).unwrap(),
+                serde_json::json!({"stage": stage, "role": "guest", "scope": scope})
+            );
+        };
+        for invitation in [&inv_a, &inv_b] {
+            assert_phase(
+                &access,
+                invitation,
+                GuestPhase::Pending,
+                "GuestPending",
+                false,
+                false,
+            );
+        }
+
+        let bind_a = access
+            .ledger
+            .author(
+                anchor,
+                &access.auth,
+                &provider,
+                ServiceAction::BindGuest {
+                    invitation: inv_a_id,
+                    guest: guest.verifying_key(),
+                },
+            )
+            .unwrap();
+        let bind_b = access
+            .ledger
+            .author(
+                anchor,
+                &access.auth,
+                &provider,
+                ServiceAction::BindGuest {
+                    invitation: inv_b_id,
+                    guest: guest.verifying_key(),
+                },
+            )
+            .unwrap();
+        access.ledger = access
+            .ledger
+            .merge(anchor, &access.auth, &[bind_a, bind_b])
+            .unwrap();
+        for invitation in [&inv_a, &inv_b] {
+            assert_phase(
+                &access,
+                invitation,
+                GuestPhase::Active,
+                "GuestActive",
+                true,
+                false,
+            );
+        }
+
+        let end_a = access
+            .ledger
+            .author(
+                anchor,
+                &access.auth,
+                &provider,
+                ServiceAction::EndGuest {
+                    invitation: inv_a_id,
+                },
+            )
+            .unwrap();
+        access.ledger = access.ledger.merge(anchor, &access.auth, &[end_a]).unwrap();
+
+        assert_phase(&access, &inv_a, GuestPhase::Ended, "GuestEnded", true, true);
+        assert_phase(
+            &access,
+            &inv_b,
+            GuestPhase::Active,
+            "GuestActive",
+            true,
+            false,
+        );
+        let expired = access.local_guest_status_at(&inv_b, expires).unwrap();
+        assert_eq!(expired.phase, GuestPhase::Expired);
+        assert_eq!(expired.to_json()["stage"], "GuestExpired");
+        assert_eq!(
+            access.local_guest_status_at(&inv_a, expires).unwrap().phase,
+            GuestPhase::Ended
+        );
+    }
+}
+
+#[cfg(test)]
+mod virtual_network_tests {
+    use super::*;
+    use crate::virtual_network::{
+        ip_pool::encode_via6,
+        route_table::{LocalRouteAcceptance, SubnetRoutingTable},
+    };
+    use p2panda_auth::{
+        GroupsExtensionArgs,
+        group::{GroupAction, GroupMember},
+    };
+
+    struct Network {
+        anchor: NetworkAnchor,
+        auth: ManagementAuth,
+        ledger: ServiceLedger,
+        root: SigningKey,
+        admin: SigningKey,
+        provider: SigningKey,
+        peer: SigningKey,
+        guest: SigningKey,
+    }
+
+    impl Network {
+        fn new() -> Self {
+            // Stable genesis makes the derived site IDs reproducible.
+            let root = SigningKey::from_bytes(&[1; 32]);
+            let admin = SigningKey::from_bytes(&[2; 32]);
+            let provider = SigningKey::generate();
+            let peer = SigningKey::generate();
+            let genesis = Header::builder().build(
+                &root,
+                ManagementExtension {
+                    version: 1,
+                    log_id: [0; 16],
+                    group: GroupsExtensionArgs {
+                        group_id: root.verifying_key(),
+                        dependencies: Vec::new(),
+                        action: GroupAction::Create {
+                            initial_members: vec![
+                                (
+                                    GroupMember::Individual(root.verifying_key()),
+                                    Access::manage(),
+                                ),
+                                (
+                                    GroupMember::Individual(admin.verifying_key()),
+                                    Access::manage(),
+                                ),
+                            ],
+                        },
+                    },
+                },
+            );
+            let anchor = NetworkAnchor {
+                root: root.verifying_key(),
+                genesis: genesis.hash(),
+            };
+            let mut auth = ManagementAuth::new(anchor);
+            auth.accept(&genesis.encode()).unwrap();
+            for (index, key) in [&provider, &peer].into_iter().enumerate() {
+                let add = Header::builder().build(
+                    &admin,
+                    ManagementExtension {
+                        version: 1,
+                        log_id: [index as u8; 16],
+                        group: GroupsExtensionArgs {
+                            group_id: anchor.root,
+                            dependencies: auth.tips(),
+                            action: GroupAction::Add {
+                                member: GroupMember::Individual(key.verifying_key()),
+                                access: Access::read(),
+                            },
+                        },
+                    },
+                );
+                auth.accept(&add.encode()).unwrap();
+            }
+            let ledger = ServiceLedger::replay(anchor, &auth, &[]).unwrap();
+            Self {
+                anchor,
+                auth,
+                ledger,
+                root,
+                admin,
+                provider,
+                peer,
+                guest: SigningKey::generate(),
+            }
+        }
+
+        fn access(&self, key: &SigningKey) -> ServiceAccess {
+            ServiceAccess {
+                local: key.verifying_key(),
+                auth: self.auth.clone(),
+                ledger: self.ledger.clone(),
+            }
+        }
+
+        fn raw(&self, actor: &SigningKey, command: ServiceAction) -> Vec<u8> {
+            self.raw_with_parents(actor, command, Vec::new())
+        }
+
+        fn raw_with_parents(
+            &self,
+            actor: &SigningKey,
+            command: ServiceAction,
+            vn_dependencies: Vec<Hash>,
+        ) -> Vec<u8> {
+            Header::builder()
+                .build(
+                    actor,
+                    Extension {
+                        version: 1,
+                        anchor: self.anchor,
+                        nonce: rand::random(),
+                        management: self.auth.tips(),
+                        command,
+                        vn_dependencies,
+                        vn_dependency_chunks: None,
+                    },
+                )
+                .encode()
+        }
+
+        fn append(&mut self, bytes: Vec<u8>) -> Hash {
+            let id = Header::<Extension>::decode(&bytes).unwrap().hash();
+            self.ledger = self
+                .ledger
+                .merge(self.anchor, &self.auth, &[bytes])
+                .unwrap();
+            id
+        }
+
+        fn office_offer(&self, owner: &SigningKey) -> Vec<u8> {
+            self.raw(
+                owner,
+                ServiceAction::AdvertiseSubnetOffer {
+                    provider: owner.verifying_key(),
+                    prefix: "192.168.10.0/24".parse().unwrap(),
+                    site_label: None,
+                    backup_for_route_id: None,
+                    priority: 1,
+                    label: None,
+                },
+            )
+        }
+
+        fn l1(&self, effect: Option<VnRuleEffect>) -> ServiceAction {
+            ServiceAction::SetVirtualIpRule {
+                provider: self.provider.verifying_key(),
+                peer: self.peer.verifying_key(),
+                selector: VirtualIpSelector::default(),
+                effect,
+            }
+        }
+
+        fn l3(&self, effect: Option<VnRuleEffect>) -> ServiceAction {
+            ServiceAction::SetSubnetRule {
+                provider: self.provider.verifying_key(),
+                peer: self.peer.verifying_key(),
+                route_id: "office".into(),
+                site_id: Some(derive_site_id(&self.anchor, "office")),
+                approved_prefix: Some("192.168.10.0/24".parse().unwrap()),
+                sub_prefix: None,
+                selector: VirtualIpSelector::default(),
+                effect,
+            }
+        }
+
+        fn l1_allowed(&self, ledger: &ServiceLedger) -> bool {
+            ledger
+                .effective_virtual_ip_acl(self.provider.verifying_key(), self.peer.verifying_key())
+                .is_allowed(VnProto::Tcp, Some(443))
+        }
+
+        fn l3_allowed(&self, ledger: &ServiceLedger) -> bool {
+            ledger
+                .effective_subnet_acl(
+                    self.provider.verifying_key(),
+                    "office",
+                    self.peer.verifying_key(),
+                )
+                .is_allowed("192.168.10.11".parse().unwrap(), VnProto::Tcp, Some(443))
+        }
+    }
+
+    #[test]
+    fn only_a_valid_root_signature_can_replace_the_default_pool() {
+        let mut network = Network::new();
+        assert!(!network.access(&network.admin).member(network.anchor.root));
+        assert_eq!(
+            network.ledger.virtual_network_pool(),
+            VirtualNetworkPool::for_anchor(&network.anchor)
+        );
+        let provider = network.provider.verifying_key();
+        let before = network.ledger.virtual_ip_assignments(&[provider])[&provider];
+        let ipv4 = "10.0.5.0/24".parse().unwrap();
+        let ipv6_ula = "fd23:45::/48".parse().unwrap();
+        let access = network.access(&network.admin);
+        assert!(
+            access
+                .sign_virtual_network_pool(&network.admin, ipv4, ipv6_ula)
+                .is_err()
+        );
+        let signed_by_admin = network.raw(
+            &network.admin,
+            ServiceAction::SetVirtualNetworkPool { ipv4, ipv6_ula },
+        );
+        assert!(matches!(
+            ServiceLedger::replay(network.anchor, &network.auth, &[signed_by_admin]),
+            Err(PolicyError::Rejected)
+        ));
+        let record = access
+            .sign_virtual_network_pool(&network.root, ipv4, ipv6_ula)
+            .unwrap();
+        let mut wrong_signature = record.clone();
+        let last = wrong_signature.last_mut().unwrap();
+        *last ^= 1;
+        assert!(ServiceLedger::replay(network.anchor, &network.auth, &[wrong_signature]).is_err());
+        network.append(record);
+        assert_eq!(
+            network.ledger.virtual_network_pool(),
+            VirtualNetworkPool { ipv4, ipv6_ula }
+        );
+        assert_ne!(
+            before,
+            network.ledger.virtual_ip_assignments(&[provider])[&provider]
+        );
+        let access = network.access(&network.admin);
+        assert!(
+            access
+                .sign_virtual_network_pool(
+                    &network.root,
+                    "192.168.0.0/25".parse().unwrap(),
+                    ipv6_ula
+                )
+                .is_err()
+        );
+        let next = access
+            .sign_virtual_network_pool(&network.root, "172.16.0.0/12".parse().unwrap(), ipv6_ula)
+            .unwrap();
+        network.append(next);
+        assert_eq!(
+            network.ledger.virtual_network_pool().ipv4.to_string(),
+            "172.16.0.0/12"
+        );
+    }
+
+    #[test]
+    fn guest_service_invitation_never_grants_a_virtual_session_policy_or_ingress() {
+        let mut network = Network::new();
+        let provider = network.provider.verifying_key();
+        let guest = network.guest.verifying_key();
+        let current = now();
+        let rule = network
+            .ledger
+            .author(
+                network.anchor,
+                &network.auth,
+                &network.provider,
+                ServiceAction::SetRule {
+                    provider,
+                    service: Service::Files,
+                    previous: None,
+                    rule: ServiceRule {
+                        guests: true,
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        network.append(rule);
+        let invite = network
+            .ledger
+            .author(
+                network.anchor,
+                &network.auth,
+                &network.provider,
+                ServiceAction::InviteGuest {
+                    provider,
+                    service: Service::Files,
+                    token_hash: Hash::digest([7; 32]),
+                    created: current,
+                    expires: current + 300,
+                },
+            )
+            .unwrap();
+        let invitation = network.append(invite);
+        let bind = network
+            .ledger
+            .author(
+                network.anchor,
+                &network.auth,
+                &network.provider,
+                ServiceAction::BindGuest { invitation, guest },
+            )
+            .unwrap();
+        network.append(bind);
+        let access = network.access(&network.provider);
+        let guest_access = network.access(&network.guest);
+        let peer = network.peer.verifying_key();
+        assert!(access.permits_service(Service::Files, guest));
+        assert!(access.can_negotiate_virtual_network(peer));
+        assert!(access.can_receive_virtual_network_from(peer));
+        assert!(!access.can_negotiate_virtual_network(guest));
+        assert!(!guest_access.can_negotiate_virtual_network(provider));
+        assert!(!access.can_receive_virtual_network_from(guest));
+        assert!(!guest_access.can_receive_virtual_network_from(provider));
+        assert!(!access.permits_virtual_ip(guest, VnProto::Tcp, Some(443)));
+        assert!(!access.permits_subnet(
+            guest,
+            "office",
+            "192.168.10.11".parse().unwrap(),
+            VnProto::Tcp,
+            Some(443)
+        ));
+        assert!(
+            !network
+                .ledger
+                .virtual_ip_assignments(&[guest, provider])
+                .contains_key(&guest)
+        );
+
+        let selector = VirtualIpSelector::default();
+        for (actor, action) in [
+            (&network.guest, network.l1(Some(VnRuleEffect::Allow))),
+            (
+                &network.provider,
+                ServiceAction::SetVirtualIpRule {
+                    provider,
+                    peer: guest,
+                    selector,
+                    effect: Some(VnRuleEffect::Allow),
+                },
+            ),
+            (
+                &network.admin,
+                ServiceAction::SetVirtualIpRule {
+                    provider: guest,
+                    peer,
+                    selector,
+                    effect: Some(VnRuleEffect::Allow),
+                },
+            ),
+            (
+                &network.admin,
+                ServiceAction::ClaimVirtualIpConflict {
+                    peer: guest,
+                    salt: 3,
+                },
+            ),
+            (
+                &network.admin,
+                ServiceAction::AdvertiseSubnetOffer {
+                    provider: guest,
+                    prefix: "10.0.0.0/24".parse().unwrap(),
+                    site_label: None,
+                    backup_for_route_id: None,
+                    priority: 1,
+                    label: None,
+                },
+            ),
+            (
+                &network.provider,
+                ServiceAction::SetSubnetRule {
+                    provider,
+                    route_id: "office".into(),
+                    peer: guest,
+                    site_id: None,
+                    approved_prefix: None,
+                    sub_prefix: None,
+                    selector,
+                    effect: Some(VnRuleEffect::Allow),
+                },
+            ),
+        ] {
+            let record = network.raw(actor, action);
+            assert!(matches!(
+                ServiceLedger::replay(network.anchor, &network.auth, &[record]),
+                Err(PolicyError::Rejected)
+            ));
+        }
+        assert!(serde_json::from_str::<Service>(r#""virtual_network""#).is_err());
+    }
+
+    #[test]
+    fn concurrent_l1_and_l3_writes_merge_deny_first_until_causally_superseded() {
+        let mut network = Network::new();
+        let ad = network
+            .access(&network.provider)
+            .sign_advertise_subnet_offer(
+                &network.provider,
+                network.provider.verifying_key(),
+                "192.168.10.0/24".parse().unwrap(),
+                None,
+                1,
+                None,
+            )
+            .unwrap();
+        let offer_id = network.append(ad);
+        let approval = network
+            .access(&network.admin)
+            .sign_approve_subnet_offer(
+                &network.admin,
+                offer_id,
+                "office".into(),
+                derive_site_id(&network.anchor, "office"),
+                1,
+            )
+            .unwrap();
+        network.append(approval);
+        let write = |ledger: &ServiceLedger, key, action| {
+            ledger
+                .author(network.anchor, &network.auth, key, action)
+                .unwrap()
+        };
+        let l1_allow = write(
+            &network.ledger,
+            &network.provider,
+            network.l1(Some(VnRuleEffect::Allow)),
+        );
+        let l1_deny = write(
+            &network.ledger,
+            &network.admin,
+            network.l1(Some(VnRuleEffect::Deny)),
+        );
+        let l3_allow = write(
+            &network.ledger,
+            &network.provider,
+            network.l3(Some(VnRuleEffect::Allow)),
+        );
+        let l3_deny = write(
+            &network.ledger,
+            &network.admin,
+            network.l3(Some(VnRuleEffect::Deny)),
+        );
+        let l1_clear_concurrent = write(&network.ledger, &network.admin, network.l1(None));
+        let concurrent_allow_and_clear = ServiceLedger::replay(
+            network.anchor,
+            &network.auth,
+            &[l1_allow.clone(), l1_clear_concurrent],
+        )
+        .unwrap();
+        assert!(network.l1_allowed(&concurrent_allow_and_clear));
+        let left = ServiceLedger::replay(
+            network.anchor,
+            &network.auth,
+            std::slice::from_ref(&l1_allow),
+        )
+        .unwrap();
+        let supersede_only_left = write(
+            &left,
+            &network.provider,
+            network.l1(Some(VnRuleEffect::Allow)),
+        );
+        for order in [
+            vec![
+                l1_allow.clone(),
+                l1_deny.clone(),
+                l3_allow.clone(),
+                l3_deny.clone(),
+                supersede_only_left.clone(),
+            ],
+            vec![l3_deny, l3_allow, l1_allow, supersede_only_left, l1_deny],
+        ] {
+            let denied = network
+                .ledger
+                .merge(network.anchor, &network.auth, &order)
+                .unwrap();
+            assert!(!network.l1_allowed(&denied));
+            assert!(!network.l3_allowed(&denied));
+            let allow_now = [
+                write(
+                    &denied,
+                    &network.provider,
+                    network.l1(Some(VnRuleEffect::Allow)),
+                ),
+                write(
+                    &denied,
+                    &network.admin,
+                    network.l3(Some(VnRuleEffect::Allow)),
+                ),
+            ];
+            let allowed = denied
+                .merge(network.anchor, &network.auth, &allow_now)
+                .unwrap();
+            assert!(network.l1_allowed(&allowed));
+            assert!(network.l3_allowed(&allowed));
+            let clear_now = write(&allowed, &network.provider, network.l1(None));
+            let cleared = allowed
+                .merge(network.anchor, &network.auth, &[clear_now])
+                .unwrap();
+            assert!(
+                cleared
+                    .virtual_ip_rules_for_provider(network.provider.verifying_key())
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn signed_route_lifecycle_and_acl_are_independent_and_round_trip() {
+        let mut network = Network::new();
+        let provider = network.provider.verifying_key();
+        let peer = network.peer.verifying_key();
+        let selector = VirtualIpSelector::default();
+        let prefix: Ipv4Cidr = "192.168.10.0/24".parse().unwrap();
+        let site = derive_site_id(&network.anchor, "office");
+        let initial_pool = network.ledger.virtual_network_pool();
+        let change_pool = network
+            .access(&network.admin)
+            .sign_virtual_network_pool(
+                &network.root,
+                "10.0.5.0/24".parse().unwrap(),
+                initial_pool.ipv6_ula,
+            )
+            .unwrap();
+        network.append(change_pool);
+        let pool = network.ledger.virtual_network_pool();
+
+        let claim = network
+            .access(&network.peer)
+            .sign_claim_virtual_ip_conflict(&network.peer, peer, 42)
+            .unwrap();
+        network.append(claim);
+        assert_eq!(network.ledger.virtual_ip_conflict_claims()[&peer].salt, 42);
+        assert_eq!(
+            network.ledger.virtual_ip_assignments(&[peer])[&peer].ipv4,
+            Some(
+                crate::virtual_network::ip_pool::derive_raw_vips(&network.anchor, &pool, peer, 42)
+                    .0
+            )
+        );
+        assert!(
+            network
+                .access(&network.peer)
+                .sign_claim_virtual_ip_conflict(&network.peer, provider, 42)
+                .is_err()
+        );
+        assert!(
+            network
+                .access(&network.peer)
+                .sign_set_virtual_ip_rule(
+                    &network.peer,
+                    provider,
+                    peer,
+                    selector,
+                    Some(VnRuleEffect::Allow)
+                )
+                .is_err()
+        );
+
+        let impersonated = ServiceAction::AdvertiseSubnetOffer {
+            provider,
+            prefix,
+            site_label: None,
+            backup_for_route_id: None,
+            priority: 1,
+            label: None,
+        };
+        assert!(
+            network
+                .ledger
+                .author(
+                    network.anchor,
+                    &network.auth,
+                    &network.admin,
+                    impersonated.clone()
+                )
+                .is_err()
+        );
+        let signed = network.raw(&network.admin, impersonated);
+        assert!(
+            network
+                .ledger
+                .merge(network.anchor, &network.auth, std::slice::from_ref(&signed))
+                .is_err()
+        );
+        assert!(ServiceLedger::replay(network.anchor, &network.auth, &[signed]).is_err());
+
+        let advertised = network
+            .access(&network.provider)
+            .sign_advertise_subnet_offer(
+                &network.provider,
+                provider,
+                prefix,
+                Some("office".into()),
+                10,
+                Some("Office LAN".into()),
+            )
+            .unwrap();
+        let offer = network.append(advertised);
+        assert!(network.ledger.subnet_offers()[0].approval.is_none());
+        assert!(
+            network
+                .access(&network.provider)
+                .sign_approve_subnet_offer(&network.provider, offer, "office".into(), site, 10)
+                .is_err()
+        );
+        assert!(
+            network
+                .access(&network.admin)
+                .sign_approve_subnet_offer(&network.admin, offer, "INVALID".into(), site, 10)
+                .is_err()
+        );
+        let approved = network
+            .access(&network.admin)
+            .sign_approve_subnet_offer(&network.admin, offer, "office".into(), site, 10)
+            .unwrap();
+        network.append(approved);
+
+        let prefs = BTreeMap::from([(
+            "office".into(),
+            LocalRouteAcceptance {
+                enabled: true,
+                via6: true,
+                accepted_prefix: Some(prefix),
+                accepted_site_id: Some(site),
+            },
+        )]);
+        let online = BTreeSet::from([offer]);
+        let make_table = |ledger: &ServiceLedger| {
+            SubnetRoutingTable::from_ledger(
+                ledger,
+                &prefs,
+                &crate::virtual_network::route_table::PhysicalPrefixes {
+                    ipv4: vec![prefix],
+                    ..Default::default()
+                },
+                &online,
+                &pool,
+                true,
+            )
+        };
+        let table = make_table(&network.ledger);
+        let dest = "192.168.10.11".parse().unwrap();
+        let alias = encode_via6(&pool, site, dest);
+        let (route, original) = table.lookup_via6_destination(alias).unwrap();
+        assert_eq!(original, dest);
+        assert!(!network.access(&network.provider).permits_subnet(
+            peer,
+            &route.route_id,
+            original,
+            VnProto::Tcp,
+            Some(443)
+        ));
+
+        let acl = network
+            .access(&network.admin)
+            .sign_set_subnet_rule(
+                &network.admin,
+                provider,
+                "office".into(),
+                peer,
+                Some(prefix),
+                selector,
+                Some(VnRuleEffect::Allow),
+            )
+            .unwrap();
+        network.append(acl);
+        let virtual_rule = network
+            .access(&network.provider)
+            .sign_set_virtual_ip_rule(
+                &network.provider,
+                provider,
+                peer,
+                selector,
+                Some(VnRuleEffect::Allow),
+            )
+            .unwrap();
+        network.append(virtual_rule);
+        assert!(network.access(&network.provider).permits_subnet(
+            peer,
+            "office",
+            dest,
+            VnProto::Tcp,
+            Some(443)
+        ));
+        assert!(
+            network
+                .access(&network.provider)
+                .permits_virtual_ip(peer, VnProto::Icmp, None)
+        );
+
+        let another = network
+            .access(&network.provider)
+            .sign_advertise_subnet_offer(
+                &network.provider,
+                provider,
+                "192.168.11.0/24".parse().unwrap(),
+                None,
+                100,
+                None,
+            )
+            .unwrap();
+        let inconsistent_offer = network.append(another);
+        assert!(
+            network
+                .access(&network.admin)
+                .sign_approve_subnet_offer(
+                    &network.admin,
+                    inconsistent_offer,
+                    "office".into(),
+                    site,
+                    100
+                )
+                .is_err()
+        );
+
+        let revoked = network
+            .access(&network.admin)
+            .sign_revoke_subnet_offer(&network.admin, offer)
+            .unwrap();
+        network.append(revoked);
+        assert!(
+            make_table(&network.ledger)
+                .lookup_via6_destination(alias)
+                .is_none()
+        );
+        assert!(!network.l3_allowed(&network.ledger)); // no approved identity
+        assert!(!network.access(&network.provider).permits_subnet(
+            peer,
+            "office",
+            dest,
+            VnProto::Tcp,
+            Some(443)
+        ));
+        let withdrawn = network
+            .access(&network.provider)
+            .sign_withdraw_subnet_offer(&network.provider, provider, offer)
+            .unwrap();
+        network.append(withdrawn);
+        assert!(
+            network
+                .ledger
+                .subnet_offers()
+                .iter()
+                .find(|r| r.offer_id == offer)
+                .unwrap()
+                .withdrawn
+        );
+        assert!(
+            network
+                .access(&network.admin)
+                .sign_approve_subnet_offer(&network.admin, offer, "office".into(), site, 10)
+                .is_err()
+        );
+        let replacement = network
+            .access(&network.admin)
+            .sign_approve_subnet_offer(
+                &network.admin,
+                inconsistent_offer,
+                "office".into(),
+                site,
+                100,
+            )
+            .unwrap();
+        network.append(replacement);
+        let new_dest = "192.168.11.11".parse().unwrap();
+        assert!(
+            network
+                .ledger
+                .effective_subnet_acl(provider, "office", peer)
+                .rules()
+                .is_empty()
+        );
+        let fresh = network
+            .access(&network.provider)
+            .sign_set_subnet_rule(
+                &network.provider,
+                provider,
+                "office".into(),
+                peer,
+                None,
+                selector,
+                Some(VnRuleEffect::Allow),
+            )
+            .unwrap();
+        network.append(fresh);
+        assert!(network.access(&network.provider).permits_subnet(
+            peer,
+            "office",
+            new_dest,
+            VnProto::Tcp,
+            Some(443)
+        ));
+        let json = serde_json::to_vec(network.ledger.records()).unwrap();
+        let history: Vec<Vec<u8>> = serde_json::from_slice(&json).unwrap();
+        let replayed = ServiceLedger::replay(network.anchor, &network.auth, &history).unwrap();
+        assert_eq!(replayed.records(), network.ledger.records());
+        assert_eq!(replayed.virtual_network_pool(), pool);
+        assert_eq!(replayed.subnet_offers(), network.ledger.subnet_offers());
+        assert!(network.l1_allowed(&replayed));
+        assert!(!network.l3_allowed(&replayed));
+    }
+
+    #[test]
+    fn replay_uses_signed_management_heads_and_effective_projection_excludes_removed_members() {
+        let mut network = Network::new();
+        let allow = network
+            .ledger
+            .author(
+                network.anchor,
+                &network.auth,
+                &network.provider,
+                network.l1(Some(VnRuleEffect::Allow)),
+            )
+            .unwrap();
+        let wrong_head = Header::builder()
+            .build(
+                &network.provider,
+                Extension {
+                    version: 1,
+                    anchor: network.anchor,
+                    nonce: [0; 16],
+                    management: vec![network.anchor.genesis],
+                    command: network.l1(Some(VnRuleEffect::Allow)),
+                    vn_dependencies: Vec::new(),
+                    vn_dependency_chunks: None,
+                },
+            )
+            .encode();
+        assert!(matches!(
+            ServiceLedger::replay(network.anchor, &network.auth, &[wrong_head]),
+            Err(PolicyError::Rejected)
+        ));
+        network.append(allow.clone());
+        let remove = Header::builder().build(
+            &network.admin,
+            ManagementExtension {
+                version: 1,
+                log_id: [8; 16],
+                group: GroupsExtensionArgs {
+                    group_id: network.anchor.root,
+                    dependencies: network.auth.tips(),
+                    action: GroupAction::Remove {
+                        member: GroupMember::Individual(network.peer.verifying_key()),
+                    },
+                },
+            },
+        );
+        network.auth.accept(&remove.encode()).unwrap();
+        let replayed =
+            ServiceLedger::replay(network.anchor, &network.auth, &[allow.clone()]).unwrap();
+        assert!(!network.l1_allowed(&replayed));
+        assert!(
+            !network
+                .access(&network.provider)
+                .can_receive_virtual_network_from(network.peer.verifying_key())
+        );
+        assert!(
+            ServiceLedger::for_network(network.anchor)
+                .merge(network.anchor, &network.auth, &[allow])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn unrelated_current_policy_cannot_activate_a_stale_administrator_write() {
+        let mut network = Network::new();
+        let old = network
+            .ledger
+            .author(
+                network.anchor,
+                &network.auth,
+                &network.admin,
+                network.l1(Some(VnRuleEffect::Allow)),
+            )
+            .unwrap();
+        let old_id = network.append(old.clone());
+        assert!(network.l1_allowed(&network.ledger));
+        let demote = Header::builder().build(
+            &network.root,
+            ManagementExtension {
+                version: 1,
+                log_id: [8; 16],
+                group: GroupsExtensionArgs {
+                    group_id: network.anchor.root,
+                    dependencies: network.auth.tips(),
+                    action: GroupAction::Demote {
+                        member: GroupMember::Individual(network.admin.verifying_key()),
+                        access: Access::read(),
+                    },
+                },
+            },
+        );
+        network.auth.accept(&demote.encode()).unwrap();
+        let early = network
+            .ledger
+            .merge(network.anchor, &network.auth, &[])
+            .unwrap();
+        let (late, error) = ServiceLedger::for_network(network.anchor).reconcile(
+            network.anchor,
+            &network.auth,
+            std::slice::from_ref(&old),
+        );
+        assert!(matches!(error, Some(PolicyError::Rejected)));
+        assert_eq!(early.records(), late.records());
+        assert!(!network.l1_allowed(&early));
+        assert!(!network.l1_allowed(&late));
+        let attempted_carry = Header::builder()
+            .build(
+                &network.peer,
+                Extension {
+                    version: 1,
+                    anchor: network.anchor,
+                    nonce: [8; 16],
+                    management: network.auth.tips(),
+                    command: ServiceAction::SetVirtualIpRule {
+                        provider: network.peer.verifying_key(),
+                        peer: network.provider.verifying_key(),
+                        selector: VirtualIpSelector::default(),
+                        effect: Some(VnRuleEffect::Allow),
+                    },
+                    vn_dependencies: vec![old_id],
+                    vn_dependency_chunks: None,
+                },
+            )
+            .encode();
+        let empty = ServiceLedger::for_network(network.anchor);
+        let (unchanged, error) = empty.reconcile(
+            network.anchor,
+            &network.auth,
+            &[old.clone(), attempted_carry],
+        );
+        assert!(matches!(error, Some(PolicyError::Rejected)));
+        assert!(!network.l1_allowed(&unchanged));
+        assert!(
+            unchanged
+                .virtual_ip_rules_for_provider(network.peer.verifying_key())
+                .is_empty()
+        );
+
+        let replacement = network
+            .ledger
+            .author(
+                network.anchor,
+                &network.auth,
+                &network.provider,
+                network.l1(None),
+            )
+            .unwrap();
+        let merged = empty
+            .merge(network.anchor, &network.auth, &[replacement, old])
+            .unwrap();
+        assert_eq!(merged.records().len(), 2);
+        assert!(
+            merged
+                .virtual_ip_rules_for_provider(network.provider.verifying_key())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn signed_children_can_arrive_before_their_parents_in_one_or_two_batches() {
+        let network = Network::new();
+        let parent = network.raw(&network.provider, network.l1(Some(VnRuleEffect::Deny)));
+        let child = network.raw_with_parents(
+            &network.provider,
+            network.l1(Some(VnRuleEffect::Allow)),
+            vec![Hash::digest(&parent)],
+        );
+        let grandchild = network.raw_with_parents(
+            &network.provider,
+            network.l1(None),
+            vec![Hash::digest(&child)],
+        );
+        let ordered = [parent.clone(), child.clone(), grandchild.clone()];
+        let shuffled = [grandchild.clone(), child.clone(), parent.clone()];
+        let a = ServiceLedger::replay(network.anchor, &network.auth, &ordered).unwrap();
+        let b = network
+            .ledger
+            .merge(network.anchor, &network.auth, &shuffled)
+            .unwrap();
+        let pending = network
+            .ledger
+            .merge(network.anchor, &network.auth, &[grandchild, child])
+            .unwrap();
+        assert!(pending.records().is_empty());
+        let c = pending
+            .merge(network.anchor, &network.auth, &[parent])
+            .unwrap();
+        assert_eq!(a.records(), b.records());
+        assert_eq!(a.records(), c.records());
+        assert!(
+            c.virtual_ip_rules_for_provider(network.provider.verifying_key())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn unverified_members_forged_site_ids_and_control_character_labels_fail_closed() {
+        let mut network = Network::new();
+        let provider = network.provider.verifying_key();
+        assert!(
+            ServiceLedger::for_network(network.anchor)
+                .virtual_ip_assignments(&[provider, network.guest.verifying_key()])
+                .is_empty()
+        );
+        assert_eq!(
+            network
+                .ledger
+                .virtual_ip_assignments(&[provider, network.guest.verifying_key()])
+                .len(),
+            1
+        );
+        let advertise = |label| ServiceAction::AdvertiseSubnetOffer {
+            provider,
+            prefix: "192.168.10.0/24".parse().unwrap(),
+            site_label: None,
+            backup_for_route_id: None,
+            priority: 1,
+            label,
+        };
+        for label in ["office\n", "off\x7fice", "off\u{85}ice"] {
+            let record = network.raw(&network.provider, advertise(Some(label.into())));
+            assert!(matches!(
+                ServiceLedger::replay(network.anchor, &network.auth, &[record]),
+                Err(PolicyError::Rejected)
+            ));
+        }
+        let ad = network.raw(&network.provider, advertise(None));
+        let offer_id = network.append(ad);
+        let fake_site = if derive_site_id(&network.anchor, "office") == 1 {
+            2
+        } else {
+            1
+        };
+        let record = network.raw(
+            &network.admin,
+            ServiceAction::ApproveSubnetOffer {
+                backup_for_route_id: None,
+                offer_id,
+                route_id: "office".into(),
+                site_id: fake_site,
+                priority: 1,
+            },
+        );
+        assert!(matches!(
+            network
+                .ledger
+                .merge(network.anchor, &network.auth, &[record]),
+            Err(PolicyError::Rejected)
+        ));
+    }
+
+    #[test]
+    fn provider_receipts_target_the_same_originals_received_singly_or_packed() {
+        use ServiceAction::*;
+        let n = Network::new();
+        let offer = n.office_offer(&n.provider);
+        let offer_id = Hash::digest(&offer);
+        let other_offer = n.office_offer(&n.peer);
+        let other_id = Hash::digest(&other_offer);
+        let approval = n.raw(
+            &n.admin,
+            ApproveSubnetOffer {
+                offer_id,
+                route_id: "office".into(),
+                site_id: derive_site_id(&n.anchor, "office"),
+                priority: 1,
+                backup_for_route_id: None,
+            },
+        );
+        let l1 = n.raw(&n.admin, n.l1(Some(VnRuleEffect::Deny)));
+        let l3 = n.raw_with_parents(
+            &n.admin,
+            n.l3(Some(VnRuleEffect::Deny)),
+            vec![Hash::digest(&approval)],
+        );
+        let revoke = n.raw(&n.admin, RevokeSubnetOffer { offer_id });
+        let expected =
+            BTreeSet::from([Hash::digest(&l1), Hash::digest(&l3), Hash::digest(&revoke)]);
+        let provider = n.provider.verifying_key();
+        let originals = [
+            offer,
+            approval,
+            l1,
+            l3,
+            revoke,
+            other_offer,
+            n.raw(&n.admin, RevokeSubnetOffer { offer_id: other_id }),
+            n.raw(&n.provider, n.l1(Some(VnRuleEffect::Allow))),
+            n.raw(&n.provider, WithdrawSubnetOffer { provider, offer_id }),
+            n.raw(
+                &n.admin,
+                SetSubnetRule {
+                    provider,
+                    route_id: "office".into(),
+                    site_id: None,
+                    approved_prefix: None,
+                    peer: n.peer.verifying_key(),
+                    sub_prefix: None,
+                    selector: Default::default(),
+                    effect: Some(VnRuleEffect::Deny),
+                },
+            ),
+        ];
+        let mut single = n.access(&n.provider);
+        let mut packed = Vec::new();
+        let mut block = Vec::new();
+        for record in &originals {
+            single.ledger = single
+                .ledger
+                .merge(n.anchor, &n.auth, std::slice::from_ref(record))
+                .unwrap();
+            pack_witness(&mut packed, &mut block, record);
+        }
+        flush_witnesses(&mut packed, &mut block);
+        assert_eq!(packed.len(), 1);
+        let mut compact = n.access(&n.provider);
+        compact.ledger = compact.ledger.merge(n.anchor, &n.auth, &packed).unwrap();
+
+        for mut access in [single, compact] {
+            assert!(access.add_provider_receipts(&n.provider).unwrap());
+            let targets: BTreeSet<_> = access
+                .ledger
+                .virtual_history
+                .values()
+                .filter_map(|record| match record.header.extensions.command {
+                    RevocationReceipt {
+                        provider: owner,
+                        revocation,
+                    } => {
+                        assert_eq!(owner, provider);
+                        Some(revocation)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(targets, expected);
+            assert_eq!(
+                access.ledger.signed_record_count(),
+                originals.len() + expected.len()
+            );
+            let saved = access.ledger.records().to_vec();
+            access.ledger = access.ledger.merge(n.anchor, &n.auth, &packed).unwrap();
+            assert!(!access.add_provider_receipts(&n.provider).unwrap());
+            assert_eq!(access.ledger.records(), saved);
+        }
+    }
+
+    #[test]
+    fn rejoined_provider_does_not_receipt_a_revoke_of_its_former_offer() {
+        let mut n = Network::new();
+        let offer_id = n.append(n.office_offer(&n.provider));
+        let revoke = n.raw(&n.admin, ServiceAction::RevokeSubnetOffer { offer_id });
+        let id = n.append(revoke);
+        let provider = n.provider.verifying_key();
+        for action in [
+            GroupAction::Remove {
+                member: GroupMember::Individual(provider),
+            },
+            GroupAction::Add {
+                member: GroupMember::Individual(provider),
+                access: Access::read(),
+            },
+        ] {
+            let change = Header::builder().build(
+                &n.admin,
+                ManagementExtension {
+                    version: 1,
+                    log_id: rand::random(),
+                    group: GroupsExtensionArgs {
+                        group_id: n.anchor.root,
+                        dependencies: n.auth.tips(),
+                        action,
+                    },
+                },
+            );
+            n.auth.accept(&change.encode()).unwrap();
+            n.ledger = ServiceLedger::replay(n.anchor, &n.auth, n.ledger.records()).unwrap();
+            let mut access = n.access(&n.provider);
+            assert_eq!(
+                access.ledger.virtual_network.revocation_owners.get(&id),
+                Some(&provider)
+            );
+            assert!(access.ledger.subnet_offers().is_empty());
+            assert!(!access.add_provider_receipts(&n.provider).unwrap());
+            assert_eq!(access.ledger.records(), n.ledger.records());
+        }
+        assert!(n.access(&n.provider).member(provider));
+    }
+
+    #[test]
+    fn certified_deny_survives_demotion_and_reopens_only_after_observation() {
+        for with_cutoff in [true, false] {
+            let mut n = Network::new();
+            let allow = n.raw(&n.provider, n.l1(Some(VnRuleEffect::Allow)));
+            n.append(allow);
+            let deny = n
+                .ledger
+                .author(n.anchor, &n.auth, &n.admin, n.l1(Some(VnRuleEffect::Deny)))
+                .unwrap();
+            n.append(deny);
+            let cutoff = if with_cutoff {
+                Some(n.ledger.service_frontier_cutoff().unwrap())
+            } else {
+                let mut provider = n.access(&n.provider);
+                assert!(provider.add_provider_receipts(&n.provider).unwrap());
+                n.ledger = provider.ledger;
+                None
+            };
+            let demotion = ManagementExtension {
+                version: 1,
+                log_id: [19; 16],
+                group: GroupsExtensionArgs {
+                    group_id: n.anchor.root,
+                    dependencies: n.auth.tips(),
+                    action: GroupAction::Demote {
+                        member: GroupMember::Individual(n.admin.verifying_key()),
+                        access: Access::read(),
+                    },
+                },
+            }
+            .sign_with_service_cutoff(&n.root, cutoff)
+            .unwrap();
+            n.auth.accept(&demotion).unwrap();
+            let mut history = n.ledger.records().to_vec();
+            history.reverse();
+            let denied_ledger = ServiceLedger::replay(n.anchor, &n.auth, &history).unwrap();
+            assert!(!n.l1_allowed(&denied_ledger));
+            let mut provider = ServiceAccess {
+                ledger: denied_ledger.clone(),
+                ..n.access(&n.provider)
+            };
+            // Even a cutoff-certified deny cannot be newly signed for an old term.
+            assert!(!provider.add_provider_receipts(&n.provider).unwrap());
+            assert_eq!(provider.ledger.records(), denied_ledger.records());
+            let clear = denied_ledger
+                .author(n.anchor, &n.auth, &n.provider, n.l1(None))
+                .unwrap();
+            let denied_ledger = denied_ledger.merge(n.anchor, &n.auth, &[clear]).unwrap();
+            let concurrent = n.raw(&n.provider, n.l1(Some(VnRuleEffect::Allow)));
+            let still_denied = denied_ledger
+                .merge(n.anchor, &n.auth, &[concurrent])
+                .unwrap();
+            assert!(!n.l1_allowed(&still_denied));
+            let reopen = still_denied
+                .author(
+                    n.anchor,
+                    &n.auth,
+                    &n.provider,
+                    n.l1(Some(VnRuleEffect::Allow)),
+                )
+                .unwrap();
+            assert!(n.l1_allowed(&still_denied.merge(n.anchor, &n.auth, &[reopen]).unwrap()));
+        }
+    }
+
+    #[test]
+    fn approval_waits_for_the_cutoff_and_does_not_revive_on_reappointment() {
+        let mut n = Network::new();
+        let change_role = |n: &mut Network, log, action, cutoff| {
+            let bytes = ManagementExtension {
+                version: 1,
+                log_id: [log; 16],
+                group: GroupsExtensionArgs {
+                    group_id: n.anchor.root,
+                    dependencies: n.auth.tips(),
+                    action,
+                },
+            }
+            .sign_with_service_cutoff(&n.root, cutoff)
+            .unwrap();
+            n.auth.accept(&bytes).unwrap();
+        };
+        let other_admin = GroupMember::Individual(n.peer.verifying_key());
+        change_role(
+            &mut n,
+            91,
+            GroupAction::Promote {
+                member: other_admin,
+                access: Access::manage(),
+            },
+            None,
+        );
+        let ad = n
+            .access(&n.provider)
+            .sign_subnet_offer(
+                &n.provider,
+                n.provider.verifying_key(),
+                "192.168.10.0/24".parse().unwrap(),
+                None,
+                None,
+                1,
+                None,
+            )
+            .unwrap();
+        let offer = n.append(ad);
+        let site = derive_site_id(&n.anchor, "office");
+        let grant = n
+            .access(&n.peer)
+            .sign_approve_subnet_offer(&n.peer, offer, "office".into(), site, 1)
+            .unwrap();
+        n.append(grant);
+        let partial = n.ledger.records().to_vec();
+        let revoke = n
+            .access(&n.admin)
+            .sign_revoke_subnet_offer(&n.admin, offer)
+            .unwrap();
+        n.append(revoke.clone());
+        let cutoff = n.ledger.service_frontier_cutoff().unwrap();
+        let revoked_admin = GroupMember::Individual(n.admin.verifying_key());
+        change_role(
+            &mut n,
+            92,
+            GroupAction::Demote {
+                member: revoked_admin.clone(),
+                access: Access::read(),
+            },
+            Some(cutoff),
+        );
+        let waiting = ServiceLedger::replay(n.anchor, &n.auth, &partial).unwrap();
+        assert!(waiting.subnet_offers()[0].approval.is_none());
+        let closed = waiting.merge(n.anchor, &n.auth, &[revoke]).unwrap();
+        assert!(!closed.has_active_raw_approval(offer));
+        change_role(
+            &mut n,
+            93,
+            GroupAction::Promote {
+                member: revoked_admin,
+                access: Access::manage(),
+            },
+            None,
+        );
+        n.ledger = ServiceLedger::replay(n.anchor, &n.auth, closed.records()).unwrap();
+        assert!(n.ledger.subnet_offers()[0].approval.is_none());
+        let mut provider = n.access(&n.provider);
+        assert!(!provider.add_provider_receipts(&n.provider).unwrap());
+        assert_eq!(provider.ledger.records(), closed.records());
+        let fresh = n
+            .access(&n.admin)
+            .sign_approve_subnet_offer(&n.admin, offer, "office".into(), site, 1)
+            .unwrap();
+        n.append(fresh);
+        assert!(n.ledger.has_active_raw_approval(offer));
+    }
+
+    #[test]
+    fn wide_signed_frontiers_round_trip_at_the_cbor_boundary() {
+        let n = Network::new();
+        let allows: Vec<_> = (0..4096)
+            .map(|_| n.raw(&n.provider, n.l1(Some(VnRuleEffect::Allow))))
+            .collect();
+        for count in [512, 513, 1024, 4096] {
+            let ledger = n.ledger.merge(n.anchor, &n.auth, &allows[..count]).unwrap();
+            let deny = ledger
+                .author(
+                    n.anchor,
+                    &n.auth,
+                    &n.provider,
+                    n.l1(Some(VnRuleEffect::Deny)),
+                )
+                .unwrap();
+            let ext = Header::<Extension>::decode(&deny).unwrap().extensions;
+            assert_eq!(ext.virtual_parents().count(), count);
+            assert_eq!(ext.vn_dependency_chunks.is_some(), count > 512);
+            if let Some(chunks) = &ext.vn_dependency_chunks {
+                let mut malformed = ext.clone();
+                let mut duplicate = chunks.clone();
+                duplicate[1][0] = duplicate[0][255];
+                malformed.vn_dependency_chunks = Some(duplicate);
+                assert!(malformed.check_frontier().is_err());
+                let mut short = chunks.clone();
+                short[0].pop();
+                malformed.vn_dependency_chunks = Some(short);
+                assert!(malformed.check_frontier().is_err());
+            }
+            let closed = ledger.merge(n.anchor, &n.auth, &[deny]).unwrap();
+            let mut wire = closed.records().to_vec();
+            wire.reverse();
+            let copy = ServiceLedger::replay(n.anchor, &n.auth, &wire).unwrap();
+            assert_eq!(closed.records(), copy.records());
+            assert!(!n.l1_allowed(&copy));
+        }
+    }
+
+    #[test]
+    fn replay_keeps_the_approval_frontier_at_each_prefix_of_a_linear_chain() {
+        let n = Network::new();
+        let ad = n
+            .access(&n.provider)
+            .sign_subnet_offer(
+                &n.provider,
+                n.provider.verifying_key(),
+                "192.168.10.0/24".parse().unwrap(),
+                None,
+                None,
+                1,
+                None,
+            )
+            .unwrap();
+        let offer_id = Hash::digest(&ad);
+        let mut history = vec![ad];
+        let mut parents = Vec::new();
+        let mut expected = Vec::new();
+        for index in 0..256 {
+            let command = if index % 2 == 0 {
+                ServiceAction::ApproveSubnetOffer {
+                    offer_id,
+                    route_id: "office".into(),
+                    site_id: derive_site_id(&n.anchor, "office"),
+                    priority: 1,
+                    backup_for_route_id: None,
+                }
+            } else {
+                ServiceAction::RevokeSubnetOffer { offer_id }
+            };
+            let record = n.raw_with_parents(&n.admin, command, parents);
+            let id = Hash::digest(&record);
+            expected.push(id);
+            parents = vec![id];
+            history.push(record);
+        }
+        history.reverse();
+        let ledger = ServiceLedger::replay(n.anchor, &n.auth, &history).unwrap();
+        for id in expected {
+            assert_eq!(
+                ledger.virtual_network.approval_views[&id][&offer_id].versions,
+                BTreeSet::from([id])
+            );
+        }
+        assert!(!ledger.has_active_raw_approval(offer_id));
+    }
+
+    #[test]
+    fn backup_requires_an_explicit_matching_offer_and_approval() {
+        let mut n = Network::new();
+        let prefix: Ipv4Cidr = "192.168.10.0/24".parse().unwrap();
+        let site = derive_site_id(&n.anchor, "office");
+        let primary = n
+            .access(&n.provider)
+            .sign_subnet_offer(
+                &n.provider,
+                n.provider.verifying_key(),
+                prefix,
+                Some("office".into()),
+                None,
+                1,
+                None,
+            )
+            .unwrap();
+        let primary = n.append(primary);
+        let approve = n
+            .access(&n.admin)
+            .sign_approve_subnet_offer(&n.admin, primary, "office".into(), site, 1)
+            .unwrap();
+        n.append(approve);
+        for backup in [false, true] {
+            let ad = n
+                .access(&n.peer)
+                .sign_subnet_offer(
+                    &n.peer,
+                    n.peer.verifying_key(),
+                    prefix,
+                    None,
+                    backup.then(|| "office".into()),
+                    2,
+                    None,
+                )
+                .unwrap();
+            let ad = n.append(ad);
+            let admin = n.access(&n.admin);
+            assert!(
+                admin
+                    .sign_approve_subnet_offer(&n.admin, ad, "office".into(), site, 2)
+                    .is_err()
+            );
+            let result = admin.sign_subnet_approval(
+                &n.admin,
+                ad,
+                "office".into(),
+                site,
+                2,
+                Some("office".into()),
+            );
+            if backup {
+                n.append(result.unwrap());
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        assert_eq!(
+            n.ledger
+                .subnet_offers()
+                .iter()
+                .filter(|o| o.approval.is_some())
+                .count(),
+            2
+        );
+        assert!(
+            n.access(&n.admin)
+                .sign_subnet_offer(
+                    &n.admin,
+                    n.provider.verifying_key(),
+                    prefix,
+                    None,
+                    None,
+                    1,
+                    None
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn reserve_boundary_admits_only_verified_tightening_closures() {
+        let n = Network::new();
+        let provider = n.provider.verifying_key();
+        let invite = || {
+            n.raw(
+                &n.provider,
+                ServiceAction::InviteGuest {
+                    provider,
+                    service: Service::Files,
+                    token_hash: Hash::digest([7; 32]),
+                    created: 1,
+                    expires: i64::MAX as u64,
+                },
+            )
+        };
+        let end = |id| n.raw(&n.provider, ServiceAction::EndGuest { invitation: id });
+        let mut history = Vec::new();
+        for _ in 0..(MAX_RECORDS - EMERGENCY_SLOTS - 2) / 2 {
+            let open = invite();
+            let close = end(Hash::digest(&open));
+            history.extend([open, close]);
+        }
+        let live = invite();
+        let live_id = Hash::digest(&live);
+        history.extend([
+            n.raw(
+                &n.provider,
+                ServiceAction::SetRule {
+                    provider,
+                    service: Service::Files,
+                    previous: None,
+                    rule: ServiceRule {
+                        guests: true,
+                        ..Default::default()
+                    },
+                },
+            ),
+            live,
+        ]);
+        let base = ServiceLedger::replay(n.anchor, &n.auth, &history).unwrap();
+        assert_eq!(base.records().len(), MAX_RECORDS - EMERGENCY_SLOTS);
+        let new_parent = n.raw(&n.provider, n.l1(Some(VnRuleEffect::Allow)));
+        let new_id = Hash::digest(&new_parent);
+        let unauthorized =
+            n.raw_with_parents(&n.peer, n.l1(Some(VnRuleEffect::Deny)), vec![new_id]);
+        let claim = n.raw(
+            &n.peer,
+            ServiceAction::ClaimVirtualIpConflict {
+                peer: n.peer.verifying_key(),
+                salt: 1,
+            },
+        );
+        let claim_id = Hash::digest(&claim);
+        let unrelated =
+            n.raw_with_parents(&n.provider, n.l1(Some(VnRuleEffect::Deny)), vec![claim_id]);
+        let missing = n.raw_with_parents(&n.provider, n.l1(None), vec![Hash::digest(b"absent")]);
+        let (next, error) = base.reconcile(
+            n.anchor,
+            &n.auth,
+            &[
+                unauthorized,
+                new_parent.clone(),
+                claim,
+                unrelated,
+                missing,
+                end(live_id),
+            ],
+        );
+        assert!(error.is_some());
+        assert!(next.guests[&live_id].status.ended);
+        let copy = ServiceLedger::replay(n.anchor, &n.auth, next.records()).unwrap();
+        assert!(!copy.virtual_history.contains_key(&new_id));
+        assert!(!copy.virtual_history.contains_key(&claim_id));
+        let clear = n.raw_with_parents(&n.provider, n.l1(None), vec![new_id]);
+        let cleared = copy
+            .merge(n.anchor, &n.auth, &[clear.clone(), new_parent])
+            .unwrap();
+        assert!(cleared.virtual_history.contains_key(&Hash::digest(&clear)));
+        assert!(!n.l1_allowed(&cleared));
+        assert!(
+            cleared
+                .author(n.anchor, &n.auth, &n.provider, n.l1(None))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn full_history_packs_signed_witnesses_and_admits_deny_revoke_and_root_pool_update() {
+        let network = Network::new();
+        let mut history = Vec::new();
+        let mut parents = Vec::new();
+        for _ in 0..MAX_RECORDS - 2 {
+            let record = network.raw_with_parents(
+                &network.provider,
+                network.l1(Some(VnRuleEffect::Allow)),
+                parents,
+            );
+            parents = vec![Hash::digest(&record)];
+            history.push(record);
+        }
+        let advertisement = network.raw(
+            &network.provider,
+            ServiceAction::AdvertiseSubnetOffer {
+                provider: network.provider.verifying_key(),
+                prefix: "192.168.10.0/24".parse().unwrap(),
+                site_label: None,
+                backup_for_route_id: None,
+                priority: 1,
+                label: None,
+            },
+        );
+        let offer_id = Hash::digest(&advertisement);
+        let approval = network.raw(
+            &network.admin,
+            ServiceAction::ApproveSubnetOffer {
+                backup_for_route_id: None,
+                offer_id,
+                route_id: "office".into(),
+                site_id: derive_site_id(&network.anchor, "office"),
+                priority: 1,
+            },
+        );
+        history.extend([advertisement, approval]);
+        let full = network
+            .ledger
+            .merge(network.anchor, &network.auth, &history)
+            .unwrap();
+        assert!(network.l1_allowed(&full));
+        assert!(full.records().len() < MAX_RECORDS - EMERGENCY_SLOTS);
+        assert!(
+            full.records()
+                .iter()
+                .any(|entry| entry.starts_with(WITNESS_BLOCK))
+        );
+        assert!(full.previously_approved_subnet_offers().contains(&offer_id));
+        let pool = VirtualNetworkPool {
+            ipv4: "172.16.0.0/12".parse().unwrap(),
+            ..full.virtual_network_pool()
+        };
+        let records = [
+            full.author(
+                network.anchor,
+                &network.auth,
+                &network.provider,
+                network.l1(Some(VnRuleEffect::Deny)),
+            )
+            .unwrap(),
+            full.author(
+                network.anchor,
+                &network.auth,
+                &network.admin,
+                ServiceAction::RevokeSubnetOffer { offer_id },
+            )
+            .unwrap(),
+            full.author(
+                network.anchor,
+                &network.auth,
+                &network.root,
+                ServiceAction::SetVirtualNetworkPool {
+                    ipv4: pool.ipv4,
+                    ipv6_ula: pool.ipv6_ula,
+                },
+            )
+            .unwrap(),
+        ];
+        let next = full.merge(network.anchor, &network.auth, &records).unwrap();
+        let copied = ServiceLedger::replay(network.anchor, &network.auth, next.records()).unwrap();
+        assert_eq!(next.records(), copied.records());
+        assert!(!network.l1_allowed(&copied));
+        assert!(copied.subnet_offers()[0].approval.is_none());
+        assert!(
+            copied
+                .previously_approved_subnet_offers()
+                .contains(&offer_id)
+        );
+        assert_eq!(copied.virtual_network_pool(), pool);
+    }
+
+    #[test]
+    fn two_verified_approvals_for_a_colliding_site_are_both_unusable_until_revoked() {
+        let mut network = Network::new();
+        let mut seen = std::collections::HashMap::new();
+        let (site, left, right) = (0..500_000)
+            .find_map(|index| {
+                let route = format!("site-{index}");
+                let site = derive_site_id(&network.anchor, &route);
+                seen.insert(site, route.clone())
+                    .map(|other| (site, other, route))
+            })
+            .expect("collision in fixed site-ID fixture");
+        let provider = network.provider.verifying_key();
+        let mut last_offer = None;
+        for route_id in [left, right] {
+            let ad = network.raw(
+                &network.provider,
+                ServiceAction::AdvertiseSubnetOffer {
+                    provider,
+                    prefix: "192.168.10.0/24".parse().unwrap(),
+                    site_label: None,
+                    backup_for_route_id: None,
+                    priority: 1,
+                    label: None,
+                },
+            );
+            let offer_id = network.append(ad);
+            if last_offer.is_some() {
+                assert!(
+                    network
+                        .access(&network.admin)
+                        .sign_approve_subnet_offer(
+                            &network.admin,
+                            offer_id,
+                            route_id.clone(),
+                            site,
+                            1
+                        )
+                        .is_err()
+                );
+            }
+            let approval = network.raw(
+                &network.admin,
+                ServiceAction::ApproveSubnetOffer {
+                    offer_id,
+                    route_id,
+                    site_id: site,
+                    priority: 1,
+                    backup_for_route_id: None,
+                },
+            );
+            network.append(approval);
+            last_offer = Some(offer_id);
+        }
+        assert!(
+            network
+                .ledger
+                .subnet_offers()
+                .iter()
+                .all(|offer| offer.conflicted && offer.approval.is_none())
+        );
+        assert!(network.ledger.has_active_raw_approval(last_offer.unwrap()));
+        assert_eq!(
+            network
+                .ledger
+                .raw_approval_frontier(last_offer.unwrap())
+                .len(),
+            2
+        );
+        let revoke = network
+            .access(&network.admin)
+            .sign_revoke_subnet_offer(&network.admin, last_offer.unwrap())
+            .unwrap();
+        network.append(revoke);
+        assert!(!network.ledger.has_active_raw_approval(last_offer.unwrap()));
+        let offers = network.ledger.subnet_offers();
+        assert!(offers.iter().all(|offer| !offer.conflicted));
+        assert_eq!(
+            offers
+                .iter()
+                .filter(|offer| offer.approval.is_some())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn concurrent_approval_and_revocation_converge_without_activating_an_offer() {
+        let mut network = Network::new();
+        let provider = network.provider.verifying_key();
+        let ad = network
+            .access(&network.provider)
+            .sign_advertise_subnet_offer(
+                &network.provider,
+                provider,
+                "192.168.10.0/24".parse().unwrap(),
+                None,
+                10,
+                None,
+            )
+            .unwrap();
+        let id = network.append(ad.clone());
+        let admin = network.access(&network.admin);
+        let site = derive_site_id(&network.anchor, "office");
+        let approved = admin
+            .sign_approve_subnet_offer(&network.admin, id, "office".into(), site, 10)
+            .unwrap();
+        let revoked = admin.sign_revoke_subnet_offer(&network.admin, id).unwrap();
+        for history in [
+            vec![ad.clone(), approved.clone(), revoked.clone()],
+            vec![ad, revoked, approved],
+        ] {
+            let ledger = ServiceLedger::replay(network.anchor, &network.auth, &history).unwrap();
+            assert!(ledger.subnet_offers()[0].approval.is_none());
+            let access = ServiceAccess {
+                ledger: ledger.clone(),
+                ..admin.clone()
+            };
+            let restored = access
+                .sign_approve_subnet_offer(&network.admin, id, "office".into(), site, 10)
+                .unwrap();
+            let ledger = ledger
+                .merge(network.anchor, &network.auth, &[restored])
+                .unwrap();
+            assert_eq!(
+                ledger.subnet_offers()[0].approval.as_ref().unwrap().site_id,
+                site
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_extension_serialization_does_not_gain_virtual_fields() {
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        struct LegacyExtension {
+            version: u8,
+            anchor: NetworkAnchor,
+            nonce: [u8; 16],
+            management: Vec<Hash>,
+            command: ServiceAction,
+        }
+        let network = Network::new();
+        let command = ServiceAction::Declare {
+            provider: network.provider.verifying_key(),
+            service: Service::Files,
+            previous: None,
+            capable: true,
+            enabled: true,
+        };
+        let legacy = Header::builder()
+            .build(
+                &network.provider,
+                LegacyExtension {
+                    version: 1,
+                    anchor: network.anchor,
+                    nonce: [4; 16],
+                    management: network.auth.tips(),
+                    command: command.clone(),
+                },
+            )
+            .encode();
+        let unchanged = Header::builder()
+            .build(
+                &network.provider,
+                Extension {
+                    version: 1,
+                    anchor: network.anchor,
+                    nonce: [4; 16],
+                    management: network.auth.tips(),
+                    command,
+                    vn_dependencies: Vec::new(),
+                    vn_dependency_chunks: None,
+                },
+            )
+            .encode();
+        assert_eq!(legacy, unchanged);
+        assert!(
+            ServiceLedger::replay(network.anchor, &network.auth, &[legacy])
+                .unwrap()
+                .declaration(network.provider.verifying_key(), Service::Files)
+                .unwrap()
+                .enabled
+        );
     }
 }
 

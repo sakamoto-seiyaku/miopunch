@@ -153,8 +153,17 @@ impl PoolSocket {
         let Some(io) = io.as_mut() else {
             return Poll::Ready(Err(io::Error::other("UDP binding closed")));
         };
+        let pinned = *self.pinned_ip.lock().expect("pool pinned IP");
+        if let (Some(pin), Some(requested)) = (pinned, source)
+            && pin.to_canonical() != requested.to_canonical()
+        {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "probe source differs from pinned interface",
+            )));
+        }
         io.sender
-            .poll_send_probe_from(cx, remote, bytes, ttl, source)
+            .poll_send_probe_from(cx, remote, bytes, ttl, source.or(pinned))
     }
     fn poll_send(
         &self,

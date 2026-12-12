@@ -1771,8 +1771,8 @@ async fn cancel_or_timeout_after_real_rtc_answer_retires_candidate_and_late_answ
     tokio::join!(a.close(), b.close());
 }
 
-#[path = "../support/delayed_relay.rs"]
-mod delayed_relay;
+#[path = "../support/relay_gate.rs"]
+mod relay_gate;
 
 #[tokio::test]
 async fn relay_hints_cannot_borrow_permission_from_another_origin_or_use() {
@@ -1987,7 +1987,7 @@ async fn late_home_relay_story() {
             .unwrap();
         let backend = relay.http_url().unwrap();
         let gate =
-            delayed_relay::RelayGate::new((Ipv4Addr::LOCALHOST, backend.port().unwrap()).into())
+            relay_gate::RelayGate::new((Ipv4Addr::LOCALHOST, backend.port().unwrap()).into())
                 .await;
         let relay_url: iroh::RelayUrl = format!("http://{}/", gate.address).parse().unwrap();
         for node in [&a, &b] {

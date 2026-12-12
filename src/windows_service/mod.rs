@@ -10,6 +10,7 @@ pub(crate) mod agent_bridge;
 pub(crate) mod agent_protocol;
 #[cfg(test)]
 mod agent_tests;
+#[cfg(any(windows, test))]
 pub(crate) mod agent_worker;
 pub mod collab_bridge;
 pub mod collab_clipboard;
@@ -43,7 +44,7 @@ pub use collab_clipboard::{
 #[cfg(any(windows, test))]
 pub use collab_drag::FILE_DRAG_UNAVAILABLE_ERROR;
 pub use collab_files::{
-    ERR_NO_INTERACTIVE_COMPANION, CompanionFileDataClient, CompanionFileStorageBackend,
+    CompanionFileDataClient, CompanionFileStorageBackend, ERR_NO_INTERACTIVE_COMPANION,
     FileDataReader, FileDataReceiveStream, FileDataSendStream, FileDataWriter, FileStorageCall,
     LocalFsFileStorageBackend, ServiceFileDataHub,
 };
@@ -55,25 +56,6 @@ pub use collab_proto::{
     CollabControl, CollabDragEntry, CollabDragFile, CollabDragSelection, FileChunkSubkind,
     FileDataControl, FileDataOfferEntry, FileDataStreamOpened,
 };
-pub(crate) use agent_bridge::{
-    AgentDesktopHost, AgentDesktopStreamHost, ServiceSasDispatcher, run_companion_pid_sync,
-};
-#[cfg(any(windows, test))]
-pub(crate) use agent_bridge::run_stream_suspension_coordinator;
-#[cfg(windows)]
-pub(crate) use agent_bridge::ServiceClientCoordinator;
-pub(crate) use agent_protocol::{
-    AgentCursorUpdate, AgentInputPacket, P1_INPUT_CAPACITY, P2_AUDIO_CAPACITY, P3_VIDEO_CAPACITY,
-    PriorityEgressMetrics, PriorityEgressRx, PriorityEgressTx, StreamInputWireEvent,
-    priority_egress_channel,
-};
-pub(crate) use agent_worker::{
-    AgentBackend, AgentBridgeConfig, AgentDesktopEvents, AgentDesktopSnapshot, AgentStreamHandle,
-    AgentStreamStartRequest, run_agent_bridge_session,
-};
-#[cfg(windows)]
-pub(crate) use agent_worker::WindowsAgentBackend;
-pub(crate) use media_mux::{AgentAudioFrame, AgentVideoFrame};
 pub use config::{
     DEFAULT_DATA_SUBDIR, DEFAULT_PROGRAM_DATA_FALLBACK, DEFAULT_SERVICE_NAME, ServiceConfig,
     ServiceMode, sanitize_pipe_component, strip_verbatim_prefix, validate_production_install_path,
@@ -94,6 +76,7 @@ pub use ipc::{
     open_named_pipe_client, validate_pipe_client_session,
 };
 pub use leases::{ConnectionId, ConnectionLeaseGuard, LeaseKind, LeaseRegistry};
+pub(crate) use media_mux::{AgentAudioFrame, AgentVideoFrame};
 #[cfg(windows)]
 pub use scm::{
     ServiceStatusReporter, SpawnedAgentProcess, install_service, run_desktop_agent,

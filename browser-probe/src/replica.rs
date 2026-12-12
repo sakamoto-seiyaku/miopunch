@@ -1,20 +1,76 @@
 //! Browser adapter of the shared native LogSync wire protocol.
 use super::*;
+use crate::applied_history::OriginalIndex;
 use crate::management_record::ManagementRecord;
 use crate::replica_snapshot::{
-    MAX_BYTES, MAX_RECORDS, Manifest, Receipt, ReceivedHistory, ReplicaProgress, Snapshot,
-    codec_sink, codec_stream,
+    ExchangeScope, MAX_BYTES, ReplicaFault, ReplicaProgress, ReplicaStore, RetainedIds,
+    VerifiedOriginal, receive_snapshot,
 };
-use futures_util::{SinkExt, StreamExt};
-use iroh::endpoint::{ControlExchange, ControlMessageFormat};
-use p2panda_sync::protocols::LogSyncMessage;
+use iroh::endpoint::ControlExchange;
+
+struct BrowserReplicaStore<'a> {
+    node: &'a mut BrowserNetwork,
+    known: OriginalIndex,
+    auth: Arc<ManagementAuth>,
+}
+
+impl ReplicaStore for BrowserReplicaStore<'_> {
+    type Error = JsValue;
+
+    async fn applied_record(&self, id: Hash) -> Result<Option<ManagementRecord>, JsValue> {
+        let Some(record) = self.known.records.get(&id) else {
+            return Ok(None);
+        };
+        let verified = self.auth.header_by_hash(id).ok_or_else(rejected)?;
+        let (header, body) = record.as_ref();
+        ManagementRecord::new(header.clone(), body.as_deref())
+            .with_verified_header(verified)
+            .map(Some)
+            .ok_or_else(rejected)
+    }
+
+    async fn commit(&mut self, original: VerifiedOriginal) -> Result<(), JsValue> {
+        let (record, _) = original.into_parts();
+        let (header, body) = record.into_parts();
+        self.node.ingest_record(header, body).await?;
+        Ok(())
+    }
+
+    async fn settle(&mut self) -> Result<RetainedIds, JsValue> {
+        self.node.refresh_service_snapshot().await?;
+        let saved = &self.node.saved;
+        Ok(RetainedIds {
+            applied: saved
+                .records
+                .iter()
+                .map(|(header, _)| Hash::digest(header))
+                .collect(),
+            pending: saved
+                .pending
+                .iter()
+                .map(|(header, _)| Hash::digest(header))
+                .collect(),
+        })
+    }
+}
 
 impl SavedNode {
     fn control_state(&self) -> Result<serde_json::Value, JsValue> {
         let auth = self.management_view()?.ok_or_else(rejected)?;
-        Ok(
-            serde_json::json!({"records":self.records.len(),"pending":self.pending.len(),"members":auth.nodes().iter().map(|(id,access)|serde_json::json!({"id":id.to_string(),"administrator":*access==Access::manage()})).collect::<Vec<_>>() }),
-        )
+        let members: Vec<_> = auth
+            .effective_members()
+            .map(|member| {
+                serde_json::json!({
+                    "id": member.id.to_string(),
+                    "administrator": member.administrator,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "records": self.records.len(),
+            "pending": self.pending.len(),
+            "members": members,
+        }))
     }
 }
 
@@ -155,16 +211,11 @@ impl BrowserNetwork {
                     "sentBytes":stats.udp_tx.bytes,"receivedBytes":stats.udp_rx.bytes,"streamFramesSent":stats.frame_tx.stream,
                     "streamFramesReceived":stats.frame_rx.stream,"datagramFramesSent":stats.frame_tx.datagram,"datagramFramesReceived":stats.frame_rx.datagram})
             }).collect::<Vec<_>>()});
-        observation["sourceRevision"] = serde_json::json!(
-            gate["sourceRevision"]
-        );
+        observation["sourceRevision"] = serde_json::json!(gate["sourceRevision"]);
         #[cfg(feature = "rtc-probe")]
         {
-            observation["bootstrap"] =
-                serde_json::json!(gate["bootstrap"]);
-            observation["permissionRevision"] = serde_json::json!(
-                gate["permissionRevision"]
-            );
+            observation["bootstrap"] = serde_json::json!(gate["bootstrap"]);
+            observation["permissionRevision"] = serde_json::json!(gate["permissionRevision"]);
             observation["resourceRevision"] =
                 serde_json::json!(self.rtc_transport.resource_revision());
             observation["activeAssociations"] =
@@ -184,10 +235,7 @@ impl BrowserNetwork {
         if header.len() + body.as_ref().map_or(0, Vec::len) > MAX_BYTES {
             return Err(rejected());
         }
-        let id = self
-            .gate
-            .ingest_replica_owned(header, body)
-            .await?;
+        let id = self.gate.ingest_replica_owned(header, body).await?;
         self.refresh_service_snapshot().await?;
         Ok(id)
     }
@@ -197,87 +245,58 @@ impl BrowserNetwork {
         deadline: n0_future::time::Instant,
         progress: &mut ReplicaProgress,
     ) -> Result<String, JsValue> {
-        let result = n0_future::time::timeout(deadline.saturating_duration_since(n0_future::time::Instant::now()), async {
-            if !self.replica_allowed(connection) { return Err(rejected()); }
-            let (send, recv) = connection.open_bi().await.map_err(|_| error("replica transport failed"))?;
-            let stream_id = send.id().to_string();
-            let exchange = ControlExchange::from_streams(send, recv);
-            // Preserve the lazy-open request and the original small-history wire.
-            exchange.send_message(ControlMessageFormat::Fixed { length: 4 }, b"REPL")
-                .await.map_err(|_| error("replica transport failed"))?;
-            let mut received = ReceivedHistory::default();
-            let known_ids = self.saved.records.original_index();
-            loop {
-                if !self.replica_allowed(connection) { return Err(rejected()); }
-                let bytes = exchange.recv_message(ControlMessageFormat::LengthPrefixed32 { maximum: MAX_BYTES })
-                    .await.map_err(|_| error("replica transport failed"))?;
-                if bytes.is_empty() { return Err(rejected()); }
-                let mut manifest: Manifest = p2panda_core::cbor::decode_cbor_strict(bytes.as_slice()).map_err(|_| rejected())?;
-                let more = manifest.more;
-                if manifest.ids.len() > MAX_RECORDS { return Err(rejected()); }
-                let auth = self.saved.management_view()?.ok_or_else(rejected)?;
-                let mut known_records = Vec::new();
-                let mut known_bytes = 0;
-                let mut saved = std::collections::BTreeSet::new();
-                for id in &manifest.ids {
-                    if let Some(record) = known_ids.records.get(id) {
-                        let (header, body) = record.as_ref();
-                        known_bytes += header.len() + body.as_ref().map_or(0, Vec::len);
-                        if known_bytes > MAX_BYTES { return Err(rejected()); }
-                        let verified = auth.header_by_hash(*id).ok_or_else(rejected)?;
-                        known_records.push(ManagementRecord::new(header.clone(), body.as_deref())
-                            .with_verified_header(verified).ok_or_else(rejected)?);
-                        saved.insert(*id);
-                    }
+        let result = n0_future::time::timeout(
+            deadline.saturating_duration_since(n0_future::time::Instant::now()),
+            async {
+                if !self.replica_allowed(connection) {
+                    return Err(rejected());
                 }
-                progress.reused += saved.len();
-                let (known, _) = Snapshot::from_records(self.saved.invitation()?.anchor, &known_records).map_err(|_| rejected())?;
-                let mut sink = codec_sink::<LogSyncMessage<[u8; 16]>>(&exchange, MAX_BYTES);
-                let mut stream = codec_stream::<LogSyncMessage<[u8; 16]>>(&exchange, MAX_BYTES);
-                {
-                    let mut records = manifest.receive(self.saved.invitation()?.anchor, known, &mut sink, &mut stream).map_err(replica_exchange_error)?;
-                    while let Some(record) = records.next().await.map_err(replica_exchange_error)? {
-                        if !self.replica_allowed(connection) { return Err(rejected()); }
-                        let (header, body) = record.into_parts();
-                        saved.insert(self.ingest_record(header, body).await?);
-                        progress.received += 1;
+                let (send, recv) = connection
+                    .open_bi()
+                    .await
+                    .map_err(|_| error("replica transport failed"))?;
+                let stream_id = send.id().to_string();
+                let exchange = ControlExchange::from_streams(send, recv);
+                let gate = self.gate.clone();
+                let scope = ExchangeScope {
+                    source: connection.remote_id(),
+                    anchor: self.saved.invitation()?.anchor,
+                    allowed: || gate.replica_allowed(connection),
+                };
+                let mut store = BrowserReplicaStore {
+                    known: self.saved.records.original_index(),
+                    auth: self.saved.management_view()?.ok_or_else(rejected)?,
+                    node: self,
+                };
+                let outcome = receive_snapshot(&exchange, &mut store, scope, progress)
+                    .await
+                    .map_err(|fault| match fault {
+                        ReplicaFault::Exchange(cause) => replica_exchange_error(cause),
+                        ReplicaFault::Invalid(cause) => error(cause),
+                        ReplicaFault::Store(cause) => cause,
+                    })?;
+                let names = |ids: &[Hash]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+                Ok(serde_json::json!({
+                    "source": outcome.source.to_string(),
+                    "scope": names(&outcome.scope),
+                    "saved": names(&outcome.saved),
+                    "applied": names(&outcome.applied),
+                    "streamId": stream_id,
+                    "transport_done": outcome.transport_done,
+                    "complete": outcome.complete(),
+                    "received": outcome.received,
+                    "reused": outcome.reused,
+                    "completedPages": outcome.completed_pages,
+                    "lookup": {
+                        "indexedRecords": store.known.records.len(),
+                        "chunkVisits": store.known.chunks,
                     }
-                }
-                let page = manifest.received(saved);
-                let page_saved = page.saved == page.scope;
-                progress.completed_pages += usize::from(page_saved);
-                received.append(page);
-                drop(sink); drop(stream);
-                if !more { break; }
-                if !self.replica_allowed(connection) { return Err(rejected()); }
-                codec_sink::<Receipt>(&exchange, 64).send(Receipt {
-                    records_saved: page_saved, view_applied: false,
-                }).await.map_err(|_| error("replica transport failed"))?;
-                if !page_saved { return Err(rejected()); }
-            }
-            let applied_ids: std::collections::BTreeSet<_> = self.saved.records.iter()
-                .map(|(header, _)| Hash::digest(header)).collect();
-            let applied: Vec<_> = received.scope.iter().filter(|id| applied_ids.contains(id)).copied().collect();
-            let retained_ids: std::collections::BTreeSet<_> = applied_ids.into_iter()
-                .chain(self.saved.pending.iter().map(|record| Hash::digest(&record.0))).collect();
-            // A record saved while missing its predecessor may have been
-            // determined invalid and retired by a later page in this exchange.
-            received.saved.retain(|id| retained_ids.contains(id));
-            let receipt = received.receipt(&applied);
-            let complete = receipt.records_saved && receipt.view_applied;
-            let outcome = serde_json::json!({"source":connection.remote_id().to_string(), "scope":received.scope.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                "saved":received.saved.iter().map(ToString::to_string).collect::<Vec<_>>(),"applied":applied.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                "streamId":stream_id,"transport_done":true,"complete":complete,
-                "received":progress.received,"reused":progress.reused,"completedPages":progress.completed_pages,
-                "lookup":{"indexedRecords":known_ids.records.len(),"chunkVisits":known_ids.chunks}});
-            if !self.replica_allowed(connection) { return Err(rejected()); }
-            codec_sink::<Receipt>(&exchange, 64).send(receipt).await.map_err(|_| error("replica transport failed"))?;
-            let ack = codec_stream::<Receipt>(&exchange, 64).next().await
-                .ok_or_else(rejected)?.map_err(error)?;
-            if !ack.records_saved { return Err(rejected()); }
-            exchange.finish_send().await.map_err(error)?;
-            Ok(outcome.to_string())
-        }).await.unwrap_or(Err(error("replica transport failed")));
+                })
+                .to_string())
+            },
+        )
+        .await
+        .unwrap_or_else(|_| Err(error("replica transport failed")));
         if result.is_err() {
             connection.close(0u32.into(), b"replica rejected");
         }
@@ -295,10 +314,11 @@ impl BrowserNetwork {
             }
             let (send, recv) = connection.accept_bi().await.map_err(error)?;
             let exchange = ControlExchange::from_streams(send, recv);
-            crate::replica_snapshot::send_snapshot(
-                &exchange, anchor, records,
-                || self.replica_allowed(connection),
-            ).await.map_err(replica_exchange_error)
+            crate::replica_snapshot::send_snapshot(&exchange, anchor, records, || {
+                self.replica_allowed(connection)
+            })
+            .await
+            .map_err(replica_exchange_error)
         }
         .await;
         if result.is_err() {
@@ -328,9 +348,12 @@ impl SavedNode {
         let anchor = self.invitation()?.anchor;
         let mut next = self.clone();
         let settled = crate::pending_management::settle(
-            next.records.verified(anchor).map_err(error)?, anchor,
-            std::mem::take(&mut next.pending), records,
-        ).map_err(error)?;
+            next.records.verified(anchor).map_err(error)?,
+            anchor,
+            std::mem::take(&mut next.pending),
+            records,
+        )
+        .map_err(error)?;
         next.pending = settled.pending;
         if crate::management_record::history_page(&next.pending)
             .map_err(error)?

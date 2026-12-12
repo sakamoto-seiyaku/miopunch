@@ -16,6 +16,9 @@ use std::time::Duration;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_channel::mpsc;
 use futures_util::{Sink, StreamExt};
+use iroh::address_scope::{
+    is_excluded_virtual_interface, is_excluded_virtual_ip, watch_virtual_network_exclusion_epoch,
+};
 use iroh::endpoint::transports::{
     CustomEndpoint, CustomEndpointShutdown, CustomSender, CustomTransport, FourTuple,
     PathSelection, PathSelectionContext, PathSelector, RecvInfo, Transmit,
@@ -41,6 +44,53 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CIRCUITS: usize = 64;
+
+fn reject_excluded_address(addr: SocketAddr) -> io::Result<()> {
+    if is_excluded_virtual_ip(addr.ip()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "excluded MioCube virtual network address",
+        ));
+    }
+    Ok(())
+}
+
+async fn write_checked_batch(
+    writer: &tokio::net::tcp::OwnedWriteHalf,
+    mut remaining: &[u8],
+    check_path: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    use n0_watcher::Watcher;
+    let mut exclusions = watch_virtual_network_exclusion_epoch();
+    while !remaining.is_empty() {
+        check_path()?;
+        tokio::select! {
+            biased;
+            change = exclusions.updated() => { change.map_err(io::Error::other)?; continue; }
+            ready = writer.writable() => ready?,
+        }
+        check_path()?;
+        match writer.try_write(&remaining[..remaining.len().min(16 * 1024)]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => remaining = &remaining[n..],
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn check_tcp_route(local: SocketAddr, remote: SocketAddr) -> io::Result<()> {
+    reject_excluded_address(local)?;
+    reject_excluded_address(remote)?;
+    if local.ip().is_unspecified() {
+        // A UDP connect obtains the kernel's source choice without sending.
+        let route = std::net::UdpSocket::bind(SocketAddr::new(local.ip(), 0))?;
+        route.connect(remote)?;
+        reject_excluded_address(route.local_addr()?)?;
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 pub struct TcpOnly;
@@ -243,10 +293,15 @@ impl TcpTransport {
             ));
         }
         let stream = connect_from_listener(source, observer).await?;
-        crate::tcp_observation::binding(stream).await
+        let (mapped, stream) = crate::tcp_observation::binding(stream).await?;
+        reject_excluded_address(observer)?;
+        reject_excluded_address(stream.local_addr()?)?;
+        reject_excluded_address(mapped)?;
+        Ok((mapped, stream))
     }
 
     pub(crate) fn prime(&self, peer: SocketAddr) -> io::Result<TcpCircuitLease> {
+        reject_excluded_address(peer)?;
         let shared = self
             .shared
             .lock()
@@ -280,6 +335,8 @@ impl TcpTransport {
         peer: SocketAddr,
         source: SocketAddr,
     ) -> io::Result<TcpCircuitLease> {
+        reject_excluded_address(peer)?;
+        reject_excluded_address(source)?;
         let shared = self
             .shared
             .lock()
@@ -1095,6 +1152,7 @@ fn is_transient_accept_error(error: &io::Error) -> bool {
 }
 
 fn bind_listener(address: SocketAddr, reuse: bool) -> io::Result<TcpListener> {
+    reject_excluded_address(address)?;
     let socket = socket2::Socket::new(
         if address.is_ipv4() {
             socket2::Domain::IPV4
@@ -1272,12 +1330,20 @@ impl CustomTransport for TcpTransport {
         let network_shared = shared.clone();
         let network_mapping = mapping.clone();
         let mut address_shutdown = shared.shutdown.subscribe();
+        let mut exclusions = watch_virtual_network_exclusion_epoch();
         let address_task = tokio::spawn(async move {
             use n0_watcher::Watcher;
             let monitor = match netwatch::netmon::Monitor::new().await {
                 Ok(monitor) => monitor,
                 Err(error) => {
                     eprintln!("TCP interface monitor unavailable: {error}");
+                    while !*address_shutdown.borrow() {
+                        announced.set(initial_advertisable_tcp_addrs(&locals)).ok();
+                        tokio::select! {
+                            _ = address_shutdown.changed() => break,
+                            change = exclusions.updated() => if change.is_err() { break },
+                        }
+                    }
                     return;
                 }
             };
@@ -1289,16 +1355,28 @@ impl CustomTransport for TcpTransport {
                     break;
                 }
                 let state = interfaces.get();
-                let source_exists = |source: std::net::IpAddr| state.interfaces.values().any(|interface| {
-                    interface.is_up() && interface.addrs().any(|address| {
+                let source_exists = |source: std::net::IpAddr| {
+                    state.interfaces.values().any(|interface| {
+                    interface.is_up() && !is_excluded_virtual_interface(interface) && interface.addrs().any(|address| {
                         address.addr() == source || (source.is_loopback() && matches!((address, source),
                             (netwatch::interfaces::IpNet::V4(network), std::net::IpAddr::V4(ip)) if network.contains(&ip)))
                     })
-                });
-                let channels = network_shared.channels.lock().unwrap().values().cloned().collect::<Vec<_>>();
-                for channel in channels {
+                })
+                };
+                let channels = network_shared
+                    .channels
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(peer, channel)| (*peer, channel.clone()))
+                    .collect::<Vec<_>>();
+                for (peer, channel) in channels {
                     let channel = channel.lock().unwrap();
-                    if channel.local_addr.is_some_and(|local| !source_exists(local.ip())) {
+                    if is_excluded_virtual_ip(peer.ip())
+                        || channel.local_addr.is_some_and(|local| {
+                            is_excluded_virtual_ip(local.ip()) || !source_exists(local.ip())
+                        })
+                    {
                         channel.cancel.send_replace(true);
                     }
                 }
@@ -1308,11 +1386,16 @@ impl CustomTransport for TcpTransport {
                     // the entire interface snapshot and still change this pair.
                     let gateway = tcp_mapping_gateway(local, &state);
                     if gateway != mapped_gateway {
+                        announced
+                            .set(collect_advertisable_tcp_addrs(&locals, &state, None))
+                            .ok();
                         let _change = mapping.changes.lock().await;
                         mapping.client.deactivate_and_wait().await;
                         mapped_gateway = gateway;
                         if gateway.is_some() && !*address_shutdown.borrow() {
-                            mapping.client.update_local_port(local.port().try_into().unwrap());
+                            mapping
+                                .client
+                                .update_local_port(local.port().try_into().unwrap());
                         }
                     }
                 }
@@ -1324,6 +1407,7 @@ impl CustomTransport for TcpTransport {
                 announced.set(candidates).ok();
                 tokio::select! {
                     _ = address_shutdown.changed() => break,
+                    change = exclusions.updated() => if change.is_err() { break },
                     _ = interfaces.updated() => {},
                     _ = activity.updated() => {},
                     _ = network_changed.notified() => { let _ = monitor.network_change().await; },
@@ -1367,7 +1451,9 @@ fn initial_advertisable_tcp_addrs(locals: &[SocketAddr]) -> Vec<CustomAddr> {
                     push_unique(&mut addrs, SocketAddr::new(ip.to_canonical(), local.port()));
                 }
             }
-        } else if is_advertisable_ip(local.ip()) || local.ip().is_loopback() {
+        } else if !is_excluded_virtual_ip(local.ip())
+            && (is_advertisable_ip(local.ip()) || local.ip().is_loopback())
+        {
             // Explicit non-wildcard loopback listeners (e.g. local loopback tests binding
             // `127.0.0.1`) remain usable; wildcard interface discovery never emits loopback.
             push_unique(
@@ -1378,7 +1464,11 @@ fn initial_advertisable_tcp_addrs(locals: &[SocketAddr]) -> Vec<CustomAddr> {
     }
 
     addrs.sort_by_key(|addr| AddressScope::option_rank(classify_ip_scope(addr.ip())));
-    addrs.into_iter().map(TcpTransport::address).collect()
+    addrs
+        .into_iter()
+        .filter(|addr| !is_excluded_virtual_ip(addr.ip()))
+        .map(TcpTransport::address)
+        .collect()
 }
 
 pub(crate) fn collect_advertisable_tcp_addrs(
@@ -1391,6 +1481,7 @@ pub(crate) fn collect_advertisable_tcp_addrs(
     let source_exists = |source: std::net::IpAddr| {
         state.interfaces.values().any(|interface| {
             interface.is_up()
+                && !is_excluded_virtual_interface(interface)
                 && interface.addrs().any(|address| {
                     address.addr() == source
                         || (source.is_loopback()
@@ -1437,6 +1528,7 @@ pub(crate) fn collect_advertisable_tcp_addrs(
 
     for &local in locals {
         if !local.ip().is_unspecified()
+            && !is_excluded_virtual_ip(local.ip())
             && source_exists(local.ip())
             && (is_advertisable_ip(local.ip()) || local.ip().is_loopback())
         {
@@ -1457,7 +1549,11 @@ pub(crate) fn collect_advertisable_tcp_addrs(
     }
 
     state.sort_socket_addrs(&mut addrs, None);
-    addrs.into_iter().map(TcpTransport::address).collect()
+    addrs
+        .into_iter()
+        .filter(|addr| !is_excluded_virtual_ip(addr.ip()))
+        .map(TcpTransport::address)
+        .collect()
 }
 
 fn tcp_mapping_gateway(
@@ -1473,9 +1569,13 @@ fn tcp_mapping_gateway(
     // An explicit listener on a different interface cannot receive packets
     // forwarded by this gateway; wildcard listeners can follow network moves.
     (listener.is_ipv4()
+        && !is_excluded_virtual_ip(source.into())
+        && !is_excluded_virtual_ip(gateway.into())
         && (listener.ip().is_unspecified() || listener.ip() == source)
         && interfaces.interfaces.values().any(|interface| {
-            interface.is_up() && interface.addrs().any(|address| address.addr() == source)
+            interface.is_up()
+                && !is_excluded_virtual_interface(interface)
+                && interface.addrs().any(|address| address.addr() == source)
         }))
     .then_some((source, gateway))
 }
@@ -1525,7 +1625,10 @@ impl CustomEndpoint for TcpEndpoint {
                     let mut delivered = 0;
                     for packet in self.recv_batch.drain(..) {
                         let len = packet.bytes.len();
-                        if len > bufs[delivered].len() {
+                        if len > bufs[delivered].len()
+                            || is_excluded_virtual_ip(packet.source.ip())
+                            || is_excluded_virtual_ip(packet.local.ip())
+                        {
                             continue;
                         }
                         bufs[delivered][..len].copy_from_slice(&packet.bytes);
@@ -1555,13 +1658,32 @@ impl CustomSender for TcpSender {
         self.0.network_changed.notify_one();
     }
 
-    fn network_path_is_current(&self, address: &CustomAddr, local_ips: &std::collections::HashSet<std::net::IpAddr>) -> bool {
-        decode_custom(address).ok().and_then(|peer| self.0.channel_source(peer))
-            .is_some_and(|source| local_ips.contains(&source.ip()))
+    fn network_path_is_current(
+        &self,
+        address: &CustomAddr,
+        local_ips: &std::collections::HashSet<std::net::IpAddr>,
+    ) -> bool {
+        decode_custom(address)
+            .ok()
+            .filter(|peer| !is_excluded_virtual_ip(peer.ip()))
+            .and_then(|peer| self.0.channel_source(peer))
+            .is_some_and(|source| {
+                !is_excluded_virtual_ip(source.ip()) && local_ips.contains(&source.ip())
+            })
     }
 
     fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
-        decode_custom(addr).is_ok_and(|addr| self.0.local_for(addr).is_ok())
+        decode_custom(addr).is_ok_and(|addr| {
+            !is_excluded_virtual_ip(addr.ip())
+                && self
+                    .0
+                    .local_for(addr)
+                    .is_ok_and(|local| !is_excluded_virtual_ip(local.ip()))
+                && self
+                    .0
+                    .channel_source(addr)
+                    .is_none_or(|local| !is_excluded_virtual_ip(local.ip()))
+        })
     }
 
     fn guards_application_data(&self, addr: &CustomAddr) -> bool {
@@ -1601,6 +1723,9 @@ impl CustomSender for TcpSender {
             Ok(addr) => addr,
             Err(err) => return Poll::Ready(Err(err)),
         };
+        if let Err(error) = reject_excluded_address(target) {
+            return Poll::Ready(Err(error));
+        }
         if self.0.local_for(target).is_err() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1627,6 +1752,9 @@ impl CustomSender for TcpSender {
             Err(error) => return Poll::Ready(Err(error)),
         };
         let mut channel = channel.lock().unwrap();
+        if let Some(local) = channel.local_addr {
+            reject_excluded_address(local)?;
+        }
         if channel.pending_owners == 0 && channel.active {
             channel.abandon_requested = false;
         }
@@ -1652,6 +1780,7 @@ impl CustomSender for TcpSender {
 }
 
 async fn connect_from_listener(local: SocketAddr, target: SocketAddr) -> io::Result<TcpStream> {
+    check_tcp_route(local, target)?;
     let socket = if local.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
@@ -1669,6 +1798,7 @@ async fn connect_from_listener(local: SocketAddr, target: SocketAddr) -> io::Res
     #[cfg(feature = "nat-lab-test-hooks")]
     eprintln!("TCP_DIAL_START local={local} target={target}");
     let stream = socket.connect(target).await?;
+    reject_excluded_address(stream.local_addr()?)?;
     #[cfg(feature = "nat-lab-test-hooks")]
     eprintln!(
         "TCP_DIAL_CONNECTED local={} remote={}",
@@ -1686,6 +1816,10 @@ fn ensure_channel_from(
     target: SocketAddr,
     source: Option<SocketAddr>,
 ) -> io::Result<Arc<Mutex<Channel>>> {
+    reject_excluded_address(target)?;
+    if let Some(source) = source {
+        reject_excluded_address(source)?;
+    }
     let channel = {
         let mut channels = shared.channels.lock().unwrap();
         if !channels.contains_key(&target) && channels.len() >= MAX_CIRCUITS {
@@ -1709,10 +1843,19 @@ fn ensure_channel_from(
                 tokio::spawn(async move {
                     let dial_guard = dial_guard;
                     let connecting=tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        reject_excluded_address(target)?;
                         if shared.reuse_local_port {
                             connect_from_listener(source.unwrap_or(shared.local_for(target)?), target).await
                         } else {
-                            TcpStream::connect(target).await
+                            let wildcard = if target.is_ipv4() {
+                                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+                            } else {
+                                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+                            };
+                            check_tcp_route(wildcard, target)?;
+                            let stream = TcpStream::connect(target).await?;
+                            reject_excluded_address(stream.local_addr()?)?;
+                            Ok(stream)
                         }
                     });
                     let result=tokio::select! {
@@ -1795,7 +1938,11 @@ fn remove_channel(shared: &Shared, peer: SocketAddr, channel: &Arc<Mutex<Channel
 /// installed entry for `peer` AND has not been activated (e.g. by a racing
 /// inbound simultaneous-open socket). Returns `true` if `channel` remained
 /// inactive, or `false` if it was already activated.
-fn remove_inactive_channel(shared: &Shared, peer: SocketAddr, channel: &Arc<Mutex<Channel>>) -> bool {
+fn remove_inactive_channel(
+    shared: &Shared,
+    peer: SocketAddr,
+    channel: &Arc<Mutex<Channel>>,
+) -> bool {
     let still_inactive;
     {
         let mut channels = shared.channels.lock().unwrap();
@@ -2001,6 +2148,8 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
         if early_cancel.as_ref().is_some_and(|cancel|*cancel.borrow()) {return Err(io::Error::new(io::ErrorKind::Interrupted,"TCP attempt canceled"));}
         configure_tcp_stream(&stream)?;
         let socket_local = stream.local_addr()?;
+        reject_excluded_address(socket_local)?;
+        reject_excluded_address(stream.peer_addr()?)?;
         // This guard follows the real connected socket while its carrier
         // preface is still pending. A tentative lease may release physical
         // punching now without exposing the circuit for QUIC packets.
@@ -2026,6 +2175,7 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
         let mut preface = vec![0; if local.is_ipv4() { 6 } else { 18 }];
         tokio::select! {
             result = async {
+                reject_excluded_address(advertised)?;
                 tokio::time::timeout(std::time::Duration::from_secs(5), stream.write_all(&encode(advertised)))
                     .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP preface write timeout"))??;
                 tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_exact(&mut preface))
@@ -2054,6 +2204,7 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
             let peer = if channels.contains_key(&socket_peer) {
                 socket_peer
             } else if (!shared.punching || socket_peer.port() != remote.port())
+                && !is_excluded_virtual_ip(remote.ip())
                 && channels.contains_key(&remote)
             {
                 remote
@@ -2115,6 +2266,12 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
         let (writer_stop_tx, mut writer_stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (mut reader, mut writer) = stream.into_split();
         let traffic = shared.traffic.clone();
+        let check_path = move || -> io::Result<()> {
+            reject_excluded_address(socket_local)?;
+            reject_excluded_address(socket_peer)?;
+            reject_excluded_address(peer)
+        };
+        let mut exclusions = watch_virtual_network_exclusion_epoch();
         let mut writer_task = tokio::spawn(async move {
             let mut write_buf = BytesMut::with_capacity(IO_BUFFER_CAPACITY);
             let mut deferred: Option<QueuedPacket> = None;
@@ -2170,9 +2327,15 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
                         Err(_) => break,
                     }
                 }
-                tokio::time::timeout(Duration::from_secs(5), writer.write_all(&write_buf))
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP write timeout"))??;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::select! {
+                        biased;
+                        _ = wait_flag(&mut writer_cancel) => Err(io::Error::other("TCP circuit canceled")),
+                        _ = wait_flag(&mut writer_shutdown) => Err(io::ErrorKind::BrokenPipe.into()),
+                        _ = &mut writer_stop_rx => Err(io::ErrorKind::BrokenPipe.into()),
+                        result = write_checked_batch(&writer, &write_buf, check_path) => result,
+                    }
+                }).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP write timeout"))??;
                 write_buf.clear();
                 if write_buf.capacity() > MAX_WRITE_BUF_RETAIN_CAPACITY {
                     write_buf = BytesMut::with_capacity(IO_BUFFER_CAPACITY);
@@ -2197,6 +2360,13 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
         );
         let mut writer_finished = false;
         let read_result = tokio::select! {
+            result = async {
+                use n0_watcher::Watcher;
+                loop {
+                    check_path()?;
+                    exclusions.updated().await.map_err(io::Error::other)?;
+                }
+            } => result,
             result = read_packets => result,
             result = &mut writer_task => {
                 writer_finished = true;
@@ -2205,7 +2375,10 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
             _ = wait_flag(&mut shutdown) => Err(io::Error::new(io::ErrorKind::Interrupted, "TCP endpoint closed")),
             _ = wait_flag(&mut circuit_cancel) => Err(io::Error::new(io::ErrorKind::Interrupted, "TCP attempt canceled")),
         };
-        if !writer_finished {
+        if !writer_finished && check_path().is_err() {
+            writer_task.abort();
+            let _ = writer_task.await;
+        } else if !writer_finished {
             let _ = writer_stop_tx.send(());
             if tokio::time::timeout(Duration::from_millis(250), &mut writer_task)
                 .await
@@ -2252,6 +2425,130 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn virtual_network_exclusions_block_tcp_candidates_and_dials() {
+        use iroh::address_scope::{
+            VirtualNetworkExclusionSpec, register_virtual_network_exclusion,
+        };
+        use netwatch::interfaces::{
+            Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, State,
+        };
+
+        let _exclusion = register_virtual_network_exclusion(VirtualNetworkExclusionSpec {
+            ipv4_cidrs: vec![
+                (Ipv4Addr::new(100, 127, 248, 0), 24),
+                (Ipv4Addr::new(127, 127, 248, 0), 24),
+            ],
+            ..Default::default()
+        });
+        let excluded: SocketAddr = "100.127.248.2:4433".parse().unwrap();
+        let excluded_loopback: SocketAddr = "127.127.248.2:4433".parse().unwrap();
+        let allowed: SocketAddr = "192.168.249.2:4433".parse().unwrap();
+        let state = State::from_interfaces(
+            vec![Interface::from_spec(InterfaceSpec {
+                name: "tcp-exclusion-test".into(),
+                index: 4_000_000_002,
+                is_up: true,
+                kind: InterfaceKind::Regular,
+                addrs: vec![
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::new(100, 127, 248, 2), 24).unwrap()),
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::new(127, 0, 0, 1), 8).unwrap()),
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 249, 2), 24).unwrap()),
+                ],
+                ..Default::default()
+            })],
+            None,
+        );
+        let locals = [
+            excluded,
+            excluded_loopback,
+            allowed,
+            "0.0.0.0:4433".parse().unwrap(),
+        ];
+        let initial = initial_advertisable_tcp_addrs(&locals);
+        let collected = collect_advertisable_tcp_addrs(&locals, &state, Some(excluded));
+        for candidates in [&initial, &collected] {
+            let addresses: Vec<_> = candidates
+                .iter()
+                .map(|addr| TcpTransport::socket_addr(addr).unwrap())
+                .collect();
+            assert!(!addresses.contains(&excluded));
+            assert!(!addresses.contains(&excluded_loopback));
+            assert!(addresses.contains(&allowed));
+        }
+
+        let transport =
+            TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default())).with_punching();
+        let _endpoint = transport.bind().unwrap();
+        let local = transport.bound_socket_addr().unwrap();
+        let assert_denied = |error: io::Error| {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                error.to_string(),
+                "excluded MioCube virtual network address"
+            );
+        };
+        assert_denied(transport.prime(excluded).err().unwrap());
+        assert_denied(transport.prime_from(excluded, local).err().unwrap());
+        assert_denied(transport.prime_from(allowed, excluded).err().unwrap());
+        assert_denied(
+            TcpTransport::listen(excluded, Arc::new(Traffic::default()))
+                .bind()
+                .err()
+                .unwrap(),
+        );
+        assert_denied(connect_from_listener(local, excluded).await.err().unwrap());
+        assert_denied(
+            connect_from_listener(excluded, allowed)
+                .await
+                .err()
+                .unwrap(),
+        );
+        let shared = transport.shared.lock().unwrap().upgrade().unwrap();
+        assert_denied(ensure_channel(&shared, excluded).err().unwrap());
+        assert!(!TcpSender(shared).is_valid_send_addr(&TcpTransport::address(excluded)));
+    }
+
+    #[tokio::test]
+    async fn exclusion_cancels_a_backpressured_batch_without_draining() {
+        use iroh::address_scope::{
+            VirtualNetworkExclusionSpec, register_virtual_network_exclusion,
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (client, accepted) = tokio::try_join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        )
+        .unwrap();
+        let (mut reader, _) = accepted;
+        socket2::SockRef::from(&client)
+            .set_send_buffer_size(4096)
+            .unwrap();
+        socket2::SockRef::from(&reader)
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        let (_, writer) = client.into_split();
+        let logical = SocketAddr::from(([192, 0, 2, 194], 4433));
+        let batch = vec![0x75; 4 * 1024 * 1024];
+        let pending = write_checked_batch(&writer, &batch, || reject_excluded_address(logical));
+        tokio::pin!(pending);
+        let mut prefix = [0; 1];
+        tokio::select! {
+            res = &mut pending => panic!("write unexpectedly completed: {res:?}"),
+            res = reader.read_exact(&mut prefix) => { res.unwrap(); }
+        }
+        assert_eq!(prefix, [0x75]);
+        let _guard = register_virtual_network_exclusion(VirtualNetworkExclusionSpec {
+            ipv4_cidrs: vec![(Ipv4Addr::new(192, 0, 2, 194), 32)],
+            ..Default::default()
+        });
+        let error = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
 
     async fn open_carrier() -> (Box<dyn CustomEndpoint>, TcpStream) {
         let transport = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()));
@@ -2330,8 +2627,8 @@ mod tests {
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         ] {
-            let transport = TcpTransport::listen((ip, 0).into(), Arc::new(Traffic::default()))
-                .with_punching();
+            let transport =
+                TcpTransport::listen((ip, 0).into(), Arc::new(Traffic::default())).with_punching();
             let endpoint = transport.bind().unwrap();
             let listener = TcpListener::bind((ip, 0)).await.unwrap();
             let lease = transport.prime(listener.local_addr().unwrap()).unwrap();
@@ -2379,7 +2676,9 @@ mod tests {
         .await
         .expect("the outgoing preface must fail while its preparation is still held");
 
-        let mut incoming = TcpStream::connect(transport.bound_addr().unwrap()).await.unwrap();
+        let mut incoming = TcpStream::connect(transport.bound_addr().unwrap())
+            .await
+            .unwrap();
         incoming.read_exact(&mut preface).await.unwrap();
         incoming.write_all(&encode(peer_address)).await.unwrap();
         incoming.write_all(b"\0\x07witness").await.unwrap();
@@ -2399,10 +2698,14 @@ mod tests {
         assert_eq!(&packet, b"witness");
 
         drop(lease);
-        let closed = tokio::time::timeout(std::time::Duration::from_secs(1), incoming.read(&mut [0]))
-            .await.unwrap();
-        assert!(matches!(closed, Ok(0))
-            || closed.is_err_and(|error| error.kind() == io::ErrorKind::ConnectionReset));
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_secs(1), incoming.read(&mut [0]))
+                .await
+                .unwrap();
+        assert!(
+            matches!(closed, Ok(0))
+                || closed.is_err_and(|error| error.kind() == io::ErrorKind::ConnectionReset)
+        );
         drop(endpoint);
     }
 
@@ -2427,8 +2730,10 @@ mod tests {
 
     #[test]
     fn tcp_advertisements_block_forbidden_ips_and_sort_by_address_scope() {
+        use netwatch::interfaces::{
+            Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, Ipv6AddrFlags, Ipv6Net, State,
+        };
         use std::net::{IpAddr, Ipv6Addr};
-        use netwatch::interfaces::{Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, Ipv6AddrFlags, Ipv6Net, State};
 
         let make_iface = |name: &str,
                           friendly: Option<&str>,
@@ -2456,7 +2761,9 @@ mod tests {
                     InterfaceKind::Tunnel,
                     false,
                     10,
-                    vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 5), 32).unwrap())],
+                    vec![IpNet::V4(
+                        Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 5), 32).unwrap(),
+                    )],
                 ),
                 make_iface(
                     "wg0",
@@ -2464,7 +2771,9 @@ mod tests {
                     InterfaceKind::Tunnel,
                     false,
                     11,
-                    vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(10, 9, 0, 2), 24).unwrap())],
+                    vec![IpNet::V4(
+                        Ipv4Net::new(Ipv4Addr::new(10, 9, 0, 2), 24).unwrap(),
+                    )],
                 ),
                 make_iface(
                     "docker0",
@@ -2472,7 +2781,9 @@ mod tests {
                     InterfaceKind::VirtualBridge,
                     false,
                     12,
-                    vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(172, 17, 0, 1), 16).unwrap())],
+                    vec![IpNet::V4(
+                        Ipv4Net::new(Ipv4Addr::new(172, 17, 0, 1), 16).unwrap(),
+                    )],
                 ),
                 make_iface(
                     "eth0",
@@ -2490,7 +2801,8 @@ mod tests {
                             flags: Ipv6AddrFlags::default(),
                         },
                         IpNet::V6 {
-                            net: Ipv6Net::new("fd00:10::25".parse::<Ipv6Addr>().unwrap(), 64).unwrap(),
+                            net: Ipv6Net::new("fd00:10::25".parse::<Ipv6Addr>().unwrap(), 64)
+                                .unwrap(),
                             scope_id: 0,
                             flags: Ipv6AddrFlags::default(),
                         },
@@ -2531,7 +2843,10 @@ mod tests {
         }
 
         // State-backed collection: PrivateLan (default eth0 -> docker0) -> Public (external) -> Overlay (wg0, tailscale0)
-        let external = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 9)), 4433));
+        let external = Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 9)),
+            4433,
+        ));
         let advertised: Vec<SocketAddr> =
             collect_advertisable_tcp_addrs(&wildcard_locals, &state, external)
                 .iter()
@@ -2632,7 +2947,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_framed_packets_survives_idle_beyond_partial_timeout_and_rejects_stalled_half_frame()
-    {
+     {
         let (mut writer, mut reader) = tokio::io::duplex(4096);
         let (incoming_tx, mut incoming_rx) = tokio::sync::mpsc::channel(32);
         let traffic = Arc::new(Traffic::default());
@@ -2701,10 +3016,10 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[tokio::test]
     async fn path_abandoned_closes_retained_circuit_and_spares_pending_handshake() {
-        let server = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()))
-            .with_punching();
-        let client = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()))
-            .with_punching();
+        let server =
+            TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default())).with_punching();
+        let client =
+            TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default())).with_punching();
         let _server_ep = server.bind().expect("bind server");
         let client_ep = client.bind().expect("bind client");
         let client_sender = client_ep.create_sender();
@@ -3055,7 +3370,11 @@ mod tests {
         let (tx1, rx1) = mpsc::channel(4);
         let active_ch = channel(tx1, rx1);
         active_ch.lock().unwrap().active = true;
-        shared.channels.lock().unwrap().insert(peer, active_ch.clone());
+        shared
+            .channels
+            .lock()
+            .unwrap()
+            .insert(peer, active_ch.clone());
         assert!(!remove_inactive_channel(&shared, peer, &active_ch));
         assert!(
             shared
@@ -3090,10 +3409,10 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[tokio::test]
     async fn path_abandoned_during_pending_lease_retires_circuit_when_lease_finishes() {
-        let server = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()))
-            .with_punching();
-        let client = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()))
-            .with_punching();
+        let server =
+            TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default())).with_punching();
+        let client =
+            TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default())).with_punching();
         let _server_ep = server.bind().expect("bind server");
         let client_ep = client.bind().expect("bind client");
         let client_sender = client_ep.create_sender();

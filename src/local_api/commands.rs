@@ -3,8 +3,12 @@ use std::{
     net::SocketAddr,
 };
 
-use iroh::{EndpointAddr, EndpointId, endpoint::UdpObservation};
-use n0_watcher::Watcher as _;
+use iroh::{EndpointAddr, EndpointId};
+use miocube_core::virtual_network::{
+    acl_conntrack::SelectorError,
+    ip_pool::{CidrError, PoolError},
+};
+use miocube_types::virtual_network::{SubnetAcceptMode, VirtualNetworkStatusDto};
 use p2panda_core::{Hash, VerifyingKey};
 use sqlx::Row;
 use tokio::sync::mpsc;
@@ -12,13 +16,15 @@ use tokio::sync::mpsc;
 use crate::{
     daily_management::ManagementAction,
     device_operation::DeviceAction,
-    forwarding::{Protocol, ServeProtocol, ServeRule, ServeWhitelist},
+    forwarding::{Protocol, ServeProtocol, ServeRuleError, ServeWhitelist},
     native_client::DeviceAlias,
+    native_forwarding::ServeEdit,
     netcheck::{
         self, NatObservation, NetcheckConfig, NetcheckProbe, NetcheckSummaryCode, NetworkProbe,
         ObservedEndpoint, ProbeFuture,
     },
-    service_policy::{self, Service},
+    service_policy::{self, PolicyError, Service},
+    virtual_network::VirtualNetworkError,
     windows_service::user_protocol::format_admission_request_id,
 };
 
@@ -37,45 +43,11 @@ const ACL_SERVICES: [(AclService, Service); 8] = [
 
 /// Netcheck reports evidence from the running endpoint rather than treating a
 /// successful local socket bind as proof of externally reachable UDP.
-struct HostProbe(Option<UdpObservation>);
+struct HostProbe(NatObservation);
 
 impl NetcheckProbe for HostProbe {
     fn observe_nat(&self) -> ProbeFuture<'_, NatObservation> {
-        Box::pin(async {
-            let Some(
-                observation @ UdpObservation::Fresh {
-                    addresses,
-                    mapping_varies_by_dest,
-                    ..
-                },
-            ) = &self.0
-            else {
-                return NatObservation::default();
-            };
-            if !observation.is_fresh() {
-                return NatObservation::default();
-            }
-            let observed = |address: SocketAddr| ObservedEndpoint {
-                address,
-                // The runtime report combines its mapping observations. It
-                // does not establish a separate comparison for each family.
-                mapping_varies_by_dest_ip: None,
-            };
-            NatObservation {
-                ipv4: addresses
-                    .iter()
-                    .copied()
-                    .find(SocketAddr::is_ipv4)
-                    .map(observed),
-                ipv6: addresses
-                    .iter()
-                    .copied()
-                    .find(SocketAddr::is_ipv6)
-                    .map(observed),
-                mapping_varies_by_dest_ip: *mapping_varies_by_dest,
-                ..Default::default()
-            }
-        })
+        Box::pin(async { self.0.clone() })
     }
 
     fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, Option<Duration>> {
@@ -153,7 +125,9 @@ impl LocalApiServer {
             Request::Status => return Ok(self.status(tier).await),
             Request::Netcheck => {
                 return Ok(Response::Netcheck {
-                    report: self.netcheck(unix_diagnostics_only(self.host_mode, tier)).await,
+                    report: self
+                        .netcheck(unix_diagnostics_only(self.host_mode, tier))
+                        .await,
                 });
             }
             Request::ExportRedactedLog { max_bytes } => {
@@ -417,8 +391,12 @@ impl LocalApiServer {
             }
             Request::AclGet => acl_get(client).await,
             Request::AclSetService { service, enabled } => {
-                let _update = Exclusive::begin(&self.serve_update)?;
-                set_service(client, parse_service(service)?, *enabled, &self.data_dir).await
+                let service = parse_service(service)?;
+                let _update = match service {
+                    Service::TcpForward | Service::UdpForward => None,
+                    _ => Some(Exclusive::begin(&self.serve_update)?),
+                };
+                set_service(client, service, *enabled, &self.data_dir).await
             }
             Request::AclSetPeerRule {
                 peer,
@@ -436,7 +414,6 @@ impl LocalApiServer {
                 label,
                 allowed_peers,
             } => {
-                let _update = Exclusive::begin(&self.serve_update)?;
                 let (protocol, target) = parse_serve_target(target)?;
                 let candidates = peers(client).await;
                 let mut allowed = BTreeSet::new();
@@ -447,18 +424,11 @@ impl LocalApiServer {
                 Ok(Response::Ok)
             }
             Request::ServeRemove { target } => {
-                let _update = Exclusive::begin(&self.serve_update)?;
-                let target = parse_serve_target(target)?;
-                edit_serve_rules(client, "could not remove the serve target", |rules| {
-                    let id = rules
-                        .rules()
-                        .iter()
-                        .find(|rule| (rule.protocol, rule.target) == target)
-                        .map(|rule| rule.id.clone())
-                        .ok_or_else(|| error(Code::NotFound, "serve target is not registered"))?;
-                    remove_serve_rule_from(rules, &id)
-                })
-                .await?;
+                let (protocol, target) = parse_serve_target(target)?;
+                client
+                    .update_serve_config(ServeEdit::RemoveTarget { protocol, target })
+                    .await
+                    .map_err(serve_failure("could not remove the serve target"))?;
                 Ok(Response::Ok)
             }
             Request::ForwardList => Ok(Response::Forwards {
@@ -523,6 +493,20 @@ impl LocalApiServer {
                 Ok(Response::Ok)
             }
             Request::AdminAction { action } => admin(client, action).await,
+            Request::VirtualNetworkStatus
+            | Request::VirtualNetworkAcl { .. }
+            | Request::SetVirtualNetworkEnabled { .. }
+            | Request::ClaimVirtualIp { .. }
+            | Request::AcceptSubnetRoute { .. }
+            | Request::SetVirtualNetworkPool { .. }
+            | Request::SetVirtualIpRule { .. }
+            | Request::SetSubnetRule { .. }
+            | Request::AdvertiseSubnetRoute { .. }
+            | Request::WithdrawSubnetRoute { .. }
+            | Request::ApproveSubnetRoute { .. }
+            | Request::RevokeSubnetRoute { .. } => {
+                local_virtual_network(client, tier, request).await
+            }
             Request::Ping { .. }
             | Request::Status
             | Request::Netcheck
@@ -607,10 +591,10 @@ async fn build_host_netcheck(
         Some(client) => {
             let runtime = client.runtime();
             let config = runtime.node.lock().await.resource_configuration().ok();
-            let observation = runtime.resources.endpoint().udp_observation().get();
-            (config, Some(observation))
+            let observation = NatObservation::from_endpoint(runtime.resources.endpoint());
+            (config, observation)
         }
-        None => (None, None),
+        None => (None, NatObservation::default()),
     };
     let report = netcheck::run_netcheck(NetcheckConfig {
         relay_urls: config
@@ -830,73 +814,404 @@ fn parse_service(name: &str) -> ApiResult<Service> {
 }
 
 pub(super) async fn active_services(client: &NativeClient) -> Vec<String> {
-    local_service_states(client)
+    let mut services: Vec<_> = client
+        .active_local_services()
         .await
         .into_iter()
-        .filter(|state| state.active)
-        .map(|state| service_name(state.service).to_owned())
-        .collect()
-}
-
-struct LocalServiceState {
-    service: Service,
-    active: bool,
-    switch_on: bool,
-}
-
-fn service_switch_on(row: &serde_json::Value) -> bool {
-    row["master_enabled"]
-        .as_bool()
-        .unwrap_or(row["enabled"] == true)
-}
-
-async fn local_service_states(client: &NativeClient) -> Vec<LocalServiceState> {
-    let Ok(status) = client.service_status().await else {
-        return Vec::new();
-    };
-    let mut switches: Vec<_> = status["services"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|row| {
-            let service = parse_service(row["service"].as_str()?).ok()?;
-            Some(LocalServiceState {
-                service,
-                active: row["enabled"].as_bool()?,
-                switch_on: service_switch_on(row),
-            })
-        })
+        .map(|service| service_name(service).to_owned())
         .collect();
-    let enabled = client.desktop_stream_status().enabled;
-    switches.push(LocalServiceState {
-        service: Service::DesktopStream,
-        active: enabled,
-        switch_on: enabled,
-    });
-    switches
+    if client.virtual_network_status().await.enabled {
+        services.push("virtual_network".to_owned());
+    }
+    services
+}
+
+async fn local_virtual_network(
+    client: &NativeClient,
+    tier: LocalApiAccessTier,
+    request: &Request,
+) -> ApiResult {
+    use UserControlRequest as User;
+
+    let request = match request {
+        Request::VirtualNetworkStatus => User::VirtualNetworkStatus,
+        Request::VirtualNetworkAcl { provider } => User::VirtualNetworkAcl {
+            provider: *provider,
+        },
+        Request::SetVirtualNetworkEnabled { enabled } => {
+            User::SetVirtualNetworkEnabled { enabled: *enabled }
+        }
+        Request::ClaimVirtualIp {
+            ipv4_salt,
+            ipv6_salt,
+        } => {
+            client
+                .runtime()
+                .virtual_network
+                .reject_guest()
+                .map_err(|err| virtual_network_failure(err.into()))?;
+            let status = client
+                .claim_virtual_network_ip_salt(*ipv4_salt, *ipv6_salt)
+                .await
+                .map_err(virtual_network_failure)?;
+            return Ok(Response::VirtualNetworkStatus {
+                status: virtual_network_status_for_caller(status, tier),
+            });
+        }
+        Request::AcceptSubnetRoute {
+            route_id,
+            enabled,
+            via6,
+        } => User::AcceptSubnetRoute {
+            route_id: route_id.clone(),
+            enabled: *enabled,
+            via6: *via6,
+        },
+        Request::SetVirtualNetworkPool {
+            ipv4_cidr,
+            ula_prefix,
+        } => User::SetVirtualNetworkPool {
+            ipv4_cidr: ipv4_cidr.clone(),
+            ula_prefix: ula_prefix.clone(),
+        },
+        Request::SetVirtualIpRule {
+            provider,
+            peer,
+            selector,
+            effect,
+        } => User::SetVirtualIpRule {
+            provider: *provider,
+            peer: *peer,
+            selector: selector.clone(),
+            effect: *effect,
+        },
+        Request::SetSubnetRule {
+            provider,
+            route_id,
+            peer,
+            sub_prefix,
+            selector,
+            effect,
+        } => User::SetSubnetRule {
+            provider: *provider,
+            route_id: route_id.clone(),
+            peer: *peer,
+            sub_prefix: sub_prefix.clone(),
+            selector: selector.clone(),
+            effect: *effect,
+        },
+        Request::AdvertiseSubnetRoute {
+            prefix,
+            route_id,
+            backup_for_route_id,
+            label,
+        } => User::AdvertiseSubnetRoute {
+            prefix: prefix.clone(),
+            route_id: route_id.clone(),
+            backup_for_route_id: backup_for_route_id.clone(),
+            label: label.clone(),
+        },
+        Request::WithdrawSubnetRoute { offer_id } => User::WithdrawSubnetRoute {
+            offer_id: *offer_id,
+        },
+        Request::ApproveSubnetRoute {
+            offer_id,
+            approve_as_backup_for,
+            priority,
+        } => User::ApproveSubnetRoute {
+            offer_id: *offer_id,
+            approve_as_backup_for: approve_as_backup_for.clone(),
+            priority: *priority,
+        },
+        Request::RevokeSubnetRoute { offer_id } => User::RevokeSubnetRoute {
+            offer_id: *offer_id,
+        },
+        _ => unreachable!("only virtual-network requests reach this adapter"),
+    };
+    Ok(match call_virtual_network(client, tier, request).await? {
+        UserControlResponse::Ok => Response::Ok,
+        UserControlResponse::VirtualNetworkStatus { status } => {
+            Response::VirtualNetworkStatus { status }
+        }
+        UserControlResponse::VirtualNetworkAcl { snapshot } => {
+            Response::VirtualNetworkAcl { snapshot }
+        }
+        UserControlResponse::SubnetRouteAcceptance { route } => {
+            Response::SubnetRouteAcceptance { route }
+        }
+        UserControlResponse::SubnetOfferCreated { offer_id } => {
+            Response::SubnetOfferCreated { offer_id }
+        }
+        UserControlResponse::SubnetRouteApproved { route_id, site_id } => {
+            Response::SubnetRouteApproved { route_id, site_id }
+        }
+        _ => unreachable!("virtual networking returns only virtual-network responses or Ok"),
+    })
+}
+
+/// Shared dispatch after the transport has checked the request's minimum tier.
+pub(crate) async fn call_virtual_network(
+    client: &NativeClient,
+    tier: LocalApiAccessTier,
+    request: UserControlRequest,
+) -> ApiResult<UserControlResponse> {
+    use UserControlRequest as User;
+    use UserControlResponse as Reply;
+
+    let runtime = client.runtime();
+    authorize_virtual_network_target(
+        tier,
+        &request,
+        VerifyingKeyId::from_bytes(*runtime.virtual_network.local_verifying_key().as_bytes()),
+        |id| {
+            runtime
+                .virtual_network
+                .is_local_offer_owner(crate::virtual_network::SubnetOfferTarget::Id(id))
+                .map_err(virtual_network_failure)
+        },
+    )?;
+    if !matches!(request, User::VirtualNetworkStatus) {
+        runtime
+            .virtual_network
+            .reject_guest()
+            .map_err(|err| virtual_network_failure(err.into()))?;
+    }
+    match request {
+        User::VirtualNetworkStatus => Ok(Reply::VirtualNetworkStatus {
+            status: virtual_network_status_for_caller(client.virtual_network_status().await, tier),
+        }),
+        User::VirtualNetworkAcl { provider } => {
+            let provider = provider.map(virtual_network_key).transpose()?;
+            let snapshot = client
+                .get_virtual_network_acl(provider)
+                .await
+                .map_err(virtual_network_failure)?;
+            Ok(Reply::VirtualNetworkAcl { snapshot })
+        }
+        User::SetVirtualNetworkEnabled { enabled } => {
+            let status = client
+                .set_virtual_network_enabled(enabled)
+                .await
+                .map_err(virtual_network_failure)?;
+            Ok(Reply::VirtualNetworkStatus {
+                status: virtual_network_status_for_caller(status, tier),
+            })
+        }
+        User::AcceptSubnetRoute {
+            route_id,
+            enabled,
+            via6,
+        } => {
+            let route = if enabled {
+                let mode = if via6 {
+                    SubnetAcceptMode::Via6
+                } else {
+                    SubnetAcceptMode::BareIpv4
+                };
+                client
+                    .accept_virtual_network_route(route_id, mode, None)
+                    .await
+                    .map_err(virtual_network_failure)?
+            } else {
+                client
+                    .unaccept_virtual_network_route_view(route_id)
+                    .await
+                    .map_err(virtual_network_failure)?
+            };
+            Ok(Reply::SubnetRouteAcceptance { route })
+        }
+        User::SetVirtualNetworkPool {
+            ipv4_cidr,
+            ula_prefix,
+        } => {
+            let status = client
+                .set_virtual_network_pool(ipv4_cidr, ula_prefix)
+                .await
+                .map_err(virtual_network_failure)?;
+            Ok(Reply::VirtualNetworkStatus {
+                status: virtual_network_status_for_caller(status, tier),
+            })
+        }
+        User::SetVirtualIpRule {
+            provider,
+            peer,
+            selector,
+            effect,
+        } => {
+            let provider = provider.map(virtual_network_key).transpose()?;
+            let snapshot = client
+                .update_virtual_ip_rule(provider, virtual_network_key(peer)?, selector, effect)
+                .await
+                .map_err(virtual_network_failure)?;
+            Ok(Reply::VirtualNetworkAcl { snapshot })
+        }
+        User::SetSubnetRule {
+            provider,
+            route_id,
+            peer,
+            sub_prefix,
+            selector,
+            effect,
+        } => {
+            let provider = provider.map(virtual_network_key).transpose()?;
+            let snapshot = client
+                .update_subnet_rule(
+                    provider,
+                    route_id,
+                    virtual_network_key(peer)?,
+                    sub_prefix,
+                    selector,
+                    effect,
+                )
+                .await
+                .map_err(virtual_network_failure)?;
+            Ok(Reply::VirtualNetworkAcl { snapshot })
+        }
+        User::AdvertiseSubnetRoute {
+            prefix,
+            route_id,
+            backup_for_route_id,
+            label,
+        } => {
+            let offer_id = client
+                .advertise_virtual_network_offer(prefix, label, route_id, backup_for_route_id)
+                .await
+                .map_err(virtual_network_failure)?;
+            Ok(Reply::SubnetOfferCreated { offer_id })
+        }
+        User::WithdrawSubnetRoute { offer_id } => {
+            client
+                .withdraw_virtual_network_offer(*offer_id.as_bytes())
+                .await
+                .map_err(virtual_network_failure)?;
+            Ok(Reply::Ok)
+        }
+        User::ApproveSubnetRoute {
+            offer_id,
+            approve_as_backup_for,
+            priority,
+        } => {
+            let (route_id, site_id) = client
+                .approve_virtual_network_offer(
+                    *offer_id.as_bytes(),
+                    approve_as_backup_for,
+                    priority,
+                )
+                .await
+                .map_err(virtual_network_failure)?;
+            Ok(Reply::SubnetRouteApproved { route_id, site_id })
+        }
+        User::RevokeSubnetRoute { offer_id } => {
+            client
+                .revoke_virtual_network_offer(*offer_id.as_bytes())
+                .await
+                .map_err(virtual_network_failure)?;
+            Ok(Reply::Ok)
+        }
+        _ => unreachable!("only authorized virtual-network requests reach this dispatcher"),
+    }
+}
+
+fn virtual_network_status_for_caller(
+    mut status: VirtualNetworkStatusDto,
+    tier: LocalApiAccessTier,
+) -> VirtualNetworkStatusDto {
+    // The host-side flags already account for membership, network management
+    // rights and, for pool changes, genesis custody.
+    status.can_manage_local &= tier != ReadOnly;
+    status.can_manage_pool &= tier == Admin;
+    status.can_approve_routes &= tier == Admin;
+    status.can_edit_remote_acl &= tier == Admin;
+    status.can_edit_pool &= tier == Admin;
+    status.can_manage_routes &= tier != ReadOnly;
+    status
+}
+
+fn virtual_network_key(id: VerifyingKeyId) -> ApiResult<VerifyingKey> {
+    // The IPC codec already requires a full key ID. Aliases are resolved by
+    // callers before constructing a request; None is the local-provider form.
+    key(NodeId::from_bytes(*id.as_bytes()))
+}
+
+/// The transport has already enforced the command tier. Both IPC protocols
+/// use this second gate for operations whose privilege depends on the target.
+pub(super) fn authorize_virtual_network_target(
+    tier: LocalApiAccessTier,
+    request: &UserControlRequest,
+    local: VerifyingKeyId,
+    is_local_offer: impl FnOnce(DigestId) -> ApiResult<bool>,
+) -> ApiResult<()> {
+    if tier == Admin {
+        return Ok(());
+    }
+    match request {
+        UserControlRequest::WithdrawSubnetRoute { offer_id } if !is_local_offer(*offer_id)? => {
+            Err(error(
+                Code::PermissionDenied,
+                "withdrawing a remote subnet offer requires local administrator access",
+            ))
+        }
+        UserControlRequest::SetVirtualIpRule {
+            provider: Some(provider),
+            ..
+        }
+        | UserControlRequest::SetSubnetRule {
+            provider: Some(provider),
+            ..
+        } if *provider != local => Err(error(
+            Code::PermissionDenied,
+            "editing a remote virtual-network provider requires local administrator access",
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn virtual_network_failure(err: ClientError) -> Failure {
+    use VirtualNetworkError::*;
+
+    if let Some(reason) = err.downcast_ref::<VirtualNetworkError>() {
+        let code = match reason {
+            Guest
+            | MembershipRequired
+            | GenesisCustodyRequired
+            | NetworkManageRequired
+            | NotOfferProvider => Code::PermissionDenied,
+            NotFound(_) => Code::NotFound,
+            AmbiguousOffer => Code::AmbiguousPeer,
+            NotPhysicalLan => Code::InvalidArgument,
+            Conflict(_) => Code::Conflict,
+        };
+        return error(code, reason.to_string());
+    }
+    if err.is::<CidrError>() || err.is::<PoolError>() || err.is::<SelectorError>() {
+        return error(Code::InvalidArgument, err.to_string());
+    }
+    if let Some(reason) = err.downcast_ref::<io::Error>()
+        && reason.kind() == io::ErrorKind::InvalidInput
+    {
+        return error(Code::InvalidArgument, reason.to_string());
+    }
+    if matches!(
+        err.downcast_ref::<PolicyError>(),
+        Some(PolicyError::Rejected)
+    ) {
+        return error(
+            Code::PermissionDenied,
+            "the signed virtual-network policy rejected the operation",
+        );
+    }
+    failed("virtual-network operation failed")(err)
 }
 
 async fn acl_get(client: &NativeClient) -> ApiResult {
-    let switches = local_service_states(client).await;
-    let runtime = client.runtime();
-    let node = runtime.node.lock().await;
-    let services = runtime.services.lock().await;
-    let access = services
-        .access_shared(&node)
-        .map_err(failed("could not read the service ACL"))?;
-    let services = ACL_SERVICES
+    let acl = local_acl(client, true, cfg!(windows)).await?;
+    let services = acl
+        .services
         .into_iter()
-        .map(|(wire, service)| {
-            let name = wire.as_str();
-            let rule = access.ledger.rule(access.local, service).rule;
-            let peer_rules = local_peer_rules(rule);
-            LocalApiServiceAclDto {
-                service: name.to_owned(),
-                enabled: switches
-                    .iter()
-                    .any(|state| state.service == service && state.switch_on),
-                peer_rules,
-            }
+        .map(|row| LocalApiServiceAclDto {
+            service: row.service.as_str().to_owned(),
+            enabled: row.enabled,
+            peer_rules: row.peer_rules,
         })
         .collect();
     Ok(Response::Acl { services })
@@ -908,25 +1223,8 @@ async fn set_peer_rule(
     service: Service,
     allowed: bool,
 ) -> ApiResult {
-    let runtime = client.runtime();
-    let current = {
-        let node = runtime.node.lock().await;
-        let services = runtime.services.lock().await;
-        let access = services
-            .access_shared(&node)
-            .map_err(failed("could not read the service ACL"))?;
-        access.ledger.rule(access.local, service)
-    };
-    let mut rule = current.rule;
-    if allowed {
-        rule.denied.remove(&peer);
-        rule.allowed.insert(peer);
-    } else {
-        rule.allowed.remove(&peer);
-        rule.denied.insert(peer);
-    }
     client
-        .set_service_rule(current.provider, service, current.revision, rule)
+        .set_local_service_peer_rule(service, peer, allowed)
         .await
         .map_err(failed("could not update the peer ACL"))?;
     Ok(Response::Ok)
@@ -951,10 +1249,13 @@ async fn set_service(
         return Ok(Response::Ok);
     }
 
-    let switches = local_service_states(client).await;
-    if switches
-        .iter()
-        .any(|state| state.service == service && enabled == state.switch_on)
+    let snapshot = client
+        .local_service_snapshot(true, cfg!(windows))
+        .await
+        .map_err(failed("could not read service status"))?;
+    if snapshot
+        .state(service)
+        .is_some_and(|state| state.configured == enabled)
     {
         return Ok(Response::Ok);
     }
@@ -1080,41 +1381,24 @@ fn local_peer_rules(rule: service_policy::ServiceRule) -> BTreeMap<NodeId, bool>
 
 async fn local_acl(
     client: &NativeClient,
-    access: &service_policy::ServiceAccess,
     clipboard_attached: bool,
     stream_supported: bool,
 ) -> ApiResult<LocalAclSnapshot> {
-    let status = client
-        .service_status()
+    let snapshot = client
+        .local_service_snapshot(clipboard_attached, stream_supported)
         .await
         .map_err(failed("could not read service status"))?;
-    let rows = status["services"]
-        .as_array()
-        .ok_or_else(|| error(Code::Internal, "invalid service status"))?;
+    let access = &snapshot.access;
     let services = ACL_SERVICES
         .into_iter()
         .map(|(service, native)| {
-            let row = rows
-                .iter()
-                .find(|row| row["service"] == service_name(native));
-            let (supported, enabled) = match service {
-                AclService::Files => (
-                    row.is_some_and(|row| row["capable"] == true),
-                    client.runtime().files.configured_enabled(),
-                ),
-                AclService::DesktopStream => {
-                    (stream_supported, client.desktop_stream_status().enabled)
-                }
-                _ => (
-                    row.is_some_and(|row| row["capable"] == true)
-                        && (service != AclService::Clipboard || clipboard_attached),
-                    row.is_some_and(service_switch_on),
-                ),
-            };
+            // A guest has only its invited row; the ACL matrix still has eight slots.
+            let state = snapshot.state(native).unwrap_or_default();
             AclServiceSummary {
                 service,
-                supported,
-                enabled,
+                supported: state.supported,
+                enabled: state.configured,
+                active: Some(state.active),
                 peer_rules: local_peer_rules(access.ledger.rule(access.local, native).rule),
             }
         })
@@ -1193,49 +1477,36 @@ pub(super) async fn set_host_remote_policy(
     Ok(())
 }
 
-static SERVE_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-async fn edit_serve_rules(
-    client: &NativeClient,
-    failure: &'static str,
-    edit: impl FnOnce(&mut ServeWhitelist) -> ApiResult<()> + Send,
-) -> ApiResult<()> {
-    let _edit = SERVE_EDIT.lock().await;
-    let mut rules = client.serve_whitelist();
-    edit(&mut rules)?;
-    client
-        .set_serve_whitelist(rules)
-        .await
-        .map_err(failed(failure))?;
-    Ok(())
+fn serve_failure(message: &'static str) -> impl FnOnce(ClientError) -> Failure {
+    move |err| match err.downcast_ref::<ServeRuleError>() {
+        Some(ServeRuleError::DuplicateRule) => error(Code::Conflict, "serve target already exists"),
+        Some(ServeRuleError::UnknownRule) => {
+            error(Code::NotFound, "serve target is not registered")
+        }
+        Some(ServeRuleError::InvalidRule | ServeRuleError::TooManyRules) => {
+            invalid("invalid serve target or whitelist is full")
+        }
+        None => failed(message)(err),
+    }
 }
 
 async fn add_serve_rule(
     client: &NativeClient,
-    protocol: ServeProtocol,
+    protocol: Protocol,
     target: SocketAddr,
     label: Option<&str>,
-    allowed: BTreeSet<VerifyingKey>,
+    allowed_peers: BTreeSet<VerifyingKey>,
 ) -> ApiResult<()> {
-    let mut rule = ServeRule::new(
-        serve_id(protocol, target),
-        label
-            .map(str::to_owned)
-            .unwrap_or_else(|| target.to_string()),
-        target,
-        protocol,
-    );
-    rule.enabled = true;
-    rule.allowed_peers = allowed;
-    edit_serve_rules(client, "could not add the serve target", move |rules| {
-        rules.add(rule).map_err(|err| match err {
-            crate::forwarding::ServeRuleError::DuplicateRule => {
-                error(Code::Conflict, "serve target already exists")
-            }
-            _ => invalid("invalid serve target or whitelist is full"),
+    client
+        .update_serve_config(ServeEdit::Add {
+            protocol,
+            target,
+            label,
+            allowed_peers,
         })
-    })
-    .await
+        .await
+        .map_err(serve_failure("could not add the serve target"))?;
+    Ok(())
 }
 
 pub(super) async fn add_host_serve_rule(
@@ -1264,26 +1535,19 @@ pub(super) async fn set_host_serve_rule_enabled(
     id: &str,
     enabled: bool,
 ) -> ApiResult<()> {
-    edit_serve_rules(client, "could not change the serve target", |rules| {
-        rules
-            .set_enabled(id, enabled)
-            .map_err(|_| error(Code::NotFound, "serve target is not registered"))
-    })
-    .await
-}
-
-fn remove_serve_rule_from(rules: &mut ServeWhitelist, id: &str) -> ApiResult<()> {
-    rules
-        .remove(id)
-        .ok_or_else(|| error(Code::NotFound, "serve target is not registered"))?;
+    client
+        .update_serve_config(ServeEdit::SetEnabled { id, enabled })
+        .await
+        .map_err(serve_failure("could not change the serve target"))?;
     Ok(())
 }
 
 pub(super) async fn remove_host_serve_rule(client: &NativeClient, id: &str) -> ApiResult<()> {
-    edit_serve_rules(client, "could not remove the serve target", |rules| {
-        remove_serve_rule_from(rules, id)
-    })
-    .await
+    client
+        .update_serve_config(ServeEdit::Remove(id))
+        .await
+        .map_err(serve_failure("could not remove the serve target"))?;
+    Ok(())
 }
 
 fn list_serve_rules(client: &NativeClient) -> Vec<ServeRuleSummary> {
@@ -1364,7 +1628,7 @@ pub async fn read_host_features(
     let access = host_access(client).await.ok();
     let (local_acl, remote_acl, guests) = if let Some(access) = &access {
         (
-            local_acl(client, access, clipboard_attached, stream_supported)
+            local_acl(client, clipboard_attached, stream_supported)
                 .await
                 .ok(),
             Some(remote_acl(access)),
@@ -1679,11 +1943,11 @@ pub(super) async fn revoke_host_guest(client: &NativeClient, id: &str) -> ApiRes
     Ok(())
 }
 
-fn parse_serve_target(value: &str) -> ApiResult<(ServeProtocol, SocketAddr)> {
+fn parse_serve_target(value: &str) -> ApiResult<(Protocol, SocketAddr)> {
     let (protocol, target) = match value.split_once("://") {
-        None => (ServeProtocol::Tcp, value),
-        Some(("tcp", target)) => (ServeProtocol::Tcp, target),
-        Some(("udp", target)) => (ServeProtocol::Udp, target),
+        None => (Protocol::Tcp, value),
+        Some(("tcp", target)) => (Protocol::Tcp, target),
+        Some(("udp", target)) => (Protocol::Udp, target),
         _ => return Err(invalid("serve target must select TCP or UDP")),
     };
     let target: SocketAddr = target
@@ -1695,10 +1959,6 @@ fn parse_serve_target(value: &str) -> ApiResult<(ServeProtocol, SocketAddr)> {
         ));
     }
     Ok((protocol, target))
-}
-
-fn serve_id(protocol: ServeProtocol, target: SocketAddr) -> String {
-    format!("{protocol:?}/{target}")
 }
 
 fn serve_entries(whitelist: &ServeWhitelist) -> Vec<LocalApiServeEntryDto> {

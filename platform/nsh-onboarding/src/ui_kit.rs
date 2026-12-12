@@ -13,8 +13,9 @@ use crate::ui_icons::{UiIcon, icon_view};
 
 pub const RADIUS_SM: f32 = 6.0;
 pub const RADIUS_MD: f32 = 10.0;
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
 pub const RADIUS_LG: f32 = 14.0;
-pub const RAIL_WIDTH: f32 = 64.0;
+pub const RAIL_WIDTH: f32 = 72.0;
 
 const fn color(hex: u32) -> Color {
     rgb(hex).to_packed()
@@ -263,6 +264,12 @@ pub enum Tone {
     Red,
 }
 
+impl Tone {
+    /// The v3 accent uses the existing blue tone.
+    #[allow(non_upper_case_globals)]
+    pub const Accent: Self = Self::Blue;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonVariant {
     Primary,
@@ -274,6 +281,7 @@ pub enum ButtonVariant {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressTone {
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     Running,
     Paused,
     Interrupted,
@@ -389,6 +397,23 @@ pub fn empty_state(title: impl AsRef<str>, detail: impl AsRef<str>, p: UiPalette
         .child(ui_text(detail, 12.5, FontWeight::NORMAL, p.text_2).text_center())
 }
 
+pub(super) const fn touch_height(android: bool, desktop: f32) -> f32 {
+    if android && desktop < 48.0 {
+        48.0
+    } else {
+        desktop
+    }
+}
+
+pub(super) const fn control_height(desktop: f32) -> f32 {
+    touch_height(cfg!(target_os = "android"), desktop)
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(super) const fn compact_android(android: bool, width: f32) -> bool {
+    android && width < 600.0
+}
+
 fn action(
     label: impl IntoReactive<Option<SharedString>>,
     variant: ButtonVariant,
@@ -424,7 +449,7 @@ fn action(
         .items_center()
         .justify_center()
         .gap(px(6.0))
-        .h(px(34.0))
+        .h(px(control_height(34.0)))
         .rounded(px(8.0))
         .text_size(px(13.0))
         .font_weight(FontWeight::MEDIUM)
@@ -461,7 +486,131 @@ pub fn action_button(
         .child(text(label))
 }
 
+pub fn action_button_sm(
+    label: impl AsRef<str>,
+    variant: ButtonVariant,
+    p: UiPalette,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    action_button(label, variant, true, on_press, p)
+        .h(px(control_height(29.0)))
+        .px(px(11.0))
+        .text_size(px(12.5))
+        .rounded(px(RADIUS_SM))
+}
+
+pub fn action_button_sm_disabled(
+    label: impl AsRef<str>,
+    variant: ButtonVariant,
+    p: UiPalette,
+) -> ButtonElement {
+    action_button_sm(label, variant, p, || {}).disabled(true)
+}
+
+pub fn action_button_xs(
+    label: impl AsRef<str>,
+    variant: ButtonVariant,
+    p: UiPalette,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    action_button(label, variant, true, on_press, p)
+        .h(px(control_height(25.0)))
+        .px(px(8.0))
+        .text_size(px(11.5))
+        .rounded(px(RADIUS_SM))
+}
+
+pub fn link_button(
+    label: impl Into<String>,
+    color: Color,
+    p: UiPalette,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    let label = SharedString::from(label.into());
+    button()
+        .accessibility_label(Some(label.clone()))
+        .on_press(on_press)
+        .items_center()
+        .justify_center()
+        .h(px(control_height(24.0)))
+        .px(px(4.0))
+        .rounded(px(RADIUS_SM))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .hover(|style| style.bg(p.bg_hover))
+        .focus_visible(|style| style.outline(px(2.0)).outline_color(p.accent))
+        .child(text(label))
+}
+
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
+pub fn chip_toggle_button(
+    label: impl Into<String>,
+    selected: bool,
+    disabled: bool,
+    p: UiPalette,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    let label = SharedString::from(label.into());
+    reactive_chip_toggle_button(
+        move || label.clone(),
+        move || selected,
+        disabled,
+        p,
+        on_press,
+    )
+}
+
+#[cfg(any(windows, test, not(feature = "host-runtime")))]
+pub fn reactive_chip_toggle_button(
+    label: impl Fn() -> SharedString + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+    disabled: bool,
+    p: UiPalette,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    let label = computed(label);
+    button()
+        .accessibility_label(move || Some(label.get()))
+        .selected(selected)
+        .disabled(disabled)
+        .on_press(on_press)
+        .items_center()
+        .justify_center()
+        .h(px(control_height(27.0)))
+        .px(px(9.0))
+        .rounded_full()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.bg_card)
+        .text_color(p.text_2)
+        .text_size(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .selected_style(move |style| {
+            style
+                .border_color(p.accent)
+                .bg(p.accent_soft)
+                .text_color(p.accent)
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!disabled, |button| {
+            button.hover(|style| {
+                style.bg(move || {
+                    if selected() {
+                        p.accent_soft
+                    } else {
+                        p.bg_hover
+                    }
+                })
+            })
+        })
+        .focus_visible(|style| style.outline(px(2.0)).outline_color(p.accent))
+        .disabled_style(|style| style.opacity(0.45))
+        .child(text(label))
+}
+
 /// Update both the visible and accessible names without replacing the button.
+#[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
 pub fn reactive_action_button(
     label: impl Fn() -> &'static str + Copy + 'static,
     variant: ButtonVariant,
@@ -484,7 +633,12 @@ pub(super) fn copy_local_only_secret(secret: &str) -> Result<(), &'static str> {
     return miopunch_native_probe::windows_clipboard::copy_local_only_secret_text(secret)
         .map_err(|_| "无法安全复制到本机剪贴板，请重试。");
 
-    #[cfg(not(all(windows, feature = "host-runtime")))]
+    #[cfg(target_os = "android")]
+    return crate::android_bridge::write_secret_clipboard_text(secret)
+        .then_some(())
+        .ok_or("无法安全复制到本机剪贴板，请重试。");
+
+    #[cfg(not(any(target_os = "android", all(windows, feature = "host-runtime"))))]
     {
         element::set_clipboard(secret.to_owned());
         Ok(())
@@ -502,13 +656,13 @@ pub fn icon_action_button(
 ) -> ButtonElement {
     let label = SharedString::from(accessible_label.as_ref().to_owned());
     action(Some(label), variant, enabled, on_press, p)
-        .w(px(34.0))
+        .w(px(control_height(34.0)))
         .rounded(px(9.0))
         .flex_shrink_0()
         .child(icon_view(icon, 18.0, p.text_2).stroke_current())
 }
 
-fn raised_pill(blur: f32) -> BoxShadow {
+pub(super) fn raised_pill(blur: f32) -> BoxShadow {
     BoxShadow {
         offset_y: px(1.0),
         blur: px(blur),
@@ -526,6 +680,9 @@ pub fn tab_button(
 ) -> ButtonElement {
     let label = SharedString::from(label.as_ref().to_owned());
     button()
+        .when(cfg!(target_os = "android"), |button| {
+            button.min_h(px(control_height(0.0)))
+        })
         .accessibility_label(Some(label.clone()))
         .selected(active)
         .on_press(on_press)
@@ -560,9 +717,80 @@ pub fn tab_button(
         }))
 }
 
+pub fn segmented_bar(p: UiPalette) -> View {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .bg(p.bg_subtle)
+        .border_1()
+        .border_color(p.border)
+        .rounded(px(8.0))
+}
+
+pub fn underline_tab_bar(_p: UiPalette) -> View {
+    view().flex_row().flex_wrap().items_end().gap(px(20.0))
+}
+
+pub fn underline_tab_button(
+    label: impl Into<String>,
+    active: bool,
+    badge_count: usize,
+    p: UiPalette,
+    on_press: impl Fn() + 'static,
+) -> ButtonElement {
+    let label = SharedString::from(label.into());
+    button()
+        .when(cfg!(target_os = "android"), |button| {
+            button.min_h(px(control_height(0.0)))
+        })
+        .accessibility_label(Some(label.clone()))
+        .selected(active)
+        .on_press(on_press)
+        .flex_col()
+        .items_center()
+        .pt(px(8.0))
+        .px(px(2.0))
+        .focus_visible(|style| style.outline(px(2.0)).outline_color(p.accent))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(13.0))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active { p.accent } else { p.text_2 })
+                .child(text(label))
+                .child((badge_count > 0).then(|| {
+                    view()
+                        .rounded_full()
+                        .px(px(6.0))
+                        .bg(p.accent_soft)
+                        .child(ui_text(
+                            badge_count.to_string(),
+                            11.0,
+                            FontWeight::SEMIBOLD,
+                            p.accent,
+                        ))
+                })),
+        )
+        .child(view().h(px(2.0)).w_full().mt(px(8.0)).bg(if active {
+            p.accent
+        } else {
+            Color::TRANSPARENT
+        }))
+}
+
 impl ProgressTone {
     pub fn fill(self, p: UiPalette) -> Color {
         match self {
+            #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
             Self::Running => p.accent,
             Self::Paused => p.amber,
             Self::Interrupted => p.red,
@@ -592,10 +820,157 @@ pub fn kv_row(label: impl AsRef<str>, value: impl AsRef<str>, p: UiPalette) -> V
         .items_baseline()
         .justify_between()
         .gap(px(12.0))
-        .px(px(16.0))
+        .px(px(0.0))
         .py(px(8.0))
         .child(ui_text(label, 11.5, FontWeight::NORMAL, p.text_3))
         .child(ui_text(value, 13.0, FontWeight::SEMIBOLD, p.text_1).text_right())
+}
+
+pub fn page_header(
+    title: impl Into<String>,
+    subtitle: Option<String>,
+    right: Option<View>,
+    p: UiPalette,
+) -> View {
+    view()
+        .flex_shrink_0()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .px(px(24.0))
+        .py(px(14.0))
+        .bg(p.bg_card)
+        .border_b_1()
+        .border_color(p.border)
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_baseline()
+                .gap(px(10.0))
+                .child(ui_text(title.into(), 17.5, FontWeight::SEMIBOLD, p.text_1))
+                .child(subtitle.map(|sub| ui_text(sub, 12.5, FontWeight::NORMAL, p.text_3))),
+        )
+        .child(right)
+}
+
+pub fn row_list(p: UiPalette) -> View {
+    view()
+        .flex_col()
+        .w_full()
+        .bg(p.bg_card)
+        .border_1()
+        .border_color(p.border)
+        .rounded(px(RADIUS_MD))
+        .overflow_hidden()
+}
+
+pub fn row_item(p: UiPalette, has_bottom_border: bool) -> View {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .px(px(16.0))
+        .py(px(12.0))
+        .when(has_bottom_border, |row| {
+            row.border_b_1().border_color(p.border)
+        })
+}
+
+pub fn row_sub_item(p: UiPalette, has_bottom_border: bool) -> View {
+    row_item(p, has_bottom_border)
+        .gap(px(10.0))
+        .pl(px(36.0))
+        .pr(px(16.0))
+        .py(px(10.0))
+        .bg(p.bg_canvas)
+}
+
+pub fn row_kv(
+    label: impl Into<String>,
+    value: impl Into<String>,
+    has_bottom_border: bool,
+    p: UiPalette,
+) -> View {
+    row_item(p, has_bottom_border)
+        .py(px(10.0))
+        .child(ui_text(label.into(), 12.5, FontWeight::NORMAL, p.text_2))
+        .child(ui_text(value.into(), 12.5, FontWeight::NORMAL, p.text_1).text_right())
+}
+
+pub fn kv_grid(p: UiPalette) -> View {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(12.0))
+        .px(px(16.0))
+        .py(px(12.0))
+        .bg(p.bg_canvas)
+        .border_1()
+        .border_color(p.border)
+        .rounded(px(RADIUS_MD))
+}
+
+pub fn kv_grid_cell(
+    label: impl Into<String>,
+    value: impl Into<String>,
+    sub: Option<String>,
+    p: UiPalette,
+) -> View {
+    view()
+        .flex_col()
+        .flex_1()
+        .min_w(px(130.0))
+        .gap(px(2.0))
+        .child(
+            ui_text(
+                label.into().to_uppercase(),
+                11.0,
+                FontWeight::MEDIUM,
+                p.text_3,
+            )
+            .letter_spacing(px(0.4)),
+        )
+        .child(ui_text(value.into(), 13.5, FontWeight::SEMIBOLD, p.text_1))
+        .child(sub.map(|line| ui_text(line, 11.5, FontWeight::NORMAL, p.text_2)))
+}
+
+pub fn knock_bar(tone: Tone, p: UiPalette) -> View {
+    let (bg, border) = match tone {
+        Tone::Accent => (p.accent_soft, p.accent_border),
+        Tone::Amber => (p.amber_soft, p.amber_border),
+        Tone::Neutral => (p.bg_subtle, p.border),
+        Tone::Green => (p.green_soft, p.green_border),
+        Tone::Red => (p.red_soft, p.red_border),
+    };
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .rounded(px(RADIUS_MD))
+}
+
+pub fn section_block_header(title: impl Into<String>, p: UiPalette) -> View {
+    view().mt(px(4.0)).child(
+        ui_text(
+            title.into().to_uppercase(),
+            11.5,
+            FontWeight::SEMIBOLD,
+            p.text_3,
+        )
+        .letter_spacing(px(0.4)),
+    )
 }
 
 /// A single modal shell. Add content with `child`; keep the shell mounted

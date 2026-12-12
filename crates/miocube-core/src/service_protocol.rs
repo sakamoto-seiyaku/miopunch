@@ -58,7 +58,9 @@ pub struct ServiceBundle {
 // old wire could not deliver switch to the verified, resumable page exchange.
 const GUEST_PAGES: &[u8] = b"miopunch/guest-history/pages/1";
 const GUEST_FRAME: iroh::endpoint::ControlMessageFormat =
-    iroh::endpoint::ControlMessageFormat::LengthPrefixed32 { maximum: MAX_BUNDLE_BYTES };
+    iroh::endpoint::ControlMessageFormat::LengthPrefixed32 {
+        maximum: MAX_BUNDLE_BYTES,
+    };
 const POLICY_PAGE_RECORDS: usize = 128;
 
 pub fn guest_history_binding(invitation: &GuestInvitation) -> HistoryBinding {
@@ -81,7 +83,9 @@ impl ServiceBundle {
         }
         // A JSON byte array costs at least two characters per byte. Avoid
         // serializing an unlimited applied history just to discover its size.
-        let raw_bytes: usize = self.management.iter()
+        let raw_bytes: usize = self
+            .management
+            .iter()
             .map(|(header, body)| header.len() + body.as_ref().map_or(0, Vec::len))
             .chain(self.services.iter().map(Vec::len))
             .sum();
@@ -95,8 +99,27 @@ impl ServiceBundle {
         exchange.send_message(GUEST_FRAME, GUEST_PAGES).await?;
         history.send(exchange).await?;
         write_guest(exchange, &self.services.len()).await?;
-        for page in self.services.chunks(POLICY_PAGE_RECORDS) {
+        let mut remaining = self.services.as_slice();
+        while !remaining.is_empty() {
+            // JSON byte arrays cost at most four characters per byte plus
+            // array delimiters. A chunked-frontier signature can exceed 16 KiB.
+            let mut upper_bound = 2usize;
+            let count = remaining
+                .iter()
+                .take(POLICY_PAGE_RECORDS)
+                .take_while(|r| {
+                    upper_bound = upper_bound
+                        .saturating_add(3)
+                        .saturating_add(r.len().saturating_mul(4));
+                    upper_bound <= MAX_BUNDLE_BYTES
+                })
+                .count();
+            if count == 0 {
+                return Err(rejected());
+            }
+            let (page, rest) = remaining.split_at(count);
             write_guest(exchange, &page).await?;
+            remaining = rest;
         }
         Ok(())
     }
@@ -107,15 +130,22 @@ impl ServiceBundle {
         previous: Option<HistoryCheckpoint>,
         persist: impl FnMut(HistoryCheckpoint) -> Fut,
     ) -> io::Result<Self>
-    where Fut: Future<Output = io::Result<()>> {
+    where
+        Fut: Future<Output = io::Result<()>>,
+    {
         let frame = exchange.recv_message(GUEST_FRAME).await?;
         if frame != GUEST_PAGES {
             return Ok(serde_json::from_slice(&frame)?);
         }
         let expected = invitation.id();
         let (_, management, _) = history::receive_pages(
-            exchange, guest_history_binding(invitation), Some(expected), previous, persist,
-        ).await?;
+            exchange,
+            guest_history_binding(invitation),
+            Some(expected),
+            previous,
+            persist,
+        )
+        .await?;
         let count: usize = read_guest(exchange).await?;
         if count > MAX_RECORDS {
             return Err(rejected());
@@ -128,7 +158,10 @@ impl ServiceBundle {
             }
             services.extend(page);
         }
-        Ok(Self { management, services })
+        Ok(Self {
+            management,
+            services,
+        })
     }
 }
 
@@ -205,11 +238,7 @@ struct SavedManagement {
 }
 
 impl MemberSync {
-    pub fn new(
-        bundle: ServiceBundle,
-        device_names: DeviceNames,
-        mode: MemberSyncMode,
-    ) -> Self {
+    pub fn new(bundle: ServiceBundle, device_names: DeviceNames, mode: MemberSyncMode) -> Self {
         let mut sync = Self {
             bundle,
             device_names,
@@ -252,7 +281,9 @@ impl MemberSync {
         if self.bundle.services.len() > MAX_RECORDS {
             return Err(rejected());
         }
-        if self.management_only && (!self.bundle.services.is_empty() || !self.device_names.is_empty()) {
+        if self.management_only
+            && (!self.bundle.services.is_empty() || !self.device_names.is_empty())
+        {
             return Err(rejected());
         }
         let empty_tail = serde_json::to_vec(&MemberSyncWire::Page {
@@ -776,7 +807,11 @@ fn rejected() -> io::Error {
 #[cfg(feature = "miopunch-test-hooks")]
 #[doc(hidden)]
 pub fn test_continuing_page(sync: MemberSync) -> Vec<u8> {
-    serde_json::to_vec(&MemberSyncWire::Page { member_sync_page: sync, continues: true }).unwrap()
+    serde_json::to_vec(&MemberSyncWire::Page {
+        member_sync_page: sync,
+        continues: true,
+    })
+    .unwrap()
 }
 
 #[cfg(test)]
@@ -1027,20 +1062,18 @@ mod tests {
             result
         }
 
-        let encode_page = |bundle: ServiceBundle,
-                           names: DeviceNames,
-                           management_only: bool,
-                           continues: bool| {
-            serde_json::to_vec(&MemberSyncWire::Page {
-                member_sync_page: MemberSync {
-                    bundle,
-                    device_names: names,
-                    management_only,
-                },
-                continues,
-            })
-            .unwrap()
-        };
+        let encode_page =
+            |bundle: ServiceBundle, names: DeviceNames, management_only: bool, continues: bool| {
+                serde_json::to_vec(&MemberSyncWire::Page {
+                    member_sync_page: MemberSync {
+                        bundle,
+                        device_names: names,
+                        management_only,
+                    },
+                    continues,
+                })
+                .unwrap()
+            };
 
         // 1. Truncated continuing service page (EOF without final page).
         let continuing_service = encode_page(
@@ -1052,7 +1085,11 @@ mod tests {
             false,
             true,
         );
-        assert!(read_frames(anchor, std::slice::from_ref(&continuing_service)).await.is_err());
+        assert!(
+            read_frames(anchor, std::slice::from_ref(&continuing_service))
+                .await
+                .is_err()
+        );
 
         // 2. Empty continuing service page.
         let empty_continuing = encode_page(
@@ -1067,7 +1104,11 @@ mod tests {
             false,
             false,
         );
-        assert!(read_frames(anchor, &[empty_continuing, final_empty.clone()]).await.is_err());
+        assert!(
+            read_frames(anchor, &[empty_continuing, final_empty.clone()])
+                .await
+                .is_err()
+        );
 
         // 3. Continuing service page in Management-only mode.
         let mgmt_only_service = encode_page(
@@ -1085,7 +1126,11 @@ mod tests {
             true,
             false,
         );
-        assert!(read_frames(anchor, &[mgmt_only_service, mgmt_only_final]).await.is_err());
+        assert!(
+            read_frames(anchor, &[mgmt_only_service, mgmt_only_final])
+                .await
+                .is_err()
+        );
 
         // 4. Continuing service page carrying device_names.
         let service_with_names = encode_page(
@@ -1097,7 +1142,11 @@ mod tests {
             false,
             true,
         );
-        assert!(read_frames(anchor, &[service_with_names, final_empty.clone()]).await.is_err());
+        assert!(
+            read_frames(anchor, &[service_with_names, final_empty.clone()])
+                .await
+                .is_err()
+        );
 
         // 5. Management page arriving after a continuing service page.
         let late_management = encode_page(
@@ -1109,7 +1158,11 @@ mod tests {
             false,
             false,
         );
-        assert!(read_frames(anchor, &[continuing_service, late_management]).await.is_err());
+        assert!(
+            read_frames(anchor, &[continuing_service, late_management])
+                .await
+                .is_err()
+        );
 
         // 6. Cumulative service count across pages exceeding MAX_RECORDS.
         let full_page = encode_page(
@@ -1130,6 +1183,10 @@ mod tests {
             false,
             false,
         );
-        assert!(read_frames(anchor, &[full_page, overflow_final]).await.is_err());
+        assert!(
+            read_frames(anchor, &[full_page, overflow_final])
+                .await
+                .is_err()
+        );
     }
 }

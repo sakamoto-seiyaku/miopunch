@@ -26,8 +26,8 @@ use crate::{
     node, peer_label,
     ui_icons::{UiIcon, icon_view},
     ui_kit::{
-        ButtonVariant, RADIUS_LG, Tone, UiPalette, action_button, badge, card, inline_note,
-        section_header, status_dot, surface_box,
+        ButtonVariant, RADIUS_LG, Tone, UiPalette, action_button_sm, badge, card,
+        chip_toggle_button, inline_note, row_item, section_header, status_dot,
     },
 };
 
@@ -174,8 +174,17 @@ impl ViewState {
         }
     }
 
-    fn layout_text(&self) -> Option<String> {
+    fn layout_text(&self, debug: bool) -> Option<String> {
         let (revision, _) = self.input.layout_version?;
+        if !debug {
+            return self
+                .input
+                .layout_pending_peers
+                .map(|pending| match pending {
+                    0 => "布局已同步".to_owned(),
+                    _ => format!("{pending} 台待同步"),
+                });
+        }
         Some(match self.input.layout_pending_peers {
             Some(0) => format!("布局 v{revision} · 已同步"),
             Some(pending) => format!("布局 v{revision} · {pending} 台待同步"),
@@ -426,7 +435,10 @@ impl Panel {
                 peer.is_some_and(|id| state.desktop_input.input.permitted_members.contains(&id))
             })
         });
-        let version = computed(move || ui.state.with(|state| state.desktop_input.layout_text()));
+        let version = computed(move || {
+            ui.state
+                .with(|state| state.desktop_input.layout_text(ui.developer_debug.get()))
+        });
 
         view()
             .gap(px(14.0))
@@ -481,27 +493,19 @@ impl Panel {
                                 },
                                 p,
                             )
+                            .h(px(27.0))
+                            .px(px(9.0))
+                            .rounded_full()
+                            .text_size(px(12.0))
+                            .border_color(p.border)
+                            .text_color(p.text_2)
                             .selected(move || selected.get())
-                            .bg(move || {
-                                if selected.get() {
-                                    p.accent_soft
-                                } else {
-                                    p.bg_card
-                                }
-                            })
-                            .border_color(move || {
-                                if selected.get() {
-                                    p.accent_border_strong
-                                } else {
-                                    p.border_strong
-                                }
-                            })
-                            .text_color(move || {
-                                if selected.get() {
-                                    p.accent_ink
-                                } else {
-                                    p.text_1
-                                }
+                            .selected_style(move |style| {
+                                style
+                                    .bg(p.accent_soft)
+                                    .border_color(p.accent)
+                                    .text_color(p.accent)
+                                    .font_weight(FontWeight::SEMIBOLD)
                             })
                         },
                     )))
@@ -512,12 +516,11 @@ impl Panel {
                     .child(when(
                         move || can_edit.get() && !editing.get(),
                         move || {
-                            action_button(
+                            action_button_sm(
                                 "编辑屏幕摆放",
-                                ButtonVariant::Primary,
-                                true,
-                                move || self.draft.set(Some(initial_layout())),
+                                ButtonVariant::Secondary,
                                 p,
+                                move || self.draft.set(Some(initial_layout())),
                             )
                             .self_start()
                         },
@@ -536,11 +539,10 @@ impl Panel {
                                 ("上方", Edge::Top),
                                 ("下方", Edge::Bottom),
                             ] {
-                                directions = directions.child(action_button(
-                                    label,
-                                    ButtonVariant::Secondary,
-                                    true,
-                                    move || {
+                                let selected =
+                                    computed(move || diagram.with(|preview| preview.on_edge(edge)));
+                                directions = directions.child(
+                                    chip_toggle_button(label, false, false, p, move || {
                                         let Some(peer) = active.get_untracked() else {
                                             return;
                                         };
@@ -556,11 +558,22 @@ impl Panel {
                                             )),
                                             Err(_) => ui.message.set("偏移量须为整数像素。".into()),
                                         }
-                                    },
-                                    p,
-                                ));
+                                    })
+                                    .selected(move || selected.get())
+                                    .selected_style(
+                                        move |style| {
+                                            style
+                                                .bg(p.accent_soft)
+                                                .border_color(p.accent)
+                                                .text_color(p.accent)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                        },
+                                    ),
+                                );
                             }
-                            surface_box(p)
+                            row_item(p, true)
+                                .px(px(0.0))
+                                .justify_start()
                                 .child(text("将所选设备放在此设备的哪一侧？"))
                                 .child(
                                     input()
@@ -569,7 +582,8 @@ impl Panel {
                                         .on_change(move |value: &str| {
                                             self.offset.set(value.to_owned())
                                         })
-                                        .h(px(34.0))
+                                        .h(px(29.0))
+                                        .px(px(8.0))
                                         .rounded(px(7.0))
                                         .border_1()
                                         .border_color(p.border_strong)
@@ -897,10 +911,10 @@ impl Panel {
                     .flex_row()
                     .flex_wrap()
                     .gap_2()
-                    .child(action_button(
+                    .child(action_button_sm(
                         "保存布局",
                         ButtonVariant::Primary,
-                        true,
+                        p,
                         move || {
                             if draft.placements.len() < 2 {
                                 ui.message.set("请先加入另一台设备。".into());
@@ -927,17 +941,15 @@ impl Panel {
                                 }
                             });
                         },
-                        p,
                     ))
-                    .child(action_button(
+                    .child(action_button_sm(
                         "取消编辑",
                         ButtonVariant::Secondary,
-                        true,
+                        p,
                         move || {
                             self.drag.set(None);
                             self.draft.set(None);
                         },
-                        p,
                     )),
             )
             .into_element()
@@ -954,6 +966,19 @@ struct LayoutPreview {
 }
 
 impl LayoutPreview {
+    fn on_edge(&self, edge: Edge) -> bool {
+        let Some((local, peer)) = &self.layout else {
+            return false;
+        };
+        local.physical_monitors().any(|a| {
+            peer.physical_monitors().any(|b| {
+                let (start, end) = edge.span(a);
+                let (peer_start, peer_end) = edge.span(b);
+                edge.line(a) == edge.opposite().line(b) && start.max(peer_start) < end.min(peer_end)
+            })
+        })
+    }
+
     fn render(self, p: UiPalette) -> Option<View> {
         let stage = desk_stage(p).p_3().gap_2();
         if let (Some((a, b)), Some(name)) = (self.layout, self.peer_name.as_ref()) {
@@ -1043,14 +1068,14 @@ fn live_button(
     button()
         .accessibility_label(move || Some(label.get()))
         .on_press(action)
-        .min_h(px(34.0))
+        .h(px(29.0))
         .px(px(11.0))
-        .py(px(4.0))
-        .rounded(px(8.0))
+        .justify_center()
+        .rounded(px(7.0))
         .border_1()
         .border_color(p.border_strong)
         .bg(p.bg_card)
-        .text_size(px(13.0))
+        .text_size(px(12.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(p.text_1)
         .hover(|style| style.opacity(0.9))
@@ -1166,10 +1191,10 @@ fn service_card(ui: Ui, p: UiPalette) -> View {
                             })
                             .text_color(move || if enabled.get() { p.text_1 } else { p.on_accent }),
                         )
-                        .child(action_button(
+                        .child(action_button_sm(
                             "一键强制释放／归还键鼠",
                             ButtonVariant::Danger,
-                            true,
+                            p,
                             move || {
                                 #[cfg(all(windows, feature = "host-runtime"))]
                                 if let Some(next) = ui.worker.force_release_desktop_input() {
@@ -1178,7 +1203,6 @@ fn service_card(ui: Ui, p: UiPalette) -> View {
                                 }
                                 ui.send(node::Action::DesktopInput(Action::ForceRelease));
                             },
-                            p,
                         )),
                 ),
         )
@@ -1200,17 +1224,22 @@ fn service_card(ui: Ui, p: UiPalette) -> View {
                 .text_color(p.text_2)
                 .text_size(px(12.5))
                 .child(text("左 Ctrl＋左 Alt＋Esc 收回键鼠"))
-                .child(text(move || {
+                .child(dynamic(move || {
                     ui.state.with(|s| {
-                        format!(
-                            "最近中断原因：{}",
-                            s.desktop_input.input.last_reason.map_or("无", end_text)
-                        )
+                        let reason = s.desktop_input.input.last_reason;
+                        (ui.developer_debug.get() || reason.is_some()).then(|| {
+                            text(format!("最近中断原因：{}", reason.map_or("无", end_text)))
+                        })
                     })
                 }))
-                .child(text(move || {
-                    ui.state
-                        .with(|s| format!("拖放：{}", s.desktop_input.drag_text()))
+                .child(dynamic(move || {
+                    ui.state.with(|s| {
+                        let input = &s.desktop_input;
+                        (ui.developer_debug.get()
+                            || input.input.drag != DesktopDragStatus::Idle
+                            || input.input.drop_error.is_some())
+                        .then(|| text(format!("拖放：{}", input.drag_text())))
+                    })
                 })),
         )
 }

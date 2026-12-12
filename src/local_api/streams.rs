@@ -9,20 +9,19 @@ use zeroize::Zeroizing;
 
 use crate::{
     file_transfer::{self, FileError, FileFuture, FileSource, FileState},
-    spool_file::SpoolFile,
+    local_frame::{BinaryChannelKind, write_raw_frame},
+    spool_file::{
+        MAX_SPOOL_BYTES, SPOOL_BUDGET, SpoolBudget, SpoolFile, SpoolLimit, SpoolReservation,
+    },
     terminal::{self, TerminalInput, TerminalOutput, TerminalRequest},
-    windows_service::{BinaryChannelKind, LeaseKind, write_raw_frame},
 };
 
 use super::*;
 
 const FILE_CHUNK: usize = 64 * 1024;
-const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024; // Shared native spool budget.
 const HOST_FILE_PREFIX: &str = ".localapi-file-";
 #[cfg(windows)]
 const MACHINE_FILE_STAGING: &str = "cli-staging";
-static HOST_FILE_BYTES: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(MAX_FILE_BYTES as usize);
 static DISK_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 async fn disk_permit() -> tokio::sync::SemaphorePermit<'static> {
@@ -111,14 +110,40 @@ async fn stop_native(client: &NativeClient, id: &str, kind: &NativeKind, gracefu
 }
 
 #[derive(Clone)]
-struct Staged(Arc<SyncMutex<SpoolFile>>);
+pub(super) struct Staged(Arc<SyncMutex<SpoolFile>>);
+
+impl From<SpoolFile> for Staged {
+    fn from(spool: SpoolFile) -> Self {
+        Self(Arc::new(SyncMutex::new(spool)))
+    }
+}
+
+fn staging_limit(limit: &SpoolLimit) -> Failure {
+    match limit {
+        SpoolLimit::PerFile => invalid("file exceeds the staging size limit"),
+        SpoolLimit::Process => error(Code::Busy, "the process file staging budget is exhausted"),
+    }
+}
+
+fn staging_io(err: io::Error) -> Failure {
+    match err
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<SpoolLimit>())
+    {
+        Some(limit) => staging_limit(limit),
+        None => error(
+            Code::Internal,
+            format!("file staging I/O failed: {}", err.kind()),
+        ),
+    }
+}
 
 impl Staged {
     fn create(dir: &Path) -> io::Result<Self> {
-        Ok(Self(Arc::new(SyncMutex::new(SpoolFile::create_in(dir)?))))
+        SpoolFile::create_in(dir).map(Self::from)
     }
 
-    async fn append(&self, bytes: Zeroizing<Vec<u8>>) -> ApiResult<()> {
+    pub(super) async fn append(&self, bytes: Zeroizing<Vec<u8>>) -> ApiResult<()> {
         let spool = self.0.clone();
         let permit = disk_permit().await;
         tokio::task::spawn_blocking(move || {
@@ -126,25 +151,24 @@ impl Staged {
             spool.lock().unwrap().append(&bytes)
         })
         .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or_else(|| error(Code::Internal, "could not stage file data"))
+        .map_err(|_| error(Code::Internal, "file staging worker stopped"))?
+        .map_err(staging_io)
     }
 
-    async fn into_host_path(self, dir: &Path, size: u64) -> ApiResult<HostFile> {
+    pub(super) async fn into_host_path(self, dir: &Path) -> ApiResult<HostFile> {
         let dir = dir.to_owned();
         let permit = disk_permit().await;
         tokio::task::spawn_blocking(move || -> ApiResult<HostFile> {
             let _permit = permit;
-            let file = HostFile::create(&dir, size)?;
+            let mut file = HostFile::create(&dir, SpoolReservation::default())?;
             // SpoolFile's Windows handle is exclusive. Commit into private
             // host storage so the hook can open the path after the handle closes.
             let spool = Arc::into_inner(self.0)
                 .expect("an upload spool has one owner before handoff")
                 .into_inner()
                 .unwrap();
-            spool
-                .commit(&file.path)
+            file._reservation = spool
+                .commit_with_reservation(&file.path)
                 .map_err(|_| error(Code::Internal, "could not hand off the staged upload"))?;
             Ok(file)
         })
@@ -182,17 +206,14 @@ impl FileSource for Staged {
     }
 }
 
-struct HostFile {
+pub(super) struct HostFile {
     directory: PathBuf,
-    path: PathBuf,
-    _budget: tokio::sync::SemaphorePermit<'static>,
+    pub(super) path: PathBuf,
+    _reservation: SpoolReservation,
 }
 
 impl HostFile {
-    fn create(parent: &Path, size: u64) -> ApiResult<Self> {
-        let budget = HOST_FILE_BYTES
-            .try_acquire_many(size as u32)
-            .map_err(|_| error(Code::Busy, "the host file staging budget is exhausted"))?;
+    fn create(parent: &Path, reservation: SpoolReservation) -> ApiResult<Self> {
         let directory = parent.join(format!("{HOST_FILE_PREFIX}{:032x}", rand::random::<u128>()));
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -206,12 +227,19 @@ impl HostFile {
         Ok(Self {
             path: directory.join("file"),
             directory,
-            _budget: budget,
+            _reservation: reservation,
         })
     }
 
-    fn for_receive(parent: &Path, size: u64) -> ApiResult<Self> {
-        let file = Self::create(parent, size)?;
+    pub(super) fn for_receive(
+        parent: &Path,
+        size: u64,
+        budget: &'static SpoolBudget,
+    ) -> ApiResult<Self> {
+        let reservation = budget
+            .reserve_file(size)
+            .map_err(|limit| staging_limit(&limit))?;
+        let file = Self::create(parent, reservation)?;
         // The companion hook opens an existing destination for writing.
         // Publish an empty private spool and release its exclusive handle.
         SpoolFile::create_in(&file.directory)
@@ -479,7 +507,7 @@ impl Resource {
         let target = NodeAddress::new(commands::endpoint(upload.target)?);
         let (id, host_file) = if let Some(hooks) = server.managed_file_hooks() {
             let staged = source
-                .into_host_path(&server.file_staging_directory()?, upload.size)
+                .into_host_path(&server.file_staging_directory()?)
                 .await?;
             let id = hooks
                 .send_cli_staged_file(target, &upload.name, &staged.path)
@@ -885,7 +913,7 @@ impl LocalApiServer {
         };
         tokio::pin!(revoked);
         let stream_id = lease.connection_id();
-        if let Err(err) = lease.try_acquire(LeaseKind::LocalApiStream { stream_id }) {
+        if let Err(err) = lease.acquire_stream() {
             return respond(
                 stream,
                 request_id,
@@ -1205,7 +1233,7 @@ impl LocalApiServer {
                 if !file_transfer::is_basename(relative_name)
                     || relative_name.encode_utf16().count() > file_transfer::MAX_BASENAME
                     || !file_transfer::is_lowercase_hex(sha256_hex, 64)
-                    || *total_bytes > MAX_FILE_BYTES
+                    || *total_bytes > MAX_SPOOL_BYTES
                 {
                     return Err(invalid("invalid file name, size, or SHA-256"));
                 }
@@ -1247,7 +1275,7 @@ impl LocalApiServer {
                     .receipt
                     .as_ref()
                     .ok_or_else(|| error(Code::Conflict, "receive task has no file receipt"))?;
-                if task.directory || receipt.size > MAX_FILE_BYTES {
+                if task.directory || receipt.size > MAX_SPOOL_BYTES {
                     return Err(invalid(
                         "only regular completed files within the staging limit can be streamed",
                     ));
@@ -1264,7 +1292,7 @@ impl LocalApiServer {
                     let permit = disk_permit().await;
                     let file = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        HostFile::for_receive(&dir, size)
+                        HostFile::for_receive(&dir, size, &SPOOL_BUDGET)
                     })
                     .await
                     .map_err(|_| error(Code::Internal, "file staging worker stopped"))??;
@@ -1302,17 +1330,10 @@ impl LocalApiServer {
                 let source = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let _host_file = host_file;
-                    stage_receive(&dir, &path, &expected, copy_cancel)
+                    stage_receive(&dir, &path, &expected, copy_cancel, &SPOOL_BUDGET)
                 })
                 .await
-                .ok()
-                .and_then(Result::ok)
-                .ok_or_else(|| {
-                    error(
-                        Code::Conflict,
-                        "the saved file no longer matches its receive receipt",
-                    )
-                })?;
+                .map_err(|_| error(Code::Internal, "file staging worker stopped"))??;
                 Ok(Resource::Download(Download {
                     source,
                     receipt,
@@ -1324,21 +1345,31 @@ impl LocalApiServer {
     }
 }
 
-fn stage_receive(
+pub(super) fn stage_receive(
     dir: &Path,
     path: &Path,
     receipt: &miocube_types::files::FileReceipt,
     cancel: CancellationToken,
-) -> io::Result<Staged> {
+    budget: &'static SpoolBudget,
+) -> ApiResult<Staged> {
     use std::io::Read as _;
+    let mismatch = || {
+        error(
+            Code::Conflict,
+            "the saved file no longer matches its receive receipt",
+        )
+    };
     #[cfg(unix)]
     let mut file = {
         use rustix::fs::{Mode, OFlags, open};
-        std::fs::File::from(open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?)
+        std::fs::File::from(
+            open(
+                path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| staging_io(err.into()))?,
+        )
     };
     #[cfg(windows)]
     let mut file = {
@@ -1347,28 +1378,37 @@ fn stage_receive(
         std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(OPEN_REPARSE_POINT)
-            .open(path)?
+            .open(path)
+            .map_err(staging_io)?
     };
-    let metadata = file.metadata()?;
+    let metadata = file.metadata().map_err(staging_io)?;
     if !metadata.is_file() || metadata.len() != receipt.size {
-        return Err(io::ErrorKind::InvalidData.into());
+        return Err(mismatch());
     }
-    let mut spool = SpoolFile::create_in(dir)?;
+    let mut spool = SpoolFile::create_in_with_budget(dir, budget).map_err(staging_io)?;
     let mut digest = Sha256::new();
     let mut bytes = Zeroizing::new(vec![0; FILE_CHUNK]);
     while spool.written_len() < receipt.size {
         if cancel.is_cancelled() {
-            return Err(io::ErrorKind::Interrupted.into());
+            return Err(error(Code::Cancelled, "file staging was cancelled"));
         }
         let len = (receipt.size - spool.written_len()).min(FILE_CHUNK as u64) as usize;
-        file.read_exact(&mut bytes[..len])?;
+        file.read_exact(&mut bytes[..len]).map_err(|err| {
+            if err.kind() == io::ErrorKind::UnexpectedEof {
+                mismatch()
+            } else {
+                staging_io(err)
+            }
+        })?;
         digest.update(&bytes[..len]);
-        spool.append(&bytes[..len])?;
+        spool.append(&bytes[..len]).map_err(staging_io)?;
     }
-    if hex::encode(digest.finalize()) != receipt.sha256 || file.read(&mut bytes[..1])? != 0 {
-        return Err(io::ErrorKind::InvalidData.into());
+    if hex::encode(digest.finalize()) != receipt.sha256
+        || file.read(&mut bytes[..1]).map_err(staging_io)? != 0
+    {
+        return Err(mismatch());
     }
-    Ok(Staged(Arc::new(SyncMutex::new(spool))))
+    Ok(Staged::from(spool))
 }
 
 enum InputFrame {

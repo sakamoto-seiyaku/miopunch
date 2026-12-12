@@ -2,9 +2,10 @@
 //! with lazy temporary-file fallback for out-of-window random seeks.
 use std::{
     collections::VecDeque,
-    fs::File,
     io::{self, SeekFrom},
 };
+
+use bytes::{Buf, Bytes};
 
 pub use crate::spool_file::SpoolFile;
 
@@ -23,7 +24,7 @@ pub struct ClipboardFileReader {
     /// Total bytes currently held across `window` chunks.
     window_bytes: usize,
     /// Contiguous received chunks covering `[window_start .. window_start + window_bytes]`.
-    window: VecDeque<Vec<u8>>,
+    window: VecDeque<Bytes>,
     /// Lazily created temporary spool file; stays `None` unless a real backward seek
     /// lands before `window_start` and triggers `prepare_rewind`.
     spool: Option<SpoolFile>,
@@ -37,8 +38,7 @@ impl ClipboardFileReader {
         Self::with_window(size, MEMORY_WINDOW_BYTES)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn with_window(size: u64, window_limit: usize) -> Self {
+    fn with_window(size: u64, window_limit: usize) -> Self {
         Self {
             size,
             position: 0,
@@ -65,13 +65,12 @@ impl ClipboardFileReader {
         self.verified
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn has_spool(&self) -> bool {
+    #[cfg(test)]
+    fn has_spool(&self) -> bool {
         self.spool.is_some()
     }
 
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-    pub fn needs_rewind(&self) -> bool {
+    fn needs_rewind(&self) -> bool {
         self.spool.is_none() && self.position < self.window_start
     }
 
@@ -86,19 +85,13 @@ impl ClipboardFileReader {
         Ok(self.position)
     }
 
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-    pub fn prepare_rewind(&mut self, backing: impl FnOnce() -> io::Result<SpoolFile>) -> io::Result<()> {
-        if self.spool.is_some() {
-            return Ok(());
-        }
-        let mut spool = backing()?;
+    fn prepare_rewind(&mut self, mut spool: SpoolFile) -> io::Result<()> {
         spool.rewind()?;
         self.discard();
         self.spool = Some(spool);
         Ok(())
     }
 
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     pub fn discard(&mut self) {
         self.window.clear();
         self.window_bytes = 0;
@@ -109,11 +102,14 @@ impl ClipboardFileReader {
         drop(self.spool.take());
     }
 
-    pub fn read(
+    /// Replay from byte zero only when a read misses the retained window. Keep
+    /// the current source until both its replacement and the spool are ready.
+    pub fn read<S>(
         &mut self,
         output: &mut [u8],
-        _backing: impl FnOnce() -> io::Result<File>,
-        mut next: impl FnMut() -> io::Result<Option<Vec<u8>>>,
+        source: &mut S,
+        replay: impl FnOnce() -> io::Result<(S, SpoolFile)>,
+        mut next: impl FnMut(&mut S) -> io::Result<Option<Vec<u8>>>,
     ) -> io::Result<usize> {
         if output.is_empty() || self.at_eof() {
             return Ok(0);
@@ -121,23 +117,21 @@ impl ClipboardFileReader {
         if let Some(kind) = self.spool_error {
             return Err(io::Error::new(kind, "clipboard spool write failed"));
         }
+        if self.needs_rewind() {
+            let (restarted, spool) = replay()?;
+            self.prepare_rewind(spool)?;
+            *source = restarted;
+        }
         let mut want = (self.size - self.position).min(output.len() as u64) as usize;
         if self.spool.is_none() {
             want = want.min(self.window_limit);
         }
         let target = self.position + want as u64;
 
-        if self.spool.is_none() && self.position < self.window_start {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek before retained memory window",
-            ));
-        }
-
         // The final read waits for the provider's verified EOF before releasing
         // the trailing bytes to the caller.
         while self.received < target || (target == self.size && !self.verified) {
-            match next()? {
+            match next(source)? {
                 Some(chunk) => {
                     let len = chunk.len() as u64;
                     if chunk.is_empty() || len > self.size - self.received {
@@ -151,7 +145,7 @@ impl ClipboardFileReader {
                         }
                     } else {
                         self.window_bytes += chunk.len();
-                        self.window.push_back(chunk);
+                        self.window.push_back(Bytes::from(chunk));
                         self.evict_consumed_window();
                     }
                     self.received += len;
@@ -179,18 +173,18 @@ impl ClipboardFileReader {
     }
 
     fn evict_consumed_window(&mut self) {
-        while self.spool.is_none() && self.window_bytes > self.window_limit {
-            let Some(front) = self.window.front() else {
-                break;
-            };
-            let chunk_end = self.window_start + front.len() as u64;
-            if chunk_end <= self.position {
-                let removed = self.window.pop_front().expect("front present");
-                self.window_start = chunk_end;
-                self.window_bytes -= removed.len();
+        while self.window_bytes > self.window_limit && self.window_start < self.position {
+            let front = self.window.front_mut().expect("nonempty window");
+            let excess = (self.window_bytes - self.window_limit).min(front.len());
+            let discard = (excess as u64).min(self.position - self.window_start) as usize;
+            if discard == front.len() {
+                self.window.pop_front();
             } else {
-                break;
+                // A short final packet must not evict a whole packet at the other end.
+                front.advance(discard);
             }
+            self.window_start += discard as u64;
+            self.window_bytes -= discard;
         }
     }
 
@@ -220,10 +214,6 @@ impl ClipboardFileReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
 
     fn pattern(len: usize) -> Vec<u8> {
         (0..len).map(|idx| ((idx * 31 + 17) % 251) as u8).collect()
@@ -238,18 +228,28 @@ mod tests {
         let spool = SpoolFile::create_for_test(dir.path(), &BUDGET).unwrap();
         let path = spool.path().unwrap().to_owned();
         let mut reader = ClipboardFileReader::new(6);
-        reader.prepare_rewind(|| Ok(spool)).unwrap();
+        reader.prepare_rewind(spool).unwrap();
         let mut output = [0; 3];
         assert_eq!(
             reader
-                .read(&mut output, || unreachable!(), || Ok(Some(b"abc".to_vec())))
+                .read(
+                    &mut output,
+                    &mut (),
+                    || unreachable!(),
+                    |_| Ok(Some(b"abc".to_vec()))
+                )
                 .unwrap(),
             3
         );
         assert_eq!(&output, b"abc");
         assert_eq!(
             reader
-                .read(&mut output, || unreachable!(), || Ok(Some(b"def".to_vec())))
+                .read(
+                    &mut output,
+                    &mut (),
+                    || unreachable!(),
+                    |_| Ok(Some(b"def".to_vec()))
+                )
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::FileTooLarge
@@ -258,7 +258,12 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(
             reader
-                .read(&mut output, || unreachable!(), || panic!("failed stream was consumed"))
+                .read(
+                    &mut output,
+                    &mut (),
+                    || unreachable!(),
+                    |_| panic!("failed stream was consumed")
+                )
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::FileTooLarge
@@ -274,18 +279,14 @@ mod tests {
         let mut sent = 0usize;
         let mut out = Vec::with_capacity(data.len());
         let mut buf = vec![0u8; 256 * 1024];
-        let spool_opens = Arc::new(AtomicUsize::new(0));
 
         while !reader.at_eof() {
-            let opens = spool_opens.clone();
             let got = reader
                 .read(
                     &mut buf,
-                    || {
-                        opens.fetch_add(1, Ordering::SeqCst);
-                        panic!("sequential read must never create a temporary spool file");
-                    },
-                    || {
+                    &mut (),
+                    || panic!("sequential read must never create a temporary spool file"),
+                    |_| {
                         if sent < data.len() {
                             let end = (sent + chunk_size).min(data.len());
                             let slice = data[sent..end].to_vec();
@@ -311,102 +312,77 @@ mod tests {
         assert_eq!(out, data);
         assert!(reader.verified());
         assert!(!reader.has_spool());
-        assert_eq!(spool_opens.load(Ordering::SeqCst), 0);
     }
 
     #[test]
-    fn backward_seek_past_memory_window_lazily_creates_spool_and_cleans_on_drop() {
-        let data = pattern(1024 * 1024);
-        let window_limit = 128 * 1024;
-        let chunk_size = 64 * 1024;
-        let mut reader = ClipboardFileReader::with_window(data.len() as u64, window_limit);
-        let mut sent = 0usize;
-        let mut buf = vec![0u8; 64 * 1024];
-
-        // Read 512 KiB sequentially — well past the 128 KiB window — with zero spooling.
-        for _ in 0..8 {
-            let got = reader
-                .read(
-                    &mut buf,
-                    || panic!("sequential phase must not spool"),
-                    || {
-                        let end = (sent + chunk_size).min(data.len());
-                        let slice = data[sent..end].to_vec();
-                        sent = end;
-                        Ok(Some(slice))
-                    },
-                )
-                .expect("sequential prefix read");
-            assert_eq!(got, 64 * 1024);
-            assert!(!reader.has_spool());
+    fn ole_reader_replays_only_before_the_four_mib_window() {
+        let chunk_size = 256 * 1024;
+        let size = 6 * 1024 * 1024 + 17;
+        let data = pattern(size);
+        let mut reader = ClipboardFileReader::new(size as u64);
+        let mut source = 0usize;
+        let next = |pos: &mut usize| {
+            if *pos == size {
+                return Ok(None);
+            }
+            let end = (*pos + chunk_size).min(size);
+            let chunk = data[*pos..end].to_vec();
+            *pos = end;
+            Ok(Some(chunk))
+        };
+        let mut buf = vec![0; chunk_size];
+        for expected in data.chunks(chunk_size) {
+            let n = reader
+                .read(&mut buf, &mut source, || panic!("sequential replay"), next)
+                .unwrap();
+            assert_eq!(&buf[..n], expected);
         }
 
-        // Seeking backward within the retained 128 KiB window still avoids spooling.
-        let recent_offset = 512 * 1024 - 32 * 1024;
-        assert_eq!(
-            reader.seek(SeekFrom::Start(recent_offset)).unwrap(),
-            recent_offset
-        );
-        assert!(!reader.needs_rewind());
-        let mut recent = vec![0u8; 1024];
-        let got = reader
+        // The oldest retained byte is readable without a replay or another pull.
+        let oldest = size - 4 * 1024 * 1024;
+        reader.seek(SeekFrom::Start(oldest as u64)).unwrap();
+        let n = reader
             .read(
-                &mut recent,
-                || panic!("in-window backward seek must not spool"),
-                || panic!("in-window read must not pull from upstream"),
+                &mut buf,
+                &mut source,
+                || panic!("in-window replay"),
+                |_| panic!("in-window upstream read"),
             )
-            .expect("in-window backward read");
-        assert_eq!(got, 1024);
-        assert_eq!(
-            recent,
-            data[recent_offset as usize..recent_offset as usize + 1024]
-        );
-        assert!(!reader.has_spool());
+            .unwrap();
+        assert_eq!(n, chunk_size);
+        assert_eq!(buf, data[oldest..oldest + n]);
 
-        // Seeking backward BEFORE the retained window triggers lazy spool via rewind.
-        assert_eq!(reader.seek(SeekFrom::Start(0)).unwrap(), 0);
-        assert!(reader.needs_rewind());
-        let spool_dir = tempfile::tempdir().expect("tempdir");
-        let spool_path = spool_dir.path().join("lazy-spool.tmp");
-        let mut rewinds = 0usize;
-        let mut full = vec![0u8; data.len()];
-        reader
-            .prepare_rewind(|| {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&spool_path)?;
-                Ok(SpoolFile::new(file, Some(spool_path.clone())))
-            })
-            .expect("prepare lazy spool for rewind");
-        rewinds += 1;
-        sent = 0;
-        let got = reader
-            .read(
-                &mut full,
-                || panic!("spool already created by prepare_rewind"),
-                || {
-                    if sent < data.len() {
-                        let end = (sent + chunk_size).min(data.len());
-                        let slice = data[sent..end].to_vec();
-                        sent = end;
-                        Ok(Some(slice))
-                    } else {
-                        Ok(None)
-                    }
-                },
-            )
-            .expect("rewound read into lazy spool");
-        assert_eq!(got, data.len());
-        assert_eq!(full, data);
-        assert_eq!(rewinds, 1);
-        assert!(reader.has_spool());
-        assert_eq!(reader.window_bytes, 0);
+        // One byte earlier requires exactly one replay from zero into a real spool.
+        reader.seek(SeekFrom::Start((oldest - 1) as u64)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let spool_path = dir.path().join("replay.tmp");
+        let replay = || {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&spool_path)?;
+            Ok((0, SpoolFile::new(file, Some(spool_path.clone()))))
+        };
+        let mut tail = vec![0; size - oldest + 1];
+        let n = reader.read(&mut tail, &mut source, replay, next).unwrap();
+        assert_eq!(n, tail.len());
+        assert_eq!(tail, data[oldest - 1..]);
         assert!(reader.verified());
         assert!(spool_path.exists());
 
-        // Dropping the reader closes and removes the temporary spool file automatically.
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        let mut all = vec![0; size];
+        let n = reader
+            .read(
+                &mut all,
+                &mut source,
+                || panic!("spool reopened"),
+                |_| panic!("spooled bytes fetched again"),
+            )
+            .unwrap();
+        assert_eq!(n, size);
+        assert_eq!(all, data);
         drop(reader);
         assert!(!spool_path.exists());
     }
@@ -429,8 +405,9 @@ mod tests {
             let got = reader
                 .read(
                     &mut buf,
+                    &mut (),
                     || panic!("sequential phase must not spool"),
-                    || {
+                    |_| {
                         let end = (sent + chunk_size).min(data.len());
                         let slice = data[sent..end].to_vec();
                         sent = end;
@@ -458,8 +435,9 @@ mod tests {
             let got = reader
                 .read(
                     &mut buf,
+                    &mut (),
                     || panic!("in-window seek + sequential continuation must never spool"),
-                    || {
+                    |_| {
                         if sent < data.len() {
                             let end = (sent + chunk_size).min(data.len());
                             let slice = data[sent..end].to_vec();
@@ -496,8 +474,9 @@ mod tests {
         let got = reader
             .read(
                 &mut buf,
+                &mut (),
                 || panic!("must not spool before rewind"),
-                || {
+                |_| {
                     let end = (sent + 32 * 1024).min(data.len());
                     let slice = data[sent..end].to_vec();
                     sent = end;
@@ -510,16 +489,16 @@ mod tests {
 
         let spool_dir = tempfile::tempdir().expect("tempdir");
         let spool_path = spool_dir.path().join("discard-spool.tmp");
-        reader
-            .prepare_rewind(|| {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&spool_path)?;
-                Ok(SpoolFile::new(file, Some(spool_path.clone())))
-            })
-            .expect("prepare spool");
+        let spool = {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&spool_path)
+                .unwrap();
+            SpoolFile::new(file, Some(spool_path.clone()))
+        };
+        reader.prepare_rewind(spool).unwrap();
         assert!(reader.has_spool());
         assert!(spool_path.exists());
 
@@ -537,8 +516,9 @@ mod tests {
         let _ = mem_reader
             .read(
                 &mut buf,
+                &mut (),
                 || panic!("must not spool"),
-                || {
+                |_| {
                     let end = (sent + 32 * 1024).min(data.len());
                     let slice = data[sent..end].to_vec();
                     sent = end;
@@ -589,20 +569,31 @@ mod relay_tests {
         assert!(file.seek(SeekFrom::Start(0)).is_ok());
         let calls = Cell::new(0);
         let mut records = [Some(b"ab".to_vec()), Some(b"cde".to_vec()), None].into_iter();
-        let mut pull = || {
+        let mut pull = |_: &mut ()| {
             calls.set(calls.get() + 1);
             Ok(records.next().expect("transfer ran past verified FIN"))
         };
         assert_eq!(
-            file.read(&mut [], || panic!("empty read opened body"), &mut pull)
-                .unwrap(),
+            file.read(
+                &mut [],
+                &mut (),
+                || panic!("empty read opened body"),
+                &mut pull
+            )
+            .unwrap(),
             0
         );
         assert_eq!(calls.get(), 0);
 
         let mut head = [0; 2];
         assert_eq!(
-            file.read(&mut head, tempfile::tempfile, &mut pull).unwrap(),
+            file.read(
+                &mut head,
+                &mut (),
+                || unreachable!("unexpected replay"),
+                &mut pull
+            )
+            .unwrap(),
             2
         );
         assert_eq!(&head, b"ab");
@@ -612,8 +603,13 @@ mod relay_tests {
         assert_eq!(file.seek(SeekFrom::End(-2)).unwrap(), 3);
         let mut tail = [0; 2];
         assert_eq!(
-            file.read(&mut tail, || panic!("spool fetched twice"), &mut pull)
-                .unwrap(),
+            file.read(
+                &mut tail,
+                &mut (),
+                || panic!("spool fetched twice"),
+                &mut pull
+            )
+            .unwrap(),
             2
         );
         assert_eq!(&tail, b"de");
@@ -623,8 +619,13 @@ mod relay_tests {
         file.seek(SeekFrom::Start(0)).unwrap();
         let mut reread = [0; 5];
         assert_eq!(
-            file.read(&mut reread, || panic!("rewind reopened body"), &mut pull)
-                .unwrap(),
+            file.read(
+                &mut reread,
+                &mut (),
+                || panic!("rewind reopened body"),
+                &mut pull
+            )
+            .unwrap(),
             5
         );
         assert_eq!(&reread, b"abcde");
@@ -642,8 +643,9 @@ mod relay_tests {
                 reader
                     .read(
                         &mut output,
+                        &mut (),
                         || panic!("EOF opened the spool"),
-                        || panic!("EOF fetched the body"),
+                        |_| panic!("EOF fetched the body"),
                     )
                     .unwrap(),
                 0
@@ -655,9 +657,12 @@ mod relay_tests {
         let mut records = [Some(vec![42]), None].into_iter();
         assert_eq!(
             reader
-                .read(&mut output, tempfile::tempfile, || Ok(records
-                    .next()
-                    .unwrap()))
+                .read(
+                    &mut output,
+                    &mut (),
+                    || unreachable!("unexpected replay"),
+                    |_| Ok(records.next().unwrap())
+                )
                 .unwrap(),
             1
         );
@@ -666,8 +671,9 @@ mod relay_tests {
             reader
                 .read(
                     &mut output,
+                    &mut (),
                     || panic!("read after completion opened the spool"),
-                    || panic!("read after completion fetched the body"),
+                    |_| panic!("read after completion fetched the body"),
                 )
                 .unwrap(),
             0
@@ -681,13 +687,23 @@ mod relay_tests {
             let mut head = [0; 2];
             assert_eq!(
                 reader
-                    .read(&mut head, tempfile::tempfile, || Ok(Some(b"ab".to_vec())))
+                    .read(
+                        &mut head,
+                        &mut (),
+                        || unreachable!("unexpected replay"),
+                        |_| Ok(Some(b"ab".to_vec()))
+                    )
                     .unwrap(),
                 2
             );
             let mut tail = [0; 2];
             let mut records = [Ok(Some(b"cd".to_vec())), Err(error.into())].into_iter();
-            let aborted = reader.read(&mut tail, || unreachable!(), || records.next().unwrap());
+            let aborted = reader.read(
+                &mut tail,
+                &mut (),
+                || unreachable!(),
+                |_| records.next().unwrap(),
+            );
             assert_eq!(aborted.unwrap_err().kind(), error);
             assert_eq!(tail, [0; 2]);
             assert_eq!(reader.seek(SeekFrom::Current(0)).unwrap(), 2);
@@ -702,12 +718,17 @@ mod relay_tests {
             let mut output = [0; 3];
             let mut once = Some(body);
             let error = file
-                .read(&mut output, tempfile::tempfile, || {
-                    once.take().map_or_else(
-                        || Err(io::ErrorKind::ConnectionReset.into()),
-                        |chunk| Ok(Some(chunk)),
-                    )
-                })
+                .read(
+                    &mut output,
+                    &mut (),
+                    || unreachable!("unexpected replay"),
+                    |_| {
+                        once.take().map_or_else(
+                            || Err(io::ErrorKind::ConnectionReset.into()),
+                            |chunk| Ok(Some(chunk)),
+                        )
+                    },
+                )
                 .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
             assert_eq!(
@@ -756,8 +777,9 @@ mod relay_tests {
         let read = reader
             .read(
                 &mut output,
+                &mut (),
                 || panic!("0-byte read should not open spool"),
-                || {
+                |_| {
                     fetches.set(fetches.get() + 1);
                     Ok(None)
                 },
@@ -775,8 +797,9 @@ mod relay_tests {
             reader
                 .read(
                     &mut output,
+                    &mut (),
                     || panic!("verified 0-byte read opened spool"),
-                    || panic!("verified 0-byte read refetched"),
+                    |_| panic!("verified 0-byte read refetched"),
                 )
                 .unwrap(),
             0
@@ -790,8 +813,9 @@ mod relay_tests {
         let err = denied
             .read(
                 &mut output,
+                &mut (),
                 || panic!("denied 0-byte read opened spool"),
-                || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
             )
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
@@ -802,8 +826,9 @@ mod relay_tests {
         let err = oversized
             .read(
                 &mut output,
+                &mut (),
                 || panic!("oversized 0-byte read opened spool"),
-                || Ok(Some(vec![1])),
+                |_| Ok(Some(vec![1])),
             )
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);

@@ -93,7 +93,7 @@ async fn maintain(
     let mut scope = None;
     let mut schedule = Schedule::new(
         Duration::from_millis(policy.path_retry_base_ms),
-        Some(crate::standby_schedule::retention_limit(policy.standby_member_limit)),
+        policy.standby_member_limit,
         MEMBER_BUILD_LIMIT,
     );
     let started = Instant::now();

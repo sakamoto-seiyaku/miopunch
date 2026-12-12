@@ -1,5 +1,4 @@
 //! Native gate/candidate adapter for the common member coordinator.
-use crate::connection_coordinator::ControlFailure;
 use super::{
     AttemptContext, AttemptRole, BackgroundRelayRace, MemberPathAdapter, PathPlan, Platform,
     PreparedPath, ProtectedAttempt, RELAY, RTC, RepairFailure, RtcRole, RuntimeCapabilities,
@@ -7,6 +6,7 @@ use super::{
     connection_diagnostic::{self, AttemptLog},
 };
 use crate::admission_gate::AdmissionGate;
+use crate::connection_coordinator::ControlFailure;
 use crate::control_protocol::AuthenticatedControl;
 use crate::resources::ContactClass;
 use crate::session_maintenance::{CommittedPath, Completion, Reservation};
@@ -658,6 +658,25 @@ impl NativeAdmission {
             .await
     }
 }
+fn negotiated_relay_candidate(
+    connection: &iroh::endpoint::ControlHandle,
+    relay: crate::message_bootstrap::RelayPath,
+    resources: &crate::resources::ResourceConfig,
+    check_membership: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+) -> PreparedPath {
+    let permits = resources.prepare_resource_permission();
+    let route = TransportAddr::Relay(relay.url.clone());
+    PreparedPath::candidate(connection, route, move || {
+        check_membership()?;
+        if permits(&relay.url, crate::resources::ResourceUse::DataRelay) {
+            Ok(())
+        } else {
+            Err(ControlFailure::DataPathUnavailable.into_io())
+        }
+    })
+    .with_exact_path_id(relay.id.to_string())
+}
+
 /// The restricted adapter uses the shared negotiation and fresh-probe logic.
 pub(crate) struct NativeControlAdapter(pub(crate) CoordinatorHook);
 impl MemberPathAdapter<iroh::endpoint::ControlHandle> for NativeControlAdapter {
@@ -773,36 +792,41 @@ impl MemberPathAdapter<iroh::endpoint::ControlHandle> for NativeControlAdapter {
                 }))
             }
             PathPlan::Relay => {
-                crate::message_bootstrap::prepare_relay_control(
+                let resources = self
+                    .0
+                    .resources
+                    .as_ref()
+                    .ok_or_else(|| ControlFailure::DataPathUnavailable.into_io())?;
+                let relay = crate::message_bootstrap::prepare_relay_control(
                     connection,
                     &self.0.gate,
-                    self.0
-                        .resources
-                        .as_ref()
-                        .ok_or_else(|| ControlFailure::DataPathUnavailable.into_io())?,
+                    resources,
                     attempt.log,
                 )
                 .await?;
-                let route = self
-                    .0
-                    .existing_relay(connection)
-                    .ok_or_else(|| ControlFailure::DataPathUnavailable.into_io())?;
                 let qualification = self
                     .0
                     .gate
                     .path_qualification(connection)
                     .ok_or_else(|| ControlFailure::IdentityOrAdmissionRejected.into_io())?;
-                let weak = connection.weak_handle();
-                Ok(PreparedPath::candidate(connection, route, move || {
-                    if weak.is_open() && qualification.is_current() {
-                        Ok(())
-                    } else {
-                        Err(ControlFailure::IdentityOrAdmissionRejected.into_io())
-                    }
-                }))
+                Ok(negotiated_relay_candidate(
+                    connection,
+                    relay,
+                    resources,
+                    move || {
+                        if qualification.is_current() {
+                            Ok(())
+                        } else {
+                            Err(ControlFailure::IdentityOrAdmissionRejected.into_io())
+                        }
+                    },
+                ))
             }
             PathPlan::Native { tcp, udp } => {
-                let native = self.0.native.as_ref()
+                let native = self
+                    .0
+                    .native
+                    .as_ref()
                     .ok_or_else(|| ControlFailure::DataPathUnavailable.into_io())?;
                 Box::pin(native.prepare_control_paths(connection, &self.0.gate, tcp, udp, attempt))
                     .await
@@ -829,11 +853,20 @@ impl MemberPathAdapter<iroh::endpoint::ControlHandle> for NativeControlAdapter {
                     "stableId":original.stable_id(),"controlStableId":control.stable_id(),
                     "udp":udp,"tcp":tcp})
                 );
-                let native = self.0.native.as_ref()
+                let native = self
+                    .0
+                    .native
+                    .as_ref()
                     .ok_or_else(|| ControlFailure::DataPathUnavailable.into_io())?;
                 let mut prepared = Box::pin(native.prepare_active_paths(
-                    original, control, &self.0.gate, tcp, udp, attempt,
-                )).await?;
+                    original,
+                    control,
+                    &self.0.gate,
+                    tcp,
+                    udp,
+                    attempt,
+                ))
+                .await?;
                 prepared.log = Some(attempt.log);
                 attempt
                     .log
@@ -919,11 +952,14 @@ impl NativeAdmission {
                 return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
             }
         };
-        let registered_member = purpose.is_none() && scope == crate::admission_gate::ProtocolScope::Member;
+        let registered_member =
+            purpose.is_none() && scope == crate::admission_gate::ProtocolScope::Member;
         if registered_member {
-            let restricted_bootstrap = connection.paths().get(noq_proto::PathId::from(0u8))
-                .is_some_and(|path| matches!(path.remote_addr(), TransportAddr::Custom(address)
-                    if crate::resources::ResourceConfig::is_restricted_contact_carrier(address.id())));
+            let carrier = connection
+                .initial_carrier()
+                .ok_or_else(|| ControlFailure::DataPathUnavailable.into_io())?;
+            let restricted_bootstrap = matches!(carrier, TransportAddr::Custom(address)
+                if crate::resources::ResourceConfig::is_restricted_contact_carrier(address.id()));
             if !restricted_bootstrap {
                 return self.admit_registered_member(connection).await;
             }
@@ -973,13 +1009,21 @@ impl NativeAdmission {
             }
             super::prepare_control_session(None, &handle, &adapter).await?
         };
-        prepared.into_outcome(connection, || self.gate.allowed_data_carriers(), |prepared| {
-            iroh::endpoint::ControlConfirmation::with_control(move |connection| {
-                Box::pin(async move {
-                    prepared.confirm(&connection.control_handle(), &adapter).await
-                })
-            })
-        }).await
+        prepared
+            .into_outcome(
+                connection,
+                || self.gate.allowed_data_carriers(),
+                |prepared| {
+                    iroh::endpoint::ControlConfirmation::with_control(move |connection| {
+                        Box::pin(async move {
+                            prepared
+                                .confirm(&connection.control_handle(), &adapter)
+                                .await
+                        })
+                    })
+                },
+            )
+            .await
     }
 }
 
@@ -1012,29 +1056,39 @@ impl iroh::endpoint::EndpointAdmission for NativeAdmission {
         connection: &iroh::endpoint::ControlConnection,
     ) -> io::Result<iroh::endpoint::AdmissionOutcome> {
         #[cfg(feature = "nat-lab-test-hooks")]
-        eprintln!("NATIVE_CONTROL_IDENTITY {}", json!({
-            "alpn": String::from_utf8_lossy(connection.alpn()),
-            "side": format!("{:?}", connection.side()),
-            "local": connection.id().to_string(),
-            "peer": connection.remote_id().to_string(),
-            "stable": connection.stable_id(),
-        }));
+        eprintln!(
+            "NATIVE_CONTROL_IDENTITY {}",
+            json!({
+                "alpn": String::from_utf8_lossy(connection.alpn()),
+                "side": format!("{:?}", connection.side()),
+                "local": connection.id().to_string(),
+                "peer": connection.remote_id().to_string(),
+                "stable": connection.stable_id(),
+            })
+        );
         if let Some(context) = connection.application_context::<MigrationWireContext>() {
-            if !connection.side().is_client() || !context.matches(connection.remote_id(), connection.alpn()) {
+            if !connection.side().is_client()
+                || !context.matches(connection.remote_id(), connection.alpn())
+            {
                 return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
             }
-            return self.for_gate(context.gate.clone()).admit_connection(connection).await;
+            return self
+                .for_gate(context.gate.clone())
+                .admit_connection(connection)
+                .await;
         }
         self.admit_connection(connection).await
     }
 
     fn is_current(&self, connection: &iroh::endpoint::ControlConnection) -> bool {
-        let gate = connection.application_context::<MigrationWireContext>()
+        let gate = connection
+            .application_context::<MigrationWireContext>()
             .map_or(&self.gate, |context| &context.gate);
         gate.authenticated_control_current(connection)
     }
     fn business_released(&self, connection: &Connection) {
-        let gate = connection.application_context::<MigrationWireContext>()
+        let gate = connection
+            .application_context::<MigrationWireContext>()
             .map_or(&self.gate, |context| &context.gate);
         gate.publish_business(connection);
         if connection.alpn() == super::MEMBER_ALPN {
@@ -1062,12 +1116,117 @@ impl iroh::endpoint::EndpointHooks for AdmissionBeforeConnect {
         alpn: &[u8],
         context: Option<&(dyn std::any::Any + Send + Sync)>,
     ) -> iroh::endpoint::BeforeConnectOutcome {
-        let Some(context) = context.and_then(|context| context.downcast_ref::<MigrationWireContext>()) else {
+        let Some(context) =
+            context.and_then(|context| context.downcast_ref::<MigrationWireContext>())
+        else {
             return self.0.before_connect(remote, alpn);
         };
         if !context.matches(remote.id, alpn) {
             return iroh::endpoint::BeforeConnectOutcome::Reject;
         }
         context.gate.before_connect(remote, alpn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message_bootstrap::RelayPath;
+    use crate::resources::{Resource, ResourceConfig, ResourceTable, ResourceUse};
+    use iroh::RelayUrl;
+    use std::{net::Ipv4Addr, time::Duration};
+
+    #[tokio::test]
+    async fn negotiated_handoff_rejects_replaced_relay_or_path_id() {
+        let mut config = iroh_relay::server::ServerConfig::default();
+        config.relay = Some(iroh_relay::server::RelayConfig::new((
+            Ipv4Addr::LOCALHOST,
+            0,
+        )));
+        let relay = iroh_relay::server::Server::spawn(config).await.unwrap();
+        let live_url = relay.http_url().unwrap();
+        let old_url: RelayUrl = "https://old-relay.test/".parse().unwrap();
+        let mut resources = ResourceConfig::with_defaults(ResourceTable {
+            revision: 1,
+            resources: [&live_url, &old_url]
+                .map(|url| Resource {
+                    url: url.to_string(),
+                    uses: [ResourceUse::DataRelay].into(),
+                    limitation: String::new(),
+                })
+                .into(),
+        });
+        let endpoint = || {
+            Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::from_iter([
+                    live_url.clone(),
+                ])))
+                .alpns(vec![b"relay-handoff-test".to_vec()])
+        };
+        let client = endpoint().bind().await.unwrap();
+        let server = endpoint().bind().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            server.online().await;
+            let target = server.addr();
+            let (out, incoming) =
+                tokio::join!(client.connect(target, b"relay-handoff-test"), async {
+                    server.accept().await.unwrap().await
+                });
+            let out = out.unwrap();
+            let _incoming = incoming.unwrap();
+            let control = client.control_handle(&out);
+            let route = TransportAddr::Relay(live_url.clone());
+            let id = loop {
+                let paths = control.paths();
+                if paths.iter().any(|path| path.is_ip())
+                    && let Some(path) = paths.iter().find(|path| path.remote_addr() == &route)
+                {
+                    break path.id();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let candidate = |url, id, resources: &ResourceConfig| {
+                negotiated_relay_candidate(&control, RelayPath { url, id }, resources, || Ok(()))
+            };
+            let current = candidate(live_url.clone(), id, &resources);
+            assert_eq!(current.route, route);
+            assert_eq!(current.path_id, Some(id.to_string()));
+            current.check(&control, false).unwrap();
+            assert!(current.check(&control, true).is_err()); // Shared fresh ACK still required.
+
+            // Only the replacement relay is open. Neither a stale URL nor a stale
+            // local ID on the same URL can borrow its eligibility.
+            let other_id = control
+                .paths()
+                .iter()
+                .find(|path| path.is_ip())
+                .unwrap()
+                .id();
+            for stale in [
+                candidate(old_url, id, &resources),
+                candidate(live_url.clone(), other_id, &resources),
+            ] {
+                assert!(stale.check(&control, false).is_err());
+            }
+            resources
+                .disabled
+                .insert((live_url.to_string(), ResourceUse::DataRelay));
+            assert!(
+                candidate(live_url.clone(), id, &resources)
+                    .check(&control, false)
+                    .is_err()
+            );
+
+            control.paths().get(id).unwrap().close().unwrap();
+            assert!(control.paths().get(other_id).is_some());
+            assert!(current.check(&control, false).is_err());
+        })
+        .await
+        .unwrap();
+        tokio::join!(client.close(), server.close());
+        relay.shutdown().await.unwrap();
     }
 }

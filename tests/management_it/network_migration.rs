@@ -22,17 +22,81 @@ fn expiry() -> u64 {
         + 3600
 }
 
+async fn assert_migration_host(
+    client: &miopunch_native_probe::native_client::NativeClient,
+    attached: &std::sync::atomic::AtomicBool,
+) {
+    use miopunch_native_probe::file_transfer::FileError;
+    use std::sync::atomic::Ordering;
+
+    // The companion storage adapter fails closed while Conn #4 is detached.
+    // Standalone storage would resolve a local downloads directory instead.
+    let error = client.file_receive_folder().unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<FileError>(),
+        Some(&FileError::ServiceDisabled)
+    );
+    for ready in [false, true] {
+        attached.store(ready, Ordering::SeqCst);
+        let status = client.clipboard_status().await.unwrap();
+        assert_eq!(status["capability"]["backend"], "migration-companion");
+        assert_eq!(status["capability"]["read"], ready);
+        assert_eq!(status["enabled"], false);
+    }
+    // Only Windows distinguishes service mode when probing the platform TUN.
+    #[cfg(windows)]
+    {
+        let support = miopunch_native_probe::virtual_network::tun::platform_tun_support(true);
+        let status = client.virtual_network_status().await;
+        assert_eq!(status.supported, support.supported);
+        assert_eq!(status.unsupported_reason, support.reason);
+    }
+}
+
 #[tokio::test]
-async fn clearing_an_alias_while_migration_is_pending_survives_the_switch() {
-    use miopunch_native_probe::native_client::NativeClient;
+async fn migrated_and_restored_runtimes_keep_host_adapters_and_the_current_device_name() {
+    use miopunch_native_probe::{
+        clipboard::ClipboardCapability,
+        native_client::{NativeClient, NativeHostCapabilities},
+        resources::ResourceConfig,
+        windows_service::ServiceFileDataHub,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let (relay, _, resources) = spawn_local_relay_config(true).await;
     let source_path = dir.path().join("source");
-    let mover =
-        NativeClient::create_with_resources(&source_path, Ipv4Addr::LOCALHOST, resources.clone())
-            .await
-            .unwrap();
+    let attached = Arc::new(AtomicBool::new(false));
+    let host = NativeHostCapabilities {
+        file_storage: Some(Arc::new(ServiceFileDataHub::new()).into_native_file_transfer_backend()),
+        clipboard_probe: Some(Arc::new({
+            let attached = attached.clone();
+            move || {
+                if attached.load(Ordering::SeqCst) {
+                    ClipboardCapability::available("migration-companion")
+                } else {
+                    ClipboardCapability::unavailable("migration-companion", "detached")
+                }
+            }
+        })),
+        windows_service: true,
+    };
+    let mut source_resources = resources.clone();
+    source_resources.tcp_direct_disabled = true;
+    let mover = host
+        .clone()
+        .create(
+            &source_path,
+            Ipv4Addr::LOCALHOST,
+            source_resources.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_migration_host(&mover, &attached).await;
     let destination = NativeClient::create_with_resources(
         dir.path().join("destination"),
         Ipv4Addr::LOCALHOST,
@@ -74,7 +138,41 @@ async fn clearing_an_alias_while_migration_is_pending_survives_the_switch() {
 
     mover.use_system_device_name().await.unwrap();
     let machine_name = mover.status().await.display_name.unwrap();
+    // Make the validated destination fail its actual endpoint bind. Only the
+    // reopened source will have a TCP listener while the target port is held.
+    assert!(mover.tcp_listen_addrs().is_empty());
+    let source_anchor = mover.status().await.node.anchor;
+    let blocker = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let target_config = source_path.join("migration-target/resources.json");
+    let mut target_resources = ResourceConfig::load(&target_config).unwrap();
+    target_resources.tcp_direct_disabled = false;
+    target_resources.tcp_listen = Some(blocker.local_addr().unwrap());
+    std::fs::write(
+        &target_config,
+        serde_json::to_vec(&target_resources).unwrap(),
+    )
+    .unwrap();
+    source_resources.tcp_direct_disabled = false;
+    source_resources.tcp_listen = Some((Ipv4Addr::LOCALHOST, 0).into());
+    std::fs::write(
+        source_path.join("resources.json"),
+        serde_json::to_vec(&source_resources).unwrap(),
+    )
+    .unwrap();
     destination.approve(&request).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while mover.tcp_listen_addrs().is_empty() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("failed destination bind must restore a live source runtime");
+    assert_eq!(mover.status().await.node.anchor, source_anchor);
+    let progress = mover.migration_progress().unwrap();
+    assert_eq!(progress.phase, MigrationPhase::Validated);
+    assert!(!progress.switched);
+    assert_migration_host(&mover, &attached).await;
+    drop(blocker);
     tokio::time::timeout(Duration::from_secs(20), async {
         while !mover
             .migration_progress()
@@ -86,15 +184,15 @@ async fn clearing_an_alias_while_migration_is_pending_survives_the_switch() {
     .await
     .unwrap();
 
+    assert_migration_host(&mover, &attached).await;
     let status = mover.status().await;
     assert_eq!(status.node.node_id, id);
     assert_eq!(status.node.anchor, destination.status().await.node.anchor);
     assert_eq!(status.display_name.as_deref(), Some(machine_name.as_str()));
     assert!(!status.has_device_alias);
     mover.close().await.unwrap();
-    let mover = NativeClient::open(&source_path, Ipv4Addr::LOCALHOST)
-        .await
-        .unwrap();
+    let mover = host.open(&source_path, Ipv4Addr::LOCALHOST).await.unwrap();
+    assert_migration_host(&mover, &attached).await;
     let status = mover.status().await;
     assert_eq!(status.display_name.as_deref(), Some(machine_name.as_str()));
     assert!(!status.has_device_alias);
