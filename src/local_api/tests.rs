@@ -9,8 +9,96 @@ use zeroize::{Zeroize, Zeroizing};
 use super::*;
 use crate::windows_service::LeaseRegistry;
 
+// Each sample is the only file left in an otherwise empty data directory.
+pub(crate) const DAMAGED_FLAT_STATE: &[&str] = &[
+    "replacement.restore",
+    "node.key",
+    "genesis.credential",
+    "network.anchor",
+];
+
+#[track_caller]
+pub(crate) fn assert_damaged_state_unchanged(data: &Path, marker: &str) {
+    assert!(!data.join("node").try_exists().unwrap(), "{marker}");
+    assert_eq!(
+        data.join("node.key").try_exists().unwrap(),
+        marker == "node.key"
+    );
+    assert_eq!(fs::read(data.join(marker)).unwrap(), b"corrupt");
+}
+
+pub(crate) async fn join_invitation() -> crate::native_client::ClientInvitation {
+    let tmp = tempfile::tempdir().unwrap();
+    let node = crate::native_network::NativeNetwork::create(tmp.path().join("issuer"))
+        .await
+        .unwrap();
+    let invitation = node.manual_invitation().unwrap();
+    node.close().await;
+    crate::native_client::ClientInvitation::new(
+        invitation.encode(),
+        iroh::EndpointAddr::new(invitation.contact),
+        None,
+        Default::default(),
+    )
+    .unwrap()
+}
+
+pub(crate) async fn onboarding_requests() -> [Request; 2] {
+    [
+        Request::Init {
+            alias: Some("daemon".to_owned()),
+        },
+        Request::Join {
+            credential: join_invitation().await.text().unwrap().into(),
+            precode: false,
+            alias: Some("daemon".to_owned()),
+        },
+    ]
+}
+
 #[tokio::test]
-async fn local_api_refuses_onboarding_over_flat_residue_and_reports_inspection_errors() {
+async fn local_api_refuses_onboarding_over_damaged_flat_state() {
+    let requests = onboarding_requests().await;
+    for &marker in DAMAGED_FLAT_STATE {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let server = LocalApiServer::new_unconfigured(
+            data.to_owned(),
+            LocalApiHostMode::WindowsService,
+            None,
+            LeaseRegistry::new(),
+        );
+        fs::write(data.join(marker), b"corrupt").unwrap();
+        for request in requests
+            .clone()
+            .into_iter()
+            .chain([Request::PairStart { alias: None }])
+        {
+            assert!(
+                matches!(
+                    server.handle_request(&context(Admin), request).await,
+                    Response::Error {
+                        code: Code::Conflict,
+                        ..
+                    }
+                ),
+                "{marker}"
+            );
+        }
+        assert!(matches!(
+            server.handle_request(&context(Admin), Request::Up).await,
+            Response::Error {
+                code: Code::Internal,
+                ..
+            }
+        ));
+        assert_damaged_state_unchanged(data, marker);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn local_api_reports_node_inspection_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path();
     let server = LocalApiServer::new_unconfigured(
@@ -19,30 +107,19 @@ async fn local_api_refuses_onboarding_over_flat_residue_and_reports_inspection_e
         None,
         LeaseRegistry::new(),
     );
-    let init = Request::Init { alias: None };
-    std::fs::write(data.join("network.anchor"), b"partial").unwrap();
-    assert_eq!(server.saved_node_dir().unwrap(), data);
-    assert!(matches!(
-        server.initialize(&init).await,
-        Err(Failure(Code::Conflict, _))
-    ));
-    assert!(matches!(
-        server.pair_start(&None).await,
-        Err(Failure(Code::Conflict, _))
-    ));
-    assert!(!data.join("node").try_exists().unwrap());
-    assert_eq!(
-        std::fs::read(data.join("network.anchor")).unwrap(),
-        b"partial"
-    );
-
-    std::fs::write(data.join("node"), b"not a directory").unwrap();
-    assert!(matches!(
-        server.initialize(&init).await,
-        Err(Failure(Code::Internal, _))
-    ));
-    assert!(matches!(server.up().await, Err(Failure(Code::Internal, _))));
+    fs::write(data.join("network.anchor"), b"partial").unwrap();
+    fs::write(data.join("node"), b"not a directory").unwrap();
+    for request in [Request::Init { alias: None }, Request::Up] {
+        assert!(matches!(
+            server.handle_request(&context(Admin), request).await,
+            Response::Error {
+                code: Code::Internal,
+                ..
+            }
+        ));
+    }
     assert!(matches!(server.state.read().await.node, Node::Unconfigured));
+    server.shutdown().await;
 }
 
 fn context(tier: LocalApiAccessTier) -> LocalApiConnectionContext {
@@ -767,10 +844,10 @@ async fn cold_start_down_up_and_operator_persistence() {
         connect_and_call(&mut client, Request::Up).await.unwrap(),
         Response::Ok
     ));
-    assert_eq!(
-        status(&mut client, Stage::Running).await.network_id,
-        running.network_id
-    );
+    let reopened = status(&mut client, Stage::Running).await;
+    assert!(running.node_id.is_some());
+    assert_eq!(reopened.node_id, running.node_id);
+    assert_eq!(reopened.network_id, running.network_id);
 
     let operator = if cfg!(windows) {
         "S-1-5-21-1-2-3-1001"

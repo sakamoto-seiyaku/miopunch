@@ -423,6 +423,100 @@ async fn actual_pending_forward_can_cancel_drop_and_reopen_without_late_effect()
     );
 }
 
+#[cfg(feature = "nat-lab-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_cuts_keep_one_half_closed_target_until_revocation() {
+    let temp = tempfile::tempdir().unwrap();
+    let (relay, _, config) = spawn_local_relay_config(true).await;
+    let mut pair = Pair::create(temp.path(), config).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
+        let provider = pair.provider.as_ref().unwrap();
+        let consumer = pair.consumer.as_ref().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let target = listener.local_addr()?;
+        let revision = grant_member_forward(
+            provider,
+            Protocol::Tcp,
+            target,
+            consumer.status().await.node.node_id,
+        )
+        .await?;
+        consumer.sync_services(provider.address()).await?;
+        let forward = consumer
+            .start_forwarding(
+                provider.address(),
+                Protocol::Tcp,
+                target,
+                (Ipv4Addr::LOCALHOST, 0).into(),
+            )
+            .await?;
+        let mut app = TcpStream::connect(forward["listen"].as_str().unwrap()).await?;
+        let (mut socket, _) = listener.accept().await?;
+        app.write_all(b"request").await?;
+        app.shutdown().await?;
+        let mut request = Vec::new();
+        socket.read_to_end(&mut request).await?;
+        assert_eq!(request, b"request");
+
+        let original = provider.forwarding_status()["flows"][0].clone();
+        let id = original["id"].as_str().unwrap();
+        for byte in [b'a', b'b'] {
+            let previous = provider.forwarding_status()["flows"][0]["transport"].clone();
+            let snapshots = consumer.test_forward_reconciliation().0;
+            assert!(provider.test_interrupt_forward_control(id));
+            while consumer.test_forward_reconciliation().0 == snapshots {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            socket.write_all(&[byte]).await?;
+            let mut reply = [0];
+            app.read_exact(&mut reply).await?;
+            assert_eq!(reply, [byte]);
+            let current = provider.forwarding_status()["flows"][0].clone();
+            assert_eq!(current["id"], original["id"]);
+            assert_eq!(current["channel"], original["channel"]);
+            assert_ne!(
+                current["transport"]["control_stream"],
+                previous["control_stream"]
+            );
+        }
+
+        // Hold the next replacement mid-reconciliation, then revoke its owner.
+        provider.test_pause_forward_reconciliation(true);
+        let snapshots = consumer.test_forward_reconciliation().0;
+        assert!(provider.test_interrupt_forward_control(id));
+        while consumer.test_forward_reconciliation().0 == snapshots {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        provider
+            .set_service_rule(
+                provider.status().await.node.node_id,
+                service_policy::Service::TcpForward,
+                Some(revision),
+                service_policy::ServiceRule::default(),
+            )
+            .await?;
+        let mut tail = Vec::new();
+        app.read_to_end(&mut tail).await?;
+        assert!(tail.is_empty(), "replayed response: {tail:?}");
+        while provider.forwarding_status()["active_flows"] != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), listener.accept())
+                .await
+                .is_err()
+        );
+        Ok::<_, ClientError>(())
+    })
+    .await;
+    let cleanup = pair.close().await;
+    let _ = relay.shutdown().await;
+    assert!(
+        matches!(result, Ok(Ok(()))) && cleanup.is_ok(),
+        "TCP recovery={result:?}; cleanup={cleanup:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_drop_at_capacity_closes_both_sockets_without_late_effect() {
     let temp = tempfile::tempdir().expect("owned fixture");

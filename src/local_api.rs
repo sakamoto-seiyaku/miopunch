@@ -46,7 +46,7 @@ mod streams;
 #[cfg(windows)]
 pub(crate) use streams::sweep_file_staging;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Native operations shared by the standalone UI and the Session 0 adapter.
 pub mod host_features {
@@ -545,6 +545,16 @@ fn unix_diagnostics_only(host: LocalApiHostMode, tier: LocalApiAccessTier) -> bo
 pub(crate) enum NodeDirectory {
     Fresh { node_dir: PathBuf },
     Existing { node_dir: PathBuf },
+}
+
+#[cfg(unix)]
+impl NodeDirectory {
+    /// The daemon leases this path even before a fresh node is created.
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Fresh { node_dir } | Self::Existing { node_dir } => node_dir,
+        }
+    }
 }
 
 /// Select the nested identity first, but never let an empty nested directory

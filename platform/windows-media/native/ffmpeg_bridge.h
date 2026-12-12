@@ -78,8 +78,17 @@ typedef struct MioPresentResult {
     MioFrameEvidence hardware;
 } MioPresentResult;
 
-#define MIO_FFMPEG_BRIDGE_ABI 5u
-#define MIO_ERR_DEVICE_LOST (-2)
+#define MIO_FFMPEG_BRIDGE_ABI 6u
+
+/* Video opens return MIO_OK and an owned handle, or a negative status and
+ * a NULL handle. Runtime calls use the same faults; positive results remain
+ * operation-specific (e.g. send/receive needs more input or output).
+ * The optional diagnostic buffer never determines the status. */
+#define MIO_OK                0
+#define MIO_ERR_INTERNAL     (-1)
+#define MIO_ERR_DEVICE_LOST  (-2)
+#define MIO_ERR_UNSUPPORTED  (-3)
+#define MIO_ERR_INVALID_ARG  (-4)
 
 typedef struct MioAudioPacket {
     uint8_t *data;
@@ -100,10 +109,10 @@ MIO_EXPORT const char *mio_ffmpeg_license(void);
 MIO_EXPORT int mio_ffmpeg_validate(char *error, size_t error_size);
 MIO_EXPORT void mio_buffer_free(void *data);
 
-MIO_EXPORT void *mio_encoder_open(void *device, int codec,
+MIO_EXPORT int mio_encoder_open(void *device, int codec,
     uint32_t input_width, uint32_t input_height, uint32_t width, uint32_t height,
     uint32_t fps, uint32_t bitrate_kbps, uint32_t vbv_buffer_bits, int32_t gop,
-    uint32_t min_qp, MioSessionInfo *info, char *error, size_t error_size);
+    uint32_t min_qp, MioSessionInfo *info, void **out, char *error, size_t error_size);
 MIO_EXPORT int mio_encoder_set_bitrate(void *encoder,
     uint32_t bitrate_kbps, uint32_t vbv_buffer_bits,
     char *error, size_t error_size);
@@ -113,16 +122,16 @@ MIO_EXPORT int mio_encoder_receive(void *encoder, MioPacket *packet,
     char *error, size_t error_size);
 MIO_EXPORT void mio_encoder_close(void *encoder);
 
-MIO_EXPORT void *mio_decoder_open(int codec, MioSessionInfo *info,
-    char *error, size_t error_size);
+MIO_EXPORT int mio_decoder_open(int codec, MioSessionInfo *info,
+    void **out, char *error, size_t error_size);
 MIO_EXPORT int mio_decoder_send(void *decoder, const uint8_t *data, size_t size,
     uint64_t seq, int64_t pts_ms, char *error, size_t error_size);
 MIO_EXPORT int mio_decoder_receive(void *decoder, MioDecodedFrame *frame,
     MioSessionInfo *info, char *error, size_t error_size);
 MIO_EXPORT void mio_decoder_close(void *decoder);
 
-MIO_EXPORT void *mio_presenter_open(void *hwnd, uint32_t width, uint32_t height,
-    MioPresenterInfo *info, char *error, size_t error_size);
+MIO_EXPORT int mio_presenter_open(void *hwnd, uint32_t width, uint32_t height,
+    MioPresenterInfo *info, void **out, char *error, size_t error_size);
 MIO_EXPORT int mio_presenter_resize(void *presenter, uint32_t width, uint32_t height,
     char *error, size_t error_size);
 MIO_EXPORT int mio_presenter_set_expected_size(void *presenter, uint32_t width, uint32_t height,
@@ -135,8 +144,8 @@ MIO_EXPORT int mio_presenter_recover(void *presenter, uint32_t width, uint32_t h
     MioPresenterInfo *info, char *error, size_t error_size);
 MIO_EXPORT void mio_presenter_close(void *presenter);
 
-MIO_EXPORT void *mio_decoder_open_with_presenter(void *presenter, int codec,
-    MioSessionInfo *info, char *error, size_t error_size);
+MIO_EXPORT int mio_decoder_open_with_presenter(void *presenter, int codec,
+    MioSessionInfo *info, void **out, char *error, size_t error_size);
 MIO_EXPORT int mio_decoder_receive_present(void *decoder, void *presenter,
     int vsync, MioPresentResult *result, MioSessionInfo *info,
     char *error, size_t error_size);

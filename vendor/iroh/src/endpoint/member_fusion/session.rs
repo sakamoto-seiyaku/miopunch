@@ -1,4 +1,4 @@
-//! Shared member selection and simultaneous-dial arbitration.
+//! Shared member acquisition, selection and simultaneous-dial arbitration.
 use std::sync::atomic::Ordering;
 
 use super::*;
@@ -29,13 +29,50 @@ pub enum MemberFusionEvent {
     },
 }
 
-#[derive(Debug, Default)]
-pub(super) struct Peer {
-    pub(super) state: Mutex<PeerState>,
-    pub(super) changed: watch::Sender<()>,
+impl Fusion {
+    pub(super) fn peer(&self, id: EndpointId) -> Arc<Peer> {
+        let mut peers = self.peers.lock().expect("member peers lock");
+        if let Some(peer) = peers.get(&id).and_then(Weak::upgrade) {
+            return peer;
+        }
+        peers.retain(|_, peer| peer.strong_count() != 0);
+        let peer = Arc::new(Peer::default());
+        peers.insert(id, Arc::downgrade(&peer));
+        peer
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(super) fn existing_peer(&self, id: EndpointId) -> Option<Arc<Peer>> {
+        self.peers
+            .lock()
+            .expect("member peers lock")
+            .get(&id)?
+            .upgrade()
+    }
 }
 
-pub(super) enum AvailableSession {
+#[derive(Debug, Default)]
+pub(super) struct Peer {
+    state: Mutex<PeerState>,
+    changed: watch::Sender<()>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct DialOptions {
+    pub(super) race_routes: bool,
+    #[cfg(not(wasm_browser))]
+    pub(super) local_attempt_id: Option<usize>,
+}
+
+/// When an outbound dial ends without a usable selection, the other
+/// direction may still be in admission or checking the original.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DialFailurePolicy {
+    ReturnOnDenial,
+    WaitForIncoming,
+}
+
+enum AvailableSession {
     Ready(MemberConnection),
     CheckingOriginal,
     StalledWithCandidate,
@@ -43,11 +80,11 @@ pub(super) enum AvailableSession {
 }
 
 impl AvailableSession {
-    pub(super) fn checking_original(&self) -> bool {
+    fn checking_original(&self) -> bool {
         matches!(self, Self::CheckingOriginal | Self::StalledWithCandidate)
     }
 
-    pub(super) async fn changed(self, watch: &mut watch::Receiver<()>) {
+    async fn changed(self, watch: &mut watch::Receiver<()>) {
         if matches!(self, Self::StalledWithCandidate) {
             tokio::select! {
                 _ = watch.changed() => {},
@@ -60,25 +97,136 @@ impl AvailableSession {
     }
 }
 
-pub(super) enum Acquisition<D> {
-    Reused(MemberConnection),
-    Dial(D),
-}
-
 impl Peer {
-    pub(super) async fn reuse_or_dial<D>(
-        &self,
-        start: impl FnOnce(&mut PeerState) -> D,
-    ) -> Acquisition<D> {
+    #[cfg(not(wasm_browser))]
+    pub(super) fn incumbent(&self) -> Option<MemberConnection> {
+        self.state.lock().expect("member peer lock").incumbent()
+    }
+
+    #[cfg(all(not(wasm_browser), feature = "miocube-test-hooks"))]
+    pub(super) fn dial_pending(&self) -> bool {
+        self.state.lock().expect("member peer lock").dial.is_some()
+    }
+
+    pub(super) fn release(&self, live: &MemberConnection) {
+        let mut state = self.state.lock().expect("member peer lock");
+        if state
+            .live
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(&current.0, &live.0))
+        {
+            state.live = None;
+            self.changed.send_modify(|_| {});
+        }
+    }
+
+    pub(super) async fn acquire(
+        self: &Arc<Self>,
+        shutdown: &CancellationToken,
+        options: DialOptions,
+        policy: DialFailurePolicy,
+        #[cfg(not(wasm_browser))] observe: Option<&mut (dyn FnMut(MemberAcquisition) + Send)>,
+        start: impl FnOnce(DialAttempt),
+    ) -> io::Result<MemberConnection> {
         let mut changed = self.changed.subscribe();
-        loop {
+        let claim = loop {
             let availability = {
                 let mut state = self.state.lock().expect("member peer lock");
                 match state.availability() {
-                    AvailableSession::Ready(connection) => return Acquisition::Reused(connection),
-                    AvailableSession::Absent => return Acquisition::Dial(start(&mut state)),
+                    AvailableSession::Ready(connection) => {
+                        drop(state);
+                        #[cfg(not(wasm_browser))]
+                        if let Some(observe) = observe {
+                            observe(MemberAcquisition::Reused);
+                        }
+                        return Ok(connection);
+                    }
+                    AvailableSession::Absent => break state.claim(self, shutdown, options),
                     pending => pending,
                 }
+            };
+            availability.changed(&mut changed).await;
+        };
+
+        // Neither the executor nor application diagnostics run under a peer lock.
+        if let Some(attempt) = claim.attempt {
+            start(attempt);
+        } else {
+            // A joiner does not retain its unused candidate stream while waiting.
+            drop(start);
+        }
+        #[cfg(not(wasm_browser))]
+        if let Some(observe) = observe {
+            observe(claim.acquisition);
+        }
+        self.await_selected(
+            changed,
+            Some(claim.waiter),
+            policy,
+            #[cfg(not(wasm_browser))]
+            None,
+        )
+        .await?
+        .ok_or_else(|| io::ErrorKind::NotConnected.into())
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(super) async fn reuse(
+        &self,
+        policy: DialFailurePolicy,
+        observe: Option<&mut (dyn FnMut(MemberAcquisition) + Send)>,
+    ) -> io::Result<Option<MemberConnection>> {
+        let changed = self.changed.subscribe();
+        let waiter = self.state.lock().expect("member peer lock").join();
+        self.await_selected(changed, waiter, policy, observe).await
+    }
+
+    async fn await_selected(
+        &self,
+        mut changed: watch::Receiver<()>,
+        waiter: Option<Waiter>,
+        policy: DialFailurePolicy,
+        #[cfg(not(wasm_browser))] mut observe: Option<&mut (dyn FnMut(MemberAcquisition) + Send)>,
+    ) -> io::Result<Option<MemberConnection>> {
+        #[cfg(not(wasm_browser))]
+        let mut observed = None;
+        loop {
+            let availability = {
+                let state = self.state.lock().expect("member peer lock");
+                let availability = state.availability();
+                if let AvailableSession::Ready(connection) = availability {
+                    if let Some(waiter) = &waiter {
+                        waiter.0.state.lock().expect("member dial lock").satisfied = true;
+                    }
+                    drop(state);
+                    #[cfg(not(wasm_browser))]
+                    if observed.is_none()
+                        && let Some(observe) = observe
+                    {
+                        observe(MemberAcquisition::Reused);
+                    }
+                    return Ok(Some(connection));
+                }
+                let pending = state.incoming != 0 || availability.checking_original();
+                let failure = match &waiter {
+                    Some(waiter) => waiter.failure(pending, policy),
+                    None if !pending => return Ok(None),
+                    None => None,
+                };
+                #[cfg(not(wasm_browser))]
+                let acquisition = state.joined(waiter.as_ref());
+                drop(state);
+                #[cfg(not(wasm_browser))]
+                if let Some(observe) = observe.as_mut()
+                    && Some(acquisition) != observed
+                {
+                    observe(acquisition);
+                    observed = Some(acquisition);
+                }
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                availability
             };
             availability.changed(&mut changed).await;
         }
@@ -86,20 +234,82 @@ impl Peer {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct PeerState {
-    pub(super) dial: Option<Arc<Dial>>,
-    pub(super) incoming: usize,
-    pub(super) candidates: usize,
+struct PeerState {
+    dial: Option<Arc<Dial>>,
+    incoming: usize,
+    candidates: usize,
     #[cfg(not(wasm_browser))]
-    pub(super) incoming_attempt_id: Option<usize>,
-    pub(super) preferred: Vec<Qualification>,
-    pub(super) selection: Option<usize>,
-    pub(super) live: Option<MemberConnection>,
+    incoming_attempt_id: Option<usize>,
+    preferred: Vec<Qualification>,
+    selection: Option<usize>,
+    live: Option<MemberConnection>,
     replacement_checks: Vec<usize>,
 }
 
+struct DialClaim {
+    waiter: Waiter,
+    attempt: Option<DialAttempt>,
+    #[cfg(not(wasm_browser))]
+    acquisition: MemberAcquisition,
+}
+
 impl PeerState {
-    pub(super) fn availability(&self) -> AvailableSession {
+    fn claim(
+        &mut self,
+        peer: &Arc<Peer>,
+        shutdown: &CancellationToken,
+        options: DialOptions,
+    ) -> DialClaim {
+        if let Some(waiter) = self.join() {
+            return DialClaim {
+                #[cfg(not(wasm_browser))]
+                acquisition: self.joined(Some(&waiter)),
+                waiter,
+                attempt: None,
+            };
+        }
+        // Reserve the first waiter even if shutdown races token creation.
+        let dial = Arc::new(Dial {
+            state: Mutex::new(DialState {
+                waiters: 1,
+                ..Default::default()
+            }),
+            cancel: shutdown.child_token(),
+            options,
+        });
+        self.dial = Some(dial.clone());
+        DialClaim {
+            #[cfg(not(wasm_browser))]
+            acquisition: MemberAcquisition::Started {
+                local_attempt_id: dial.options.local_attempt_id,
+            },
+            waiter: Waiter(dial.clone()),
+            attempt: Some(DialAttempt {
+                peer: peer.clone(),
+                dial,
+            }),
+        }
+    }
+
+    #[cfg(not(wasm_browser))]
+    fn joined(&self, waiter: Option<&Waiter>) -> MemberAcquisition {
+        MemberAcquisition::Joined {
+            local_attempt_id: waiter.and_then(|w| w.0.options.local_attempt_id),
+            incoming_attempt_id: self.incoming_attempt_id,
+        }
+    }
+
+    fn join(&self) -> Option<Waiter> {
+        let dial = self.dial.as_ref()?;
+        let mut state = dial.state.lock().expect("member dial lock");
+        if dial.cancel.is_cancelled() {
+            return None;
+        }
+        state.waiters += 1;
+        Some(Waiter(dial.clone()))
+    }
+
+    fn availability(&self) -> AvailableSession {
         let incumbent = self.incumbent();
         if let Some(original) = incumbent {
             if self.replacement_checks.contains(&original.stable_id()) {
@@ -116,7 +326,7 @@ impl PeerState {
         }
     }
 
-    pub(super) fn incumbent(&self) -> Option<MemberConnection> {
+    fn incumbent(&self) -> Option<MemberConnection> {
         self.live
             .as_ref()
             .filter(|live| live.close_reason().is_none())
@@ -137,14 +347,14 @@ impl PeerState {
         self.replacement_checks.swap_remove(position);
     }
 
-    pub(super) fn preferred_binding(&self) -> Option<CandidateBinding> {
+    fn preferred_binding(&self) -> Option<CandidateBinding> {
         self.preferred
             .iter()
             .find(|candidate| candidate.is_current())
             .map(|candidate| candidate.binding)
     }
 
-    pub(super) fn preferred_at(&self, binding: CandidateBinding) -> Option<&Qualification> {
+    fn preferred_at(&self, binding: CandidateBinding) -> Option<&Qualification> {
         self.preferred
             .iter()
             .find(|candidate| candidate.binding == binding && candidate.is_current())
@@ -152,55 +362,66 @@ impl PeerState {
 }
 
 #[derive(Debug)]
-pub(super) struct Dial {
-    pub(super) state: Mutex<DialState>,
-    pub(super) cancel: CancellationToken,
-    pub(super) race_routes: bool,
-    #[cfg(not(wasm_browser))]
-    pub(super) local_attempt_id: Option<usize>,
+struct Dial {
+    state: Mutex<DialState>,
+    cancel: CancellationToken,
+    options: DialOptions,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct DialState {
-    pub(super) waiters: usize,
-    pub(super) satisfied: bool,
-    pub(super) result: Option<Result<(), Arc<io::Error>>>,
+struct DialState {
+    waiters: usize,
+    satisfied: bool,
+    result: Option<Result<(), Arc<io::Error>>>,
 }
 
-impl Dial {
-    pub(super) fn new(cancel: CancellationToken, race_routes: bool) -> Self {
-        Self {
-            state: Mutex::default(),
-            cancel,
-            race_routes,
-            #[cfg(not(wasm_browser))]
-            local_attempt_id: None,
+/// Only the caller that claimed the slot receives this completion handle.
+pub(super) struct DialAttempt {
+    peer: Arc<Peer>,
+    dial: Arc<Dial>,
+}
+
+impl DialAttempt {
+    pub(super) fn cancel(&self) -> &CancellationToken {
+        &self.dial.cancel
+    }
+
+    pub(super) fn complete(self, result: io::Result<()>) {
+        let mut state = self.peer.state.lock().expect("member peer lock");
+        self.dial.state.lock().expect("member dial lock").result = Some(result.map_err(Arc::new));
+        // A cancelled attempt can finish after the next caller claimed the slot.
+        if state
+            .dial
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.dial))
+        {
+            state.dial = None;
         }
-    }
-
-    pub(super) fn join(self: &Arc<Self>) -> Option<Waiter> {
-        let mut state = self.state.lock().expect("member dial lock");
-        if self.cancel.is_cancelled() {
-            return None;
-        }
-        state.waiters += 1;
-        Some(Waiter(self.clone()))
-    }
-
-    /// Reserve the initial waiter slot for a freshly created dial without
-    /// panicking if shutdown cancelled its child token in the same instant.
-    pub(super) fn first_waiter(self: &Arc<Self>) -> Waiter {
-        let mut state = self.state.lock().expect("member dial lock");
-        state.waiters += 1;
-        Waiter(self.clone())
-    }
-
-    pub(super) fn satisfy(&self) {
-        self.state.lock().expect("member dial lock").satisfied = true;
+        self.peer.changed.send_modify(|_| {});
     }
 }
 
-pub(super) struct Waiter(pub(super) Arc<Dial>);
+struct Waiter(Arc<Dial>);
+
+impl Waiter {
+    fn failure(&self, pending: bool, policy: DialFailurePolicy) -> Option<io::Error> {
+        let state = self.0.state.lock().expect("member dial lock");
+        match state.result.as_ref()? {
+            Err(error)
+                if !pending
+                    || (policy == DialFailurePolicy::ReturnOnDenial
+                        && error.kind() == io::ErrorKind::PermissionDenied) =>
+            {
+                Some(io::Error::new(error.kind(), error.clone()))
+            }
+            // Browser keeps waiting for publication until its caller deadline.
+            Ok(()) if !pending && policy != DialFailurePolicy::WaitForIncoming => {
+                Some(io::ErrorKind::NotConnected.into())
+            }
+            _ => None,
+        }
+    }
+}
 
 impl Drop for Waiter {
     fn drop(&mut self) {
@@ -213,17 +434,55 @@ impl Drop for Waiter {
 }
 
 pub(in crate::endpoint) struct Candidate {
-    pub(super) peer: Arc<Peer>,
-    pub(super) incoming: bool,
+    peer: Arc<Peer>,
+    incoming: bool,
     #[cfg(not(wasm_browser))]
     pub(in crate::endpoint) incoming_attempt_id: Option<usize>,
-    pub(super) qualified: Option<CandidateBinding>,
-    pub(super) checked_original: Option<usize>,
-    pub(super) shutdown: CancellationToken,
-    pub(super) retention: MemberRetention,
-    pub(super) handoff_timeout: Duration,
+    qualified: Option<CandidateBinding>,
+    checked_original: Option<usize>,
+    shutdown: CancellationToken,
+    retention: MemberRetention,
+    handoff_timeout: Duration,
     #[cfg(feature = "miocube-test-hooks")]
-    pub(super) qualification_gate: Option<Arc<QualificationGate>>,
+    qualification_gate: Option<Arc<QualificationGate>>,
+}
+
+impl Peer {
+    pub(super) fn candidate(
+        self: Arc<Self>,
+        incoming: bool,
+        shutdown: CancellationToken,
+        retention: MemberRetention,
+        handoff_timeout: Duration,
+        #[cfg(feature = "miocube-test-hooks")] qualification_gate: Option<Arc<QualificationGate>>,
+    ) -> Candidate {
+        let mut state = self.state.lock().expect("member peer lock");
+        state.candidates += 1;
+        state.incoming += usize::from(incoming);
+        #[cfg(not(wasm_browser))]
+        let incoming_attempt_id = incoming.then(|| {
+            use std::sync::atomic::AtomicUsize;
+            static NEXT: AtomicUsize = AtomicUsize::new(1);
+            *state
+                .incoming_attempt_id
+                .get_or_insert_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
+        });
+        drop(state);
+        self.changed.send_modify(|_| {});
+        Candidate {
+            peer: self,
+            incoming,
+            #[cfg(not(wasm_browser))]
+            incoming_attempt_id,
+            qualified: None,
+            checked_original: None,
+            shutdown,
+            retention,
+            handoff_timeout,
+            #[cfg(feature = "miocube-test-hooks")]
+            qualification_gate,
+        }
+    }
 }
 
 impl Drop for Candidate {
@@ -725,7 +984,7 @@ impl Candidate {
 
     // Wait for an in-flight selection to publish or abandon its reservation.
     // The surrounding admission future bounds this by the original deadline.
-    pub(super) async fn when_selectable<T>(
+    async fn when_selectable<T>(
         &self,
         original: Option<usize>,
         choose: impl FnOnce(&mut PeerState) -> T,
@@ -750,7 +1009,7 @@ impl Candidate {
             .await
     }
 
-    pub(super) fn reserve_in(&self, state: &mut PeerState, id: usize) -> Selection {
+    fn reserve_in(&self, state: &mut PeerState, id: usize) -> Selection {
         state.selection = Some(id);
         Selection {
             peer: self.peer.clone(),
@@ -884,6 +1143,7 @@ pub(super) fn superseded() -> io::Error {
     io::ErrorKind::AlreadyExists.into()
 }
 
+#[cfg(not(wasm_browser))]
 pub(super) fn was_superseded(error: &ConnectingError) -> bool {
     match error {
         ConnectingError::AdmissionFailed { reason, .. } => {
@@ -899,7 +1159,7 @@ pub(super) fn was_superseded(error: &ConnectingError) -> bool {
 
 pub(in crate::endpoint) struct Selection {
     pub(super) peer: Arc<Peer>,
-    pub(super) id: usize,
+    id: usize,
     pub(super) retention: MemberRetention,
     pub(super) handoff_timeout: Duration,
     pub(super) shutdown: CancellationToken,
@@ -912,7 +1172,7 @@ impl Selection {
             let previous = state.live.replace(live.clone());
             if live.side().is_server()
                 && let Some(dial) = &state.dial
-                && dial.race_routes
+                && dial.options.race_routes
             {
                 // Stop losing outbound route lanes after inbound selection.
                 dial.cancel.cancel();
@@ -936,21 +1196,166 @@ impl Drop for Selection {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        cell::Cell,
+        pin::Pin,
+        sync::atomic::AtomicBool,
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    use super::DialFailurePolicy::{ReturnOnDenial, WaitForIncoming};
     use super::*;
 
+    struct Scheduled(AtomicBool);
+
+    impl Wake for Scheduled {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    struct Caller<'a> {
+        acquire: Pin<Box<dyn Future<Output = io::Result<MemberConnection>> + 'a>>,
+        scheduled: Arc<Scheduled>,
+    }
+
+    impl Caller<'_> {
+        fn poll(&mut self) -> Poll<io::Result<MemberConnection>> {
+            // A manual repoll must not hide a missing completion or candidate wakeup.
+            assert!(self.scheduled.0.swap(false, Ordering::Relaxed), "not woken");
+            let waker = Waker::from(self.scheduled.clone());
+            self.acquire.as_mut().poll(&mut Context::from_waker(&waker))
+        }
+
+        fn failure(mut self) -> io::ErrorKind {
+            match self.poll() {
+                Poll::Ready(Err(error)) => error.kind(),
+                other => panic!("expected failed acquisition, got {other:?}"),
+            }
+        }
+    }
+
+    // Hold the executor's completion handle so each interleaving is deterministic.
+    #[derive(Default)]
+    struct Dials {
+        peer: Arc<Peer>,
+        shutdown: CancellationToken,
+        started: Cell<Option<DialAttempt>>,
+    }
+
+    impl Dials {
+        fn acquire(&self, policy: DialFailurePolicy) -> Caller<'_> {
+            let acquire = self.peer.acquire(
+                &self.shutdown,
+                DialOptions::default(),
+                policy,
+                #[cfg(not(wasm_browser))]
+                None,
+                move |attempt| assert!(self.started.replace(Some(attempt)).is_none()),
+            );
+            let mut caller = Caller {
+                acquire: Box::pin(acquire),
+                scheduled: Arc::new(Scheduled(AtomicBool::new(true))),
+            };
+            assert!(caller.poll().is_pending());
+            caller
+        }
+
+        fn incoming(&self) -> Candidate {
+            self.peer.clone().candidate(
+                true,
+                self.shutdown.clone(),
+                MemberRetention::Standby(1),
+                Duration::from_secs(1),
+                #[cfg(feature = "miocube-test-hooks")]
+                None,
+            )
+        }
+    }
+
     #[test]
-    fn dial_first_waiter_handles_pre_cancelled_shutdown_without_panicking() {
-        let shutdown = CancellationToken::new();
-        shutdown.cancel();
-        let dial = Arc::new(Dial::new(shutdown.child_token(), true));
+    fn concurrent_callers_share_the_first_dial_until_the_last_waiter_leaves() {
+        let dials = Dials::default();
+        let first = dials.acquire(ReturnOnDenial);
+        let second = dials.acquire(ReturnOnDenial);
+        let attempt = dials.started.take().expect("one first dial");
+
+        drop(first);
+        assert!(!attempt.cancel().is_cancelled());
+        attempt.complete(Err(io::ErrorKind::ConnectionRefused.into()));
+        assert_eq!(second.failure(), io::ErrorKind::ConnectionRefused);
+
+        let retry = dials.acquire(ReturnOnDenial);
+        let retry_attempt = dials.started.take().expect("completion freed the slot");
+        drop(retry);
+        assert!(retry_attempt.cancel().is_cancelled());
+    }
+
+    #[test]
+    fn last_cancellation_releases_the_slot_before_late_completion() {
+        let dials = Dials::default();
+        let first = dials.acquire(WaitForIncoming);
+        let old = dials.started.take().unwrap();
+        drop(first);
+        assert!(old.cancel().is_cancelled());
+
+        let next = dials.acquire(WaitForIncoming);
+        let current = dials.started.take().expect("new dial");
+        old.complete(Err(io::ErrorKind::Interrupted.into()));
+        let joined = dials.acquire(WaitForIncoming);
         assert!(
-            dial.join().is_none(),
-            "joining an already-cancelled dial returns None"
+            dials.started.take().is_none(),
+            "late completion cleared the new slot"
         );
-        let waiter = dial.first_waiter();
-        assert_eq!(dial.state.lock().expect("dial lock").waiters, 1);
-        drop(waiter);
-        assert_eq!(dial.state.lock().expect("dial lock").waiters, 0);
-        assert!(dial.cancel.is_cancelled());
+        current.complete(Err(io::ErrorKind::TimedOut.into()));
+        assert_eq!(next.failure(), io::ErrorKind::TimedOut);
+        assert_eq!(joined.failure(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn denial_while_incoming_is_pending_follows_each_callers_policy() {
+        let dials = Dials::default();
+        let native = dials.acquire(ReturnOnDenial);
+        let mut browser = dials.acquire(WaitForIncoming);
+        let first = dials.incoming();
+        let second = dials.incoming();
+        let attempt = dials.started.take().unwrap();
+        attempt.complete(Err(io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(native.failure(), io::ErrorKind::PermissionDenied);
+        assert!(browser.poll().is_pending());
+        drop(first);
+        assert!(browser.poll().is_pending());
+        drop(second);
+        assert_eq!(browser.failure(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn completed_dial_without_a_live_selection_preserves_the_callers_wait_policy() {
+        let dials = Dials::default();
+        let native = dials.acquire(ReturnOnDenial);
+        let mut browser = dials.acquire(WaitForIncoming);
+        dials.started.take().unwrap().complete(Ok(()));
+        assert_eq!(native.failure(), io::ErrorKind::NotConnected);
+        assert!(browser.poll().is_pending());
+    }
+
+    #[test]
+    fn shutdown_during_incoming_and_before_the_next_acquisition() {
+        let dials = Dials::default();
+        let incoming = dials.incoming();
+        let mut first = dials.acquire(ReturnOnDenial);
+        let attempt = dials.started.take().unwrap();
+        dials.shutdown.cancel();
+        assert!(attempt.cancel().is_cancelled());
+        attempt.complete(Err(io::ErrorKind::Interrupted.into()));
+        assert!(first.poll().is_pending(), "only denial returns early");
+        drop(incoming);
+        assert_eq!(first.failure(), io::ErrorKind::Interrupted);
+
+        let next = dials.acquire(WaitForIncoming);
+        let cancelled = dials.started.take().expect("pre-cancelled dial");
+        assert!(cancelled.cancel().is_cancelled());
+        cancelled.complete(Err(io::ErrorKind::Interrupted.into()));
+        assert_eq!(next.failure(), io::ErrorKind::Interrupted);
     }
 }

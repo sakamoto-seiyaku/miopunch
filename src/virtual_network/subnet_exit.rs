@@ -32,6 +32,13 @@ pub(super) struct ExitInventory {
     local_ips: BTreeSet<IpAddr>,
 }
 
+pub(super) struct CheckedExits {
+    inventory: ExitInventory,
+    usable: BTreeMap<Hash, (ApprovedExit, LanInterfaceBinding)>,
+    retry: bool,
+}
+
+#[derive(Clone)]
 pub(super) enum SubnetExitProvider {
     #[cfg(target_os = "linux")]
     Linux,
@@ -108,6 +115,60 @@ impl SubnetExitProvider {
             let _ = pin;
             Err(io::ErrorKind::Unsupported.into())
         }
+    }
+
+    pub(super) fn publication_pin(
+        &self,
+        prefix: Ipv4Cidr,
+        existing: Option<&LanInterfaceBinding>,
+    ) -> Result<LanInterfaceBinding, ClientError> {
+        let inventory = self.probe_advertisable_exits()?;
+        let pin = match existing {
+            Some(pin) if inventory.covers(prefix, pin) => pin.clone(),
+            Some(_) => {
+                return Err(VirtualNetworkError::Conflict(
+                    "the advertised subnet's original interface or source IP is no longer available",
+                )
+                .into());
+            }
+            None => LanInterfaceBinding::for_advertised_subnet(prefix, inventory.interfaces)?,
+        };
+        self.check_binding(&pin)?;
+        Ok(pin)
+    }
+
+    /// Socket binding can itself enter the OS. Check it against the same
+    /// immutable pins that will be used to publish the leases.
+    pub(super) fn probe(
+        &self,
+        offers: &HostOffers,
+        pins: &BTreeMap<String, LanInterfaceBinding>,
+    ) -> io::Result<CheckedExits> {
+        let inventory = self.probe_advertisable_exits()?;
+        let mut usable = BTreeMap::new();
+        let mut retry = false;
+        for (&id, approval) in offers {
+            let Some(pin) = pins.get(&id.to_hex()) else {
+                continue;
+            };
+            if !inventory.covers(approval.prefix, pin) {
+                continue;
+            }
+            match self.check_binding(pin) {
+                Ok(()) => {
+                    usable.insert(id, (approval.clone(), pin.clone()));
+                }
+                Err(error) => {
+                    tracing::warn!(%error, offer = %id, "pinned LAN exit unavailable");
+                    retry = true;
+                }
+            }
+        }
+        Ok(CheckedExits {
+            inventory,
+            usable,
+            retry,
+        })
     }
 }
 
@@ -208,43 +269,8 @@ impl SubnetExit {
         self.provider.supported()
     }
 
-    pub(super) fn publication_pin(
-        &self,
-        prefix: Ipv4Cidr,
-        existing: Option<&LanInterfaceBinding>,
-    ) -> Result<LanInterfaceBinding, ClientError> {
-        let inventory = self.provider.probe_advertisable_exits()?;
-        let pin = match existing {
-            Some(pin) if inventory.covers(prefix, pin) => pin.clone(),
-            Some(_) => {
-                return Err(VirtualNetworkError::Conflict(
-                    "the advertised subnet's original interface or source IP is no longer available",
-                )
-                .into());
-            }
-            None => LanInterfaceBinding::for_advertised_subnet(prefix, inventory.interfaces)?,
-        };
-        self.provider.check_binding(&pin)?;
-        Ok(pin)
-    }
-
-    fn bind(
-        &self,
-        offer: &ApprovedExit,
-        physical_pin: &LanInterfaceBinding,
-        generation: u64,
-    ) -> Result<ExitLease, ExitError> {
-        self.provider.supported()?;
-        if !self.inventory.covers(offer.prefix, physical_pin) {
-            return Err(io::ErrorKind::AddrNotAvailable.into());
-        }
-        self.provider.check_binding(physical_pin)?;
-        Ok(ExitLease {
-            approval: offer.clone(),
-            pin: physical_pin.clone(),
-            generation,
-            sessions: BTreeMap::new(),
-        })
+    pub(super) fn provider(&self) -> SubnetExitProvider {
+        self.provider.clone()
     }
 
     pub(super) fn retire_offer(&mut self, id: Hash) {
@@ -255,14 +281,13 @@ impl SubnetExit {
 
     pub(super) fn reconcile(
         &mut self,
-        offers: &HostOffers,
-        pins: &BTreeMap<String, LanInterfaceBinding>,
         pool: VirtualNetworkPool,
+        result: io::Result<CheckedExits>,
     ) -> ExitDelta {
         self.lan.update_pool(pool);
         let mut delta = ExitDelta::default();
-        let inventory = match self.provider.probe_advertisable_exits() {
-            Ok(inventory) => inventory,
+        let checked = match result {
+            Ok(checked) => checked,
             Err(error) => {
                 delta.retired.extend(self.leases.keys().copied());
                 self.revoke(RevocationScope::All);
@@ -273,18 +298,22 @@ impl SubnetExit {
                 return delta;
             }
         };
+        delta.retry = checked.retry;
         if !self.leases.is_empty() {
-            delta.new_local_ips = inventory
+            delta.new_local_ips = checked
+                .inventory
                 .local_ips
                 .difference(&self.inventory.local_ips)
                 .copied()
                 .collect();
         }
-        self.inventory = inventory;
+        self.inventory = checked.inventory;
 
         for (&id, lease) in &self.leases {
-            if offers.get(&id) != Some(&lease.approval)
-                || pins.get(&id.to_hex()) != Some(&lease.pin)
+            if !checked
+                .usable
+                .get(&id)
+                .is_some_and(|(offer, pin)| offer == &lease.approval && pin == &lease.pin)
             {
                 delta.retired.insert(id);
             }
@@ -292,33 +321,21 @@ impl SubnetExit {
         for &id in &delta.retired {
             self.retire_offer(id);
         }
-        for (&id, approval) in offers {
-            let Some(pin) = pins.get(&id.to_hex()) else {
-                continue;
-            };
+        for (id, (approval, pin)) in checked.usable {
             if self.leases.contains_key(&id) {
-                if !self.inventory.covers(approval.prefix, pin) {
-                    delta.retired.insert(id);
-                    self.retire_offer(id);
-                } else if let Err(error) = self.provider.check_binding(pin) {
-                    tracing::warn!(%error, offer = %id, "lost LAN exit binding");
-                    delta.retry = true;
-                    delta.retired.insert(id);
-                    self.retire_offer(id);
-                }
                 continue;
             }
             self.next_generation += 1;
-            match self.bind(approval, pin, self.next_generation) {
-                Ok(lease) => {
-                    self.leases.insert(id, lease);
-                    delta.granted = true;
-                }
-                Err(error) => {
-                    delta.retry |= error.kind() != io::ErrorKind::AddrNotAvailable;
-                    tracing::debug!(%error, offer = %id, "pinned LAN exit unavailable");
-                }
-            }
+            self.leases.insert(
+                id,
+                ExitLease {
+                    approval,
+                    pin,
+                    generation: self.next_generation,
+                    sessions: BTreeMap::new(),
+                },
+            );
+            delta.granted = true;
         }
         delta
     }
@@ -541,13 +558,19 @@ mod tests {
         let mut exit = SubnetExit::new(pool(), tx);
         exit.provider = SubnetExitProvider::Android;
         let pin = LanInterfaceBinding::for_advertised_subnet(lan().cidr, vec![lan()]).unwrap();
-        let error = exit.publication_pin(lan().cidr, Some(&pin)).unwrap_err();
+        let error = exit
+            .provider
+            .publication_pin(lan().cidr, Some(&pin))
+            .unwrap_err();
         assert_eq!(
             error.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::Unsupported
         );
         assert!(matches!(
-            exit.bind(&approved(), &pin, 1),
+            exit.provider.probe(
+                &HostOffers::from([(Hash::digest(b"office"), approved())]),
+                &BTreeMap::from([(Hash::digest(b"office").to_hex(), pin)]),
+            ),
             Err(error) if error.kind() == io::ErrorKind::Unsupported
         ));
     }
@@ -567,7 +590,7 @@ mod tests {
         let interfaces = Arc::new(std::sync::Mutex::new(vec![lan()]));
         exit.use_memory(interfaces.clone(), true);
         let id = Hash::digest(b"office");
-        let pin = exit.publication_pin(lan().cidr, None).unwrap();
+        let pin = exit.provider.publication_pin(lan().cidr, None).unwrap();
         let pins = BTreeMap::from([(id.to_hex(), pin)]);
         let offers = HostOffers::from([(id, approved())]);
         let peer = p2panda_core::SigningKey::generate().verifying_key();
@@ -582,12 +605,16 @@ mod tests {
             udp_segment((12345, port), b"request"),
         );
         let send = |exit: &mut SubnetExit| exit.forward(id, peer, target, None, &packet);
-        exit.reconcile(&HostOffers::new(), &pins, pool());
+        let reconcile = |exit: &mut SubnetExit, offers: &HostOffers| {
+            let checked = exit.provider.probe(offers, &pins);
+            exit.reconcile(pool(), checked);
+        };
+        reconcile(&mut exit, &HostOffers::new());
         assert_eq!(
             send(&mut exit).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
-        exit.reconcile(&offers, &pins, pool());
+        reconcile(&mut exit, &offers);
         let old_generation = exit.leases[&id].generation;
         let round_trip = async |exit: &mut SubnetExit, rx: &mut mpsc::Receiver<LanReplyPacket>| {
             send(exit).unwrap();
@@ -606,12 +633,12 @@ mod tests {
         let old = round_trip(&mut exit, &mut replies).await;
         assert!(exit.accepts_reply(&old));
         interfaces.lock().unwrap()[0].interface_name = "renamed".into();
-        exit.reconcile(&offers, &pins, pool());
+        reconcile(&mut exit, &offers);
         assert!(send(&mut exit).is_err());
         assert!(!exit.accepts_reply(&old));
 
         *interfaces.lock().unwrap() = vec![lan()];
-        exit.reconcile(&offers, &pins, pool());
+        reconcile(&mut exit, &offers);
         let live = round_trip(&mut exit, &mut replies).await;
         exit.revoke(RevocationScope::Offer(id, old_generation));
         assert!(exit.accepts_reply(&live));
@@ -620,7 +647,7 @@ mod tests {
         assert!(exit.accepts_reply(&current));
         interfaces.lock().unwrap().clear();
         // Publication must not reuse the previous reconciliation snapshot.
-        let error = exit.publication_pin(lan().cidr, None).unwrap_err();
+        let error = exit.provider.publication_pin(lan().cidr, None).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<VirtualNetworkError>(),
             Some(VirtualNetworkError::NotPhysicalLan)
@@ -632,7 +659,7 @@ mod tests {
                 .interfaces
                 .is_empty()
         );
-        exit.reconcile(&offers, &pins, pool());
+        reconcile(&mut exit, &offers);
         assert!(send(&mut exit).is_err());
         assert!(!exit.accepts_reply(&live));
     }

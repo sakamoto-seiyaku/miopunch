@@ -2,6 +2,7 @@
 """Cache isolation and cleanup regressions; no Cargo compilation."""
 from contextlib import redirect_stderr, redirect_stdout
 import fcntl
+from functools import partial
 import io
 import json
 import os
@@ -186,6 +187,38 @@ class CargoCacheTests(unittest.TestCase):
         self.assertLess(command.index('--message-format=json'), command.index('--'))
         with self.assertRaises(cache.CacheError):
             cache.cargo_command(['build', '--target-dir=/tmp/clone'], target)
+
+    def test_run_cargo_reports_pin_budget_failure_and_skips_failed_builds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / 'target'
+            target.mkdir()
+            binary = target / 'worker'
+            binary.write_text('#!/bin/sh\nexit 0\n')
+            binary.chmod(0o755)
+            artifact = json.dumps({'reason': 'compiler-artifact', 'fresh': True,
+                                   'target': {'kind': ['test'], 'name': 'worker'},
+                                   'executable': str(binary)})
+            pin = root / 'pins/worker'
+            limited = partial(cache.pin_artifact, min_free=0, max_bytes=1)
+            for status, expected in ((0, 1), (101, 101)):
+                output = root / str(status)
+                command = [sys.executable, '-c', f'print({artifact!r}); raise SystemExit({status})', 'test']
+                with self.subTest(status=status), patch.dict(os.environ, clear=True), \
+                        patch.object(cache, 'ARTIFACTS', root / '.artifacts'), \
+                        patch.object(cache, 'cargo_command', return_value=command), \
+                        patch.object(cache, 'fast_disk_state', return_value={'freeBytes': cache.MIN_FREE, 'cacheBytes': 0}), \
+                        patch.object(cache, 'pin_artifact', wraps=limited) as pin_artifact, \
+                        redirect_stdout(io.StringIO()):
+                    result = cache.run_cargo(['test', '--no-run'], target, output=output,
+                                             executable_pins={('test', 'worker'): pin})
+                    report = json.loads((output / 'receipt.json').read_text())
+                    self.assertEqual((result, report['exit'], report['cargoExit']), (expected, expected, status))
+                    self.assertFalse(pin.exists())
+                    if status:
+                        pin_artifact.assert_not_called()
+                    else:
+                        self.assertIn('artifact store budget exceeded', report['failure'])
 
     def test_fetch_keeps_targets_without_a_compiler_message_format(self):
         target = Path('/tmp/shared')
@@ -535,7 +568,7 @@ class FastTestTests(unittest.TestCase):
                 self.assertIn(flag, build)
                 self.assertIn(flag, command)
             self.assertIn("--no-fail-fast", command)
-            self.assertIn("--test-threads=10", command)
+            self.assertIn("--test-threads=16", command)
             self.assertIn("--retries=0", command)
             self.assertEqual(groups[name]["failed"], 2)
             self.assertEqual(groups[name]["skipped"], 2)
@@ -552,8 +585,8 @@ class FastTestTests(unittest.TestCase):
         if os.name == "posix":
             self.assertEqual(self.niced, {("workspace", "build"), ("nsh-onboarding", "build")})
 
-    def test_small_hosts_queue_excess_lanes_and_cap_test_threads(self):
-        for cpus, workers, threads in ((None, 1, 1), (2, 2, 2), (3, 3, 3), (4, 3, 4), (5, 4, 4)):
+    def test_small_hosts_queue_excess_lanes_and_bound_quiet_phase_threads(self):
+        for cpus, workers, threads in ((None, 1, 8), (2, 2, 8), (3, 3, 8), (4, 3, 8), (5, 4, 9)):
             with self.subTest(cpus=cpus), patch.object(os, "cpu_count", return_value=cpus):
                 count, jobs = cache.build_lane_plan(["workspace", "nsh", "win", "wasm"])
                 self.assertEqual(count, workers)
@@ -561,6 +594,11 @@ class FastTestTests(unittest.TestCase):
                 report = self.run_fast("--with-cross", "--rust-only", "--no-android", cpus=cpus)
                 self.assertEqual(report["exit"], 0)
                 self.assertIn(f"--test-threads={threads}", report["groups"]["workspace"]["command"])
+
+    def test_quiet_phase_default_caps_at_twenty(self):
+        report = self.run_fast("--rust-only", cpus=64)
+        for group in report["groups"].values():
+            self.assertIn("--test-threads=20", group["command"])
 
     def test_default_selects_only_miocube_host_packages(self):
         root = tomllib.loads((cache.ROOT / "Cargo.toml").read_text())

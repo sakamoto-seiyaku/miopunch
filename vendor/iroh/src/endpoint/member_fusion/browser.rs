@@ -217,63 +217,24 @@ impl MemberFusionEndpoint {
         candidates: impl Stream<Item = iroh_base::CustomAddr> + Send + 'static,
     ) -> io::Result<MemberConnection> {
         let peer = self.0.fusion.peer(target.id);
-        let mut changed = peer.changed.subscribe();
-        time::timeout(self.0.setup, async {
-            let acquisition = peer.reuse_or_dial(|state| {
-                match state.dial.as_ref().and_then(|dial| dial.join()) {
-                    Some(waiter) => waiter,
-                    None => {
-                        let dial = Arc::new(Dial::new(self.0.fusion.shutdown.child_token(), false));
-                        let waiter = dial.first_waiter();
-                        state.dial = Some(dial.clone());
-                        let endpoint = self.clone();
-                        let peer = peer.clone();
-                        n0_future::task::spawn(async move {
-                            let result = tokio::select! {
-                                _ = dial.cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
-                                result = endpoint.dial_routes(target, candidates) => result,
-                            };
-                            let mut state = peer.state.lock().expect("member peer lock");
-                            dial.state.lock().expect("member dial lock").result =
-                                Some(result.map_err(Arc::new));
-                            if state
-                                .dial
-                                .as_ref()
-                                .is_some_and(|current| Arc::ptr_eq(current, &dial))
-                            {
-                                state.dial = None;
-                            }
-                            peer.changed.send_modify(|_| {});
-                        });
-                        waiter
-                    }
-                }
-            }).await;
-            let dial = match acquisition {
-                Acquisition::Reused(connection) => return Ok(connection),
-                Acquisition::Dial(waiter) => waiter,
-            };
-            loop {
-                let availability = {
-                    let state = peer.state.lock().expect("member peer lock");
-                    let availability = state.availability();
-                    if let AvailableSession::Ready(connection) = availability {
-                        dial.0.satisfy();
-                        return Ok(connection);
-                    }
-                    if state.incoming == 0 && !availability.checking_original() {
-                        let result = dial.0.state.lock().expect("member dial lock");
-                        if let Some(Err(error)) = &result.result {
-                            return Err(io::Error::new(error.kind(), error.clone()));
-                        }
-                    }
-                    availability
-                };
-                availability.changed(&mut changed).await;
-            }
-        })
-        .await
-        .map_err(|_| io::ErrorKind::TimedOut)?
+        let acquire = peer.acquire(
+            &self.0.fusion.shutdown,
+            DialOptions::default(),
+            DialFailurePolicy::WaitForIncoming,
+            |attempt| {
+                let endpoint = self.clone();
+                n0_future::task::spawn(async move {
+                    let result = tokio::select! {
+                        _ = attempt.cancel().cancelled() => Err(io::ErrorKind::Interrupted.into()),
+                        result = endpoint.dial_routes(target, candidates) => result,
+                    };
+                    attempt.complete(result);
+                });
+            },
+        );
+        time::timeout(self.0.setup, acquire)
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?
     }
 
     async fn dial_routes(
@@ -361,35 +322,17 @@ pub(super) struct Fusion {
     standby: Arc<StandbyPool>,
 }
 impl Fusion {
-    fn peer(&self, id: EndpointId) -> Arc<Peer> {
-        let mut peers = self.peers.lock().expect("member peers lock");
-        if let Some(peer) = peers.get(&id).and_then(Weak::upgrade) {
-            return peer;
-        }
-        peers.retain(|_, peer| peer.strong_count() != 0);
-        let peer = Arc::new(Peer::default());
-        peers.insert(id, Arc::downgrade(&peer));
-        peer
-    }
     pub(super) fn candidate(&self, connection: &Connection) -> Candidate {
-        let peer = self.peer(connection.remote_id());
-        let incoming = connection.side().is_server();
-        {
-            let mut state = peer.state.lock().expect("member peer lock");
-            state.candidates += 1;
-            state.incoming += usize::from(incoming);
-        }
-        peer.changed.send_modify(|_| {});
-        Candidate {
-            peer,
-            incoming,
-            qualified: None,
-            checked_original: None,
-            shutdown: self.shutdown.clone(),
-            retention: self.retention,
-            handoff_timeout: self.timeout,
-        }
+        self.peer(connection.remote_id()).candidate(
+            connection.side().is_server(),
+            self.shutdown.clone(),
+            self.retention,
+            self.timeout,
+            #[cfg(feature = "miocube-test-hooks")]
+            None,
+        )
     }
+
     pub(super) async fn publish(
         &self,
         selection: Selection,
@@ -433,7 +376,6 @@ impl Fusion {
             policy.fusion_event(control, MemberFusionEvent::OriginalReplaced { previous });
         }
         let _ = self.selected.try_send(Ok(Arc::downgrade(&live.0)));
-        selection.peer.changed.send_modify(|_| {});
         let peer = selection.peer.clone();
         let shutdown = selection.shutdown.clone();
         let retention = selection.retention;
@@ -445,15 +387,7 @@ impl Fusion {
                 _ = live.0.activity.retain(&live.0.connection, retention, handoff) => {},
             }
             live.0.activity.end();
-            let mut state = peer.state.lock().expect("member peer lock");
-            if state
-                .live
-                .as_ref()
-                .is_some_and(|other| other.stable_id() == live.stable_id())
-            {
-                state.live = None;
-            }
-            peer.changed.send_modify(|_| {});
+            peer.release(&live);
         });
         Ok(())
     }

@@ -21,10 +21,10 @@ from cargo_cache import (
     ROOT,
     GIB,
     allocate_receipt_directory,
-    cargo_artifacts,
     discover_rtc_probe_tests,
     ensure_worktree_allowed,
     run_cargo,
+    temporary_pins,
 )
 
 ROOT_MANIFEST = "Cargo.toml"
@@ -116,7 +116,8 @@ def set_test_stack_defaults(environment):
     environment.setdefault("RUST_MIN_STACK", environment["RUST_TEST_STACK"])
 
 
-def cargo_run(args, action, selection, *, label, output=None, test_args=(), timeout=None):
+def cargo_run(args, action, selection, *, label, output=None, test_args=(), timeout=None,
+              executable_pins=None):
     arguments = [action, "--locked", "--offline", *selection]
     if args.jobs is not None:
         arguments.extend(["--jobs", str(args.jobs)])
@@ -127,7 +128,7 @@ def cargo_run(args, action, selection, *, label, output=None, test_args=(), time
     set_test_stack_defaults(os.environ)
     # Keep compiler/test logs and executable retention on the shared runner.
     return run_cargo(arguments, (ROOT / "target").resolve(), output=output, max_cache=max_cache,
-                     label=label, timeout=timeout)
+                     label=label, timeout=timeout, executable_pins=executable_pins)
 
 
 def cargo_test(args, selection, label, *, threads=4, test_filter=None):
@@ -188,10 +189,10 @@ def integration_suites(all_targets):
     return regular, rtc
 
 
-def integration_shards(suite, binary, output):
+def integration_shards(suite, binary, output, cli):
     log = output / f"{suite}.list.log"
-    listing = subprocess.run([binary, "--list"], cwd=ROOT, capture_output=True,
-                             text=True, errors="replace")
+    listing = subprocess.run([binary, "--list"], cwd=ROOT, env=dict(os.environ, MIOCUBE_TEST_CLI=str(cli)),
+                             capture_output=True, text=True, errors="replace")
     log.write_text(listing.stdout + listing.stderr)
     require(listing.returncode == 0, f"{suite} --list failed; see {log}")
     modules = {}
@@ -201,15 +202,15 @@ def integration_shards(suite, binary, output):
             module, nested, _ = name.partition("::")
             modules.setdefault(module if nested else "<root>", []).append(name)
     require(modules, f"{suite} listed no tests; see {log}")
-    return [(f"{suite}/{module}", binary, names, output / f"{suite}.{index}")
+    return [(f"{suite}/{module}", binary, names, output / f"{suite}.{index}", cli)
             for index, (module, names) in enumerate(modules.items(), start=1)]
 
 
-def run_shard(name, binary, tests, logs):
+def run_shard(name, binary, tests, logs, cli):
     stdout, stderr = Path(f"{logs}.stdout.log"), Path(f"{logs}.stderr.log")
     # Exact names keep root tests and modules with similar names disjoint.
     argv = [binary, "--exact", "--test-threads=2", *tests]
-    environment = os.environ.copy()
+    environment = dict(os.environ, MIOCUBE_TEST_CLI=str(cli))
     set_test_stack_defaults(environment)
 
     def run():
@@ -241,14 +242,18 @@ def l2(args):
     with ExitStack() as active:
         output = allocate_receipt_directory(label="verify-l2", active=active)
         output.mkdir(exist_ok=True)
+        pins = active.enter_context(temporary_pins(output))
 
         steps = [timed("browser-wasm", lambda: browser_package(args, "--if-needed", output / "browser-wasm"))]
-        binaries = {}
+        binaries = []
 
         def build(label, selection, features):
-            binaries.update(build_executables(args, output / label, "test",
-                                              ["--no-run", *features, *selection],
-                                              "test", selection[1::2]))
+            # Each feature graph emits its own CLI at the same mutable Cargo path.
+            cli = pins / label / "miocube"
+            workers = build_executables(args, output / label, "test",
+                                        ["--no-run", *features, *selection],
+                                        "test", selection[1::2], pins / label, cli=cli)
+            binaries.extend((suite, binary, cli) for suite, binary in workers.items())
             return 0
 
         # Integration fixtures enable scoped fault hooks via dev-dependencies; RTC adds its own feature.
@@ -258,9 +263,9 @@ def l2(args):
                 steps.append(timed(f"build-{label}", lambda: build(label, selection, features)))
 
         shards = []
-        for suite, binary in binaries.items():
+        for suite, binary, cli in binaries:
             try:
-                shards.extend(integration_shards(suite, binary, output))
+                shards.extend(integration_shards(suite, binary, output, cli))
             except (OSError, RuntimeError) as error:
                 print(f"{suite}: {error}", file=sys.stderr)
                 steps.append({"name": f"list-{suite}", "passed": False, "exit": 1, "error": str(error)})
@@ -326,17 +331,17 @@ def chromium_path():
     return executable(shutil.which("chromium") or shutil.which("chromium-browser"), hint)
 
 
-def build_executables(args, output, action, selection, kind, names):
+def build_executables(args, output, action, selection, kind, names, pins, *, cli=None):
     ensure_worktree_allowed(allow_worktree=args.allow_worktree_build)
-    if cargo_run(args, action, selection, label=output.name, output=output):
+    paths = {name: pins / name for name in names}
+    destinations = {(kind, name): path for name, path in paths.items()}
+    if cli is not None:
+        # Match tests/support/cli.rs, not the separate miocube-cli workspace package.
+        destinations["bin", "miocube-native"] = cli
+    if cargo_run(args, action, selection, label=output.name, output=output,
+                 executable_pins=destinations):
         raise RuntimeError(f"build for {', '.join(names)} failed; see {output / 'receipt.json'}")
-    paths = {}
-    for artifact in cargo_artifacts(output / "cargo.jsonl"):
-        target = artifact["target"]
-        if target["name"] in names and kind in target["kind"] and artifact.get("executable"):
-            paths[target["name"]] = artifact["executable"]
-    return {name: executable(paths.get(name), f"Cargo did not emit an executable for {name}; "
-                             f"see {output / 'cargo.jsonl'}") for name in names}
+    return paths
 
 
 @contextmanager
@@ -476,7 +481,7 @@ def browser_admission(native, browser, directory, relay_url):
     return opened["browserVersion"]
 
 
-def browser_e2e(args, driver, output):
+def browser_e2e(args, driver, output, pins):
     wasm = browser_package(args, "--check-stamp")
     if wasm:
         raise RuntimeError("refresh the WASM package with scripts/build_browser_client.py --if-needed before L3")
@@ -484,7 +489,7 @@ def browser_e2e(args, driver, output):
     binaries = build_executables(
         args, output / "browser-build", "build",
         ["--manifest-path", NATIVE_MANIFEST, "--bin", "miocube-client", "--bin", "browser-probe-native"],
-        "bin", ("miocube-client", "browser-probe-native"),
+        "bin", ("miocube-client", "browser-probe-native"), pins,
     )
     with tempfile.TemporaryDirectory(prefix="browser-state-", dir=output) as private:
         directory = Path(private)
@@ -511,18 +516,18 @@ def browser_e2e(args, driver, output):
     return 0
 
 
-def cached_build_executables(args, output, action, selection, kind, names, build_cache=None):
+def cached_build_executables(args, output, action, selection, kind, names, pins, build_cache=None):
     if build_cache is None:
-        return build_executables(args, output, action, selection, kind, names)
+        return build_executables(args, output, action, selection, kind, names, pins)
     lock, cache = build_cache
     key = (action, tuple(selection), kind, tuple(names))
     with lock:
         if key not in cache:
-            cache[key] = build_executables(args, output, action, selection, kind, names)
+            cache[key] = build_executables(args, output, action, selection, kind, names, pins)
         return dict(cache[key])
 
 
-def container_smoke(args, name, driver, output, *, build_cache=None):
+def container_smoke(args, name, driver, output, pins, *, build_cache=None):
     docker = shutil.which("docker")
     if not docker:
         raise RuntimeError("Docker is required to run the NAT smoke lab")
@@ -547,7 +552,7 @@ def container_smoke(args, name, driver, output, *, build_cache=None):
             worker = cached_build_executables(
                 args, output / f"{evidence}-build", "test",
                 ["--no-run", "--features", "nat-lab-test-hooks", "--test", suite],
-                "test", (suite,), build_cache=build_cache)[suite]
+                "test", (suite,), pins, build_cache=build_cache)[suite]
         mounts = [
             "--mount", f"type=bind,src={ROOT / 'scripts/labs'},target=/repo/scripts/labs,readonly",
             "--mount", f"type=bind,src={output},target=/evidence",
@@ -610,6 +615,8 @@ def l3(args):
     with ExitStack() as active:
         output = allocate_receipt_directory(label="verify-l3", active=active)
         output.mkdir(exist_ok=True)
+        # Keep immutable links outside the NAT container's writable /evidence mount.
+        pins = active.enter_context(temporary_pins(output))
         build_cache = (threading.Lock(), {})
 
         def run_driver(name, driver):
@@ -617,8 +624,8 @@ def l3(args):
             driver_output = output / name
             driver_output.mkdir(exist_ok=True)
             if name == "browser":
-                return browser_e2e(args, driver, driver_output)
-            return container_smoke(args, name, driver, driver_output, build_cache=build_cache)
+                return browser_e2e(args, driver, driver_output, pins / name)
+            return container_smoke(args, name, driver, driver_output, pins / name, build_cache=build_cache)
 
         selected = [(name, driver) for name, driver in L3_DRIVERS.items() if args.only in (None, name)]
         with ThreadPoolExecutor(max_workers=max(1, len(selected))) as pool:

@@ -112,15 +112,17 @@ typedef struct PhysicalAdapterEntry {
     DXGI_ADAPTER_DESC1 desc;
 } PhysicalAdapterEntry;
 
-static int fail(char *error, size_t size, const char *format, ...)
+static int fail_status(int status, char *error, size_t size, const char *format, ...)
 {
-    if (!error || size == 0) return -1;
+    if (!error || size == 0) return status;
     va_list arguments;
     va_start(arguments, format);
     vsnprintf(error, size, format, arguments);
     va_end(arguments);
-    return -1;
+    return status;
 }
+
+#define fail(...) fail_status(MIO_ERR_INTERNAL, __VA_ARGS__)
 
 static void append_note(char *buffer, size_t size, const char *format, ...)
 {
@@ -147,11 +149,6 @@ static int fail_av(char *error, size_t size, const char *operation, int code)
     return fail(error, size, "%s: %s (%d)", operation, description, code);
 }
 
-static int fail_hr(char *error, size_t size, const char *operation, HRESULT hr)
-{
-    return fail(error, size, "%s: HRESULT 0x%08lx", operation, (unsigned long)hr);
-}
-
 static int is_device_lost_hr(HRESULT hr)
 {
     return hr == DXGI_ERROR_DEVICE_REMOVED ||
@@ -162,10 +159,13 @@ static int is_device_lost_hr(HRESULT hr)
            hr == DXGI_ERROR_SESSION_DISCONNECTED;
 }
 
-static int fail_hr_or_lost(char *error, size_t size, const char *operation, HRESULT hr)
+static int fail_hr(char *error, size_t size, const char *operation, HRESULT hr)
 {
-    fail_hr(error, size, operation, hr);
-    return is_device_lost_hr(hr) ? MIO_ERR_DEVICE_LOST : -1;
+    int status = MIO_ERR_INTERNAL;
+    if (is_device_lost_hr(hr)) status = MIO_ERR_DEVICE_LOST;
+    else if (hr == DXGI_ERROR_UNSUPPORTED || hr == E_NOINTERFACE) status = MIO_ERR_UNSUPPORTED;
+    else if (hr == E_INVALIDARG) status = MIO_ERR_INVALID_ARG;
+    return fail_status(status, error, size, "%s: HRESULT 0x%08lx", operation, (unsigned long)hr);
 }
 
 static void lock_d3d11(AVD3D11VADeviceContext *d3d)
@@ -318,17 +318,32 @@ static int describe_device(ID3D11Device *device, MioSessionInfo *info,
                            char *error, size_t size)
 {
     DXGI_ADAPTER_DESC1 desc;
-    if (inspect_device_desc(device, &desc, error, size) < 0) return -1;
+    int status = inspect_device_desc(device, &desc, error, size);
+    if (status < 0) return status;
     if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
-        return fail(error, size, "a software D3D11 adapter is forbidden");
+        return fail_status(MIO_ERR_UNSUPPORTED, error, size, "a software D3D11 adapter is forbidden");
     fill_adapter_info(info, &desc);
     return 0;
 }
 
-static AVBufferRef *wrap_device(ID3D11Device *device, char *error, size_t size)
+/* FFmpeg can obscure the underlying DXGI error. Check the live device
+ * before releasing it, using the same classification as direct D3D calls. */
+static int fail_device_av(ID3D11Device *device, char *error, size_t size,
+                          const char *operation, int result)
+{
+    HRESULT reason = ID3D11Device_GetDeviceRemovedReason(device);
+    if (FAILED(reason)) return fail_hr(error, size, operation, reason);
+    fail_av(error, size, operation, result);
+    if (result == AVERROR(ENOSYS) || result == AVERROR_DECODER_NOT_FOUND ||
+        result == AVERROR_ENCODER_NOT_FOUND) return MIO_ERR_UNSUPPORTED;
+    if (result == AVERROR(EINVAL)) return MIO_ERR_INVALID_ARG;
+    return MIO_ERR_INTERNAL;
+}
+
+static int wrap_device(ID3D11Device *device, AVBufferRef **out, char *error, size_t size)
 {
     AVBufferRef *reference = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
-    if (!reference) { fail(error, size, "allocate D3D11VA device context"); return NULL; }
+    if (!reference) return fail(error, size, "allocate D3D11VA device context");
     AVHWDeviceContext *context = (AVHWDeviceContext *)reference->data;
     AVD3D11VADeviceContext *d3d = context->hwctx;
     enable_d3d11_multithread(device);
@@ -336,11 +351,12 @@ static AVBufferRef *wrap_device(ID3D11Device *device, char *error, size_t size)
     d3d->device = device;
     int result = av_hwdevice_ctx_init(reference);
     if (result < 0) {
-        fail_av(error, size, "initialize D3D11VA device context", result);
+        int status = fail_device_av(device, error, size, "initialize D3D11VA device context", result);
         av_buffer_unref(&reference);
-        return NULL;
+        return status;
     }
-    return reference;
+    *out = reference;
+    return MIO_OK;
 }
 
 static AVD3D11VADeviceContext *device_context(AVBufferRef *reference)
@@ -352,29 +368,15 @@ static AVD3D11VADeviceContext *device_context(AVBufferRef *reference)
 static int fail_encoder_av(MioEncoder *encoder, char *error, size_t size,
                            const char *operation, int result)
 {
-    if (encoder) {
-        if (encoder->device) {
-            AVD3D11VADeviceContext *d3d = device_context(encoder->device);
-            if (d3d && d3d->device) {
-                HRESULT reason = ID3D11Device_GetDeviceRemovedReason(d3d->device);
-                if (FAILED(reason)) {
-                    (void)fail_hr_or_lost(error, size, operation, reason);
-                    return MIO_ERR_DEVICE_LOST;
-                }
-            }
-        }
-        if (encoder->capture_device) {
-            HRESULT reason = ID3D11Device_GetDeviceRemovedReason(encoder->capture_device);
-            if (FAILED(reason)) {
-                (void)fail_hr_or_lost(error, size, operation, reason);
-                return MIO_ERR_DEVICE_LOST;
-            }
-        }
+    if (encoder->capture_device) {
+        HRESULT reason = ID3D11Device_GetDeviceRemovedReason(encoder->capture_device);
+        if (is_device_lost_hr(reason)) return fail_hr(error, size, operation, reason);
     }
-    return fail_av(error, size, operation, result);
+    return fail_device_av(device_context(encoder->device)->device, error, size, operation, result);
 }
 
-static ID3D11Device *create_hardware_d3d11_device(IDXGIAdapter1 *adapter, char *error, size_t size)
+static int create_hardware_d3d11_device(IDXGIAdapter1 *adapter, ID3D11Device **out,
+                                        char *error, size_t size)
 {
     static const D3D_FEATURE_LEVEL levels_11_1[] = {
         D3D_FEATURE_LEVEL_11_1,
@@ -387,33 +389,39 @@ static ID3D11Device *create_hardware_d3d11_device(IDXGIAdapter1 *adapter, char *
     ID3D11Device *device = NULL;
     HRESULT hr = D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
         flags, levels_11_1, 2, D3D11_SDK_VERSION, &device, NULL, NULL);
-    if (FAILED(hr)) {
+    if (FAILED(hr) && !is_device_lost_hr(hr)) {
         hr = D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
             flags, levels_11_0, 1, D3D11_SDK_VERSION, &device, NULL, NULL);
     }
     if (FAILED(hr) || !device) {
-        fail_hr(error, size, "create physical hardware D3D11 device", hr);
-        return NULL;
+        return fail_hr(error, size, "create physical hardware D3D11 device", hr);
     }
-    return device;
+    *out = device;
+    return MIO_OK;
 }
 
 static size_t collect_physical_hw_adapters(PhysicalAdapterEntry *entries, size_t max_entries,
                                            int skip_luid_valid, int64_t skip_luid,
-                                           int require_encoder_vendor)
+                                           int require_encoder_vendor, HRESULT *failure)
 {
     IDXGIFactory1 *factory = NULL;
-    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory)) || !factory)
-        return 0;
+    *failure = CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory);
+    if (FAILED(*failure) || !factory) return 0;
 
     size_t count = 0;
     for (UINT index = 0; count < max_entries; index++) {
         IDXGIAdapter1 *adapter = NULL;
         HRESULT hr = IDXGIFactory1_EnumAdapters1(factory, index, &adapter);
-        if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr) || !adapter) break;
+        if (hr == DXGI_ERROR_NOT_FOUND) break;
+        if (FAILED(hr) || !adapter) {
+            if (!is_device_lost_hr(*failure)) *failure = hr;
+            break;
+        }
         DXGI_ADAPTER_DESC1 desc;
         memset(&desc, 0, sizeof(desc));
-        if (FAILED(IDXGIAdapter1_GetDesc1(adapter, &desc))) {
+        hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
+        if (FAILED(hr)) {
+            if (!is_device_lost_hr(*failure)) *failure = hr;
             IDXGIAdapter1_Release(adapter);
             continue;
         }
@@ -480,12 +488,16 @@ static int create_processor(MioEncoder *encoder, uint32_t fps, char *error, size
     UINT support = 0;
     hr = ID3D11VideoProcessorEnumerator_CheckVideoProcessorFormat(encoder->processor_enum,
                 DXGI_FORMAT_B8G8R8A8_UNORM, &support);
-    if (FAILED(hr) || !(support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT))
-        return fail(error, size, "D3D11 video processor does not accept desktop BGRA8");
+    if (FAILED(hr)) return fail_hr(error, size, "check BGRA8 video processor support", hr);
+    if (!(support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT))
+        return fail_status(MIO_ERR_UNSUPPORTED, error, size,
+                           "D3D11 video processor does not accept desktop BGRA8");
     hr = ID3D11VideoProcessorEnumerator_CheckVideoProcessorFormat(encoder->processor_enum,
                 DXGI_FORMAT_NV12, &support);
-    if (FAILED(hr) || !(support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT))
-        return fail(error, size, "D3D11 video processor does not produce NV12");
+    if (FAILED(hr)) return fail_hr(error, size, "check NV12 video processor support", hr);
+    if (!(support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT))
+        return fail_status(MIO_ERR_UNSUPPORTED, error, size,
+                           "D3D11 video processor does not produce NV12");
     hr = ID3D11VideoDevice_CreateVideoProcessor(encoder->video_device, encoder->processor_enum,
                                                0, &encoder->processor);
     if (FAILED(hr)) return fail_hr(error, size, "create GPU video processor", hr);
@@ -544,7 +556,7 @@ static int ensure_cross_adapter_surfaces(MioEncoder *encoder, ID3D11Device *capt
         HRESULT hr = ID3D11Device_CreateTexture2D(
             capture_dev, &staging_desc, NULL, &encoder->capture_staging);
         if (FAILED(hr) || !encoder->capture_staging)
-            return fail_hr_or_lost(error, size, "create cross-adapter capture staging texture", hr);
+            return fail_hr(error, size, "create cross-adapter capture staging texture", hr);
         ID3D11Device_AddRef(capture_dev);
         encoder->capture_device = capture_dev;
         ID3D11Device_GetImmediateContext(capture_dev, &encoder->capture_context);
@@ -565,7 +577,7 @@ static int ensure_cross_adapter_surfaces(MioEncoder *encoder, ID3D11Device *capt
         HRESULT hr = ID3D11Device_CreateTexture2D(
             encoder_dev, &upload_desc, NULL, &encoder->upload_texture);
         if (FAILED(hr) || !encoder->upload_texture)
-            return fail_hr_or_lost(error, size, "create cross-adapter encoder upload texture", hr);
+            return fail_hr(error, size, "create cross-adapter encoder upload texture", hr);
     }
     return 0;
 }
@@ -616,7 +628,7 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
         size_t row_bytes = (size_t)encoder->input_width * 4u;
         if (FAILED(map_hr)) {
             ID3D11Device_Release(actual);
-            return fail_hr_or_lost(error, size, "map cross-adapter capture staging texture", map_hr);
+            return fail_hr(error, size, "map cross-adapter capture staging texture", map_hr);
         }
         if (!mapped.pData || (size_t)mapped.RowPitch < row_bytes) {
             ID3D11DeviceContext_Unmap(
@@ -656,7 +668,7 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
     input.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
     HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorInputView(encoder->video_device,
         (ID3D11Resource *)vp_source, encoder->processor_enum, &input, &input_view);
-    if (FAILED(hr)) return fail_hr_or_lost(error, size, "create desktop GPU input view", hr);
+    if (FAILED(hr)) return fail_hr(error, size, "create desktop GPU input view", hr);
 
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC output = {0};
     ID3D11Texture2D *vp_target = encoder->vp_nv12_target ? encoder->vp_nv12_target : dst_texture;
@@ -673,7 +685,7 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
         (ID3D11Resource *)vp_target, encoder->processor_enum, &output, &output_view);
     if (FAILED(hr)) {
         ID3D11VideoProcessorInputView_Release(input_view);
-        return fail_hr_or_lost(error, size, "create NV12 GPU output view", hr);
+        return fail_hr(error, size, "create NV12 GPU output view", hr);
     }
 
     D3D11_VIDEO_PROCESSOR_STREAM stream = {0};
@@ -697,7 +709,7 @@ static int convert_texture(MioEncoder *encoder, ID3D11Texture2D *source,
     unlock_d3d11(d3d);
     ID3D11VideoProcessorOutputView_Release(output_view);
     ID3D11VideoProcessorInputView_Release(input_view);
-    if (FAILED(hr)) return fail_hr_or_lost(error, size, "GPU BGRA-to-NV12 video processor", hr);
+    if (FAILED(hr)) return fail_hr(error, size, "GPU BGRA-to-NV12 video processor", hr);
     return 0;
 }
 
@@ -774,28 +786,28 @@ static uint32_t clamp_tight_vbv_bits(uint32_t bitrate_kbps, uint32_t fps, uint32
     return (uint32_t)vbv;
 }
 
-static MioEncoder *open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPTER_DESC1 *desc,
+static int open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPTER_DESC1 *desc,
     int cross_adapter, int codec, uint32_t input_width, uint32_t input_height,
     uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps,
     uint32_t vbv_buffer_bits, int32_t gop, uint32_t min_qp,
-    MioSessionInfo *info, char *error, size_t size)
+    MioSessionInfo *info, void **out, char *error, size_t size)
 {
     MioHwVendor vendor = vendor_from_id(desc->VendorId);
     const char *impl_name = encoder_name(vendor, codec);
     if (!impl_name) {
-        fail(error, size, "unsupported hardware encoder vendor 0x%04x for %s",
-             desc->VendorId, codec_label(codec));
-        return NULL;
+        return fail_status(MIO_ERR_UNSUPPORTED, error, size,
+                           "unsupported hardware encoder vendor 0x%04x for %s",
+                           desc->VendorId, codec_label(codec));
     }
     const AVCodec *implementation = avcodec_find_encoder_by_name(impl_name);
     if (!implementation || implementation->id != codec_id(codec)) {
-        fail(error, size, "fixed FFmpeg build has no requested hardware encoder %s", impl_name);
-        return NULL;
+        return fail_status(MIO_ERR_UNSUPPORTED, error, size,
+                           "fixed FFmpeg build has no requested hardware encoder %s", impl_name);
     }
 
     MioEncoder *encoder = av_mallocz(sizeof(*encoder));
     AVDictionary *options = NULL;
-    if (!encoder) { fail(error, size, "allocate encoder"); return NULL; }
+    if (!encoder) return fail(error, size, "allocate encoder");
     encoder->cross_adapter = cross_adapter;
     encoder->vendor = vendor;
     encoder->info.codec = codec;
@@ -817,10 +829,10 @@ static MioEncoder *open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPT
     }
     fill_adapter_info(&encoder->info, desc);
 
-    encoder->device = wrap_device(device, error, size);
-    if (!encoder->device) goto failed;
+    int status = wrap_device(device, &encoder->device, error, size);
+    if (status < 0) goto failed;
     encoder->frames = av_hwframe_ctx_alloc(encoder->device);
-    if (!encoder->frames) { fail(error, size, "allocate hardware frame context"); goto failed; }
+    if (!encoder->frames) { status = fail(error, size, "allocate hardware frame context"); goto failed; }
     AVHWFramesContext *frames = (AVHWFramesContext *)encoder->frames->data;
     frames->format = AV_PIX_FMT_D3D11;
     frames->sw_format = AV_PIX_FMT_NV12;
@@ -834,9 +846,13 @@ static MioEncoder *open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPT
             ? (D3D11_BIND_DECODER | D3D11_BIND_VIDEO_ENCODER)
             : D3D11_BIND_RENDER_TARGET;
     int result = av_hwframe_ctx_init(encoder->frames);
-    if (result < 0) { fail_av(error, size, "initialize D3D11 NV12 frame context", result); goto failed; }
+    if (result < 0) {
+        status = fail_device_av(device, error, size, "initialize D3D11 NV12 frame context", result);
+        goto failed;
+    }
 
-    if (create_processor(encoder, fps, error, size) < 0) goto failed;
+    status = create_processor(encoder, fps, error, size);
+    if (status < 0) goto failed;
 
     if (vendor == MIO_HW_VENDOR_INTEL) {
         /* Intel Iris Xe / Arc allows D3D11_BIND_RENDER_TARGET on single-slice NV12 for
@@ -854,25 +870,25 @@ static MioEncoder *open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPT
         HRESULT vp_hr = ID3D11Device_CreateTexture2D(
             device, &vp_desc, NULL, &encoder->vp_nv12_target);
         if (FAILED(vp_hr)) {
-            fail_hr(error, size, "create Intel NV12 video processor output texture", vp_hr);
+            status = fail_hr(error, size, "create Intel NV12 video processor output texture", vp_hr);
             goto failed;
         }
         result = av_hwdevice_ctx_create_derived(
             &encoder->qsv_device, AV_HWDEVICE_TYPE_QSV, encoder->device, 0);
         if (result < 0) {
-            fail_av(error, size, "derive Intel QSV hardware device from D3D11", result);
+            status = fail_device_av(device, error, size, "derive Intel QSV hardware device from D3D11", result);
             goto failed;
         }
         result = av_hwframe_ctx_create_derived(
             &encoder->qsv_frames, AV_PIX_FMT_QSV, encoder->qsv_device, encoder->frames, 0);
         if (result < 0) {
-            fail_av(error, size, "derive Intel QSV hardware frame context from D3D11", result);
+            status = fail_device_av(device, error, size, "derive Intel QSV hardware frame context from D3D11", result);
             goto failed;
         }
     }
 
     encoder->codec = avcodec_alloc_context3(implementation);
-    if (!encoder->codec) { fail(error, size, "allocate hardware encoder codec context"); goto failed; }
+    if (!encoder->codec) { status = fail(error, size, "allocate hardware encoder codec context"); goto failed; }
     AVCodecContext *context = encoder->codec;
     context->width = width;
     context->height = height;
@@ -907,55 +923,66 @@ static MioEncoder *open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPT
         context->hw_device_ctx = av_buffer_ref(encoder->device);
     }
     if (!context->hw_frames_ctx || !context->hw_device_ctx) {
-        fail(error, size, "reference hardware encoder contexts");
+        status = fail(error, size, "reference hardware encoder contexts");
         goto failed;
     }
 
     configure_encoder_options(vendor, codec, width, height, &encoder->info, &options);
     result = avcodec_open2(context, implementation, &options);
     if (result < 0) {
-        fail_av(error, size, impl_name, result);
+        status = fail_device_av(device, error, size, impl_name, result);
         goto failed;
     }
     if (av_dict_count(options)) {
         const AVDictionaryEntry *entry = av_dict_get(options, "", NULL, AV_DICT_IGNORE_SUFFIX);
-        fail(error, size, "FFmpeg left a required %s option unconsumed: %s",
-             impl_name, entry ? entry->key : "?");
+        status = fail(error, size, "FFmpeg left a required %s option unconsumed: %s",
+                      impl_name, entry ? entry->key : "?");
         goto failed;
     }
     av_dict_free(&options);
     snprintf(encoder->info.implementation, sizeof(encoder->info.implementation), "%s", implementation->name);
     snprintf(encoder->info.hardware_format, sizeof(encoder->info.hardware_format), "%s", hw_format);
     *info = encoder->info;
-    return encoder;
+    *out = encoder;
+    return MIO_OK;
 failed:
     av_dict_free(&options);
     mio_encoder_close(encoder);
-    return NULL;
+    return status;
 }
 
-void *mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t input_height,
+/* Try the other physical adapters, but don't lose a recoverable fault
+ * behind a later unsupported candidate if none of them work. */
+static int adapter_failure(int previous, int current)
+{
+    if (previous == MIO_ERR_DEVICE_LOST || current == MIO_ERR_DEVICE_LOST)
+        return MIO_ERR_DEVICE_LOST;
+    return current == MIO_ERR_UNSUPPORTED ? previous : current;
+}
+
+int mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t input_height,
     uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps,
     uint32_t vbv_buffer_bits, int32_t gop, uint32_t min_qp,
-    MioSessionInfo *info, char *error, size_t size)
+    MioSessionInfo *info, void **out, char *error, size_t size)
 {
-    if (!device) { fail(error, size, "missing capture D3D11 device"); return NULL; }
-    if (!info) { fail(error, size, "missing encoder session info output"); return NULL; }
-    if (codec_id(codec) == AV_CODEC_ID_NONE) { fail(error, size, "unsupported codec %d", codec); return NULL; }
-    if (input_width == 0 || input_height == 0 || width == 0 || height == 0 || fps == 0 || bitrate_kbps == 0) {
-        fail(error, size, "invalid encoder dimensions, fps, or bitrate");
-        return NULL;
-    }
+    if (!out) return fail_status(MIO_ERR_INVALID_ARG, error, size, "missing encoder output");
+    *out = NULL;
+    if (!device || !info)
+        return fail_status(MIO_ERR_INVALID_ARG, error, size, "missing capture device or session info");
+    if (codec_id(codec) == AV_CODEC_ID_NONE)
+        return fail_status(MIO_ERR_UNSUPPORTED, error, size, "unsupported codec %d", codec);
+    if (!input_width || !input_height || !width || !height || !fps || !bitrate_kbps)
+        return fail_status(MIO_ERR_INVALID_ARG, error, size,
+                           "invalid encoder dimensions, fps, or bitrate");
 
     ID3D11Device *capture_dev = (ID3D11Device *)device;
     HRESULT removed_reason = ID3D11Device_GetDeviceRemovedReason(capture_dev);
-    if (FAILED(removed_reason)) {
-        fail_hr(error, size, "capture D3D11 device removed before encoder open", removed_reason);
-        return NULL;
-    }
+    if (FAILED(removed_reason))
+        return fail_hr(error, size, "capture D3D11 device removed before encoder open", removed_reason);
     DXGI_ADAPTER_DESC1 cap_desc;
-    if (inspect_device_desc(capture_dev, &cap_desc, error, size) < 0)
-        return NULL;
+    int status = inspect_device_desc(capture_dev, &cap_desc, error, size);
+    if (status < 0) return status;
+    int failure = MIO_ERR_UNSUPPORTED;
 
     char cap_name[128] = {0};
     WideCharToMultiByte(CP_UTF8, 0, cap_desc.Description, -1, cap_name, sizeof(cap_name), NULL, NULL);
@@ -969,11 +996,12 @@ void *mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t i
         vendor_from_id(cap_desc.VendorId) != MIO_HW_VENDOR_NONE) {
         tried_capture = 1;
         char local_err[256] = {0};
-        MioEncoder *encoder = open_encoder_on_device(
+        status = open_encoder_on_device(
             capture_dev, &cap_desc, 0, codec, input_width, input_height,
             width, height, fps, bitrate_kbps, vbv_buffer_bits, gop, min_qp,
-            info, local_err, sizeof(local_err));
-        if (encoder) return encoder;
+            info, out, local_err, sizeof(local_err));
+        if (status == MIO_OK) return MIO_OK;
+        failure = status;
         append_note(attempts, sizeof(attempts), "%s (0x%04x, %s): %s",
                     cap_name, cap_desc.VendorId,
                     encoder_name(vendor_from_id(cap_desc.VendorId), codec), local_err);
@@ -983,45 +1011,54 @@ void *mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t i
     // Parsec/Zako/Microsoft Basic) or an adapter lacking the requested HW codec.
     // Never fall back to software encoding.
     PhysicalAdapterEntry candidates[MIO_MAX_ADAPTERS];
+    HRESULT enumeration;
     size_t count = collect_physical_hw_adapters(
-        candidates, MIO_MAX_ADAPTERS, tried_capture, capture_luid, 1);
+        candidates, MIO_MAX_ADAPTERS, tried_capture, capture_luid, 1, &enumeration);
+    if (FAILED(enumeration)) {
+        char note[128];
+        status = fail_hr(note, sizeof(note), "enumerate encoder adapters", enumeration);
+        failure = adapter_failure(failure, status);
+        append_note(attempts, sizeof(attempts), "%s", note);
+    }
     for (size_t i = 0; i < count; i++) {
         char cand_name[128] = {0};
         WideCharToMultiByte(CP_UTF8, 0, candidates[i].desc.Description, -1,
                             cand_name, sizeof(cand_name), NULL, NULL);
         char local_err[256] = {0};
-        ID3D11Device *cand_dev = create_hardware_d3d11_device(
-            candidates[i].adapter, local_err, sizeof(local_err));
-        if (!cand_dev) {
+        ID3D11Device *cand_dev = NULL;
+        status = create_hardware_d3d11_device(
+            candidates[i].adapter, &cand_dev, local_err, sizeof(local_err));
+        if (status < 0) {
+            failure = adapter_failure(failure, status);
             append_note(attempts, sizeof(attempts), "%s (0x%04x): %s",
                         cand_name, candidates[i].desc.VendorId, local_err);
             continue;
         }
-        MioEncoder *encoder = open_encoder_on_device(
+        status = open_encoder_on_device(
             cand_dev, &candidates[i].desc, 1, codec, input_width, input_height,
             width, height, fps, bitrate_kbps, vbv_buffer_bits, gop, min_qp,
-            info, local_err, sizeof(local_err));
+            info, out, local_err, sizeof(local_err));
         ID3D11Device_Release(cand_dev);
-        if (encoder) {
+        if (status == MIO_OK) {
             release_physical_hw_adapters(candidates, count);
-            return encoder;
+            return MIO_OK;
         }
+        failure = adapter_failure(failure, status);
         append_note(attempts, sizeof(attempts), "%s (0x%04x, %s): %s",
                     cand_name, candidates[i].desc.VendorId,
                     encoder_name(vendor_from_id(candidates[i].desc.VendorId), codec), local_err);
     }
     release_physical_hw_adapters(candidates, count);
 
-    if (attempts[0] != '\0') {
-        fail(error, size, "no supported hardware encoder for %s (software encoding is disabled): %s",
-             codec_label(codec), attempts);
-    } else {
-        fail(error, size,
-             "no physical hardware GPU encoder adapter (NVIDIA/AMD/Intel) found for %s "
-             "(capture adapter: %s, vendor 0x%04x); software encoding is disabled",
-             codec_label(codec), cap_name, cap_desc.VendorId);
+    if (tried_capture || count || FAILED(enumeration)) {
+        return fail_status(failure, error, size,
+                           "no supported hardware encoder for %s (software encoding is disabled): %s",
+                           codec_label(codec), attempts);
     }
-    return NULL;
+    return fail_status(failure, error, size,
+                       "no physical hardware GPU encoder adapter (NVIDIA/AMD/Intel) found for %s "
+                       "(capture adapter: %s, vendor 0x%04x); software encoding is disabled",
+                       codec_label(codec), cap_name, cap_desc.VendorId);
 }
 
 int mio_encoder_set_bitrate(void *opaque, uint32_t bitrate_kbps,
@@ -1029,10 +1066,11 @@ int mio_encoder_set_bitrate(void *opaque, uint32_t bitrate_kbps,
 {
     MioEncoder *encoder = opaque;
     if (!encoder || !encoder->codec) {
-        return fail(error, size, "invalid encoder handle for bitrate update");
+        return fail_status(MIO_ERR_INVALID_ARG, error, size,
+                           "invalid encoder handle for bitrate update");
     }
     if (bitrate_kbps == 0) {
-        return fail(error, size, "bitrate must be non-zero");
+        return fail_status(MIO_ERR_INVALID_ARG, error, size, "bitrate must be non-zero");
     }
     if (bitrate_kbps > 500000u) {
         bitrate_kbps = 500000u;
@@ -1063,7 +1101,7 @@ int mio_encoder_send(void *opaque, void *texture, int64_t pts_ms,
 {
     MioEncoder *encoder = opaque;
     if (!encoder || !encoder->codec || !texture) {
-        return fail(error, size, "encoder or capture texture is NULL");
+        return fail_status(MIO_ERR_INVALID_ARG, error, size, "encoder or capture texture is NULL");
     }
     AVFrame *frame = av_frame_alloc();
     if (!frame) return fail(error, size, "allocate encoder frame");
@@ -1134,7 +1172,7 @@ int mio_encoder_receive(void *opaque, MioPacket *output, char *error, size_t siz
 {
     MioEncoder *encoder = opaque;
     if (!encoder || !encoder->codec || !output) {
-        return fail(error, size, "encoder or output packet is NULL");
+        return fail_status(MIO_ERR_INVALID_ARG, error, size, "encoder or output packet is NULL");
     }
     memset(output, 0, sizeof(*output));
     AVPacket *packet = av_packet_alloc();
@@ -1193,36 +1231,47 @@ static enum AVPixelFormat hardware_only_format(AVCodecContext *context,
     return AV_PIX_FMT_NONE;
 }
 
-static ID3D11Device *local_hardware_device(char *error, size_t size)
+static int local_hardware_device(ID3D11Device **out, char *error, size_t size)
 {
     PhysicalAdapterEntry candidates[MIO_MAX_ADAPTERS];
-    size_t count = collect_physical_hw_adapters(candidates, MIO_MAX_ADAPTERS, 0, 0, 0);
-    ID3D11Device *device = NULL;
-    char last_err[256] = {0};
+    HRESULT enumeration;
+    size_t count = collect_physical_hw_adapters(candidates, MIO_MAX_ADAPTERS, 0, 0, 0, &enumeration);
+    int failure = MIO_ERR_UNSUPPORTED;
+    if (FAILED(enumeration))
+        failure = fail_hr(error, size, "enumerate decoder adapters", enumeration);
+    else if (!count)
+        return fail_status(MIO_ERR_UNSUPPORTED, error, size, "no physical decoder adapter");
+
     for (size_t i = 0; i < count; i++) {
-        device = create_hardware_d3d11_device(candidates[i].adapter, last_err, sizeof(last_err));
-        if (device) break;
+        char note[256] = {0};
+        int status = create_hardware_d3d11_device(candidates[i].adapter, out, note, sizeof(note));
+        if (status == MIO_OK) {
+            failure = MIO_OK;
+            break;
+        }
+        failure = adapter_failure(failure, status);
+        if (failure == status) fail(error, size, "%s", note);
     }
     release_physical_hw_adapters(candidates, count);
-    if (!device) {
-        if (last_err[0] != '\0')
-            fail(error, size, "%s", last_err);
-        else
-            fail(error, size, "no physical decoder adapter");
-    }
-    return device;
+    return failure;
 }
 
-static void *open_decoder_internal(AVBufferRef *shared_device, int codec,
-                                   MioSessionInfo *info, char *error, size_t size)
+static int fail_decoder_av(MioDecoder *decoder, char *error, size_t size,
+                           const char *operation, int result)
 {
-    MioDecoder *decoder = av_mallocz(sizeof(*decoder));
-    if (!decoder) { fail(error, size, "allocate decoder"); return NULL; }
-    decoder->info.codec = codec;
-    const AVCodec *implementation = avcodec_find_decoder_by_name(decoder_name(codec));
-    if (!implementation || implementation->id != codec_id(codec)) {
-        fail(error, size, "fixed FFmpeg build has no requested native decoder"); goto failed;
-    }
+    return fail_device_av(device_context(decoder->device)->device, error, size, operation, result);
+}
+
+static int open_decoder_internal(AVBufferRef *shared_device, int codec,
+                                 MioSessionInfo *info, void **out, char *error, size_t size)
+{
+    if (!out) return fail_status(MIO_ERR_INVALID_ARG, error, size, "missing decoder output");
+    *out = NULL;
+    const char *name = decoder_name(codec);
+    const AVCodec *implementation = name ? avcodec_find_decoder_by_name(name) : NULL;
+    if (!implementation || implementation->id != codec_id(codec))
+        return fail_status(MIO_ERR_UNSUPPORTED, error, size,
+                           "fixed FFmpeg build has no requested native decoder");
     int supports_d3d11 = 0;
     for (int index = 0; ; index++) {
         const AVCodecHWConfig *config = avcodec_get_hw_config(implementation, index);
@@ -1231,34 +1280,50 @@ static void *open_decoder_internal(AVBufferRef *shared_device, int codec,
             config->pix_fmt == AV_PIX_FMT_D3D11 &&
             (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) supports_d3d11 = 1;
     }
-    if (!supports_d3d11) { fail(error, size, "decoder has no D3D11 hardware configuration"); goto failed; }
-    int result = 0;
+    if (!supports_d3d11)
+        return fail_status(MIO_ERR_UNSUPPORTED, error, size,
+                           "decoder has no D3D11 hardware configuration");
+
+    MioDecoder *decoder = av_mallocz(sizeof(*decoder));
+    if (!decoder) return fail(error, size, "allocate decoder");
+    decoder->info.codec = codec;
+    int status;
     if (shared_device) {
         AVD3D11VADeviceContext *d3d = device_context(shared_device);
         if (!d3d || !d3d->device) {
-            fail(error, size, "shared presenter D3D11VA device context is invalid");
+            status = fail_status(MIO_ERR_INVALID_ARG, error, size,
+                                 "invalid shared D3D11VA device context");
             goto failed;
         }
-        result = describe_device(d3d->device, &decoder->info, error, size);
-        if (result < 0) goto failed;
+        HRESULT reason = ID3D11Device_GetDeviceRemovedReason(d3d->device);
+        if (FAILED(reason)) {
+            status = fail_hr(error, size, "shared D3D11 device before decoder open", reason);
+            goto failed;
+        }
+        status = describe_device(d3d->device, &decoder->info, error, size);
+        if (status < 0) goto failed;
         decoder->device = av_buffer_ref(shared_device);
         if (!decoder->device) {
-            fail(error, size, "reference shared D3D11VA device context");
+            status = fail(error, size, "reference shared D3D11VA device context");
             goto failed;
         }
     } else {
-        ID3D11Device *device = local_hardware_device(error, size);
-        if (!device) goto failed;
-        result = describe_device(device, &decoder->info, error, size);
-        if (result == 0) decoder->device = wrap_device(device, error, size);
+        ID3D11Device *device = NULL;
+        status = local_hardware_device(&device, error, size);
+        if (status < 0) goto failed;
+        status = describe_device(device, &decoder->info, error, size);
+        if (status == MIO_OK) status = wrap_device(device, &decoder->device, error, size);
         ID3D11Device_Release(device);
-        if (result < 0 || !decoder->device) goto failed;
+        if (status < 0) goto failed;
     }
     decoder->codec = avcodec_alloc_context3(implementation);
-    if (!decoder->codec) { fail(error, size, "allocate D3D11 decoder context"); goto failed; }
+    if (!decoder->codec) {
+        status = fail(error, size, "allocate D3D11 decoder context");
+        goto failed;
+    }
     decoder->codec->hw_device_ctx = av_buffer_ref(decoder->device);
     if (!decoder->codec->hw_device_ctx) {
-        fail(error, size, "attach shared D3D11VA device context to decoder");
+        status = fail(error, size, "attach shared D3D11VA device context to decoder");
         goto failed;
     }
     decoder->codec->get_format = hardware_only_format;
@@ -1270,36 +1335,24 @@ static void *open_decoder_internal(AVBufferRef *shared_device, int codec,
         decoder->codec->extra_hw_frames = 2;
     }
     decoder->codec->pkt_timebase = (AVRational){1, 1000};
-    result = avcodec_open2(decoder->codec, implementation, NULL);
-    if (result < 0) { fail_av(error, size, "open hardware-only D3D11 decoder", result); goto failed; }
+    int result = avcodec_open2(decoder->codec, implementation, NULL);
+    if (result < 0) {
+        status = fail_decoder_av(decoder, error, size, "open hardware-only D3D11 decoder", result);
+        goto failed;
+    }
     snprintf(decoder->info.implementation, sizeof(decoder->info.implementation), "%s/d3d11va", implementation->name);
     snprintf(decoder->info.hardware_format, sizeof(decoder->info.hardware_format), "d3d11");
     if (info) *info = decoder->info;
-    return decoder;
+    *out = decoder;
+    return MIO_OK;
 failed:
     mio_decoder_close(decoder);
-    return NULL;
+    return status;
 }
 
-void *mio_decoder_open(int codec, MioSessionInfo *info, char *error, size_t size)
+int mio_decoder_open(int codec, MioSessionInfo *info, void **out, char *error, size_t size)
 {
-    return open_decoder_internal(NULL, codec, info, error, size);
-}
-
-static int fail_decoder_av(MioDecoder *decoder, char *error, size_t size,
-                           const char *operation, int result)
-{
-    if (decoder && decoder->device) {
-        AVD3D11VADeviceContext *d3d = device_context(decoder->device);
-        if (d3d && d3d->device) {
-            HRESULT reason = ID3D11Device_GetDeviceRemovedReason(d3d->device);
-            if (FAILED(reason)) {
-                (void)fail_hr_or_lost(error, size, operation, reason);
-                return MIO_ERR_DEVICE_LOST;
-            }
-        }
-    }
-    return fail_av(error, size, operation, result);
+    return open_decoder_internal(NULL, codec, info, out, error, size);
 }
 
 int mio_decoder_send(void *opaque, const uint8_t *data, size_t data_size,
@@ -1307,11 +1360,12 @@ int mio_decoder_send(void *opaque, const uint8_t *data, size_t data_size,
 {
     MioDecoder *decoder = opaque;
     if (!decoder || !decoder->codec) {
-        return fail(error, size, "decoder is not initialized");
+        return fail_status(MIO_ERR_INVALID_ARG, error, size, "decoder is not initialized");
     }
     /* Never forward NULL or 0-byte packets to avcodec_send_packet (triggers irreversible EOF drain). */
     if (!data || data_size == 0u || data_size > (size_t)INT_MAX) {
-        return fail(error, size, "encoded access unit must be non-empty and within INT_MAX");
+        return fail_status(MIO_ERR_INVALID_ARG, error, size,
+                           "encoded access unit must be non-empty and within INT_MAX");
     }
     AVPacket *packet = av_packet_alloc();
     if (!packet) return fail(error, size, "allocate decoder packet");
@@ -1336,12 +1390,12 @@ int mio_decoder_receive(void *opaque, MioDecodedFrame *output,
 {
     MioDecoder *decoder = opaque;
     if (!decoder || !decoder->codec || !output) {
-        return fail(error, size, "decoder or output frame is NULL");
+        return fail_status(MIO_ERR_INVALID_ARG, error, size, "decoder or output frame is NULL");
     }
     memset(output, 0, sizeof(*output));
     AVFrame *hardware = av_frame_alloc();
     AVFrame *cpu = av_frame_alloc();
-    int status = -1;
+    int status = MIO_ERR_INTERNAL;
     if (!hardware || !cpu) {
         av_frame_free(&hardware); av_frame_free(&cpu); return fail(error, size, "allocate decoder frames");
     }
@@ -1354,7 +1408,9 @@ int mio_decoder_receive(void *opaque, MioDecodedFrame *output,
         goto failed;
     }
     if (hardware->format != AV_PIX_FMT_D3D11 || !hardware->hw_frames_ctx || !hardware->data[0]) {
-        fail(error, size, "decoder returned a software or non-D3D11 frame; forbidden"); goto failed;
+        status = fail_status(MIO_ERR_UNSUPPORTED, error, size,
+                             "decoder returned a software or non-D3D11 frame; forbidden");
+        goto failed;
     }
     if (hardware->width <= 0 || hardware->height <= 0) {
         fail(error, size, "decoder returned invalid frame dimensions"); goto failed;
@@ -1516,27 +1572,30 @@ static int presenter_init_device_and_swapchain(MioPresenter *presenter,
                                                uint32_t width, uint32_t height,
                                                char *error, size_t size)
 {
-    ID3D11Device *device = local_hardware_device(error, size);
-    if (!device) return -1;
+    ID3D11Device *device = NULL;
+    int status = local_hardware_device(&device, error, size);
+    if (status < 0) return status;
 
     DXGI_ADAPTER_DESC1 desc;
-    if (inspect_device_desc(device, &desc, error, size) < 0) {
+    status = inspect_device_desc(device, &desc, error, size);
+    if (status < 0) {
         ID3D11Device_Release(device);
-        return -1;
+        return status;
     }
     if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
         ID3D11Device_Release(device);
-        return fail(error, size, "a software D3D11 adapter is forbidden");
+        return fail_status(MIO_ERR_UNSUPPORTED, error, size, "a software D3D11 adapter is forbidden");
     }
 
-    presenter->device = wrap_device(device, error, size);
+    status = wrap_device(device, &presenter->device, error, size);
     ID3D11Device_Release(device);
-    if (!presenter->device) return -1;
+    if (status < 0) return status;
 
     AVD3D11VADeviceContext *d3d = device_context(presenter->device);
     if (!d3d || !d3d->device || !d3d->device_context || !d3d->video_device ||
         !d3d->video_context || !d3d->lock || !d3d->unlock) {
-        return fail(error, size, "D3D11VA device context lacks required video or lock interfaces");
+        return fail_status(MIO_ERR_UNSUPPORTED, error, size,
+                           "D3D11VA device context lacks required video or lock interfaces");
     }
 
     IDXGIDevice *dxgi_device = NULL;
@@ -1592,7 +1651,7 @@ static int presenter_init_device_and_swapchain(MioPresenter *presenter,
     hr = IDXGIFactory2_CreateSwapChainForHwnd(
         factory2, (IUnknown *)d3d->device, presenter->hwnd, &sc_desc, NULL, NULL,
         &presenter->swap_chain);
-    if (FAILED(hr) && allow_tearing) {
+    if (FAILED(hr) && allow_tearing && !is_device_lost_hr(hr)) {
         allow_tearing = 0;
         sc_desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         hr = IDXGIFactory2_CreateSwapChainForHwnd(
@@ -1605,7 +1664,7 @@ static int presenter_init_device_and_swapchain(MioPresenter *presenter,
     }
     IDXGIFactory2_Release(factory2);
     if (FAILED(hr) || !presenter->swap_chain) {
-        return fail_hr_or_lost(error, size, "DXGI CreateSwapChainForHwnd", hr);
+        return fail_hr(error, size, "DXGI CreateSwapChainForHwnd", hr);
     }
 
     presenter->swap_chain_flags = sc_desc.Flags;
@@ -1664,13 +1723,13 @@ static int presenter_ensure_video_processor(MioPresenter *presenter,
     HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorEnumerator(
         d3d->video_device, &content_desc, &presenter->processor_enum);
     if (FAILED(hr) || !presenter->processor_enum) {
-        return fail_hr_or_lost(error, size, "presenter CreateVideoProcessorEnumerator", hr);
+        return fail_hr(error, size, "presenter CreateVideoProcessorEnumerator", hr);
     }
     hr = ID3D11VideoDevice_CreateVideoProcessor(
         d3d->video_device, presenter->processor_enum, 0, &presenter->processor);
     if (FAILED(hr) || !presenter->processor) {
         presenter_release_video_processor(presenter);
-        return fail_hr_or_lost(error, size, "presenter CreateVideoProcessor", hr);
+        return fail_hr(error, size, "presenter CreateVideoProcessor", hr);
     }
     presenter->vp_in_width = in_w;
     presenter->vp_in_height = in_h;
@@ -1688,7 +1747,7 @@ static int presenter_do_present(MioPresenter *presenter, int vsync, char *error,
         hr = IDXGISwapChain1_Present(presenter->swap_chain, 0u, 0u);
     }
     if (FAILED(hr)) {
-        return fail_hr_or_lost(error, size, "DXGI Present", hr);
+        return fail_hr(error, size, "DXGI Present", hr);
     }
     return 0;
 }
@@ -1702,7 +1761,7 @@ static int presenter_blit_and_present_frame(MioPresenter *presenter, AVFrame *fr
     if (out_presented) *out_presented = 0;
     if (out_present_us) *out_present_us = 0;
     if (!presenter || !presenter->swap_chain || !presenter->device) {
-        return fail(error, size, "presenter is not initialized");
+        return fail_status(MIO_ERR_INVALID_ARG, error, size, "presenter is not initialized");
     }
     if (presenter->width == 0 || presenter->height == 0) {
         /* Window is minimized or zero-sized; skip present cleanly. */
@@ -1768,7 +1827,7 @@ static int presenter_blit_and_present_frame(MioPresenter *presenter, AVFrame *fr
     HRESULT hr = IDXGISwapChain1_GetBuffer(
         presenter->swap_chain, 0, &IID_ID3D11Texture2D, (void **)&backbuffer);
     if (FAILED(hr) || !backbuffer) {
-        status = fail_hr_or_lost(error, size, "DXGI GetBuffer(0)", hr);
+        status = fail_hr(error, size, "DXGI GetBuffer(0)", hr);
         goto unlock_cleanup;
     }
 
@@ -1786,7 +1845,7 @@ static int presenter_blit_and_present_frame(MioPresenter *presenter, AVFrame *fr
         d3d->video_device, (ID3D11Resource *)src_texture, presenter->processor_enum,
         &iv_desc, &in_view);
     if (FAILED(hr) || !in_view) {
-        status = fail_hr_or_lost(error, size, "presenter CreateVideoProcessorInputView", hr);
+        status = fail_hr(error, size, "presenter CreateVideoProcessorInputView", hr);
         goto unlock_cleanup;
     }
 
@@ -1798,7 +1857,7 @@ static int presenter_blit_and_present_frame(MioPresenter *presenter, AVFrame *fr
         d3d->video_device, (ID3D11Resource *)backbuffer, presenter->processor_enum,
         &ov_desc, &out_view);
     if (FAILED(hr) || !out_view) {
-        status = fail_hr_or_lost(error, size, "presenter CreateVideoProcessorOutputView", hr);
+        status = fail_hr(error, size, "presenter CreateVideoProcessorOutputView", hr);
         goto unlock_cleanup;
     }
 
@@ -1858,7 +1917,7 @@ static int presenter_blit_and_present_frame(MioPresenter *presenter, AVFrame *fr
     hr = ID3D11VideoContext_VideoProcessorBlt(
         d3d->video_context, presenter->processor, out_view, 0, 1, &stream);
     if (FAILED(hr)) {
-        status = fail_hr_or_lost(error, size, "presenter VideoProcessorBlt", hr);
+        status = fail_hr(error, size, "presenter VideoProcessorBlt", hr);
     }
 
 unlock_cleanup:
@@ -1879,26 +1938,26 @@ unlock_cleanup:
     return 0;
 }
 
-void *mio_presenter_open(void *hwnd, uint32_t width, uint32_t height,
-                         MioPresenterInfo *info, char *error, size_t size)
+int mio_presenter_open(void *hwnd, uint32_t width, uint32_t height,
+                       MioPresenterInfo *info, void **out, char *error, size_t size)
 {
-    if (!hwnd) {
-        fail(error, size, "presenter requires a valid top-level HWND");
-        return NULL;
-    }
+    if (!out) return fail_status(MIO_ERR_INVALID_ARG, error, size, "missing presenter output");
+    *out = NULL;
+    if (!hwnd)
+        return fail_status(MIO_ERR_INVALID_ARG, error, size,
+                           "presenter requires a valid top-level HWND");
     MioPresenter *presenter = av_mallocz(sizeof(*presenter));
-    if (!presenter) {
-        fail(error, size, "allocate D3D11 presenter");
-        return NULL;
-    }
+    if (!presenter) return fail(error, size, "allocate D3D11 presenter");
     presenter->hwnd = (HWND)hwnd;
     QueryPerformanceFrequency(&presenter->qpc_freq);
-    if (presenter_init_device_and_swapchain(presenter, width, height, error, size) < 0) {
+    int status = presenter_init_device_and_swapchain(presenter, width, height, error, size);
+    if (status < 0) {
         mio_presenter_close(presenter);
-        return NULL;
+        return status;
     }
     if (info) *info = presenter->info;
-    return presenter;
+    *out = presenter;
+    return MIO_OK;
 }
 
 int mio_presenter_resize(void *opaque, uint32_t width, uint32_t height,
@@ -1906,7 +1965,7 @@ int mio_presenter_resize(void *opaque, uint32_t width, uint32_t height,
 {
     MioPresenter *presenter = opaque;
     if (!presenter || !presenter->swap_chain || !presenter->device) {
-        return fail(error, size, "presenter is not initialized");
+        return fail_status(MIO_ERR_INVALID_ARG, error, size, "presenter is not initialized");
     }
     if (width == 0 || height == 0) {
         presenter->width = 0;
@@ -1927,7 +1986,7 @@ int mio_presenter_resize(void *opaque, uint32_t width, uint32_t height,
         presenter->swap_chain_flags);
     unlock_d3d11(d3d);
     if (FAILED(hr)) {
-        return fail_hr_or_lost(error, size, "DXGI ResizeBuffers", hr);
+        return fail_hr(error, size, "DXGI ResizeBuffers", hr);
     }
     presenter->width = width;
     presenter->height = height;
@@ -1940,7 +1999,7 @@ int mio_presenter_clear(void *opaque, int vsync, char *error, size_t size)
 {
     MioPresenter *presenter = opaque;
     if (!presenter || !presenter->swap_chain || !presenter->device) {
-        return fail(error, size, "presenter is not initialized");
+        return fail_status(MIO_ERR_INVALID_ARG, error, size, "presenter is not initialized");
     }
     if (presenter->width == 0 || presenter->height == 0) {
         return 0;
@@ -1959,13 +2018,13 @@ int mio_presenter_clear(void *opaque, int vsync, char *error, size_t size)
     HRESULT hr = IDXGISwapChain1_GetBuffer(
         presenter->swap_chain, 0, &IID_ID3D11Texture2D, (void **)&backbuffer);
     if (FAILED(hr) || !backbuffer) {
-        status = fail_hr_or_lost(error, size, "presenter clear GetBuffer(0)", hr);
+        status = fail_hr(error, size, "presenter clear GetBuffer(0)", hr);
         goto unlock_clear;
     }
     hr = ID3D11Device_CreateRenderTargetView(
         d3d->device, (ID3D11Resource *)backbuffer, NULL, &rtv);
     if (FAILED(hr) || !rtv) {
-        status = fail_hr_or_lost(error, size, "presenter clear CreateRenderTargetView", hr);
+        status = fail_hr(error, size, "presenter clear CreateRenderTargetView", hr);
         goto unlock_clear;
     }
     static const FLOAT black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -1985,7 +2044,7 @@ int mio_presenter_set_expected_size(void *opaque, uint32_t width, uint32_t heigh
 {
     MioPresenter *presenter = opaque;
     if (!presenter) {
-        return fail(error, size, "presenter is not initialized");
+        return fail_status(MIO_ERR_INVALID_ARG, error, size, "presenter is not initialized");
     }
     presenter->expected_width = width;
     presenter->expected_height = height;
@@ -1996,7 +2055,7 @@ int mio_presenter_present_last(void *opaque, int vsync, char *error, size_t size
 {
     MioPresenter *presenter = opaque;
     if (!presenter || !presenter->swap_chain || !presenter->device) {
-        return fail(error, size, "presenter is not initialized");
+        return fail_status(MIO_ERR_INVALID_ARG, error, size, "presenter is not initialized");
     }
     if (presenter->width == 0 || presenter->height == 0) {
         return 0;
@@ -2017,7 +2076,7 @@ int mio_presenter_recover(void *opaque, uint32_t width, uint32_t height,
 {
     MioPresenter *presenter = opaque;
     if (!presenter || !presenter->hwnd) {
-        return fail(error, size, "presenter cannot recover without an HWND");
+        return fail_status(MIO_ERR_INVALID_ARG, error, size, "presenter cannot recover without an HWND");
     }
     presenter_release_resources(presenter);
     int status = presenter_init_device_and_swapchain(presenter, width, height, error, size);
@@ -2037,15 +2096,16 @@ void mio_presenter_close(void *opaque)
     av_free(presenter);
 }
 
-void *mio_decoder_open_with_presenter(void *presenter_opaque, int codec,
-                                      MioSessionInfo *info, char *error, size_t size)
+int mio_decoder_open_with_presenter(void *presenter_opaque, int codec,
+                                    MioSessionInfo *info, void **out, char *error, size_t size)
 {
     MioPresenter *presenter = presenter_opaque;
     if (!presenter || !presenter->device) {
-        fail(error, size, "presenter has no initialized shared D3D11VA device context");
-        return NULL;
+        if (out) *out = NULL;
+        return fail_status(MIO_ERR_INVALID_ARG, error, size,
+                           "presenter has no initialized shared D3D11VA device context");
     }
-    return open_decoder_internal(presenter->device, codec, info, error, size);
+    return open_decoder_internal(presenter->device, codec, info, out, error, size);
 }
 
 static int decoder_receive_zero_copy(void *decoder_opaque, void *presenter_opaque,
@@ -2056,7 +2116,7 @@ static int decoder_receive_zero_copy(void *decoder_opaque, void *presenter_opaqu
     MioDecoder *decoder = decoder_opaque;
     MioPresenter *presenter = presenter_opaque;
     if (!decoder || !decoder->codec || !presenter || !presenter->device || !output) {
-        return fail(error, size, "decoder or presenter is not initialized");
+        return fail_status(MIO_ERR_INVALID_ARG, error, size, "decoder or presenter is not initialized");
     }
     memset(output, 0, sizeof(*output));
 
@@ -2075,7 +2135,8 @@ static int decoder_receive_zero_copy(void *decoder_opaque, void *presenter_opaqu
     }
     if (hardware->format != AV_PIX_FMT_D3D11 || !hardware->hw_frames_ctx || !hardware->data[0]) {
         av_frame_free(&hardware);
-        return fail(error, size, "decoder returned a software or non-D3D11 frame; forbidden");
+        return fail_status(MIO_ERR_UNSUPPORTED, error, size,
+                           "decoder returned a software or non-D3D11 frame; forbidden");
     }
     if (!hardware->opaque_ref || hardware->opaque_ref->size != sizeof(MioPacketIdentity)) {
         av_frame_free(&hardware);

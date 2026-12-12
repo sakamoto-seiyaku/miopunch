@@ -27,9 +27,6 @@ pub(super) struct BrowserTerminal {
     next: Cell<u64>,
     closed: Cell<bool>,
     active: RefCell<BTreeMap<u64, (iroh_base::EndpointId, CancellationToken, Option<Connection>)>>,
-    // Dedicated terminal connections queue only behind the same peer. The last
-    // operation removes its entry when it completes or is cancelled.
-    contacts: RefCell<BTreeMap<iroh_base::EndpointId, Rc<Mutex<()>>>>,
     attachments: RefCell<BTreeMap<u64, Rc<Attachment>>>,
     joined: Notify,
 }
@@ -42,8 +39,6 @@ impl Drop for TerminalOwner {
 struct Operation {
     runtime: Weak<BrowserTerminal>,
     id: u64,
-    peer: iroh_base::EndpointId,
-    contact: Rc<Mutex<()>>,
     cancel: CancellationToken,
     connection: Cell<Option<Connection>>,
     completed: bool,
@@ -59,11 +54,7 @@ impl Drop for Operation {
             }
         }
         if let Some(runtime) = self.runtime.upgrade() {
-            let mut active = runtime.active.borrow_mut();
-            active.remove(&self.id);
-            if !active.values().any(|(peer, _, _)| *peer == self.peer) {
-                runtime.contacts.borrow_mut().remove(&self.peer);
-            }
+            runtime.active.borrow_mut().remove(&self.id);
             runtime.joined.notify_waiters();
         }
     }
@@ -88,15 +79,12 @@ impl BrowserTerminal {
             .ok_or_else(|| error("terminal identifier exhausted"))?;
         self.next.set(id);
         let cancel = CancellationToken::new();
-        let contact = self.contacts.borrow_mut().entry(peer).or_default().clone();
         self.active
             .borrow_mut()
             .insert(id, (peer, cancel.clone(), None));
         Ok(Operation {
             runtime: Rc::downgrade(self),
             id,
-            peer,
-            contact,
             cancel,
             connection: Cell::new(None),
             completed: false,
@@ -126,9 +114,6 @@ impl BrowserTerminal {
     ) -> Result<terminal::AttachmentCarrier<Connection>, crate::business_channel::ChannelFailure>
     {
         let attempt = AttemptContext::new(at, owner.cancel.clone());
-        // Recovering attachments share the node's existing per-peer setup
-        // queue. A failed dial cannot start a parallel retry or a fresh clock.
-        let contact = owner.contact.clone();
         loop {
             let saved = gate
                 .service_snapshot()
@@ -137,17 +122,13 @@ impl BrowserTerminal {
                 return Err("terminal authorization ended".into());
             }
             let carrier = {
-                let _setup = attempt
-                    .run(async { Ok(contact.lock().await) })
-                    .await
-                    .map_err(recovery_error)?;
                 let phase = crate::connection_coordinator::connection_diagnostic::AttemptLog::new(
                     crate::connection_coordinator::AttemptRole::Initiator, "terminal_recovery",
                 ).phase("channel-reopen", serde_json::json!({
                     "budgetMs":at.saturating_duration_since(n0_future::time::Instant::now()).as_millis() as u64,
                 }));
                 let result = dialer
-                    .terminal_channel(address.clone(), at, owner.cancel.clone(), Some(&previous))
+                    .terminal_channel(address.clone(), attempt.clone(), Some(&previous))
                     .await;
                 match &result {
                     Ok(_) => phase.finish("succeeded"),
@@ -162,6 +143,9 @@ impl BrowserTerminal {
             };
             let (next, stream, sent) = match carrier {
                 Ok(next) => next,
+                Err(ContactDialFailure::Unavailable(ConnectError::DeadlineExceeded)) => {
+                    return Err(crate::business_channel::RecoveryExpired.into());
+                }
                 Err(ContactDialFailure::Unavailable(_)) => {
                     previous = previous.next_attempt()?;
                     let delay = Duration::from_millis(
@@ -288,19 +272,19 @@ impl BrowserNetwork {
             return Err(error("use attach_terminal for attachment ownership"));
         }
         let target = self.terminal_target(&peer).await?;
+        let address = self.service_target_address(target)?;
+        let dialer = self.service_dialer();
         let mut owner = self.terminal.claim(target)?;
         let cancel = owner.cancel.clone();
+        let attempt = dialer.submit(&cancel);
         let work = async {
-            let connection = {
-                let _contact = owner.contact.lock().await;
-                self.connect_service(target, terminal::TERMINAL_ALPN)
-                    .await?
-            };
+            let (connection, stream) = dialer
+                .open_stream(address, terminal::TERMINAL_ALPN, attempt)
+                .await?;
             self.terminal.attach(&owner, connection.clone())?;
-            let (mut stream, response) =
-                terminal::open_on_stream(connection.stream(true).await.map_err(error)?, &request)
-                    .await
-                    .map_err(error)?;
+            let (mut stream, response) = terminal::open_on_stream(stream, &request)
+                .await
+                .map_err(error)?;
             if connection.is_member() {
                 stream.write_chunk(&[]).await.map_err(error)?;
                 stream.finish().map_err(error)?;
@@ -331,25 +315,14 @@ impl BrowserNetwork {
         let cancel = owner.cancel.clone();
         let business = BusinessChannel::new(self.channel_budget.clone(), ChannelClass::Terminal);
         let dialer = self.service_dialer();
-        self.check_store().await?;
+        let attempt = dialer.submit(&cancel);
         let address = self.service_target_address(target)?;
         let carrier = {
             let work = async {
-                let carrier = {
-                    let _contact = owner.contact.lock().await;
-                    dialer
-                        .terminal_channel(
-                            address.clone(),
-                            n0_future::time::Instant::now() + self.caller_budget,
-                            owner.cancel.clone(),
-                            None,
-                        )
-                        .await
-                        .map_err(|failure| match failure {
-                            ContactDialFailure::Unavailable(cause)
-                            | ContactDialFailure::Terminal(cause) => error(cause),
-                        })?
-                };
+                let carrier = dialer
+                    .terminal_channel(address.clone(), attempt, None)
+                    .await
+                    .map_err(|failure| error(failure.error()))?;
                 self.terminal.attach(&owner, carrier.0.clone())?;
                 attachment
                     .open(&business, carrier, |at, previous| {
@@ -393,8 +366,7 @@ impl BrowserNetwork {
             let cancel = owner.cancel.clone();
             let completed = {
                 let network = attachment.carry(&channel, carrier, |at, previous| {
-                    runtime
-                        .reconnect(&owner, &gate, &dialer, &address, at, previous)
+                    runtime.reconnect(&owner, &gate, &dialer, &address, at, previous)
                 });
                 let io = terminal::consume_on_stream(
                     logical,

@@ -6787,24 +6787,29 @@ pub(crate) fn current_windows_session_id() -> Option<u32> {
 mod node_directory_tests {
     use super::*;
     use crate::{
-        desktop_stream::CtrlAltDelOutcome, windows_service::agent_bridge::ServiceSasDispatcher,
+        desktop_stream::CtrlAltDelOutcome,
+        local_api::tests::{DAMAGED_FLAT_STATE, assert_damaged_state_unchanged, join_invitation},
+        native_network::NativeNetwork,
+        windows_service::agent_bridge::ServiceSasDispatcher,
     };
     use std::fs;
 
-    // Exercise the real onboarding gate (including its lease) and the probe
-    // consumed by unattended open and Up on the very same filesystem layout.
-    fn check(data_dir: &Path, expected: Result<NodeDirectory, io::ErrorKind>) {
-        let reopen = resolve_node_directory(data_dir).map_err(|error| error.kind());
-        assert_eq!(reopen, expected);
+    fn node_host(data_dir: &Path) -> Arc<ServiceNodeHost> {
         let agent = AgentBridgeHub::new(Arc::new(ServiceSasDispatcher::with_fn(|| {
             (CtrlAltDelOutcome::Unavailable, None)
         })));
-        let host = ServiceNodeHost::new(
+        ServiceNodeHost::new(
             data_dir.to_owned(),
             agent,
             LeaseRegistry::new(),
             CancellationToken::new(),
-        );
+        )
+    }
+
+    fn check(data_dir: &Path, expected: Result<NodeDirectory, io::ErrorKind>) {
+        let reopen = resolve_node_directory(data_dir).map_err(|error| error.kind());
+        assert_eq!(reopen, expected);
+        let host = node_host(data_dir);
         let onboarding = match host.begin_onboarding_op(&CancellationToken::new(), false) {
             Ok((_guard, _, node_dir, _)) => Ok(NodeDirectory::Fresh { node_dir }),
             Err(InitializationFailure::Existing(node_dir)) => {
@@ -6817,14 +6822,53 @@ mod node_directory_tests {
     }
 
     #[tokio::test]
-    async fn onboarding_and_reopen_agree_on_nested_and_flat_nodes() {
+    async fn host_init_and_join_reopen_the_same_nested_identity() {
+        for initialize in [
+            ServiceInitialization::Create(None),
+            ServiceInitialization::Join(join_invitation().await, None),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path().canonicalize().unwrap().join("data");
+            fs::create_dir(&data).unwrap();
+            let host = node_host(&data);
+            let _admission = host
+                .initialize_client(&CancellationToken::new(), initialize, false)
+                .await
+                .unwrap();
+            let id = host.active_client().unwrap().status().await.node.node_id;
+            host.shutdown().await;
+            let nested = data.join("node");
+            assert!(nested.join("node.key").is_file());
+            assert!(!data.join("node.key").exists());
+            check(
+                &data,
+                Ok(NodeDirectory::Existing {
+                    node_dir: nested.clone(),
+                }),
+            );
+
+            #[cfg(windows)]
+            {
+                let reopened = node_host(&data);
+                assert!(reopened.try_open_unattended().await.unwrap());
+                let status = reopened.active_client().unwrap().status().await;
+                assert_eq!(status.node.node_id, id);
+                reopened.shutdown().await;
+            }
+            #[cfg(not(windows))]
+            {
+                let reopened = NativeNetwork::open(&nested).await.unwrap();
+                assert_eq!(reopened.status().node_id, id);
+                reopened.close().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn onboarding_prefers_a_nested_identity_to_a_flat_identity() {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().canonicalize().unwrap().join("data");
-        crate::native_network::NativeNetwork::create(&data)
-            .await
-            .unwrap()
-            .close()
-            .await;
+        NativeNetwork::create(&data).await.unwrap().close().await;
         check(
             &data,
             Ok(NodeDirectory::Existing {
@@ -6832,21 +6876,14 @@ mod node_directory_tests {
             }),
         );
         let nested = data.join("node");
-        crate::native_network::NativeNetwork::create(&nested)
-            .await
-            .unwrap()
-            .close()
-            .await;
+        NativeNetwork::create(&nested).await.unwrap().close().await;
         check(&data, Ok(NodeDirectory::Existing { node_dir: nested }));
     }
 
-    #[test]
-    fn onboarding_never_bypasses_partial_state() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().canonicalize().unwrap();
-        let nested = data.join("node");
-        for marker in [
-            "network.anchor",
+    #[tokio::test]
+    async fn onboarding_never_bypasses_partial_state() {
+        let invitation = join_invitation().await;
+        for marker in DAMAGED_FLAT_STATE.iter().copied().chain([
             "management.sqlite",
             "identity.key",
             "management.db",
@@ -6857,18 +6894,37 @@ mod node_directory_tests {
             "migration.switched",
             "replacement.source",
             "replacement.retired",
-            "replacement.restore",
-        ] {
+        ]) {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path().canonicalize().unwrap().join("data");
+            fs::create_dir(&data).unwrap();
+            let nested = data.join("node");
             let path = data.join(marker);
-            fs::write(&path, b"partial").unwrap();
-            check(
-                &data,
-                Ok(NodeDirectory::Existing {
-                    node_dir: data.clone(),
-                }),
+            fs::write(&path, b"corrupt").unwrap();
+            let host = node_host(&data);
+            for initialize in [
+                ServiceInitialization::Create(None),
+                ServiceInitialization::Join(invitation.clone(), None),
+            ] {
+                assert!(
+                    matches!(
+                        host.initialize_client(&CancellationToken::new(), initialize, false).await,
+                        Err(InitializationFailure::Existing(dir)) if dir == data
+                    ),
+                    "{marker}"
+                );
+            }
+            #[cfg(windows)]
+            assert!(
+                matches!(
+                    host.try_open_unattended().await,
+                    Err(crate::windows_service::agent_bridge::UnattendedOpenError::OpenFailed { node_dir, .. }) if node_dir == data
+                ),
+                "{marker}"
             );
-            assert!(!nested.try_exists().unwrap());
-            assert_eq!(fs::read(&path).unwrap(), b"partial");
+            assert!(host.active_client().is_none());
+            host.shutdown().await;
+            assert_damaged_state_unchanged(&data, marker);
             fs::create_dir(&nested).unwrap();
             check(
                 &data,
@@ -6883,8 +6939,6 @@ mod node_directory_tests {
                     node_dir: nested.clone(),
                 }),
             );
-            fs::remove_file(nested.join(marker)).unwrap();
-            fs::remove_dir(&nested).unwrap();
         }
     }
 

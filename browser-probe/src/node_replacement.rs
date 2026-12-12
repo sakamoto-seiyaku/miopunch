@@ -70,6 +70,7 @@ impl SavedNode {
         let admission = AdmissionLedger {
             codes: self.codes.clone(),
             approvals: self.approvals.clone(),
+            completion_receipts: self.completion_receipts.clone(),
             material_generations: self.material_generations.clone(),
             own_request: if self.recovery.is_some() {
                 None
@@ -156,6 +157,7 @@ impl SavedNode {
             precode,
             codes: admission.codes,
             approvals: admission.approvals,
+            completion_receipts: admission.completion_receipts,
             creator_seed: node.genesis_seed,
             recovery_exported: node.recovery_exported,
             recovery_saved: node.recovery_saved,

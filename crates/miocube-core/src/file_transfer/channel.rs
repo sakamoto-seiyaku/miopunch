@@ -972,7 +972,7 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
             Ok(Accept::Replace(slot)) => {
                 slot.send((transport, stream));
             }
-            Ok(Accept::New(active, mut replacements)) => {
+            Ok(Accept::New(active, replacements)) => {
                 let _registration = Registration {
                     channels: self.clone(),
                     key,
@@ -980,36 +980,25 @@ impl<T: FileTransport + ChannelTransport> FileChannels<T> {
                 let (writer, reader) = BusinessChannel::direct_io(active.channel.clone());
                 let records = FileStream::from_channel(writer, reader, body, idle_timeout);
                 let drive = async {
-                    let (mut transport, mut stream) = (transport, stream);
-                    let network = async {
-                        loop {
-                            match active
-                                .channel
-                                .accept_carrier(stream, &Physical(transport.clone()), async {
-                                    Ok(())
-                                })
-                                .await
-                            {
-                                Ok(()) => return Ok(()),
-                                Err(ChannelError::Business(error)) => return Err(error.into()),
-                                Err(ChannelError::RecoveryExpired) => {
-                                    return Err(RecoveryExpired.into());
-                                }
-                                Err(ChannelError::NetworkInterrupted) => {}
-                            }
-                            let at = active.channel.begin_recovery();
-                            let (next, pair) = timeout(remaining(at), replacements.recv())
-                                .await
-                                .map_err(|_| RecoveryExpired)?
-                                .ok_or(RecoveryExpired)?;
+                    let network = active.channel.serve_provider(
+                        (Physical(transport), stream),
+                        replacements,
+                        RecoveryExpired,
+                        |next| {
                             active.attach(next.clone())?;
-                            (transport, stream) = (next, pair);
-                        }
-                    };
-                    let outcome = tokio::select! {
-                        outcome = active.channel.run_direct(network) => outcome,
-                        _ = active.cancel.cancelled() => Err(active.stop_reason()),
-                    };
+                            Ok(Physical(next))
+                        },
+                        async |_| Ok(()),
+                    );
+                    let outcome = active
+                        .channel
+                        .run_direct(async {
+                            tokio::select! { biased;
+                                _ = active.cancel.cancelled() => Err(active.stop_reason()),
+                                result = network => result.map(drop),
+                            }
+                        })
+                        .await;
                     active.complete(outcome);
                 };
                 // The application owns the sink until writes and final save have

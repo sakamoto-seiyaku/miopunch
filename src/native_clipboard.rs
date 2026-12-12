@@ -1740,9 +1740,6 @@ impl NativeClipboard {
             match reservation {
                 Ok(slot) => {
                     slot.send((connection, pair));
-                    #[cfg(test)]
-                    self.test_file_channel_resumes
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 Err(ready) => {
                     let _ = pair.finish_open(ready).await;
@@ -1751,7 +1748,7 @@ impl NativeClipboard {
             return;
         }
 
-        let (slot, mut rep_rx) = match pair.open_slot(&open.channel) {
+        let (slot, replacements) = match pair.open_slot(&open.channel) {
             Ok(channel) => channel,
             Err(ready) => {
                 let _ = pair.finish_open(ready).await;
@@ -1795,47 +1792,25 @@ impl NativeClipboard {
         }
         let _registration = ChannelRegistration { relay: self, key };
 
-        let driver_channel = channel.clone();
-        let carry_channel = channel.clone();
-        let driver_abort = abort_driver.clone();
-        let driver_transport = active_transport.clone();
-        let driver = driver_channel.run_direct(async move {
-            let mut current = (connection, pair);
-            loop {
-                let (transport, stream) = current;
-                *driver_transport.lock().unwrap() = Some(transport.clone());
-                let carrier = ClipboardCarrier(transport);
-                let result = tokio::select! {
-                    biased;
-                    _ = driver_abort.cancelled() => {
+        let driver = channel.run_direct(async {
+            let network = channel.serve_provider(
+                (ClipboardCarrier(connection), pair),
+                replacements,
+                io::Error::from(io::ErrorKind::ConnectionAborted),
+                |next| {
+                    let mut current = active_transport.lock().unwrap();
+                    if abort_driver.is_cancelled() {
                         return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
                     }
-                    result = carry_channel.accept_carrier(stream, &carrier, async { Ok(()) }) => {
-                        result
-                    }
-                };
-                match result {
-                    Ok(()) => return Ok(()),
-                    Err(ChannelError::Business(error)) => return Err(error.into()),
-                    Err(ChannelError::RecoveryExpired) => return Err(RecoveryExpired.into()),
-                    Err(ChannelError::NetworkInterrupted) => {
-                        let deadline = carry_channel.begin_recovery();
-                        let replacement = tokio::select! {
-                            biased;
-                            _ = driver_abort.cancelled() => {
-                                return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
-                            }
-                            _ = n0_future::time::sleep_until(deadline) => {
-                                return Err(RecoveryExpired.into());
-                            }
-                            next = rep_rx.recv() => next,
-                        };
-                        let Some(next) = replacement else {
-                            return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
-                        };
-                        current = next;
-                    }
-                }
+                    *current = Some(next.clone());
+                    Ok(ClipboardCarrier(next))
+                },
+                async |_| Ok(()),
+            );
+            tokio::select! {
+                biased;
+                _ = abort_driver.cancelled() => Err(io::Error::from(io::ErrorKind::ConnectionAborted).into()),
+                result = network => result.map(drop),
             }
         });
 
@@ -1845,8 +1820,8 @@ impl NativeClipboard {
             budget,
             writer,
             reader,
-            active_transport,
-            abort_driver,
+            active_transport.clone(),
+            abort_driver.clone(),
         );
         let _ = tokio::join!(driver, body);
     }
@@ -2923,6 +2898,9 @@ impl NativeClipboard {
                                 Err(error) => return Err(error),
                             }
                         };
+                        #[cfg(test)]
+                        self.test_file_channel_resumes
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         transport = reconnected.0;
                         pair = reconnected.1;
                     }
@@ -4129,18 +4107,24 @@ mod tests {
         (waiting, release)
     }
 
-    async fn advance_outage(
-        gate: (
-            tokio::sync::oneshot::Receiver<()>,
-            tokio::sync::oneshot::Sender<Duration>,
-        ),
-        seconds: u64,
-    ) {
-        tokio::time::timeout(OPERATION_TIMEOUT, gate.0)
+    async fn interrupt_paste(pair: &PairedClipboard, seconds: u64) {
+        let (entered, release) = hold_next_reconnect(pair);
+        {
+            let runtime = pair.source.runtime();
+            let active = runtime.clipboard.file_channels.lock().unwrap();
+            assert_eq!(active.len(), 1);
+            let channel = active.values().next().unwrap();
+            let current = channel.active_transport.lock().unwrap();
+            current
+                .as_ref()
+                .unwrap()
+                .abort(REPLACE_CARRIER, b"test paste carrier drop");
+        }
+        tokio::time::timeout(OPERATION_TIMEOUT, entered)
             .await
             .expect("receiver detected carrier loss")
             .unwrap();
-        gate.1.send(Duration::from_secs(seconds)).unwrap();
+        release.send(Duration::from_secs(seconds)).unwrap();
     }
 
     #[tokio::test]
@@ -4205,26 +4189,20 @@ mod tests {
             file_bytes.len()
         );
 
-        // Simulate a brief carrier drop inside the 60s BusinessChannel recovery window.
-        let gate = hold_next_reconnect(&pair);
-        {
-            let active: Vec<ServiceTransport> = pair
-                .source
-                .runtime()
-                .clipboard
-                .file_channels
-                .lock()
-                .unwrap()
-                .values()
-                .filter_map(|ch| ch.active_transport.lock().unwrap().clone())
-                .collect();
-            assert!(!active.is_empty(), "expected active file channel transport");
-            for transport in active {
-                transport.abort(REPLACE_CARRIER, b"test brief carrier drop");
-            }
+        // Observe Ready on the reader before cutting the next carrier.
+        let runtime = pair.target.runtime();
+        for (seconds, expected) in [(45, 1), (5, 2)] {
+            interrupt_paste(&pair, seconds).await;
+            wait_until(OPERATION_TIMEOUT, || async {
+                runtime
+                    .clipboard
+                    .test_file_channel_resumes
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    >= expected
+            })
+            .await;
         }
-
-        advance_outage(gate, 45).await;
+        drop(runtime);
 
         // Remaining bytes recover transparently via BusinessChannel without losing a byte.
         loop {
@@ -4243,16 +4221,6 @@ mod tests {
                 None => panic!("stream failed instead of recovering: {:?}", access.check()),
             }
         }
-
-        assert!(
-            pair.source
-                .runtime()
-                .clipboard
-                .test_file_channel_resumes
-                .load(std::sync::atomic::Ordering::SeqCst)
-                >= 1,
-            "expected at least one real BusinessChannel resume reconnect"
-        );
 
         wait_until(Duration::from_secs(5), || async {
             let target_status = read_status(&pair.target).await;
@@ -4318,24 +4286,7 @@ mod tests {
         let first = rx.recv().await.expect("initial chunk before disconnect");
         assert!(matches!(first, FileChunk::Data(_)));
 
-        let gate = hold_next_reconnect(&pair);
-        {
-            let active: Vec<ServiceTransport> = pair
-                .source
-                .runtime()
-                .clipboard
-                .file_channels
-                .lock()
-                .unwrap()
-                .values()
-                .filter_map(|ch| ch.active_transport.lock().unwrap().clone())
-                .collect();
-            for transport in active {
-                transport.abort(REPLACE_CARRIER, b"test prolonged disconnect");
-            }
-        }
-
-        advance_outage(gate, 61).await;
+        interrupt_paste(&pair, 61).await;
 
         // Drain queued chunks until the channel cleanly reports Transport failure.
         let mut saw_eof = false;
@@ -4371,8 +4322,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clipboard_file_channel_aborts_immediately_on_mid_stream_revoke() {
-        for revoked_service in [Service::Files, Service::Clipboard] {
+    async fn clipboard_file_channel_aborts_immediately_on_revocation_or_explicit_cancel() {
+        for revoked_service in [Some(Service::Files), Some(Service::Clipboard), None] {
             let pair = start_pair().await;
             let inbox = tempfile::tempdir().unwrap();
             grant_service(&pair.source, &pair.target, Service::Files).await;
@@ -4411,7 +4362,7 @@ mod tests {
                 .start_paste(file_entry.clone())
                 .await
                 .unwrap();
-            let (mut rx, _ack, _cancel, access) = pair
+            let (mut rx, _ack, cancel, access) = pair
                 .target_host
                 .open_file_stream(file_entry.clone(), 0, file_bytes.len() as u64)
                 .await
@@ -4421,7 +4372,12 @@ mod tests {
             assert!(matches!(first, FileChunk::Data(_)));
 
             let revoked_at = Instant::now();
-            deny_service_for_target(&pair.source, &pair.target, revoked_service).await;
+            if let Some(service) = revoked_service {
+                deny_service_for_target(&pair.source, &pair.target, service).await;
+            } else {
+                // Dropping the host guard explicitly cancels this read, not the lease.
+                drop(cancel);
+            }
 
             let mut saw_eof = false;
             while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
@@ -4439,13 +4395,26 @@ mod tests {
                 revoked_service,
                 revoked_at.elapsed()
             );
-            let err = access.check().expect_err("revoked stream must carry error");
-            assert!(
-                matches!(err, ClipboardError::Denied | ClipboardError::FilesDenied),
-                "expected Denied/FilesDenied on {:?} revocation, got {:?}",
-                revoked_service,
-                err
-            );
+            if let Some(service) = revoked_service {
+                let err = access.check().expect_err("revoked stream must carry error");
+                assert!(
+                    matches!(err, ClipboardError::Denied | ClipboardError::FilesDenied),
+                    "expected Denied/FilesDenied on {service:?} revocation, got {err:?}"
+                );
+            } else {
+                wait_until(Duration::from_secs(2), || async {
+                    pair.source
+                        .runtime()
+                        .clipboard
+                        .file_channels
+                        .lock()
+                        .unwrap()
+                        .is_empty()
+                })
+                .await;
+                assert_eq!(read_status(&pair.source).await.served, 0);
+                assert_eq!(read_status(&pair.target).await.rendered, 0);
+            }
             assert!(pair.target.file_tasks().is_empty());
             assert!(pair.source.file_tasks().is_empty());
 

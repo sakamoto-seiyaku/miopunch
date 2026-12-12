@@ -1,7 +1,8 @@
 //! Real Browser Web consumption through the shared protocol and current gate.
 //! No host listener/provider, management bridge or second ACL is introduced.
-use super::member_services::ServiceConnection as Connection;
+use super::member_services::{ServiceConnection as Connection, ServiceDials};
 use super::*;
+use crate::data_stream::DataStream;
 use crate::web::{self, WebRequest, WebResponse, WebSocketMessage};
 use futures_util::{FutureExt, future::LocalBoxFuture};
 use std::{
@@ -26,7 +27,10 @@ pub(super) struct BrowserWeb {
     #[cfg(feature = "miocube-test-hooks")]
     receipt_probe: Cell<Option<tokio::io::DuplexStream>>,
     joined: Notify,
-    connecting: Mutex<()>,
+    // Node-lifetime storage; all dialers share it independently of Web owners.
+    pub(super) service_dials: Rc<ServiceDials>,
+    #[cfg(feature = "miocube-test-hooks")]
+    dial_probe: RefCell<Option<Vec<serde_json::Value>>>,
 }
 pub(super) struct WebOwner(pub Rc<BrowserWeb>);
 impl Drop for WebOwner {
@@ -105,6 +109,15 @@ impl BrowserWeb {
             .get_mut(&owner.id)
             .ok_or_else(rejected)?
             .1 = Some(connection.clone());
+        #[cfg(feature = "miocube-test-hooks")]
+        if let Some(probe) = self.dial_probe.borrow_mut().as_mut()
+            && probe.len() < MAX_OPERATIONS
+        {
+            let status = connection.status();
+            probe.push(serde_json::json!({
+                "peer": status["peer"], "connection": status["connection"], "stream": status["stream"]
+            }));
+        }
         owner.connection = Some(connection);
         Ok(())
     }
@@ -190,6 +203,28 @@ impl Drop for BrowserWeb {
 #[cfg(feature = "miocube-test-hooks")]
 #[wasm_bindgen]
 impl BrowserNetwork {
+    /// Pause a single admitted dial until its owner is cancelled or expires.
+    pub fn hold_next_web_dial(&self, peer: String) -> Result<(), JsValue> {
+        self.web
+            .service_dials
+            .hold_web
+            .set(Some(peer.parse().map_err(error)?));
+        self.web.dial_probe.replace(Some(Vec::new()));
+        Ok(())
+    }
+
+    pub fn web_dial_held(&self, id: String) -> Result<bool, JsValue> {
+        let id = id.parse::<u64>().map_err(error)?;
+        Ok(self.web.dial_probe.borrow().is_some()
+            && self.web.service_dials.hold_web.get().is_none()
+            && matches!(self.web.active.borrow().get(&id), Some((_, None))))
+    }
+
+    pub fn finish_web_dial_probe(&self) -> Result<String, JsValue> {
+        self.web.service_dials.hold_web.set(None);
+        serde_json::to_string(&self.web.dial_probe.take()).map_err(error)
+    }
+
     pub fn hold_next_web_socket_receipt(&self) {
         // Even the empty record requires four length bytes. Leave space for
         // exactly one so the harness can prove a write actually started.
@@ -324,15 +359,11 @@ impl BrowserNetwork {
         let cancel = CancellationToken::new();
         let (slot, events) = web::ResponseSlot::new(cancel.clone());
         let prepared = self
-            .prepare_web_operation(peer, request, move |connection, request| {
+            .prepare_web_operation(peer, request, move |stream, request, receipt| {
                 async move {
-                    let (response, mut body) = web::begin_response(
-                        connection.stream(true).await.map_err(error)?,
-                        request,
-                        connection.is_member(),
-                    )
-                    .await
-                    .map_err(error)?;
+                    let (response, mut body) = web::begin_response(stream, request, receipt)
+                        .await
+                        .map_err(error)?;
                     events
                         .send(web::ResponseEvent::Head { response })
                         .await
@@ -410,22 +441,19 @@ impl BrowserNetwork {
         }
         let peer = peer.parse().map_err(error)?;
         let headers = serde_json::from_str(&headers).map_err(error)?;
+        let address = self.service_target_address(peer)?;
+        let dialer = self.service_dialer();
         let mut owner = self.web.claim()?;
         let cancel = owner.cancel.clone();
+        let attempt = dialer.submit(&cancel);
         let (stream, ready) = {
             let opening = async {
-                let connection = {
-                    let _contact = self.web.connecting.lock().await;
-                    self.connect_service(peer, web::WEB_ALPN).await?
-                };
-                self.web.attach(&mut owner, connection.clone())?;
-                web::open_socket_on_stream(
-                    connection.stream(true).await.map_err(error)?,
-                    url,
-                    headers,
-                )
-                .await
-                .map_err(error)
+                let (connection, stream) =
+                    dialer.open_stream(address, web::WEB_ALPN, attempt).await?;
+                self.web.attach(&mut owner, connection)?;
+                web::open_socket_on_stream(stream, url, headers)
+                    .await
+                    .map_err(error)
             }
             .fuse();
             let stop = cancel.cancelled().fuse();
@@ -529,15 +557,11 @@ impl BrowserNetwork {
         peer: String,
         request: String,
     ) -> Result<PreparedRequest, JsValue> {
-        self.prepare_web_operation(peer, request, |connection, request| {
+        self.prepare_web_operation(peer, request, |stream, request, receipt| {
             async move {
-                web::request_on_stream(
-                    connection.stream(true).await.map_err(error)?,
-                    request,
-                    connection.is_member(),
-                )
-                .await
-                .map_err(error)
+                web::request_on_stream(stream, request, receipt)
+                    .await
+                    .map_err(error)
             }
             .boxed_local()
         })
@@ -548,7 +572,11 @@ impl BrowserNetwork {
         &self,
         peer: String,
         request: String,
-        receive: impl FnOnce(Connection, WebRequest) -> LocalBoxFuture<'static, Result<T, JsValue>>
+        receive: impl FnOnce(
+            DataStream,
+            WebRequest,
+            bool,
+        ) -> LocalBoxFuture<'static, Result<T, JsValue>>
         + 'static,
     ) -> Result<PreparedRequest<T>, JsValue> {
         self.require_device_ready()?;
@@ -563,31 +591,19 @@ impl BrowserNetwork {
         let peer = peer.parse().map_err(error)?;
         let address = self.service_target_address(peer)?;
         let dialer = self.service_dialer();
-        let budget = self.caller_budget;
-        let gate = self.gate.clone();
         let runtime = self.web.clone();
         let mut owner = runtime.claim()?;
         let id = owner.id;
         let cancel = owner.cancel.clone();
+        let attempt = dialer.submit(&cancel);
         let stopping = cancel.clone();
         let exchange = async move {
             let work = async {
-                let connection = {
-                    let _contact = runtime.connecting.lock().await;
-                    // Recheck the same current store after queued contact work,
-                    // without borrowing the JS node while this owner is running.
-                    gate.installed().await?;
-                    dialer
-                        .connect(
-                            address,
-                            web::WEB_ALPN,
-                            n0_future::time::Instant::now() + budget,
-                            stopping.clone(),
-                        )
-                        .await?
-                };
-                runtime.attach(&mut owner, connection.clone())?;
-                let response = receive(connection, request).await?;
+                let (connection, stream) =
+                    dialer.open_stream(address, web::WEB_ALPN, attempt).await?;
+                let receipt = connection.is_member();
+                runtime.attach(&mut owner, connection)?;
+                let response = receive(stream, request, receipt).await?;
                 owner.completed.set(true);
                 Ok(response)
             }
@@ -605,5 +621,27 @@ impl BrowserNetwork {
             cancel,
             exchange,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_pending_web_owner_only_cancels_its_own_dial() {
+        let runtime = Rc::new(BrowserWeb::default());
+        let first = runtime.claim().unwrap();
+        let second = runtime.claim().unwrap();
+        let cancelled = first.cancel.clone();
+        drop(first);
+        assert!(cancelled.is_cancelled());
+        assert!(!second.cancel.is_cancelled());
+        assert_eq!(runtime.active.borrow().len(), 1);
+        assert!(runtime.active.borrow().contains_key(&second.id));
+        runtime.cancel();
+        assert!(second.cancel.is_cancelled());
+        drop(second);
+        assert!(runtime.active.borrow().is_empty());
     }
 }

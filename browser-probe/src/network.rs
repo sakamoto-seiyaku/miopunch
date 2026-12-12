@@ -145,7 +145,10 @@ struct SavedNode {
     device_naming: DeviceNaming,
     // Both startup and offline replacement decode through this storage field.
     // The string returned by read_node remains the unmodified CAS token.
-    #[serde(default, deserialize_with = "crate::config_contract::decode_saved_configuration")]
+    #[serde(
+        default,
+        deserialize_with = "crate::config_contract::decode_saved_configuration"
+    )]
     resources: Option<Configuration>,
     #[serde(default)]
     pending: Records,
@@ -155,6 +158,7 @@ struct SavedNode {
     codes: Vec<admission::Code>,
     #[serde(default)]
     approvals: Vec<admission::Approval>,
+    completion_receipts: Vec<crate::node_control_backup::CompletionReceipt>,
     #[serde(default)]
     creator_seed: Option<[u8; 32]>,
     #[serde(default)]
@@ -245,6 +249,7 @@ impl SavedNode {
             precode: None,
             codes: Vec::new(),
             approvals: Vec::new(),
+            completion_receipts: Vec::new(),
             creator_seed: None,
             recovery_exported: false,
             recovery_saved: false,
@@ -735,7 +740,8 @@ impl Configuration {
     }
 
     fn allows_member_data_relay(&self) -> bool {
-        !self.member_data_relay_disabled && self.resource_permissions.enabled(ResourceUse::DataRelay)
+        !self.member_data_relay_disabled
+            && self.resource_permissions.enabled(ResourceUse::DataRelay)
     }
 }
 
@@ -997,9 +1003,9 @@ impl BrowserNetwork {
         let (saved, committed, lease) = prepared.commit(configuration).await?;
         let has_relays = !relays.is_empty();
         // Reopened applicants can read saved progress while paths reconnect.
-        let resume_offline = reopening_application.is_some_and(|attempt| {
-            has_relays || attempt.progress != ApplicationProgress::Created
-        }) || saved.rotation.is_some()
+        let resume_offline = reopening_application
+            .is_some_and(|attempt| has_relays || attempt.progress != ApplicationProgress::Created)
+            || saved.rotation.is_some()
             || saved.migration.is_some();
         if !has_relays && !resume_offline {
             return Err(error("temporarily unreachable: no allowed browser relay"));
@@ -1033,9 +1039,8 @@ impl BrowserNetwork {
                 .relay_mode(RelayMode::Custom(relay_map.clone()))
                 .relay_resource_policy(
                     RelayResourcePolicy::new(move |url, usage| match usage {
-                        RelayResourceUse::DataRelay => origin(url.as_str()).is_ok_and(|origin| {
-                            allowed_relays.read().unwrap().contains(&origin)
-                        }),
+                        RelayResourceUse::DataRelay => origin(url.as_str())
+                            .is_ok_and(|origin| allowed_relays.read().unwrap().contains(&origin)),
                         _ => false,
                     })
                     .with_custom_addresses(move |addr| {
@@ -1105,9 +1110,9 @@ impl BrowserNetwork {
             .bind_with_member_retention(
                 member_services::FUSED_MEMBER_ALPN,
                 gate.clone(),
-                iroh::endpoint::MemberRetention::Standby(
-                    crate::standby_schedule::retention_limit(standby_member_limit),
-                ),
+                iroh::endpoint::MemberRetention::Standby(crate::standby_schedule::retention_limit(
+                    standby_member_limit,
+                )),
             )
             .await
             .map_err(error)?;

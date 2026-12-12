@@ -21,7 +21,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{FreeLibrary, HMODULE},
+        Foundation::{FARPROC, FreeLibrary, HMODULE},
         System::LibraryLoader::{
             GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
             LoadLibraryExW,
@@ -99,8 +99,7 @@ pub struct PresentedFrame {
     pub hardware: HardwareFrameEvidence,
 }
 
-/// Sentinel error returned inside `io::Error` when DXGI reports
-/// `DXGI_ERROR_DEVICE_REMOVED` or `DXGI_ERROR_DEVICE_RESET`.
+/// Recoverable device loss reported by the native bridge.
 #[derive(Clone, Debug)]
 pub struct DeviceLostError(pub String);
 
@@ -119,9 +118,7 @@ pub fn is_device_lost(error: &io::Error) -> bool {
 }
 
 /// Expected ABI version exported by `miocube_ffmpeg_bridge.dll`.
-pub const BRIDGE_ABI_VERSION: u32 = 5;
-
-const MIO_ERR_DEVICE_LOST: i32 = -2;
+pub const BRIDGE_ABI_VERSION: u32 = 6;
 
 /// Encoded 20 ms stereo Opus audio packet produced by [`OpusEncoder`].
 #[derive(Clone, Debug)]
@@ -136,6 +133,21 @@ pub struct HwBackend {
 }
 
 impl HwBackend {
+    pub const ERR_DEVICE_LOST: i32 = -2;
+    pub const ERR_UNSUPPORTED: i32 = -3;
+    pub const ERR_INVALID_ARG: i32 = -4;
+
+    /// Convert a failed bridge call, whether opening a session or running it.
+    /// Only the status determines recovery. Unknown faults are not retryable.
+    pub fn error_from_status(status: i32, diagnostic: String) -> io::Error {
+        match status {
+            Self::ERR_DEVICE_LOST => io::Error::other(DeviceLostError(diagnostic)),
+            Self::ERR_UNSUPPORTED => io::Error::new(io::ErrorKind::Unsupported, diagnostic),
+            Self::ERR_INVALID_ARG => io::Error::new(io::ErrorKind::InvalidInput, diagnostic),
+            _ => io::Error::other(diagnostic),
+        }
+    }
+
     /// Load the bridge and its pinned shared FFmpeg DLLs from one explicit
     /// directory. DLL dependency search excludes the current directory and PATH.
     pub fn load(runtime_dir: &Path) -> io::Result<Self> {
@@ -187,7 +199,8 @@ impl HwBackend {
     ) -> io::Result<HwEncoder> {
         let mut raw = RawSessionInfo::default();
         let mut error = ErrorBuffer::default();
-        let pointer = unsafe {
+        let mut pointer = std::ptr::null_mut();
+        let status = unsafe {
             (self.library.api().encoder_open)(
                 capture.device().as_raw(),
                 codec_number(parameters.codec),
@@ -201,11 +214,12 @@ impl HwBackend {
                 parameters.gop,
                 parameters.min_qp,
                 &mut raw,
+                &mut pointer,
                 error.as_mut_ptr(),
                 error.len(),
             )
         };
-        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_open_error())?;
+        let pointer = opened_handle(status, pointer, error)?;
         let info = raw.into_public(parameters.codec);
         // Qualify the independently introspected physical GPU backend (AMD AMF,
         // NVIDIA NVENC, or Intel QSV). Cross-adapter sessions (e.g. virtual
@@ -240,15 +254,17 @@ impl HwBackend {
     pub fn open_decoder(&self, codec: Codec) -> io::Result<HwDecoder> {
         let mut raw = RawSessionInfo::default();
         let mut error = ErrorBuffer::default();
-        let pointer = unsafe {
+        let mut pointer = std::ptr::null_mut();
+        let status = unsafe {
             (self.library.api().decoder_open)(
                 codec_number(codec),
                 &mut raw,
+                &mut pointer,
                 error.as_mut_ptr(),
                 error.len(),
             )
         };
-        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_open_error())?;
+        let pointer = opened_handle(status, pointer, error)?;
         Ok(HwDecoder {
             library: self.library.clone(),
             pointer,
@@ -264,17 +280,19 @@ impl HwBackend {
     pub fn open_presenter(&self, hwnd: isize, width: u32, height: u32) -> io::Result<HwPresenter> {
         let mut raw = RawPresenterInfo::default();
         let mut error = ErrorBuffer::default();
-        let pointer = unsafe {
+        let mut pointer = std::ptr::null_mut();
+        let status = unsafe {
             (self.library.api().presenter_open)(
                 hwnd as *mut c_void,
                 width,
                 height,
                 &mut raw,
+                &mut pointer,
                 error.as_mut_ptr(),
                 error.len(),
             )
         };
-        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_open_error())?;
+        let pointer = opened_handle(status, pointer, error)?;
         Ok(HwPresenter {
             library: self.library.clone(),
             pointer,
@@ -303,7 +321,7 @@ impl HwBackend {
                 error.len(),
             )
         };
-        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_open_error())?;
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
         Ok(OpusEncoder {
             library: self.library.clone(),
             pointer,
@@ -327,7 +345,7 @@ impl HwBackend {
                 error.len(),
             )
         };
-        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_open_error())?;
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
         Ok(OpusDecoder {
             library: self.library.clone(),
             pointer,
@@ -348,7 +366,7 @@ impl HwBackend {
                 error.len(),
             )
         };
-        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_open_error())?;
+        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_error())?;
         Ok(AudioResampler {
             library: self.library.clone(),
             pointer,
@@ -389,7 +407,7 @@ impl HwEncoder {
         } {
             1 => Ok(true),
             0 => Ok(false),
-            _ => Err(error.into_error()),
+            status => Err(status_to_error(status, error)),
         }
     }
 
@@ -634,16 +652,18 @@ impl HwPresenter {
     pub fn open_decoder(&self, codec: Codec) -> io::Result<HwZeroCopyDecoder> {
         let mut raw = RawSessionInfo::default();
         let mut error = ErrorBuffer::default();
-        let pointer = unsafe {
+        let mut pointer = std::ptr::null_mut();
+        let status = unsafe {
             (self.library.api().decoder_open_with_presenter)(
                 self.pointer.as_ptr(),
                 codec_number(codec),
                 &mut raw,
+                &mut pointer,
                 error.as_mut_ptr(),
                 error.len(),
             )
         };
-        let pointer = NonNull::new(pointer).ok_or_else(|| error.into_open_error())?;
+        let pointer = opened_handle(status, pointer, error)?;
         Ok(HwZeroCopyDecoder {
             library: self.library.clone(),
             pointer,
@@ -677,12 +697,9 @@ impl HwPresenter {
     /// crops hardware encoder alignment padding (e.g. AV1 1920x1082 -> 1920x1080)
     /// to match pointer letterboxing pixel-for-pixel.
     pub fn set_expected_size(&mut self, width: u32, height: u32) -> io::Result<()> {
-        let Some(setter) = self.library.api().presenter_set_expected_size else {
-            return Ok(());
-        };
         let mut error = ErrorBuffer::default();
         let status = unsafe {
-            setter(
+            (self.library.api().presenter_set_expected_size)(
                 self.pointer.as_ptr(),
                 width,
                 height,
@@ -1027,7 +1044,8 @@ impl OpusEncoder {
             } {
                 0 => {
                     let data = if packet.size > 0 && !packet.data.is_null() {
-                        let copy = unsafe { slice::from_raw_parts(packet.data, packet.size) }.to_vec();
+                        let copy =
+                            unsafe { slice::from_raw_parts(packet.data, packet.size) }.to_vec();
                         unsafe { (self.library.api().buffer_free)(packet.data.cast()) };
                         copy
                     } else {
@@ -1278,11 +1296,18 @@ impl Drop for AudioResampler {
 }
 
 fn status_to_error(status: i32, error: ErrorBuffer) -> io::Error {
-    if status == MIO_ERR_DEVICE_LOST {
-        io::Error::other(DeviceLostError(text(&error.0)))
-    } else {
-        error.into_error()
+    HwBackend::error_from_status(status, text(&error.0))
+}
+
+fn opened_handle(
+    status: i32,
+    pointer: *mut c_void,
+    error: ErrorBuffer,
+) -> io::Result<NonNull<c_void>> {
+    if status != 0 {
+        return Err(status_to_error(status, error));
     }
+    NonNull::new(pointer).ok_or_else(|| io::Error::other("media bridge returned a null handle"))
 }
 
 struct Library {
@@ -1325,15 +1350,16 @@ type OpenEncoder = unsafe extern "C" fn(
     i32,
     u32,
     *mut RawSessionInfo,
+    *mut *mut c_void,
     *mut c_char,
     usize,
-) -> *mut c_void;
+) -> i32;
 type SetEncoderBitrate = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_char, usize) -> i32;
 type SendEncoder =
     unsafe extern "C" fn(*mut c_void, *mut c_void, i64, i32, *mut c_char, usize) -> i32;
 type ReceiveEncoder = unsafe extern "C" fn(*mut c_void, *mut RawPacket, *mut c_char, usize) -> i32;
 type OpenDecoder =
-    unsafe extern "C" fn(i32, *mut RawSessionInfo, *mut c_char, usize) -> *mut c_void;
+    unsafe extern "C" fn(i32, *mut RawSessionInfo, *mut *mut c_void, *mut c_char, usize) -> i32;
 type SendDecoder =
     unsafe extern "C" fn(*mut c_void, *const u8, usize, u64, i64, *mut c_char, usize) -> i32;
 type ReceiveDecoder = unsafe extern "C" fn(
@@ -1348,15 +1374,22 @@ type OpenPresenter = unsafe extern "C" fn(
     u32,
     u32,
     *mut RawPresenterInfo,
+    *mut *mut c_void,
     *mut c_char,
     usize,
-) -> *mut c_void;
+) -> i32;
 type ResizePresenter = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_char, usize) -> i32;
 type PresentFlagOp = unsafe extern "C" fn(*mut c_void, i32, *mut c_char, usize) -> i32;
 type RecoverPresenter =
     unsafe extern "C" fn(*mut c_void, u32, u32, *mut RawPresenterInfo, *mut c_char, usize) -> i32;
-type OpenDecoderWithPresenter =
-    unsafe extern "C" fn(*mut c_void, i32, *mut RawSessionInfo, *mut c_char, usize) -> *mut c_void;
+type OpenDecoderWithPresenter = unsafe extern "C" fn(
+    *mut c_void,
+    i32,
+    *mut RawSessionInfo,
+    *mut *mut c_void,
+    *mut c_char,
+    usize,
+) -> i32;
 type ReceivePresentDecoder = unsafe extern "C" fn(
     *mut c_void,
     *mut c_void,
@@ -1415,7 +1448,7 @@ struct Api {
     decoder_close: CloseSession,
     presenter_open: OpenPresenter,
     presenter_resize: ResizePresenter,
-    presenter_set_expected_size: Option<ResizePresenter>,
+    presenter_set_expected_size: ResizePresenter,
     presenter_present_last: PresentFlagOp,
     presenter_clear: PresentFlagOp,
     presenter_recover: RecoverPresenter,
@@ -1442,76 +1475,73 @@ struct Api {
 impl Api {
     unsafe fn load(module: HMODULE) -> io::Result<Self> {
         unsafe {
-            // Verify ABI version BEFORE resolving v5 audio symbols so older DLLs
-            // report an explicit ABI mismatch instead of a missing symbol error.
-            let abi: unsafe extern "C" fn() -> u32 = symbol(module, c"mio_ffmpeg_bridge_abi")?;
+            // Check the ABI before resolving or calling any version-specific entry point.
+            let lookup = |name: &CStr| GetProcAddress(module, PCSTR(name.as_ptr().cast()));
+            let abi: unsafe extern "C" fn() -> u32 = symbol(lookup, c"mio_ffmpeg_bridge_abi")?;
             let actual_abi = abi();
             if actual_abi != BRIDGE_ABI_VERSION {
                 return Err(io::Error::other(format!(
                     "media bridge ABI does not match this adapter (expected {BRIDGE_ABI_VERSION}, got {actual_abi})"
                 )));
             }
+            Self::resolve(lookup)
+        }
+    }
+
+    unsafe fn resolve(lookup: impl Fn(&CStr) -> FARPROC + Copy) -> io::Result<Self> {
+        unsafe {
             Ok(Self {
-                validate: symbol(module, c"mio_ffmpeg_validate")?,
-                configuration: symbol(module, c"mio_ffmpeg_configuration")?,
-                license: symbol(module, c"mio_ffmpeg_license")?,
-                buffer_free: symbol(module, c"mio_buffer_free")?,
-                encoder_open: symbol(module, c"mio_encoder_open")?,
-                encoder_set_bitrate: symbol(module, c"mio_encoder_set_bitrate")?,
-                encoder_send: symbol(module, c"mio_encoder_send")?,
-                encoder_receive: symbol(module, c"mio_encoder_receive")?,
-                encoder_close: symbol(module, c"mio_encoder_close")?,
-                decoder_open: symbol(module, c"mio_decoder_open")?,
-                decoder_send: symbol(module, c"mio_decoder_send")?,
-                decoder_receive: symbol(module, c"mio_decoder_receive")?,
-                decoder_close: symbol(module, c"mio_decoder_close")?,
-                presenter_open: symbol(module, c"mio_presenter_open")?,
-                presenter_resize: symbol(module, c"mio_presenter_resize")?,
-                presenter_set_expected_size: optional_symbol(
-                    module,
-                    c"mio_presenter_set_expected_size",
-                ),
-                presenter_present_last: symbol(module, c"mio_presenter_present_last")?,
-                presenter_clear: symbol(module, c"mio_presenter_clear")?,
-                presenter_recover: symbol(module, c"mio_presenter_recover")?,
-                presenter_close: symbol(module, c"mio_presenter_close")?,
-                decoder_open_with_presenter: symbol(module, c"mio_decoder_open_with_presenter")?,
-                decoder_receive_present: symbol(module, c"mio_decoder_receive_present")?,
-                decoder_receive_only: symbol(module, c"mio_decoder_receive_only")?,
-                opus_encoder_open: symbol(module, c"mio_opus_encoder_open")?,
-                opus_encoder_send: symbol(module, c"mio_opus_encoder_send")?,
-                opus_encoder_receive: symbol(module, c"mio_opus_encoder_receive")?,
-                opus_encoder_close: symbol(module, c"mio_opus_encoder_close")?,
-                opus_decoder_open: symbol(module, c"mio_opus_decoder_open")?,
-                opus_decoder_send: symbol(module, c"mio_opus_decoder_send")?,
-                opus_decoder_receive: symbol(module, c"mio_opus_decoder_receive")?,
-                opus_decoder_reset: symbol(module, c"mio_opus_decoder_reset")?,
-                opus_decoder_close: symbol(module, c"mio_opus_decoder_close")?,
-                audio_resampler_open: symbol(module, c"mio_audio_resampler_open")?,
+                validate: symbol(lookup, c"mio_ffmpeg_validate")?,
+                configuration: symbol(lookup, c"mio_ffmpeg_configuration")?,
+                license: symbol(lookup, c"mio_ffmpeg_license")?,
+                buffer_free: symbol(lookup, c"mio_buffer_free")?,
+                encoder_open: symbol(lookup, c"mio_encoder_open")?,
+                encoder_set_bitrate: symbol(lookup, c"mio_encoder_set_bitrate")?,
+                encoder_send: symbol(lookup, c"mio_encoder_send")?,
+                encoder_receive: symbol(lookup, c"mio_encoder_receive")?,
+                encoder_close: symbol(lookup, c"mio_encoder_close")?,
+                decoder_open: symbol(lookup, c"mio_decoder_open")?,
+                decoder_send: symbol(lookup, c"mio_decoder_send")?,
+                decoder_receive: symbol(lookup, c"mio_decoder_receive")?,
+                decoder_close: symbol(lookup, c"mio_decoder_close")?,
+                presenter_open: symbol(lookup, c"mio_presenter_open")?,
+                presenter_resize: symbol(lookup, c"mio_presenter_resize")?,
+                presenter_set_expected_size: symbol(lookup, c"mio_presenter_set_expected_size")?,
+                presenter_present_last: symbol(lookup, c"mio_presenter_present_last")?,
+                presenter_clear: symbol(lookup, c"mio_presenter_clear")?,
+                presenter_recover: symbol(lookup, c"mio_presenter_recover")?,
+                presenter_close: symbol(lookup, c"mio_presenter_close")?,
+                decoder_open_with_presenter: symbol(lookup, c"mio_decoder_open_with_presenter")?,
+                decoder_receive_present: symbol(lookup, c"mio_decoder_receive_present")?,
+                decoder_receive_only: symbol(lookup, c"mio_decoder_receive_only")?,
+                opus_encoder_open: symbol(lookup, c"mio_opus_encoder_open")?,
+                opus_encoder_send: symbol(lookup, c"mio_opus_encoder_send")?,
+                opus_encoder_receive: symbol(lookup, c"mio_opus_encoder_receive")?,
+                opus_encoder_close: symbol(lookup, c"mio_opus_encoder_close")?,
+                opus_decoder_open: symbol(lookup, c"mio_opus_decoder_open")?,
+                opus_decoder_send: symbol(lookup, c"mio_opus_decoder_send")?,
+                opus_decoder_receive: symbol(lookup, c"mio_opus_decoder_receive")?,
+                opus_decoder_reset: symbol(lookup, c"mio_opus_decoder_reset")?,
+                opus_decoder_close: symbol(lookup, c"mio_opus_decoder_close")?,
+                audio_resampler_open: symbol(lookup, c"mio_audio_resampler_open")?,
                 audio_resampler_set_compensation: symbol(
-                    module,
+                    lookup,
                     c"mio_audio_resampler_set_compensation",
                 )?,
-                audio_resampler_process: symbol(module, c"mio_audio_resampler_process")?,
-                audio_resampler_delay: symbol(module, c"mio_audio_resampler_delay")?,
-                audio_resampler_close: symbol(module, c"mio_audio_resampler_close")?,
+                audio_resampler_process: symbol(lookup, c"mio_audio_resampler_process")?,
+                audio_resampler_delay: symbol(lookup, c"mio_audio_resampler_delay")?,
+                audio_resampler_close: symbol(lookup, c"mio_audio_resampler_close")?,
             })
         }
     }
 }
 
-unsafe fn symbol<T: Copy>(module: HMODULE, name: &CStr) -> io::Result<T> {
-    let address =
-        unsafe { GetProcAddress(module, PCSTR(name.as_ptr().cast())) }.ok_or_else(|| {
-            io::Error::other(format!("media bridge lacks {}", name.to_string_lossy()))
-        })?;
+unsafe fn symbol<T: Copy>(lookup: impl Fn(&CStr) -> FARPROC, name: &CStr) -> io::Result<T> {
+    let address = lookup(name).ok_or_else(|| {
+        io::Error::other(format!("media bridge lacks {}", name.to_string_lossy()))
+    })?;
     // Every instantiation is one of the C function-pointer types declared above.
     Ok(unsafe { std::mem::transmute_copy(&address) })
-}
-
-unsafe fn optional_symbol<T: Copy>(module: HMODULE, name: &CStr) -> Option<T> {
-    let address = unsafe { GetProcAddress(module, PCSTR(name.as_ptr().cast())) }?;
-    Some(unsafe { std::mem::transmute_copy(&address) })
 }
 
 fn codec_number(codec: Codec) -> i32 {
@@ -1549,27 +1579,6 @@ impl ErrorBuffer {
     fn into_error(self) -> io::Error {
         io::Error::other(text(&self.0))
     }
-    fn into_open_error(self) -> io::Error {
-        let message = text(&self.0);
-        if looks_like_device_lost_message(&message) {
-            io::Error::other(DeviceLostError(message))
-        } else {
-            io::Error::other(message)
-        }
-    }
-}
-
-fn looks_like_device_lost_message(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    const RECOVERABLE_HRESULTS: &[&str] = &[
-        "0x887a0005", // DXGI_ERROR_DEVICE_REMOVED
-        "0x887a0006", // DXGI_ERROR_DEVICE_HUNG
-        "0x887a0007", // DXGI_ERROR_DEVICE_RESET
-        "0x887a0020", // DXGI_ERROR_DRIVER_INTERNAL_ERROR
-        "0x887a0026", // DXGI_ERROR_ACCESS_LOST
-        "0x887a0028", // DXGI_ERROR_SESSION_DISCONNECTED
-    ];
-    RECOVERABLE_HRESULTS.iter().any(|hr| lower.contains(hr))
 }
 
 #[repr(C)]
@@ -1714,3 +1723,36 @@ zeroed_default!(
     RawAudioPacket,
     RawAudioPcm
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_missing_crop_before_using_any_session_function() {
+        unsafe extern "system" fn unused() -> isize {
+            unreachable!()
+        }
+        // SAFETY: resolve only fills the table; no function pointer is invoked.
+        let result = unsafe {
+            Api::resolve(|name| (name != c"mio_presenter_set_expected_size").then_some(unused))
+        };
+        let error = result.err().expect("crop is required");
+        assert_eq!(
+            error.to_string(),
+            "media bridge lacks mio_presenter_set_expected_size"
+        );
+    }
+
+    #[test]
+    fn failed_open_and_runtime_use_the_same_status_even_without_diagnostics() {
+        for code in [HwBackend::ERR_DEVICE_LOST, HwBackend::ERR_UNSUPPORTED] {
+            let open =
+                opened_handle(code, std::ptr::null_mut(), ErrorBuffer::default()).unwrap_err();
+            let runtime = status_to_error(code, ErrorBuffer::default());
+            assert_eq!(open.kind(), runtime.kind());
+            assert_eq!(is_device_lost(&open), is_device_lost(&runtime));
+            assert_eq!(is_device_lost(&open), code == HwBackend::ERR_DEVICE_LOST);
+        }
+    }
+}

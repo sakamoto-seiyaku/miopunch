@@ -19,7 +19,10 @@ import time
 import tomllib
 import xml.etree.ElementTree as ET
 
-from pin_artifact import artifact_bytes, create_active_directory, create_artifact_directory, directory_is_active
+from pin_artifact import (
+    artifact_bytes, create_active_directory, create_artifact_directory, directory_is_active,
+    pin_artifact, prune_runs,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = ROOT / ".artifacts"
@@ -528,7 +531,6 @@ def prune_stale_outputs(target, root=ROOT, keep_versions=DEFAULT_KEEP_VERSIONS, 
                         shutil.rmtree(d, ignore_errors=True)
         artifact_gc = None
         if artifacts is not None:
-            from pin_artifact import prune_runs
             removed_receipts = prune_receipts(artifacts, keep=keep_versions)
             artifact_gc = prune_runs(store=artifacts, keep_runs=keep_versions)
             artifact_gc["removedReceipts"] = removed_receipts
@@ -615,6 +617,35 @@ def cargo_artifacts(log):
                 yield entry
 
 
+@contextmanager
+def temporary_pins(output):
+    """Keep runtime links in the active receipt only while their consumers run."""
+    try:
+        with tempfile.TemporaryDirectory(dir=output, prefix="pins-") as directory:
+            yield Path(directory)
+    finally:
+        # Collect unlinked objects without rotating unrelated deployment runs.
+        prune_runs(store=ARTIFACTS, keep_runs=-1)
+
+
+def pin_executables(artifacts, destinations):
+    """Select only requested (target kind, name) pairs from this Cargo invocation."""
+    sources = {}
+    for entry in artifacts:
+        if not entry.get("executable"):
+            continue
+        target = entry["target"]
+        for kind in target["kind"]:
+            key = (kind, target["name"])
+            if key in destinations:
+                sources[key] = Path(entry["executable"])
+    for key, destination in destinations.items():
+        source = sources.get(key)
+        if not source or not source.is_file() or not os.access(source, os.X_OK):
+            raise CacheError(f"Cargo did not emit an executable for {key[0]} {key[1]}")
+        pin_artifact(source, destination, store=ARTIFACTS)
+
+
 def run_cargo(
     arguments,
     target,
@@ -626,6 +657,7 @@ def run_cargo(
     measure_after=True,
     timeout=None,
     build_jobs=None,
+    executable_pins=None,
 ):
     command = cargo_command(arguments, target)
     environment = build_environment(target, jobs=build_jobs)
@@ -671,6 +703,8 @@ def run_cargo(
                               rebuiltTargets=[{"package": entry["package_id"], "target": entry["target"]["name"]}
                                               for entry in artifacts if entry["fresh"] is False],
                               diskAfter=after_state)
+                if code == 0 and executable_pins:
+                    pin_executables(artifacts, executable_pins)
         except (OSError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as error:
             report["failure"] = str(error)
             report["exit"] = report["exit"] or 1
@@ -773,7 +807,8 @@ def fast_test_commands(args, nextest):
     threads = args.jobs
     if threads is None:
         cpus = os.cpu_count() or 1
-        threads = min(cpus, max(4, cpus - 2))
+        # Builds have finished and many tests spend most of their time waiting on timers.
+        threads = min(max(cpus + 4, 8), 20)
     commands = {}
     for name, scope in scopes.items():
         selection = select_packages(["--locked", "--offline", *scope])

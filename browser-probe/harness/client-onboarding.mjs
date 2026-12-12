@@ -111,6 +111,63 @@ async function dispatch(command) {
   if (!actor) throw new Error('unknown actor');
   // Allow this origin on the local provider, then pass its peer ID to each case.
   if (op === 'web_socket_close_target') return address;
+  // args: a second admitted member to stall, then the local Web provider.
+  if (op === 'web_peer_isolation') {
+    return actor.page.evaluate(async ([slow, healthy, url]) => {
+      const node = window.node;
+      if (!node.hold_next_web_dial) throw new Error('requires miocube-test-hooks WASM');
+      if (!slow || !healthy || slow === healthy) throw new Error('requires two distinct members');
+      const status = () => JSON.parse(node.web_status());
+      const before = status();
+      const request = JSON.stringify({ url });
+      const http = async () => {
+        const response = JSON.parse(await node.request_web(healthy, request));
+        if (response.status !== 200 || !atob(response.body).includes('MioCube technical onboarding host'))
+          throw new Error('healthy peer did not serve the HTTP target');
+      };
+      const socket = async () => {
+        const target = url.replace('http:', 'ws:') + 'socket-close';
+        const { id } = JSON.parse(await node.open_web_socket(healthy, target, '[]'));
+        let closed;
+        try {
+          const frame = JSON.parse(await node.read_web_socket(id, 5000));
+          if (!frame.closed || frame.message?.type !== 'close' || frame.message.code !== 1000)
+            throw new Error('healthy peer did not serve the WebSocket target');
+        } finally {
+          closed = JSON.parse(await node.close_web_socket(id));
+        }
+        if (!closed.closed || closed.failed) throw new Error('WebSocket close failed');
+      };
+      let held, flows;
+      node.hold_next_web_dial(slow);
+      try {
+        held = JSON.parse(await node.begin_web_request(slow, request)).id;
+        const until = performance.now() + 5000;
+        while (!node.web_dial_held(held)) {
+          if (performance.now() >= until) throw new Error('slow peer never entered dial setup');
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        const results = await Promise.allSettled([http(), http(), socket()]);
+        for (const result of results) if (result.status === 'rejected') throw result.reason;
+        // A timeout also releases a global lock. That must not pass this case.
+        if (!node.web_dial_held(held)) throw new Error('slow dial already ended');
+      } finally {
+        flows = JSON.parse(node.finish_web_dial_probe());
+        if (held) {
+          const result = JSON.parse(await node.cancel_web_request(held));
+          if (!result.cancelled || !result.joined) throw new Error('slow dial did not join');
+        }
+      }
+      if (flows.length !== 3 || flows.some(f => f.peer !== healthy || f.stream == null || f.connection == null) ||
+          new Set(flows.map(f => f.stream)).size !== 3 || new Set(flows.map(f => f.connection)).size !== 1)
+        throw new Error('expected three independent streams on one healthy member session');
+      const after = status();
+      for (const key of ['active_operations', 'request_handles', 'socket_handles']) {
+        if (after[key] !== before[key]) throw new Error('retained Web owner: ' + key);
+      }
+      return { http: 2, socket: true, streams: flows.length, connection: flows[0].connection };
+    }, [args[0], args[1], address]);
+  }
   if (op === 'web_socket_remote_close' || op === 'web_socket_blocked_ack') {
     return actor.page.evaluate(async ([peer, url, blocked]) => {
       const node = window.node;

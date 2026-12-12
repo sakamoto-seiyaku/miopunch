@@ -29,7 +29,7 @@ scripts and test gates do not apply by default.
 
 ## 编译与缓存规范
 
-所有编译与产物统一收口在仓库 `target/`（上限 150 GiB，仅经明确批准后可用 `MIOCUBE_MAX_CACHE_GIB` 调整）与 `.artifacts/`（上限 6 GiB，含 `tools/` 常驻工具与 `receipts/`、`runs/` 自动轮转）；默认已启用增量编译、Linux `mold` 链接与宿主机 Windows `mingw-w64 + lld` 交叉链接（无需 Docker），且可执行产物、运行目录与默认回执均自动最多保留最新 **3 份**。
+所有编译与产物统一收口在仓库 `target/`（上限 200 GiB，仅经明确批准后可用 `MIOCUBE_MAX_CACHE_GIB` 调整）与 `.artifacts/`（上限 6 GiB，含 `tools/` 常驻工具与 `receipts/`、`runs/` 自动轮转）；默认已启用增量编译、Linux `mold` 链接与宿主机 Windows `mingw-w64 + lld` 交叉链接（无需 Docker），且可执行产物、运行目录与默认回执均自动最多保留最新 **3 份**。
 
 - **严禁裸调 `cargo` / `rtk test`**，严禁在 `/tmp` 手搓构建或真机部署脚本、堆放日常编译回执目录（省略 `--output` 时回执自动轮转写入 `.artifacts/receipts/`）。
 - **改码内循环（秒级窄检查）**：每轮修改只跑目标包检查，严禁每改一处跑全量 `--workspace --tests`：

@@ -1566,8 +1566,16 @@ struct PendingWrite {
     release: Notify,
 }
 
+struct PausedProbe {
+    stale_prefix: TunRoute,
+    reached: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+    returned: tokio::sync::oneshot::Sender<()>,
+}
+
 #[derive(Default)]
 struct TestInventory {
+    pause: std::sync::Mutex<Option<PausedProbe>>,
     prefixes: std::sync::Mutex<Vec<TunRoute>>,
     overlay: Option<(String, IpAddr, u8)>,
     transient_failure: AtomicBool,
@@ -1629,6 +1637,22 @@ impl TunDriver for WriteGatedTun {
         inventory
             .physical_prefixes
             .extend(self.inventory.prefixes.lock().unwrap().iter().cloned());
+        // Block only this completed read, never the simulated NIC or later reads.
+        let pause = self.inventory.pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            inventory.physical_prefixes.push(pause.stale_prefix);
+            inventory.overlay_prefixes.push((
+                "stale-overlay".into(),
+                Ipv4Addr::new(100, 64, 0, 0).into(),
+                10,
+            ));
+            let _ = pause.reached.send(());
+            pause
+                .release
+                .recv_timeout(READY * 2)
+                .map_err(io::Error::other)?;
+            let _ = pause.returned.send(());
+        }
         Ok(inventory)
     }
 
@@ -1639,6 +1663,117 @@ impl TunDriver for WriteGatedTun {
     fn close(&self) -> BoxFuture<'_, io::Result<()>> {
         self.tun.close()
     }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn paused_inventory_does_not_block_status_packets_revocation_or_a_new_generation() {
+    with_nodes(Admission::Member, async |a, b| {
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+        let (tun, host) = InMemoryTun::new(TunConfig::default());
+        let lan = lan_subnet(Ipv4Addr::new(198, 18, 0, 20));
+        host.set_physical_subnets(vec![lan.clone()]).unwrap();
+        let inventory = Arc::new(TestInventory::default());
+        b.install_test_virtual_network_tun(
+            Arc::new(WriteGatedTun {
+                tun,
+                pending: Default::default(),
+                inventory: inventory.clone(),
+            }),
+            true,
+        )
+        .await;
+        let mesh = Mesh::start_with_tuns(a, b, install_tun(a, false).await, host).await;
+        let (client, provider) = mesh.ready(DEFAULT_POOL).await;
+        mesh.approve_lan().await;
+        mesh.accept_lan(SubnetAcceptMode::BareIpv4).await;
+        mesh.l1_allow().await;
+        mesh.l3_allow().await;
+        let (mut flow, mut socket) = TunTcp::connect(&mesh.a_tun, client.v4, &listener).await;
+        flow.echo(&mut socket, b"before inventory").await;
+
+        let (reached, entered) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (returned, finished) = tokio::sync::oneshot::channel();
+        *inventory.pause.lock().unwrap() = Some(PausedProbe {
+            stale_prefix: host_route(provider.v4),
+            reached,
+            release: wait,
+            returned,
+        });
+        mesh.b_tun.set_physical_subnets(vec![lan]).unwrap();
+        within(READY, "paused roaming inventory", entered)
+            .await
+            .unwrap();
+
+        let status = within(TEARDOWN, "cached status", b.virtual_network_status()).await;
+        assert!(status.running && !status.local_conflict_unresolved);
+        assert_eq!(status.overlay_probe_state, OverlayProbeState::Checked);
+        let request = udp4(client.v4, provider.v4, L1_PORTS, b"live request");
+        let reply = udp4(provider.v4, client.v4, L1_RETURN, b"live return");
+        deliver(&mesh.a_tun, &mesh.b_tun, &request).await;
+        deliver(&mesh.b_tun, &mesh.a_tun, &reply).await;
+        flow.echo(&mut socket, b"during inventory").await;
+
+        within(TEARDOWN, "revoke live LAN socket", async {
+            b.set_subnet_acl(mesh.b_id, vec![]).await.unwrap();
+            expect_lan_closed(&mut socket).await;
+            assert_eq!(b.virtual_network_status().await.active_snat_flows, 0);
+        })
+        .await;
+        deliver(&mesh.a_tun, &mesh.b_tun, &request).await;
+        within(TEARDOWN, "revoke live L1 flow", async {
+            b.set_virtual_ip_acl(mesh.b_id, vec![]).await.unwrap();
+            assert_eq!(b.virtual_network_status().await.active_conntrack_flows, 0);
+        })
+        .await;
+        mesh.a_tun.inject_outbound(request).unwrap();
+        no_packet(&mesh.b_tun, "revoked request during inventory").await;
+
+        // Advance configuration without replacing the driver. This time only
+        // IPv6 conflicts. The old read must neither remove IPv4 nor restore IPv6.
+        *inventory.prefixes.lock().unwrap() =
+            vec![TunRoute::V6(Ipv6Cidr::new(provider.v6, 128).unwrap())];
+        b.set_virtual_network_service_mode(true);
+        within(READY, "new generation applied before release", async {
+            while mesh.b_tun.configured_addresses().ipv6.is_some()
+                || !b.virtual_network_status().await.running
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        release.send(()).unwrap();
+        within(TEARDOWN, "old probe returned", finished)
+            .await
+            .unwrap();
+        let until = Instant::now() + QUIET;
+        loop {
+            let status = b.virtual_network_status().await;
+            assert!(status.running);
+            assert_eq!(status.overlay_probe_state, OverlayProbeState::Checked);
+            assert!(
+                !status
+                    .pool_overlay_warnings
+                    .iter()
+                    .any(|w| w.contains("stale-overlay"))
+            );
+            assert_eq!(status.local_ipv4, Some(provider.v4.to_string()));
+            assert_eq!(status.local_ipv6, None);
+            assert_eq!(
+                mesh.b_tun.configured_addresses(),
+                TunAddressConfig {
+                    ipv4: Some(provider.v4),
+                    ipv6: None,
+                }
+            );
+            if Instant::now() >= until {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
 }
 
 #[cfg(not(target_os = "android"))]
@@ -2881,17 +3016,25 @@ async fn check_physical_prefixes(a: &NativeClient, b: &NativeClient) {
 
     // A degraded inventory and a stopped TUN both consult the independent host probe.
     // The injected overlay distinguishes a new, successful probe from stale cache.
-    let check_probe = |status: VirtualNetworkStatusDto| {
-        match miocube_native::virtual_network::tun::probe_host_network_inventory() {
-            Ok(_) => {
-                assert_eq!(status.overlay_probe_state, OverlayProbeState::Checked);
-                assert!(
-                    status
-                        .pool_overlay_warnings
-                        .iter()
-                        .all(|w| !w.contains(OVERLAY))
-                );
+    let check_probe = async || {
+        let independent = tokio::task::spawn_blocking(
+            miocube_native::virtual_network::tun::probe_host_network_inventory,
+        )
+        .await
+        .unwrap();
+        let status = within(READY, "independent diagnostic snapshot", async {
+            loop {
+                let status = a.virtual_network_status().await;
+                let pending = matches!(&status.overlay_probe_state,
+                    OverlayProbeState::Unavailable { reason } if reason == "host network inventory pending");
+                if !pending && status.pool_overlay_warnings.iter().all(|w| !w.contains(OVERLAY)) {
+                    break status;
+                }
+                sleep(Duration::from_millis(10)).await;
             }
+        }).await;
+        match independent {
+            Ok(_) => assert_eq!(status.overlay_probe_state, OverlayProbeState::Checked),
             Err(_) => assert!(matches!(status.overlay_probe_state,
                 OverlayProbeState::Unavailable { reason } if !reason.is_empty())),
         }
@@ -2904,10 +3047,10 @@ async fn check_physical_prefixes(a: &NativeClient, b: &NativeClient) {
         inventory.failed_read.notified(),
     )
     .await;
-    check_probe(a.virtual_network_status().await);
+    check_probe().await;
     let off = a.set_virtual_network_enabled(false).await.unwrap();
     assert!(!off.running);
-    check_probe(off);
+    check_probe().await;
 }
 
 #[tokio::test]

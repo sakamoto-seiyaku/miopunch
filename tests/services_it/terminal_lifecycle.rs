@@ -317,6 +317,66 @@ async fn owned_terminal_future_cancel_close_drop_and_reopen_are_bounded() {
     finish(product, cleanup);
 }
 
+#[cfg(feature = "nat-lab-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_cuts_keep_the_shell_and_revocation_reaps_the_control_client() {
+    let mut pair = Pair::start("recovery").await.unwrap();
+    let product = async {
+        let workspace = pair.create().await?;
+        let id = pair.attach(&workspace).await?;
+        let provider = pair.provider();
+        let consumer = pair.consumer();
+        let peer = consumer.status().await.node.node_id;
+        send(consumer, &id, "original=$$; printf 'BOUND\\n'\n").await?;
+        read_until(consumer, &id, b"BOUND").await?;
+        let original = provider.terminal_status()["operations"][0].clone();
+        assert!(original["channel"].is_string());
+        let interrupt = async || {
+            let previous =
+                provider.terminal_status()["operations"][0]["transport"]["control_stream"].clone();
+            assert!(consumer.test_interrupt_terminal_control(&id));
+            wait_until(Duration::from_secs(5), || {
+                let status = provider.terminal_status();
+                let current = &status["operations"][0];
+                let stream = &current["transport"]["control_stream"];
+                status["active_operations"] == 1
+                    && current["id"] == original["id"]
+                    && current["channel"] == original["channel"]
+                    && stream.is_string()
+                    && *stream != previous
+            })
+            .await
+        };
+        for step in ["first", "second"] {
+            interrupt().await?;
+            let command = format!(
+                "test \"$original\" = \"$$\" && printf '{step}' >> effects && printf '{step}\\n'\n"
+            );
+            send(consumer, &id, &command).await?;
+            read_until(consumer, &id, step.as_bytes()).await?;
+        }
+
+        // Revoke between binding and Ready. The control client must be reaped
+        // without waiting for the peer or destroying the workspace.
+        provider.test_pause_terminal_ready(true);
+        interrupt().await?;
+        provider
+            .set_local_service_peer_rule(service_policy::Service::Terminal, peer, false)
+            .await?;
+        pair.settle_provider().await?;
+        provider.test_pause_terminal_ready(false);
+        exact_file(&pair.file(&workspace, "effects"), b"firstsecond").await?;
+        provider
+            .set_local_service_peer_rule(service_policy::Service::Terminal, peer, true)
+            .await?;
+        consumer.sync_services(provider.address()).await?;
+        pair.end(&workspace).await
+    }
+    .await;
+    let cleanup = pair.close().await;
+    finish(product, cleanup);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owned_terminal_detach_with_output_in_flight_is_normal() {
     let mut pair = Pair::start("normal-detach")

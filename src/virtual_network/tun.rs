@@ -194,7 +194,8 @@ pub trait TunDriver: Send + Sync {
     fn is_active(&self) -> bool {
         true
     }
-    /// Read all host network fields from one inventory for this reconciliation.
+    /// Blocking snapshot. Called on a worker without the policy or device locks.
+    /// A superseded read may finish after close or a newer configuration.
     fn host_network_inventory(&self) -> Result<HostNetworkInventory, TunError>;
     /// Whether non-default physical routes take precedence over MioCube routes.
     fn guarantees_physical_precedence(&self) -> bool {
@@ -247,6 +248,15 @@ fn platform_links() -> io::Result<HostInterfaces> {
     return linux::inventory();
     #[cfg(windows)]
     return windows::inventory();
+}
+
+/// Android publishes diagnostics through the VPN host callback. Do not start
+/// a platform query from an idle VPN just to render status.
+pub(super) fn diagnostic_overlays() -> Result<Vec<(String, IpAddr, u8)>, TunError> {
+    #[cfg(target_os = "android")]
+    return Ok(android::cached_inventory()?);
+    #[cfg(not(target_os = "android"))]
+    probe_host_network_inventory().map(|snapshot| snapshot.overlay_prefixes)
 }
 
 /// Read the host tables independently of the TUN lifecycle.

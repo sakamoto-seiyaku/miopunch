@@ -28,7 +28,7 @@ use crate::{
     client_host::HostLease,
     local_api::{
         LocalApiConnectionContext, LocalApiServer, NodeDirectory, NodeStore,
-        OperatorTransportPolicy,
+        OperatorTransportPolicy, resolve_node_directory,
     },
     local_frame::{FrameFault, LeaseRegistry},
     native_client::NativeClient,
@@ -83,13 +83,30 @@ enum DirectoryPolicy {
 struct LeasedNode(PathBuf);
 
 impl NodeStore for LeasedNode {
-    fn inspect(&self, _: &Path) -> io::Result<NodeDirectory> {
-        let node_dir = self.0.clone();
-        if node_dir.try_exists()? {
-            Ok(NodeDirectory::Existing { node_dir })
-        } else {
-            Ok(NodeDirectory::Fresh { node_dir })
+    fn inspect(&self, data_dir: &Path) -> io::Result<NodeDirectory> {
+        let state = resolve_node_directory(data_dir)?;
+        if state.path() != self.0.as_path() {
+            return Err(io::Error::other(
+                "saved state is outside the leased node directory",
+            ));
         }
+        // A fresh target must be absent: native initialization publishes a
+        // new directory, never into an existing, unrecognized directory.
+        if matches!(state, NodeDirectory::Fresh { .. }) && self.0.try_exists()? {
+            let mut entries = fs::read_dir(&self.0)?;
+            return Err(io::Error::other(if entries.next().transpose()?.is_none() {
+                format!(
+                    "remove the empty node directory {} before initializing or joining",
+                    self.0.display()
+                )
+            } else {
+                format!(
+                    "{} is not a recognized node directory; move it aside before initializing or joining",
+                    self.0.display()
+                )
+            }));
+        }
+        Ok(state)
     }
 }
 
@@ -235,70 +252,6 @@ fn socket_mode(owner: u32, traversable: bool, operator: Option<u32>) -> Result<u
         Ok(0o666)
     } else {
         Ok(0o600)
-    }
-}
-
-// Any durable initialization or migration marker must cause an open attempt,
-// so partial or corrupt state cannot be mistaken for a fresh node.
-fn has_node_state(directory: &Path) -> Result<bool, String> {
-    const MARKERS: &[&str] = &[
-        "node.key",
-        "network.anchor",
-        "management.sqlite",
-        "management.sqlite-wal",
-        "identity.key",
-        "anchor",
-        "management.db",
-        "management.sqlite-shm",
-        "genesis.credential",
-        "join.invitation",
-        "recovery.binding",
-        "admission.secret",
-        "admission.material",
-        "migration.invitation",
-        "migration.restart",
-        "migration.managed",
-        "migration-target",
-        "migration.validated",
-        "migration.switched",
-        "migration.exited",
-        "migration.cancelling",
-        "migration.cancelled",
-        "replacement.source",
-        "replacement.retired",
-    ];
-    for name in MARKERS {
-        let path = directory.join(name);
-        match fs::symlink_metadata(&path) {
-            Ok(_) => return Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "cannot inspect node state {}: {error}",
-                    path.display()
-                ));
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn persisted_node_dir(data_dir: &Path) -> Result<PathBuf, String> {
-    let nested = data_dir.join("node");
-    match fs::symlink_metadata(&nested) {
-        Ok(metadata) if metadata.is_dir() => Ok(nested),
-        Ok(_) => Err(format!("unsafe node directory: {}", nested.display())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if has_node_state(data_dir)? {
-                Ok(data_dir.to_owned())
-            } else {
-                Ok(nested)
-            }
-        }
-        Err(error) => Err(format!(
-            "cannot inspect node directory {}: {error}",
-            nested.display()
-        )),
     }
 }
 
@@ -562,9 +515,10 @@ pub async fn run_unix_daemon(
             config.data_dir.display()
         )
     })?;
-    let node_dir = persisted_node_dir(&config.data_dir)?;
-    let _node_lease = if node_dir != config.data_dir {
-        Some(HostLease::acquire(&node_dir).map_err(|e| {
+    let selected = resolve_node_directory(&config.data_dir).map_err(|e| e.to_string())?;
+    let node_dir = selected.path();
+    let _node_lease = if node_dir != config.data_dir.as_path() {
+        Some(HostLease::acquire(node_dir).map_err(|e| {
             format!(
                 "cannot acquire node host lock for {}: {e}",
                 node_dir.display()
@@ -573,6 +527,12 @@ pub async fn run_unix_daemon(
     } else {
         None
     };
+    // Check again under both leases; never follow a change of identity path.
+    let store = LeasedNode(node_dir.to_owned());
+    let saved = matches!(
+        store.inspect(&config.data_dir).map_err(|e| e.to_string())?,
+        NodeDirectory::Existing { .. }
+    );
     let paused = match fs::symlink_metadata(node_dir.join("replacement.source")) {
         Ok(marker) if marker.is_file() => true,
         Ok(_) => {
@@ -589,28 +549,12 @@ pub async fn run_unix_daemon(
             ));
         }
     };
-    let saved = has_node_state(&node_dir)?;
-    if !saved && node_dir.exists() {
-        let entries = fs::read_dir(&node_dir)
-            .map_err(|error| format!("cannot inspect {}: {error}", node_dir.display()))?;
-        return Err(if entries.into_iter().next().is_none() {
-            format!(
-                "remove the empty node directory {} before initializing or joining",
-                node_dir.display()
-            )
-        } else {
-            format!(
-                "{} is not a recognized node directory; move it aside before initializing or joining",
-                node_dir.display()
-            )
-        });
-    }
     let operator = config.operator_uid.map(|uid| uid.to_string());
     let bound = bind_socket(&config.socket_path, directory, owner).await?;
     let server = if paused {
         LocalApiServer::new_down(config.data_dir, operator, LeaseRegistry::new())
     } else if saved {
-        let client = NativeClient::open(&node_dir, Ipv4Addr::UNSPECIFIED)
+        let client = NativeClient::open(node_dir, Ipv4Addr::UNSPECIFIED)
             .await
             .map_err(|e| {
                 format!(
@@ -641,7 +585,7 @@ pub async fn run_unix_daemon(
     };
     let (operator, _) = server.unix_operator().await;
     let permissions = socket.update_permissions(operator);
-    let server = Arc::new(server.with_unix_transport(LeasedNode(node_dir), socket));
+    let server = Arc::new(server.with_unix_transport(store, socket));
     if let Err(error) = permissions {
         drop(listener);
         server.shutdown().await;
@@ -705,11 +649,14 @@ pub async fn connect_unix_socket(socket_path: &Path) -> io::Result<UnixStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_api::connect_and_call;
+    use crate::local_api::{
+        connect_and_call,
+        tests::{DAMAGED_FLAT_STATE, assert_damaged_state_unchanged, onboarding_requests},
+    };
     use miocube_types::host_ipc::{
         LocalApiErrorCode, LocalApiRequest, LocalApiResponse, LocalApiStage,
     };
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
     use tokio::io::AsyncReadExt as _;
 
     const PUBLIC_IF_CREATED: DirectoryPolicy = DirectoryPolicy::SocketParent {
@@ -745,14 +692,11 @@ mod tests {
     }
 
     #[test]
-    fn private_directories_and_node_markers() {
+    fn private_directories_reject_writable_paths_and_links() {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().join("node");
         PinnedDirectory::open(&directory, effective_uid(), DirectoryPolicy::Private).unwrap();
         assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o777, 0o700);
-        assert!(!has_node_state(&directory).unwrap());
-        fs::write(directory.join("network.anchor"), b"corrupt").unwrap();
-        assert!(has_node_state(&directory).unwrap());
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o720)).unwrap();
         assert!(
             PinnedDirectory::open(&directory, effective_uid(), DirectoryPolicy::Private).is_err()
@@ -853,21 +797,6 @@ mod tests {
         assert!(err.contains("traversable, dedicated socket directory"));
         assert!(!socket_path.exists());
         assert_eq!(fs::metadata(parent).unwrap().mode() & 0o777, 0o700);
-    }
-
-    #[test]
-    fn node_reopen_prefers_canonical_state_and_preserves_legacy_state() {
-        let temp = tempfile::tempdir().unwrap();
-        let data = temp.path();
-        let nested = data.join("node");
-        assert_eq!(persisted_node_dir(data).unwrap(), nested);
-        fs::write(data.join("node.key"), b"legacy").unwrap();
-        assert_eq!(persisted_node_dir(data).unwrap(), data);
-        fs::create_dir(&nested).unwrap();
-        fs::write(nested.join("network.anchor"), b"nested").unwrap();
-        let selected = persisted_node_dir(data).unwrap();
-        assert_eq!(selected, nested);
-        assert!(has_node_state(&selected).unwrap());
     }
 
     #[tokio::test]
@@ -1199,24 +1128,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn corrupt_existing_node_is_not_unconfigured() {
-        let temp = tempfile::tempdir().unwrap();
-        let data = temp.path().join("data");
-        fs::create_dir(&data).unwrap();
-        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(data.join("node.key"), b"corrupt").unwrap();
-        let socket = temp.path().join("run").join("api.sock");
-        let result = run_unix_daemon(
-            UnixDaemonConfig {
-                data_dir: data,
+    async fn damaged_flat_state_prevents_daemon_startup() {
+        for &marker in DAMAGED_FLAT_STATE {
+            let temp = tempfile::tempdir().unwrap();
+            let data = temp.path().join("data");
+            fs::DirBuilder::new().mode(0o700).create(&data).unwrap();
+            fs::write(data.join(marker), b"corrupt").unwrap();
+            let socket = temp.path().join("run/api.sock");
+            let config = UnixDaemonConfig {
+                data_dir: data.clone(),
                 socket_path: socket.clone(),
                 operator_uid: None,
+            };
+            let error = timeout(
+                Duration::from_secs(5),
+                run_unix_daemon(config, CancellationToken::new()),
+            )
+            .await
+            .expect("daemon accepted a damaged node")
+            .unwrap_err();
+            assert!(
+                error.contains("cannot open existing node"),
+                "{marker}: {error}"
+            );
+            assert!(error.contains(&data.display().to_string()));
+            assert!(!socket.exists());
+            assert_damaged_state_unchanged(&data, marker);
+        }
+    }
+
+    #[tokio::test]
+    async fn uds_onboarding_cannot_bypass_flat_state_appearing_after_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let socket_path = temp.path().join("run/api.sock");
+        let shutdown = CancellationToken::new();
+        let daemon = tokio::spawn(run_unix_daemon(
+            UnixDaemonConfig {
+                data_dir: data_dir.clone(),
+                socket_path: socket_path.clone(),
+                operator_uid: None,
             },
-            CancellationToken::new(),
-        )
-        .await;
-        assert!(result.unwrap_err().contains("cannot open existing node"));
-        assert!(!socket.exists());
+            shutdown.clone(),
+        ));
+        let mut caller = wait_for_socket(&socket_path).await;
+        assert!(HostLease::acquire(&data_dir).is_err());
+        assert!(HostLease::acquire(data_dir.join("node")).is_err());
+        let requests = onboarding_requests().await;
+        for &marker in DAMAGED_FLAT_STATE {
+            let path = data_dir.join(marker);
+            fs::write(&path, b"corrupt").unwrap();
+            for request in requests.clone() {
+                // A different path cannot be opened under the original node lease.
+                assert!(
+                    matches!(
+                        connect_and_call(&mut caller, request).await.unwrap(),
+                        LocalApiResponse::Error {
+                            code: LocalApiErrorCode::Internal,
+                            ..
+                        }
+                    ),
+                    "{marker}"
+                );
+            }
+            assert_damaged_state_unchanged(&data_dir, marker);
+            fs::remove_file(path).unwrap();
+        }
+        drop(caller);
+        shutdown.cancel();
+        daemon.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -1286,7 +1266,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unix_daemon_reopens_the_node_created_by_local_api() {
+    async fn unconfigured_daemon_matches_direct_and_duplex_dispatch() {
         let temp = tempfile::tempdir().unwrap();
         let config = UnixDaemonConfig {
             data_dir: temp.path().join("data"),
@@ -1364,49 +1344,82 @@ mod tests {
         drop(client);
         framed.await.unwrap().unwrap();
         reference.shutdown().await;
-        let initialized = timeout(
-            Duration::from_secs(15),
-            connect_and_call(
-                &mut stream,
-                LocalApiRequest::Init {
-                    alias: Some("daemon".to_owned()),
-                },
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(matches!(initialized, LocalApiResponse::Ok));
-        let LocalApiResponse::Status { snapshot: created } =
-            connect_and_call(&mut stream, LocalApiRequest::Status)
-                .await
-                .unwrap()
-        else {
-            panic!("expected initialized node status")
-        };
-        assert!(created.node_id.is_some());
-        assert!(config.data_dir.join("node").join("node.key").exists());
         drop(stream);
         shutdown.cancel();
         daemon.await.unwrap().unwrap();
-        assert!(!config.socket_path.exists());
+    }
 
-        let shutdown = CancellationToken::new();
-        let daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
-        let mut stream = wait_for_socket(&config.socket_path).await;
-        let LocalApiResponse::Status { snapshot: reopened } =
-            connect_and_call(&mut stream, LocalApiRequest::Status)
-                .await
-                .unwrap()
-        else {
-            panic!("expected reopened node status")
-        };
-        assert_eq!(reopened.stage, LocalApiStage::Running);
-        assert_eq!(reopened.node_id, created.node_id);
-        assert_eq!(reopened.alias.as_deref(), Some("daemon"));
-        drop(stream);
-        shutdown.cancel();
-        daemon.await.unwrap().unwrap();
-        assert!(!config.socket_path.exists());
+    #[tokio::test]
+    async fn unix_daemon_reopens_the_node_created_by_init_or_join() {
+        for request in onboarding_requests().await {
+            let temp = tempfile::tempdir().unwrap();
+            let config = UnixDaemonConfig {
+                data_dir: temp.path().join("data"),
+                socket_path: temp.path().join("run/api.sock"),
+                operator_uid: None,
+            };
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&config.data_dir)
+                .unwrap();
+            let shutdown = CancellationToken::new();
+            let daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
+            let mut stream = wait_for_socket(&config.socket_path).await;
+            let expected = match &request {
+                LocalApiRequest::Init { .. } => LocalApiStage::Running,
+                LocalApiRequest::Join { .. } => LocalApiStage::WaitingApproval,
+                _ => unreachable!(),
+            };
+            let initialized = timeout(
+                Duration::from_secs(15),
+                connect_and_call(&mut stream, request),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(matches!(initialized, LocalApiResponse::Ok));
+            let LocalApiResponse::Status { snapshot: created } =
+                connect_and_call(&mut stream, LocalApiRequest::Status)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected initialized node status")
+            };
+            assert!(created.node_id.is_some());
+            assert_eq!(created.stage, expected);
+            assert_eq!(
+                fs::metadata(&config.data_dir).unwrap().mode() & 0o777,
+                0o700
+            );
+            let key = config.data_dir.join("node/node.key");
+            assert_eq!(fs::metadata(&key).unwrap().mode() & 0o777, 0o600);
+            assert!(!config.data_dir.join("node.key").exists());
+            drop(stream);
+            shutdown.cancel();
+            daemon.await.unwrap().unwrap();
+            assert!(!config.socket_path.exists());
+
+            // A damaged flat remnant must not override a real nested identity.
+            if expected == LocalApiStage::WaitingApproval {
+                fs::write(config.data_dir.join("network.anchor"), b"flat").unwrap();
+            }
+            let shutdown = CancellationToken::new();
+            let daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
+            let mut stream = wait_for_socket(&config.socket_path).await;
+            let LocalApiResponse::Status { snapshot: reopened } =
+                connect_and_call(&mut stream, LocalApiRequest::Status)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected reopened node status")
+            };
+            assert_eq!(reopened.stage, expected);
+            assert_eq!(reopened.node_id, created.node_id);
+            assert_eq!(reopened.alias.as_deref(), Some("daemon"));
+            drop(stream);
+            shutdown.cancel();
+            daemon.await.unwrap().unwrap();
+            assert!(!config.socket_path.exists());
+        }
     }
 }

@@ -1,12 +1,15 @@
 //! Browser administrator adapter. Approval, signed grant and precode count are
 //! committed together by the same strict IndexedDB snapshot transaction.
 use super::*;
-use crate::admission_request_wire::AdmissionRequestWire;
 use crate::admission_progress::{
     AdmissionHistoryEntry, AdmissionReceipt, RECEIPT_DONE, RECEIPT_PROVE, RECEIPT_STOP,
     RECENT_ADMISSION_ATTEMPTS,
 };
+use crate::admission_request_wire::AdmissionRequestWire;
 use crate::management_action::ManagementAction;
+use crate::node_control_backup::{
+    ADMISSION_RETENTION, AdmissionLedger, CompletionReceipt, admission_evictions,
+};
 use p2panda_core::SigningKey;
 
 pub(super) use crate::node_control_backup::{SavedApproval as Approval, SavedCode as Code};
@@ -19,34 +22,83 @@ fn now() -> Result<u64, JsValue> {
 
 impl SavedNode {
     pub(super) fn verify_ledger(&self) -> Result<(), JsValue> {
-        if self.codes.len() > 4096 || self.approvals.len() > 4096 {
+        AdmissionLedger::verify_results(&self.codes, &self.approvals, &self.completion_receipts)
+            .map_err(error)
+    }
+
+    /// The new active row is already staged in the writer's private snapshot.
+    /// On overflow the whole edit (including any quota increment) rolls back.
+    fn trim_admission_results(&mut self, now: u64) -> Result<(), JsValue> {
+        if self.codes.len() <= ADMISSION_RETENTION && self.approvals.len() <= ADMISSION_RETENTION {
+            return Ok(());
+        }
+        let codes = self
+            .codes
+            .iter()
+            .map(|code| {
+                let retired = code.revoked
+                    || code.stopped
+                    || code.expires <= now
+                    || code.limit.is_some_and(|limit| code.used >= limit);
+                (&code.token, retired)
+            })
+            .collect::<Vec<_>>();
+        let deliveries = self
+            .approvals
+            .iter()
+            .map(|entry| (entry.code.as_ref(), entry.complete || entry.rejected))
+            .collect::<Vec<_>>();
+        let evict = admission_evictions(&codes, &deliveries);
+        if self.codes.len() - evict.codes.len() > ADMISSION_RETENTION
+            || self.approvals.len() - evict.deliveries.len() > ADMISSION_RETENTION
+        {
+            return Err(error("no admission slot is available"));
+        }
+        for index in evict.deliveries.into_iter().rev() {
+            self.approvals.remove(index);
+        }
+        for index in evict.codes.into_iter().rev() {
+            self.codes.remove(index);
+        }
+        Ok(())
+    }
+
+    // Only the receipt protocol may use independent evidence. A missing
+    // delivery never becomes an approval, even after a successful proof.
+    fn receipt_delivery(&self, receipt: CompletionReceipt) -> Result<Option<usize>, JsValue> {
+        if let Some(index) = self.approval_index(receipt.applicant, receipt.request) {
+            let entry = &self.approvals[index];
+            if entry.authorization == Some(receipt.authorization)
+                && (entry.complete || entry.delivery_phase == Some(2))
+            {
+                return Ok(Some(index));
+            }
+        }
+        self.completion_receipts
+            .contains(&receipt)
+            .then_some(None)
+            .ok_or_else(rejected)
+    }
+
+    fn complete_delivery(
+        &mut self,
+        index: usize,
+        receipt: CompletionReceipt,
+    ) -> Result<(), JsValue> {
+        let entry = &mut self.approvals[index];
+        if entry.authorization != Some(receipt.authorization)
+            || entry.applicant != receipt.applicant
+            || entry.request != receipt.request
+        {
             return Err(rejected());
         }
-        let mut codes = std::collections::BTreeSet::new();
-        for code in &self.codes {
-            let actual = self
-                .approvals
-                .iter()
-                .filter(|a| a.code == Some(code.token) && a.authorization.is_some())
-                .count() as u64;
-            if !codes.insert(code.token)
-                || code.used != actual
-                || code.limit == Some(0)
-                || code.limit.is_some_and(|limit| code.used > limit)
-            {
-                return Err(error("precode ledger inconsistent; old codes stopped"));
-            }
-        }
-        let mut requests = std::collections::BTreeSet::new();
-        for approval in &self.approvals {
-            if !requests.insert((approval.applicant, approval.request))
-                || approval.code.is_some_and(|token| !codes.contains(&token))
-                || approval.complete && approval.authorization.is_none()
-                || approval.rejected
-                    && (approval.authorization.is_some() || approval.code.is_some())
-            {
+        if !entry.complete {
+            if entry.delivery_phase != Some(2) {
                 return Err(rejected());
             }
+            entry.complete = true;
+            entry.delivery_phase = Some(3);
+            receipt.retain(&mut self.completion_receipts);
         }
         Ok(())
     }
@@ -201,17 +253,23 @@ extern "C" {
     async fn settle_admission_receipt(lease: u32, wire: String) -> Result<JsValue, JsValue>;
 }
 
-pub(super) async fn settle_receipt(gate: &BrowserGate, lease: u32, receipt: AdmissionReceipt) -> Result<(), JsValue> {
+pub(super) async fn settle_receipt(
+    gate: &BrowserGate,
+    lease: u32,
+    receipt: AdmissionReceipt,
+) -> Result<(), JsValue> {
     settle_admission_receipt(lease, hex::encode(receipt.encode())).await?;
     gate.update_saved_owned(move |saved| {
         if saved.admission_history.as_ref().is_some_and(|history| {
-            history.binding.request == receipt.request_id && history.authorization == receipt.authorization
+            history.binding.request == receipt.request_id
+                && history.authorization == receipt.authorization
                 && history.binding.anchor.genesis == receipt.genesis
         }) {
             saved.admission_history = None;
         }
         Ok(())
-    }).await?;
+    })
+    .await?;
     Ok(())
 }
 
@@ -339,15 +397,17 @@ impl BrowserNetwork {
         request: String,
     ) -> Result<String, JsValue> {
         let (applicant, request) = parse_request(&applicant, &request)?;
-        let id = self.gate.update_saved(|saved| {
-            saved.admissions_open()?;
-            let index = saved
-                .approval_index(applicant, request)
-                .ok_or_else(rejected)?;
-            let auth = saved.administrator()?;
-            saved.approve(index, auth)
-        })
-        .await?;
+        let id = self
+            .gate
+            .update_saved(|saved| {
+                saved.admissions_open()?;
+                let index = saved
+                    .approval_index(applicant, request)
+                    .ok_or_else(rejected)?;
+                let auth = saved.administrator()?;
+                saved.approve(index, auth)
+            })
+            .await?;
         self.files.enforce_access();
         Ok(id.to_string())
     }
@@ -358,19 +418,20 @@ impl BrowserNetwork {
         request: String,
     ) -> Result<(), JsValue> {
         let (applicant, request) = parse_request(&applicant, &request)?;
-        self.gate.update_saved(|saved| {
-            saved.administrator()?;
-            let index = saved
-                .approval_index(applicant, request)
-                .ok_or_else(rejected)?;
-            let approval = &mut saved.approvals[index];
-            if approval.authorization.is_some() || approval.code.is_some() {
-                return Err(rejected());
-            }
-            approval.rejected = true;
-            Ok(())
-        })
-        .await
+        self.gate
+            .update_saved(|saved| {
+                saved.administrator()?;
+                let index = saved
+                    .approval_index(applicant, request)
+                    .ok_or_else(rejected)?;
+                let approval = &mut saved.approvals[index];
+                if approval.authorization.is_some() || approval.code.is_some() {
+                    return Err(rejected());
+                }
+                approval.rejected = true;
+                Ok(())
+            })
+            .await
     }
 
     /// Return bearer material only to the caller for trusted out-of-band delivery.
@@ -379,46 +440,48 @@ impl BrowserNetwork {
         expires_unix_seconds: u64,
         max_uses: Option<u64>,
     ) -> Result<String, JsValue> {
-        self.gate.update_saved(|saved| {
-            saved.admissions_open()?;
-            let auth = saved.administrator()?;
-            if !crate::precode_policy::valid_limits(expires_unix_seconds, max_uses, now()?)
-                || saved.codes.len() >= 4096
-            {
-                return Err(rejected());
-            }
-            let origin = auth
-                .administrator_authorization_origin(saved.identity())
-                .ok_or_else(rejected)?;
-            let token: [u8; 32] = rand::random();
-            let mut code = saved.own_invitation()?;
-            code.extend_from_slice(&token);
-            saved.codes.push(Code {
-                token,
-                origin,
-                expires: expires_unix_seconds,
-                limit: max_uses,
-                used: 0,
-                revoked: false,
-                stopped: false,
-            });
-            Ok(hex::encode(code))
-        })
-        .await
+        self.gate
+            .update_saved(|saved| {
+                saved.admissions_open()?;
+                let auth = saved.administrator()?;
+                let now = now()?;
+                if !crate::precode_policy::valid_limits(expires_unix_seconds, max_uses, now) {
+                    return Err(rejected());
+                }
+                let origin = auth
+                    .administrator_authorization_origin(saved.identity())
+                    .ok_or_else(rejected)?;
+                let token: [u8; 32] = rand::random();
+                let mut code = saved.own_invitation()?;
+                code.extend_from_slice(&token);
+                saved.codes.push(Code {
+                    token,
+                    origin,
+                    expires: expires_unix_seconds,
+                    limit: max_uses,
+                    used: 0,
+                    revoked: false,
+                    stopped: false,
+                });
+                saved.trim_admission_results(now)?;
+                Ok(hex::encode(code))
+            })
+            .await
     }
 
     pub async fn revoke_precode(&mut self, code: String) -> Result<(), JsValue> {
-        self.gate.update_saved(|saved| {
-            let token = saved.own_code(&code)?;
-            saved
-                .codes
-                .iter_mut()
-                .find(|code| code.token == token)
-                .ok_or_else(rejected)?
-                .revoked = true;
-            Ok(())
-        })
-        .await
+        self.gate
+            .update_saved(|saved| {
+                let token = saved.own_code(&code)?;
+                saved
+                    .codes
+                    .iter_mut()
+                    .find(|code| code.token == token)
+                    .ok_or_else(rejected)?
+                    .revoked = true;
+                Ok(())
+            })
+            .await
     }
 
     pub fn precode_usage(&self, code: String) -> Result<u64, JsValue> {
@@ -502,10 +565,16 @@ impl SavedNode {
                 .take(RECENT_ADMISSION_ATTEMPTS)
                 .map(|approval| {
                     let entry = AdmissionHistoryEntry::from_evidence(
-                        approval.applicant, approval.request, approval.authorization,
-                        approval.rejected, approval.complete,
+                        approval.applicant,
+                        approval.request,
+                        approval.authorization,
+                        approval.rejected,
+                        approval.complete,
                     );
-                    with_display_name(entry.public_json(), self.device_naming.names.name(approval.applicant))
+                    with_display_name(
+                        entry.public_json(),
+                        self.device_naming.names.name(approval.applicant),
+                    )
                 })
                 .collect::<Vec<_>>()
         )
@@ -593,9 +662,6 @@ impl SavedNode {
             }
             index
         } else {
-            if self.approvals.len() >= 4096 {
-                return Err(rejected());
-            }
             if let Some(token) = token {
                 if auth.known_removed(applicant)
                     && self.approvals.iter().any(|approval| {
@@ -617,6 +683,7 @@ impl SavedNode {
                 rejected: false,
                 delivery_phase: Some(0),
             });
+            self.trim_admission_results(now()?)?;
             self.approvals.len() - 1
         };
         if token.is_some() {
@@ -700,28 +767,24 @@ async fn receive_receipt(
     })
     .await?;
     let applicant = VerifyingKey::from_bytes(connection.remote_id().as_bytes()).map_err(error)?;
-    let matching_approval = |saved: &SavedNode| {
+    let completion = CompletionReceipt {
+        applicant,
+        request: receipt.request_id,
+        authorization: receipt.authorization,
+    };
+    let matching_delivery = |saved: &SavedNode| {
         if saved.invitation()?.anchor.genesis != receipt.genesis {
             return Err(rejected());
         }
-        let index = saved
-            .approval_index(applicant, receipt.request_id)
-            .ok_or_else(rejected)?;
-        if saved.approvals[index].authorization != Some(receipt.authorization) {
-            return Err(rejected());
-        }
-        Ok(index)
+        saved.receipt_delivery(completion)
     };
     let saved = gate.installed().await?;
-    let entry = &saved.approvals[matching_approval(&saved)?];
+    let _ = matching_delivery(&saved)?;
     let held_proof;
     let response = if saved
         .verify_delivery(receipt.authorization, applicant)
         .is_ok()
     {
-        if !entry.complete && entry.delivery_phase.unwrap_or(0) < 2 {
-            return Err(rejected());
-        }
         let scope = AdmissionScope::new(
             *saved.invitation()?.anchor.root.as_bytes(),
             saved.generation,
@@ -735,7 +798,7 @@ async fn receive_receipt(
         })
         .await?;
         gate.update_saved(|saved| {
-            let index = matching_approval(saved)?;
+            let index = matching_delivery(saved)?;
             if saved
                 .verify_delivery(receipt.authorization, applicant)
                 .is_err()
@@ -748,8 +811,9 @@ async fn receive_receipt(
             {
                 return Err(rejected());
             }
-            saved.approvals[index].complete = true;
-            saved.approvals[index].delivery_phase = Some(3);
+            if let Some(index) = index {
+                saved.complete_delivery(index, completion)?;
+            }
             Ok(RECEIPT_DONE)
         })
         .await?
@@ -784,15 +848,21 @@ async fn receive_admission(
     let (exchange, wire) = until(deadline, async {
         let exchange = connection.accept_control_exchange().await.map_err(error)?;
         let wire = crate::admission_request_wire::read(
-            &exchange, connection.remote_id(), connection.alpn() == PRECODE_REQUEST_ALPN,
-        ).await.map_err(error)?;
+            &exchange,
+            connection.remote_id(),
+            connection.alpn() == PRECODE_REQUEST_ALPN,
+        )
+        .await
+        .map_err(error)?;
         Ok((exchange, wire))
     })
     .await?;
 
     let applicant = wire.applicant;
     let request = wire.binding[96..].try_into().unwrap();
-    let approval = gate.update_saved(|saved| saved.receive_request(wire)).await?;
+    let approval = gate
+        .update_saved(|saved| saved.receive_request(wire))
+        .await?;
     files.enforce_access();
     let result = if let Some(authorization) = approval.authorization {
         let saved = gate.installed().await?;
@@ -843,9 +913,14 @@ async fn receive_admission(
             let index = current
                 .approval_index(applicant, request)
                 .ok_or_else(rejected)?;
-            current.approvals[index].complete = true;
-            current.approvals[index].delivery_phase = Some(3);
-            Ok(())
+            current.complete_delivery(
+                index,
+                CompletionReceipt {
+                    applicant,
+                    request,
+                    authorization,
+                },
+            )
         })
         .await?;
         until(deadline, send_fixed(&exchange, b"DONE")).await?;
@@ -863,4 +938,99 @@ async fn receive_admission(
         Ok(result)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_pressure_keeps_the_receipt_but_not_the_delivery() {
+        let mut saved = SavedNode::fresh([1; 32]);
+        let receipt = CompletionReceipt {
+            applicant: SigningKey::from_bytes(&[2; 32]).verifying_key(),
+            request: [0; 16],
+            authorization: Hash::digest(b"grant"),
+        };
+        saved.approvals.push(Approval {
+            applicant: receipt.applicant,
+            request: receipt.request,
+            authorization: Some(receipt.authorization),
+            complete: false,
+            code: None,
+            rejected: false,
+            delivery_phase: Some(2),
+        });
+        saved.complete_delivery(0, receipt).unwrap();
+        saved.complete_delivery(0, receipt).unwrap();
+        for i in 1u128..=1024 {
+            saved.approvals.push(Approval {
+                applicant: receipt.applicant,
+                request: i.to_be_bytes(),
+                authorization: None,
+                complete: false,
+                code: None,
+                rejected: true,
+                delivery_phase: Some(0),
+            });
+            saved.codes.push(Code {
+                token: *Hash::digest(i.to_be_bytes()).as_bytes(),
+                origin: receipt.authorization,
+                expires: 100,
+                limit: None,
+                used: 0,
+                revoked: true,
+                stopped: false,
+            });
+        }
+        let mut new_code = saved.codes[0].clone();
+        new_code.token = [0; 32];
+        new_code.revoked = false;
+        saved.codes.push(new_code);
+        saved.trim_admission_results(1).unwrap();
+        saved.verify_ledger().unwrap();
+        let restored: SavedNode =
+            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(restored.codes.len(), 1024);
+        assert_eq!(
+            restored.codes[0].token,
+            *Hash::digest(2u128.to_be_bytes()).as_bytes()
+        );
+        assert_eq!(restored.approvals.len(), 1024);
+        assert!(restored.approvals.iter().all(|a| a.rejected));
+        assert!(restored.completion_receipts == [receipt]);
+        assert_eq!(restored.receipt_delivery(receipt).unwrap(), None);
+    }
+
+    #[test]
+    fn in_progress_requests_and_active_codes_cannot_be_displaced() {
+        let mut saved = SavedNode::fresh([1; 32]);
+        let applicant = saved.identity();
+        for i in 0u128..=1024 {
+            saved.approvals.push(Approval {
+                applicant,
+                request: i.to_be_bytes(),
+                authorization: None,
+                complete: false,
+                code: None,
+                rejected: false,
+                delivery_phase: Some(0),
+            });
+            saved.codes.push(Code {
+                token: *Hash::digest(i.to_be_bytes()).as_bytes(),
+                origin: Hash::digest(b"origin"),
+                expires: 100,
+                limit: None,
+                used: 0,
+                revoked: false,
+                stopped: false,
+            });
+        }
+        assert!(saved.verify_ledger().is_err());
+        assert!(saved.trim_admission_results(1).is_err());
+        saved.codes.pop();
+        assert!(saved.trim_admission_results(1).is_err());
+        saved.approvals.pop();
+        saved.verify_ledger().unwrap();
+    }
 }

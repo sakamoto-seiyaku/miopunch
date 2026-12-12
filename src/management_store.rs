@@ -25,12 +25,12 @@ use crate::management_orderer;
 use crate::manual_admission::{AdmissionRequest, AdmissionStage, ApprovedAdmission};
 
 pub use crate::management_auth::ManagementRecord;
+use crate::node_control_backup::{ADMISSION_RETENTION, admission_evictions};
 
-/// Keep terminal history within its share of the portable export budget.
-pub(crate) const MAX_TERMINAL_ADMISSION_HISTORY: i64 = 1024;
+/// Active entries occupy slots but are never candidates for eviction.
+pub(crate) const MAX_TERMINAL_ADMISSION_HISTORY: i64 = ADMISSION_RETENTION as i64;
 pub(crate) const MAX_RETAINED_MATERIAL_GENERATIONS: i64 = 1024;
-pub(crate) const MAX_RETAINED_TERMINAL_PRECODES: i64 = 1024;
-const MAX_ADMISSION_COMPLETION_RECEIPTS: i64 = 1024;
+pub(crate) const MAX_RETAINED_TERMINAL_PRECODES: i64 = ADMISSION_RETENTION as i64;
 
 fn unix_now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -74,6 +74,8 @@ pub enum StoreError {
     InvalidAdmission,
     #[error("admission and approved-material delivery are paused for secret rotation")]
     AdmissionPaused,
+    #[error("no admission delivery slot is available")]
+    AdmissionFull,
     #[error(
         "precode is stopped, expired, exhausted, revoked, or has inconsistent consumption evidence"
     )]
@@ -646,95 +648,82 @@ impl ManagementStore {
         Ok(())
     }
 
+    /// Called within the writer's transaction. Only load retention metadata
+    /// under pressure; never pull bearer tokens or signed history into the plan.
+    async fn prune_admission_results(db: &mut sqlx::SqliteConnection) -> Result<i64, StoreError> {
+        let (code_count, delivery_count): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM precodes), (SELECT count(*) FROM admission_deliveries)",
+        )
+        .fetch_one(&mut *db)
+        .await?;
+        if code_count <= MAX_RETAINED_TERMINAL_PRECODES
+            && delivery_count <= MAX_TERMINAL_ADMISSION_HISTORY
+        {
+            return Ok(delivery_count);
+        }
+        let codes: Vec<(i64, bool)> = sqlx::query_as(
+            "SELECT p.rowid, (p.stopped != 0 OR p.revoked != 0 OR p.expires <= ?
+                    OR (p.max_uses IS NOT NULL AND p.used >= p.max_uses))
+                AND p.used = (SELECT count(*) FROM precode_redemptions r WHERE r.token=p.token)
+                AND NOT EXISTS (
+                    SELECT 1 FROM precode_redemptions r LEFT JOIN admission_deliveries d
+                    ON d.applicant=r.applicant AND d.request_id=r.request_id
+                    WHERE r.token=p.token AND d.authorization IS NULL
+                )
+             FROM precodes p ORDER BY p.rowid",
+        )
+        .bind(unix_now_secs())
+        .fetch_all(&mut *db)
+        .await?;
+        let rows: Vec<(i64, Option<i64>, bool)> = sqlx::query_as(
+            "SELECT d.rowid, p.rowid,
+                (d.authorization IS NOT NULL AND d.phase=3)
+                OR (d.authorization IS NULL AND r.applicant IS NULL AND EXISTS (
+                    SELECT 1 FROM admission_rejections a
+                    WHERE a.applicant=d.applicant AND a.request_id=d.request_id
+                ))
+             FROM admission_deliveries d
+             LEFT JOIN precode_redemptions r ON r.applicant=d.applicant AND r.request_id=d.request_id
+             LEFT JOIN precodes p ON p.token=r.token ORDER BY d.rowid",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        if rows.len() as i64 != delivery_count {
+            return Err(StoreError::Corrupt("request consumed more than one code"));
+        }
+        let deliveries = rows
+            .iter()
+            .map(|&(_, code, finished)| (code, finished))
+            .collect::<Vec<_>>();
+        let evict = admission_evictions(&codes, &deliveries);
+        let remaining = delivery_count - evict.deliveries.len() as i64;
+        for index in evict.deliveries {
+            sqlx::query("DELETE FROM admission_deliveries WHERE rowid=?")
+                .bind(rows[index].0)
+                .execute(&mut *db)
+                .await?;
+        }
+        for index in evict.codes {
+            sqlx::query("DELETE FROM precode_redemptions WHERE token=(SELECT token FROM precodes WHERE rowid=?)")
+                .bind(codes[index].0)
+                .execute(&mut *db)
+                .await?;
+            sqlx::query("DELETE FROM precodes WHERE rowid=?")
+                .bind(codes[index].0)
+                .execute(&mut *db)
+                .await?;
+        }
+        Ok(remaining)
+    }
+
     async fn prune_terminal_admission(
         db: &mut sqlx::SqliteConnection,
         protected_generation_request: Option<[u8; 16]>,
     ) -> Result<(), StoreError> {
-        let now = unix_now_secs();
-        // Retire old codes and their delivery history together, without touching
-        // the independently bounded completion receipts. A partial ledger
-        // changes quota; a delivery without its redemption exports as manual.
-        let retired: Vec<Vec<u8>> = sqlx::query_scalar(
-            "WITH terminal AS (
-                SELECT p.token,
-                       row_number() OVER (ORDER BY p.rowid DESC) AS position,
-                       sum(p.used) OVER (ORDER BY p.rowid DESC) AS retained_redemptions
-                FROM precodes p
-                WHERE (p.stopped != 0 OR p.revoked != 0 OR p.expires <= ?
-                       OR (p.max_uses IS NOT NULL AND p.used >= p.max_uses))
-                  AND p.used >= 0
-                  AND NOT EXISTS (
-                      SELECT 1 FROM precode_redemptions r
-                      LEFT JOIN admission_deliveries d
-                        ON d.applicant = r.applicant AND d.request_id = r.request_id
-                      WHERE r.token = p.token AND (d.authorization IS NULL OR d.phase < 3)
-                  )
-             )
-             DELETE FROM precodes WHERE token IN (
-                 SELECT token FROM terminal WHERE position > ? OR retained_redemptions > ?
-             ) RETURNING token",
-        )
-        .bind(now)
-        .bind(MAX_RETAINED_TERMINAL_PRECODES)
-        .bind(MAX_TERMINAL_ADMISSION_HISTORY)
-        .fetch_all(&mut *db)
-        .await?;
-        for token in retired {
-            sqlx::query(
-                "DELETE FROM admission_deliveries WHERE (applicant, request_id) IN (
-                     SELECT applicant, request_id FROM precode_redemptions WHERE token=?
-                 )",
-            )
-            .bind(&token)
-            .execute(&mut *db)
-            .await?;
-            sqlx::query("DELETE FROM precode_redemptions WHERE token=?")
-                .bind(&token)
-                .execute(&mut *db)
-                .await?;
-        }
+        Self::prune_admission_results(db).await?;
 
-        // 2. Prune oldest terminal admission deliveries (completed phase 3 or
-        //    rejected) that are not referenced by any retained precode redemption.
-        //    Pending requests and in-flight approvals (phase < 3) are never pruned.
-        sqlx::query(
-            "DELETE FROM admission_deliveries
-             WHERE (
-                 (authorization IS NOT NULL AND phase = 3)
-                 OR EXISTS (
-                     SELECT 1 FROM admission_rejections r
-                     WHERE r.applicant = admission_deliveries.applicant
-                       AND r.request_id = admission_deliveries.request_id
-                 )
-             )
-             AND NOT EXISTS (
-                 SELECT 1 FROM precode_redemptions pr
-                 WHERE pr.applicant = admission_deliveries.applicant
-                   AND pr.request_id = admission_deliveries.request_id
-             )
-             AND rowid NOT IN (
-                 SELECT d.rowid FROM admission_deliveries d
-                 WHERE (
-                     (d.authorization IS NOT NULL AND d.phase = 3)
-                     OR EXISTS (
-                         SELECT 1 FROM admission_rejections r
-                         WHERE r.applicant = d.applicant AND r.request_id = d.request_id
-                     )
-                 )
-                 AND NOT EXISTS (
-                     SELECT 1 FROM precode_redemptions pr
-                     WHERE pr.applicant = d.applicant AND pr.request_id = d.request_id
-                 )
-                 ORDER BY d.rowid DESC
-                 LIMIT ?
-             )",
-        )
-        .bind(MAX_TERMINAL_ADMISSION_HISTORY)
-        .execute(&mut *db)
-        .await?;
-
-        // 3. Prune orphaned/oldest admission rejections no longer linked to a
-        //    retained delivery or the active local admission attempt.
+        // Prune orphaned/oldest admission rejections no longer linked to a
+        // retained delivery or the active local admission attempt.
         sqlx::query(
             "DELETE FROM admission_rejections
              WHERE NOT EXISTS (
@@ -756,9 +745,9 @@ impl ManagementStore {
         .execute(&mut *db)
         .await?;
 
-        // 4. Prune oldest admission material generation records that are no
-        //    longer needed by the active local attempt, pending rejoin material,
-        //    active deliveries, or the caller's current request.
+        // Prune oldest admission material generation records that are no
+        // longer needed by the active local attempt, pending rejoin material,
+        // active deliveries, or the caller's current request.
         sqlx::query(
             "DELETE FROM admission_material_generations
              WHERE (? IS NULL OR request_id != ?)
@@ -810,14 +799,22 @@ impl ManagementStore {
         &self,
         request: &AdmissionRequest,
     ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
             "INSERT OR IGNORE INTO admission_deliveries (applicant, request_id) VALUES (?, ?)",
         )
         .bind(request.applicant.as_bytes().as_slice())
         .bind(request.request_id.as_slice())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        if result.rows_affected() != 0 {
+        let inserted = result.rows_affected() != 0;
+        if inserted
+            && Self::prune_admission_results(&mut tx).await? > MAX_TERMINAL_ADMISSION_HISTORY
+        {
+            return Err(StoreError::AdmissionFull);
+        }
+        tx.commit().await?;
+        if inserted {
             self.changes.publish();
         }
         Ok(())
@@ -1170,7 +1167,7 @@ impl ManagementStore {
                     SELECT rowid FROM admission_completion_receipts ORDER BY rowid DESC LIMIT -1 OFFSET ?
                  )",
             )
-            .bind(MAX_ADMISSION_COMPLETION_RECEIPTS)
+            .bind(ADMISSION_RETENTION as i64)
             .execute(&mut *tx)
             .await?;
             Self::prune_terminal_admission(&mut tx, None).await?;
@@ -2281,14 +2278,14 @@ mod tests {
         tx.commit().await.unwrap();
 
         // Portable export runs bounded cleanup and must succeed instead of failing
-        // on the 4,096-entry shape limit.
+        // on the portable ledger bounds.
         let (admission, _rotation) = crate::native_control_backup::export(&node).await.unwrap();
-        assert!(admission.approvals.len() <= (MAX_TERMINAL_ADMISSION_HISTORY as usize) + 2);
+        assert!(admission.approvals.len() <= MAX_TERMINAL_ADMISSION_HISTORY as usize);
         assert!(
             admission.material_generations.len()
                 <= (MAX_RETAINED_MATERIAL_GENERATIONS as usize) + 1
         );
-        assert!(admission.codes.len() <= (MAX_RETAINED_TERMINAL_PRECODES as usize) + 1);
+        assert!(admission.codes.len() <= MAX_RETAINED_TERMINAL_PRECODES as usize);
         assert!(
             admission
                 .approvals

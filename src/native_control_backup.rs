@@ -11,7 +11,7 @@ use crate::{
     native_client::ClientError,
     native_network::NativeNetwork,
     node_control_backup::{
-        AdmissionLedger, JoinRequest, MaterialGeneration, NativeRotationState,
+        AdmissionLedger, CompletionReceipt, JoinRequest, MaterialGeneration, NativeRotationState,
         PendingAdmissionReceipt, RetainedRotation, RetainedRotationAck, RetainedRotationMaterial,
         SavedApproval, SavedCode,
     },
@@ -45,7 +45,7 @@ pub(crate) async fn export(
         request: j.request_id,
     });
     let rows = sqlx::query(
-        "SELECT token,origin,expires,max_uses,used,stopped,revoked FROM precodes ORDER BY token",
+        "SELECT token,origin,expires,max_uses,used,stopped,revoked FROM precodes ORDER BY rowid",
     )
     .fetch_all(&node.store.pool)
     .await?;
@@ -85,7 +85,11 @@ pub(crate) async fn export(
         .iter()
         .map(|r| Ok((blob::<32>(r, "applicant")?, blob::<16>(r, "request_id")?)))
         .collect::<Result<std::collections::BTreeSet<_>, ClientError>>()?;
-    let rows=sqlx::query("SELECT applicant,request_id,authorization,phase FROM admission_deliveries ORDER BY applicant,request_id").fetch_all(&node.store.pool).await?;
+    let rows = sqlx::query(
+        "SELECT applicant,request_id,authorization,phase FROM admission_deliveries ORDER BY rowid",
+    )
+    .fetch_all(&node.store.pool)
+    .await?;
     for row in rows {
         let applicant = blob::<32>(&row, "applicant")?;
         let request = blob::<16>(&row, "request_id")?;
@@ -103,8 +107,22 @@ pub(crate) async fn export(
     if !codes.is_empty() {
         return Err("redemption has no original delivery".into());
     }
+    // Row order is part of each retention budget. A completion may outlive
+    // both the delivery and its code; never reconstruct it from either.
     let rows = sqlx::query(
-        "SELECT request_id,generation FROM admission_material_generations ORDER BY request_id",
+        "SELECT applicant,request_id,authorization FROM admission_completion_receipts ORDER BY rowid",
+    )
+    .fetch_all(&node.store.pool)
+    .await?;
+    for row in rows {
+        admission.completion_receipts.push(CompletionReceipt {
+            applicant: VerifyingKey::from_bytes(&blob(&row, "applicant")?)?,
+            request: blob(&row, "request_id")?,
+            authorization: Hash::from_bytes(blob(&row, "authorization")?),
+        });
+    }
+    let rows = sqlx::query(
+        "SELECT request_id,generation FROM admission_material_generations ORDER BY rowid",
     )
     .fetch_all(&node.store.pool)
     .await?;
@@ -187,13 +205,7 @@ pub(crate) async fn import(
             .bind(code.limit.map(i64::try_from).transpose()?).bind(i64::try_from(code.used)?).bind(i64::from(code.revoked)).execute(&mut *tx).await?;
     }
     for approval in &admission.approvals {
-        let phase = approval.delivery_phase.unwrap_or(if approval.complete {
-            3
-        } else if approval.authorization.is_some() {
-            1
-        } else {
-            0
-        });
+        let phase = approval.delivery_phase.ok_or("missing delivery phase")?;
         sqlx::query("INSERT INTO admission_deliveries (applicant,request_id,authorization,phase) VALUES (?,?,?,?)")
             .bind(approval.applicant.as_bytes().as_slice()).bind(approval.request.as_slice()).bind(approval.authorization.map(|id|id.as_bytes().to_vec())).bind(i64::from(phase)).execute(&mut *tx).await?;
         if let Some(token) = &approval.code {
@@ -211,6 +223,14 @@ pub(crate) async fn import(
                 .execute(&mut *tx)
                 .await?;
         }
+    }
+    for receipt in &admission.completion_receipts {
+        sqlx::query("INSERT INTO admission_completion_receipts (applicant,request_id,authorization) VALUES (?,?,?)")
+            .bind(receipt.applicant.as_bytes().as_slice())
+            .bind(receipt.request.as_slice())
+            .bind(receipt.authorization.as_bytes().as_slice())
+            .execute(&mut *tx)
+            .await?;
     }
     for row in &admission.material_generations {
         sqlx::query("INSERT INTO admission_material_generations VALUES (?,?)")
@@ -340,7 +360,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rotation_rows, 0);
-        assert!(!dir.path().join("rotation.material.0000000000000001").exists());
+        assert!(
+            !dir.path()
+                .join("rotation.material.0000000000000001")
+                .exists()
+        );
         store.close().await;
     }
 
@@ -362,14 +386,12 @@ mod tests {
             iroh::EndpointId::from_bytes(peer_key.verifying_key().as_bytes()).unwrap(),
         );
         let contact_json = serde_json::to_string(&contact).unwrap();
-        sqlx::query(
-            "INSERT INTO pending_admission_receipts (receipt, contact) VALUES (?, ?)",
-        )
-        .bind(receipt.encode().as_slice())
-        .bind(contact_json)
-        .execute(&node.store.pool)
-        .await
-        .unwrap();
+        sqlx::query("INSERT INTO pending_admission_receipts (receipt, contact) VALUES (?, ?)")
+            .bind(receipt.encode().as_slice())
+            .bind(contact_json)
+            .execute(&node.store.pool)
+            .await
+            .unwrap();
 
         let (admission, rotation) = export(&node).await.unwrap();
         assert_eq!(rotation.pending_receipts.len(), 1);
@@ -415,8 +437,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rotation_rows, 0);
-        assert!(!dir.path().join("rotation.material.0000000000000001").exists());
-        assert!(!dir.path().join("rotation.material.0000000000000002").exists());
+        assert!(
+            !dir.path()
+                .join("rotation.material.0000000000000001")
+                .exists()
+        );
+        assert!(
+            !dir.path()
+                .join("rotation.material.0000000000000002")
+                .exists()
+        );
         store.close().await;
     }
 

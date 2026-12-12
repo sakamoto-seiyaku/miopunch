@@ -1,5 +1,6 @@
 //! Logical admission ledgers and retained Native rotation metadata for complete
 //! cross-runtime backups. Private code tokens/materials have no Debug output.
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use p2panda_core::{Hash, VerifyingKey};
@@ -111,44 +112,122 @@ pub struct JoinRequest {
     pub request: [u8; 16],
 }
 
+/// Independent oldest-first budgets for codes, deliveries and completion evidence.
+pub const ADMISSION_RETENTION: usize = 1024;
+
+/// Provider-side evidence only. Never a source of approvals or redemptions.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct CompletionReceipt {
+    pub applicant: VerifyingKey,
+    pub request: [u8; 16],
+    pub authorization: Hash,
+}
+
+impl CompletionReceipt {
+    pub fn retain(self, receipts: &mut Vec<Self>) {
+        // A retry must not refresh the original completion's position.
+        if !receipts.contains(&self) {
+            if receipts.len() == ADMISSION_RETENTION {
+                receipts.remove(0);
+            }
+            receipts.push(self);
+        }
+    }
+}
+
+/// Both stores supply insertion-ordered rows. A code and its redemptions
+/// leave together, and only after the last in-flight delivery has finished.
+#[derive(Default)]
+pub struct AdmissionEvictions {
+    pub codes: BTreeSet<usize>,
+    pub deliveries: BTreeSet<usize>,
+}
+
+pub fn admission_evictions<K: Copy + Ord>(
+    codes: &[(K, bool)],
+    deliveries: &[(Option<K>, bool)],
+) -> AdmissionEvictions {
+    let mut evict = AdmissionEvictions::default();
+    let mut terminal = BTreeMap::new();
+    for (index, &(key, retired)) in codes.iter().enumerate() {
+        if retired {
+            terminal.insert(key, (index, Vec::new()));
+        }
+    }
+    for (index, &(token, finished)) in deliveries.iter().enumerate() {
+        if let Some(key) = token {
+            if !finished {
+                terminal.remove(&key);
+            } else if let Some((_, group)) = terminal.get_mut(&key) {
+                group.push(index);
+            }
+        }
+    }
+    // Code pressure follows issue order; delivery pressure follows request order.
+    for &(key, _) in codes {
+        if codes.len() - evict.codes.len() <= ADMISSION_RETENTION {
+            break;
+        }
+        if let Some((index, group)) = terminal.remove(&key) {
+            evict.codes.insert(index);
+            evict.deliveries.extend(group);
+        }
+    }
+    for (index, &(token, finished)) in deliveries.iter().enumerate() {
+        if deliveries.len() - evict.deliveries.len() <= ADMISSION_RETENTION {
+            break;
+        }
+        if let Some(key) = token {
+            if let Some((code, group)) = terminal.remove(&key) {
+                evict.codes.insert(code);
+                evict.deliveries.extend(group);
+            }
+        } else if finished {
+            evict.deliveries.insert(index);
+        }
+    }
+    evict
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct AdmissionLedger {
     pub codes: Vec<SavedCode>,
     pub approvals: Vec<SavedApproval>,
+    pub completion_receipts: Vec<CompletionReceipt>,
     pub material_generations: Vec<MaterialGeneration>,
     pub own_request: Option<JoinRequest>,
 }
 impl AdmissionLedger {
-    pub fn verify_shape(&self) -> io::Result<()> {
-        if self.codes.len() > 4096
-            || self.approvals.len() > 4096
-            || self.material_generations.len() > 4096
+    pub fn verify_results(
+        codes: &[SavedCode],
+        approvals: &[SavedApproval],
+        receipts: &[CompletionReceipt],
+    ) -> io::Result<()> {
+        if codes.len() > ADMISSION_RETENTION
+            || approvals.len() > ADMISSION_RETENTION
+            || receipts.len() > ADMISSION_RETENTION
+            || receipts.iter().collect::<BTreeSet<_>>().len() != receipts.len()
         {
             return Err(invalid());
         }
-        let mut codes = std::collections::BTreeSet::new();
-        for code in &self.codes {
-            let actual = self
-                .approvals
-                .iter()
-                .filter(|a| a.code.as_ref() == Some(&code.token) && a.authorization.is_some())
-                .count() as u64;
-            if !codes.insert(&code.token)
-                || code.used != actual
-                || code.limit == Some(0)
-                || code.limit.is_some_and(|limit| code.used > limit)
+        let mut uses = BTreeMap::new();
+        for code in codes {
+            if uses.insert(&code.token, code.used).is_some()
+                || code.expires > i64::MAX as u64
+                || code
+                    .limit
+                    .is_some_and(|limit| limit == 0 || limit > i64::MAX as u64 || code.used > limit)
             {
                 return Err(invalid());
             }
         }
-        let mut requests = std::collections::BTreeSet::new();
-        for approval in &self.approvals {
+        let mut requests = BTreeSet::new();
+        for approval in approvals {
             if !requests.insert((approval.applicant, approval.request))
-                || approval.code.as_ref().is_some_and(|t| !codes.contains(&t))
-                || approval.complete && approval.authorization.is_none()
-                || approval.rejected
-                    && (approval.authorization.is_some() || approval.code.is_some())
-                || approval.delivery_phase.is_some_and(|phase| {
+                || (approval.complete || approval.code.is_some())
+                    && approval.authorization.is_none()
+                || approval.rejected && approval.authorization.is_some()
+                || approval.delivery_phase.is_none_or(|phase| {
                     phase > 3
                         || (phase == 0) != approval.authorization.is_none()
                         || (phase == 3) != approval.complete
@@ -156,8 +235,23 @@ impl AdmissionLedger {
             {
                 return Err(invalid());
             }
+            if let Some(token) = approval.code.as_ref() {
+                let remaining = uses.get_mut(&token).ok_or_else(invalid)?;
+                *remaining = remaining.checked_sub(1).ok_or_else(invalid)?;
+            }
         }
-        let mut generations = std::collections::BTreeSet::new();
+        if uses.values().any(|remaining| *remaining != 0) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub fn verify_shape(&self) -> io::Result<()> {
+        Self::verify_results(&self.codes, &self.approvals, &self.completion_receipts)?;
+        if self.material_generations.len() > 4096 {
+            return Err(invalid());
+        }
+        let mut generations = BTreeSet::new();
         for row in &self.material_generations {
             if row.generation > i64::MAX as u64 || !generations.insert(row.request) {
                 return Err(invalid());
@@ -181,11 +275,21 @@ impl AdmissionLedger {
                 return Err(invalid());
             }
         }
-        for approval in &self.approvals {
-            if let Some(id) = approval.authorization {
-                if auth.authorization_origin_at(approval.applicant, &[id], false) != Some(id) {
-                    return Err(invalid());
-                }
+        // Verify historical origin, not current eligibility: a later removal
+        // must still allow backup, but must prevent a fresh DONE.
+        let grants = self
+            .approvals
+            .iter()
+            .filter_map(|a| a.authorization.map(|id| (a.applicant, id)))
+            .chain(
+                self.completion_receipts
+                    .iter()
+                    .map(|r| (r.applicant, r.authorization)),
+            )
+            .collect::<BTreeSet<_>>();
+        for (applicant, id) in grants {
+            if auth.authorization_origin_at(applicant, &[id], false) != Some(id) {
+                return Err(invalid());
             }
         }
         Ok(())
@@ -363,6 +467,60 @@ mod tests {
         management_auth::NetworkAnchor,
     };
     use p2panda_core::SigningKey;
+
+    #[test]
+    fn completion_window_is_independent_ordered_and_deduplicated() {
+        let applicant = SigningKey::generate().verifying_key();
+        let receipt = |n: u128| CompletionReceipt {
+            applicant,
+            request: n.to_be_bytes(),
+            authorization: Hash::digest(b"grant"),
+        };
+        let mut ledger = AdmissionLedger::default();
+        for n in 0..1024 {
+            receipt(n).retain(&mut ledger.completion_receipts);
+        }
+        receipt(0).retain(&mut ledger.completion_receipts);
+        receipt(1024).retain(&mut ledger.completion_receipts);
+        ledger.verify_shape().unwrap();
+        assert!(ledger.approvals.is_empty() && ledger.codes.is_empty());
+        assert!(
+            ledger
+                .completion_receipts
+                .iter()
+                .copied()
+                .eq((1..=1024).map(receipt))
+        );
+        ledger.completion_receipts.push(receipt(1025));
+        assert!(ledger.verify_shape().is_err());
+        ledger.completion_receipts.pop();
+        ledger.completion_receipts[0] = receipt(2);
+        assert!(ledger.verify_shape().is_err());
+    }
+
+    #[test]
+    fn pressure_skips_active_entries_and_retires_only_whole_redemption_groups() {
+        let mut codes = (0..=1024).map(|id| (id, false)).collect::<Vec<_>>();
+        let mut deliveries = vec![(None, false); 1025];
+        let full = admission_evictions(&codes, &deliveries);
+        assert!(full.codes.is_empty() && full.deliveries.is_empty());
+
+        codes[0].1 = true;
+        deliveries[0] = (Some(0), true);
+        deliveries[1] = (Some(0), false);
+        codes[2].1 = true;
+        codes[3].1 = true;
+        deliveries[2] = (Some(1), true); // active code: still needed for quota
+        deliveries[3] = (Some(2), true);
+        deliveries[4] = (Some(2), true);
+        deliveries[5] = (None, true);
+        let plan = admission_evictions(&codes, &deliveries);
+        assert_eq!(plan.codes, BTreeSet::from([2]));
+        assert_eq!(plan.deliveries, BTreeSet::from([3, 4]));
+
+        let manual = admission_evictions(&codes[..2], &[(None::<i32>, true); 1025]);
+        assert_eq!(manual.deliveries, BTreeSet::from([0]));
+    }
 
     #[test]
     fn control_archive_is_encrypted_and_bound_to_its_network_and_purpose() {

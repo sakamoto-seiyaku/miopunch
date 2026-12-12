@@ -1,8 +1,6 @@
 //! Terminal service ownership, using the existing admitted connection and ACL.
 use crate::{
-    business_channel::{
-        BusinessChannel, ChannelClass, ChannelContext, ChannelError, OpenBusy, RecoveryExpired,
-    },
+    business_channel::{BusinessChannel, ChannelClass, ChannelContext, OpenBusy},
     channel_stream::{BoundChannel, ReplacementSlot, accept_scoped_terminal},
     data_stream::DataStream,
     forwarding::{ChannelReady, ChannelRequest},
@@ -563,8 +561,8 @@ impl NativeTerminal {
     async fn serve_retained(
         &self,
         owner: &Operation,
-        mut transport: ServiceTransport,
-        mut stream: BoundChannel,
+        transport: ServiceTransport,
+        stream: BoundChannel,
         workspace: String,
         columns: u16,
         rows: u16,
@@ -618,7 +616,7 @@ impl NativeTerminal {
                 })
             }
         };
-        let mut replacements = match reservation {
+        let replacements = match reservation {
             Ok(incoming) => incoming,
             Err(ready) => {
                 stream.finish_open(ready).await?;
@@ -638,33 +636,29 @@ impl NativeTerminal {
         let (logical, read, write) = DataStream::local(terminal::MAX_BYTES);
         let channel = BusinessChannel::new(self.budget.clone(), ChannelClass::Terminal);
         let network = async {
-            loop {
-                let outcome = channel
-                    .accept_carrier(stream, &transport, async {
+            channel
+                .serve_provider(
+                    (transport, stream),
+                    replacements,
+                    "terminal channel ended",
+                    |next| {
+                        self.authorize(owner)?;
+                        self.attach_connection(owner, next.clone())?;
+                        Ok(next)
+                    },
+                    async |_transport: &ServiceTransport| {
                         #[cfg(feature = "nat-lab-test-hooks")]
                         while self.ready_paused.load(Ordering::SeqCst) {
                             tokio::select! {
                                 _ = self.ready_changed.notified() => {},
-                                error = transport.carrier_ended() => return Err(error),
+                                error = _transport.carrier_ended() => return Err(error),
                             }
                         }
                         Ok(())
-                    })
-                    .await;
-                match outcome {
-                    Ok(()) => return Ok(()),
-                    Err(ChannelError::Business(error)) => return Err(error.into()),
-                    Err(ChannelError::RecoveryExpired) => return Err(RecoveryExpired.into()),
-                    Err(ChannelError::NetworkInterrupted) => {}
-                }
-                let at = channel.begin_recovery();
-                (transport, stream) = tokio::time::timeout_at(at, replacements.recv())
-                    .await
-                    .map_err(|_| RecoveryExpired)?
-                    .ok_or("terminal channel ended")?;
-                self.authorize(owner)?;
-                self.attach_connection(owner, transport.clone())?;
-            }
+                    },
+                )
+                .await?;
+            Ok(())
         };
         let app = self.serve_attachment(owner, None, logical, client);
         // Cancel the carrier independently. The application must keep being

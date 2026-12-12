@@ -641,42 +641,123 @@ mod tests {
         tokio::join!(client.close(), server.close());
     }
 
-    #[test]
-    fn superseded_session_and_stream_loss_share_one_recovery_deadline() {
-        struct Replaced;
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn provider_retries_interrupted_ready_only_within_the_original_window() {
+        use crate::member_service::{MemberService, tests::pair_with_receive_window};
+        use std::{cell::Cell, time::Duration};
+
+        #[derive(Debug)]
+        struct Replaced(FlowEnd);
         impl ChannelTransport for Replaced {
             fn session_end(&self) -> Option<FlowEnd> {
                 Some(FlowEnd::Superseded)
             }
         }
 
-        let budget = ChannelContext::new(Default::default()).unwrap();
-        assert_eq!(budget.policy.recovery_ms, 60_000);
-        let channel = BusinessChannel::new(budget, ChannelClass::File);
-        let deadline = channel.begin_recovery();
+        let (client, server, local, _remote) = pair_with_receive_window(None).await;
+        let service = MemberService::FileChannel;
+        let (_, first, mut request) = ChannelStream::open_member(&local, service, None)
+            .await
+            .unwrap();
+        let (send, replacements) = tokio::sync::mpsc::channel(4);
         for end in [
-            FlowEnd::LocallyClosed,
             FlowEnd::Superseded,
             FlowEnd::Lost,
             FlowEnd::ClosedStream,
             FlowEnd::Eof,
         ] {
-            assert!(matches!(
-                carrier_end(&Replaced, end),
-                ChannelError::NetworkInterrupted
-            ));
-            assert_eq!(channel.begin_recovery(), deadline);
+            let (_, stream, retry) = ChannelStream::open_member(&local, service, Some(&request))
+                .await
+                .unwrap();
+            request = retry;
+            send.try_send((end, stream)).unwrap();
         }
-        let state = channel.state.lock().unwrap();
-        assert!(!state.progress.fin && !state.local_fin && !state.fin_acknowledged);
-        assert!(matches!(
-            carrier_end(&NoopTransport, FlowEnd::LocallyClosed),
-            ChannelError::Business(_)
-        ));
-        assert!(matches!(
-            carrier_end(&Replaced, FlowEnd::AdmissionDenied),
-            ChannelError::Business(_)
-        ));
+
+        let mut policy = crate::forwarding::ChannelPolicy::default();
+        assert_eq!(policy.recovery_ms, 60_000);
+        policy.recovery_ms = 1_000;
+        let channel = BusinessChannel::file_transfer(ChannelContext::new(policy).unwrap());
+        let bound = Cell::new(0);
+        let provider = channel.serve_provider(
+            (Replaced(FlowEnd::LocallyClosed), first),
+            replacements,
+            "slot closed",
+            |end| {
+                bound.set(bound.get() + 1);
+                Ok(Replaced(end))
+            },
+            async |carrier: &Replaced| {
+                if carrier.0 == FlowEnd::Superseded {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                }
+                Err(carrier_end(carrier, carrier.0.clone()))
+            },
+        );
+        // A fresh second window would last at least 1.6 s. Keep the slot open
+        // so the only way out after the fourth failed replacement is expiry.
+        let started = tokio::time::Instant::now();
+        let error = tokio::time::timeout(Duration::from_millis(1_350), provider)
+            .await
+            .expect("repeated interruptions extended the original window")
+            .unwrap_err();
+        assert!(error.is::<RecoveryExpired>());
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert_eq!(bound.get(), 4);
+        drop(send);
+        tokio::join!(client.close(), server.close());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn provider_stops_on_denial_local_close_or_revoked_binding_before_ready() {
+        use crate::member_service::{MemberService, tests::pair_with_receive_window};
+
+        #[derive(Debug)]
+        struct Carrier(Option<FlowEnd>);
+        impl ChannelTransport for Carrier {
+            fn session_end(&self) -> Option<FlowEnd> {
+                self.0.clone()
+            }
+        }
+
+        let (client, server, local, _remote) = pair_with_receive_window(None).await;
+        for (session, end) in [
+            (None, FlowEnd::LocallyClosed),
+            (Some(FlowEnd::Superseded), FlowEnd::AdmissionDenied),
+            (None, FlowEnd::Lost),
+        ] {
+            let service = MemberService::FileChannel;
+            let (_, first, request) = ChannelStream::open_member(&local, service, None)
+                .await
+                .unwrap();
+            let (_, retry, next) = ChannelStream::open_member(&local, service, Some(&request))
+                .await
+                .unwrap();
+            let (mut slot, replacements) = first.open_slot(&request).unwrap();
+            slot.reserve(&next, None).unwrap().send(((), retry));
+            let channel =
+                BusinessChannel::file_transfer(ChannelContext::new(Default::default()).unwrap());
+            let provider = channel.serve_provider(
+                (Carrier(session), first),
+                replacements,
+                "slot closed",
+                |()| Err(io::Error::from(io::ErrorKind::PermissionDenied).into()),
+                async |carrier| Err(carrier_end(carrier, end.clone())),
+            );
+            let error = tokio::time::timeout(std::time::Duration::from_secs(1), provider)
+                .await
+                .expect("denial must not wait out recovery")
+                .unwrap_err()
+                .downcast::<io::Error>()
+                .unwrap();
+            if end == FlowEnd::Lost {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            } else {
+                assert_eq!(classify_error(error.as_ref()), end);
+            }
+        }
+        tokio::join!(client.close(), server.close());
     }
 
     #[test]
@@ -1676,6 +1757,17 @@ impl BusinessChannel {
         }
     }
 
+    fn recovery_after(
+        &self,
+        error: ChannelError,
+    ) -> Result<n0_future::time::Instant, ChannelFailure> {
+        match error {
+            ChannelError::NetworkInterrupted => Ok(self.begin_recovery()),
+            ChannelError::Business(error) => Err(error.into()),
+            ChannelError::RecoveryExpired => Err(RecoveryExpired.into()),
+        }
+    }
+
     /// Run an established carrier to completion, or recover its original
     /// attachment within the channel's remaining window after a network cut.
     pub async fn carry_or_reopen<T, Ready, F>(
@@ -1688,14 +1780,47 @@ impl BusinessChannel {
         T: ChannelTransport,
         F: Future<Output = Result<(T, ChannelStream, Ready), ChannelFailure>>,
     {
-        match self.carry(stream, transport).await {
-            Ok(()) => return Ok(None),
-            Err(ChannelError::Business(error)) => return Err(error.into()),
-            Err(ChannelError::RecoveryExpired) => return Err(RecoveryExpired.into()),
-            Err(ChannelError::NetworkInterrupted) => {}
-        }
-        let (transport, stream, _) = reopen(self.begin_recovery()).await?;
+        let Err(error) = self.carry(stream, transport).await else {
+            return Ok(None);
+        };
+        let (transport, stream, _) = reopen(self.recovery_after(error)?).await?;
         Ok(Some((transport, stream)))
+    }
+
+    /// Drive the provider's already-bound first pair and any admitted replacements.
+    /// Only a network interruption enters recovery. Bind each successor to the
+    /// original owner before Ready; only completed reconciliation clears the clock.
+    /// The caller owns cancellation and what happens after the last carrier.
+    pub async fn serve_provider<T, C: ChannelTransport>(
+        &self,
+        (mut carrier, mut stream): (C, ChannelStream),
+        mut replacements: tokio::sync::mpsc::Receiver<(T, ChannelStream)>,
+        closed: impl Into<ChannelFailure>,
+        bind: impl Fn(T) -> Result<C, ChannelFailure>,
+        before_ready: impl AsyncFn(&C) -> Result<(), ChannelError>,
+    ) -> Result<C, ChannelFailure> {
+        loop {
+            let Err(error) = self
+                .accept_carrier(stream, &carrier, before_ready(&carrier))
+                .await
+            else {
+                return Ok(carrier);
+            };
+            let deadline = self.recovery_after(error)?;
+            let (next, pair) = tokio::select! {
+                biased;
+                _ = n0_future::time::sleep_until(deadline) => return Err(RecoveryExpired.into()),
+                next = replacements.recv() => match next {
+                    Some(pair) => pair,
+                    None => return Err(closed.into()),
+                },
+            };
+            if n0_future::time::Instant::now() >= deadline {
+                return Err(RecoveryExpired.into());
+            }
+            carrier = bind(next)?;
+            stream = pair;
+        }
     }
 
     pub async fn accept_carrier(

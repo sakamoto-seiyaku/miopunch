@@ -1186,6 +1186,15 @@ async fn clear_partial_and_abandon_persist_across_restart_and_signal_restart_req
 
 #[tokio::test]
 async fn transient_outage_within_recovery_window_completes_transparently_in_same_task() {
+    repeated_file_outage(false).await;
+}
+
+#[tokio::test]
+async fn revocation_during_second_outage_discards_partial_without_waiting_for_recovery() {
+    repeated_file_outage(true).await;
+}
+
+async fn repeated_file_outage(revoke: bool) {
     let relay = spawn_relay().await;
     let proxy = SwitchableRelay::start(relay.http_addr().unwrap(), 768 * 1024).await;
     let pair = FilePair::start(proxy.url.clone(), 15_000).await;
@@ -1245,8 +1254,67 @@ async fn transient_outage_within_recovery_window_completes_transparently_in_same
         sleep(Duration::from_millis(50)).await;
     }
 
-    // Restore the relay well inside recovery_ms; BusinessChannel must recover transparently
-    // without entering Paused or requiring manual Continue.
+    // Keep the rate cap until the replacement carries new bytes. The next
+    // cut must hit the same live task, not the already discarded first pair.
+    let before = task_for(pair.provider(), &id).unwrap();
+    let channel = before.transport.unwrap()["channel_id"].clone();
+    assert!(channel.is_string());
+    proxy.restore();
+    wait_for(
+        Duration::from_secs(15),
+        "first replacement advances the original task",
+        || {
+            let recv = task_for(pair.provider(), &id).unwrap();
+            let send = task_for(pair.consumer(), &id).unwrap();
+            for task in [&recv, &send] {
+                assert!(task.state.active(), "{task:?}");
+                let transport = task.transport.as_ref().unwrap();
+                assert_eq!(transport["channel_id"], channel);
+                if transport["channel_carrier_replacements"].as_u64().unwrap() == 0 {
+                    return false;
+                }
+            }
+            recv.bytes > before.bytes && recv.bytes < recv.size
+        },
+        || format!("receiver={:?}", task_for(pair.provider(), &id)),
+    )
+    .await;
+    proxy.cut();
+    pair.consumer().disconnect_file(&id).unwrap();
+    pair.provider().disconnect_file(&id).unwrap();
+
+    if revoke {
+        let provider = pair.provider();
+        timeout(Duration::from_secs(5), async {
+            provider
+                .set_local_service_peer_rule(
+                    service_policy::Service::Files,
+                    pair.consumer().status().await.node.node_id,
+                    false,
+                )
+                .await
+                .unwrap();
+            loop {
+                let task = task_for(provider, &id).unwrap();
+                assert!(task.receipt.is_none());
+                if task.state.terminal() {
+                    assert_eq!(task.error, Some(FileError::AccessRevoked));
+                    if std::fs::read_dir(&pair.inbox).unwrap().next().is_none() {
+                        break;
+                    }
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("revocation waited for recovery");
+        proxy.restore();
+        pair.close().await;
+        proxy.shutdown();
+        relay.shutdown().await.unwrap();
+        return;
+    }
+
     proxy.set_rate(0);
     proxy.restore();
     wait_for(
@@ -1306,19 +1374,20 @@ async fn transient_outage_within_recovery_window_completes_transparently_in_same
         .transport
         .as_ref()
         .expect("receiver transport status");
-    assert_eq!(send_transport["channel_id"], recv_transport["channel_id"]);
+    assert_eq!(send_transport["channel_id"], channel);
+    assert_eq!(recv_transport["channel_id"], channel);
     assert!(
         send_transport["channel_carrier_replacements"]
             .as_u64()
             .unwrap_or(0)
-            >= 1,
+            >= 2,
         "sender must have replaced carrier via BusinessChannel: {send_transport:?}"
     );
     assert!(
         recv_transport["channel_carrier_replacements"]
             .as_u64()
             .unwrap_or(0)
-            >= 1,
+            >= 2,
         "receiver must have replaced carrier via BusinessChannel: {recv_transport:?}"
     );
 

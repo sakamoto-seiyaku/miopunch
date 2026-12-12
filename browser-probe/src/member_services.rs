@@ -2,12 +2,15 @@
 use super::*;
 use crate::{
     channel_stream::{BoundChannel, ChannelHandle, Pairings, open_scoped_terminal},
+    connection_coordinator::{AttemptContext, ConnectError, ContactDialFailure as Failure},
     data_stream::DataStream,
     forwarding::ChannelRequest,
 };
 use iroh::endpoint::{MemberConnection, MemberStream, MemberStreamLease, StreamControl};
 use miocube_core::transport_flow::{self, FlowEnd, classify_connection_error};
-use std::io;
+use n0_future::time::Instant;
+use std::{cell::RefCell, collections::BTreeMap, io, rc::Rc};
+use tokio_util::sync::CancellationToken;
 
 pub(super) use crate::member_service::FUSED_MEMBER_ALPN;
 use crate::member_service::MemberService;
@@ -291,9 +294,7 @@ impl AuthenticatedControl for ServiceConnection {
     }
 }
 
-fn member_failure(error: io::Error) -> crate::connection_coordinator::ContactDialFailure {
-    use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
-
+fn member_failure(error: io::Error) -> Failure {
     if transport_flow::classify_error(&error) == FlowEnd::AdmissionDenied {
         return Failure::Terminal(ConnectError::IdentityOrAdmissionRejected);
     }
@@ -314,20 +315,104 @@ enum ServiceContact {
     Member(MemberConnection),
 }
 
+// Fusion already joins member waiters and owns their shared dial. Only
+// dedicated guest connections need a queue, shared by all services on a node.
+#[derive(Default)]
+pub(super) struct ServiceDials {
+    guests: RefCell<BTreeMap<iroh::EndpointId, Rc<tokio::sync::Mutex<()>>>>,
+    #[cfg(feature = "miocube-test-hooks")]
+    pub(super) hold_web: std::cell::Cell<Option<iroh::EndpointId>>,
+}
+
+struct GuestDial<'a> {
+    dials: &'a ServiceDials,
+    peer: iroh::EndpointId,
+    queue: Rc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for GuestDial<'_> {
+    fn drop(&mut self) {
+        // The registry and this last caller are the only remaining owners.
+        // The borrowed lock (or pending lock future) drops before this ticket.
+        if Rc::strong_count(&self.queue) == 2 {
+            self.dials.guests.borrow_mut().remove(&self.peer);
+        }
+    }
+}
+
+impl ServiceDials {
+    fn guest(&self, peer: iroh::EndpointId) -> GuestDial<'_> {
+        GuestDial {
+            dials: self,
+            peer,
+            queue: self.guests.borrow_mut().entry(peer).or_default().clone(),
+        }
+    }
+
+    async fn setup<T>(
+        &self,
+        guest: Option<iroh::EndpointId>,
+        attempt: &AttemptContext,
+        work: impl AsyncFnOnce(AttemptContext) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let check_deadline = || {
+            if Instant::now() >= attempt.deadline {
+                Err(Failure::Unavailable(ConnectError::DeadlineExceeded))
+            } else {
+                Ok(())
+            }
+        };
+        let setup = async {
+            check_deadline()?;
+            let ticket = guest.map(|peer| self.guest(peer));
+            let _guard = if let Some(ticket) = &ticket {
+                let guard = ticket.queue.lock().await;
+                check_deadline()?;
+                Some(guard)
+            } else {
+                None
+            };
+            let opened = work(attempt.clone()).await?;
+            // A resumed browser task can beat its overdue timer callback.
+            check_deadline()?;
+            Ok(opened)
+        };
+        tokio::select! {
+            biased;
+            _ = attempt.cancellation.cancelled() => Err(Failure::Terminal(ConnectError::Cancelled)),
+            _ = n0_future::time::sleep_until(attempt.deadline) => Err(Failure::Unavailable(ConnectError::DeadlineExceeded)),
+            result = setup => result,
+        }
+    }
+}
+
+fn guest_scope(saved: &SavedNode, peer: iroh::EndpointId, alpn: &[u8]) -> Result<bool, Failure> {
+    if !BrowserGate::permits(saved, peer, alpn) {
+        return Err(Failure::Terminal(ConnectError::IdentityOrAdmissionRejected));
+    }
+    Ok(saved.guest.is_some() || saved.guest_pair(peer, alpn))
+}
+
 #[derive(Clone)]
 pub(super) struct ServiceDialer {
     member: iroh::endpoint::MemberFusionEndpoint,
     coordinator: crate::connection_coordinator::ConnectionCoordinator,
     gate: BrowserGate,
     relay: crate::shared_member_relay::MemberRelay,
+    dials: Rc<ServiceDials>,
+    budget: Duration,
 }
 impl ServiceDialer {
+    // Capture before spawning a request owner, not when it first gets polled.
+    pub(super) fn submit(&self, cancel: &CancellationToken) -> AttemptContext {
+        AttemptContext::new(Instant::now() + self.budget, cancel.clone())
+    }
+
     pub(super) async fn acquire_member(
         &self,
         address: EndpointAddr,
         alpn: &[u8],
-    ) -> Result<MemberConnection, crate::connection_coordinator::ContactDialFailure> {
-        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
+    ) -> Result<MemberConnection, Failure> {
         use futures_util::StreamExt;
         let candidates = futures_util::stream::iter(self.relay.candidates(address.id)).flatten();
         let member = self
@@ -340,93 +425,85 @@ impl ServiceDialer {
             .installed()
             .await
             .map_err(|_| Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))?;
-        if !BrowserGate::permits(&saved, address.id, alpn) {
+        if guest_scope(&saved, address.id, alpn)? {
             return Err(Failure::Terminal(ConnectError::IdentityOrAdmissionRejected));
         }
         Ok(member)
-    }
-
-    async fn contact(
-        &self,
-        address: EndpointAddr,
-        alpn: &[u8],
-        deadline: n0_future::time::Instant,
-        cancel: tokio_util::sync::CancellationToken,
-    ) -> Result<ServiceContact, crate::connection_coordinator::ContactDialFailure> {
-        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
-        let saved = self
-            .gate
-            .installed()
-            .await
-            .map_err(|_| Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))?;
-        if !BrowserGate::permits(&saved, address.id, alpn) {
-            return Err(Failure::Terminal(ConnectError::IdentityOrAdmissionRejected));
-        }
-        if saved.guest.is_some() || saved.guest_pair(address.id, alpn) {
-            return self
-                .coordinator
-                .connect_alpn_classified(
-                    address,
-                    alpn,
-                    crate::connection_coordinator::AttemptContext::new(deadline, cancel),
-                )
-                .await
-                .map(ServiceContact::Legacy);
-        }
-        self.acquire_member(address, alpn)
-            .await
-            .map(ServiceContact::Member)
     }
 
     async fn open_with<T>(
         &self,
         address: EndpointAddr,
         alpn: &[u8],
-        deadline: n0_future::time::Instant,
-        cancel: tokio_util::sync::CancellationToken,
-        open: impl AsyncFnOnce(
-            ServiceContact,
-        ) -> Result<T, crate::connection_coordinator::ContactDialFailure>,
-    ) -> Result<T, crate::connection_coordinator::ContactDialFailure> {
-        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
-        let work = async {
-            let contact = self
-                .contact(address, alpn, deadline, cancel.clone())
-                .await?;
-            open(contact).await
+        attempt: AttemptContext,
+        open: impl AsyncFnOnce(ServiceContact) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let denied = |_| Failure::Terminal(ConnectError::IdentityOrAdmissionRejected);
+        let peer = address.id;
+        let guest = {
+            let saved = self.gate.service_snapshot().map_err(denied)?;
+            saved.guest.is_some() || saved.guest_pair(peer, alpn)
         };
-        tokio::select! {
-            _ = cancel.cancelled() => Err(Failure::Terminal(ConnectError::Cancelled)),
-            result = n0_future::time::timeout(deadline.saturating_duration_since(n0_future::time::Instant::now()), work)
-                => result.unwrap_or(Err(Failure::Unavailable(ConnectError::DeadlineExceeded))),
-        }
+        self.dials
+            .setup(guest.then_some(peer), &attempt, async |attempt| {
+                // The snapshot only selects a queue. Check installed access
+                // after waiting and never switch admission scopes mid-dial.
+                let saved = self.gate.installed().await.map_err(denied)?;
+                if guest_scope(&saved, peer, alpn)? != guest {
+                    return Err(Failure::Terminal(ConnectError::IdentityOrAdmissionRejected));
+                }
+                drop(saved);
+                #[cfg(feature = "miocube-test-hooks")]
+                if alpn == crate::web::WEB_ALPN && self.dials.hold_web.get() == Some(peer) {
+                    self.dials.hold_web.set(None);
+                    std::future::pending::<()>().await;
+                }
+                let contact = if guest {
+                    ServiceContact::Legacy(
+                        self.coordinator
+                            .connect_alpn_classified(address, alpn, attempt)
+                            .await?,
+                    )
+                } else {
+                    ServiceContact::Member(self.acquire_member(address, alpn).await?)
+                };
+                open(contact).await
+            })
+            .await
     }
 
-    pub(super) async fn connect_classified(
+    async fn single(
+        &self,
+        contact: ServiceContact,
+        alpn: &[u8],
+    ) -> Result<ServiceConnection, Failure> {
+        let member = match contact {
+            ServiceContact::Legacy(connection) => return Ok(ServiceConnection::Legacy(connection)),
+            ServiceContact::Member(member) => member,
+        };
+        let service = MemberService::from_alpn(alpn)
+            .ok_or(Failure::Terminal(ConnectError::ProtocolUnsupported))?;
+        let stream = service.open(&member).await.map_err(member_failure)?;
+        let transport = ServiceConnection::member(member, stream);
+        transport
+            .track(&self.gate, alpn)
+            .map_err(|_| Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))?;
+        Ok(transport)
+    }
+
+    pub(super) async fn open_stream(
         &self,
         address: EndpointAddr,
         alpn: &[u8],
-        deadline: n0_future::time::Instant,
-        cancel: tokio_util::sync::CancellationToken,
-    ) -> Result<ServiceConnection, crate::connection_coordinator::ContactDialFailure> {
-        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
-        self.open_with(address, alpn, deadline, cancel, async |contact| {
-            let member = match contact {
-                ServiceContact::Legacy(connection) => {
-                    return Ok(ServiceConnection::Legacy(connection));
-                }
-                ServiceContact::Member(member) => member,
-            };
-            let service = MemberService::from_alpn(alpn)
-                .ok_or(Failure::Terminal(ConnectError::ProtocolUnsupported))?;
-            let stream = service.open(&member).await.map_err(member_failure)?;
-            let transport = ServiceConnection::member(member, stream);
-            transport
-                .track(&self.gate, alpn)
-                .map_err(|_| Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))?;
-            Ok(transport)
+        attempt: AttemptContext,
+    ) -> Result<(ServiceConnection, DataStream), JsValue> {
+        self.open_with(address, alpn, attempt, async |contact| {
+            let connection = self.single(contact, alpn).await?;
+            let stream = connection.stream(true).await.map_err(member_failure)?;
+            Ok((connection, stream))
         })
         .await
+        .map_err(|failure| error(failure.error()))
     }
 
     async fn pair(
@@ -438,7 +515,6 @@ impl ServiceDialer {
         (ServiceConnection, BoundChannel, ChannelRequest),
         crate::connection_coordinator::ContactDialFailure,
     > {
-        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
         let (handle, stream, request) = BoundChannel::open_member(&member, service, previous)
             .await
             .map_err(member_failure)?;
@@ -459,12 +535,10 @@ impl ServiceDialer {
         (ServiceConnection, Option<(BoundChannel, ChannelRequest)>),
         crate::connection_coordinator::ContactDialFailure,
     > {
-        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
         self.open_with(
             address,
             crate::file_transfer::FILE_ALPN,
-            deadline,
-            cancel,
+            AttemptContext::new(deadline, cancel),
             async |contact| match contact {
                 ServiceContact::Legacy(connection) if previous.is_none() => {
                     Ok((connection.into(), None))
@@ -493,7 +567,7 @@ impl ServiceDialer {
         crate::file_transfer::channel::Carrier<ServiceConnection>,
         crate::business_channel::ChannelFailure,
     > {
-        use crate::connection_coordinator::{ConnectError, ContactDialFailure};
+        use crate::connection_coordinator::ContactDialFailure;
         let mut previous = previous.clone();
         loop {
             match self
@@ -531,19 +605,16 @@ impl ServiceDialer {
     pub(super) async fn terminal_channel(
         &self,
         address: EndpointAddr,
-        deadline: n0_future::time::Instant,
-        cancel: tokio_util::sync::CancellationToken,
+        attempt: AttemptContext,
         previous: Option<&ChannelRequest>,
     ) -> Result<
         (ServiceConnection, BoundChannel, ChannelRequest),
         crate::connection_coordinator::ContactDialFailure,
     > {
-        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
         self.open_with(
             address,
             crate::terminal::TERMINAL_ALPN,
-            deadline,
-            cancel,
+            attempt,
             async |contact| match contact {
                 ServiceContact::Legacy(connection) => {
                     let (stream, request) = open_scoped_terminal(&connection, previous)
@@ -570,12 +641,10 @@ impl ServiceDialer {
         (ServiceConnection, Option<(BoundChannel, ChannelRequest)>),
         crate::connection_coordinator::ContactDialFailure,
     > {
-        use crate::connection_coordinator::{ConnectError, ContactDialFailure as Failure};
         self.open_with(
             address,
             crate::forwarding::TCP_ALPN,
-            deadline,
-            cancel,
+            AttemptContext::new(deadline, cancel),
             async |contact| match contact {
                 ServiceContact::Legacy(connection) if previous.is_none() => {
                     Ok((ServiceConnection::Legacy(connection), None))
@@ -604,7 +673,7 @@ impl ServiceDialer {
         (ServiceConnection, BoundChannel, ChannelRequest),
         crate::business_channel::ChannelFailure,
     > {
-        use crate::connection_coordinator::{ConnectError, ContactDialFailure};
+        use crate::connection_coordinator::ContactDialFailure;
         let mut previous = previous.clone();
         loop {
             match self
@@ -633,26 +702,107 @@ impl ServiceDialer {
             }
         }
     }
+}
+#[cfg(test)]
+mod dial_tests {
+    use super::*;
+    use crate::management_action::ManagementAction;
+    use futures_util::FutureExt;
 
-    pub(super) async fn connect(
-        &self,
-        address: EndpointAddr,
-        alpn: &[u8],
-        deadline: n0_future::time::Instant,
-        cancel: tokio_util::sync::CancellationToken,
-    ) -> Result<ServiceConnection, JsValue> {
-        match self
-            .connect_classified(address, alpn, deadline, cancel)
-            .await
-        {
-            Ok(connection) => Ok(connection),
-            Err(
-                crate::connection_coordinator::ContactDialFailure::Unavailable(cause)
-                | crate::connection_coordinator::ContactDialFailure::Terminal(cause),
-            ) => Err(error(cause)),
+    fn attempt() -> AttemptContext {
+        AttemptContext::new(
+            Instant::now() + Duration::from_secs(30),
+            CancellationToken::new(),
+        )
+    }
+
+    #[test]
+    fn queued_cancel_only_removes_that_guest_waiter() {
+        let dials = ServiceDials::default();
+        let a = SecretKey::from_bytes(&[1; 32]).public();
+        let b = SecretKey::from_bytes(&[2; 32]).public();
+        let first = attempt();
+        let cancelled = attempt();
+        let last = attempt();
+        let mut stalled = std::pin::pin!(dials.setup(Some(a), &first, async |_| {
+            std::future::pending::<Result<(), Failure>>().await
+        }));
+        assert!(stalled.as_mut().now_or_never().is_none());
+        let mut middle = std::pin::pin!(dials.setup(Some(a), &cancelled, async |_| Ok(())));
+        let mut waiting =
+            std::pin::pin!(dials.setup(Some(a), &last, async |turn| Ok(turn.deadline)));
+        assert!(middle.as_mut().now_or_never().is_none());
+        assert!(waiting.as_mut().now_or_never().is_none());
+        cancelled.cancellation.cancel();
+        assert!(matches!(
+            middle.now_or_never(),
+            Some(Err(Failure::Terminal(ConnectError::Cancelled)))
+        ));
+        assert!(waiting.as_mut().now_or_never().is_none());
+        for other in [Some(b), None] {
+            assert!(matches!(
+                dials.setup(other, &last, async |_| Ok(())).now_or_never(),
+                Some(Ok(()))
+            ));
+        }
+        first.cancellation.cancel();
+        assert!(matches!(
+            stalled.now_or_never(),
+            Some(Err(Failure::Terminal(ConnectError::Cancelled)))
+        ));
+        // The next contact gets the submission deadline, not a fresh budget.
+        assert!(matches!(waiting.now_or_never(), Some(Ok(at)) if at == last.deadline));
+        assert!(dials.guests.borrow().is_empty());
+    }
+
+    #[test]
+    fn expired_submission_never_starts_contact_even_with_a_busy_guest_queue() {
+        let dials = ServiceDials::default();
+        let peer = SecretKey::from_bytes(&[3; 32]).public();
+        let ticket = dials.guest(peer);
+        let _busy = ticket.queue.try_lock().unwrap();
+        let expired = AttemptContext::new(Instant::now(), CancellationToken::new());
+        for target in [Some(peer), None] {
+            let result = dials
+                .setup::<()>(target, &expired, async |_| panic!("started expired dial"))
+                .now_or_never();
+            assert!(matches!(
+                result,
+                Some(Err(Failure::Unavailable(ConnectError::DeadlineExceeded)))
+            ));
         }
     }
+
+    #[test]
+    fn revoked_web_member_cannot_start_a_previously_permitted_dial() {
+        let admin = SigningKey::generate();
+        let peer = SigningKey::generate().verifying_key();
+        let id = iroh::EndpointId::from_bytes(peer.as_bytes()).unwrap();
+        let mut saved = SavedNode::fresh(*admin.as_bytes());
+        saved.create().unwrap();
+        saved.recovery_exported = true;
+        saved.recovery_saved = true;
+        let auth = saved.management_view().unwrap().unwrap();
+        let add = saved
+            .author_action(&auth, &admin, ManagementAction::AddMember(peer))
+            .unwrap();
+        let saved = saved.merge_records(vec![(add, None)]).unwrap();
+        assert!(matches!(
+            guest_scope(&saved, id, crate::web::WEB_ALPN),
+            Ok(false)
+        ));
+        let auth = saved.management_view().unwrap().unwrap();
+        let remove = saved
+            .author_action(&auth, &admin, ManagementAction::RemoveMember(peer))
+            .unwrap();
+        let revoked = saved.merge_records(vec![(remove, None)]).unwrap();
+        assert!(matches!(
+            guest_scope(&revoked, id, crate::web::WEB_ALPN),
+            Err(Failure::Terminal(ConnectError::IdentityOrAdmissionRejected))
+        ));
+    }
 }
+
 impl BrowserNetwork {
     pub(super) fn service_dialer(&self) -> ServiceDialer {
         ServiceDialer {
@@ -660,6 +810,8 @@ impl BrowserNetwork {
             coordinator: self.connection_coordinator(),
             gate: self.gate.clone(),
             relay: self.member_relay.clone(),
+            dials: self.web.service_dials.clone(),
+            budget: self.caller_budget,
         }
     }
     pub(super) async fn connect_service(
@@ -669,14 +821,14 @@ impl BrowserNetwork {
     ) -> Result<ServiceConnection, JsValue> {
         self.check_store().await?;
         let address = self.service_target_address(peer)?;
-        self.service_dialer()
-            .connect(
-                address,
-                alpn,
-                n0_future::time::Instant::now() + self.caller_budget,
-                tokio_util::sync::CancellationToken::new(),
-            )
+        let dialer = self.service_dialer();
+        let attempt = dialer.submit(&CancellationToken::new());
+        dialer
+            .open_with(address, alpn, attempt, async |contact| {
+                dialer.single(contact, alpn).await
+            })
             .await
+            .map_err(|failure| error(failure.error()))
     }
 
     pub(super) fn service_target_address(

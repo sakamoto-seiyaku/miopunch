@@ -265,9 +265,7 @@ pub trait WindowsVideoPresenter: Send + 'static {
 
     fn open_decoder(&self, codec: Codec) -> io::Result<Self::Decoder>;
     fn resize(&mut self, width: u32, height: u32) -> io::Result<()>;
-    fn set_expected_size(&mut self, _width: u32, _height: u32) -> io::Result<()> {
-        Ok(())
-    }
+    fn set_expected_size(&mut self, width: u32, height: u32) -> io::Result<()>;
     fn present_last(&mut self, vsync: bool) -> io::Result<()>;
     fn clear(&mut self, vsync: bool) -> io::Result<()>;
     fn recover(&mut self, width: u32, height: u32) -> io::Result<()>;
@@ -520,10 +518,7 @@ async fn play<P: WindowsVideoPresenter>(
         Err(error) => {
             window.close();
             let _ = window.join();
-            return Err(Box::new(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("D3D11 presenter initialization failed: {error}"),
-            )));
+            return Err(error.into());
         }
     };
 
@@ -677,12 +672,7 @@ async fn play<P: WindowsVideoPresenter>(
             Some(p) => p,
             None => {
                 let (w, h) = window.client_size();
-                open_presenter(hwnd, w.max(1), h.max(1)).map_err(|error| {
-                    Box::new(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!("D3D11 presenter reopen failed: {error}"),
-                    )) as ClientError
-                })?
+                open_presenter(hwnd, w.max(1), h.max(1))?
             }
         };
 
@@ -1232,20 +1222,7 @@ fn open_and_validate_decoder<P: WindowsVideoPresenter>(
     status: &PlaybackStatus,
     stop: &CancellationToken,
 ) -> io::Result<P::Decoder> {
-    let decoder = if product {
-        presenter.open_decoder(codec).map_err(|error| {
-            if is_device_lost(&error) {
-                error
-            } else {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("{} hardware decode: {error}", codec.label()),
-                )
-            }
-        })?
-    } else {
-        presenter.open_decoder(codec)?
-    };
+    let decoder = presenter.open_decoder(codec)?;
     if product {
         let info = decoder.hardware_session();
         validate_decoder(
@@ -1292,6 +1269,16 @@ impl DecodeWorkerState {
             skipped_present_in_burst: false,
             last_catch_up: None,
         }
+    }
+
+    fn accepts_visible_size(&self, width: u32, height: u32) -> bool {
+        let (expected_w, expected_h) = self.expected_size;
+        (width, height) == self.expected_size
+            || (self.active_codec == Codec::Av1
+                && width >= expected_w
+                && height >= expected_h
+                && width - expected_w < 64
+                && height - expected_h < 64)
     }
 
     fn reset_decode_tracking(&mut self) {
@@ -1643,16 +1630,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         )?;
                         continue;
                     }
-                    Err(error) => {
-                        return Err(if product && error.kind() == io::ErrorKind::Other {
-                            io::Error::new(
-                                io::ErrorKind::Unsupported,
-                                format!("{} hardware decode: {error}", state.active_codec.label()),
-                            )
-                        } else {
-                            error
-                        });
-                    }
+                    Err(error) => return Err(error),
                 };
                 let mut any_presented = false;
                 if catch_up_only && !presented_frames.is_empty() {
@@ -1684,15 +1662,9 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             &info.implementation,
                             &picture.hardware.format,
                         )?;
-                        let dims_ok = (picture.visible_width, picture.visible_height)
-                            == state.expected_size
-                            || (state.active_codec == Codec::Av1
-                                && picture.visible_width >= state.expected_size.0
-                                && picture.visible_height >= state.expected_size.1
-                                && picture.visible_width - state.expected_size.0 < 64
-                                && picture.visible_height - state.expected_size.1 < 64);
                         if picture.hardware.adapter_luid != info.adapter.luid
-                            || !dims_ok
+                            || !state
+                                .accepts_visible_size(picture.visible_width, picture.visible_height)
                             || picture.hardware.texture_width < picture.visible_width
                             || picture.hardware.texture_height < picture.visible_height
                         {
@@ -2727,24 +2699,33 @@ mod tests {
         }
     }
 
+    struct BridgeFault(i32, &'static str);
+
+    impl BridgeFault {
+        fn into_error(self) -> io::Error {
+            HwBackend::error_from_status(self.0, self.1.to_owned())
+        }
+    }
+
     #[derive(Default)]
     struct MockPresenter {
-        open_results: Mutex<VecDeque<io::Result<()>>>,
+        open_results: Mutex<VecDeque<Result<(), BridgeFault>>>,
         open_codecs: Mutex<Vec<Codec>>,
         recover_calls: Vec<(u32, u32)>,
         expected_sizes: Vec<(u32, u32)>,
         resize_calls: Vec<(u32, u32)>,
         present_last_calls: Vec<bool>,
         clear_calls: Vec<bool>,
-        resize_result: Option<io::Error>,
-        present_last_result: Option<io::Error>,
+        resize_fault: Option<BridgeFault>,
+        present_last_fault: Option<BridgeFault>,
     }
 
     impl MockPresenter {
-        fn device_lost_error() -> io::Error {
-            io::Error::other(miocube_windows_media::DeviceLostError(
-                "DXGI_ERROR_DEVICE_REMOVED (0x887a0005)".to_string(),
-            ))
+        fn fail_next_open(&self, status: i32, diagnostic: &'static str) {
+            self.open_results
+                .lock()
+                .unwrap()
+                .push_back(Err(BridgeFault(status, diagnostic)));
         }
 
         fn session_info(codec: Codec) -> HardwareSessionInfo {
@@ -2777,8 +2758,8 @@ mod tests {
 
         fn open_decoder(&self, codec: Codec) -> io::Result<Self::Decoder> {
             self.open_codecs.lock().unwrap().push(codec);
-            if let Some(res) = self.open_results.lock().unwrap().pop_front() {
-                res?;
+            if let Some(Err(fault)) = self.open_results.lock().unwrap().pop_front() {
+                return Err(fault.into_error());
             }
             Ok(MockDecoder {
                 info: Self::session_info(codec),
@@ -2787,8 +2768,8 @@ mod tests {
 
         fn resize(&mut self, width: u32, height: u32) -> io::Result<()> {
             self.resize_calls.push((width, height));
-            if let Some(err) = self.resize_result.take() {
-                return Err(err);
+            if let Some(fault) = self.resize_fault.take() {
+                return Err(fault.into_error());
             }
             Ok(())
         }
@@ -2800,8 +2781,8 @@ mod tests {
 
         fn present_last(&mut self, vsync: bool) -> io::Result<()> {
             self.present_last_calls.push(vsync);
-            if let Some(err) = self.present_last_result.take() {
-                return Err(err);
+            if let Some(fault) = self.present_last_fault.take() {
+                return Err(fault.into_error());
             }
             Ok(())
         }
@@ -2819,19 +2800,20 @@ mod tests {
 
     #[tokio::test]
     async fn worker_startup_recovers_from_device_lost_on_reused_presenter() {
+        for codec in [Codec::H264, Codec::Av1] {
+            check_startup_recovery(codec).await;
+        }
+    }
+
+    async fn check_startup_recovery(codec: Codec) {
         let mut presenter = MockPresenter::default();
-        presenter
-            .open_results
-            .lock()
-            .unwrap()
-            .push_back(Err(MockPresenter::device_lost_error()));
-        presenter.open_results.lock().unwrap().push_back(Ok(()));
+        presenter.fail_next_open(HwBackend::ERR_DEVICE_LOST, "shared device unavailable");
 
         let status = PlaybackStatus::default();
         let stop = CancellationToken::new();
-        let mailbox = DecodeMailbox::new(1, Codec::H264);
+        let mailbox = DecodeMailbox::new(1, codec);
         let keyframes = KeyframeRequestSlot::default();
-        let mut state = DecodeWorkerState::new(Codec::H264, 1, 3, (1920, 1080), (1280, 720));
+        let mut state = DecodeWorkerState::new(codec, 1, 3, (1920, 1080), (1280, 720));
         let mut decoder = None;
 
         state
@@ -2849,12 +2831,12 @@ mod tests {
 
         assert!(decoder.is_some());
         assert_eq!(presenter.recover_calls, vec![(1280, 720)]);
-        assert_eq!(
-            *presenter.open_codecs.lock().unwrap(),
-            vec![Codec::H264, Codec::H264]
-        );
+        assert_eq!(*presenter.open_codecs.lock().unwrap(), vec![codec, codec]);
         assert_eq!(presenter.expected_sizes, vec![(1920, 1080), (1920, 1080)]);
-        assert_eq!(status.snapshot().decoder, Some(Codec::H264));
+        assert!(state.accepts_visible_size(1920, 1080));
+        assert_eq!(state.accepts_visible_size(1920, 1082), codec == Codec::Av1);
+        assert!(!state.accepts_visible_size(1920, 1144));
+        assert_eq!(status.snapshot().decoder, Some(codec));
         assert_eq!(keyframes.recv().await, (3, KeyframeReason::DecoderError));
     }
 
@@ -2862,12 +2844,7 @@ mod tests {
     async fn reset_epoch_recovers_from_device_lost_and_requests_new_epoch_keyframe() {
         let mut presenter = MockPresenter::default();
         presenter.open_results.lock().unwrap().push_back(Ok(()));
-        presenter
-            .open_results
-            .lock()
-            .unwrap()
-            .push_back(Err(MockPresenter::device_lost_error()));
-        presenter.open_results.lock().unwrap().push_back(Ok(()));
+        presenter.fail_next_open(HwBackend::ERR_DEVICE_LOST, "shared device unavailable");
 
         let status = PlaybackStatus::default();
         let stop = CancellationToken::new();
@@ -2892,6 +2869,11 @@ mod tests {
 
         // Queue a ResetEpoch + new-epoch IDR before handling the reset.
         assert!(mailbox.push_reset(2, 5, Codec::Hevc, (2560, 1440)));
+        // Neither the old generation's IDR nor a dependent frame can make
+        // the new generation live before its own keyframe arrives.
+        mailbox.push_frame(1, test_frame(0, true), Instant::now());
+        mailbox.push_frame(2, test_frame(1, false), Instant::now());
+        assert!(mailbox.inner.0.lock().unwrap().frames.is_empty());
         let mut hevc_idr = test_frame(0, true);
         hevc_idr.data = super::super::session_tests::sample_keyframe(Codec::Hevc);
         assert_eq!(
@@ -2944,11 +2926,10 @@ mod tests {
     #[test]
     fn open_or_recover_decoder_propagates_non_device_lost_errors_without_recovery() {
         let mut presenter = MockPresenter::default();
-        presenter
-            .open_results
-            .lock()
-            .unwrap()
-            .push_back(Err(io::Error::other("unsupported profile")));
+        presenter.fail_next_open(
+            HwBackend::ERR_UNSUPPORTED,
+            "unsupported profile (previous device: HRESULT 0x887A0005)",
+        );
 
         let status = PlaybackStatus::default();
         let stop = CancellationToken::new();
@@ -2970,6 +2951,7 @@ mod tests {
             )
             .expect_err("non-device-lost error must fail");
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(*presenter.open_codecs.lock().unwrap(), vec![Codec::Av1]);
         assert!(presenter.recover_calls.is_empty());
         assert!(decoder.is_none());
     }
@@ -2984,13 +2966,14 @@ mod tests {
         assert!(p.clear_calls.is_empty());
 
         // Device loss on present_last drops the presenter so next attempt reopens cleanly.
-        presenter.as_mut().unwrap().present_last_result = Some(MockPresenter::device_lost_error());
+        presenter.as_mut().unwrap().present_last_fault =
+            Some(BridgeFault(HwBackend::ERR_DEVICE_LOST, "present failed"));
         resize_idle_presenter(&mut presenter, 1440, 900, false, true);
         assert!(presenter.is_none());
 
         // Device loss on resize itself also drops the presenter.
         let mut presenter2 = Some(MockPresenter {
-            resize_result: Some(MockPresenter::device_lost_error()),
+            resize_fault: Some(BridgeFault(HwBackend::ERR_DEVICE_LOST, "")),
             ..MockPresenter::default()
         });
         resize_idle_presenter(&mut presenter2, 1600, 900, true, false);

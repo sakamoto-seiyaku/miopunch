@@ -1309,6 +1309,7 @@ impl NativeClient {
         runtime
             .virtual_network
             .update_device_names(&node.device_naming.names);
+        drop(node);
         runtime.virtual_network.status()
     }
 

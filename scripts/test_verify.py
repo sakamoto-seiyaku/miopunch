@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Regression checks for the verification driver."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -13,10 +15,12 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cargo_cache as cache
 import verify
 from verify import ProcessPipe
 
 
+PROJECT = verify.ROOT
 STACK_CASES = (
     (None, None, "16777216", "16777216"),
     ("33554432", None, "33554432", "33554432"),
@@ -25,6 +29,13 @@ STACK_CASES = (
     ("33554432", "67108864", "33554432", "67108864"),
     ("33554432", "1048576", "33554432", "1048576"),
 )
+
+
+def script(path, body):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!{sys.executable} -S\n" + body)
+    path.chmod(0o755)
+    return path
 
 
 class TestRunnerTests(unittest.TestCase):
@@ -69,43 +80,279 @@ class TestRunnerTests(unittest.TestCase):
                     os.environ["RUST_TEST_STACK"] = value
                 if minimum is not None:
                     os.environ["RUST_MIN_STACK"] = minimum
-                observed = []
-
-                def run(argv, **kwargs):
-                    observed.append((argv, kwargs["env"]))
-                    kwargs["stdout"].write("test result: ok. 1 passed\n")
-                    return SimpleNamespace(returncode=0)
-
-                with patch("verify.subprocess.run", side_effect=run):
-                    result = verify.run_shard("suite/module", "/worker", ["module::test"],
-                                              Path(directory) / "shard")
-                argv, environment = observed[0]
-                self.assertEqual(argv, ["/worker", "--exact", "--test-threads=2", "module::test"])
+                worker = script(Path(directory) / "worker", """
+import json, os, sys
+print(json.dumps([sys.argv, dict(os.environ)]))
+print("test result: ok. 1 passed")
+""")
+                result = verify.run_shard("suite/module", worker, ["module::test"],
+                                          Path(directory) / "shard", worker)
+                argv, environment = json.loads(Path(result["stdout"]).read_text().splitlines()[0])
+                self.assertEqual(argv, [str(worker), "--exact", "--test-threads=2", "module::test"])
                 self.assertEqual(environment["RUST_TEST_STACK"], expected_value)
                 self.assertEqual(environment["RUST_MIN_STACK"], expected_minimum)
                 self.assertEqual(environment["OTHER_SETTING"], "preserved")
                 self.assertTrue(result["passed"])
                 self.assertEqual(result["summary"], "test result: ok. 1 passed")
 
+    def test_shard_timeout_records_deadline(self):
+        with TemporaryDirectory() as directory, patch.object(verify, "INTEGRATION_TIMEOUT", 0.1):
+            worker = script(Path(directory) / "worker", "import time; time.sleep(10)")
+            result = verify.run_shard("slow", worker, ["slow"], Path(directory) / "slow", worker)
+            self.assertEqual((result["exit"], result["timeoutSeconds"]), (124, 0.1))
+            self.assertIn("timed out", Path(result["stderr"]).read_text())
+
+
+# Stand in for Cargo. The real runner owns the lease, reads this
+# process's JSON lines, selects the requested outputs and creates immutable pins.
+COMPILER = """
+import json, os, shutil, sys
+from pathlib import Path
+args = sys.argv[1:]
+target = Path(os.environ["CARGO_TARGET_DIR"])
+if "replica-test-hooks" in args:
+    assert args[-2:] == ["offline_replica", "--test-threads=6"]
+    sys.exit(0)
+graph = "rtc" if "rtc-probe" in args else "regular"
+targets = [(flag[2:], args[i+1]) for i, flag in enumerate(args) if flag in ("--test", "--bin")]
+if args[0] == "test":
+    assert "--no-run" in args
+    targets.append(("bin", "miocube-native"))
+targets.append(("bin", "unrelated"))
+for kind, name in targets:
+    src = Path("fixtures") / name
+    if name == "miocube-native":
+        src = src.parent / graph / name
+    path = target / name
+    shutil.copy(src, path)
+    print(json.dumps({"reason": "compiler-artifact", "fresh": True, "executable": str(path),
+                      "target": {"kind": [kind], "name": name}}))
+"""
+
+WORKER = """
+import json, os, subprocess, sys
+cli = os.environ["MIOCUBE_TEST_CLI"]
+identity = subprocess.check_output([cli], text=True).strip()
+if identity != graph:
+    sys.exit(31)
+if sys.argv[1:] == ["--list"]:
+    print(graph + "::one: test")
+    print(graph + "::two: test")
+    print("root: test")
+else:
+    print(json.dumps([graph, sys.argv, cli, identity]))
+    print("test result: ok")
+"""
+
+DOCKER = """
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[0] == "rm":
+    Path("removed.json").write_text(json.dumps(args))
+    sys.exit(0)
+mount = next(arg for arg in args if arg.endswith(",target=/worker,readonly"))
+worker = mount.split("src=")[1].split(",")[0]
+evidence = args[args.index("/worker") + 1]
+Path(Path(evidence).name + ".json").write_text(json.dumps(args))
+os.execv(worker, [worker, evidence])
+"""
+
+
+class VerificationTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.store = self.root / ".artifacts"
+        self.target = self.root / "target"
+        self.fixtures = self.root / "fixtures"
+        self.enterContext(patch.dict(os.environ, {"PATH": str(self.root)}, clear=True))
+        self.enterContext(patch.object(verify, "ROOT", self.root))
+        self.enterContext(patch.object(cache, "ROOT", self.root))
+        self.enterContext(patch.object(cache, "ARTIFACTS", self.store))
+
+        def receipt(label, active):
+            self.output = cache.allocate_receipt_directory(label, artifacts=self.store, active=active)
+            return self.output
+
+        self.enterContext(patch.object(verify, "allocate_receipt_directory", receipt))
+        self.enterContext(patch.object(cache, "fast_disk_state",
+                                       return_value={"freeBytes": cache.MIN_FREE, "cacheBytes": 0}))
+        self.enterContext(patch.object(cache, "cargo_command",
+                                       lambda args, target: [sys.executable, "-c", COMPILER, *args]))
+        self.enterContext(patch.object(verify, "check_manifests", return_value=(True, {})))
+        self.enterContext(patch.object(verify, "ensure_worktree_allowed"))
+        self.pinned = []
+        pin = cache.pin_artifact
+
+        def pin_under_lock(source, destination, **kwargs):
+            with (self.target / ".miocube-build.lock").open() as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = pin(source, destination, min_free=0, **kwargs)
+            self.pinned.append(result)
+            return result
+
+        self.enterContext(patch.object(cache, "pin_artifact", pin_under_lock))
+        script(self.root / "scripts/build_browser_client.py",
+               'import sys; assert sys.argv[1] in ("--if-needed", "--check-stamp")')
+        script(self.fixtures / "unrelated", "raise SystemExit(90)")
+        for graph in ("regular", "rtc"):
+            script(self.fixtures / graph / "miocube-native", f"print({graph!r})")
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.stderr = self.enterContext((self.root / "stderr").open("w+"))
+        self.enterContext(redirect_stderr(self.stderr))
+
+    def diagnostics(self):
+        self.stderr.flush()
+        return (self.root / "stderr").read_text()
+
+    def run_layer(self, *args, expected=0):
+        with patch.object(sys, "argv", ["verify.py", *args]):
+            self.assertEqual(verify.main(), expected, self.diagnostics())
+        receipt = self.output / "receipt.json"
+        self.assertFalse(list(receipt.parent.glob("pins-*")))
+        self.assertFalse(any(path.is_file() for path in self.store.glob("sha256/*/*")))
+        report = json.loads(receipt.read_text())
+        self.assertEqual(report["exit"], expected)
+        return report["steps"]
+
+    def add_suite(self, name, graph):
+        tests = self.root / "tests"
+        tests.mkdir(exist_ok=True)
+        (tests / f"{name}.rs").write_text("use crate::rtc_probe;" if graph == "rtc" else "")
+        script(self.fixtures / name, f"graph = {graph!r}\n" + WORKER)
+
+    def test_l2_lists_and_runs_the_same_workers_with_their_own_cli(self):
+        suites = {"normal_it": "regular", "rtc_it": "rtc"}
+        for name, graph in suites.items():
+            self.add_suite(name, graph)
+        os.environ["MIOCUBE_TEST_CLI"] = "stale"
+        listing = verify.integration_shards
+        planned = {}
+
+        def replace_after_listing(suite, binary, output, cli):
+            with (self.target / ".miocube-build.lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            shards = listing(suite, binary, output, cli)
+            for name, *_ in shards:
+                planned[name] = (binary, cli)
+            script(self.target / suite, "raise SystemExit(41)")
+            script(self.target / "miocube-native", "raise SystemExit(42)")
+            return shards
+
+        with patch.object(verify, "integration_shards", replace_after_listing):
+            steps = self.run_layer("l2", "--jobs", "2")
+        self.assertEqual(os.environ["MIOCUBE_TEST_CLI"], "stale")
+        self.assertCountEqual([path.name for path in self.pinned], [*suites, "miocube", "miocube"])
+        shards = {step["name"]: step for step in steps if "stdout" in step}
+        self.assertEqual(planned.keys(), shards.keys())
+        self.assertEqual(len(shards), 4)
+        for suite, graph in suites.items():
+            for module, tests in ((graph, [f"{graph}::one", f"{graph}::two"]), ("<root>", ["root"])):
+                step = shards[f"{suite}/{module}"]
+                self.assertEqual((step["exit"], step["summary"]), (0, "test result: ok"))
+                worker, argv, cli, identity = json.loads(Path(step["stdout"]).read_text().splitlines()[0])
+                self.assertEqual((worker, identity), (graph, graph))
+                self.assertEqual(argv[1:], ["--exact", "--test-threads=2", *tests])
+                self.assertEqual((Path(argv[0]), Path(cli)), planned[step["name"]])
+                self.assertIn(Path(argv[0]), self.pinned)
+                self.assertIn(Path(cli), self.pinned)
+                self.assertEqual(Path(cli).parent, Path(argv[0]).parent)
+
+    def test_l2_pin_failure_does_not_run_the_unpaired_worker(self):
+        self.add_suite("normal_it", "regular")
+        (self.fixtures / "regular/miocube-native").chmod(0o644)
+        steps = self.run_layer("l2", expected=1)
+        self.assertEqual([step["name"] for step in steps if not step["passed"]], ["build-regular"])
+        self.assertIn("Cargo did not emit an executable for bin miocube-native", self.diagnostics())
+        self.assertFalse(list(self.store.rglob("*.list.log")))
+
     def test_l2_worker_count_uses_headroom_unless_jobs_is_explicit(self):
+        self.add_suite("normal_it", "regular")
         cases = ((None, None, 1), (1, None, 1), (5, None, 1), (6, None, 1),
                  (12, None, 2), (18, None, 3), (72, None, 4), (12, 1, 1), (12, 20, 20))
         for cpus, jobs, expected in cases:
-            with self.subTest(cpus=cpus, jobs=jobs), TemporaryDirectory() as directory, \
-                    patch("verify.os.cpu_count", return_value=cpus), \
-                    patch("verify.check_manifests", return_value=(True, {})), \
-                    patch("verify.ensure_worktree_allowed"), \
-                    patch("verify.integration_suites", return_value=(["--test", "suite"], [])), \
-                    patch("verify.allocate_receipt_directory", return_value=Path(directory) / "receipt"), \
-                    patch("verify.browser_package", return_value=0), \
-                    patch("verify.build_executables", return_value={}), \
-                    patch("verify.cargo_run", return_value=0), \
-                    patch("verify.ThreadPoolExecutor") as pool, redirect_stdout(io.StringIO()):
-                self.assertEqual(verify.l2(self.args(jobs)), 0)
+            with self.subTest(cpus=cpus, jobs=jobs), patch.object(os, "cpu_count", return_value=cpus), \
+                    patch("verify.ThreadPoolExecutor", wraps=verify.ThreadPoolExecutor) as pool:
+                self.run_layer("l2", *(["--jobs", str(jobs)] if jobs else []))
                 pool.assert_called_once_with(max_workers=expected)
 
+    def prepare_l3(self):
+        drivers = {name: self.root / path.relative_to(PROJECT) for name, path in verify.L3_DRIVERS.items()}
+        for driver in drivers.values():
+            driver.parent.mkdir(parents=True, exist_ok=True)
+            driver.touch()
+        self.enterContext(patch.object(verify, "L3_DRIVERS", drivers))
+        script(self.root / "docker", DOCKER)
+        for suite in ("management_it", "services_it"):
+            script(self.fixtures / suite, f"""
+from pathlib import Path
+import sys
+Path("{suite}.ran").write_text(sys.argv[0])
+""")
+        script(self.fixtures / "browser-probe-native", """
+from pathlib import Path
+import signal, sys
+assert sys.argv[1:] == ["relay", "0"]
+signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+Path("relay.ran").write_text(sys.argv[0])
+print("RELAY 127.0.0.1:1234", flush=True)
+signal.pause()
+""")
+        script(self.fixtures / "miocube-client", """
+import sys
+assert sys.argv[1] == "create"
+print(sys.argv[0], flush=True)
+sys.stdin.read()
+""")
+        script(self.root / "node", """
+import os, sys
+assert sys.argv[1].endswith("client-onboarding.mjs")
+os.execv(sys.argv[3], sys.argv[3:])
+""")
+        chromium = script(self.root / "chromium", 'import sys; print(sys.argv[0], flush=True)')
+        os.environ["PLAYWRIGHT_CHROMIUM_EXECUTABLE"] = str(chromium)
+
+        def admission(native, browser, directory, relay_url):
+            self.assertEqual(relay_url, "http://127.0.0.1:1234/")
+            self.assertEqual(browser.receive("startup").decode(), str(chromium))
+            self.assertIn(Path(native.receive("startup").decode()), self.pinned)
+            self.assertIn(Path((self.root / "relay.ran").read_text()), self.pinned)
+            return "fixture"
+
+        self.enterContext(patch.object(verify, "browser_admission", admission))
+
+        def remove_after_build(*args, **kwargs):
+            result = cache.run_cargo(*args, **kwargs)
+            for _, name in kwargs["executable_pins"]:
+                (self.target / name).unlink()
+            return result
+
+        self.enterContext(patch.object(verify, "run_cargo", remove_after_build))
+
+    def test_l3_runs_selected_drivers_with_pinned_launch_and_mount_paths(self):
+        self.prepare_l3()
+        self.assertEqual(set(verify.L3_DRIVERS), {"browser", "nat"})
+        for selected, expected in ((None, ["browser", "nat"]), ("browser", ["browser"]), ("nat", ["nat"])):
+            with self.subTest(selected=selected):
+                self.pinned.clear()
+                steps = self.run_layer("l3", *(["--only", selected] if selected else []))
+                self.assertEqual([step["name"] for step in steps], expected)
+                self.assertTrue(all(step["passed"] for step in steps))
+                names = []
+                if "browser" in expected:
+                    names.extend(["miocube-client", "browser-probe-native"])
+                    self.assertFalse(list(self.output.glob("browser/browser-state-*")))
+                if "nat" in expected:
+                    names.extend(["management_it", "services_it"])
+                    self.assertEqual(steps[-1]["cases"], list(verify.L3_NAT_CASES))
+                    for suite in ("management_it", "services_it"):
+                        worker = Path((self.root / f"{suite}.ran").read_text())
+                        self.assertIn(worker, self.pinned)
+                        self.assertFalse(worker.is_relative_to(self.output / "nat"))
+                self.assertCountEqual([path.name for path in self.pinned], names)
+
     def test_container_smoke_selects_the_worker_and_passes_stack(self):
-        name = "nat"
+        self.prepare_l3()
         groups = (
             ("management_it", "nat", ("nat3-auto", "fixed-auto", "fixed-blocked",
                                       "standby-retry", "random-auto")),
@@ -113,74 +360,59 @@ class TestRunnerTests(unittest.TestCase):
         )
         self.assertEqual(tuple(case for _, _, cases in groups for case in cases), verify.L3_NAT_CASES)
         for value, minimum, expected_value, expected_minimum in STACK_CASES:
-            with self.subTest(value=value, minimum=minimum), patch.dict(os.environ, {}, clear=True):
+            with self.subTest(value=value, minimum=minimum), patch.dict(os.environ):
                 if value is not None:
                     os.environ["RUST_TEST_STACK"] = value
                 if minimum is not None:
                     os.environ["RUST_MIN_STACK"] = minimum
-                builds = []
-
-                def build(args, output, action, selection, kind, names):
-                    builds.append((action, selection, kind, names))
-                    return {target: Path("/worker-bin") / target for target in names}
-
-                with patch("verify.shutil.which", return_value="/usr/bin/docker"), \
-                        patch("verify.build_executables", side_effect=build), \
-                        patch("verify.command", return_value=0) as command:
-                    self.assertEqual(verify.container_smoke(self.args(), name, verify.L3_DRIVERS[name],
-                                                            Path("/receipt")), 0)
-                self.assertEqual(builds, [
-                    ("test", ["--no-run", "--features", "nat-lab-test-hooks", "--test", suite],
-                     "test", (suite,))
-                    for suite, _, _ in groups
-                ])
-                self.assertEqual(command.call_count, len(groups))
-                for call, (suite, evidence, cases) in zip(command.call_args_list, groups):
-                    argv = call.args[0]
+                self.run_layer("l3", "--only", "nat")
+                for suite, evidence, cases in groups:
+                    report = self.output / "nat" / f"{evidence}-build/receipt.json"
+                    command = json.loads(report.read_text())["command"]
+                    self.assertEqual(command[3:], ["test", "--locked", "--offline", "--no-run", "--features",
+                                                   "nat-lab-test-hooks", "--test", suite])
+                    argv = json.loads((self.root / f"{evidence}.json").read_text())
                     self.assertTrue(argv[argv.index("--name") + 1].startswith(f"miocube-verify-{evidence}-"))
                     self.assertIn(verify.DEFAULT_LAB_IMAGE, argv)
                     self.assertIn("--pull=never", argv)
                     env_args = [argv[index + 1] for index, value in enumerate(argv) if value == "--env"]
                     self.assertEqual(env_args, [f"RUST_TEST_STACK={expected_value}",
                                                 f"RUST_MIN_STACK={expected_minimum}"])
-                    self.assertIn(f"type=bind,src=/worker-bin/{suite},target=/worker,readonly", argv)
+                    worker = (self.root / f"{suite}.ran").read_text()
+                    self.assertIn(f"type=bind,src={worker},target=/worker,readonly", argv)
                     expected_args = (["/worker", f"/evidence/{evidence}"]
                                      + [arg for case in cases for arg in ("--case", case)])
                     self.assertEqual(argv[-len(expected_args):], expected_args)
                     self.assertEqual(argv[-len(expected_args) - 1],
-                                     f"/repo/{verify.L3_DRIVERS[name].relative_to(verify.ROOT).as_posix()}")
+                                     f"/repo/{verify.L3_DRIVERS['nat'].relative_to(verify.ROOT).as_posix()}")
 
-    def test_l3_runs_selected_active_drivers_and_records_results(self):
-        self.assertEqual(set(verify.L3_DRIVERS), {"browser", "nat"})
-        for selected, expected in ((None, ("browser", "nat")), ("browser", ("browser",)),
-                                   ("nat", ("nat",))):
-            with self.subTest(selected=selected), TemporaryDirectory() as directory:
-                output = Path(directory) / "receipt"
-                args = self.args()
-                args.only = selected
-                drivers = set(verify.L3_DRIVERS.values())
-                with patch("verify.allocate_receipt_directory", return_value=output), \
-                        patch.object(Path, "is_file", lambda path: path in drivers), \
-                        patch("verify.browser_e2e", return_value=0) as browser, \
-                        patch("verify.container_smoke", return_value=0) as container, \
-                        redirect_stdout(io.StringIO()):
-                    self.assertEqual(verify.l3(args), 0)
-                report = json.loads((output / "receipt.json").read_text())
-                self.assertEqual([step["name"] for step in report["steps"]], list(expected))
-                self.assertTrue(all(step["passed"] for step in report["steps"]))
-                if "browser" in expected:
-                    browser.assert_called_once_with(args, verify.L3_DRIVERS["browser"], output / "browser")
-                else:
-                    browser.assert_not_called()
-                if "nat" in expected:
-                    container.assert_called_once()
-                    call = container.call_args
-                    self.assertEqual(call.args, (args, "nat", verify.L3_DRIVERS["nat"], output / "nat"))
-                    self.assertIn("build_cache", call.kwargs)
-                    nat_step = next(step for step in report["steps"] if step["name"] == "nat")
-                    self.assertEqual(nat_step["cases"], list(verify.L3_NAT_CASES))
-                else:
-                    container.assert_not_called()
+    def test_external_workers_take_precedence_without_building(self):
+        self.prepare_l3()
+        for var, name in (("MIOCUBE_NAT_TEST_BIN", "nat"), ("MIOCUBE_NAT_SERVICES_TEST_BIN", "nat-restricted")):
+            worker = script(self.root / name, f"""
+from pathlib import Path
+import sys
+assert sys.argv[1] == "/evidence/{name}"
+Path("{name}.external").write_text(sys.argv[0])
+""")
+            os.environ[var] = str(worker)
+        self.run_layer("l3", "--only", "nat")
+        self.assertFalse(self.target.exists())
+        for name in ("nat", "nat-restricted"):
+            self.assertEqual((self.root / f"{name}.external").read_text(), str(self.root / name))
+
+    def test_nat_timeout_removes_owned_container(self):
+        self.prepare_l3()
+
+        def timeout(argv, *, timeout):
+            self.assertEqual(timeout, verify.NAT_LAB_TIMEOUT)
+            self.container_name = argv[argv.index("--name") + 1]
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        with patch.object(verify, "command", timeout):
+            self.run_layer("l3", "--only", "nat", expected=1)
+        self.assertEqual(json.loads((self.root / "removed.json").read_text()),
+                         ["rm", "--force", self.container_name])
 
 
 class ProcessPipeTests(unittest.TestCase):

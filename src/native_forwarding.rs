@@ -1,7 +1,7 @@
 //! Real native sockets behind the existing identity, admission and service ACL.
 use crate::{
     business_channel::{
-        BusinessChannel, ChannelClass, ChannelContext, ChannelError, OpenBusy, OpenOutcomeUnknown,
+        BusinessChannel, ChannelClass, ChannelContext, OpenBusy, OpenOutcomeUnknown,
         RecoveryExpired,
     },
     channel_stream::{BoundChannel, ReplacementDenied, ReplacementSlot},
@@ -990,15 +990,15 @@ impl NativeForwarding {
 
     async fn serve_channel(
         self: &Arc<Self>,
-        mut stream: BoundChannel,
-        mut transport: ServiceTransport,
+        stream: BoundChannel,
+        transport: ServiceTransport,
         receiver: &ReceiverOwner,
         peer: VerifyingKey,
         open: MemberTcpOpen,
     ) -> Result<(), ClientError> {
         let reservation = self.reserve_channel(receiver, peer, &open, &stream).await;
         let target = open.target;
-        let (owner, mut replacements, connected) = match reservation {
+        let (owner, replacements, connected) = match reservation {
             Err(error) => {
                 let ready = if error.is::<OpenBusy>() {
                     ChannelReady::Busy
@@ -1062,43 +1062,43 @@ impl NativeForwarding {
                 }
                 connected.send_replace(true);
                 let (read, write) = socket.into_split();
-                let mut channel = BusinessChannel::tcp_responder(self.channel_budget.clone(), open.mode);
+                let channel = BusinessChannel::tcp_responder(self.channel_budget.clone(), open.mode);
                 #[cfg(feature = "nat-lab-test-hooks")]
-                channel.set_test_hooks(self.channel_hooks.clone());
+                let channel = self.instrument_channel(channel);
                 let network = async {
-                loop {
-                    let result = channel.accept_carrier(stream, &transport, async {
-                        #[cfg(feature = "nat-lab-test-hooks")]
-                        while self.ready_hook.paused.load(std::sync::atomic::Ordering::SeqCst) {
-                            tokio::select! {
-                                _ = self.ready_hook.changed.notified() => {},
-                                error = transport.carrier_ended() => return Err(error),
+                    // The channel fence aborts both streams on business failure.
+                    // Only the final, successful pair needs a TCP drain.
+                    let last = channel.serve_provider(
+                        (transport, stream),
+                        replacements,
+                        "business channel ended",
+                        |next| {
+                            self.attach(&owner, next.clone())?;
+                            Ok(next)
+                        },
+                        async |_transport: &ServiceTransport| {
+                            #[cfg(feature = "nat-lab-test-hooks")]
+                            while self.ready_hook.paused.load(std::sync::atomic::Ordering::SeqCst) {
+                                tokio::select! {
+                                    _ = self.ready_hook.changed.notified() => {},
+                                    error = _transport.carrier_ended() => return Err(error),
+                                }
                             }
-                        }
-                        Ok(())
-                    }).await;
-                    match result {
-                        Ok(()) => {
-                            tokio::time::timeout(IDLE, transport.wait_for_drain()).await?;
-                            return Ok(());
-                        }
-                        Err(ChannelError::Business(error)) => {
-                            transport.abort(1, b"original business ended");
-                            return Err(error.into());
-                        }
-                        Err(ChannelError::RecoveryExpired) => return Err(RecoveryExpired.into()),
-                        Err(ChannelError::NetworkInterrupted) => {}
-                    }
-                    let at = channel.begin_recovery();
-                    let (next, next_stream) = tokio::time::timeout_at(at, replacements.recv()).await.map_err(|_| RecoveryExpired)?.ok_or("business channel ended")?;
-                    self.attach(&owner, next.clone())?;
-                    transport = next;
-                    stream = next_stream;
-                }
+                            Ok(())
+                        },
+                    ).await?;
+                    tokio::time::timeout(IDLE, last.wait_for_drain()).await?;
+                    Ok(())
                 };
                 channel.run(read, write, network).await
             } => result,
         }
+    }
+
+    #[cfg(feature = "nat-lab-test-hooks")]
+    fn instrument_channel(&self, mut channel: BusinessChannel) -> BusinessChannel {
+        channel.set_test_hooks(self.channel_hooks.clone());
+        channel
     }
 
     fn outgoing_channel(
@@ -1113,10 +1113,9 @@ impl NativeForwarding {
             .get_mut(&owner.id)
             .ok_or("forward ended")?
             .channel = Some(request.id.clone());
-        let mut channel =
-            BusinessChannel::new(self.channel_budget.clone(), ChannelClass::Forwarding);
+        let channel = BusinessChannel::new(self.channel_budget.clone(), ChannelClass::Forwarding);
         #[cfg(feature = "nat-lab-test-hooks")]
-        channel.set_test_hooks(self.channel_hooks.clone());
+        let channel = self.instrument_channel(channel);
         Ok(channel)
     }
 
