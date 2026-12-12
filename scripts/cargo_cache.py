@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Unified Cargo cache, fast incremental checks, bounded receipts, and artifact pruning."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -14,6 +16,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import xml.etree.ElementTree as ET
 
 from pin_artifact import artifact_bytes, create_active_directory, create_artifact_directory, directory_is_active
 
@@ -23,6 +26,16 @@ GIB = 1024 ** 3
 MIN_FREE = 10 * GIB
 MAX_CACHE = 150 * GIB
 DEFAULT_KEEP_VERSIONS = 3
+MIOCUBE_FAST_TEST_PACKAGES = (
+    "miocube-native",
+    "miocube-core",
+    "miocube-types",
+    "miocube-cli",
+    "miocube-browser",
+    "miocube-mdns",
+    "miocube-share-ipc",
+    "miocube-native-tools",
+)
 
 
 class CacheError(RuntimeError):
@@ -581,6 +594,242 @@ def quick_arguments(args):
     return base + (extra or targets)
 
 
+def fast_test_commands(args, nextest):
+    """Keep the build graph identical across the locked and unlocked phases."""
+    workspace = []
+    if args.include_vendor and not args.package:
+        workspace.append("--workspace")
+    else:
+        for package in args.package or MIOCUBE_FAST_TEST_PACKAGES:
+            workspace.extend(["-p", package])
+    for features in args.features:
+        workspace.extend(["--features", features])
+    if args.test:
+        for test in args.test:
+            workspace.extend(["--test", test])
+    else:
+        workspace.append("--lib")
+        if not args.no_it:
+            workspace.append("--tests")
+    scopes = {"workspace": workspace}
+    if not args.no_nsh:
+        scopes["nsh-onboarding"] = ["--manifest-path", "platform/nsh-onboarding/Cargo.toml", "--lib"]
+
+    extra = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
+    # Runner filters belong after compilation. Don't let them select a different
+    # Cargo graph outside the lease, override the report format or stop early.
+    runner_args = []
+    for index, value in enumerate(extra):
+        flag = value.partition("=")[0]
+        if flag in ("--", "--skip", "--exact", "--ignored", "--include-ignored", "--nocapture"):
+            if flag != "--":
+                runner_args.append("--")
+            runner_args.extend(extra[index:])
+            break
+        if flag in ("--fail-fast", "--ff", "--max-fail", "--no-run", "--retries", "--message-format",
+                    "--config", "--target", "--target-dir", "--manifest-path", "--cargo-profile",
+                    "--features", "--all-features", "--no-default-features", "--release", "--workspace",
+                    "--package", "--exclude", "--all", "--all-targets", "--lib", "--test", "--tests",
+                    "--bin", "--bins", "--bench", "--benches", "--example", "--examples",
+                    "--archive-file", "--cargo-metadata", "--binaries-metadata") or flag.startswith(("-p", "-F", "-r")):
+            raise CacheError(f"{flag} conflicts with fast-test build or execution options")
+        runner_args.append(value)
+    cargo = ["rtk", "proxy", "cargo"]
+    commands = {}
+    for name, scope in scopes.items():
+        selection = select_packages(["--locked", "--offline", *scope])
+        if nextest:
+            base = [*cargo, "nextest", "run", *selection, "--config-file", ".config/nextest.toml"]
+            build = [*base, "--no-run", "--cargo-message-format=json-render-diagnostics"]
+            # nextest 0.9.152 has no --no-build. Reuse the exact --no-run selection.
+            run = [*base, "--no-fail-fast", "--no-tests=warn", "--retries=0",
+                   f"--test-threads={args.jobs or 'num-cpus'}", "--message-format=libtest-json",
+                   "--color=never", *runner_args]
+        else:
+            base = [*cargo, "test", *selection]
+            build = [*base, "--no-run", "--message-format=json-render-diagnostics"]
+            run = [*base, "--no-fail-fast", "--"]
+            if args.jobs:
+                run.append(f"--test-threads={args.jobs}")
+            run.extend(extra)
+        commands[name] = (build, run)
+    return commands
+
+
+def failure_detail(name, output):
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return {"name": name, "tail": "\n".join(lines[-6:])[-1500:]}
+
+
+def nextest_results(stdout, stderr):
+    passed = skipped = 0
+    failures = []
+    for line in stdout.splitlines():
+        event = json.loads(line)
+        if event["type"] != "test":
+            continue
+        if event["event"] == "ok":
+            passed += 1
+        elif event["event"] == "ignored":
+            skipped += 1
+        elif event["event"] == "failed":
+            failures.append(failure_detail(event["name"], event.get("stdout", "")))
+    # The terminal summary also counts filters and fully skipped binaries.
+    summary = re.search(r"Summary .*?(\d+) skipped", stderr)
+    return passed, int(summary[1]) if summary else skipped, failures
+
+
+def libtest_results(stdout, stderr):
+    passed = skipped = 0
+    failures = []
+    for suite in re.split(r"^running \d+ tests?$", stdout, flags=re.M)[1:]:
+        counts = re.search(r"test result: .*?(\d+) passed; \d+ failed; (\d+) ignored", suite)
+        if counts:
+            passed += int(counts[1])
+            skipped += int(counts[2])
+        for name in re.findall(r"^test (.+) \.\.\. FAILED$", suite, re.M):
+            output = suite.partition(f"---- {name} stdout ----")[2]
+            detail = re.split(r"^---- .* stdout ----|^failures:$|^test result:", output, maxsplit=1, flags=re.M)[0]
+            failures.append(failure_detail(name, detail))
+    return passed, skipped, failures
+
+
+def unittest_results(stdout, stderr):
+    total = re.search(r"^Ran (\d+) tests? in ", stderr, re.M)
+    if not total:
+        raise ValueError("missing unittest summary")
+    skipped = sum(map(int, re.findall(r"(?:skipped|expected failures)=(\d+)", stderr[total.end():])))
+    failures = []
+    for block in stderr.split("=" * 70 + "\n"):
+        match = re.match(r"(FAIL|ERROR|UNEXPECTED SUCCESS): (.+)\n", block)
+        if match:
+            detail = block[match.end():].split("-" * 70 + "\nRan ")[0]
+            failures.append(failure_detail(match[2], detail or match[1]))
+    return max(0, int(total[1]) - skipped - len(failures)), skipped, failures
+
+
+def node_results(stdout, stderr):
+    passed = skipped = 0
+    failures = []
+    for case in ET.fromstring(stdout).iter("testcase"):
+        error = case.find("failure")
+        if error is None:
+            error = case.find("error")
+        if error is not None:
+            detail = failure_detail(case.attrib["name"], error.text or "")
+            if error.get("message") and error.get("message") not in detail["tail"]:
+                detail["tail"] = error.get("message") + "\n" + detail["tail"]
+            failures.append(detail)
+        elif case.find("skipped") is not None:
+            skipped += 1
+        else:
+            passed += 1
+    return passed, skipped, failures
+
+
+def fast_test_step(output, name, command, env, parse=None):
+    phase = "test" if parse else "build"
+    print(f"fast-test: {phase} {name}", flush=True)
+    log = output / f"{name}.{phase}.stdout"
+    err = output / f"{name}.{phase}.stderr"
+    result = {"command": command}
+    if parse:
+        result.update(passed=0, failed=0, skipped=0, failures=[])
+    try:
+        with log.open("w") as out, err.open("w") as stderr:
+            code = subprocess.run(command, cwd=ROOT, env=env, stdout=out, stderr=stderr).returncode
+        result["exit"] = code
+        if parse:
+            passed, skipped, failures = parse(log.read_text(errors="replace"), err.read_text(errors="replace"))
+            result.update(passed=passed, failed=len(failures), skipped=skipped, failures=failures)
+        if code and not result.get("failures"):
+            result["error"] = (failure_detail(name, err.read_text(errors="replace"))["tail"] if parse
+                               else summarize_failure_tail(err, log))
+    except (OSError, ValueError, KeyError, ET.ParseError) as error:
+        diagnostic = err.read_text(errors="replace") if err.is_file() else ""
+        result.update(exit=result.get("exit") or 1, error=f"{error}\n{failure_detail(name, diagnostic)['tail']}")
+    return result
+
+
+def fast_test_builds(commands, target, env, output):
+    builds = {}
+    with cache_lease(target):
+        protected = []
+        for name, (build, _) in commands.items():
+            builds[name] = fast_test_step(output, name, build, env)
+            log = output / f"{name}.build.stdout"
+            if log.is_file():
+                artifacts = list(cargo_artifacts(log))
+                protected.extend(item["executable"] for item in artifacts if item.get("executable"))
+                builds[name]["freshArtifacts"] = sum(item["fresh"] for item in artifacts)
+                builds[name]["rebuiltArtifacts"] = len(artifacts) - builds[name]["freshArtifacts"]
+        if any(build["exit"] or build.get("rebuiltArtifacts") for build in builds.values()):
+            _invalidate_cache_size_stamp(target)
+        if protected:
+            bound_profile_executables(target, protected_paths=protected)
+    return builds
+
+
+def run_fast_test(args, target):
+    started = time.monotonic()
+    nextest = shutil.which("cargo-nextest") is not None
+    if not nextest:
+        print("cargo-nextest not found; falling back to cargo test --no-fail-fast", file=sys.stderr)
+    commands = fast_test_commands(args, nextest)
+    groups = {}
+    with ExitStack() as active:
+        output = allocate_receipt_directory("fast-test", active=active)
+        try:
+            env = build_environment(target)
+            if nextest:
+                env["NEXTEST_EXPERIMENTAL_LIBTEST_JSON"] = "1"
+            builds = fast_test_builds(commands, target, env, output)
+        except (CacheError, OSError) as error:
+            builds = {name: {"exit": 1, "error": str(error)} for name in commands}
+
+        # No build lease while running tests. Only one Rust scheduler owns the CPUs.
+        compiled = time.monotonic()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = {}
+            if not args.rust_only:
+                python = [sys.executable, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"]
+                node_tests = sorted((ROOT / "browser-probe/harness").glob("*.test.mjs"))
+                node = ["node", "--test", "--test-reporter=junit", *map(str, node_tests)]
+                pending["python"] = pool.submit(fast_test_step, output, "python", python, None, unittest_results)
+                if node_tests:
+                    pending["node"] = pool.submit(fast_test_step, output, "node", node, None, node_results)
+                else:
+                    groups["node"] = {"exit": 1, "passed": 0, "failed": 0, "skipped": 0,
+                                      "failures": [], "error": "No browser-probe/harness/*.test.mjs files"}
+            for name, (_, run) in commands.items():
+                if builds[name]["exit"]:
+                    groups[name] = {"exit": builds[name]["exit"], "passed": 0, "failed": 0, "skipped": 0,
+                                    "failures": [], "error": builds[name]["error"]}
+                else:
+                    groups[name] = fast_test_step(output, name, run, env, nextest_results if nextest else libtest_results)
+            groups.update((name, future.result()) for name, future in pending.items())
+
+        finished = time.monotonic()
+        code = int(any(group["exit"] or group["failed"] for group in groups.values()))
+        summary = {"exit": code, "compileSeconds": round(compiled - started, 3),
+                   "executionSeconds": round(finished - compiled, 3), "totalSeconds": round(finished - started, 3),
+                   "builds": builds, "groups": groups}
+        details = []
+        for name, group in groups.items():
+            print(f"{name}: {group['passed']} passed, {group['failed']} failed, {group['skipped']} skipped")
+            for failure in group["failures"]:
+                details.append(f"[{name}] {failure['name']}\n{failure['tail']}\n")
+            if "error" in group:
+                phase = "build" if builds.get(name, {}).get("exit") else "test"
+                details.append(f"[{name}] {phase} exit {group['exit']}\n{group['error']}\n")
+        (output / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+        (output / "failures.txt").write_text("".join(details))
+        print("".join(details), end="")
+        print(f"fast-test: {summary['totalSeconds']}s (compile {summary['compileSeconds']}s, "
+              f"execute {summary['executionSeconds']}s); {output / 'summary.json'}")
+        return code
+
+
 def discover_rtc_probe_tests(root=ROOT):
     tests_dir = Path(root) / "tests"
     if not tests_dir.is_dir():
@@ -685,6 +934,19 @@ def main():
     quick.add_argument("--output", type=Path, help="optional receipt directory")
     quick.add_argument("extra", nargs=argparse.REMAINDER)
 
+    fast = sub.add_parser("fast-test", help="build once, then run offline local tests in parallel")
+    fast.add_argument("--rust-only", action="store_true", help="skip Python and Node")
+    fast.add_argument("--no-nsh", action="store_true", help="skip the standalone NSH library")
+    targets = fast.add_mutually_exclusive_group()
+    targets.add_argument("--no-it", action="store_true", help="only run Rust library targets")
+    targets.add_argument("--test", action="append", default=[], help="select a workspace integration test target")
+    fast.add_argument("-p", "--package", action="append", default=[], help="select a workspace package")
+    fast.add_argument("--include-vendor", action="store_true",
+                      help="test the full workspace instead of MioCube packages unless -p is given")
+    fast.add_argument("--features", action="append", default=[], help="workspace feature list")
+    fast.add_argument("-j", "--jobs", type=int, help="parallel Rust test cases (default: num-cpus)")
+    fast.add_argument("extra", nargs=argparse.REMAINDER, help="-- nextest filters or extra arguments")
+
     gate = sub.add_parser("gate", help="run the full pre-commit verification check matrix")
     gate.add_argument("--with-windows", action="store_true", help="also check Windows x64 NSH target")
 
@@ -696,7 +958,7 @@ def main():
     args = parser.parse_args()
     try:
         target = target_directory(requested=args.target_dir, isolation_reason=args.isolation_reason)
-        if args.action in ("run", "quick", "gate"):
+        if args.action in ("run", "quick", "fast-test", "gate"):
             ensure_worktree_allowed(allow_worktree=args.allow_worktree_build)
         if args.action == "run":
             if args.min_free_gib < 0 or (args.max_cache_gib is not None and args.max_cache_gib <= 0):
@@ -708,6 +970,10 @@ def main():
         if args.action == "quick":
             out = args.output.resolve() if args.output is not None else None
             return run_cargo(quick_arguments(args), target, out, label="quick")
+        if args.action == "fast-test":
+            if args.jobs is not None and args.jobs < 1:
+                parser.error("--jobs must be positive")
+            return run_fast_test(args, target)
         if args.action == "gate":
             return run_gate(target, with_windows=args.with_windows)
         if args.action == "prune":

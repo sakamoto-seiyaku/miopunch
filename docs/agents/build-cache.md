@@ -70,6 +70,11 @@ rtk proxy python3 scripts/cargo_cache.py quick --nsh
 rtk proxy python3 scripts/cargo_cache.py quick --win
 rtk proxy python3 scripts/cargo_cache.py quick --wasm
 
+# Offline parallel tests, or just one integration target with a name filter:
+rtk proxy python3 scripts/cargo_cache.py fast-test
+rtk proxy python3 scripts/cargo_cache.py fast-test --rust-only --no-nsh \
+  -p miocube-native --test management_it -j 6 -- offline_replica
+
 # Batched tests or explicit Cargo commands:
 rtk proxy python3 scripts/cargo_cache.py run -- \
   test --locked --offline -p miocube-native --lib --test admission_it --jobs 2
@@ -91,6 +96,23 @@ rtk proxy python3 scripts/cargo_cache.py gate --with-windows
 
 Use `--features` with any quick scope. Use `-p` for workspace checks only;
 `--nsh`, `--win` and `--wasm` already select a manifest.
+
+`fast-test` defaults to all MioCube host packages in the main workspace.
+Use `--include-vendor` for the full workspace (including `vendor/*`); explicit
+`-p` selections take precedence. The selected packages (`--lib --tests`) and NSH
+(`--lib`) compile under one cache lease. After releasing it, the two Rust suites run
+in order, alongside Python `scripts/test_*.py` and Node harness `*.test.mjs`.
+Nextest schedules individual cases on all CPUs by default (`-j N` or `--jobs N`
+to limit concurrency), skips ignored tests and never retries. Nextest 0.9.152
+reuses the warmed `--no-run` selection; without nextest the runner uses
+`cargo test --no-fail-fast`.
+
+Use `--rust-only` to skip Python and Node, `--no-nsh` to skip NSH, and `--no-it`
+for Rust libraries only. `-p`, `--features` and repeated `--test` select workspace
+targets. Pass nextest filters after `--` (for example `-- -E 'test(sync)'`).
+All runnable suites finish even after a build or test failure. Check
+`.artifacts/receipts/*-fast-test/summary.json` for timings and counts and
+`failures.txt` for failing names and output tails. Any failure returns 1.
 
 `.cargo/config.toml` sets `[profile.dev.package."*"] opt-level = 2` so
 third-party cryptographic and transport dependencies (`ring`, `ed25519`,

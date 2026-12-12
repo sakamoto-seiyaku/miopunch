@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """Cache isolation and cleanup regressions; no Cargo compilation."""
+from contextlib import redirect_stderr, redirect_stdout
+import fcntl
+import io
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+from threading import Barrier
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -270,6 +277,178 @@ class CargoCacheTests(unittest.TestCase):
             third = cache.fast_disk_state(target, ttl_seconds=60.0)
             self.assertFalse(third.get('cached', False))
             self.assertEqual(third['cacheBytes'], first['cacheBytes'])
+
+
+class FastTestTests(unittest.TestCase):
+    def run_fast(self, *args, nextest=True, build_errors=(), test_errors=(), barrier=None):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        output = Path(temporary.name)
+        target = output / "target"
+        calls = []
+
+        def run(command, *, cwd, env, stdout, stderr):
+            name, phase, _ = Path(stdout.name).name.split(".")
+            calls.append((name, phase))
+            with (target / ".miocube-build.lock").open("a") as lock:
+                if phase == "build":
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if name in build_errors:
+                        stderr.write(f"error: cannot compile {name}\n")
+                        return subprocess.CompletedProcess(command, 101)
+                    return subprocess.CompletedProcess(command, 0)
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if barrier and name != "nsh-onboarding":
+                barrier.wait(timeout=5)
+            failed = name in test_errors
+            if name == "python":
+                stderr.write("...\nRan 3 tests in 0.1s\n\nOK (skipped=1)\n")
+            elif name == "node":
+                stdout.write('<testsuites><testcase name="node test"/></testsuites>')
+            elif nextest:
+                self.assertEqual(env["NEXTEST_EXPERIMENTAL_LIBTEST_JSON"], "1")
+                stdout.write('{"type":"test","event":"ok","name":"ok"}\n')
+                if failed:
+                    for test in ("first", "second"):
+                        stdout.write(json.dumps({"type": "test", "event": "failed", "name": test,
+                                                 "stdout": f"panic: {test}"}) + "\n")
+                stderr.write("Summary [   0.005s] 1 test run: 1 passed, 2 skipped\n")
+            else:
+                stdout.write("running 2 tests\ntest example ... ok\ntest optional ... ignored\n"
+                             "test result: ok. 1 passed; 0 failed; 1 ignored\n")
+            return subprocess.CompletedProcess(command, int(failed))
+
+        stderr = io.StringIO()
+        with patch.object(sys, "argv", ["cargo_cache.py", "fast-test", *args]), \
+                patch.object(cache, "allocate_receipt_directory", return_value=output), \
+                patch.object(cache, "target_directory", return_value=target), \
+                patch.object(cache, "fast_disk_state", return_value={"freeBytes": cache.MIN_FREE, "cacheBytes": 0}), \
+                patch.object(cache.shutil, "which", return_value="cargo-nextest" if nextest else None), \
+                patch.object(cache.subprocess, "run", side_effect=run), \
+                redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+            code = cache.main()
+        report = json.loads((output / "summary.json").read_text())
+        self.assertEqual(code, report["exit"])
+        self.calls = calls
+        self.diagnostics = stderr.getvalue()
+        self.failures = (output / "failures.txt").read_text()
+        return report
+
+    def test_default_builds_under_one_lease_then_overlaps_suites_and_collects_all_failures(self):
+        report = self.run_fast(test_errors=("workspace", "nsh-onboarding"), barrier=Barrier(3))
+        self.assertEqual(report["exit"], 1)
+        self.assertEqual(self.calls[:2], [("workspace", "build"), ("nsh-onboarding", "build")])
+        self.assertEqual(self.calls[-1], ("nsh-onboarding", "test"))
+        groups = report["groups"]
+        self.assertEqual(set(groups), {"workspace", "nsh-onboarding", "python", "node"})
+        self.assertEqual(groups["python"]["passed"], 2)
+        self.assertEqual(groups["node"]["passed"], 1)
+        for name in ("workspace", "nsh-onboarding"):
+            build = report["builds"][name]["command"]
+            command = groups[name]["command"]
+            self.assertIn("--no-run", build)
+            self.assertNotIn("--no-run", command)
+            scope = (["--lib", "--tests"] if name == "workspace" else
+                     ["--manifest-path", "platform/nsh-onboarding/Cargo.toml", "--lib"])
+            for flag in ["--locked", "--offline", *scope]:
+                self.assertIn(flag, build)
+                self.assertIn(flag, command)
+            self.assertIn("--no-fail-fast", command)
+            self.assertIn("--test-threads=num-cpus", command)
+            self.assertIn("--retries=0", command)
+            self.assertEqual(groups[name]["failed"], 2)
+            self.assertEqual(groups[name]["skipped"], 2)
+            for test in ("first", "second"):
+                self.assertIn(f"[{name}] {test}\npanic: {test}", self.failures)
+
+    def test_default_selects_only_miocube_host_packages(self):
+        root = tomllib.loads((cache.ROOT / "Cargo.toml").read_text())
+        packages = [root["package"]["name"]]
+        for member in root["workspace"]["members"]:
+            if member.startswith("vendor/") or member == "platform/windows-media":
+                continue
+            manifest = tomllib.loads((cache.ROOT / member / "Cargo.toml").read_text())
+            packages.append(manifest["package"]["name"])
+        self.assertCountEqual(cache.MIOCUBE_FAST_TEST_PACKAGES, packages)
+
+        report = self.run_fast("--rust-only", "--no-nsh")
+        for phase in ("builds", "groups"):
+            command = report[phase]["workspace"]["command"]
+            self.assertNotIn("--workspace", command)
+            selected = [command[i + 1] for i, flag in enumerate(command) if flag == "-p"]
+            self.assertCountEqual(selected, packages)
+
+    def test_include_vendor_selects_the_full_workspace(self):
+        report = self.run_fast("--include-vendor", "--rust-only", "--no-nsh")
+        for phase in ("builds", "groups"):
+            command = report[phase]["workspace"]["command"]
+            self.assertIn("--workspace", command)
+            self.assertNotIn("-p", command)
+
+    def test_explicit_packages_override_include_vendor(self):
+        report = self.run_fast("--include-vendor", "-p", "miocube-core", "--package", "miocube-types",
+                               "--rust-only", "--no-nsh")
+        for phase in ("builds", "groups"):
+            command = report[phase]["workspace"]["command"]
+            self.assertNotIn("--workspace", command)
+            selected = [command[i + 1] for i, flag in enumerate(command) if flag == "-p"]
+            self.assertEqual(selected, ["miocube-core", "miocube-types"])
+
+    def test_both_build_errors_reported_and_independent_tests_still_run(self):
+        report = self.run_fast(build_errors=("workspace", "nsh-onboarding"))
+        self.assertEqual(report["exit"], 1)
+        self.assertCountEqual(self.calls[2:], [("python", "test"), ("node", "test")])
+        for name in ("workspace", "nsh-onboarding"):
+            self.assertIn(f"cannot compile {name}", self.failures)
+
+    def test_one_failed_build_does_not_block_the_other_rust_suite(self):
+        report = self.run_fast("--rust-only", build_errors=("workspace",))
+        self.assertEqual(report["exit"], 1)
+        self.assertEqual(self.calls[2:], [("nsh-onboarding", "test")])
+        self.assertEqual(report["groups"]["nsh-onboarding"]["passed"], 1)
+
+    def test_selection_and_filters_do_not_expand_the_build(self):
+        report = self.run_fast("--rust-only", "--no-nsh", "-p", "miocube-native", "--features", "rtc-probe",
+                               "--test", "services_it", "--test", "management_it", "-j", "4", "--", "-E", "test(sync)")
+        self.assertEqual(report["exit"], 0)
+        self.assertEqual(self.failures, "")
+        self.assertEqual(self.calls, [("workspace", "build"), ("workspace", "test")])
+        build = report["builds"]["workspace"]["command"]
+        run = report["groups"]["workspace"]["command"]
+        for command in (build, run):
+            self.assertEqual(command.count("-p"), 1)
+            for flag in ("--workspace", "--lib", "--tests"):
+                self.assertNotIn(flag, command)
+            for value in ("miocube-native", "rtc-probe", "services_it", "management_it"):
+                self.assertIn(value, command)
+        self.assertNotIn("-E", build)
+        self.assertEqual(run[-2:], ["-E", "test(sync)"])
+        self.assertIn("--test-threads=4", run)
+
+    def test_missing_nextest_falls_back_to_libtest_without_fail_fast(self):
+        report = self.run_fast("--rust-only", "--no-it", "--no-nsh", "--jobs", "3", "--", "sync", nextest=False)
+        self.assertIn("cargo-nextest not found", self.diagnostics)
+        workspace = report["groups"]["workspace"]
+        self.assertEqual((workspace["passed"], workspace["skipped"]), (1, 1))
+        command = workspace["command"]
+        self.assertIn("--lib", command)
+        self.assertNotIn("--tests", command)
+        self.assertEqual(command[-4:], ["--no-fail-fast", "--", "--test-threads=3", "sync"])
+
+    def test_failure_reports_keep_individual_names_and_diagnostics(self):
+        rust = ("running 2 tests\ntest a ... FAILED\ntest b ... FAILED\nfailures:\n"
+                "---- a stdout ----\na panic\n---- b stdout ----\nb panic\nfailures:\n"
+                "test result: FAILED. 0 passed; 2 failed; 0 ignored\n")
+        self.assertEqual(cache.libtest_results(rust, "")[2],
+                         [{"name": "a", "tail": "a panic"}, {"name": "b", "tail": "b panic"}])
+        python = ("=" * 70 + "\nFAIL: test_one (Tests)\nAssertionError: mismatch\n" +
+                  "-" * 70 + "\nRan 2 tests in 0.1s\nFAILED (failures=1)\n")
+        self.assertEqual(cache.unittest_results("", python),
+                         (1, 0, [{"name": "test_one (Tests)", "tail": "AssertionError: mismatch"}]))
+        node = ('<testsuites><testcase name="a"><skipped/></testcase>'
+                '<testcase name="b"><failure>broken</failure></testcase></testsuites>')
+        self.assertEqual(cache.node_results(node, ""), (0, 1, [{"name": "b", "tail": "broken"}]))
 
 
 if __name__ == '__main__':

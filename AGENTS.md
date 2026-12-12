@@ -36,6 +36,8 @@ scripts and test gates do not apply by default.
   - 核心库：`rtk proxy python3 scripts/cargo_cache.py quick`（可附 `-p <pkg>` / `--features <feat>`）
   - NSH 桌面宿主：`rtk proxy python3 scripts/cargo_cache.py quick --nsh`（Windows 目标检查用 `--win`）
   - 浏览器 WASM：`rtk proxy python3 scripts/cargo_cache.py quick --wasm`
+- **离线并行测试**：`rtk proxy python3 scripts/cargo_cache.py fast-test` 默认跑主工作区全部支持 Linux 的 `miocube-*` 包，`--include-vendor` 跑完整工作区（含 `vendor/*`），显式 `-p` 优先。持锁编译，解锁后用 nextest 依次跑所选包和 NSH，同时跑 Python、Node；失败不中断、不重试。
+  - 窄跑示例：`fast-test --rust-only --no-nsh -p miocube-native --test services_it -j 6`；仅库单测用 `--no-it`。汇总和失败清单见 `.artifacts/receipts/*-fast-test/`。
 - **合并测试与 Windows 构建**：
   - 同特性的单测与多个集成测试合并为单次调用：`rtk proxy python3 scripts/cargo_cache.py run -- test --locked --offline --lib --test <t1> --test <t2>`（三方依赖已在 `[profile.dev.package."*"]` 启用 `opt-level = 2`）
   - Windows `MioCube-Onboarding.exe` 构建统一走：`rtk proxy python3 scripts/build_nsh_windows.py [--check | --debug | --release]`；**日常功能调试与回归默认用 `--debug` 增量构建，仅吞吐／帧率性能测试或终验发布时打 `--release`**
