@@ -1050,13 +1050,13 @@ def run_fast_test(args, target):
     fast = args.action == "fast-test"
     cross = not fast or args.with_cross
     nextest = fast and shutil.which("cargo-nextest") is not None
+    rust_commands = fast_test_commands(args, nextest) if fast else {}
     lanes = {}
-    if fast:
-        if not nextest:
-            print("cargo-nextest not found; falling back to cargo test --no-fail-fast", file=sys.stderr)
-        for name, commands in fast_test_commands(args, nextest).items():
-            lane = workspace_lane(args.features) if name == "workspace" else "nsh"
-            lanes[lane] = {name: commands}
+    if fast and not nextest:
+        print("cargo-nextest not found; falling back to cargo test --no-fail-fast", file=sys.stderr)
+    for name, commands in rust_commands.items():
+        lane = workspace_lane(args.features) if name == "workspace" else "nsh"
+        lanes[lane] = {name: commands}
     if cross:
         for name, arguments in cross_check_commands().items():
             lane = "nsh" if name == "nsh-ui-pure" else name
@@ -1106,21 +1106,30 @@ def run_fast_test(args, target):
         for name, (run, env) in tests.items():
             env.setdefault("TOKIO_WORKER_THREADS", "2")
             groups[name] = fast_test_step(output, name, run, env, parse)
-        return report_suites(args.action, output, started, builds, groups)
+        return report_suites(args.action, output, started, builds, groups, rust_commands.keys())
 
 
-def report_suites(action, output, started, builds, groups):
+def report_suites(action, output, started, builds, groups, rust_groups):
     code = int(any(group["exit"] or group["failed"] for group in groups.values()))
-    tests = [group for group in groups.values() if group.get("phase") == "test"]
+    tests = {name: group for name, group in groups.items() if group.get("phase") == "test"}
     summary = {"exit": code, "compileSeconds": phase_seconds(builds.values()),
-               "executionSeconds": phase_seconds(tests), "totalSeconds": round(time.monotonic() - started, 3),
+               "executionSeconds": phase_seconds(tests.values()), "totalSeconds": round(time.monotonic() - started, 3),
                "builds": builds, "groups": groups}
+    details = []
+    if rust_groups:
+        # A failed build also has a failed count, but no tests ran for it.
+        executed = sum(group["passed"] + group["failed"] for name, group in tests.items() if name in rust_groups)
+        summary["rustExecuted"] = executed
+        if not executed:
+            summary["exit"] = 1
+            summary["error"] = "empty Rust test selection: no Rust tests ran"
+            details.append(f"[{action}] {summary['error']}\n")
+
     # Report offsets from the start of this run, not the host's monotonic clock.
     for step in (*builds.values(), *groups.values()):
         if "start" in step:
             step["start"] = round(step["start"] - started, 3)
             step["finish"] = round(step["finish"] - started, 3)
-    details = []
     for name, group in groups.items():
         status = f"{group['passed']} passed, {group['failed']} failed, {group['skipped']} skipped"
         if "skipReason" in group:
@@ -1138,7 +1147,7 @@ def report_suites(action, output, started, builds, groups):
     print("".join(details), end="")
     print(f"{action}: {summary['totalSeconds']}s (compile {summary['compileSeconds']}s, "
           f"execute {summary['executionSeconds']}s); {output / 'summary.json'}")
-    return code
+    return summary["exit"]
 
 
 def discover_rtc_probe_tests(root=ROOT):

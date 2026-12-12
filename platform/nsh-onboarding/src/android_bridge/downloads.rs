@@ -1,4 +1,4 @@
-//! One worker owns the Downloads journal for a host lease. Only MediaStore
+//! One worker owns the Downloads checkpoints for a host lease. Only MediaStore
 //! operations cross the JNI boundary; a private receipt never proves publication.
 #[cfg(feature = "host-runtime")]
 use miocube_native::file_transfer::{FileState, FileTaskStatus};
@@ -7,8 +7,7 @@ use miocube_types::host_ipc::{FileStateDto as FileState, FileTaskStatusDto as Fi
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -25,7 +24,7 @@ pub(crate) enum DownloadExportStage {
     Reserve,
     Copy,
     Publish,
-    Journal,
+    Checkpoint,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,10 +39,11 @@ pub(crate) enum DownloadExportState {
     },
     Copied {
         pending_uri: String,
-        // Older failed publish records retained only the URI, not the copy details.
-        candidate_name: Option<String>,
-        bytes: Option<u64>,
+        bytes: u64,
         confirmation: Option<Retry>,
+    },
+    PublicationUnknown {
+        last_confirmed_uri: Option<String>,
     },
     Published {
         uri: String,
@@ -87,8 +87,6 @@ impl Retry {
         json!({"reason": self.reason, "delay": self.delay, "retry_at": self.retry_at})
     }
 
-    // Old Copied records have no deadline. Never discard a valid URI over
-    // missing or damaged scheduling metadata.
     fn from_json(value: &Value) -> Option<Self> {
         Some(Self {
             reason: value["reason"].as_str()?.to_owned(),
@@ -108,7 +106,7 @@ impl DownloadExportStage {
             Self::Reserve => "reserve",
             Self::Copy => "copy",
             Self::Publish => "publish",
-            Self::Journal => "journal",
+            Self::Checkpoint => "checkpoint",
         }
     }
 
@@ -118,7 +116,7 @@ impl DownloadExportStage {
             Self::Reserve,
             Self::Copy,
             Self::Publish,
-            Self::Journal,
+            Self::Checkpoint,
         ] {
             if value.as_str() == Some(stage.name()) {
                 return Ok(stage);
@@ -160,13 +158,13 @@ impl DownloadExportState {
             }
             Self::Copied {
                 pending_uri,
-                candidate_name,
                 bytes,
                 confirmation,
             } => {
-                json!({"state": "copied", "pending_uri": pending_uri, "candidate_name": candidate_name,
+                json!({"state": "copied", "pending_uri": pending_uri,
                     "bytes": bytes, "confirmation": confirmation.as_ref().map(Retry::to_json)})
             }
+            Self::PublicationUnknown { .. } => unreachable!("never overwrite a quarantined task"),
             Self::Published {
                 uri,
                 display_name,
@@ -199,28 +197,13 @@ impl DownloadExportState {
             Some("copied") => Ok(Self::Copied {
                 confirmation: Retry::from_json(&value["confirmation"]),
                 pending_uri: media_uri(&value["pending_uri"])?,
-                candidate_name: value["candidate_name"].as_str().map(str::to_owned),
-                bytes: value["bytes"].as_u64(),
+                bytes: value["bytes"].as_u64().ok_or("missing copied byte count")?,
             }),
             Some("published") => Ok(Self::Published {
                 uri: media_uri(&value["uri"])?,
                 display_name: media_text(&value["display_name"])?,
                 relative_path: media_text(&value["relative_path"])?,
             }),
-            // The old worker attempted cleanup on *every* publish error, even
-            // after a committed update. Confirmed absence never requests cleanup.
-            Some("failed")
-                if value["stage"] == Stage::Publish.name()
-                    && value["cleanup_attempted"] == true
-                    && !value["pending_uri"].is_null() =>
-            {
-                Ok(Self::Copied {
-                    pending_uri: media_uri(&value["pending_uri"])?,
-                    candidate_name: None,
-                    bytes: None,
-                    confirmation: None,
-                })
-            }
             Some("failed") => Ok(Self::Failed {
                 stage: DownloadExportStage::parse(&value["stage"])?,
                 error: media_text(&value["error"])?,
@@ -233,7 +216,7 @@ impl DownloadExportState {
                     .as_bool()
                     .ok_or("missing cleanup status")?,
             }),
-            _ => Err("invalid export journal state".into()),
+            _ => Err("invalid export checkpoint".into()),
         }
     }
 
@@ -247,67 +230,90 @@ impl DownloadExportState {
     }
 }
 
-fn read_export_journal(journal: &Path) -> io::Result<ExportRecords> {
-    let bytes = match fs::read(journal) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(error),
-    };
-    let parsed = serde_json::from_slice::<Value>(&bytes).ok();
-    let mut records = BTreeMap::new();
-    let mut damaged = false;
-    match parsed.as_ref().and_then(Value::as_object) {
-        Some(entries) => {
-            for (id, value) in entries {
-                match DownloadExportState::from_json(value) {
-                    Ok(state) => {
-                        records.insert(id.clone(), state);
-                    }
-                    Err(_) => damaged = true,
-                }
-            }
-        }
-        None => damaged = true,
-    }
-    if damaged {
-        // Reserve a new backup name exclusively; never overwrite another recovery copy.
-        let mut suffix = 0u32;
-        loop {
-            let backup = journal.with_extension(format!("corrupt-{suffix}.json"));
-            match fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&backup)
-            {
-                Ok(mut file) => {
-                    file.write_all(&bytes)?;
-                    file.sync_all()?;
-                    write_export_journal(journal, &records)?;
-                    eprintln!(
-                        "MioCube Downloads index recovered; original: {}",
-                        backup.display()
-                    );
-                    break;
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => suffix += 1,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    Ok(records)
-}
+// The task directory itself witnesses an earlier export attempt. A missing
+// state file inside it is not equivalent to a task we've never seen.
+struct Checkpoints(PathBuf);
 
-fn write_export_journal(journal: &Path, records: &ExportRecords) -> io::Result<()> {
-    let tmp = journal.with_extension("tmp");
-    let mut file = fs::File::create(&tmp)?;
-    let records = records
-        .iter()
-        .map(|(id, state)| (id.clone(), state.to_json()))
-        .collect::<serde_json::Map<String, Value>>();
-    serde_json::to_writer(&mut file, &records)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(tmp, journal)
+impl Checkpoints {
+    fn new(profile: &Path) -> Self {
+        Self(profile.join("android-download-exports"))
+    }
+
+    fn load(&self) -> io::Result<ExportRecords> {
+        fs::create_dir_all(&self.0)?;
+        #[cfg(unix)]
+        fs::File::open(self.0.parent().unwrap())?.sync_all()?;
+
+        let mut records = ExportRecords::new();
+        for entry in fs::read_dir(&self.0)? {
+            let entry = entry?;
+            let id = entry.file_name().into_string().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid Downloads task ID")
+            })?;
+            let state = Self::read(&entry.path(), &id);
+            records.insert(id, state);
+        }
+        Ok(records)
+    }
+
+    fn read(dir: &Path, id: &str) -> State {
+        let read = |name: &str| -> Option<Value> {
+            let value: Value = serde_json::from_slice(&fs::read(dir.join(name)).ok()?).ok()?;
+            (value["id"] == id).then_some(value)
+        };
+        // A confirmed URI is never a substitute for state, but it rules out
+        // a fresh reservation even if an earlier state was restored by mistake.
+        let last_confirmed_uri = read("confirmed.json").and_then(|v| media_uri(&v["uri"]).ok());
+        if let Some(record) = read("state.json")
+            && let Ok(state) = State::from_json(&record["export"])
+            && record["export"] == state.to_json()
+        {
+            let publication_uri = match &state {
+                State::Published { uri, .. } => Some(uri),
+                State::Copied { pending_uri, .. } => Some(pending_uri),
+                _ => None,
+            };
+            if last_confirmed_uri.is_none() || publication_uri == last_confirmed_uri.as_ref() {
+                return state;
+            }
+        }
+        State::PublicationUnknown { last_confirmed_uri }
+    }
+
+    fn save(&self, id: &str, state: &State) -> io::Result<()> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Downloads task ID",
+            ));
+        }
+        let dir = self.0.join(id);
+        if matches!(state, State::PrivateReceived { retry: None }) {
+            fs::create_dir(&dir)?;
+            #[cfg(unix)]
+            fs::File::open(&self.0)?.sync_all()?;
+        }
+
+        let write = |name: &str, value: Value| -> io::Result<()> {
+            let tmp = dir.join("checkpoint.tmp");
+            let mut file = fs::File::create(&tmp)?;
+            serde_json::to_writer(&mut file, &value)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(tmp, dir.join(name))
+        };
+        if let State::Published { uri, .. } = state {
+            write("confirmed.json", json!({"id": id, "uri": uri}))?;
+        }
+        write("state.json", json!({"id": id, "export": state.to_json()}))?;
+        #[cfg(unix)]
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    }
 }
 
 pub(crate) enum PreparationError {
@@ -414,7 +420,7 @@ fn private_source(task: &FileTaskStatus, root: Option<&Path>) -> Result<PathBuf,
 }
 
 pub(crate) struct ExportWorker<'a> {
-    journal: PathBuf,
+    checkpoints: Checkpoints,
     private: Option<PathBuf>,
     views: ExportViews,
     records: ExportRecords,
@@ -433,7 +439,7 @@ impl<'a> ExportWorker<'a> {
         now: &'a dyn Fn() -> u64,
     ) -> Self {
         Self {
-            journal: profile.join("android-download-exports.json"),
+            checkpoints: Checkpoints::new(profile),
             private: private.and_then(|path| path.canonicalize().ok()),
             views,
             records: BTreeMap::new(),
@@ -451,28 +457,30 @@ impl<'a> ExportWorker<'a> {
             .map(|task| (task.id.clone(), Some(task)))
             .collect();
         if !self.loaded {
-            match read_export_journal(&self.journal) {
+            match self.checkpoints.load() {
                 Ok(records) => {
                     *self.views.lock().unwrap() = records.clone();
                     self.records = records;
                     self.loaded = true;
                 }
                 Err(error) => {
+                    // A partial inventory proves neither absence nor orphanhood.
+                    eprintln!("MioCube Downloads checkpoint inventory: {error}");
                     let mut views = self.views.lock().unwrap();
                     for id in jobs.keys() {
-                        views.insert(id.clone(), journal_error(&error));
+                        views.insert(
+                            id.clone(),
+                            State::PublicationUnknown {
+                                last_confirmed_uri: None,
+                            },
+                        );
                     }
                     return;
                 }
             }
         }
         if !self.reconciled {
-            let keep: Vec<_> = self
-                .records
-                .values()
-                .filter_map(State::unfinished_uri)
-                .collect();
-            match store.reconcile(&keep) {
+            match self.reconcile(store) {
                 Ok(()) => self.reconciled = true,
                 Err(error) => eprintln!("MioCube Downloads startup reconciliation: {error}"),
             }
@@ -488,47 +496,80 @@ impl<'a> ExportWorker<'a> {
                 break;
             }
             match self.records.get(&id) {
-                Some(State::Published { .. } | State::Failed { .. }) => continue,
+                Some(
+                    State::Published { .. }
+                    | State::PublicationUnknown { .. }
+                    | State::Failed { .. },
+                ) => continue,
                 Some(State::Copied { .. }) => self.confirm(store, &id),
-                _ => self.prepare(store, &id, task),
+                Some(State::PrivateReceived { .. } | State::Reserved { .. }) => {
+                    self.prepare(store, &id, task)
+                }
+                None => {
+                    if self.checkpoint(&id, State::PrivateReceived { retry: None }) {
+                        self.prepare(store, &id, task);
+                    }
+                }
             }
         }
     }
 
+    fn reconcile(&self, store: &mut impl MediaStore) -> Result<(), String> {
+        let keep: Vec<_> = self
+            .records
+            .values()
+            .filter_map(State::unfinished_uri)
+            .collect();
+        if self
+            .records
+            .values()
+            .any(|state| matches!(state, State::PublicationUnknown { .. }))
+        {
+            // The bridge deletes *all* pending rows outside the keep set. With
+            // incomplete evidence only retry a known pre-publication cleanup.
+            for state in self.records.values() {
+                if let State::Failed {
+                    stage: Stage::ReadSource | Stage::Copy,
+                    pending_uri: Some(uri),
+                    cleanup_attempted: true,
+                    ..
+                } = state
+                    && !keep.contains(&uri.as_str())
+                {
+                    store.cleanup_pending(uri);
+                }
+            }
+            return Ok(());
+        }
+        store.reconcile(&keep)
+    }
+
     fn checkpoint(&mut self, id: &str, state: State) -> bool {
-        let previous = self.records.insert(id.to_owned(), state.clone());
-        let mut view = state;
-        let result = write_export_journal(&self.journal, &self.records);
-        if let Err(error) = &result {
-            // A journal error after publication cannot invalidate the durable
-            // Copied checkpoint. Keep the same URI and throttle further probes.
-            if let Some(State::Copied {
-                pending_uri,
-                candidate_name,
-                bytes,
-                confirmation,
-            }) = previous
-            {
-                view = State::Copied {
-                    pending_uri,
-                    candidate_name,
-                    bytes,
-                    confirmation: Some(Retry::next(
+        let result = self.checkpoints.save(id, &state);
+        let view = match &result {
+            Ok(()) => {
+                self.records.insert(id.to_owned(), state.clone());
+                state
+            }
+            Err(error) => {
+                // A failed write after publication leaves the durable Copied
+                // URI as the only safe retry target.
+                if let Some(State::Copied { confirmation, .. }) = self.records.get_mut(id) {
+                    *confirmation = Some(Retry::next(
                         confirmation.as_ref(),
                         &error.to_string(),
                         (self.now)(),
-                    )),
-                };
-                self.records.insert(id.to_owned(), view.clone());
-            } else {
-                if let Some(previous) = previous {
-                    self.records.insert(id.to_owned(), previous);
+                    ));
+                    self.records[id].clone()
                 } else {
-                    self.records.remove(id);
+                    let failed = checkpoint_error(error);
+                    if !matches!(self.records.get(id), Some(State::Reserved { .. })) {
+                        self.records.insert(id.to_owned(), failed.clone());
+                    }
+                    failed
                 }
-                view = journal_error(error);
             }
-        }
+        };
         self.views.lock().unwrap().insert(id.to_owned(), view);
         result.is_ok()
     }
@@ -541,7 +582,6 @@ impl<'a> ExportWorker<'a> {
                 retry,
             }) => (Some((pending_uri, candidate_name)), retry),
             Some(State::PrivateReceived { retry }) => (None, retry),
-            None => (None, None),
             _ => unreachable!("only private or reserved tasks need a copy"),
         };
         if retry.as_ref().is_some_and(|r| r.waiting((self.now)())) {
@@ -614,8 +654,7 @@ impl<'a> ExportWorker<'a> {
                     id,
                     State::Copied {
                         pending_uri,
-                        candidate_name: Some(candidate_name),
-                        bytes: Some(bytes),
+                        bytes,
                         confirmation: None,
                     },
                 ) && !self.shutdown.load(Ordering::Acquire)
@@ -671,7 +710,6 @@ impl<'a> ExportWorker<'a> {
     fn confirm(&mut self, store: &mut impl MediaStore, id: &str) {
         let State::Copied {
             pending_uri,
-            candidate_name,
             bytes,
             confirmation,
         } = &self.records[id]
@@ -696,7 +734,6 @@ impl<'a> ExportWorker<'a> {
             },
             Publication::PendingConfirmation { reason } => State::Copied {
                 pending_uri: pending_uri.clone(),
-                candidate_name: candidate_name.clone(),
                 bytes: *bytes,
                 confirmation: Some(Retry::next(confirmation.as_ref(), &reason, (self.now)())),
             },
@@ -711,9 +748,9 @@ impl<'a> ExportWorker<'a> {
     }
 }
 
-fn journal_error(error: &io::Error) -> State {
+fn checkpoint_error(error: &io::Error) -> State {
     State::Failed {
-        stage: Stage::Journal,
+        stage: Stage::Checkpoint,
         error: crate::sanitize_diagnostic_text(&error.to_string()),
         pending_uri: None,
         cleanup_attempted: false,
@@ -771,6 +808,10 @@ pub(crate) mod tests {
                 transport: None,
             }
         }
+
+        pub(crate) fn checkpoint(&self, id: &str) -> PathBuf {
+            Checkpoints::new(&self.0).0.join(id).join("state.json")
+        }
     }
 
     impl Drop for Profile {
@@ -787,6 +828,7 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     pub(crate) struct ScriptedStore {
+        pub(crate) reserve_calls: Vec<String>,
         pub(crate) reservations: usize,
         pub(crate) copies: usize,
         pub(crate) probes: Vec<String>,
@@ -796,7 +838,8 @@ pub(crate) mod tests {
         pub(crate) replies: VecDeque<Readback>,
         pub(crate) reserve_error: Option<PreparationError>,
         pub(crate) copy_error: Option<PreparationError>,
-        pending: BTreeMap<String, Vec<u8>>,
+        pub(crate) pending: BTreeMap<String, Vec<u8>>,
+        pub(crate) cleanup_unavailable: bool,
     }
 
     impl MediaStore for ScriptedStore {
@@ -806,7 +849,8 @@ pub(crate) mod tests {
             Ok(())
         }
 
-        fn reserve(&mut self, _: &str, name: &str) -> Result<(String, String), PreparationError> {
+        fn reserve(&mut self, id: &str, name: &str) -> Result<(String, String), PreparationError> {
+            self.reserve_calls.push(id.into());
             if let Some(error) = self.reserve_error.take() {
                 return Err(error);
             }
@@ -861,7 +905,9 @@ pub(crate) mod tests {
         fn cleanup_pending(&mut self, uri: &str) {
             assert!(!self.public.contains_key(uri));
             self.cleanups.push(uri.into());
-            self.pending.remove(uri);
+            if !self.cleanup_unavailable {
+                self.pending.remove(uri);
+            }
         }
     }
 
@@ -922,28 +968,33 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn old_unconfirmed_publish_failure_is_reconciled_without_a_private_task() {
+    fn complete_inventory_cleans_orphans_and_recovers_copied_without_a_private_task() {
         let profile = Profile::new();
-        let journal = profile.0.join("android-download-exports.json");
-        let old = json!({"transfer": {
-            "state": "failed", "stage": "publish", "pending_uri": FIRST_URI,
-            "cleanup_attempted": true, "error": "Cannot confirm published Downloads item"
-        }});
-        fs::write(&journal, old.to_string()).unwrap();
-        let views = ExportViews::default();
         let mut store = ScriptedStore::default();
-        store.public.insert(FIRST_URI.into(), CONTENT.to_vec());
+        store.replies.push_back(Readback::LostReply);
         let shutdown = AtomicBool::new(false);
         let now = || 100;
-        let mut worker = ExportWorker::new(&profile.0, None, views, &shutdown, &now);
+        ExportWorker::new(
+            &profile.0,
+            Some(&profile.0),
+            ExportViews::default(),
+            &shutdown,
+            &now,
+        )
+        .poll(&mut store, &[profile.task("transfer")]);
+        let orphan = "content://media/external_primary/downloads/99";
+        store.pending.insert(orphan.into(), Vec::new());
+
+        let views = ExportViews::default();
+        let now = || 102;
+        let mut worker = ExportWorker::new(&profile.0, None, views.clone(), &shutdown, &now);
         worker.poll(&mut store, &[]);
-        assert!(
-            matches!(&read_export_journal(&journal).unwrap()["transfer"],
-            State::Published { uri, display_name, .. } if uri == FIRST_URI && display_name == "name (2).txt")
-        );
+        assert!(matches!(&snapshot(&views, &[])["transfer"],
+            State::Published { uri, display_name, .. } if uri == FIRST_URI && display_name == "name (2).txt"));
+        assert!(!store.pending.contains_key(orphan));
         assert_eq!(store.kept, [FIRST_URI]);
-        assert_eq!(store.probes, [FIRST_URI]);
-        assert_eq!((store.reservations, store.copies), (0, 0));
+        assert_eq!(store.probes, [FIRST_URI, FIRST_URI]);
+        assert_eq!((store.reservations, store.copies), (1, 1));
         assert!(store.cleanups.is_empty());
     }
 

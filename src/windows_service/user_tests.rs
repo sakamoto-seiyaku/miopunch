@@ -2597,19 +2597,19 @@ async fn conn1_cancelled_calls_restore_capacity_while_the_host_is_still_busy() {
     server_task.await.unwrap();
 }
 
-#[tokio::test]
-async fn conn1_urgent_deadline_includes_queue_admission_and_late_ok_is_ignored() {
-    use super::{
-        ipc::{
-            ControlMessage, FrameReader, IPC_VERSION, PipeRole, WRITE_TIMEOUT,
-            write_control_with_timeout, write_json_frame_with_timeout,
-        },
-        user_protocol::UserControlEnvelope,
+async fn control_test_wire(
+    capacity: usize,
+) -> (
+    UserControlClient,
+    tokio::io::DuplexStream,
+    super::ipc::FrameReader,
+) {
+    use super::ipc::{
+        ControlMessage, FrameReader, IPC_VERSION, PipeRole, WRITE_TIMEOUT,
+        write_control_with_timeout,
     };
 
-    // Smaller than one envelope: once the peer stops reading, one request
-    // occupies the writer and the next 16 fill the urgent FIFO.
-    let (io, mut wire) = tokio::io::duplex(16);
+    let (io, mut wire) = tokio::io::duplex(capacity);
     let mut reader = FrameReader::new();
     let (client, ()) = tokio::join!(UserControlClient::connect_stream(io, 7302, 1), async {
         assert!(matches!(
@@ -2632,7 +2632,73 @@ async fn conn1_urgent_deadline_includes_queue_admission_and_late_ok_is_ignored()
         .await
         .unwrap();
     });
-    let client = client.unwrap();
+    (client.unwrap(), wire, reader)
+}
+
+#[tokio::test]
+async fn conn1_archive_eof_is_not_success_even_after_an_urgent_ack() {
+    use super::{
+        ipc::{WRITE_TIMEOUT, write_json_frame_with_timeout},
+        user_protocol::UserControlEnvelope,
+    };
+
+    let (client, mut wire, mut reader) = control_test_wire(4096).await;
+    let request = UserControlRequest::PrepareEncryptedBackup {
+        passphrase: "test archive passphrase".to_owned().into(),
+    };
+    let backup = client.call(request);
+    tokio::pin!(backup);
+    let frame = tokio::select! {
+        result = &mut backup => panic!("missing archive: {result:?}"),
+        frame = reader.read_raw_frame(&mut wire) => frame.unwrap(),
+    };
+    let open: UserControlEnvelope = serde_json::from_slice(&frame.1).unwrap();
+    write_json_frame_with_timeout(
+        &mut wire,
+        &UserControlServerMessage::Response {
+            request_id: open.request_id,
+            result: UserControlResponse::ArchiveReady { length: 1 },
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    crate::local_api::archive::write_chunk(&mut wire, b"{")
+        .await
+        .unwrap();
+    let (ack, ()) = tokio::join!(client.force_release_desktop_input(), async {
+        let frame = reader.read_raw_frame(&mut wire).await.unwrap();
+        let urgent: UserControlEnvelope = serde_json::from_slice(&frame.1).unwrap();
+        assert!(matches!(
+            urgent.request,
+            UserControlRequest::ForceReleaseDesktopInput
+        ));
+        write_json_frame_with_timeout(
+            &mut wire,
+            &UserControlServerMessage::Response {
+                request_id: urgent.request_id,
+                result: UserControlResponse::Ok,
+            },
+            WRITE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    });
+    ack.unwrap();
+    drop(wire);
+    assert!(matches!(backup.await, Err(IpcError::Io(_))));
+}
+
+#[tokio::test]
+async fn conn1_urgent_deadline_includes_queue_admission_and_late_ok_is_ignored() {
+    use super::{
+        ipc::{WRITE_TIMEOUT, write_json_frame_with_timeout},
+        user_protocol::UserControlEnvelope,
+    };
+
+    // Smaller than one envelope: once the peer stops reading, one request
+    // occupies the writer and the next 16 fill the urgent FIFO.
+    let (client, mut wire, mut reader) = control_test_wire(16).await;
     let first = client.force_release_desktop_input();
     tokio::pin!(first);
     let old = tokio::select! {
@@ -4040,6 +4106,24 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
         .await?;
     client.mark_recovery_exported().await?;
     client.acknowledge_recovery_saved().await?;
+    // Include a signed original whose body alone expands past one MCIP frame
+    // in the encrypted portable format. Do not pad the envelope after sealing.
+    let (identity, originals) = {
+        let runtime = client.runtime();
+        let mut node = runtime.node.lock().await;
+        let record = crate::management_auth::fixtures::author(
+            &node.store.authorization(),
+            &node.node_key,
+            crate::daily_management::ManagementAction::AddMember(
+                SigningKey::generate().verifying_key(),
+            ),
+            None,
+            [42; 16],
+            Some(&vec![255; 2_200_000]),
+        );
+        node.commit_management_record(record).await?;
+        (node.status().node_id, node.store.applied_records().await?)
+    };
     let expected_network: miocube_types::NetworkId = client.status().await.node.anchor.into();
     let shutdown = CancellationToken::new();
     let hub = UserBridgeHub::with_service_node_host(
@@ -4052,9 +4136,24 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
     );
     let host = hub.service_node_host().unwrap();
     host.set_external_client(Some(client)).await;
-    let (control, conn1) = hub
-        .connect_control_duplex(5057, 1, shutdown.clone())
-        .await?;
+    let admin = Arc::new(AtomicBool::new(true));
+    let (pipe, conn1) = spawn_hub_connection_with_identity(&hub, 5057, 1, shutdown.clone(), {
+        let admin = admin.clone();
+        move || {
+            let admin = admin.clone();
+            AuthenticatedCompanion {
+                sid: "S-1-5-21-1-2-3-1000".into(),
+                request_privilege: Box::new(move |_| {
+                    Ok(if admin.load(Ordering::Acquire) {
+                        CliPrivilegeTier::Admin
+                    } else {
+                        CliPrivilegeTier::AuthorizedOperator
+                    })
+                }),
+            }
+        }
+    });
+    let control = UserControlClient::connect_stream(pipe, 5057, 1).await?;
 
     #[cfg(windows)]
     {
@@ -4154,7 +4253,8 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
     assert_eq!(wire.as_object().unwrap().len(), 2);
     assert_eq!(wire["op"], "prepare_encrypted_backup");
     assert!(!wire.to_string().contains(user_path.to_str().unwrap()));
-    let response = control.call(request).await?;
+    let response = control.call(request.clone()).await?;
+    assert!(serde_json::to_vec(&response).is_err());
     let UserControlResponse::EncryptedBackup { envelope } = response else {
         panic!("expected encrypted backup bytes, got {response:?}");
     };
@@ -4162,7 +4262,14 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
         !user_path.exists(),
         "Session 0 must not write the chosen path"
     );
+    assert!(envelope.len() > crate::local_frame::MAX_FRAME_BYTES);
     assert!(!envelope.contains(passphrase));
+    admin.store(false, Ordering::Release);
+    assert!(matches!(
+        control.call(request).await?,
+        UserControlResponse::CodedError { code, .. } if code == "permission_denied"
+    ));
+    admin.store(true, Ordering::Release);
     let encrypted_fixture = envelope.clone();
     host_features::save_host_backup(user_path.clone(), envelope, passphrase.to_owned().into())
         .await?;
@@ -4193,7 +4300,78 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
 
     control.disconnect();
     shutdown.cancel();
-    conn1.await??;
+    conn1.await?;
     host.shutdown().await;
+
+    let saved = crate::node_backup::NodeBackup::import_encrypted(&encrypted_fixture, passphrase)?;
+    assert_eq!(saved.node.identity(), identity);
+    assert_eq!(saved.node.records.len(), originals.len());
+    for ((header, body), original) in saved.node.records.iter().zip(&originals) {
+        assert_eq!(header, &original.header);
+        assert!(body == &original.body);
+    }
+    #[cfg(unix)]
+    {
+        use crate::{
+            local_api::{archive, connect_and_call},
+            unix_local_api::{UnixDaemonConfig, run_unix_daemon, wait_for_socket},
+        };
+        use miocube_types::host_ipc::{LocalApiRequest as Request, LocalApiResponse as Response};
+
+        let config = UnixDaemonConfig {
+            data_dir: temp.path().join("target"),
+            socket_path: temp.path().join("run/api.sock"),
+            operator_uid: None,
+        };
+        let stop = CancellationToken::new();
+        let daemon = tokio::spawn(run_unix_daemon(config.clone(), stop.clone()));
+        // Even a valid, complete envelope without the end frame must not
+        // trigger an import. Half-close so an erroneous receipt is observable.
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut interrupted = wait_for_socket(&config.socket_path).await;
+        let length = encrypted_fixture.len() as u64;
+        let request = Request::OpenArchive {
+            operation: miocube_types::host_ipc::ArchiveOperation::Import { length },
+            passphrase: passphrase.to_owned().into(),
+        };
+        assert!(matches!(
+            connect_and_call(&mut interrupted, request).await?,
+            Response::ArchiveReady { length: accepted } if accepted == length
+        ));
+        for data in
+            archive::chunks(encrypted_fixture.as_bytes()).take_while(|chunk| !chunk.is_empty())
+        {
+            archive::write_chunk(&mut interrupted, data).await?;
+        }
+        interrupted.shutdown().await?;
+        let mut reply = Vec::new();
+        interrupted.read_to_end(&mut reply).await?;
+        assert!(reply.is_empty());
+        assert!(!config.data_dir.join("node").exists());
+        let mut caller = wait_for_socket(&config.socket_path).await;
+        let result = archive::upload(
+            &mut caller,
+            encrypted_fixture.as_bytes(),
+            passphrase.to_owned().into(),
+        )
+        .await?;
+        assert!(matches!(result, Response::Ok), "{result:?}");
+        let Response::Status { snapshot } = connect_and_call(&mut caller, Request::Status).await?
+        else {
+            panic!("missing imported identity");
+        };
+        assert_eq!(
+            snapshot.node_id,
+            Some(NodeId::from_bytes(*identity.as_bytes()))
+        );
+        drop(caller);
+        stop.cancel();
+        daemon.await?.unwrap();
+        let restored =
+            crate::native_network::NativeNetwork::open(config.data_dir.join("node")).await?;
+        assert_eq!(restored.status().node_id, identity);
+        assert!(restored.store.applied_records().await? == originals);
+        restored.close().await;
+    }
     Ok(())
 }

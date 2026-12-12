@@ -502,7 +502,8 @@ class FastTestTests(unittest.TestCase):
             self.assertEqual(cache.android_skip_reason(), "android.jar missing")
 
     def run_fast(self, *args, nextest=True, build_errors=(), test_errors=(), fail_package=None, barrier=None,
-                 action="fast-test", android_skip=None, cpus=12, environment=None, node_fixture="pass"):
+                 action="fast-test", android_skip=None, cpus=12, environment=None, node_fixture="pass",
+                 rust_output=None):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         output = Path(temporary.name)
@@ -552,6 +553,11 @@ class FastTestTests(unittest.TestCase):
             elif name == "node":
                 self.assertEqual(command[0], "node")
                 return real_run(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr)
+            elif rust_output and name in rust_output:
+                out, err, code = rust_output[name]
+                stdout.write(out)
+                stderr.write(err)
+                return subprocess.CompletedProcess(command, code)
             elif nextest:
                 self.assertEqual(env["NEXTEST_EXPERIMENTAL_LIBTEST_JSON"], "1")
                 stdout.write('{"type":"test","event":"ok","name":"ok"}\n')
@@ -710,6 +716,7 @@ class FastTestTests(unittest.TestCase):
     def test_both_build_errors_reported_and_independent_tests_still_run(self):
         report = self.run_fast(build_errors=("workspace", "nsh-onboarding"))
         self.assertEqual(report["exit"], 1)
+        self.assertEqual(report["rustExecuted"], 0)
         self.assertCountEqual(self.calls, [("workspace", "build"), ("nsh-onboarding", "build"),
                                            ("python", "test"), ("node", "test")])
         for name in ("workspace", "nsh-onboarding"):
@@ -722,13 +729,60 @@ class FastTestTests(unittest.TestCase):
                                            ("nsh-onboarding", "test")])
         self.assertEqual(report["groups"]["nsh-onboarding"]["passed"], 1)
 
-    def test_filtered_rerun_reuses_the_canonical_build_commands(self):
-        baseline = self.run_fast("--rust-only")
-        filtered = self.run_fast("--rust-only", "--", "-E", "test(paged_history_tests)")
-        for name in ("workspace", "nsh-onboarding"):
-            self.assertEqual(filtered["builds"][name]["command"], baseline["builds"][name]["command"])
-            self.assertEqual(filtered["groups"][name]["command"],
-                             baseline["groups"][name]["command"] + ["-E", "test(paged_history_tests)"])
+    def test_filtered_rerun_requires_execution_across_rust_suites(self):
+        case = "paged_history_tests::manual_and_precode_deliver_full_paged_signed_history_before_material_receipts"
+        for nextest in (True, False):
+            if nextest:
+                filters = ["-E", "test(paged_history_tests)"]
+                empty = ("", "Summary [   0.005s] 0 tests run: 0 passed, 2 skipped\n", 0)
+                ignored = ('{"type":"test","event":"ignored","name":"optional"}\n', "", 0)
+                passed = (json.dumps({"type": "test", "event": "ok", "name": case}), "", 0)
+                failed = (json.dumps({"type": "test", "event": "failed", "name": case}), "", 1)
+            else:
+                filters = ["paged_history_tests"]
+                empty = ("running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 2 filtered out\n", "", 0)
+                ignored = ("running 1 test\ntest optional ... ignored\n"
+                           "test result: ok. 0 passed; 0 failed; 1 ignored\n", "", 0)
+                passed = (f"running 1 test\ntest {case} ... ok\n"
+                          "test result: ok. 1 passed; 0 failed; 0 ignored\n", "", 0)
+                failed = (f"running 1 test\ntest {case} ... FAILED\n"
+                          "test result: FAILED. 0 passed; 1 failed; 0 ignored\n", "", 101)
+
+            for args, pattern, result in (
+                (("--rust-only", "--no-nsh"), "typo", empty),
+                (("--with-cross",), "typo", empty),
+                (("--rust-only",), "optional", ignored),
+            ):
+                with self.subTest(nextest=nextest, args=args, pattern=pattern):
+                    report = self.run_fast(*args, "--", pattern, nextest=nextest,
+                                           rust_output={"workspace": result, "nsh-onboarding": result})
+                    if "--with-cross" in args:
+                        for name in ("python", "node", "win"):
+                            self.assertGreater(report["groups"][name]["passed"], 0)
+                    if pattern == "optional":
+                        self.assertEqual(report["groups"]["workspace"]["skipped"], 1)
+                    self.assertEqual(report["exit"], 1)
+                    self.assertEqual(report["rustExecuted"], 0)
+                    for diagnostic in (report["error"], self.failures, self.stdout):
+                        self.assertIn("empty Rust test selection", diagnostic)
+
+            baseline = self.run_fast("--rust-only", nextest=nextest)
+            self.assertEqual(baseline["rustExecuted"], 2)
+            for result, exit_code, counts in ((passed, 0, (1, 0)), (failed, 1, (0, 1))):
+                with self.subTest(nextest=nextest, exit_code=exit_code):
+                    report = self.run_fast("--rust-only", "--", *filters, nextest=nextest,
+                                           rust_output={"workspace": result, "nsh-onboarding": empty})
+                    self.assertEqual(report["exit"], exit_code)
+                    self.assertEqual(report["rustExecuted"], 1)
+                    self.assertNotIn("empty Rust test selection", self.failures)
+                    if nextest:
+                        self.assertIn("--no-tests=warn", report["groups"]["nsh-onboarding"]["command"])
+                    for name in ("workspace", "nsh-onboarding"):
+                        group = report["groups"][name]
+                        self.assertEqual(report["builds"][name]["command"], baseline["builds"][name]["command"])
+                        self.assertEqual(group["command"], baseline["groups"][name]["command"] + filters)
+                        expected = counts if name == "workspace" else (0, 0)
+                        self.assertEqual((group["passed"], group["failed"]), expected)
 
     def test_cross_check_constructs_the_full_matrix_and_reports_failures(self):
         report = self.run_fast(action="cross-check", build_errors=("win", "android-kotlin"))
@@ -775,6 +829,8 @@ class FastTestTests(unittest.TestCase):
     def test_cross_check_skips_unavailable_android_and_respects_opt_out(self):
         report = self.run_fast(action="cross-check", android_skip="kotlinc not installed")
         self.assertEqual(report["exit"], 0)
+        self.assertNotIn("rustExecuted", report)
+        self.assertEqual(self.failures, "")
         self.assertEqual(report["groups"]["android-kotlin"]["skipped"], 1)
         self.assertIn("kotlinc not installed", self.stdout)
         self.assertNotIn(("android-kotlin", "build"), self.calls)

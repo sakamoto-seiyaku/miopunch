@@ -647,6 +647,9 @@ pub fn test_fail_directory_sync(path: &Path) -> impl Drop {
 }
 
 #[cfg(test)]
+pub(crate) use tests::wait_for_socket;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::local_api::{
@@ -1309,7 +1312,7 @@ mod tests {
     #[tokio::test]
     async fn flat_and_nested_daemons_reconcile_pause_failures_before_replying() {
         use crate::native_files::faults::Fault;
-        use miocube_types::host_ipc::LocalApiAdminAction;
+        use miocube_types::host_ipc::ArchiveOperation;
 
         async fn assert_stage(caller: &mut UnixStream, expected: LocalApiStage) {
             let LocalApiResponse::Status { snapshot } =
@@ -1323,10 +1326,9 @@ mod tests {
             assert_eq!(snapshot.stage, expected);
         }
 
-        let export = || LocalApiRequest::AdminAction {
-            action: LocalApiAdminAction::ReplacementExport {
-                passphrase: "test-passphrase".to_owned().into(),
-            },
+        let export = || LocalApiRequest::OpenArchive {
+            operation: ArchiveOperation::ReplacementExport,
+            passphrase: "test-passphrase".to_owned().into(),
         };
         for nested in [false, true] {
             let temp = tempfile::tempdir().unwrap();
@@ -1482,7 +1484,7 @@ mod tests {
         assert_startup_error(&data, "unsafe marker").await;
     }
 
-    async fn wait_for_socket(socket_path: &Path) -> UnixStream {
+    pub(crate) async fn wait_for_socket(socket_path: &Path) -> UnixStream {
         timeout(Duration::from_secs(5), async {
             loop {
                 match connect_unix_socket(socket_path).await {

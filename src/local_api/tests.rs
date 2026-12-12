@@ -607,8 +607,9 @@ async fn per_request_authentication_and_privilege_boundaries() {
         r#"{"op":"set_config","edit":"set_operator","operator":"1001"}"#,
         r#"{"op":"set_config","edit":"clear_operator"}"#,
         r#"{"op":"join","credential":"not an invitation","precode":false}"#,
-        r#"{"op":"backup_export","passphrase":"redacted"}"#,
-        r#"{"op":"backup_import","bytes_b64":"no","passphrase":""}"#,
+        r#"{"op":"open_archive","operation":{"kind":"backup_export"},"passphrase":"redacted"}"#,
+        r#"{"op":"open_archive","operation":{"kind":"replacement_export"},"passphrase":"redacted"}"#,
+        r#"{"op":"open_archive","operation":{"kind":"import","length":1},"passphrase":""}"#,
         r#"{"op":"recovery_card_export","passphrase":"redacted"}"#,
         r#"{"op":"recovery_card_export_paper","confirm_plaintext_paper":false}"#,
         r#"{"op":"leave_network","confirm":false}"#,
@@ -656,6 +657,109 @@ async fn per_request_authentication_and_privilege_boundaries() {
     );
     drop(client);
     finish(task).await;
+}
+
+#[tokio::test]
+async fn archive_open_is_bounded_and_authorized_again_after_each_body() {
+    use crate::node_backup::MAX_NODE_BACKUP_FILE_LEN;
+
+    assert_eq!(MAX_FRAME_BYTES, 8 * 1024 * 1024);
+    assert!(matches!(
+        local_frame::encode_frame_header(FrameKind::ControlJson, MAX_FRAME_BYTES + 1),
+        Err(IpcError::FrameTooLarge { .. })
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let server = |host| {
+        Arc::new(LocalApiServer::new_unconfigured(
+            dir.path().to_owned(),
+            host,
+            None,
+            LeaseRegistry::new(),
+        ))
+    };
+    let open = |operation| Request::OpenArchive {
+        operation,
+        passphrase: "archive test passphrase".to_owned().into(),
+    };
+    let import = |length| open(ArchiveOperation::Import { length });
+    let (mut client, task) = connect(server(LocalApiHostMode::WindowsService), |_| {
+        Ok(context(Admin))
+    });
+    for request in [import(1), open(ArchiveOperation::ReplacementExport)] {
+        assert!(matches!(
+            connect_and_call(&mut client, request).await.unwrap(),
+            Response::Error {
+                code: Code::Unsupported,
+                ..
+            }
+        ));
+    }
+    drop(client);
+    finish(task).await;
+
+    let admin = Arc::new(AtomicBool::new(true));
+    let daemon = server(LocalApiHostMode::UnixDaemon);
+    let (mut client, task) = connect(daemon.clone(), {
+        let admin = admin.clone();
+        move |_| {
+            Ok(context(if admin.load(Ordering::Acquire) {
+                Admin
+            } else {
+                Operator
+            }))
+        }
+    });
+    let limit = MAX_NODE_BACKUP_FILE_LEN as u64;
+    assert!(archive::valid_length(limit));
+    for length in [0, limit + 1, u64::MAX] {
+        assert!(matches!(
+            connect_and_call(&mut client, import(length)).await.unwrap(),
+            Response::Error {
+                code: Code::InvalidArgument,
+                ..
+            }
+        ));
+    }
+    // A complete transport containing a truncated envelope is not a receipt.
+    let result = archive::upload(
+        &mut client,
+        br#"{"version":1,"ciphertext":""#,
+        "archive test passphrase".to_owned().into(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        Response::Error {
+            code: Code::InvalidArgument,
+            ..
+        }
+    ));
+    admin.store(false, Ordering::Release);
+    assert!(matches!(
+        connect_and_call(&mut client, import(1)).await.unwrap(),
+        Response::Error {
+            code: Code::PermissionDenied,
+            ..
+        }
+    ));
+    drop(client);
+    finish(task).await;
+
+    let (mut client, task) = connect(daemon.clone(), |_| Ok(context(Admin)));
+    assert!(matches!(
+        connect_and_call(&mut client, import(1)).await.unwrap(),
+        Response::ArchiveReady { length: 1 }
+    ));
+    local_frame::write_binary_frame(&mut client, local_frame::BinaryChannelKind::FileChunk, b"{")
+        .await
+        .unwrap();
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(IpcError::ProtocolViolation(_))
+    ));
+    assert!(!dir.path().join("node").exists());
+    assert!(matches!(daemon.state.read().await.node, Node::Unconfigured));
 }
 
 #[tokio::test]
@@ -3340,16 +3444,16 @@ async fn localapi_and_native_snapshots_follow_guest_grants_across_leave_expiry_a
         }
 
         if terminal == GuestPhase::Ended {
-            assert!(matches!(
-                server
-                    .handle_request(&context(Admin), Request::LeaveNetwork { confirm: false })
-                    .await,
-                Response::Error {
-                    code: Code::ConfirmationRequired,
-                    ..
-                },
-            ));
-            check(&server, &guest, Some(GuestPhase::Active)).await;
+            for (tier, confirm, expected) in [
+                (Operator, true, Code::PermissionDenied),
+                (Admin, false, Code::ConfirmationRequired),
+            ] {
+                let response = server
+                    .handle_request(&context(tier), Request::LeaveNetwork { confirm })
+                    .await;
+                assert!(matches!(response, Response::Error { code, .. } if code == expected));
+                check(&server, &guest, Some(GuestPhase::Active)).await;
+            }
         }
 
         let before = guest.state_snapshot().await.unwrap();
@@ -3365,18 +3469,24 @@ async fn localapi_and_native_snapshots_follow_guest_grants_across_leave_expiry_a
                     .duration_since(SystemTime::now())
                     .expect("guest expired before observation");
             let until = if terminal == GuestPhase::Ended {
-                assert!(matches!(
-                    timeout_at(
-                        deadline,
-                        server.handle_request(
-                            &context(Admin),
-                            Request::LeaveNetwork { confirm: true }
-                        )
-                    )
-                    .await
-                    .unwrap(),
-                    Response::Ok,
-                ));
+                let response = timeout_at(
+                    deadline,
+                    server.handle_request(&context(Admin), Request::LeaveNetwork { confirm: true }),
+                )
+                .await
+                .unwrap();
+                let Response::GuestEnded(receipt) = response else {
+                    panic!("expected guest departure, got {response:?}");
+                };
+                assert!(receipt.ended_locally);
+                assert_eq!(
+                    receipt.delivery,
+                    [GuestDepartureDelivery {
+                        target: GuestDepartureTarget::IssuerAndProvider,
+                        node: crate::protocol_types::node_id(issuer.address().id),
+                        saved: true,
+                    }]
+                );
                 deadline
             } else {
                 deadline + two_ticks
@@ -3387,6 +3497,7 @@ async fn localapi_and_native_snapshots_follow_guest_grants_across_leave_expiry_a
             assert_eq!(now() >= expires, terminal == GuestPhase::Expired);
             assert_eq!(after.cursor, before.cursor.wrapping_add(1));
             assert_eq!(after.guest.as_ref().unwrap().phase, terminal);
+            assert_eq!(after.device_operations["operations"], serde_json::json!([]));
 
             // Keep the same waiter across quiet ticks, the original deadline
             // of a locally ended grant, and shutdown of this generation.

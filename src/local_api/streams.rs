@@ -18,6 +18,126 @@ use crate::{
 
 use super::*;
 
+/// Admin node archives have their own handshake and state machine. They never
+/// enter the file task, receipt, spool or Operator stream machinery.
+pub mod archive {
+    use super::*;
+    use crate::node_backup::MAX_NODE_BACKUP_FILE_LEN;
+
+    const CHUNK: usize = 64 * 1024;
+    const CHANNEL: BinaryChannelKind = BinaryChannelKind::LocalApiStream;
+
+    pub(crate) fn valid_length(length: u64) -> bool {
+        (1..=MAX_NODE_BACKUP_FILE_LEN as u64).contains(&length)
+    }
+
+    /// The empty final frame commits the declared body. Neither EOF nor the
+    /// last data chunk authorizes the receiver to import or publish it.
+    pub(crate) fn chunks(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+        bytes.chunks(CHUNK).chain(std::iter::once(&[][..]))
+    }
+
+    pub(crate) async fn write_chunk(
+        writer: &mut (impl AsyncWrite + Unpin),
+        chunk: &[u8],
+    ) -> Result<(), IpcError> {
+        local_frame::write_binary_frame_with_timeout(writer, CHANNEL, chunk, WRITE_TIMEOUT).await
+    }
+
+    /// Only the second response can acknowledge an import. An error in either
+    /// phase is a normal rejection; malformed framing invalidates the connection.
+    pub async fn upload(
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        bytes: &[u8],
+        passphrase: RecoveryPassphrase,
+    ) -> Result<Response, IpcError> {
+        let length = bytes.len() as u64;
+        if !valid_length(length) {
+            return Err(protocol("invalid node archive length"));
+        }
+        let request = Request::OpenArchive {
+            operation: ArchiveOperation::Import { length },
+            passphrase,
+        };
+        match connect_and_call(stream, request).await? {
+            Response::ArchiveReady { length: accepted } if accepted == length => {}
+            rejection @ Response::Error { .. } => return Ok(rejection),
+            _ => return Err(protocol("invalid node archive header")),
+        }
+        send(stream, bytes).await?;
+        match read_response(stream).await? {
+            result @ (Response::Ok | Response::Error { .. }) => Ok(result),
+            _ => Err(protocol("expected a node import receipt")),
+        }
+    }
+
+    pub(in crate::local_api) async fn send(
+        writer: &mut (impl AsyncWrite + Unpin),
+        bytes: &[u8],
+    ) -> Result<(), IpcError> {
+        for chunk in chunks(bytes) {
+            write_chunk(writer, chunk).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) struct Receiver {
+        length: usize,
+        bytes: Zeroizing<Vec<u8>>,
+    }
+
+    impl Receiver {
+        pub(crate) fn new(length: u64) -> Result<Self, IpcError> {
+            if !valid_length(length) {
+                return Err(protocol("invalid node archive length"));
+            }
+            Ok(Self {
+                length: length as usize,
+                bytes: Zeroizing::new(Vec::with_capacity(length as usize)),
+            })
+        }
+
+        pub(crate) fn push(&mut self, frame: &[u8]) -> Result<Option<LocalApiSecret>, IpcError> {
+            let expected = CHUNK.min(self.length - self.bytes.len());
+            if frame.first() != Some(&(CHANNEL as u8)) || frame.len() != expected + 1 {
+                return Err(protocol("invalid node archive chunk"));
+            }
+            if expected != 0 {
+                self.bytes.extend_from_slice(&frame[1..]);
+                return Ok(None);
+            }
+            String::from_utf8(std::mem::take(&mut *self.bytes))
+                .map(|text| Some(text.into()))
+                .map_err(|error| {
+                    drop(Zeroizing::new(error.into_bytes()));
+                    protocol("invalid node archive encoding")
+                })
+        }
+    }
+
+    pub async fn receive(
+        stream: &mut (impl AsyncRead + Unpin),
+        length: u64,
+    ) -> Result<LocalApiSecret, IpcError> {
+        let mut archive = Receiver::new(length)?;
+        let mut reader = FrameReader::new();
+        loop {
+            let (kind, frame) = tokio::time::timeout(
+                WRITE_TIMEOUT,
+                reader.read_zeroizing_frame_with_limit(stream, CHUNK + 1),
+            )
+            .await
+            .map_err(|_| IpcError::Timeout("node archive read"))??;
+            if kind != FrameKind::BinaryPayload {
+                return Err(protocol("expected a node archive chunk"));
+            }
+            if let Some(envelope) = archive.push(&frame)? {
+                return Ok(envelope);
+            }
+        }
+    }
+}
+
 const FILE_CHUNK: usize = 64 * 1024;
 const HOST_FILE_PREFIX: &str = ".localapi-file-";
 static DISK_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);

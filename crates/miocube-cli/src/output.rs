@@ -280,11 +280,7 @@ impl<'a> Output<'a> {
         }
         if matches!(
             response,
-            LocalApiResponse::Backup { .. }
-                | LocalApiResponse::RecoveryCard { .. }
-                | LocalApiResponse::AdminAction {
-                    result: LocalApiAdminResult::ReplacementExport { .. }
-                }
+            LocalApiResponse::ArchiveReady { .. } | LocalApiResponse::RecoveryCard { .. }
         ) {
             return Err(CliError::failed("unexpected credential payload"));
         }
@@ -957,6 +953,28 @@ fn render_response(
 ) -> io::Result<()> {
     match response {
         LocalApiResponse::Ok => writeln!(out, "OK"),
+        LocalApiResponse::MemberLeft { operation } => {
+            writeln!(out, "Membership ended locally.\nOperation: {operation}")
+        }
+        LocalApiResponse::GuestEnded(receipt) => {
+            use miocube_types::host_ipc::GuestDepartureTarget;
+
+            writeln!(
+                out,
+                "Guest session ended locally.\nRecord: {}",
+                receipt.record
+            )?;
+            for peer in &receipt.delivery {
+                let target = match peer.target {
+                    GuestDepartureTarget::Issuer => "Issuer",
+                    GuestDepartureTarget::Provider => "Provider",
+                    GuestDepartureTarget::IssuerAndProvider => "Issuer and provider",
+                };
+                let status = if peer.saved { "saved" } else { "unconfirmed" };
+                writeln!(out, "{target} {}: {status}", peer.node)?;
+            }
+            Ok(())
+        }
         LocalApiResponse::Pong { seq } => writeln!(out, "Pong {seq}"),
         LocalApiResponse::Status { snapshot } => {
             writeln!(out, "State:     {}", label(snapshot.stage))?;
@@ -1321,15 +1339,12 @@ fn render_response(
                     SourceExit::MembershipAlreadyEnded => writeln!(out, "MembershipAlreadyEnded"),
                 }
             }
-            LocalApiAdminResult::ReplacementExport { .. } => {
-                Err(io::Error::other("unexpected replacement payload"))
-            }
         },
         LocalApiResponse::RedactedLog { text } => out.write_all(text.as_bytes()),
         LocalApiResponse::StreamOpened { stream_id, .. } => {
             writeln!(out, "Opened stream {stream_id}")
         }
-        LocalApiResponse::Backup { .. }
+        LocalApiResponse::ArchiveReady { .. }
         | LocalApiResponse::RecoveryCard { .. }
         | LocalApiResponse::Error { .. } => Err(io::Error::other("unexpected LocalAPI response")),
     }

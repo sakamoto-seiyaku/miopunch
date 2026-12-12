@@ -18,8 +18,8 @@ use miocube_native::local_api::{read_recovery_card_file, verify_recovery_card};
 use miocube_types::{
     DigestId, VerifyingKeyId,
     host_ipc::{
-        ConfigEdit, LocalApiAdminAction, LocalApiErrorCode, LocalApiEvent, LocalApiRequest,
-        LocalApiResponse, LocalApiStreamSpec, StreamOpenMeta,
+        ArchiveOperation, ConfigEdit, LocalApiAdminAction, LocalApiErrorCode, LocalApiEvent,
+        LocalApiRequest, LocalApiResponse, LocalApiStreamSpec, StreamOpenMeta,
     },
     virtual_network::{
         PeerVirtualIpDto, SubnetOfferApproval, VirtualNetworkProto, VirtualNetworkRuleEffect,
@@ -34,10 +34,7 @@ use cli::{
     Acl, Admin, Backup, Command, Endpoint, FileCommand, ForwardAction, OfferSelection,
     RecoveryCard, Route, RouteMode, Rule, Serve, SetArgs, Switch, VirtualAclTarget,
 };
-use file_stream::{
-    Credential, MAX_CREDENTIAL_BYTES, Upload, UploadTarget, encode_base64, export_credential,
-    passphrase, read_secret_file,
-};
+use file_stream::{CredentialOutput, Upload, UploadTarget, passphrase, read_secret_file};
 use output::{CliError, Exit, Output, Result, UploadReport, UploadResult};
 use transport::{StreamFrame, call, open_stream};
 use tty::{Interrupt, interrupted};
@@ -360,23 +357,20 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
                 out_file,
                 passphrase_file,
             } => {
-                let request = Request::BackupExport {
-                    passphrase: passphrase(passphrase_file.as_deref(), out).await?,
-                };
-                return export(&endpoint, request, &out_file, Credential::Backup, out)
-                    .await
-                    .map(|exit| exit as i32);
+                return export_archive(
+                    &endpoint,
+                    ArchiveOperation::BackupExport,
+                    &out_file,
+                    passphrase_file.as_deref(),
+                    out,
+                )
+                .await;
             }
             Backup::Import {
                 in_file,
                 passphrase_file,
             } => {
-                let bytes = read_secret_file(&in_file, MAX_CREDENTIAL_BYTES)?;
-                let mut encoded = encode_base64(&bytes);
-                Request::BackupImport {
-                    passphrase: passphrase(passphrase_file.as_deref(), out).await?,
-                    bytes_b64: std::mem::take(&mut *encoded),
-                }
+                return import_archive(&endpoint, &in_file, passphrase_file.as_deref(), out).await;
             }
         },
         Command::RecoveryCard(action) => match action {
@@ -395,7 +389,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
                         passphrase: passphrase(passphrase_file.as_deref(), out).await?,
                     }
                 };
-                return export(&endpoint, request, &out_file, Credential::RecoveryCard, out)
+                return export_card(&endpoint, request, &out_file, out)
                     .await
                     .map(|exit| exit as i32);
             }
@@ -437,25 +431,20 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
                     out: path,
                     passphrase_file,
                 } => {
-                    let request = Request::AdminAction {
-                        action: Action::ReplacementExport {
-                            passphrase: passphrase(passphrase_file.as_deref(), out).await?,
-                        },
-                    };
-                    return export(&endpoint, request, &path, Credential::Replacement, out)
-                        .await
-                        .map(|exit| exit as i32);
+                    return export_archive(
+                        &endpoint,
+                        ArchiveOperation::ReplacementExport,
+                        &path,
+                        passphrase_file.as_deref(),
+                        out,
+                    )
+                    .await;
                 }
                 Admin::ReplaceImport {
                     r#in,
                     passphrase_file,
                 } => {
-                    let bytes = read_secret_file(&r#in, MAX_CREDENTIAL_BYTES)?;
-                    let mut encoded = encode_base64(&bytes);
-                    Action::ReplacementImport {
-                        passphrase: passphrase(passphrase_file.as_deref(), out).await?,
-                        bytes_b64: std::mem::take(&mut *encoded).into(),
-                    }
+                    return import_archive(&endpoint, &r#in, passphrase_file.as_deref(), out).await;
                 }
             };
             Request::AdminAction { action }
@@ -823,11 +812,60 @@ async fn acl_rule_request(
     })
 }
 
-async fn export(
+async fn import_archive(
+    endpoint: &Endpoint,
+    path: &Path,
+    password: Option<&Path>,
+    out: &mut Output<'_>,
+) -> Result<i32> {
+    let bytes = read_secret_file(path, miocube_core::node_backup::MAX_NODE_BACKUP_FILE_LEN)?;
+    let passphrase = passphrase(password, out).await?;
+    let mut interrupt = Interrupt::new()?;
+    let receipt = tokio::select! {
+        result = async {
+            transport::upload_archive(&mut endpoint.connect().await?, &bytes, passphrase).await
+        } => result?,
+        _ = interrupt.wait() => return Err(interrupted()),
+    };
+    out.response(&receipt, false).map(|exit| exit as i32)
+}
+
+async fn export_archive(
+    endpoint: &Endpoint,
+    operation: ArchiveOperation,
+    path: &Path,
+    password: Option<&Path>,
+    out: &mut Output<'_>,
+) -> Result<i32> {
+    // A replacement request can retire the source even if the caller disconnects.
+    let pending = CredentialOutput::stage(path)?;
+    let passphrase = passphrase(password, out).await?;
+    let mut interrupt = Interrupt::new()?;
+    let transfer = async {
+        let mut connection = endpoint.connect().await?;
+        let envelope =
+            transport::download_archive(&mut connection, operation, passphrase.clone()).await?;
+        drop(connection);
+        tokio::task::spawn_blocking(move || {
+            miocube_core::node_backup::NodeBackup::import_encrypted(&envelope, &passphrase)
+                .map_err(|_| CliError::failed("invalid encrypted node archive"))?;
+            Ok::<_, CliError>(envelope)
+        })
+        .await
+        .map_err(|_| CliError::failed("node archive verification stopped"))?
+    };
+    let envelope = tokio::select! {
+        result = transfer => result?,
+        _ = interrupt.wait() => return Err(interrupted()),
+    };
+    pending.publish(envelope.as_bytes())?;
+    report_saved(path, out).map(|exit| exit as i32)
+}
+
+async fn export_card(
     endpoint: &Endpoint,
     request: LocalApiRequest,
     path: &Path,
-    kind: Credential,
     out: &mut Output<'_>,
 ) -> Result<Exit> {
     let mut interrupt = Interrupt::new()?;
@@ -835,14 +873,13 @@ async fn export(
         result = endpoint.connect() => result?,
         _ = interrupt.wait() => return Err(interrupted()),
     };
-    export_on(&mut connection, request, path, kind, out, &mut interrupt).await
+    export_card_on(&mut connection, request, path, out, &mut interrupt).await
 }
 
-async fn export_on(
+async fn export_card_on(
     connection: &mut (impl AsyncRead + AsyncWrite + Unpin),
     request: LocalApiRequest,
     path: &Path,
-    kind: Credential,
     out: &mut Output<'_>,
     interrupt: &mut Interrupt,
 ) -> Result<Exit> {
@@ -850,7 +887,12 @@ async fn export_on(
         result = call(connection, request, |event| out.event(event)) => result?,
         _ = interrupt.wait() => return Err(interrupted()),
     };
-    if let Some(origin) = export_credential(path, result, kind)? {
+    let LocalApiResponse::RecoveryCard { card_text, origin } = result else {
+        return Err(CliError::failed("expected a recovery card"));
+    };
+    CredentialOutput::stage(path)?.publish(card_text.as_bytes())?;
+    drop(card_text);
+    {
         let receipt = LocalApiRequest::RecordRecoveryCardDelivery { origin };
         let result = tokio::select! {
             result = call(connection, receipt, |event| out.event(event)) => result,
@@ -873,6 +915,10 @@ async fn export_on(
             ));
         }
     }
+    report_saved(path, out)
+}
+
+fn report_saved(path: &Path, out: &mut Output<'_>) -> Result<Exit> {
     out.success(
         &json!({"status":"ok", "path":path.to_string_lossy()}),
         format_args!("Wrote {}", path.display()),

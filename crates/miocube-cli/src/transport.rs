@@ -1,11 +1,12 @@
 use std::io;
 
+use miocube_native::local_api::archive;
 use miocube_native::local_frame::{
     FrameReader, write_binary_frame_with_timeout, write_json_frame_with_timeout,
 };
 use miocube_types::host_ipc::{
-    LocalApiEnvelope, LocalApiEvent, LocalApiRequest, LocalApiResponse, LocalApiServerMessage,
-    LocalApiStreamSpec, StreamOpenMeta,
+    ArchiveOperation, LocalApiEnvelope, LocalApiEvent, LocalApiRequest, LocalApiResponse,
+    LocalApiSecret, LocalApiServerMessage, LocalApiStreamSpec, RecoveryPassphrase, StreamOpenMeta,
     frame::{BinaryChannelKind, BinaryFrame, FrameFault, FrameKind, WRITE_TIMEOUT},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
@@ -426,6 +427,33 @@ pub(crate) async fn call(
             LocalApiServerMessage::Event { .. } => {}
         }
     }
+}
+
+pub(crate) async fn download_archive(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    operation: ArchiveOperation,
+    passphrase: RecoveryPassphrase,
+) -> Result<LocalApiSecret> {
+    let request = LocalApiRequest::OpenArchive {
+        operation,
+        passphrase,
+    };
+    let LocalApiResponse::ArchiveReady { length } = call(stream, request, |_| Ok(())).await? else {
+        return Err(CliError::failed("expected a node archive header"));
+    };
+    archive::receive(stream, length).await.map_err(ipc_error)
+}
+
+pub(crate) async fn upload_archive(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    bytes: &[u8],
+    passphrase: RecoveryPassphrase,
+) -> Result<LocalApiResponse> {
+    check_response(
+        archive::upload(stream, bytes, passphrase)
+            .await
+            .map_err(ipc_error)?,
+    )
 }
 
 pub(crate) async fn open_stream<S: AsyncRead + AsyncWrite + Unpin>(

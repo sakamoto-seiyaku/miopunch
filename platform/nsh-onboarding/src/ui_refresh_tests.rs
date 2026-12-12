@@ -6496,7 +6496,7 @@ fn android_download_workbench_uses_only_published_names_and_locations() {
     assert_eq!((store.reservations, store.copies), (1, 1));
     drop(worker);
 
-    // Reopen with empty views and no notification channel. The journal must
+    // Reopen with empty views and no notification channel. The checkpoint must
     // restore both the diagnostic and the deadline before the provider recovers.
     let views = ExportViews::default();
     let mut worker =
@@ -6522,6 +6522,112 @@ fn android_download_workbench_uses_only_published_names_and_locations() {
 }
 
 #[test]
+fn android_download_restart_quarantines_only_the_damaged_publication() {
+    use crate::android_bridge::downloads::{
+        self, DownloadExportState, ExportViews, ExportWorker, PreparationError,
+        tests::{CONTENT, FIRST_URI, Profile, ScriptedStore},
+    };
+    use std::{fs, sync::atomic::AtomicBool};
+
+    for unreadable in [false, true] {
+        let profile = Profile::new();
+        let tasks = [profile.task("a"), profile.task("b"), profile.task("c")];
+        let mut store = ScriptedStore::default();
+        let shutdown = AtomicBool::new(false);
+        let time = std::cell::Cell::new(100);
+        let now = || time.get();
+        let mut worker = ExportWorker::new(
+            &profile.0,
+            Some(&profile.0),
+            ExportViews::default(),
+            &shutdown,
+            &now,
+        );
+        worker.poll(&mut store, &tasks[..2]);
+        assert_eq!(store.reserve_calls, ["a", "b"]);
+        let b_uri = store.probes[1].clone();
+        assert_eq!(store.public[FIRST_URI], CONTENT);
+        assert_eq!(store.public[&b_uri], CONTENT);
+
+        // A failed copy owns a known abandoned reservation. The bridge
+        // cannot establish ownership of an untracked row from its URI.
+        store.cleanup_unavailable = true;
+        store.copy_error = Some(PreparationError::PermanentError("copy failed".into()));
+        worker.poll(&mut store, &[profile.task("abandoned")]);
+        drop(worker);
+        let orphan = store.cleanups.pop().unwrap();
+        assert!(store.pending.contains_key(&orphan));
+        store.cleanup_unavailable = false;
+        let ambiguous = "content://media/external_primary/downloads/99";
+        store.pending.insert(ambiguous.into(), vec![7]);
+        store.reserve_calls.clear();
+
+        let checkpoint = profile.checkpoint("a");
+        if unreadable {
+            fs::rename(&checkpoint, checkpoint.with_extension("saved")).unwrap();
+            fs::create_dir(&checkpoint).unwrap();
+        } else {
+            fs::write(&checkpoint, b"{").unwrap();
+        }
+        let views = ExportViews::default();
+        let mut worker =
+            ExportWorker::new(&profile.0, Some(&profile.0), views.clone(), &shutdown, &now);
+        for tick in [101, 102, 200] {
+            time.set(tick);
+            worker.poll(&mut store, &tasks);
+        }
+        assert_eq!(store.reserve_calls, ["c"]);
+        assert_eq!(store.probes.len(), 3);
+        assert_eq!(store.public.len(), 3);
+        assert_eq!(store.public[FIRST_URI], CONTENT);
+        assert_eq!(store.public[&b_uri], CONTENT);
+        assert_eq!(store.public[&store.probes[2]], CONTENT);
+        assert_eq!(store.cleanups, std::slice::from_ref(&orphan));
+        assert!(!store.pending.contains_key(&orphan));
+        assert_eq!(store.pending[ambiguous], [7]);
+
+        let snapshot = Snapshot {
+            downloads_export: downloads::snapshot(&views, &tasks),
+            ..Snapshot::default()
+        };
+        assert!(matches!(
+            &snapshot.downloads_export["a"],
+            DownloadExportState::PublicationUnknown { last_confirmed_uri: Some(uri) }
+                if uri == FIRST_URI
+        ));
+        let a = shares::android_download_text(&tasks[0], &snapshot).unwrap();
+        for part in [
+            "发布状态未知",
+            "不会自动重新导出",
+            "上次确认",
+            FIRST_URI,
+            "应用私有收件",
+        ] {
+            assert!(a.contains(part), "{a}");
+        }
+        assert!(!a.contains("已发布") && !a.contains("等待导出"), "{a}");
+        for (task, uri) in [(&tasks[1], &b_uri), (&tasks[2], &store.probes[2])] {
+            let text = shares::android_download_text(task, &snapshot).unwrap();
+            assert!(
+                text.contains("已发布到下载目录") && text.contains(uri),
+                "{text}"
+            );
+        }
+        for task in &tasks {
+            assert_eq!(
+                fs::read(task.saved_receive_path().unwrap()).unwrap(),
+                CONTENT
+            );
+        }
+        if unreadable {
+            assert!(checkpoint.is_dir());
+        } else {
+            assert_eq!(fs::read(checkpoint).unwrap().as_slice(), b"{");
+        }
+    }
+}
+
+#[test]
 fn android_download_failures_report_the_worker_stage_and_cleanup() {
     use crate::android_bridge::downloads::{
         self, ExportViews, ExportWorker, PreparationError,
@@ -6534,7 +6640,6 @@ fn android_download_failures_report_the_worker_stage_and_cleanup() {
         ("预留下载位置", false),
         ("复制", true),
         ("发布", false),
-        ("记录导出状态", false),
     ] {
         let profile = Profile::new();
         let mut task = profile.task("transfer");
@@ -6563,9 +6668,6 @@ fn android_download_failures_report_the_worker_stage_and_cleanup() {
                 time.set(102);
             }
             "发布" => store.replies.push_back(Readback::Missing),
-            "记录导出状态" => {
-                std::fs::create_dir(profile.0.join("android-download-exports.json")).unwrap()
-            }
             _ => unreachable!(),
         }
         let tasks = [task];

@@ -1616,7 +1616,7 @@ async fn render_status(pipe: &mut DuplexStream) -> (String, serde_json::Value) {
 }
 
 #[tokio::test]
-async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
+async fn cli_leave_and_status_track_guest_delivery_expiry_and_membership() {
     use std::{net::Ipv4Addr, sync::Arc};
 
     use miocube_native::{
@@ -1625,11 +1625,13 @@ async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
             LocalApiFileOperation, LocalApiHostFuture, LocalApiHostHooks, LocalApiHostNode,
             LocalApiLiveClient,
         },
+        manual_admission::AdmissionStage,
         native_client::{MembershipStage, NativeClient},
         resources::{ResourceConfig, ResourceTable},
         service_policy::{Service, ServiceRule, now},
     };
     use miocube_types::host_ipc::{GuestPhase, LocalApiPendingAction, LocalApiStage};
+    use serde_json::json;
 
     // The host owns redemption; serving a status request must not race it.
     struct Host(LocalApiLiveClient);
@@ -1721,11 +1723,73 @@ async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
         server.shutdown().await;
     }
 
+    fn serve(path: &Path, client: &Arc<NativeClient>) -> LocalApiServer {
+        let mode = if cfg!(windows) {
+            LocalApiHostMode::Standalone
+        } else {
+            LocalApiHostMode::UnixDaemon
+        };
+        LocalApiServer::new_with_client(
+            client.clone(),
+            path.to_owned(),
+            mode,
+            None,
+            Default::default(),
+        )
+    }
+
+    async fn leave_guest(
+        server: &LocalApiServer,
+        guest: &NativeClient,
+        issuer: NodeId,
+        provider: NodeId,
+        provider_saved: bool,
+    ) -> DigestId {
+        let (exit, output) = run_local_cli(server, "leave --yes --json").await;
+        assert_eq!(exit, 0);
+        let response: LocalApiResponse = serde_json::from_str(&output).unwrap();
+        let LocalApiResponse::GuestEnded(receipt) = &response else {
+            panic!("expected guest departure, got {response:?}");
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+            json!({
+                "status": "guest_ended",
+                "ended_locally": true,
+                "record": receipt.record,
+                "delivery": [
+                    {"target": "issuer", "node": issuer, "saved": true},
+                    {"target": "provider", "node": provider, "saved": provider_saved}
+                ]
+            })
+        );
+        let mut text = Vec::new();
+        Output::new(false, &mut text, &mut Vec::new())
+            .response(&response, false)
+            .unwrap();
+        let text = String::from_utf8(text).unwrap();
+        let saved = if provider_saved {
+            "saved"
+        } else {
+            "unconfirmed"
+        };
+        assert!(text.contains("Guest session ended locally."));
+        assert!(text.contains(&format!("Issuer {issuer}: saved")));
+        assert!(text.contains(&format!("Provider {provider}: {saved}")));
+        let state = guest.state_snapshot().await.unwrap();
+        assert_eq!(state.guest.unwrap().phase, GuestPhase::Ended);
+        assert_eq!(state.device_operations["operations"], json!([]));
+        receipt.record
+    }
+
     let dir = Scratch::new();
-    let config = ResourceConfig::with_defaults(ResourceTable {
+    let mut config = ResourceConfig::with_defaults(ResourceTable {
         revision: 2,
         resources: vec![],
     });
+    config.udp_direct_disabled = true;
+    config.tcp_listen = Some((Ipv4Addr::LOCALHOST, 0).into());
+    config.maintenance.contact_timeout_ms = 5_000;
     let issuer = NativeClient::create_with_resources(
         dir.path().join("issuer"),
         Ipv4Addr::LOCALHOST,
@@ -1738,9 +1802,28 @@ async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
         .await
         .unwrap();
     issuer.acknowledge_recovery_saved().await.unwrap();
-    issuer
+    // Keep the provider's advertised address valid after its offline interval.
+    let provider_path = dir.path().join("provider");
+    let code = issuer.issue_precode(now() + 300, Some(1)).await.unwrap();
+    let mut provider_config = config.clone();
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    provider_config.tcp_listen = Some(listener.local_addr().unwrap());
+    drop(listener);
+    let mut provider = NativeClient::join_with_resources(
+        &provider_path,
+        &code,
+        Ipv4Addr::LOCALHOST,
+        provider_config,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        provider.request_admission(&code).await.unwrap(),
+        AdmissionStage::Complete
+    );
+    provider
         .set_service_rule(
-            issuer.status().await.node.node_id,
+            provider.status().await.node.node_id,
             Service::Files,
             None,
             ServiceRule {
@@ -1750,13 +1833,17 @@ async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
         )
         .await
         .unwrap();
+    issuer.sync_services(provider.address()).await.unwrap();
     for (name, terminal, ttl) in [
         ("guest", GuestPhase::Ended, 180),
         ("short", GuestPhase::Expired, 15),
     ] {
         let path = dir.path().join(name);
         let expires = now() + ttl;
-        let invitation = issuer.issue_guest(issuer.address(), expires).await.unwrap();
+        let invitation = issuer
+            .issue_guest(provider.address(), expires)
+            .await
+            .unwrap();
         let guest = Arc::new(
             NativeClient::join_guest_with_resources(
                 &path,
@@ -1770,8 +1857,22 @@ async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
         check(&path, &guest, MembershipStage::Guest(GuestPhase::Pending)).await;
         guest.redeem_guest().await.unwrap();
         check(&path, &guest, MembershipStage::Guest(GuestPhase::Active)).await;
-        if terminal == GuestPhase::Ended {
-            guest.end_guest().await.unwrap();
+        let server = serve(&path, &guest);
+        let issuer_id = miocube_native::protocol_types::node_id(invitation.issuer.id);
+        let provider_id = miocube_native::protocol_types::node_id(invitation.provider.id);
+        let departure = if terminal == GuestPhase::Ended {
+            // The provider must have the binding before it can verify a guest's signature.
+            provider.sync_services(issuer.address()).await.unwrap();
+            provider.close().await.unwrap();
+            let record = leave_guest(&server, &guest, issuer_id, provider_id, false).await;
+            assert_eq!(
+                issuer.service_status().await.unwrap()["guests"][0]["ended"],
+                true
+            );
+            provider = NativeClient::open(&provider_path, Ipv4Addr::LOCALHOST)
+                .await
+                .unwrap();
+            Some(record)
         } else {
             let deadline = std::time::UNIX_EPOCH + Duration::from_secs(expires);
             tokio::time::sleep(
@@ -1780,16 +1881,35 @@ async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
                     .unwrap_or_default(),
             )
             .await;
-        }
+            None
+        };
         check(&path, &guest, MembershipStage::Guest(terminal)).await;
-        Arc::into_inner(guest).unwrap().close().await.unwrap();
+        server.shutdown().await;
+        drop(guest);
         let reopened = Arc::new(
             NativeClient::open(&path, Ipv4Addr::LOCALHOST)
                 .await
                 .unwrap(),
         );
         check(&path, &reopened, MembershipStage::Guest(terminal)).await;
-        Arc::into_inner(reopened).unwrap().close().await.unwrap();
+        if let Some(record) = departure {
+            let server = serve(&path, &reopened);
+            assert_eq!(
+                provider.service_status().await.unwrap()["guests"][0]["ended"],
+                false
+            );
+            assert_eq!(
+                leave_guest(&server, &reopened, issuer_id, provider_id, true).await,
+                record
+            );
+            assert_eq!(
+                provider.service_status().await.unwrap()["guests"][0]["ended"],
+                true
+            );
+            server.shutdown().await;
+        } else {
+            Arc::into_inner(reopened).unwrap().close().await.unwrap();
+        }
     }
     let path = dir.path().join("applicant");
     let invitation = issuer.invitation().await.unwrap();
@@ -1802,7 +1922,57 @@ async fn cli_status_tracks_the_same_guest_as_localapi_and_native_commands() {
     applicant.request_admission(&invitation).await.unwrap();
     check(&path, &applicant, MembershipStage::AwaitingApproval).await;
     Arc::into_inner(applicant).unwrap().close().await.unwrap();
-    issuer.close().await.unwrap();
+
+    for (client, path, administrator) in [
+        (provider, provider_path, false),
+        (issuer, dir.path().join("issuer"), true),
+    ] {
+        let client = Arc::new(client);
+        let server = serve(&path, &client);
+        with_local_api(&server, async |mut pipe| {
+            let error = crate::transport::call(
+                &mut pipe,
+                LocalApiRequest::LeaveNetwork { confirm: false },
+                |_| Ok(()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.exit, Exit::Usage);
+        })
+        .await;
+        assert_eq!(
+            client.device_operations().await.unwrap()["operations"],
+            json!([])
+        );
+        let command = if administrator {
+            "leave --yes --json"
+        } else {
+            "leave --yes"
+        };
+        let (exit, output) = run_local_cli(&server, command).await;
+        assert_eq!(exit, 0);
+        let operations = client.state_snapshot().await.unwrap().device_operations;
+        let entries = operations["operations"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry["operation"]["description"]["action"], "leave");
+        assert_eq!(entry["requires_genesis"], administrator);
+        assert_eq!(entry["stage"], "confirmed");
+        assert_eq!(entry["effective_locally"], true);
+        let operation = entry["operation"]["id"].as_str().unwrap();
+        if administrator {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+                json!({"status": "member_left", "operation": operation})
+            );
+        } else {
+            assert_eq!(
+                output,
+                format!("Membership ended locally.\nOperation: {operation}\n")
+            );
+        }
+        server.shutdown().await;
+    }
 }
 
 async fn export_card(
@@ -1811,11 +1981,10 @@ async fn export_card(
     path: &Path,
     out: &mut Output<'_>,
 ) -> crate::output::Result<Exit> {
-    super::export_on(
+    super::export_card_on(
         client,
         request,
         path,
-        crate::file_stream::Credential::RecoveryCard,
         out,
         &mut crate::tty::Interrupt::new()?,
     )
@@ -2095,31 +2264,55 @@ async fn lost_delivery_reply_reports_saved_card_and_retry_never_replaces_it() {
     }
 }
 
-#[cfg(unix)]
-async fn run_over_uds(server: &LocalApiServer, line: &str) -> (i32, String) {
+async fn run_local_cli(server: &LocalApiServer, line: &str) -> (i32, String) {
+    run_parsed_cli(server, parse(line).unwrap()).await
+}
+
+async fn run_parsed_cli(server: &LocalApiServer, mut cli: Cli) -> (i32, String) {
     let scratch = Scratch::new();
-    let socket = scratch.path().join("control.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let mut cli = parse(line).unwrap();
-    cli.endpoint.socket = Some(socket);
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let mut out = Output::new(cli.json, &mut stdout, &mut stderr);
-    let serve = async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        drop(listener);
-        Box::pin(server.serve_stream(
-            stream,
-            |_| {
-                Ok(LocalApiConnectionContext {
-                    tier: LocalApiAccessTier::Admin,
-                    caller_id: "cli-test".into(),
-                    transport_label: "unix".into(),
-                })
-            },
-            Default::default(),
-        ))
-        .await
-        .unwrap();
+    #[cfg(unix)]
+    let serve = {
+        let socket = scratch.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        cli.endpoint.socket = Some(socket);
+        async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            Box::pin(server.serve_stream(
+                stream,
+                |_| {
+                    Ok(LocalApiConnectionContext {
+                        tier: LocalApiAccessTier::Admin,
+                        caller_id: "cli-test".into(),
+                        transport_label: "unix".into(),
+                    })
+                },
+                Default::default(),
+            ))
+            .await
+            .unwrap();
+        }
+    };
+    #[cfg(windows)]
+    let serve = {
+        use miocube_native::windows_service::scm::StandaloneCliPipe;
+        use miocube_types::host_ipc::CliPipeTarget;
+
+        let profile = scratch.path().file_name().unwrap().to_str().unwrap();
+        let mut listener = StandaloneCliPipe::bind(Some(profile)).unwrap();
+        let sid = listener.owner_sid().to_owned();
+        cli.endpoint.pipe = Some(CliPipeTarget::profile_path(&sid, profile).unwrap());
+        async move {
+            let pipe = listener.accept().await.unwrap();
+            Box::pin(server.serve_stream(
+                pipe,
+                |pipe| StandaloneCliPipe::authenticate(pipe, &sid),
+                Default::default(),
+            ))
+            .await
+            .unwrap();
+        }
     };
     let (exit, ()) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(super::dispatch(cli, &mut out), serve)
@@ -2128,6 +2321,385 @@ async fn run_over_uds(server: &LocalApiServer, line: &str) -> (i32, String) {
     .expect("CLI request stalled");
     assert!(stderr.is_empty());
     (exit.unwrap(), String::from_utf8(stdout).unwrap())
+}
+
+mod archives {
+    use super::*;
+    use miocube_core::{
+        management_auth::ManagementAuth,
+        node_backup::{MAX_NODE_BACKUP_FILE_LEN, NodeBackup},
+        service_policy::{Service, ServiceAction, ServiceLedger, ServiceRule},
+    };
+    use miocube_native::{
+        local_api::host_features, native_client::NativeClient, resources::ResourceConfig,
+        windows_service::user_bridge::VerifyingKey,
+    };
+    use std::{net::Ipv4Addr, sync::Arc};
+
+    const PASSWORD: &str = "portable archive test passphrase";
+
+    fn command(action: &str, path: &Path, password: &Path) -> Cli {
+        Cli::try_parse_from([
+            "miocube".as_ref(),
+            if action == "replace-export" {
+                "admin"
+            } else {
+                "backup"
+            }
+            .as_ref(),
+            action.as_ref(),
+            path.as_os_str(),
+            "--passphrase-file".as_ref(),
+            password.as_os_str(),
+        ])
+        .unwrap()
+    }
+
+    async fn signed_source(path: &Path) -> NodeBackup {
+        let client = NativeClient::create_with_resources(
+            path,
+            Ipv4Addr::LOCALHOST,
+            ResourceConfig {
+                replacement: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        client.mark_recovery_exported().await.unwrap();
+        client.acknowledge_recovery_saved().await.unwrap();
+        let seed = host_features::prepare_host_backup(&client, PASSWORD.to_owned().into())
+            .await
+            .unwrap();
+        client.close().await.unwrap();
+        let mut backup = NodeBackup::import_encrypted(&seed, PASSWORD).unwrap();
+        let node = &mut backup.node;
+        let auth = ManagementAuth::replay_records(node.network, &node.records).unwrap();
+        let key = node.key.into();
+        let provider = node.identity();
+        let mut ledger = ServiceLedger::replay(node.network, &auth, &node.services).unwrap();
+        // Keep all signed revisions, not just the effective rule. Build offline
+        // so the test does not rewrite a multi-MiB policy file for each edit.
+        let denied = (0u32..)
+            .filter_map(|index| {
+                let mut bytes = [173; 32];
+                bytes[..4].copy_from_slice(&index.to_le_bytes());
+                VerifyingKey::from_bytes(&bytes).ok()
+            })
+            .take(256)
+            .collect();
+        let mut rule = ServiceRule {
+            denied,
+            ..Default::default()
+        };
+        for revision in 0..220 {
+            rule.guests = revision % 2 == 0;
+            let action = ServiceAction::SetRule {
+                provider,
+                service: Service::Files,
+                previous: ledger.rule(provider, Service::Files).revision,
+                rule: rule.clone(),
+            };
+            let record = ledger.author(node.network, &auth, &key, action).unwrap();
+            ledger = ledger.merge(node.network, &auth, &[record]).unwrap();
+        }
+        node.services = ledger.records().to_vec();
+        fs::write(
+            path.join("services.records"),
+            serde_json::to_vec(&node.services).unwrap(),
+        )
+        .unwrap();
+        backup
+    }
+
+    fn verify(path: &Path, expected: &NodeBackup) -> NodeBackup {
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.len() > 8 * 1024 * 1024);
+        let backup = NodeBackup::import_encrypted(&text, PASSWORD).unwrap();
+        assert_eq!(backup.node.identity(), expected.node.identity());
+        assert_eq!(backup.node.records, expected.node.records);
+        assert!(backup.node.services == expected.node.services);
+        backup
+    }
+
+    #[tokio::test]
+    async fn cli_streams_signed_history_beyond_the_control_limit() {
+        let dir = Scratch::new();
+        let source = dir.path().join("source");
+        let password = dir.path().join("password");
+        fs::write(&password, PASSWORD).unwrap();
+        let expected = signed_source(&source).await;
+        let client = NativeClient::open(&source, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let server = LocalApiServer::new_with_client(
+            Arc::new(client),
+            source.clone(),
+            if cfg!(windows) {
+                LocalApiHostMode::Standalone
+            } else {
+                LocalApiHostMode::UnixDaemon
+            },
+            None,
+            Default::default(),
+        );
+        let file = dir.path().join("backup.miocube");
+        assert_eq!(
+            run_parsed_cli(&server, command("export", &file, &password))
+                .await
+                .0,
+            0
+        );
+        verify(&file, &expected);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o077, 0);
+            interrupted_replacement(&server, &source, &password, &file, &expected).await;
+        }
+        server.shutdown().await;
+        #[cfg(unix)]
+        import_into_empty_daemon(dir.path(), &file, &password, &expected).await;
+    }
+
+    #[cfg(unix)]
+    async fn interrupted_replacement(
+        server: &LocalApiServer,
+        source: &Path,
+        password: &Path,
+        occupied: &Path,
+        expected: &NodeBackup,
+    ) {
+        use miocube_types::host_ipc::{ArchiveOperation, LocalApiStage};
+        use tokio::net::UnixListener;
+
+        let admin = LocalApiConnectionContext {
+            tier: LocalApiAccessTier::Admin,
+            caller_id: "cli-test".into(),
+            transport_label: "unix".into(),
+        };
+        let stage = || async {
+            let LocalApiResponse::Status { snapshot } =
+                server.handle_request(&admin, LocalApiRequest::Status).await
+            else {
+                panic!("expected status");
+            };
+            snapshot.stage
+        };
+        let dir = occupied.parent().unwrap();
+        let socket = dir.join("interrupt.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let export = async |path: &Path| {
+            let mut cli = command("replace-export", path, password);
+            cli.endpoint.socket = Some(socket.clone());
+            let mut stdout = Vec::new();
+            let result =
+                crate::dispatch(cli, &mut Output::new(false, &mut stdout, &mut Vec::new())).await;
+            assert!(result.is_err());
+            assert!(stdout.is_empty());
+        };
+        // No listener is accepting yet: an RPC before preflight would stall.
+        tokio::time::timeout(Duration::from_secs(2), export(occupied))
+            .await
+            .unwrap();
+        assert_eq!(stage().await, LocalApiStage::Running);
+        let marker = source.join("replacement.source");
+        assert!(!marker.exists());
+
+        let interrupted = dir.join("interrupted.miocube");
+        let cut = async {
+            let (mut cli, _) = listener.accept().await.unwrap();
+            let request = read_envelope(&mut cli).await;
+            assert!(matches!(
+                request.request,
+                LocalApiRequest::OpenArchive {
+                    operation: ArchiveOperation::ReplacementExport,
+                    ..
+                }
+            ));
+            assert!(
+                !serde_json::to_string(&request)
+                    .unwrap()
+                    .contains("interrupted.miocube")
+            );
+            let (mut relay, pipe) = tokio::io::duplex(8192);
+            let forward = async move {
+                write_json_frame_with_timeout(&mut relay, &request, WRITE_TIMEOUT)
+                    .await
+                    .unwrap();
+                let mut prefix = [0; 4096];
+                relay.read_exact(&mut prefix).await.unwrap();
+                tokio::io::AsyncWriteExt::write_all(&mut cli, &prefix)
+                    .await
+                    .unwrap();
+                // Drop both ends inside the first data frame.
+            };
+            let (_, result) = tokio::join!(
+                forward,
+                Box::pin(server.serve_stream(pipe, |_| Ok(admin.clone()), Default::default()))
+            );
+            assert!(result.is_err());
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(export(&interrupted), cut);
+        })
+        .await
+        .expect("replacement did not stop after the interrupted download");
+        assert!(!interrupted.exists());
+        assert!(!fs::read_dir(dir).unwrap().any(|e| {
+            e.unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "partial")
+        }));
+        assert_eq!(stage().await, LocalApiStage::Down);
+        let paused: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        let retry = dir.join("retry.miocube");
+        assert_eq!(
+            run_parsed_cli(server, command("replace-export", &retry, password))
+                .await
+                .0,
+            0
+        );
+        let backup = verify(&retry, expected);
+        assert_eq!(
+            serde_json::to_value(backup.package).unwrap(),
+            paused["package"]
+        );
+        assert_eq!(stage().await, LocalApiStage::Down);
+    }
+
+    #[cfg(unix)]
+    async fn import_into_empty_daemon(
+        dir: &Path,
+        path: &Path,
+        password: &Path,
+        expected: &NodeBackup,
+    ) {
+        use miocube_native::unix_local_api::{
+            CancellationToken, UnixDaemonConfig, connect_unix_socket, run_unix_daemon,
+        };
+
+        let config = UnixDaemonConfig {
+            data_dir: dir.join("empty"),
+            socket_path: dir.join("run/control.sock"),
+            operator_uid: None,
+        };
+        let stop = CancellationToken::new();
+        let daemon = tokio::spawn(run_unix_daemon(config.clone(), stop.clone()));
+        let mut caller = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(stream) = connect_unix_socket(&config.socket_path).await {
+                    break stream;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut cli = command("import", path, password);
+        cli.endpoint.socket = Some(config.socket_path.clone());
+        let mut output = Vec::new();
+        let result =
+            crate::dispatch(cli, &mut Output::new(false, &mut output, &mut Vec::new())).await;
+        assert_eq!(result.unwrap(), 0);
+        let LocalApiResponse::Status { snapshot } =
+            miocube_native::local_api::connect_and_call(&mut caller, LocalApiRequest::Status)
+                .await
+                .unwrap()
+        else {
+            panic!("missing imported identity")
+        };
+        assert_eq!(
+            snapshot.node_id,
+            Some(NodeId::from_bytes(*expected.node.identity().as_bytes()))
+        );
+        drop(caller);
+        stop.cancel();
+        daemon.await.unwrap().unwrap();
+        let records: Vec<Vec<u8>> = serde_json::from_slice(
+            &fs::read(config.data_dir.join("node/services.records")).unwrap(),
+        )
+        .unwrap();
+        assert!(records == expected.node.services);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn complete_download_of_a_truncated_envelope_is_not_published() {
+        let dir = Scratch::new();
+        let password = dir.path().join("password");
+        fs::write(&password, PASSWORD).unwrap();
+        let path = dir.path().join("not-a-backup");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let mut cli = command("export", &path, &password);
+        cli.endpoint.socket = Some(socket);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut out = Output::new(false, &mut stdout, &mut stderr);
+        let host = async {
+            let (mut pipe, _) = listener.accept().await.unwrap();
+            let request = read_envelope(&mut pipe).await;
+            assert!(
+                !serde_json::to_string(&request)
+                    .unwrap()
+                    .contains("not-a-backup")
+            );
+            message(
+                &mut pipe,
+                LocalApiServerMessage::Response {
+                    request_id: request.request_id,
+                    result: LocalApiResponse::ArchiveReady { length: 1 },
+                },
+            )
+            .await;
+            for chunk in [b"{".as_slice(), &[]] {
+                write_binary_frame_with_timeout(
+                    &mut pipe,
+                    BinaryChannelKind::LocalApiStream,
+                    chunk,
+                    WRITE_TIMEOUT,
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(crate::dispatch(cli, &mut out), host);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("invalid encrypted node archive")
+        );
+        assert!(stdout.is_empty());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn oversized_input_is_rejected_before_connection() {
+        let dir = Scratch::new();
+        let path = dir.path().join("oversized");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_NODE_BACKUP_FILE_LEN as u64 + 1)
+            .unwrap();
+        let cli = command("import", &path, &dir.path().join("absent"));
+        let error = crate::dispatch(
+            cli,
+            &mut Output::new(false, &mut Vec::new(), &mut Vec::new()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.exit, Exit::Usage);
+        assert!(
+            error
+                .to_string()
+                .contains(&MAX_NODE_BACKUP_FILE_LEN.to_string())
+        );
+    }
 }
 
 // A regular member's worker can advance this transient state before the next RPC.
@@ -2235,10 +2807,10 @@ mod migration {
 
     async fn check(server: &LocalApiServer, text: &str, progress: Value) {
         assert_eq!(
-            run_over_uds(server, "admin migrate").await,
+            run_local_cli(server, "admin migrate").await,
             (0, text.to_owned())
         );
-        let (exit, json) = run_over_uds(server, "admin migrate --json").await;
+        let (exit, json) = run_local_cli(server, "admin migrate --json").await;
         assert_eq!(exit, 0);
         assert_eq!(
             serde_json::from_str::<Value>(&json).unwrap(),
@@ -2477,7 +3049,7 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
     );
 
     let before = now();
-    let (exit, text) = run_over_uds(
+    let (exit, text) = run_local_cli(
         &server,
         "invite --guest --service files --ttl 300 --alias visitor",
     )
@@ -2501,7 +3073,7 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
     assert_eq!(guests[0].alias.as_deref(), Some("visitor"));
     assert_eq!(guests[0].expires_at_unix_ms, details.expires * 1000);
 
-    let (exit, json) = run_over_uds(
+    let (exit, json) = run_local_cli(
         &server,
         "invite --guest --service terminal --service files --ttl 900 --alias guest --json",
     )
@@ -2523,7 +3095,7 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
         assert_eq!(item["expires_at_unix_ms"], details.expires * 1000);
     }
 
-    let (exit, json) = run_over_uds(
+    let (exit, json) = run_local_cli(
         &server,
         "invite --guest --service files --service clipboard --ttl 120 --json",
     )
@@ -2544,7 +3116,7 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
             "message": "guest sharing disabled by effective rule"
         })
     );
-    let (exit, text) = run_over_uds(
+    let (exit, text) = run_local_cli(
         &server,
         "invite --guest --service clipboard --service web --ttl 120",
     )
@@ -2897,7 +3469,7 @@ mod upload_batch {
                 .unwrap();
             }
         };
-        let (exit, ()) = tokio::join!(super::super::dispatch(cli, &mut out), serve);
+        let (exit, ()) = tokio::join!(crate::dispatch(cli, &mut out), serve);
         (
             exit.unwrap(),
             serde_json::from_slice(&stdout).unwrap(),

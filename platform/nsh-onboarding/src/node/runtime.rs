@@ -685,7 +685,10 @@ mod tests {
         wait_for_view(worker, |state| state.display_name.as_deref() == Some(name)).await;
     }
 
-    async fn start_control(host: Arc<Control>, name: &str) -> (Worker, impl Future<Output = ()>) {
+    async fn start_control(
+        host: Arc<Control>,
+        name: &str,
+    ) -> (Worker, UserControlClient, impl Future<Output = ()>) {
         let name = name.to_owned();
         let hub = UserBridgeHub::new(
             ServiceConfig::new(Some(name.clone()), None).unwrap(),
@@ -702,8 +705,8 @@ mod tests {
             .await
             .unwrap();
         let base = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
-        let worker = Worker::start_with_service_control_for_test(base, name, control);
-        (worker, async move {
+        let worker = Worker::start_with_service_control_for_test(base, name, control.clone());
+        (worker, control, async move {
             stop.cancel();
             let _ = server.await.unwrap();
         })
@@ -717,7 +720,7 @@ mod tests {
             writes,
             features: unbounded_channel().0,
         });
-        let (worker, stop) = start_control(host.clone(), "MioCubeCommandTest").await;
+        let (worker, _, stop) = start_control(host.clone(), "MioCubeCommandTest").await;
         let write = |provider, allowed| {
             worker
                 .sender
@@ -776,6 +779,13 @@ mod tests {
         stop.await;
     }
 
+    fn backup_action() -> Action {
+        Action::ExportEncryptedBackup {
+            path: PathBuf::from("unused.backup"),
+            passphrase: String::from("test passphrase").into(),
+        }
+    }
+
     async fn start_feature(
         worker: &Worker,
         started: &mut mpsc::UnboundedReceiver<PendingFeature>,
@@ -783,10 +793,7 @@ mod tests {
     ) -> PendingFeature {
         let action = match kind {
             Feature::Netcheck => Action::RunNetcheck,
-            Feature::Backup => Action::ExportEncryptedBackup {
-                path: PathBuf::from("unused.backup"),
-                passphrase: String::from("test passphrase").into(),
-            },
+            Feature::Backup => backup_action(),
         };
         worker.sender.send(action).unwrap();
         let request = started.recv().await.unwrap();
@@ -810,7 +817,7 @@ mod tests {
             writes: unbounded_channel().0,
             features,
         });
-        let (worker, stop) = start_control(host.clone(), "MioCubeFeatureTest").await;
+        let (worker, control, stop) = start_control(host.clone(), "MioCubeFeatureTest").await;
         tokio::time::timeout(Duration::from_secs(5), async {
             wait_for_snapshot(&worker, "0").await;
             let old_check = start_feature(&worker, &mut started, Feature::Netcheck).await;
@@ -828,13 +835,32 @@ mod tests {
             wait_for_snapshot(&worker, "2").await;
             assert_idle(&worker);
             let check = start_feature(&worker, &mut started, Feature::Netcheck).await;
+
+            // Retiring the waiter does not release Conn #1's single archive slot.
+            // A new request must reach the bridge and fail without entering Control.
+            worker.sender.send(backup_action()).unwrap();
+            let busy = BackupExportState::Failed("busy: another backup is in progress".into());
+            wait_for_view(&worker, |state| state.backup_export == busy).await;
+            assert!(matches!(
+                started.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            old_backup.respond().await;
+            // The writer drains archive replies before ordinary snapshot replies.
+            assert!(matches!(
+                control
+                    .call(UserControlRequest::GetUiSnapshot)
+                    .await
+                    .unwrap(),
+                UserControlResponse::UiSnapshot { .. }
+            ));
+            assert_eq!(worker.state.lock().unwrap().backup_export, busy);
             let backup = start_feature(&worker, &mut started, Feature::Backup).await;
             assert_busy();
 
             // Odd display revisions keep the same network anchor. Observe a
             // fresh snapshot after both old replies have left the backend.
             old_check.respond().await;
-            old_backup.respond().await;
             host.generation.store(3, Ordering::Release);
             wait_for_snapshot(&worker, "3").await;
             assert_busy();

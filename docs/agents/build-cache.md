@@ -77,7 +77,7 @@ rtk proxy python3 scripts/cargo_cache.py fast-test
 rtk proxy python3 scripts/cargo_cache.py fast-test --with-cross
 rtk proxy python3 scripts/cargo_cache.py cross-check
 
-# Rerun matching cases without changing the default Cargo package selection:
+# Rerun matching cases without changing packages. At least one Rust test must run:
 rtk proxy python3 scripts/cargo_cache.py fast-test -- -E 'test(offline_replica)'
 
 # Batched tests or explicit Cargo commands:
@@ -122,6 +122,14 @@ Use `--rust-only` to skip Python and Node, `--no-nsh` to skip NSH tests, and `--
 for Rust libraries only. `-p`, `--features` and repeated `--test` select workspace
 targets. To reuse a warm build, keep those options unchanged and pass nextest
 filters after `--`. Only the run command receives the filters.
+
+`fast-test` counts Rust tests that passed or failed across all requested Rust
+suites (`rustExecuted` in `summary.json`). A workspace match is enough even if
+NSH matches nothing. Skipped or ignored tests, builds and Python or Node tests
+don't count. If the total is zero, `fast-test` exits 1 and reports
+`empty Rust test selection` in the terminal, `summary.json` and `failures.txt`.
+This rule applies to nextest and the libtest fallback, not to the build-only
+`cross-check`.
 
 `fast-test` and `cross-check` finish independent work after failures and
 return 1 if any group failed. Their receipts under `.artifacts/receipts/`

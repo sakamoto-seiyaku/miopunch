@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -25,6 +25,7 @@ use iroh::endpoint::transports::{
 };
 use iroh_base::CustomAddr;
 use n0_watcher::{Direct, Watchable};
+use netwatch::{interfaces::State, netmon::Monitor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
@@ -148,6 +149,7 @@ impl Traffic {
 #[derive(Debug, Clone)]
 pub struct TcpTransport {
     bind_addr: SocketAddr,
+    address_source: TcpAddressSource,
     dual_stack: bool,
     traffic: Arc<Traffic>,
     bound_addr: Arc<Mutex<Option<SocketAddr>>>,
@@ -186,6 +188,7 @@ impl TcpTransport {
     pub fn listen(bind_addr: SocketAddr, traffic: Arc<Traffic>) -> Self {
         Self {
             bind_addr,
+            address_source: TcpAddressSource::System,
             dual_stack: false,
             traffic,
             bound_addr: Arc::new(Mutex::new(None)),
@@ -203,6 +206,15 @@ impl TcpTransport {
         let mut transport = Self::new(Ipv4Addr::UNSPECIFIED, traffic);
         transport.dual_stack = true;
         transport
+    }
+
+    /// Simulate monitor creation failure. Only an explicit refresh or exclusion
+    /// change samples the replacement state; setting it is not a notification.
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
+    #[doc(hidden)]
+    pub fn with_unmonitored_interfaces(mut self, interfaces: Watchable<State>) -> Self {
+        self.address_source = TcpAddressSource::Unmonitored(interfaces);
+        self
     }
 
     /// Explicit local gateway consent. Each bound IPv4 listener owns a TCP
@@ -510,7 +522,7 @@ impl TcpTransport {
     }
 
     /// Returns whether this transport currently holds a circuit entry for `peer`.
-    #[cfg(any(test, feature = "nat-lab-test-hooks"))]
+    #[cfg(any(test, feature = "nat-lab-test-hooks", feature = "miocube-test-hooks"))]
     #[doc(hidden)]
     pub fn has_circuit(&self, peer: SocketAddr) -> bool {
         self.shared
@@ -849,7 +861,7 @@ impl Drop for QueuedPacket {
 #[derive(Debug)]
 struct Shared {
     locals: Vec<SocketAddr>,
-    network_changed: Arc<tokio::sync::Notify>,
+    network_changed: tokio::sync::Notify,
     channels: Mutex<HashMap<SocketAddr, Arc<Mutex<Channel>>>>,
     pending_paths: Mutex<PendingPaths>,
     incoming: tokio::sync::mpsc::Sender<Packet>,
@@ -1183,7 +1195,7 @@ fn is_transient_accept_error(error: &io::Error) -> bool {
     false
 }
 
-fn bind_listener(address: SocketAddr, reuse: bool) -> io::Result<TcpListener> {
+fn bind_listener(address: SocketAddr, reuse_local_port: bool) -> io::Result<TcpListener> {
     reject_excluded_address(address)?;
     let socket = socket2::Socket::new(
         if address.is_ipv4() {
@@ -1197,14 +1209,18 @@ fn bind_listener(address: SocketAddr, reuse: bool) -> io::Result<TcpListener> {
     if address.is_ipv6() {
         socket.set_only_v6(true)?;
     }
-    if reuse {
+    // On Unix, accepted connections can outlive the listener in TIME_WAIT.
+    // Allow a restart on the same address without sharing a live listener.
+    if cfg!(unix) || reuse_local_port {
         socket.set_reuse_address(true)?;
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios"
-        ))]
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    if reuse_local_port {
         socket.set_reuse_port(true)?;
     }
     socket.bind(&address.into())?;
@@ -1268,8 +1284,8 @@ impl CustomTransport for TcpTransport {
         let (incoming, receiver) = tokio::sync::mpsc::channel(INBOUND_QUEUE_DEPTH);
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let shared = Arc::new(Shared {
-            locals: locals.clone(),
-            network_changed: Arc::new(tokio::sync::Notify::new()),
+            locals,
+            network_changed: tokio::sync::Notify::new(),
             channels: Mutex::new(HashMap::new()),
             pending_paths: Mutex::new(PendingPaths::default()),
             incoming,
@@ -1332,7 +1348,6 @@ impl CustomTransport for TcpTransport {
                 })
             })
             .collect();
-        let addresses = Watchable::new(initial_advertisable_tcp_addrs(&locals));
         let mapping = if self.nat_pmp_mapping
             && local.is_ipv4()
             && self
@@ -1354,99 +1369,10 @@ impl CustomTransport for TcpTransport {
         } else {
             None
         };
-        let mut external = mapping
-            .as_ref()
-            .map(|mapping| mapping.client.watch_external_address());
-        let announced = addresses.clone();
-        let network_changed = shared.network_changed.clone();
-        let network_shared = shared.clone();
-        let network_mapping = mapping.clone();
-        let mut address_shutdown = shared.shutdown.subscribe();
-        let mut exclusions = watch_virtual_network_exclusion_epoch();
-        let address_task = tokio::spawn(async move {
-            use n0_watcher::Watcher;
-            let monitor = match netwatch::netmon::Monitor::new().await {
-                Ok(monitor) => monitor,
-                Err(error) => {
-                    eprintln!("TCP interface monitor unavailable: {error}");
-                    while !*address_shutdown.borrow() {
-                        announced.set(initial_advertisable_tcp_addrs(&locals)).ok();
-                        tokio::select! {
-                            _ = address_shutdown.changed() => break,
-                            change = exclusions.updated() => if change.is_err() { break },
-                        }
-                    }
-                    return;
-                }
-            };
-            let mut interfaces = monitor.interface_state();
-            let mut activity = monitor.network_activity();
-            let mut mapped_gateway = None;
-            loop {
-                if *address_shutdown.borrow() {
-                    break;
-                }
-                let state = interfaces.get();
-                let source_exists = |source: std::net::IpAddr| {
-                    state.interfaces.values().any(|interface| {
-                    interface.is_up() && !is_excluded_virtual_interface(interface) && interface.addrs().any(|address| {
-                        address.addr() == source || (source.is_loopback() && matches!((address, source),
-                            (netwatch::interfaces::IpNet::V4(network), std::net::IpAddr::V4(ip)) if network.contains(&ip)))
-                    })
-                })
-                };
-                let channels = network_shared
-                    .channels
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(peer, channel)| (*peer, channel.clone()))
-                    .collect::<Vec<_>>();
-                for (peer, channel) in channels {
-                    let channel = channel.lock().unwrap();
-                    if is_excluded_virtual_ip(peer.ip())
-                        || channel.local_addr.is_some_and(|local| {
-                            is_excluded_virtual_ip(local.ip()) || !source_exists(local.ip())
-                        })
-                    {
-                        channel.cancel.send_replace(true);
-                    }
-                }
-                if let Some(mapping) = &network_mapping {
-                    // A mapping belongs to its real source and gateway, not
-                    // just the listener port. Route-only changes can preserve
-                    // the entire interface snapshot and still change this pair.
-                    let gateway = tcp_mapping_gateway(local, &state);
-                    if gateway != mapped_gateway {
-                        announced
-                            .set(collect_advertisable_tcp_addrs(&locals, &state, None))
-                            .ok();
-                        let _change = mapping.changes.lock().await;
-                        mapping.client.deactivate_and_wait().await;
-                        mapped_gateway = gateway;
-                        if gateway.is_some() && !*address_shutdown.borrow() {
-                            mapping
-                                .client
-                                .update_local_port(local.port().try_into().unwrap());
-                        }
-                    }
-                }
-                let external_addr = external
-                    .as_mut()
-                    .and_then(|watch| *watch.borrow_and_update())
-                    .map(SocketAddr::V4);
-                let candidates = collect_advertisable_tcp_addrs(&locals, &state, external_addr);
-                announced.set(candidates).ok();
-                tokio::select! {
-                    _ = address_shutdown.changed() => break,
-                    change = exclusions.updated() => if change.is_err() { break },
-                    _ = interfaces.updated() => {},
-                    _ = activity.updated() => {},
-                    _ = network_changed.notified() => { let _ = monitor.network_change().await; },
-                    _ = async { match external.as_mut() { Some(watch) => { let _ = watch.changed().await; }, None => std::future::pending().await } } => {},
-                }
-            }
-        });
+        let (addresses, address_task) = self
+            .address_source
+            .clone()
+            .start_reconciliation(shared.clone(), mapping.clone());
         Ok(Box::new(TcpEndpoint {
             shared,
             receiver,
@@ -1459,157 +1385,242 @@ impl CustomTransport for TcpTransport {
     }
 }
 
-fn initial_advertisable_tcp_addrs(locals: &[SocketAddr]) -> Vec<CustomAddr> {
-    use iroh::address_scope::{AddressScope, classify_ip_scope, is_advertisable_ip};
+#[derive(Debug, Clone)]
+enum TcpAddressSource {
+    System,
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
+    Unmonitored(Watchable<State>),
+}
 
-    let mut addrs = Vec::new();
-    let has_wildcard = locals.iter().any(|local| local.ip().is_unspecified());
-    let local_regular = if has_wildcard {
-        netwatch::ip::LocalAddresses::new().regular
-    } else {
-        Vec::new()
-    };
-
-    let push_unique = |list: &mut Vec<SocketAddr>, addr: SocketAddr| {
-        if !list.contains(&addr) {
-            list.push(addr);
-        }
-    };
-
-    for &local in locals {
-        if local.ip().is_unspecified() {
-            for &ip in &local_regular {
-                if ip.is_ipv4() == local.is_ipv4() && is_advertisable_ip(ip) {
-                    push_unique(&mut addrs, SocketAddr::new(ip.to_canonical(), local.port()));
-                }
+impl TcpAddressSource {
+    // CustomTransport::bind is synchronous. netwatch has already used the
+    // interfaces to rank this list; reclassifying the IPs loses tunnel scope.
+    fn at_bind(&self, locals: &[SocketAddr]) -> TcpAddressSnapshot {
+        let ordered_ips = if locals.iter().any(|local| local.ip().is_unspecified()) {
+            match self {
+                Self::System => netwatch::ip::LocalAddresses::new().regular,
+                #[cfg(any(test, feature = "miocube-test-hooks"))]
+                Self::Unmonitored(state) => state.get().local_addresses.regular,
             }
-        } else if !is_excluded_virtual_ip(local.ip())
-            && (is_advertisable_ip(local.ip()) || local.ip().is_loopback())
-        {
-            // Explicit non-wildcard loopback listeners (e.g. local loopback tests binding
-            // `127.0.0.1`) remain usable; wildcard interface discovery never emits loopback.
-            push_unique(
-                &mut addrs,
-                SocketAddr::new(local.ip().to_canonical(), local.port()),
-            );
+        } else {
+            Vec::new()
+        };
+        TcpAddressSnapshot {
+            ordered_ips,
+            interfaces: None,
         }
     }
 
-    addrs.sort_by_key(|addr| AddressScope::option_rank(classify_ip_scope(addr.ip())));
-    addrs
-        .into_iter()
-        .filter(|addr| !is_excluded_virtual_ip(addr.ip()))
-        .map(TcpTransport::address)
-        .collect()
+    async fn monitor(&self) -> io::Result<Monitor> {
+        match self {
+            Self::System => Monitor::new().await.map_err(io::Error::other),
+            #[cfg(any(test, feature = "miocube-test-hooks"))]
+            Self::Unmonitored(_) => Err(io::Error::other("injected TCP monitor failure")),
+        }
+    }
+
+    async fn read_interfaces(&self) -> State {
+        match self {
+            Self::System => State::new().await,
+            #[cfg(any(test, feature = "miocube-test-hooks"))]
+            Self::Unmonitored(state) => state.get(),
+        }
+    }
+
+    fn start_reconciliation(
+        self,
+        shared: Arc<Shared>,
+        mapping: Option<Arc<TcpMapping>>,
+    ) -> (Watchable<Vec<CustomAddr>>, tokio::task::JoinHandle<()>) {
+        use n0_watcher::Watcher;
+
+        let mut shutdown = shared.shutdown.subscribe();
+        let mut exclusions = watch_virtual_network_exclusion_epoch();
+        let initial = self.at_bind(&shared.locals);
+        let addresses = Watchable::new(initial.candidates(&shared.locals, None));
+        let announced = addresses.clone();
+        let task = tokio::spawn(async move {
+            let mut monitored = match self.monitor().await {
+                Ok(monitor) => {
+                    let updates = monitor.interface_state().or(monitor.network_activity());
+                    Some((monitor, updates))
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "TCP interface monitor unavailable");
+                    None
+                }
+            };
+            let mut external = mapping
+                .as_ref()
+                .map(|mapping| mapping.client.watch_external_address());
+            let mut mapped_gateway = None;
+            let local = shared.locals[0];
+            while !*shutdown.borrow() {
+                let state = match &mut monitored {
+                    Some((_, updates)) => updates.get().0,
+                    None => self.read_interfaces().await,
+                };
+                let snapshot = TcpAddressSnapshot::from_interfaces(state);
+                snapshot.retire_stale_circuits(&shared);
+                if let Some(mapping) = &mapping {
+                    // Route-only changes can replace the source/gateway pair
+                    // without changing the listener port or interface list.
+                    let gateway = snapshot.mapping_gateway(local);
+                    if gateway != mapped_gateway {
+                        announced
+                            .set(snapshot.candidates(&shared.locals, None))
+                            .ok();
+                        let _change = mapping.changes.lock().await;
+                        mapping.client.deactivate_and_wait().await;
+                        mapped_gateway = gateway;
+                        if gateway.is_some() && !*shutdown.borrow() {
+                            mapping
+                                .client
+                                .update_local_port(local.port().try_into().unwrap());
+                        }
+                    }
+                }
+                let external_addr = external
+                    .as_mut()
+                    .and_then(|watch| *watch.borrow_and_update())
+                    .map(SocketAddr::V4);
+                announced
+                    .set(snapshot.candidates(&shared.locals, external_addr))
+                    .ok();
+
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    change = exclusions.updated() => if change.is_err() { break },
+                    _ = shared.network_changed.notified() => {
+                        if let Some((monitor, _)) = &monitored
+                            && monitor.network_change().await.is_err()
+                        {
+                            monitored = None;
+                        }
+                    }
+                    _ = async {
+                        match &mut monitored {
+                            Some((_, updates)) => { let _ = updates.updated().await; }
+                            None => std::future::pending().await,
+                        }
+                    } => {}
+                    _ = async {
+                        match &mut external {
+                            Some(watch) => { let _ = watch.changed().await; }
+                            None => std::future::pending().await,
+                        }
+                    } => {}
+                }
+            }
+        });
+        (addresses, task)
+    }
 }
 
-pub(crate) fn collect_advertisable_tcp_addrs(
-    locals: &[SocketAddr],
-    state: &netwatch::interfaces::State,
-    external: Option<SocketAddr>,
-) -> Vec<CustomAddr> {
-    use iroh::address_scope::is_advertisable_ip;
+struct TcpAddressSnapshot {
+    ordered_ips: Vec<IpAddr>,
+    // Before the first full sample, a successful explicit bind is itself
+    // evidence of source availability (including explicit loopback aliases).
+    interfaces: Option<State>,
+}
 
-    let source_exists = |source: std::net::IpAddr| {
+impl TcpAddressSnapshot {
+    fn from_interfaces(state: State) -> Self {
+        Self {
+            // Re-evaluate current exclusions even if the OS state is unchanged.
+            ordered_ips: state.ordered_local_ips(),
+            interfaces: Some(state),
+        }
+    }
+
+    fn has_source(&self, source: IpAddr) -> bool {
+        if is_excluded_virtual_ip(source) {
+            return false;
+        }
+        let Some(state) = &self.interfaces else {
+            return true;
+        };
         state.interfaces.values().any(|interface| {
             interface.is_up()
                 && !is_excluded_virtual_interface(interface)
                 && interface.addrs().any(|address| {
                     address.addr() == source
-                        || (source.is_loopback()
-                            && matches!(
-                                (address, source),
-                                (netwatch::interfaces::IpNet::V4(network), std::net::IpAddr::V4(ip))
-                                    if network.contains(&ip)
-                            ))
+                        || matches!(
+                            (address, source),
+                            (netwatch::interfaces::IpNet::V4(network), IpAddr::V4(ip))
+                                if ip.is_loopback() && network.contains(&ip)
+                        )
                 })
         })
-    };
+    }
 
-    let mut addrs = Vec::new();
-    let push_unique = |list: &mut Vec<SocketAddr>, addr: SocketAddr| {
-        if !list.contains(&addr) {
-            list.push(addr);
-        }
-    };
-
-    let wildcard_v4_ports: Vec<u16> = locals
-        .iter()
-        .filter(|local| local.ip().is_unspecified() && local.is_ipv4())
-        .map(SocketAddr::port)
-        .collect();
-    let wildcard_v6_ports: Vec<u16> = locals
-        .iter()
-        .filter(|local| local.ip().is_unspecified() && local.is_ipv6())
-        .map(SocketAddr::port)
-        .collect();
-
-    for candidate in state.ordered_local_candidates() {
-        if !is_advertisable_ip(candidate.ip) {
-            continue;
-        }
-        let ports = if candidate.ip.is_ipv4() {
-            &wildcard_v4_ports
-        } else {
-            &wildcard_v6_ports
-        };
-        for &port in ports {
-            push_unique(&mut addrs, SocketAddr::new(candidate.ip, port));
+    fn retire_stale_circuits(&self, shared: &Shared) {
+        let channels = shared
+            .channels
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(peer, channel)| (*peer, channel.clone()))
+            .collect::<Vec<_>>();
+        for (peer, channel) in channels {
+            let channel = channel.lock().unwrap();
+            if is_excluded_virtual_ip(peer.ip())
+                || channel
+                    .local_addr
+                    .is_some_and(|local| !self.has_source(local.ip()))
+            {
+                channel.cancel.send_replace(true);
+            }
         }
     }
 
-    for &local in locals {
-        if !local.ip().is_unspecified()
-            && !is_excluded_virtual_ip(local.ip())
-            && source_exists(local.ip())
-            && (is_advertisable_ip(local.ip()) || local.ip().is_loopback())
+    fn candidates(&self, locals: &[SocketAddr], external: Option<SocketAddr>) -> Vec<CustomAddr> {
+        use iroh::address_scope::is_advertisable_ip;
+
+        let mut addrs = Vec::new();
+        // Traverse IPs first to preserve netwatch's order across both families.
+        for &ip in &self.ordered_ips {
+            if !is_advertisable_ip(ip) {
+                continue;
+            }
+            for local in locals {
+                if local.ip().is_unspecified() && local.is_ipv4() == ip.is_ipv4() {
+                    addrs.push(SocketAddr::new(ip, local.port()));
+                }
+            }
+        }
+        for &local in locals {
+            if !local.ip().is_unspecified()
+                && self.has_source(local.ip())
+                && (is_advertisable_ip(local.ip()) || local.ip().is_loopback())
+                && !addrs.contains(&local)
+            {
+                addrs.push(local);
+            }
+        }
+        if let Some(address) = external
+            && is_advertisable_ip(address.ip())
+            && !addrs.contains(&address)
+            && let Some(state) = &self.interfaces
         {
-            push_unique(
-                &mut addrs,
-                SocketAddr::new(local.ip().to_canonical(), local.port()),
-            );
+            addrs.push(address);
+            state.sort_socket_addrs(&mut addrs, None);
         }
+        addrs.into_iter().map(TcpTransport::address).collect()
     }
 
-    if let Some(address) = external
-        && is_advertisable_ip(address.ip())
-    {
-        push_unique(
-            &mut addrs,
-            SocketAddr::new(address.ip().to_canonical(), address.port()),
-        );
+    fn mapping_gateway(&self, listener: SocketAddr) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        let router = netwatch::interfaces::HomeRouter::new()?;
+        let (Some(IpAddr::V4(source)), IpAddr::V4(gateway)) = (router.my_ip, router.gateway) else {
+            return None;
+        };
+        // Explicit listeners cannot receive a mapping on another interface.
+        (listener.is_ipv4()
+            && !is_excluded_virtual_ip(gateway.into())
+            && (listener.ip().is_unspecified() || listener.ip() == source)
+            && self.has_source(source.into()))
+        .then_some((source, gateway))
     }
-
-    state.sort_socket_addrs(&mut addrs, None);
-    addrs
-        .into_iter()
-        .filter(|addr| !is_excluded_virtual_ip(addr.ip()))
-        .map(TcpTransport::address)
-        .collect()
-}
-
-fn tcp_mapping_gateway(
-    listener: SocketAddr,
-    interfaces: &netwatch::interfaces::State,
-) -> Option<(Ipv4Addr, Ipv4Addr)> {
-    let router = netwatch::interfaces::HomeRouter::new()?;
-    let (Some(std::net::IpAddr::V4(source)), std::net::IpAddr::V4(gateway)) =
-        (router.my_ip, router.gateway)
-    else {
-        return None;
-    };
-    // An explicit listener on a different interface cannot receive packets
-    // forwarded by this gateway; wildcard listeners can follow network moves.
-    (listener.is_ipv4()
-        && !is_excluded_virtual_ip(source.into())
-        && !is_excluded_virtual_ip(gateway.into())
-        && (listener.ip().is_unspecified() || listener.ip() == source)
-        && interfaces.interfaces.values().any(|interface| {
-            interface.is_up()
-                && !is_excluded_virtual_interface(interface)
-                && interface.addrs().any(|address| address.addr() == source)
-        }))
-    .then_some((source, gateway))
 }
 
 impl CustomEndpoint for TcpEndpoint {
@@ -2215,15 +2226,14 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
             // inner iroh TLS authenticates the requested endpoint identity.
             (circuit.peer, circuit.channel, Some(circuit._dial_guard))
         } else {
-            // Never allow an unauthenticated inbound TCP preface (`remote`) to
-            // create and squat a new channel entry under an arbitrary third-party
-            // IP:port. Only attach to an already-registered channel for `remote`
-            // (which is still guarded by `allows_inbound_attach`); otherwise key
-            // the new inbound channel under the real TCP `socket_peer`.
+            // An ordinary reverse dial comes from an ephemeral port. Its
+            // listener hint may name our still-live outbound circuit, whose
+            // queue belongs to a different socket. Only a punch can match a
+            // translated port to an existing channel via the untrusted hint.
             let mut channels = shared.channels.lock().unwrap();
-            let peer = if channels.contains_key(&socket_peer) {
-                socket_peer
-            } else if (!shared.punching || socket_peer.port() != remote.port())
+            let peer = if shared.punching
+                && socket_peer.port() != remote.port()
+                && !channels.contains_key(&socket_peer)
                 && !is_excluded_virtual_ip(remote.ip())
                 && channels.contains_key(&remote)
             {
@@ -2486,8 +2496,10 @@ mod tests {
             allowed,
             "0.0.0.0:4433".parse().unwrap(),
         ];
-        let initial = initial_advertisable_tcp_addrs(&locals);
-        let collected = collect_advertisable_tcp_addrs(&locals, &state, Some(excluded));
+        let source = TcpAddressSource::Unmonitored(Watchable::new(state.clone()));
+        let initial = source.at_bind(&locals).candidates(&locals, None);
+        let collected =
+            TcpAddressSnapshot::from_interfaces(state).candidates(&locals, Some(excluded));
         for candidates in [&initial, &collected] {
             let addresses: Vec<_> = candidates
                 .iter()
@@ -2625,6 +2637,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_reverse_dial_does_not_take_the_outbound_circuit() {
+        async fn deliver(from: &dyn CustomEndpoint, to: &mut dyn CustomEndpoint, addr: SocketAddr) {
+            let sender = from.create_sender();
+            let target = TcpTransport::address(addr);
+            let transmit = Transmit::new(b"sync", None);
+            std::future::poll_fn(|cx| sender.poll_send(cx, &target, None, &transmit))
+                .await
+                .unwrap();
+            let mut packet = [0; 4];
+            let mut bufs = [io::IoSliceMut::new(&mut packet)];
+            let mut metas = [noq_udp::RecvMeta::default()];
+            let mut infos = [RecvInfo::new(target, None)];
+            let count =
+                std::future::poll_fn(|cx| to.poll_recv(cx, &mut bufs, &mut metas, &mut infos))
+                    .await
+                    .unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(&packet, b"sync");
+        }
+
+        let issuer = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()));
+        let provider = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()));
+        let mut a = issuer.bind().unwrap();
+        let mut b = provider.bind().unwrap();
+        let issuer_addr = issuer.bound_socket_addr().unwrap();
+        let provider_addr = provider.bound_socket_addr().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            deliver(&*a, &mut *b, provider_addr).await;
+            deliver(&*b, &mut *a, issuer_addr).await;
+            assert_eq!(issuer.active_circuits(), 2);
+            assert_eq!(provider.active_circuits(), 2);
+            deliver(&*a, &mut *b, provider_addr).await;
+        })
+        .await
+        .expect("both directions must remain usable while the first circuit is live");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ordinary_listener_can_rebind_after_active_close_but_not_while_live() {
+        let transport = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()));
+        let endpoint = transport.bind().unwrap();
+        let addr = transport.bound_socket_addr().unwrap();
+        let restart = TcpTransport::listen(addr, Arc::new(Traffic::default()));
+        assert_eq!(restart.bind().unwrap_err().kind(), io::ErrorKind::AddrInUse);
+
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        // Wait for accept, then let the provider send the first FIN.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            peer.read_exact(&mut [0; 6]).await.unwrap();
+            endpoint.shutdown_handler().unwrap().close().await;
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .expect("provider must close the accepted socket");
+        drop(peer);
+
+        let _reopened = restart.bind().unwrap();
+    }
+
+    #[tokio::test]
     async fn dropping_endpoint_cancels_an_open_tcp_carrier() {
         let (endpoint, mut stream) = open_carrier().await;
         drop(endpoint);
@@ -2748,6 +2821,87 @@ mod tests {
         assert_eq!(read, 0);
     }
 
+    #[tokio::test]
+    async fn first_bind_and_unmonitored_refresh_preserve_scope_and_retire_lost_sources() {
+        use n0_watcher::Watcher;
+        use netwatch::interfaces::{Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net};
+
+        let public = Ipv4Addr::new(93, 184, 216, 9);
+        let tunnel = Ipv4Addr::new(10, 9, 0, 2);
+        let old_lan = Ipv4Addr::new(192, 168, 10, 25);
+        let new_lan = Ipv4Addr::new(192, 168, 20, 25);
+        let interface = |name: &str, index, kind, ips: &[Ipv4Addr]| {
+            Interface::from_spec(InterfaceSpec {
+                name: name.into(),
+                index,
+                kind,
+                is_up: true,
+                addrs: ips
+                    .iter()
+                    .map(|&ip| IpNet::V4(Ipv4Net::new(ip, 32).unwrap()))
+                    .collect(),
+                ..Default::default()
+            })
+        };
+        let network = |lan, loopback: bool| {
+            let mut interfaces = vec![
+                interface("wg0", 11, InterfaceKind::Tunnel, &[tunnel]),
+                interface("eth0", 2, InterfaceKind::Regular, &[public, lan]),
+            ];
+            if loopback {
+                interfaces.push(interface(
+                    "lo",
+                    1,
+                    InterfaceKind::Regular,
+                    &[Ipv4Addr::LOCALHOST],
+                ));
+            }
+            State::from_interfaces(interfaces, Some("eth0".into()))
+        };
+        let source = Watchable::new(network(old_lan, true));
+        let transport = TcpTransport::new(Ipv4Addr::UNSPECIFIED, Arc::new(Traffic::default()))
+            .with_unmonitored_interfaces(source.clone());
+        let endpoint = transport.bind().unwrap();
+        let mut advertised = endpoint.watch_local_addrs();
+        let port = transport.bound_addr().unwrap().port();
+        let expected = |lan| {
+            [lan, public, tunnel]
+                .map(|ip| TcpTransport::address(SocketAddr::from((ip, port))))
+                .to_vec()
+        };
+        // No await before this read: the address task cannot repair the first broadcast.
+        assert_eq!(advertised.get(), expected(old_lan));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            // The real socket source is loopback, not a wildcard advertisement.
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap();
+            let peer = stream.local_addr().unwrap();
+            let mut preface = [0; 6];
+            stream.read_exact(&mut preface).await.unwrap();
+            stream.write_all(&encode(peer)).await.unwrap();
+            while transport.inbound_preface_hint(peer).is_none() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(advertised.get(), expected(old_lan));
+            source.set(network(new_lan, false)).unwrap();
+            endpoint.create_sender().network_changed();
+            assert_eq!(advertised.updated().await.unwrap(), expected(new_lan));
+            let mut byte = [0];
+            match stream.read(&mut byte).await {
+                Ok(0) => {}
+                Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+                other => panic!("withdrawn TCP source remained open: {other:?}"),
+            }
+            while transport.has_circuit(peer) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("explicit refresh must withdraw the old address and retire its carrier");
+    }
+
     #[test]
     fn tcp_advertisements_block_forbidden_ips_and_sort_by_address_scope() {
         use netwatch::interfaces::{
@@ -2852,26 +3006,17 @@ mod tests {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 4433),
         ];
 
-        // Initial addresses must never expose 0.0.0.0 or ::
-        let initial = initial_advertisable_tcp_addrs(&wildcard_locals);
-        for custom in &initial {
-            let decoded = TcpTransport::socket_addr(custom).expect("tcp addr");
-            assert!(
-                !decoded.ip().is_unspecified() && !decoded.ip().is_loopback(),
-                "wildcard initial advertisement leaked {decoded}"
-            );
-        }
-
         // State-backed collection: PrivateLan (default eth0 -> docker0) -> Public (external) -> Overlay (wg0, tailscale0)
+        let snapshot = TcpAddressSnapshot::from_interfaces(state);
         let external = Some(SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(93, 184, 216, 9)),
             4433,
         ));
-        let advertised: Vec<SocketAddr> =
-            collect_advertisable_tcp_addrs(&wildcard_locals, &state, external)
-                .iter()
-                .map(|c| TcpTransport::socket_addr(c).expect("tcp addr"))
-                .collect();
+        let advertised: Vec<SocketAddr> = snapshot
+            .candidates(&wildcard_locals, external)
+            .iter()
+            .map(|c| TcpTransport::socket_addr(c).expect("tcp addr"))
+            .collect();
 
         assert_eq!(
             advertised,
@@ -2887,7 +3032,8 @@ mod tests {
 
         // Explicit loopback bind remains usable for local tests
         let explicit_lo = [SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433)];
-        let lo_ads: Vec<SocketAddr> = collect_advertisable_tcp_addrs(&explicit_lo, &state, None)
+        let lo_ads: Vec<SocketAddr> = snapshot
+            .candidates(&explicit_lo, None)
             .iter()
             .map(|c| TcpTransport::socket_addr(c).expect("tcp addr"))
             .collect();
@@ -3373,7 +3519,7 @@ mod tests {
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let shared = Shared {
             locals: vec![SocketAddr::from(([127, 0, 0, 1], 4000))],
-            network_changed: Arc::new(tokio::sync::Notify::new()),
+            network_changed: tokio::sync::Notify::new(),
             channels: Mutex::new(HashMap::new()),
             pending_paths: Mutex::new(PendingPaths::default()),
             incoming,
@@ -3665,7 +3811,7 @@ mod tests {
         let peer = SocketAddr::from(([127, 0, 0, 1], 4001));
         let shared = Arc::new(Shared {
             locals: vec![local],
-            network_changed: Arc::new(tokio::sync::Notify::new()),
+            network_changed: tokio::sync::Notify::new(),
             channels: Mutex::new(HashMap::new()),
             pending_paths: Mutex::new(PendingPaths::default()),
             incoming: incoming_tx,

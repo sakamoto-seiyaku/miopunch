@@ -565,8 +565,13 @@ pub enum UserControlResponse {
     ForwardStarted {
         entry: ForwardRuleSummary,
     },
+    /// Conn #1 sends a single bounded binary body after this header.
+    ArchiveReady {
+        length: u64,
+    },
+    /// In-process only. Never serialize an envelope into a control frame.
+    #[serde(skip)]
     EncryptedBackup {
-        /// The encrypted envelope's exact UTF-8 bytes, with wiping ownership.
         envelope: LocalApiSecret,
     },
     PrecodeCreated {

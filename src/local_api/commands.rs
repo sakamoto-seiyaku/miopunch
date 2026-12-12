@@ -81,17 +81,6 @@ impl LocalApiServer {
                     let _transition = Exclusive::begin(&self.transition)?;
                     return Ok(hooks.clone().lifecycle(request).await);
                 }
-                Request::BackupImport { .. }
-                | Request::AdminAction {
-                    action:
-                        LocalApiAdminAction::ReplacementImport { .. }
-                        | LocalApiAdminAction::ReplacementExport { .. },
-                } => {
-                    return Err(error(
-                        Code::Unsupported,
-                        "the host does not support importing or replacing its node through LocalAPI",
-                    ));
-                }
                 Request::AclSetService { service, enabled } => {
                     let service = parse_service(service)?;
                     if matches!(service, Service::Clipboard | Service::Files) {
@@ -130,6 +119,10 @@ impl LocalApiServer {
             Request::ExportRedactedLog { max_bytes } => {
                 return Ok(self.diagnostic_log(*max_bytes).await);
             }
+            Request::OpenArchive { operation, .. } => {
+                self.check_archive_support(*operation)?;
+                return Err(invalid("node archives require a LocalAPI stream"));
+            }
             Request::OpenStream { .. }
             | Request::StreamResize { .. }
             | Request::StreamClose { .. } => {
@@ -145,13 +138,7 @@ impl LocalApiServer {
             | Request::Down
             | Request::PairStart { .. }
             | Request::PairCancel
-            | Request::SetConfig(_)
-            | Request::BackupImport { .. }
-            | Request::AdminAction {
-                action:
-                    LocalApiAdminAction::ReplacementImport { .. }
-                    | LocalApiAdminAction::ReplacementExport { .. },
-            } => {
+            | Request::SetConfig(_) => {
                 let _transition = Exclusive::begin(&self.transition)?;
                 return match request {
                     Request::Init { .. } | Request::Join { .. } => self.initialize(request).await,
@@ -173,20 +160,6 @@ impl LocalApiServer {
                         }
                         ConfigEdit::ClearOperator {} => self.set_operator(None).await,
                     },
-                    Request::BackupImport {
-                        bytes_b64,
-                        passphrase,
-                    } => self.import_backup(bytes_b64, passphrase.clone()).await,
-                    Request::AdminAction {
-                        action:
-                            LocalApiAdminAction::ReplacementImport {
-                                bytes_b64,
-                                passphrase,
-                            },
-                    } => self.import_backup(bytes_b64, passphrase.clone()).await,
-                    Request::AdminAction {
-                        action: LocalApiAdminAction::ReplacementExport { passphrase },
-                    } => self.export_replacement(passphrase.clone()).await,
                     _ => unreachable!(),
                 };
             }
@@ -418,9 +391,6 @@ impl LocalApiServer {
                     .map_err(failed("could not resume the file transfer"))?;
                 Ok(Response::Ok)
             }
-            Request::BackupExport { passphrase } => {
-                secrets::export_backup(client, passphrase.clone()).await
-            }
             Request::RecoveryCardExport { passphrase } => {
                 secrets::export_card(client, Some(passphrase.clone())).await
             }
@@ -473,7 +443,7 @@ impl LocalApiServer {
             | Request::PairStart { .. }
             | Request::PairCancel
             | Request::SetConfig(_)
-            | Request::BackupImport { .. } => {
+            | Request::OpenArchive { .. } => {
                 unreachable!("dispatched before requiring a running node")
             }
         }
@@ -2076,33 +2046,31 @@ fn require_confirmation(confirmed: bool, message: &'static str) -> ApiResult<()>
     }
 }
 
-pub(crate) async fn leave_network(client: &NativeClient, confirm: bool) -> ApiResult {
+/// Run an Admin-authorized leave on the generation selected by the host.
+/// An ended guest still owns its invitation and can retry the same delivery.
+pub async fn leave_network(client: &NativeClient, confirm: bool) -> ApiResult {
     require_confirmation(confirm, "confirm leaving the network")?;
-    if client
-        .guest_status()
+    if let Some(receipt) = client
+        .end_guest_if_present()
         .await
-        .map_err(failed("could not check node role"))?
-        .is_some()
+        .map_err(failed("could not end the guest session"))?
     {
-        client
-            .end_guest()
-            .await
-            .map_err(failed("could not end the guest session"))?;
-        return Ok(Response::Ok);
+        return Ok(Response::GuestEnded(receipt));
     }
-    device_action(
+    let operation = device_action(
         client,
         DeviceAction::Leave,
-        key(NodeId::from_bytes(*client.address().id.as_bytes()))?,
+        key(crate::protocol_types::node_id(client.address().id))?,
     )
-    .await
+    .await?;
+    Ok(Response::MemberLeft { operation })
 }
 
 async fn device_action(
     client: &NativeClient,
     action: DeviceAction,
     target: VerifyingKey,
-) -> ApiResult {
+) -> ApiResult<DigestId> {
     let proposal = client
         .propose_device_operation(action, target)
         .await
@@ -2123,7 +2091,7 @@ async fn device_action(
             .await
             .map_err(failed("could not apply the device operation"))?;
     }
-    Ok(Response::Ok)
+    Ok(DigestId::from_bytes(*id.as_bytes()))
 }
 
 async fn strong_remove(client: &NativeClient, peer: VerifyingKey) -> ApiResult {
@@ -2234,7 +2202,8 @@ async fn admin(client: &NativeClient, action: &LocalApiAdminAction) -> ApiResult
                 MemberRoleDto::Administrator => DeviceAction::AppointAdministrator,
                 MemberRoleDto::Member => DeviceAction::DemoteAdministrator,
             };
-            return device_action(client, action, peer).await;
+            device_action(client, action, peer).await?;
+            return Ok(Response::Ok);
         }
         LocalApiAdminAction::StrongRemove { peer, confirm } => {
             require_confirmation(*confirm, "confirm strong device removal")?;
@@ -2284,10 +2253,6 @@ async fn admin(client: &NativeClient, action: &LocalApiAdminAction) -> ApiResult
         LocalApiAdminAction::MigrationStatus => LocalApiAdminResult::MigrationStatus {
             progress: client.migration_progress().map(migration_progress),
         },
-        LocalApiAdminAction::ReplacementExport { .. }
-        | LocalApiAdminAction::ReplacementImport { .. } => {
-            unreachable!("replacement needs exclusive lifecycle ownership")
-        }
     };
     Ok(Response::AdminAction { result })
 }

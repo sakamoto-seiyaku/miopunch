@@ -9,12 +9,11 @@ use std::{
 use miocube_core::file_transfer::{
     FileFuture, FileOffer, FileSource, MAX_BASENAME, SendError, is_basename, source_digest,
 };
-use miocube_native::local_frame::MAX_FRAME_BYTES;
 use miocube_types::{
     files::{FileError, FileReceipt},
     host_ipc::{
-        LocalApiAdminResult, LocalApiEvent, LocalApiResponse, LocalApiStreamSpec,
-        LocalApiUploadOutcome, RecoveryExportOrigin, RecoveryPassphrase, StreamOpenMeta,
+        LocalApiEvent, LocalApiStreamSpec, LocalApiUploadOutcome, RecoveryPassphrase,
+        StreamOpenMeta,
     },
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
@@ -27,9 +26,6 @@ use crate::{
 };
 
 const CHUNK_BYTES: usize = 64 * 1024;
-// Same archive limit as the daemon. The MCIP encoder enforces the final
-// envelope size, including any escaping needed by the passphrase.
-pub(crate) const MAX_CREDENTIAL_BYTES: usize = (MAX_FRAME_BYTES - 1024) / 4 * 3;
 
 pub(crate) struct SeekSource<T>(pub T);
 
@@ -106,8 +102,8 @@ pub(crate) fn read_secret_file(path: &Path, max_bytes: usize) -> Result<Zeroizin
             path.display()
         )));
     }
-    // Allocate once and read into the wiping buffer, even if the file grew.
-    let mut bytes = Zeroizing::new(vec![0; max_bytes + 1]);
+    // Reject growth instead of reallocating a buffer containing secret bytes.
+    let mut bytes = Zeroizing::new(vec![0; size as usize + 1]);
     let mut used = 0;
     while used < bytes.len() {
         match (&file).read(&mut bytes[used..]) {
@@ -117,9 +113,9 @@ pub(crate) fn read_secret_file(path: &Path, max_bytes: usize) -> Result<Zeroizin
             Err(error) => return Err(CliError::io(error, format!("read {}", path.display()))),
         }
     }
-    if used > max_bytes {
+    if used != size as usize {
         return Err(CliError::usage(format!(
-            "{} exceeds the {max_bytes}-byte limit",
+            "{} changed during read",
             path.display()
         )));
     }
@@ -224,6 +220,9 @@ impl AtomicOutput {
         loop {
             let index = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
             let temp = parent.join(format!(".miocube-{}-{index}.partial", std::process::id()));
+            if temp == destination {
+                continue;
+            }
             match create(&temp) {
                 Ok(file) => {
                     return Ok((
@@ -701,50 +700,28 @@ pub(crate) async fn passphrase(
     Ok(std::mem::take(&mut *text).into())
 }
 
-pub(crate) fn read_credential_text(path: &Path) -> Result<Zeroizing<String>> {
-    let mut bytes = read_secret_file(path, MAX_CREDENTIAL_BYTES)?;
-    match String::from_utf8(std::mem::take(&mut *bytes)) {
-        Ok(text) => Ok(Zeroizing::new(text)),
-        Err(error) => {
-            drop(Zeroizing::new(error.into_bytes()));
-            Err(CliError::usage("credential document must be UTF-8"))
-        }
-    }
+/// The staging handle must close before AtomicOutput unlinks on cancellation.
+pub(crate) struct CredentialOutput {
+    file: File,
+    pending: AtomicOutput,
 }
 
-pub(crate) fn export_credential(
-    destination: &Path,
-    result: LocalApiResponse,
-    kind: Credential,
-) -> Result<Option<RecoveryExportOrigin>> {
-    let (bytes, origin) = match (kind, result) {
-        (Credential::Backup, LocalApiResponse::Backup { bytes_b64 })
-        | (
-            Credential::Replacement,
-            LocalApiResponse::AdminAction {
-                result: LocalApiAdminResult::ReplacementExport { bytes_b64 },
-            },
-        ) => (decode_base64(&bytes_b64)?, None),
-        (Credential::RecoveryCard, LocalApiResponse::RecoveryCard { card_text, origin }) => {
-            (Zeroizing::new(card_text.as_bytes().to_vec()), Some(origin))
-        }
-        _ => {
-            return Err(CliError::failed(
-                "daemon returned an unexpected credential response",
-            ));
-        }
-    };
-    let (pending, mut file) = AtomicOutput::create_credential(destination)?;
-    // Close the handle before cleanup/publication on Windows, even on error.
-    let result = file.write_all(&bytes).and_then(|()| file.sync_all());
-    drop(file);
-    result.map_err(|error| CliError::io(error, format!("write {}", destination.display())))?;
-    pending.publish()?;
-    // Windows publishes with MOVEFILE_WRITE_THROUGH. On Unix flush the new
-    // directory entry before allowing the adapter to report delivery.
-    #[cfg(unix)]
-    if origin.is_some() {
-        File::open(output_parent(destination))
+impl CredentialOutput {
+    pub(crate) fn stage(path: &Path) -> Result<Self> {
+        let (pending, file) = AtomicOutput::create_credential(path)?;
+        Ok(Self { file, pending })
+    }
+
+    pub(crate) fn publish(self, bytes: &[u8]) -> Result<()> {
+        let Self { mut file, pending } = self;
+        let destination = pending.destination.clone();
+        let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        result.map_err(|error| CliError::io(error, format!("write {}", destination.display())))?;
+        pending.publish()?;
+        // Windows already uses MOVEFILE_WRITE_THROUGH.
+        #[cfg(unix)]
+        File::open(output_parent(&destination))
             .and_then(|dir| dir.sync_all())
             .map_err(|error| {
                 CliError::io(
@@ -752,97 +729,13 @@ pub(crate) fn export_credential(
                     format!("sync directory after publishing {}", destination.display()),
                 )
             })?;
+        Ok(())
     }
-    Ok(origin)
-}
-
-pub(crate) enum Credential {
-    Backup,
-    RecoveryCard,
-    Replacement,
-}
-
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-pub(crate) fn encode_base64(bytes: &[u8]) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(bytes.len().div_ceil(3) * 4));
-    for chunk in bytes.chunks(3) {
-        let a = chunk[0];
-        let b = chunk.get(1).copied().unwrap_or(0);
-        let c = chunk.get(2).copied().unwrap_or(0);
-        out.push(BASE64[(a >> 2) as usize] as char);
-        out.push(BASE64[((a & 3) << 4 | b >> 4) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            BASE64[((b & 15) << 2 | c >> 6) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            BASE64[(c & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn decode_base64(text: &str) -> Result<Zeroizing<Vec<u8>>> {
-    fn symbol(byte: u8) -> Option<u8> {
-        match byte {
-            b'A'..=b'Z' => Some(byte - b'A'),
-            b'a'..=b'z' => Some(byte - b'a' + 26),
-            b'0'..=b'9' => Some(byte - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-
-    let invalid = || CliError::failed("daemon returned invalid base64 credential bytes");
-    let mut chunks = text.as_bytes().chunks_exact(4);
-    if !chunks.remainder().is_empty() {
-        return Err(invalid());
-    }
-    let mut bytes = Zeroizing::new(Vec::with_capacity(chunks.len() * 3));
-    while let Some(chunk) = chunks.next() {
-        let a = symbol(chunk[0]).ok_or_else(invalid)?;
-        let b = symbol(chunk[1]).ok_or_else(invalid)?;
-        bytes.push(a << 2 | b >> 4);
-        match (chunk[2], chunk[3]) {
-            (b'=', b'=') if chunks.len() == 0 && b & 15 == 0 => {}
-            (c, b'=') if chunks.len() == 0 => {
-                let c = symbol(c).filter(|c| c & 3 == 0).ok_or_else(invalid)?;
-                bytes.push(b << 4 | c >> 2);
-            }
-            (c, d) => {
-                let c = symbol(c).ok_or_else(invalid)?;
-                let d = symbol(d).ok_or_else(invalid)?;
-                bytes.extend_from_slice(&[b << 4 | c >> 2, c << 6 | d]);
-            }
-        }
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn credential_base64_round_trips_and_rejects_bad_padding() {
-        for (text, encoded) in [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foobar", "Zm9vYmFy"),
-        ] {
-            assert_eq!(encode_base64(text.as_bytes()).as_str(), encoded);
-            assert_eq!(decode_base64(encoded).unwrap().as_slice(), text.as_bytes());
-        }
-        for bad in ["Zg=", "Zh==", "Zm9=", "Zg==AAAA", "Zg=!", "Zg--"] {
-            assert!(decode_base64(bad).is_err(), "{bad}");
-        }
-    }
 
     #[test]
     fn credential_reads_are_bounded_and_require_a_regular_file() {

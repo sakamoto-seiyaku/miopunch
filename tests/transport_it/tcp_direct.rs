@@ -773,6 +773,131 @@ async fn globally_disabled_tcp_cannot_be_reenabled_by_an_advanced_builder() {
 }
 
 #[tokio::test]
+async fn tcp_only_network_change_reconnects_on_the_replacement_source() {
+    use std::net::{Ipv6Addr, SocketAddr};
+
+    use iroh::endpoint::{ConnectOptions, IncomingAddr, LocalTransportAddr};
+    use n0_watcher::Watchable;
+    use netwatch::interfaces::{Interface, InterfaceSpec, IpNet, Ipv4Net, Ipv6Net, State};
+
+    async fn exchange(
+        client: &Endpoint,
+        server: &Endpoint,
+        listener: &TcpTransport,
+        payload: &[u8],
+    ) -> (Connection, Connection, SocketAddr) {
+        let expected = TcpTransport::address(listener.bound_socket_addr().unwrap());
+        while server.custom_addrs() != std::slice::from_ref(&expected) {
+            tokio::task::yield_now().await;
+        }
+        // Do not let a cached route for the same peer carry the new handshake.
+        let route = TransportAddr::Custom(expected.clone());
+        let target = EndpointAddr::new(server.id()).with_addrs([route.clone()]);
+        let options = ConnectOptions::new().with_bootstrap_route(route);
+        let (outbound, (inbound, peer)) = tokio::join!(
+            async {
+                client
+                    .connect_with_opts(target, BUSINESS, options)
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap()
+            },
+            async {
+                let incoming = server.accept().await.unwrap();
+                assert_eq!(
+                    incoming.local_addr(),
+                    LocalTransportAddr::Custom(Some(expected))
+                );
+                let IncomingAddr::Custom(remote) = incoming.remote_addr() else {
+                    panic!("expected a TCP carrier");
+                };
+                let peer = TcpTransport::socket_addr(&remote).unwrap();
+                (incoming.await.unwrap(), peer)
+            }
+        );
+        let mut send = outbound.open_uni().await.unwrap();
+        send.write_all(payload).await.unwrap();
+        send.finish().unwrap();
+        let mut recv = inbound.accept_uni().await.unwrap();
+        assert_eq!(recv.read_to_end(64).await.unwrap(), payload);
+        assert!(listener.has_circuit(peer));
+        (outbound, inbound, peer)
+    }
+
+    let network = |addr| {
+        State::from_interfaces(
+            vec![Interface::from_spec(InterfaceSpec {
+                name: "lo".into(),
+                index: 1,
+                is_up: true,
+                addrs: vec![addr],
+                ..Default::default()
+            })],
+            None,
+        )
+    };
+    let source = Watchable::new(network(IpNet::V4(
+        Ipv4Net::new(Ipv4Addr::LOCALHOST, 8).unwrap(),
+    )));
+    let old = Arc::new(
+        TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()))
+            .with_unmonitored_interfaces(source.clone()),
+    );
+    let new = Arc::new(
+        TcpTransport::listen("[::1]:0".parse().unwrap(), Arc::new(Traffic::default()))
+            .with_unmonitored_interfaces(source.clone()),
+    );
+    let builder = || {
+        Endpoint::builder(presets::Minimal)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .clear_relay_transports()
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let client = builder()
+            .add_custom_transport(Arc::new(TcpTransport::new(
+                Ipv4Addr::LOCALHOST,
+                Arc::new(Traffic::default()),
+            )))
+            .add_custom_transport(Arc::new(TcpTransport::listen(
+                "[::1]:0".parse().unwrap(),
+                Arc::new(Traffic::default()),
+            )))
+            .bind()
+            .await
+            .unwrap();
+        let server = builder()
+            .add_custom_transport(old.clone())
+            .add_custom_transport(new.clone())
+            .alpns(vec![BUSINESS.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        assert!(client.bound_sockets().is_empty() && server.bound_sockets().is_empty());
+        let (first, first_peer, old_socket) = exchange(&client, &server, &old, b"before").await;
+        source
+            .set(network(IpNet::V6 {
+                net: Ipv6Net::new(Ipv6Addr::LOCALHOST, 128).unwrap(),
+                scope_id: 0,
+                flags: Default::default(),
+            }))
+            .unwrap();
+        server.network_change().await;
+        while old.has_circuit(old_socket) {
+            tokio::task::yield_now().await;
+        }
+        let (second, second_peer, new_socket) = exchange(&client, &server, &new, b"after").await;
+        assert!(old_socket.is_ipv4() && new_socket.is_ipv6());
+        assert_ne!(first.stable_id(), second.stable_id());
+        assert_ne!(first_peer.stable_id(), second_peer.stable_id());
+        tokio::join!(client.close(), server.close());
+    })
+    .await
+    .expect("TCP source withdrawal and a fresh connection on the same endpoints");
+}
+
+#[tokio::test]
 async fn physical_tcp_loss_ends_old_stream_and_later_contact_is_a_new_connection() {
     use miocube_native::tcp_transport::TcpTransport;
     use tokio::{

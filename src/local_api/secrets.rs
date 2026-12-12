@@ -1,4 +1,3 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -8,8 +7,6 @@ use crate::{
 };
 
 use super::*;
-
-const ARCHIVE_LIMIT: usize = (MAX_FRAME_BYTES - 1024) / 4 * 3;
 
 // Argon2 deliberately consumes substantial memory. A connection limit alone
 // is not an adequate bound on concurrent recovery/backup operations.
@@ -146,27 +143,8 @@ pub(super) async fn acknowledge_recovery_saved(client: &NativeClient) -> ApiResu
     Ok(Response::Ok)
 }
 
-fn encode_archive(text: &str) -> ApiResult<LocalApiSecret> {
-    if text.len() > ARCHIVE_LIMIT {
-        return Err(error(
-            Code::InvalidArgument,
-            "backup is too large for a LocalAPI control frame",
-        ));
-    }
-    Ok(STANDARD.encode(text.as_bytes()).into())
-}
-
-pub(super) async fn export_backup(
-    client: &NativeClient,
-    passphrase: RecoveryPassphrase,
-) -> ApiResult {
-    let text = encrypted_backup(client, passphrase).await?;
-    Ok(Response::Backup {
-        bytes_b64: encode_archive(&text)?,
-    })
-}
-
-async fn encrypted_backup(
+/// Produce only encrypted bytes; paths belong to the receiving process.
+pub async fn prepare_host_backup(
     client: &NativeClient,
     passphrase: RecoveryPassphrase,
 ) -> ApiResult<LocalApiSecret> {
@@ -241,24 +219,6 @@ async fn encrypted_backup(
     .map_err(|_| error(Code::Internal, "backup export worker stopped"))?
 }
 
-/// Session 0 can prepare portable encrypted bytes without receiving a path.
-pub async fn prepare_host_backup(
-    client: &NativeClient,
-    passphrase: RecoveryPassphrase,
-) -> ApiResult<LocalApiSecret> {
-    let envelope = encrypted_backup(client, passphrase).await?;
-    // The compact cryptographic envelope is printable ASCII JSON. Account
-    // for the extra JSON string escaping and the outer response framing.
-    let escapes = envelope
-        .bytes()
-        .filter(|byte| matches!(*byte, b'"' | b'\\'))
-        .count();
-    if envelope.len() + escapes > MAX_FRAME_BYTES - 1024 {
-        return Err(invalid("backup is too large for a UserControl frame"));
-    }
-    Ok(envelope)
-}
-
 /// Verify the Session 0 envelope and save it from the interactive companion.
 pub async fn save_host_backup(
     path: PathBuf,
@@ -286,19 +246,111 @@ pub async fn export_host_backup(
     path: PathBuf,
     passphrase: RecoveryPassphrase,
 ) -> ApiResult<()> {
-    let envelope = encrypted_backup(client, passphrase).await?;
+    let envelope = prepare_host_backup(client, passphrase).await?;
     tokio::task::spawn_blocking(move || write_backup(&path, &envelope))
         .await
         .map_err(|_| error(Code::Internal, "backup writer stopped"))?
 }
 
 impl LocalApiServer {
-    pub(super) async fn import_backup(
+    pub(super) fn check_archive_support(&self, operation: ArchiveOperation) -> ApiResult<()> {
+        if (self.host_mode == LocalApiHostMode::WindowsService || self.host_hooks.is_some())
+            && !matches!(operation, ArchiveOperation::BackupExport)
+        {
+            return Err(error(
+                Code::Unsupported,
+                "the host does not support importing or replacing its node through LocalAPI",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn serve_archive<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
-        bytes: &str,
+        stream: &mut S,
+        request_id: u64,
+        operation: ArchiveOperation,
+        passphrase: RecoveryPassphrase,
+    ) -> Result<(), IpcError> {
+        // Hold one slot through the last byte, not just during Argon2. Never
+        // hold the lifecycle lock while waiting for an upload or download.
+        let lease = ConnectionLeaseGuard::allocate(self.leases.clone());
+        let open = || {
+            self.check_archive_support(operation)?;
+            validate_passphrase(&passphrase)?;
+            if let ArchiveOperation::Import { length } = operation
+                && !archive::valid_length(length)
+            {
+                return Err(invalid("invalid node archive length"));
+            }
+            lease
+                .acquire_stream()
+                .map_err(|err| error(Code::Busy, err.description()))?;
+            self.archive.begin()
+        };
+        let _slot = match open() {
+            Ok(slot) => slot,
+            Err(err) => return respond(stream, request_id, err.into()).await,
+        };
+
+        if let ArchiveOperation::Import { length } = operation {
+            respond(stream, request_id, Response::ArchiveReady { length }).await?;
+            let envelope = archive::receive(stream, length).await?;
+            let server = self.clone();
+            let result = self
+                .archive_transition(async move { server.import_backup(envelope, passphrase).await })
+                .await;
+            return respond(stream, request_id, result.unwrap_or_else(Response::from)).await;
+        }
+
+        let result = match operation {
+            ArchiveOperation::BackupExport => match self.active().await {
+                Ok(active) => prepare_host_backup(&active.client, passphrase).await,
+                Err(err) => Err(err),
+            },
+            ArchiveOperation::ReplacementExport => {
+                let server = self.clone();
+                self.archive_transition(async move { server.export_replacement(passphrase).await })
+                    .await
+            }
+            ArchiveOperation::Import { .. } => unreachable!(),
+        };
+        let envelope = match result {
+            Ok(envelope) => envelope,
+            Err(err) => return respond(stream, request_id, err.into()).await,
+        };
+        let length = envelope.len() as u64;
+        if !archive::valid_length(length) {
+            return respond(
+                stream,
+                request_id,
+                invalid("invalid node archive length").into(),
+            )
+            .await;
+        }
+        respond(stream, request_id, Response::ArchiveReady { length }).await?;
+        archive::send(stream, envelope.as_bytes()).await
+    }
+
+    // Once started, disk mutations must finish even if the connection goes away.
+    async fn archive_transition<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = ApiResult<T>> + Send + 'static,
+    ) -> ApiResult<T> {
+        let transition = self.transition.clone();
+        let task = self.lifecycle.spawn(async move {
+            let _transition = transition.begin()?;
+            work.await
+        })?;
+        task.await
+            .map_err(|_| error(Code::Internal, "archive worker stopped"))?
+    }
+
+    async fn import_backup(
+        &self,
+        envelope: LocalApiSecret,
         passphrase: RecoveryPassphrase,
     ) -> ApiResult {
-        validate_passphrase(&passphrase)?;
         let worker = reserve_worker()?;
         let target = {
             let mut state = self.state.write().await;
@@ -312,26 +364,12 @@ impl LocalApiServer {
             state.node = Node::Starting;
             dir
         };
-        let bytes = Zeroizing::new(bytes.to_owned());
         let handle = tokio::runtime::Handle::current();
         let imported = tokio::task::spawn_blocking(move || {
             let _worker = worker;
-            // Reserve enough for the complete decoded archive so the decoder
-            // never needs to reallocate a partially filled wiping buffer.
-            if bytes.len() > ARCHIVE_LIMIT.div_ceil(3) * 4 {
-                return Err(invalid(
-                    "portable backup exceeds the LocalAPI archive limit",
-                ));
-            }
-            let mut archive = Zeroizing::new(Vec::with_capacity(bytes.len().div_ceil(4) * 3));
-            STANDARD
-                .decode_vec(bytes.as_bytes(), &mut archive)
-                .map_err(|_| invalid("invalid backup base64"))?;
-            let text =
-                std::str::from_utf8(&archive).map_err(|_| invalid("invalid encrypted backup"))?;
             handle
                 .block_on(NativeClient::restore_node_replacement(
-                    text,
+                    &envelope,
                     target,
                     BIND,
                     &passphrase,
@@ -353,8 +391,10 @@ impl LocalApiServer {
         }
     }
 
-    pub(super) async fn export_replacement(&self, passphrase: RecoveryPassphrase) -> ApiResult {
-        validate_passphrase(&passphrase)?;
+    async fn export_replacement(
+        &self,
+        passphrase: RecoveryPassphrase,
+    ) -> ApiResult<LocalApiSecret> {
         let worker = reserve_worker()?;
         let dir = match self.active().await {
             Ok(active) => {
@@ -385,7 +425,7 @@ impl LocalApiServer {
 
         let handle = tokio::runtime::Handle::current();
         let scratch_dir = self.data_dir.clone();
-        let encoded = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let _worker = worker;
             let scratch = Scratch::create(&scratch_dir)
                 .map_err(|_| error(Code::Internal, "could not allocate replacement staging"))?;
@@ -397,29 +437,24 @@ impl LocalApiServer {
                     &passphrase,
                 ))
                 .map_err(failed("could not export the paused replacement source"))?;
-            if archive
+            let length = archive
                 .metadata()
                 .map_err(|_| error(Code::Internal, "could not inspect replacement staging"))?
-                .len()
-                > ARCHIVE_LIMIT as u64
-            {
-                return Err(invalid(
-                    "replacement archive exceeds the LocalAPI frame limit",
-                ));
+                .len();
+            if !archive::valid_length(length) {
+                return Err(invalid("invalid node archive length"));
             }
-            let text = Zeroizing::new(std::fs::read_to_string(&archive).map_err(|_| {
-                error(
-                    Code::Internal,
-                    "could not read the encrypted replacement archive",
-                )
-            })?);
-            encode_archive(&text)
+            std::fs::read_to_string(&archive)
+                .map(Into::into)
+                .map_err(|_| {
+                    error(
+                        Code::Internal,
+                        "could not read the encrypted replacement archive",
+                    )
+                })
         })
         .await
-        .map_err(|_| error(Code::Internal, "replacement export worker stopped"))??;
-        Ok(Response::AdminAction {
-            result: LocalApiAdminResult::ReplacementExport { bytes_b64: encoded },
-        })
+        .map_err(|_| error(Code::Internal, "replacement export worker stopped"))?
     }
 }
 

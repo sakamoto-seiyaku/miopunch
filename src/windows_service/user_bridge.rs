@@ -85,7 +85,7 @@ use crate::{
     },
     file_transfer::{FileError, FileFuture, FileSource, FileState},
     invitation_pairing::PairingInfo,
-    local_api::{self, LocalApiLiveClient, host_features},
+    local_api::{self, LocalApiLiveClient, archive, host_features},
     manual_admission::AdmissionRequest,
     native_client::{
         ClientError, ClientInvitation, DeviceAlias, NativeClient, NativeClientRuntime,
@@ -4346,6 +4346,9 @@ impl UserBridgeHub {
             mpsc::channel::<UserControlServerMessage>(CONTROL_URGENT_CAPACITY);
         let (out_tx, mut out_rx) =
             mpsc::channel::<UserControlServerMessage>(USER_CONTROL_EVENT_CAPACITY);
+        // Reserve before snapshotting. A stalled reader cannot fill the ordinary
+        // RPC queue with dozens of complete encrypted archives.
+        let (archive_tx, mut archive_rx) = mpsc::channel::<UserControlServerMessage>(1);
         let writer_cancel = conn_cancel.clone();
         let writer_session_cancel = session_cancel.clone();
         let writer_exited = CancellationToken::new();
@@ -4360,6 +4363,7 @@ impl UserBridgeHub {
                         Some(msg) => msg,
                         None => break,
                     },
+                    Some(msg) = archive_rx.recv() => msg,
                     item = out_rx.recv() => match item {
                         Some(msg) => msg,
                         None => break,
@@ -4369,7 +4373,7 @@ impl UserBridgeHub {
                     biased;
                     _ = writer_cancel.cancelled() => break,
                     _ = writer_session_cancel.cancelled() => break,
-                    result = write_json_frame_with_timeout(&mut write_half, &msg, WRITE_TIMEOUT) => {
+                    result = write_control_reply(&mut write_half, msg, &mut urgent_rx) => {
                         if let Err(err) = result {
                             debug!(%err, "Conn #1 control writer stopped");
                             break;
@@ -4536,6 +4540,27 @@ impl UserBridgeHub {
                 continue;
             };
 
+            let archive_slot = if matches!(
+                envelope.request,
+                UserControlRequest::PrepareEncryptedBackup { .. }
+            ) {
+                match archive_tx.clone().try_reserve_owned() {
+                    Ok(slot) => Some(slot),
+                    Err(_) => {
+                        let _ = urgent_tx.try_send(UserControlServerMessage::Response {
+                            request_id: envelope.request_id,
+                            result: local_api::error(
+                                LocalApiErrorCode::Busy,
+                                "another backup is in progress",
+                            )
+                            .into(),
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let hub = Arc::clone(self);
             let tx = out_tx.clone();
             let task_cancel = conn_cancel.clone();
@@ -4594,6 +4619,10 @@ impl UserBridgeHub {
                     request_id: envelope.request_id,
                     result,
                 };
+                if let Some(slot) = archive_slot {
+                    slot.send(msg);
+                    return;
+                }
                 tokio::select! {
                     biased;
                     _ = task_cancel.cancelled() => {}
@@ -5553,6 +5582,40 @@ impl ViewerProxyEgress {
 // Client Side: UserControlClient (Conn #1) & UserViewerClient (Conn #2)
 // =============================================================================
 
+/// Only the single Conn #1 writer can open a body. Urgent control replies may
+/// pass between chunks, but a second archive cannot interleave with the first.
+async fn write_control_reply(
+    writer: &mut (impl AsyncWrite + Unpin),
+    message: UserControlServerMessage,
+    urgent: &mut mpsc::Receiver<UserControlServerMessage>,
+) -> Result<(), IpcError> {
+    let UserControlServerMessage::Response {
+        request_id,
+        result: UserControlResponse::EncryptedBackup { envelope },
+    } = message
+    else {
+        return write_json_frame_with_timeout(writer, &message, WRITE_TIMEOUT).await;
+    };
+    let length = envelope.len() as u64;
+    if !archive::valid_length(length) {
+        return Err(IpcError::ProtocolViolation(
+            "invalid node archive length".into(),
+        ));
+    }
+    let header = UserControlServerMessage::Response {
+        request_id,
+        result: UserControlResponse::ArchiveReady { length },
+    };
+    write_json_frame_with_timeout(writer, &header, WRITE_TIMEOUT).await?;
+    for chunk in archive::chunks(envelope.as_bytes()) {
+        if let Ok(reply) = urgent.try_recv() {
+            write_json_frame_with_timeout(writer, &reply, WRITE_TIMEOUT).await?;
+        }
+        archive::write_chunk(writer, chunk).await?;
+    }
+    Ok(())
+}
+
 type ControlWaiters = Mutex<HashMap<u64, oneshot::Sender<UserControlResponse>>>;
 
 /// Retire the ID on cancellation or timeout. The reader may already have
@@ -5799,6 +5862,7 @@ impl UserControlClient {
         let reader_pending = Arc::clone(&pending);
         let reader_events = events.clone();
         tokio::spawn(async move {
+            let mut download: Option<(u64, archive::Receiver)> = None;
             loop {
                 let raw = tokio::select! {
                     biased;
@@ -5808,28 +5872,53 @@ impl UserControlClient {
                         Err(_) => break,
                     },
                 };
-                if raw.0 != FrameKind::ControlJson {
-                    break;
-                }
-                if let Ok(msg) = serde_json::from_slice::<UserControlServerMessage>(&raw.1) {
-                    match msg {
-                        UserControlServerMessage::Response { request_id, result } => {
-                            if let Some(waiter) = reader_pending
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&request_id)
-                            {
-                                let _ = waiter.send(result);
+                let (request_id, result) = match raw.0 {
+                    FrameKind::BinaryPayload => {
+                        let Some((id, receiver)) = &mut download else {
+                            break;
+                        };
+                        match receiver.push(&raw.1) {
+                            Ok(None) => continue,
+                            Err(_) => break,
+                            Ok(Some(envelope)) => {
+                                let id = *id;
+                                download = None;
+                                (id, UserControlResponse::EncryptedBackup { envelope })
                             }
                         }
-                        UserControlServerMessage::Event { event } => {
-                            reader_events.deliver(event);
+                    }
+                    FrameKind::ControlJson => {
+                        match serde_json::from_slice::<UserControlServerMessage>(&raw.1) {
+                            Ok(UserControlServerMessage::Response { request_id, result }) => {
+                                if let UserControlResponse::ArchiveReady { length } = result {
+                                    if download.is_some() {
+                                        break;
+                                    }
+                                    let Ok(receiver) = archive::Receiver::new(length) else {
+                                        break;
+                                    };
+                                    download = Some((request_id, receiver));
+                                    continue;
+                                }
+                                if download.as_ref().is_some_and(|(id, _)| *id == request_id) {
+                                    break;
+                                }
+                                (request_id, result)
+                            }
+                            Ok(UserControlServerMessage::Event { event }) => {
+                                reader_events.deliver(event);
+                                continue;
+                            }
+                            Err(_) => break,
                         }
                     }
-                } else {
-                    // Shutdown or an undecodable event: no promised finish can
-                    // safely be assumed to still be in flight.
-                    break;
+                };
+                if let Some(waiter) = reader_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&request_id)
+                {
+                    let _ = waiter.send(result);
                 }
             }
             reader_closed.store(true, Ordering::Release);

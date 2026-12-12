@@ -151,11 +151,9 @@ pub enum LocalApiRequest {
     FileResume {
         task_id: String,
     },
-    BackupExport {
-        passphrase: RecoveryPassphrase,
-    },
-    BackupImport {
-        bytes_b64: String,
+    /// Admin-only transfer, separate from Operator OpenStream. No caller path.
+    OpenArchive {
+        operation: ArchiveOperation,
         passphrase: RecoveryPassphrase,
     },
     RecoveryCardExport {
@@ -311,8 +309,7 @@ impl std::fmt::Debug for LocalApiRequest {
             Self::FileReject { .. } => "FileReject",
             Self::FileCancel { .. } => "FileCancel",
             Self::FileResume { .. } => "FileResume",
-            Self::BackupExport { .. } => "BackupExport",
-            Self::BackupImport { .. } => "BackupImport",
+            Self::OpenArchive { .. } => "OpenArchive",
             Self::RecoveryCardExport { .. } => "RecoveryCardExport",
             Self::RecoveryCardExportPaper { .. } => "RecoveryCardExportPaper",
             Self::RecordRecoveryCardDelivery { .. } => "RecordRecoveryCardDelivery",
@@ -340,12 +337,16 @@ impl std::fmt::Debug for LocalApiRequest {
     }
 }
 
-impl Drop for LocalApiRequest {
-    fn drop(&mut self) {
-        if let Self::BackupImport { bytes_b64, .. } = self {
-            wipe_rpc_secret(bytes_b64);
-        }
-    }
+/// One encrypted node envelope. Both import commands restore into an empty host.
+/// After ArchiveReady, LocalApiStream frames carry exactly 64 KiB at a time
+/// (except for the final remainder), then an empty frame. Only an import has
+/// a subsequent control response, with the original request ID.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArchiveOperation {
+    BackupExport,
+    ReplacementExport,
+    Import { length: u64 },
 }
 
 /// A secret string carried verbatim on the wire, redacted in Debug and wiped on drop.
@@ -354,25 +355,12 @@ pub type LocalApiSecret = RecoveryPassphrase;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LocalApiAdminAction {
-    RoleSet {
-        peer: String,
-        role: MemberRoleDto,
-    },
-    StrongRemove {
-        peer: String,
-        confirm: bool,
-    },
+    RoleSet { peer: String, role: MemberRoleDto },
+    StrongRemove { peer: String, confirm: bool },
     CustodyStatus,
     RotationStatus,
     RotationTrigger,
     MigrationStatus,
-    ReplacementExport {
-        passphrase: RecoveryPassphrase,
-    },
-    ReplacementImport {
-        bytes_b64: LocalApiSecret,
-        passphrase: RecoveryPassphrase,
-    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -495,6 +483,31 @@ pub enum LocalApiGuestOutcome {
     },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestDepartureTarget {
+    Issuer,
+    Provider,
+    IssuerAndProvider,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GuestDepartureDelivery {
+    pub target: GuestDepartureTarget,
+    pub node: NodeId,
+    /// False means no save acknowledgement, not proof the peer did not save.
+    pub saved: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GuestDepartureReceipt {
+    pub ended_locally: bool,
+    /// Digest of the signed exit record, stable across delivery retries.
+    pub record: DigestId,
+    /// One outcome per distinct peer for this attempt.
+    pub delivery: Vec<GuestDepartureDelivery>,
+}
+
 /// The open response, not the lifecycle event, confirms the acquired resource.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "stream_kind", rename_all = "snake_case")]
@@ -516,6 +529,10 @@ pub enum StreamOpenMeta {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum LocalApiResponse {
     Ok,
+    MemberLeft {
+        operation: DigestId,
+    },
+    GuestEnded(GuestDepartureReceipt),
     Pong {
         seq: u64,
     },
@@ -562,8 +579,9 @@ pub enum LocalApiResponse {
     Files {
         tasks: Vec<FileTaskStatusDto>,
     },
-    Backup {
-        bytes_b64: LocalApiSecret,
+    /// Opens the binary body; this is not a successful import receipt.
+    ArchiveReady {
+        length: u64,
     },
     RecoveryCard {
         card_text: LocalApiSecret,
@@ -864,8 +882,5 @@ pub enum LocalApiAdminResult {
     MigrationStatus {
         /// None means no migration, not a migration whose exit has yet to start.
         progress: Option<LocalApiMigrationProgressDto>,
-    },
-    ReplacementExport {
-        bytes_b64: LocalApiSecret,
     },
 }

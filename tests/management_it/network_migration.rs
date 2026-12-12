@@ -272,10 +272,9 @@ async fn retry_migrated_export_over_uds(
     destination: miocube_native::management_auth::NetworkAnchor,
     delivery: miocube_types::host_ipc::LocalApiSourceExit,
 ) {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use miocube_native::{
         client_host::HostLease,
-        local_api::connect_and_call,
+        local_api::{archive, connect_and_call},
         node_backup::{NodeBackup, ReplacementPackage},
         resources::ResourceConfig,
         unix_local_api::{
@@ -284,9 +283,10 @@ async fn retry_migrated_export_over_uds(
         },
     };
     use miocube_types::host_ipc::{
-        LocalApiAccessTier, LocalApiAdminAction as Action, LocalApiAdminResult as ResultDto,
-        LocalApiErrorCode, LocalApiMigrationPhase, LocalApiMigrationProgressDto,
-        LocalApiRequest as Request, LocalApiResponse as Response, LocalApiStage,
+        ArchiveOperation, LocalApiAccessTier, LocalApiAdminAction as Action,
+        LocalApiAdminResult as ResultDto, LocalApiErrorCode, LocalApiMigrationPhase,
+        LocalApiMigrationProgressDto, LocalApiRequest as Request, LocalApiResponse as Response,
+        LocalApiStage,
     };
     use std::{fs, io, net::TcpListener};
 
@@ -322,10 +322,9 @@ async fn retry_migrated_export_over_uds(
         };
         (shutdown, daemon, stream)
     };
-    let export = || Request::AdminAction {
-        action: Action::ReplacementExport {
-            passphrase: PASSPHRASE.to_owned().into(),
-        },
+    let export = || Request::OpenArchive {
+        operation: ArchiveOperation::ReplacementExport,
+        passphrase: PASSPHRASE.to_owned().into(),
     };
     let (shutdown, daemon, mut caller) = start().await;
     let Response::Status { snapshot } = connect_and_call(&mut caller, Request::Status)
@@ -372,13 +371,20 @@ async fn retry_migrated_export_over_uds(
         .unwrap();
     let online = connect_and_call(
         &mut caller,
-        Request::BackupExport {
+        Request::OpenArchive {
+            operation: ArchiveOperation::BackupExport,
             passphrase: PASSPHRASE.to_owned().into(),
         },
     )
     .await
     .unwrap();
-    assert!(matches!(online, Response::Backup { bytes_b64 } if !bytes_b64.is_empty()));
+    let Response::ArchiveReady { length } = online else {
+        panic!("missing online archive header: {online:?}");
+    };
+    let envelope = archive::receive(&mut caller, length).await.unwrap();
+    let online = NodeBackup::import_encrypted(&envelope, PASSPHRASE).unwrap();
+    assert_eq!(online.node.identity(), id);
+    assert_eq!(online.node.network, destination);
     assert!(!marker.try_exists().unwrap());
     assert!(matches!(
         connect_and_call(&mut caller, Request::Status).await.unwrap(),
@@ -452,15 +458,11 @@ async fn retry_migrated_export_over_uds(
     ));
     assert_down(&mut caller).await;
     let response = connect_and_call(&mut caller, export()).await.unwrap();
-    let Response::AdminAction {
-        result: ResultDto::ReplacementExport { bytes_b64 },
-    } = response
-    else {
+    let Response::ArchiveReady { length } = response else {
         panic!("offline replacement export failed: {response:?}");
     };
-    let bytes = STANDARD.decode(bytes_b64.as_bytes()).unwrap();
-    let backup =
-        NodeBackup::import_encrypted(std::str::from_utf8(&bytes).unwrap(), PASSPHRASE).unwrap();
+    let envelope = archive::receive(&mut caller, length).await.unwrap();
+    let backup = NodeBackup::import_encrypted(&envelope, PASSPHRASE).unwrap();
     assert_eq!(backup.package.id, package.id);
     assert_eq!(backup.package, package);
     assert_eq!(backup.node.identity(), id);

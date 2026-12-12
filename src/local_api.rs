@@ -39,9 +39,11 @@ use crate::{
 
 mod commands;
 pub(crate) use commands::call_virtual_network;
+pub use commands::leave_network;
 mod secrets;
 pub use secrets::{read_recovery_card_file, verify_recovery_card};
 mod streams;
+pub use streams::archive;
 #[cfg(windows)]
 pub(crate) use streams::sweep_file_staging;
 #[cfg(test)]
@@ -250,6 +252,7 @@ pub struct LocalApiServer {
     leases: local_frame::LeaseRegistry,
     state: Arc<RwLock<State>>,
     transition: Arc<Exclusive>,
+    archive: Arc<Exclusive>,
     serve_update: Arc<Exclusive>,
     log: Arc<Mutex<VecDeque<String>>>,
     lifecycle: Arc<Lifecycle>,
@@ -539,8 +542,7 @@ impl LocalControl {
             | Request::PairStart { .. }
             | Request::Join { .. }
             | Request::SetConfig(ConfigEdit::SetOperator { .. } | ConfigEdit::ClearOperator {})
-            | Request::BackupExport { .. }
-            | Request::BackupImport { .. }
+            | Request::OpenArchive { .. }
             | Request::RecoveryCardExport { .. }
             | Request::RecoveryCardExportPaper { .. }
             | Request::LeaveNetwork { .. }
@@ -769,6 +771,7 @@ impl LocalApiServer {
                 operator_epoch: CancellationToken::new(),
             })),
             transition: Arc::default(),
+            archive: Arc::default(),
             serve_update: Arc::default(),
             log: Arc::default(),
             lifecycle: Arc::default(),
@@ -1105,15 +1108,10 @@ impl LocalApiServer {
                         | Request::Down
                         | Request::PairStart { .. }
                         | Request::PairCancel
-                        | Request::BackupImport { .. }
                         | Request::RecordRecoveryCardDelivery { .. }
                         | Request::AcknowledgeRecoverySaved
                         | Request::LeaveNetwork { .. }
                         | Request::ReapplyAfterRemoval
-                        | Request::AdminAction {
-                            action: LocalApiAdminAction::ReplacementImport { .. }
-                                | LocalApiAdminAction::ReplacementExport { .. },
-                        }
                 );
         if !tracked {
             return self.dispatch(grant, 0, None).await;
@@ -1474,6 +1472,19 @@ impl LocalApiServer {
                     continue;
                 }
             };
+            if let Request::OpenArchive {
+                operation,
+                passphrase,
+            } = grant.request
+            {
+                let transfer = self.serve_archive(&mut stream, request_id, operation, passphrase);
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return Ok(()),
+                    result = transfer => result?,
+                }
+                continue;
+            }
             if let Request::OpenStream { stream: spec } = &grant.request {
                 return self
                     .serve_dedicated(
@@ -1682,9 +1693,6 @@ impl LocalApiInitialization {
         }
     }
 }
-
-#[cfg(windows)]
-pub(crate) use commands::leave_network;
 
 fn pairing_code(pairing: &NativePairing) -> ApiResult {
     let code = pairing
@@ -1948,6 +1956,8 @@ async fn send_event<S: AsyncWrite + Unpin>(
     .await
 }
 
+const SEQUENTIAL_REQUEST_ID: u64 = 1;
+
 /// Exchanges one control request and its response on an already-connected
 /// stream. Request IDs only need to be unique among in-flight requests; this
 /// helper is sequential and does not deliver unsolicited events. After a
@@ -1956,14 +1966,18 @@ pub async fn connect_and_call<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     req: LocalApiRequest,
 ) -> Result<LocalApiResponse, IpcError> {
-    const REQUEST_ID: u64 = 1;
     let envelope = LocalApiEnvelope {
-        request_id: REQUEST_ID,
+        request_id: SEQUENTIAL_REQUEST_ID,
         request: req,
     };
     write_json_frame_with_timeout(stream, &envelope, WRITE_TIMEOUT).await?;
     drop(envelope);
+    read_response(stream).await
+}
 
+async fn read_response(
+    stream: &mut (impl AsyncRead + Unpin),
+) -> Result<LocalApiResponse, IpcError> {
     let mut reader = FrameReader::new();
     loop {
         let (kind, payload) = reader
@@ -1978,7 +1992,7 @@ pub async fn connect_and_call<S: AsyncRead + AsyncWrite + Unpin>(
             .map_err(|_| protocol("invalid LocalAPI response"))?
         {
             LocalApiServerMessage::Response { request_id, result } => {
-                if request_id != REQUEST_ID {
+                if request_id != SEQUENTIAL_REQUEST_ID {
                     return Err(IpcError::ProtocolViolation(
                         "LocalAPI response request ID does not match".to_owned(),
                     ));

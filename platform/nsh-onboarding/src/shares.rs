@@ -592,7 +592,7 @@ fn download_export_text(state: &crate::node::DownloadExportState) -> String {
             confirmation,
             ..
         } => {
-            let copied = bytes.map_or_else(|| "已复制".to_owned(), |n| format!("已复制 {n} 字节"));
+            let copied = format!("已复制 {bytes} 字节");
             match confirmation {
                 None => format!("{copied} · 等待发布"),
                 Some(retry) => format!(
@@ -606,6 +606,13 @@ fn download_export_text(state: &crate::node::DownloadExportState) -> String {
             display_name,
             relative_path,
         } => format!("已发布到下载目录 · {display_name}\n{relative_path}\n{uri}"),
+        State::PublicationUnknown { last_confirmed_uri } => {
+            let status = "下载发布状态未知 · 为避免重复，不会自动重新导出。请在系统下载中查看。";
+            match last_confirmed_uri {
+                Some(uri) => format!("{status}\n上次确认的下载位置 · {uri}"),
+                None => status.into(),
+            }
+        }
         State::Failed {
             stage,
             error,
@@ -617,7 +624,7 @@ fn download_export_text(state: &crate::node::DownloadExportState) -> String {
                 Stage::Reserve => "预留下载位置",
                 Stage::Copy => "复制",
                 Stage::Publish => "发布",
-                Stage::Journal => "记录导出状态",
+                Stage::Checkpoint => "记录导出状态",
             };
             let cleanup = if *cleanup_attempted {
                 "已尝试清理"

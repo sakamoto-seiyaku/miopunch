@@ -19,6 +19,10 @@ use crate::{
     },
     service_protocol::{MemberSync, MemberSyncMembership, MemberSyncMode, ServiceBundle},
 };
+use miocube_types::{
+    DigestId,
+    host_ipc::{GuestDepartureDelivery, GuestDepartureReceipt, GuestDepartureTarget},
+};
 use p2panda_core::{Hash, VerifyingKey};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
@@ -1429,6 +1433,11 @@ pub(crate) async fn sync_member(
         .await
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GuestSaveAck {
+    saved_locally: bool,
+}
+
 pub(crate) async fn serve_guest(
     connection: crate::control_protocol::ControlOwner,
     policy: Arc<PolicyCommits>,
@@ -1489,7 +1498,13 @@ pub(crate) async fn serve_guest(
                         Ok(())
                     })
                     .await?;
-                write_guest(&exchange, &json!({"saved_locally":true})).await?;
+                write_guest(
+                    &exchange,
+                    &GuestSaveAck {
+                        saved_locally: true,
+                    },
+                )
+                .await?;
             }
         }
         exchange.finish_send().await?;
@@ -1567,6 +1582,27 @@ impl LocalServiceSnapshot {
 }
 
 impl crate::native_client::NativeClientRuntime {
+    async fn deliver_guest_end(
+        &self,
+        address: &iroh::EndpointAddr,
+        request: &crate::service_protocol::GuestRequest,
+    ) -> Result<bool, ClientError> {
+        let connection = self
+            .resources
+            .connect_control(address.clone(), crate::service_policy::GUEST_ALPN)
+            .await?;
+        let result = async {
+            let exchange = connection.open_control_exchange().await?;
+            crate::service_protocol::write_guest(&exchange, request).await?;
+            exchange.finish_send().await?;
+            let reply: GuestSaveAck = crate::service_protocol::read_guest(&exchange).await?;
+            Ok(reply.saved_locally)
+        }
+        .await;
+        connection.close(0u32.into(), b"guest exit ended");
+        result
+    }
+
     async fn provider_states(
         &self,
         guest_service: Option<Service>,
@@ -1817,75 +1853,61 @@ impl crate::native_client::NativeClient {
             .await?
             .ok_or_else(|| "guest state missing".into())
     }
-    pub async fn end_guest(&self) -> Result<Value, ClientError> {
+
+    /// Only the absence of a guest invitation permits a member departure.
+    /// A failed local commit is an error; a missing peer acknowledgement is not.
+    pub(crate) async fn end_guest_if_present(
+        &self,
+    ) -> Result<Option<GuestDepartureReceipt>, ClientError> {
+        use GuestDepartureTarget::{Issuer, IssuerAndProvider, Provider};
+
         let client_runtime = self.runtime();
-        let invitation = client_runtime
-            .services
-            .lock()
-            .await
-            .guest
-            .clone()
-            .ok_or("not a guest")?;
+        let Some(invitation) = client_runtime.services.lock().await.guest.clone() else {
+            return Ok(None);
+        };
         let record = client_runtime
             .policy
-            .commit(async |mut tx| {
-                let access = tx.access()?;
-                let ended = access
-                    .ledger
-                    .guests()
-                    .into_iter()
-                    .find(|g| g.invitation == invitation.id())
-                    .is_some_and(|g| g.ended);
-                if !ended {
-                    tx = tx
-                        .apply(ServiceAction::EndGuest {
-                            invitation: invitation.id(),
-                        })
-                        .await?
-                        .0;
+            .commit(async |tx| {
+                let invitation = invitation.id();
+                if let Some(record) = tx.access()?.ledger.guest_end_record(invitation) {
+                    return Ok(record);
                 }
+                let (tx, _) = tx.apply(ServiceAction::EndGuest { invitation }).await?;
                 tx.access()?
                     .ledger
-                    .guest_end_record(invitation.id())
+                    .guest_end_record(invitation)
                     .ok_or_else(|| "guest exit record missing".into())
             })
             .await?;
-        let mut delivered = Vec::new();
-        let mut targets = vec![&invitation.issuer];
-        if invitation.provider.id != invitation.issuer.id {
-            targets.push(&invitation.provider);
+        let targets = if invitation.provider.id == invitation.issuer.id {
+            vec![(IssuerAndProvider, &invitation.issuer)]
+        } else {
+            vec![
+                (Issuer, &invitation.issuer),
+                (Provider, &invitation.provider),
+            ]
+        };
+        let digest = Hash::digest(&record);
+        let request = crate::service_protocol::GuestRequest::End { record };
+        let mut delivery = Vec::with_capacity(targets.len());
+        for (target, address) in targets {
+            let saved = client_runtime
+                .deliver_guest_end(address, &request)
+                .await
+                .unwrap_or(false);
+            delivery.push(GuestDepartureDelivery {
+                target,
+                node: crate::protocol_types::node_id(address.id),
+                saved,
+            });
         }
-        for address in targets {
-            let result = async {
-                let connection = client_runtime
-                    .resources
-                    .connect_control(address.clone(), crate::service_policy::GUEST_ALPN)
-                    .await?;
-                let result = async {
-                    let exchange = connection.open_control_exchange().await?;
-                    crate::service_protocol::write_guest(
-                        &exchange,
-                        &crate::service_protocol::GuestRequest::End {
-                            record: record.clone(),
-                        },
-                    )
-                    .await?;
-                    exchange.finish_send().await?;
-                    let reply: Value = crate::service_protocol::read_guest(&exchange).await?;
-                    if reply["saved_locally"] != true {
-                        return Err("guest exit was not acknowledged as saved".into());
-                    }
-                    Ok::<_, ClientError>(())
-                }
-                .await;
-                connection.close(0u32.into(), b"guest exit ended");
-                result
-            }
-            .await;
-            delivered.push(json!({"node":address.id.to_string(),"saved":result.is_ok()}));
-        }
-        Ok(json!({"ended_locally":true,"delivery":delivered}))
+        Ok(Some(GuestDepartureReceipt {
+            ended_locally: true,
+            record: DigestId::from_bytes(*digest.as_bytes()),
+            delivery,
+        }))
     }
+
     pub(crate) async fn local_service_snapshot(
         &self,
         clipboard_attached: bool,

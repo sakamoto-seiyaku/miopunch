@@ -1274,7 +1274,10 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
         }
         Command::GuestRedeem => client.redeem_guest().await,
         Command::GuestStatus => Ok(client.guest_status().await?.unwrap_or(Value::Null)),
-        Command::GuestEnd => client.end_guest().await,
+        Command::GuestEnd => {
+            let receipt = client.end_guest_if_present().await?.ok_or("not a guest")?;
+            Ok(serde_json::to_value(receipt)?)
+        }
         Command::GuestRevoke { invitation } => Ok(
             json!({"revision":client.revoke_guest(digest(invitation)).await?,"saved_locally":true}),
         ),

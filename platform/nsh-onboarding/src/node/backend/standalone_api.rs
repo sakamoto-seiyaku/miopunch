@@ -1,7 +1,7 @@
 //! Standalone native commands and the desktop companion's LocalAPI adapter.
 
 #[cfg(any(windows, test))]
-use super::{Controller, manage_standalone_device};
+use super::Controller;
 use crate::node::{Action, virtual_network_key};
 #[cfg(any(windows, test))]
 use crate::node::{Snapshot, Stage};
@@ -9,7 +9,7 @@ use crate::node::{Snapshot, Stage};
 use miocube_native::{
     local_api::{
         LocalApiError, LocalApiFileOperation, LocalApiHostFuture, LocalApiHostHooks,
-        LocalApiHostNode, LocalApiLiveClient,
+        LocalApiHostNode, LocalApiLiveClient, leave_network,
     },
     native_client::{ClientInvitation, DeviceAlias},
     service_policy::{GuestInvitation, GuestPhase, Service},
@@ -19,17 +19,14 @@ use miocube_native::{
     native_client::{ClientError, NativeClient},
     protocol_types::verifying_key,
 };
+#[cfg(any(windows, test))]
+use miocube_types::host_ipc::{
+    FileTaskStatusDto, LocalApiErrorCode as Code, LocalApiRequest as Request,
+    LocalApiResponse as Response, LocalApiStage as ApiStage,
+};
 use miocube_types::{
     VerifyingKeyId,
     virtual_network::{VirtualNetworkAclSnapshotDto, VirtualNetworkStatusDto},
-};
-#[cfg(any(windows, test))]
-use miocube_types::{
-    device::DeviceAction,
-    host_ipc::{
-        FileTaskStatusDto, LocalApiErrorCode as Code, LocalApiRequest as Request,
-        LocalApiResponse as Response, LocalApiStage as ApiStage,
-    },
 };
 #[cfg(any(windows, test))]
 use std::{
@@ -397,18 +394,9 @@ impl Controller {
                 Ok(Response::Ok)
             }
             Request::LeaveNetwork { confirm } => {
-                let client = self.local_api_client()?;
-                if !confirm {
-                    return Err(error(
-                        Code::ConfirmationRequired,
-                        "confirm leaving the network",
-                    ));
-                }
-                let id = client.address().id.to_string();
-                Box::pin(manage_standalone_device(client, DeviceAction::Leave, &id))
+                Box::pin(leave_network(self.local_api_client()?, *confirm))
                     .await
-                    .map_err(failed("could not leave the network"))?;
-                Ok(Response::Ok)
+                    .map_err(Response::from)
             }
             Request::RecordRecoveryCardDelivery { origin } => {
                 self.local_api_client()?
@@ -652,7 +640,7 @@ mod tests {
         };
         use miocube_types::{
             desktop_stream::CtrlAltDelOutcome,
-            host_ipc::{ServiceNodeStage, UserControlResponse},
+            host_ipc::{GuestDepartureTarget, ServiceNodeStage, UserControlResponse},
         };
 
         struct NoopSas;
@@ -733,7 +721,8 @@ mod tests {
             );
             host.set_external_client(Some(guest.clone())).await;
             standalone.attach_client(guest.clone());
-            let (_api, _calls) = standalone.bind_standalone_api();
+            let (standalone_host, mut calls) = standalone.bind_standalone_api();
+            let api = api(&base, standalone_host);
 
             for (phase, page) in [
                 (GuestPhase::Pending, Stage::Contacting),
@@ -773,7 +762,25 @@ mod tests {
                 }
                 if phase == GuestPhase::Active {
                     if terminal == GuestPhase::Ended {
-                        guest.end_guest().await.unwrap();
+                        let response = dispatch(
+                            &mut standalone,
+                            &api,
+                            &mut calls,
+                            Request::LeaveNetwork { confirm: true },
+                        )
+                        .await;
+                        let Response::GuestEnded(receipt) = response else {
+                            panic!("expected guest departure, got {response:?}");
+                        };
+                        assert!(receipt.ended_locally);
+                        assert_eq!(receipt.delivery.len(), 1);
+                        let peer = &receipt.delivery[0];
+                        assert_eq!(peer.target, GuestDepartureTarget::IssuerAndProvider);
+                        assert_eq!(
+                            peer.node,
+                            miocube_native::protocol_types::node_id(issuer.address().id)
+                        );
+                        assert!(peer.saved);
                     } else {
                         let deadline = std::time::UNIX_EPOCH + Duration::from_secs(expires);
                         tokio::time::sleep(
