@@ -13,7 +13,7 @@ use std::{
     io,
     sync::{Arc, Mutex, Weak},
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 #[path = "session.rs"]
@@ -133,11 +133,8 @@ impl<A: MemberFusionAdmission> DynEndpointAdmission for Admission<A> {
     }
 }
 
-const INCOMING_NOTIFICATIONS: usize = 128;
-
 pub(super) struct SharedOwner {
     fusion: Arc<Fusion>,
-    incoming: mpsc::Receiver<Result<Weak<Live>, ConnectingError>>,
 }
 pub(super) fn shared_policy(
     alpn: &[u8],
@@ -148,11 +145,10 @@ pub(super) fn shared_policy(
     retention: MemberRetention,
     timeout: Duration,
 ) -> (Arc<dyn DynEndpointAdmission>, SharedOwner) {
-    let (selected, incoming) = mpsc::channel(INCOMING_NOTIFICATIONS);
     let fusion = Arc::new(Fusion {
         peers: Mutex::default(),
         shutdown: CancellationToken::new(),
-        selected,
+        selected: SelectedQueue::default(),
         retention,
         timeout,
         standby: Arc::default(),
@@ -164,7 +160,7 @@ pub(super) fn shared_policy(
         fallback,
         custom,
     };
-    (Arc::new(policy), SharedOwner { fusion, incoming })
+    (Arc::new(policy), SharedOwner { fusion })
 }
 impl SharedOwner {
     pub(super) fn attach(
@@ -178,7 +174,6 @@ impl SharedOwner {
             fusion: self.fusion,
             alpn: alpn.to_vec(),
             setup,
-            incoming: tokio::sync::Mutex::new(self.incoming),
         }))
     }
 }
@@ -188,7 +183,6 @@ struct EndpointOwner {
     fusion: Arc<Fusion>,
     alpn: Vec<u8>,
     setup: Duration,
-    incoming: tokio::sync::Mutex<mpsc::Receiver<Result<Weak<Live>, ConnectingError>>>,
 }
 impl Drop for EndpointOwner {
     fn drop(&mut self) {
@@ -285,26 +279,10 @@ impl MemberFusionEndpoint {
         }
         Err(failure)
     }
-    /// Receive the next selected session independently of its dialing direction.
-    /// New notifications are dropped while the queue is full.
+    /// Receive the latest live selection per peer in either dialing direction.
     pub async fn accept(&self) -> Option<Result<MemberConnection, ConnectingError>> {
-        let mut incoming = self.0.incoming.lock().await;
-        loop {
-            let result = tokio::select! {
-                _ = self.0.fusion.shutdown.cancelled() => return None,
-                result = incoming.recv() => result?,
-            };
-            match result {
-                Ok(connection) => {
-                    if let Some(connection) = connection.upgrade()
-                        && connection.connection.close_reason().is_none()
-                    {
-                        return Some(Ok(MemberConnection(connection)));
-                    }
-                }
-                Err(error) => return Some(Err(error)),
-            }
-        }
+        let fusion = &self.0.fusion;
+        fusion.selected.recv(&fusion.shutdown).await.map(Ok)
     }
     /// Cancel this owner and close its retained sessions.
     pub async fn close(&self) {
@@ -316,7 +294,7 @@ impl MemberFusionEndpoint {
 pub(super) struct Fusion {
     peers: Mutex<HashMap<EndpointId, Weak<Peer>>>,
     shutdown: CancellationToken,
-    selected: mpsc::Sender<Result<Weak<Live>, ConnectingError>>,
+    selected: SelectedQueue,
     retention: MemberRetention,
     timeout: Duration,
     standby: Arc<StandbyPool>,
@@ -371,11 +349,9 @@ impl Fusion {
             activity,
             superseded: Default::default(),
         }));
-        live.0.activity.offer_standby();
-        if let Some(previous) = selection.install(&live) {
+        if let Some(previous) = selection.install(&live, Some(&self.selected)) {
             policy.fusion_event(control, MemberFusionEvent::OriginalReplaced { previous });
         }
-        let _ = self.selected.try_send(Ok(Arc::downgrade(&live.0)));
         let peer = selection.peer.clone();
         let shutdown = selection.shutdown.clone();
         let retention = selection.retention;

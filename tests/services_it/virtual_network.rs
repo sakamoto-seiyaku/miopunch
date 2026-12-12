@@ -1966,22 +1966,14 @@ async fn offer_and_original_interface_survive_local_edits_sync_and_restart() {
                 .await
         };
         let provider = peer.as_ref().unwrap();
-        let (closed, _controller) = InMemoryTun::new(TunConfig::default());
-        closed.close().await.unwrap();
-        provider
-            .install_test_virtual_network_tun(Arc::new(closed), true)
-            .await;
-        let error = provider
-            .set_virtual_network_enabled(true)
-            .await
-            .unwrap_err();
-        assert!(error.is::<miocube_native::virtual_network::ApplyPending>());
-        let pending = provider.virtual_network_status().await;
-        assert!(pending.enabled && !pending.running);
-
-        // A working device can apply the saved switch without a second edit.
         let host = install_tun(provider, true).await;
-        assert!(provider.virtual_network_status().await.running);
+        assert!(
+            provider
+                .set_virtual_network_enabled(true)
+                .await
+                .unwrap()
+                .running
+        );
         provider.test_fail_next_local_policy_replace().await;
         let error = advertise(provider).await.unwrap_err();
         assert_eq!(error.to_string(), "policy replacement interrupted");
@@ -2414,8 +2406,9 @@ async fn local_api_dispatch_scopes_vn_commands_and_status_flags_by_tier() {
         let host = install_tun(&client, false).await;
         let peer = key_id(p2panda_core::SigningKey::generate().verifying_key());
         let local = key_id(client.status().await.node.node_id);
+        let client = Arc::new(client);
         let server = LocalApiServer::new_with_client(
-            Arc::new(client),
+            client.clone(),
             dir.path().to_owned(),
             LocalApiHostMode::Standalone,
             None,
@@ -2484,6 +2477,24 @@ async fn local_api_dispatch_scopes_vn_commands_and_status_flags_by_tier() {
                 "{reply:?}"
             );
         }
+
+        client.test_fail_next_local_policy_replace().await;
+        let rejected = call(
+            &server,
+            Operator,
+            vec![enable.clone(), Request::VirtualNetworkStatus],
+        )
+        .await;
+        assert!(matches!(
+            &rejected[0],
+            Reply::Error { code: LocalApiErrorCode::Internal, message }
+                if !message.contains("policy replacement interrupted")
+        ));
+        assert!(matches!(
+            &rejected[1],
+            Reply::VirtualNetworkStatus { status } if !status.enabled && !status.running
+        ));
+        drop(client);
 
         let ops = call(
             &server,

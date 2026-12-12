@@ -753,6 +753,9 @@ def browser_admission(native, browser, directory, relay_url):
     require(json.loads(joiner("sync_services", peer))["saved_locally"] is True,
             "browser did not synchronize management and service state with native")
     require(json.loads(joiner("ping", peer))["reply"] == "PONG", "native product Ping did not return PONG")
+    browser_address = {"id": browser_id, "addrs": [{"Relay": relay_url}]}
+    require(native.call("ping", address=browser_address)["reply"] == "PONG",
+            "browser did not answer an incoming member Ping")
 
     revision = browser_file_receipts(native, joiner, directory, config, peer, browser_id)
     browser_file_migration(native, browser, directory, config, relay_url, peer, browser_id, revision)
@@ -846,8 +849,8 @@ def browser_e2e(args, driver, output, pins, package):
             with owned_process(native_argv, "native client") as native, \
                     owned_process(browser_argv, "Chromium harness") as browser:
                 version = browser_admission(native, browser, directory, relay_url)
-    print(f"Chromium {version}: native admission, management/service sync, PONG, file receipts, file migration, revocation, "
-          "guest expiry, same-page close/reopen and page loss passed",
+    print(f"Chromium {version}: native admission, management/service sync, bidirectional Ping, "
+          "file receipts, file migration, revocation, guest expiry, same-page close/reopen and page loss passed",
           file=sys.stderr)
     return 0
 

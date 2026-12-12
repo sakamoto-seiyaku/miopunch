@@ -698,6 +698,8 @@ pub enum LocalApiErrorCode {
     Cancelled,
     TimedOut,
     Unsupported,
+    /// The policy was committed. Re-read state instead of replaying the edit.
+    SavedApplyPending,
     Internal,
 }
 

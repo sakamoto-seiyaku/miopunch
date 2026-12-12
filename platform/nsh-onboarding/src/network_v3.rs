@@ -540,9 +540,8 @@ pub(super) fn invitation_dialog(
                     p,
                 ))
                 .child(
-                    qr.decode.map(|decode| {
-                        load_qr_button(pairing, error, decode, "miocube://pair/", p)
-                    }),
+                    qr.decode
+                        .map(|decode| load_qr_button(pairing, error, decode, "miocube://pair/", p)),
                 )
                 .child(camera_button(error, p)),
         )
@@ -3020,14 +3019,16 @@ pub(crate) mod virtual_network {
     }
 }
 
-#[cfg(any(target_os = "android", test))]
-pub(super) fn guest_issue_error(detail: &str) -> String {
-    if detail.contains("guest sharing disabled by effective rule") {
-        "当前有效规则未允许访客共享".into()
-    } else {
-        format!(
-            "无法签发访客链接：{}",
-            crate::sanitize_diagnostic_text(detail)
-        )
+#[cfg(any(feature = "host-runtime", test))]
+pub(super) fn guest_error_message(
+    code: miocube_types::host_ipc::LocalApiErrorCode,
+) -> Option<&'static str> {
+    use miocube_types::host_ipc::LocalApiErrorCode as Code;
+
+    match code {
+        Code::PermissionDenied => Some("无权管理访客邀请，请检查本机权限和服务的访客共享规则。"),
+        Code::InvalidArgument => Some("访客邀请参数无效，请检查备注、服务和有效期。"),
+        Code::NotFound => Some("找不到这份访客邀请，请刷新访客列表。"),
+        _ => None,
     }
 }

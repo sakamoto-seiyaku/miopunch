@@ -17,7 +17,9 @@ use std::{
 use miocube_types::{
     DigestId, NodeId,
     device::DeviceAction,
-    host_ipc::{AclService, GuestSummary, LocalApiAccessTier, ThroughputObservation},
+    host_ipc::{
+        AclService, GuestSummary, LocalApiAccessTier, LocalApiErrorCode, ThroughputObservation,
+    },
 };
 use p2panda_core::{Hash, SigningKey};
 use tokio::sync::mpsc;
@@ -614,6 +616,24 @@ async fn conn1_privilege_tiers_reject_before_dispatch() {
     }
 }
 
+const OPERATOR_SID: &str = "S-1-5-21-1-2-3-1000";
+
+fn console_companion() -> AuthenticatedCompanion {
+    AuthenticatedCompanion {
+        sid: OPERATOR_SID.into(),
+        request_privilege: Box::new(|operator| {
+            Ok(classify_cli_privilege(
+                OPERATOR_SID,
+                false,
+                true,
+                1,
+                Some(1),
+                operator,
+            ))
+        }),
+    }
+}
+
 #[tokio::test]
 async fn conn1_reloads_the_operator_policy_on_an_existing_connection() {
     async fn assert_ui_tier(client: &UserControlClient, expected: LocalApiAccessTier) {
@@ -627,13 +647,12 @@ async fn conn1_reloads_the_operator_policy_on_an_existing_connection() {
         assert_eq!(snapshot.runtime.caller_access_tier, Some(expected));
     }
 
-    const SID: &str = "S-1-5-21-1-2-3-1000";
     let temp = tempfile::tempdir().unwrap();
     let agent = new_test_agent_hub();
     let backend = MockControlBackend::new(agent.clone(), temp.path().into());
     let mut config =
         ServiceConfig::new(Some("MioCubeOperatorTest".into()), Some(temp.path().into())).unwrap();
-    config.operator_sid = Some(SID.into());
+    config.operator_sid = Some(OPERATOR_SID.into());
     let settings = config.settings_path();
     std::fs::write(&settings, serde_json::to_vec(&config).unwrap()).unwrap();
     let hub = UserBridgeHub::new(
@@ -648,21 +667,8 @@ async fn conn1_reloads_the_operator_policy_on_an_existing_connection() {
         }),
     );
     let cancel = CancellationToken::new();
-    let (io, task) = spawn_hub_connection_with_identity(&hub, 2004, 1, cancel.clone(), || {
-        AuthenticatedCompanion {
-            sid: SID.into(),
-            request_privilege: Box::new(|operator| {
-                Ok(classify_cli_privilege(
-                    SID,
-                    false,
-                    true,
-                    1,
-                    Some(1),
-                    operator,
-                ))
-            }),
-        }
-    });
+    let (io, task) =
+        spawn_hub_connection_with_identity(&hub, 2004, 1, cancel.clone(), console_companion);
     let client = UserControlClient::connect_stream(io, 2004, 1)
         .await
         .unwrap();
@@ -701,7 +707,7 @@ async fn conn1_reloads_the_operator_policy_on_an_existing_connection() {
         ));
     }
     assert_eq!(backend.request_count.load(Ordering::Acquire), 3);
-    std::fs::write(path, serde_json::to_vec(SID).unwrap()).unwrap();
+    std::fs::write(path, serde_json::to_vec(OPERATOR_SID).unwrap()).unwrap();
     assert_ui_tier(&client, LocalApiAccessTier::Operator).await;
     client.force_release_desktop_input().await.unwrap();
     assert_eq!(backend.force_release_count.load(Ordering::Acquire), 1);
@@ -2597,121 +2603,257 @@ async fn conn1_cancelled_calls_restore_capacity_while_the_host_is_still_busy() {
     server_task.await.unwrap();
 }
 
+// Relay one frame at a time so either direction can stall independently
+// without replacing the Conn #1 handshake, writer or pending-request map.
+async fn relay_control_frame(
+    from: &mut tokio::io::DuplexStream,
+    to: &mut tokio::io::DuplexStream,
+) -> Vec<u8> {
+    use super::ipc::{FrameKind, read_raw_frame, write_raw_frame};
+
+    let (kind, bytes) = read_raw_frame(from).await.unwrap();
+    assert_eq!(kind, FrameKind::ControlJson);
+    write_raw_frame(to, kind, &bytes).await.unwrap();
+    bytes
+}
+
 async fn control_test_wire(
     capacity: usize,
-) -> (
-    UserControlClient,
-    tokio::io::DuplexStream,
-    super::ipc::FrameReader,
-) {
-    use super::ipc::{
-        ControlMessage, FrameReader, IPC_VERSION, PipeRole, WRITE_TIMEOUT,
-        write_control_with_timeout,
-    };
-
+    host: &mut tokio::io::DuplexStream,
+) -> (UserControlClient, tokio::io::DuplexStream) {
     let (io, mut wire) = tokio::io::duplex(capacity);
-    let mut reader = FrameReader::new();
     let (client, ()) = tokio::join!(UserControlClient::connect_stream(io, 7302, 1), async {
-        assert!(matches!(
-            reader.read_control(&mut wire).await.unwrap(),
-            ControlMessage::Hello {
-                role: PipeRole::UserCompanion,
-                ..
+        relay_control_frame(&mut wire, host).await;
+        relay_control_frame(host, &mut wire).await;
+    });
+    (client.unwrap(), wire)
+}
+
+#[tokio::test]
+async fn conn1_archive_backpressure_delivers_the_urgent_ack_or_disconnects_before_drain() {
+    use super::{
+        ipc::FRAME_HEADER_BYTES, user_bridge::CONTROL_URGENT_CAPACITY,
+        user_protocol::UserControlEnvelope,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const BODY: usize = 64 * 1024;
+    #[derive(Default)]
+    struct ArchiveBackend {
+        released: tokio::sync::Notify,
+        ping_started: tokio::sync::Notify,
+        drain: tokio::sync::Notify,
+    }
+
+    impl UserControlBackend for ArchiveBackend {
+        fn handle_request<'a>(
+            &'a self,
+            request: UserControlRequest,
+            _runtime: ServiceRuntimeSnapshot,
+            _event_tx: mpsc::Sender<UserControlServerMessage>,
+            _conn_cancel: CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = UserControlResponse> + Send + 'a>> {
+            Box::pin(async move {
+                match request {
+                    UserControlRequest::PrepareEncryptedBackup { .. } => {
+                        UserControlResponse::EncryptedBackup {
+                            envelope: "x".repeat(BODY).into(),
+                        }
+                    }
+                    UserControlRequest::PingMember { .. } => {
+                        // Model an unrelated RPC that outlives connection cancellation.
+                        self.ping_started.notify_one();
+                        self.drain.notified().await;
+                        UserControlResponse::Ok
+                    }
+                    _ => panic!("unexpected backend request"),
+                }
+            })
+        }
+
+        fn force_release_desktop_input(&self) {
+            self.released.notify_one();
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let backend = Arc::new(ArchiveBackend::default());
+    let hub = UserBridgeHub::new(
+        ServiceConfig::new(Some("MioCubeUrgentTest".into()), Some(temp.path().into())).unwrap(),
+        new_test_agent_hub(),
+        LeaseRegistry::new(),
+        None,
+        Arc::new(Mutex::new(None)),
+        backend.clone(),
+        Arc::new(MockViewerOpener {
+            pending: Mutex::new(None),
+        }),
+    );
+
+    for queued in [0, CONTROL_URGENT_CAPACITY] {
+        let (mut host, server) = tokio::io::duplex(4096);
+        let service = hub.clone();
+        let task = tokio::spawn(async move {
+            service
+                .serve_connection(
+                    server,
+                    ValidatedPipeClient {
+                        pid: 7302,
+                        session_id: 1,
+                    },
+                    CancellationToken::new(),
+                    CancellationToken::new(),
+                    || Some(1),
+                )
+                .await
+        });
+        let (client, mut wire) = control_test_wire(4096, &mut host).await;
+        let backup = client.call(UserControlRequest::PrepareEncryptedBackup {
+            passphrase: "test archive passphrase".to_owned().into(),
+        });
+        tokio::pin!(backup);
+        tokio::select! {
+            result = &mut backup => panic!("missing archive: {result:?}"),
+            () = async {
+                relay_control_frame(&mut wire, &mut host).await;
+                let header = relay_control_frame(&mut host, &mut wire).await;
+                assert!(matches!(
+                    serde_json::from_slice::<UserControlServerMessage>(&header).unwrap(),
+                    UserControlServerMessage::Response {
+                        result: UserControlResponse::ArchiveReady { length }, ..
+                    } if length == BODY as u64
+                ));
+            } => {}
+        }
+
+        // Stop reading mid-chunk. The writer cannot drain even one urgent
+        // reply until the rest of the 64 KiB body fits through the 4 KiB pipe.
+        let mut prefix = [0; FRAME_HEADER_BYTES + 1];
+        host.read_exact(&mut prefix).await.unwrap();
+        wire.write_all(&prefix).await.unwrap();
+        tokio::select! {
+            result = client.call(UserControlRequest::PingMember { peer: "held".into() }) =>
+                panic!("unexpected ping result: {result:?}"),
+            () = async {
+                relay_control_frame(&mut wire, &mut host).await;
+                backend.ping_started.notified().await;
+            } => {}
+        }
+
+        let ack = tokio::time::timeout(Duration::from_secs(1), async {
+            for _ in 0..queued {
+                assert!(client.try_force_release_desktop_input());
+                relay_control_frame(&mut wire, &mut host).await;
+                backend.released.notified().await;
             }
-        ));
-        write_control_with_timeout(
-            &mut wire,
-            &ControlMessage::Welcome {
-                service_name: "MioCubeUrgentTest".into(),
-                service_pid: std::process::id(),
-                active_console_session: Some(1),
-                protocol_version: IPC_VERSION,
-            },
-            WRITE_TIMEOUT,
-        )
+            let (ack, ()) = tokio::join!(client.force_release_desktop_input(), async {
+                let bytes = relay_control_frame(&mut wire, &mut host).await;
+                let urgent: UserControlEnvelope = serde_json::from_slice(&bytes).unwrap();
+                assert!(matches!(
+                    urgent.request,
+                    UserControlRequest::ForceReleaseDesktopInput
+                ));
+                backend.released.notified().await;
+                if queued == 0 {
+                    let mut body = vec![0; BODY];
+                    host.read_exact(&mut body).await.unwrap();
+                    wire.write_all(&body).await.unwrap();
+                    let reply = relay_control_frame(&mut host, &mut wire).await;
+                    assert!(matches!(
+                        serde_json::from_slice::<UserControlServerMessage>(&reply).unwrap(),
+                        UserControlServerMessage::Response {
+                            request_id, result: UserControlResponse::Ok
+                        } if request_id == urgent.request_id
+                    ));
+                    // Withhold only the empty commit frame after all data and the Ok.
+                } else {
+                    // Only a real host EOF can end this copy. No synthetic close
+                    // or RPC cleanup may be required to unblock the caller.
+                    assert!(tokio::io::copy(&mut host, &mut wire).await.unwrap() < BODY as u64);
+                }
+                drop(wire);
+            });
+            ack
+        })
         .await
-        .unwrap();
-    });
-    (client.unwrap(), wire, reader)
+        .expect("release must execute and resolve before the 2 s caller deadline");
+        if queued == 0 {
+            ack.unwrap();
+        } else {
+            assert!(matches!(
+                ack,
+                Err(ControlAckError::Ipc(IpcError::Io(err)))
+                    if err.kind() == io::ErrorKind::UnexpectedEof
+                        && err.to_string().contains("outcome unknown")
+            ));
+            assert!(client.is_closed());
+        }
+        assert!(matches!(backup.await, Err(IpcError::Io(_))));
+        backend.drain.notify_one();
+        drop(host);
+        task.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]
-async fn conn1_archive_eof_is_not_success_even_after_an_urgent_ack() {
+async fn conn1_urgent_deadline_and_late_replies_across_operator_changes_and_reconnect() {
     use super::{
-        ipc::{WRITE_TIMEOUT, write_json_frame_with_timeout},
+        ipc::{read_raw_frame, write_raw_frame},
+        user_bridge::CONTROL_URGENT_CAPACITY,
         user_protocol::UserControlEnvelope,
     };
 
-    let (client, mut wire, mut reader) = control_test_wire(4096).await;
-    let request = UserControlRequest::PrepareEncryptedBackup {
-        passphrase: "test archive passphrase".to_owned().into(),
-    };
-    let backup = client.call(request);
-    tokio::pin!(backup);
-    let frame = tokio::select! {
-        result = &mut backup => panic!("missing archive: {result:?}"),
-        frame = reader.read_raw_frame(&mut wire) => frame.unwrap(),
-    };
-    let open: UserControlEnvelope = serde_json::from_slice(&frame.1).unwrap();
-    write_json_frame_with_timeout(
-        &mut wire,
-        &UserControlServerMessage::Response {
-            request_id: open.request_id,
-            result: UserControlResponse::ArchiveReady { length: 1 },
-        },
-        WRITE_TIMEOUT,
-    )
-    .await
-    .unwrap();
-    crate::local_api::archive::write_chunk(&mut wire, b"{")
-        .await
-        .unwrap();
-    let (ack, ()) = tokio::join!(client.force_release_desktop_input(), async {
-        let frame = reader.read_raw_frame(&mut wire).await.unwrap();
-        let urgent: UserControlEnvelope = serde_json::from_slice(&frame.1).unwrap();
-        assert!(matches!(
-            urgent.request,
-            UserControlRequest::ForceReleaseDesktopInput
-        ));
-        write_json_frame_with_timeout(
-            &mut wire,
-            &UserControlServerMessage::Response {
-                request_id: urgent.request_id,
-                result: UserControlResponse::Ok,
-            },
-            WRITE_TIMEOUT,
+    let temp = tempfile::tempdir().unwrap();
+    let agent = new_test_agent_hub();
+    let backend = MockControlBackend::new(agent.clone(), temp.path().into());
+    let hub = UserBridgeHub::new(
+        ServiceConfig::new(Some("MioCubeUrgentTest".into()), Some(temp.path().into())).unwrap(),
+        agent,
+        LeaseRegistry::new(),
+        None,
+        Arc::new(Mutex::new(None)),
+        backend.clone(),
+        Arc::new(MockViewerOpener {
+            pending: Mutex::new(None),
+        }),
+    );
+    let policy = temp.path().join("localapi-operator.json");
+    let grant = serde_json::to_vec(OPERATOR_SID).unwrap();
+    std::fs::write(&policy, &grant).unwrap();
+    let connect = || {
+        spawn_hub_connection_with_identity(
+            &hub,
+            7302,
+            1,
+            CancellationToken::new(),
+            console_companion,
         )
-        .await
-        .unwrap();
-    });
-    ack.unwrap();
-    drop(wire);
-    assert!(matches!(backup.await, Err(IpcError::Io(_))));
-}
-
-#[tokio::test]
-async fn conn1_urgent_deadline_includes_queue_admission_and_late_ok_is_ignored() {
-    use super::{
-        ipc::{WRITE_TIMEOUT, write_json_frame_with_timeout},
-        user_protocol::UserControlEnvelope,
     };
 
     // Smaller than one envelope: once the peer stops reading, one request
     // occupies the writer and the next 16 fill the urgent FIFO.
-    let (client, mut wire, mut reader) = control_test_wire(16).await;
+    let (mut host, task) = connect();
+    let (client, mut wire) = control_test_wire(16, &mut host).await;
     let first = client.force_release_desktop_input();
     tokio::pin!(first);
     let old = tokio::select! {
         result = &mut first => panic!("missing reply: {result:?}"),
-        frame = reader.read_raw_frame(&mut wire) => {
-            serde_json::from_slice::<UserControlEnvelope>(&frame.unwrap().1).unwrap()
+        bytes = relay_control_frame(&mut wire, &mut host) => {
+            serde_json::from_slice::<UserControlEnvelope>(&bytes).unwrap()
         }
     };
+    let (kind, late_ok) = read_raw_frame(&mut host).await.unwrap();
     assert!(matches!(
         old.request,
         UserControlRequest::ForceReleaseDesktopInput
     ));
-    for _ in 0..16 {
+    assert!(matches!(
+        serde_json::from_slice::<UserControlServerMessage>(&late_ok).unwrap(),
+        UserControlServerMessage::Response {
+            request_id, result: UserControlResponse::Ok
+        } if request_id == old.request_id
+    ));
+    for _ in 0..CONTROL_URGENT_CAPACITY {
         assert!(client.try_force_release_desktop_input());
     }
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -2738,36 +2880,42 @@ async fn conn1_urgent_deadline_includes_queue_admission_and_late_ok_is_ignored()
         ));
     }
 
-    for _ in 0..17 {
-        reader.read_raw_frame(&mut wire).await.unwrap();
+    for _ in 0..=CONTROL_URGENT_CAPACITY {
+        read_raw_frame(&mut wire).await.unwrap();
     }
-    let (fresh, ()) = tokio::join!(client.force_release_desktop_input(), async {
-        let frame = reader.read_raw_frame(&mut wire).await.unwrap();
-        let next: UserControlEnvelope = serde_json::from_slice(&frame.1).unwrap();
+    std::fs::write(&policy, b"null").unwrap();
+    let (denied, refusal) = tokio::join!(client.force_release_desktop_input(), async {
+        let bytes = relay_control_frame(&mut wire, &mut host).await;
+        let next: UserControlEnvelope = serde_json::from_slice(&bytes).unwrap();
         assert_ne!(next.request_id, old.request_id);
-        for (request_id, result) in [
-            (old.request_id, UserControlResponse::Ok),
-            (
-                next.request_id,
-                UserControlResponse::Error {
-                    message: "release refused".into(),
-                },
-            ),
-        ] {
-            write_json_frame_with_timeout(
-                &mut wire,
-                &UserControlServerMessage::Response { request_id, result },
-                WRITE_TIMEOUT,
-            )
-            .await
-            .unwrap();
-        }
+        write_raw_frame(&mut wire, kind, &late_ok).await.unwrap();
+        relay_control_frame(&mut host, &mut wire).await
     });
     assert!(matches!(
-        fresh,
-        Err(ControlAckError::Failed(message)) if message == "release refused"
+        denied,
+        Err(ControlAckError::Rejected { code, .. }) if code == "permission_denied"
     ));
+    assert_eq!(backend.force_release_count.load(Ordering::Acquire), 1);
     client.disconnect();
+    drop(host);
+    task.await.unwrap();
+
+    std::fs::write(&policy, &grant).unwrap();
+    let (mut host, task) = connect();
+    let (client, mut wire) = control_test_wire(4096, &mut host).await;
+    let (fresh, ()) = tokio::join!(client.force_release_desktop_input(), async {
+        let bytes = relay_control_frame(&mut wire, &mut host).await;
+        let next: UserControlEnvelope = serde_json::from_slice(&bytes).unwrap();
+        assert_ne!(next.request_id, old.request_id);
+        // Replay the old refusal first: only this connection's Ok can succeed.
+        write_raw_frame(&mut wire, kind, &refusal).await.unwrap();
+        relay_control_frame(&mut host, &mut wire).await;
+    });
+    fresh.unwrap();
+    assert_eq!(backend.force_release_count.load(Ordering::Acquire), 2);
+    client.disconnect();
+    drop(host);
+    task.await.unwrap();
 }
 
 #[tokio::test]
@@ -3579,10 +3727,13 @@ async fn conn1_demoting_a_guest_issuer_only_deactivates_its_own_grant() -> Resul
         assert_eq!(row.service, AclService::Files);
         assert!(row.active && !row.ended);
     }
-    assert!(matches!(
-        control.call(UserControlRequest::RevokeGuest { id: own }).await?,
-        UserControlResponse::CodedError { code, .. } if code == "permission_denied"
-    ));
+    assert_eq!(
+        control
+            .call(UserControlRequest::RevokeGuest { id: own })
+            .await?
+            .local_api_error_code(),
+        Some(LocalApiErrorCode::PermissionDenied)
+    );
     change_role(DeviceAction::DemoteAdministrator).await?;
     let row = expected.iter_mut().find(|row| row.id == delegated).unwrap();
     row.active = false;
@@ -3754,21 +3905,35 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
     });
     let control = UserControlClient::connect_stream(io, 5056, 1).await?;
 
-    for (services, ttl_secs) in [
-        (vec![], 60),
-        (vec!["files".to_owned(), "clipboard".to_owned()], 60),
-        (vec!["files".to_owned()], 0),
+    for (services, ttl_secs, expected) in [
+        (vec![], 60, LocalApiErrorCode::InvalidArgument),
+        (
+            vec!["files".to_owned(), "clipboard".to_owned()],
+            60,
+            LocalApiErrorCode::InvalidArgument,
+        ),
+        (
+            vec!["files".to_owned()],
+            0,
+            LocalApiErrorCode::InvalidArgument,
+        ),
+        (
+            vec!["terminal".to_owned()],
+            60,
+            LocalApiErrorCode::PermissionDenied,
+        ),
     ] {
-        assert!(matches!(
+        assert_eq!(
             control
                 .call(UserControlRequest::CreateGuestInvitation {
                     alias: None,
                     services,
                     ttl_secs,
                 })
-                .await?,
-            UserControlResponse::Error { .. }
-        ));
+                .await?
+                .local_api_error_code(),
+            Some(expected)
+        );
     }
 
     let before = now();
@@ -3903,14 +4068,15 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
     }
 
     // A device ID has the same wire length as a digest, but selects no grant.
-    assert!(matches!(
+    assert_eq!(
         control
             .call(UserControlRequest::RevokeGuest {
                 id: DigestId::from_bytes(*guest_node.as_bytes()),
             })
-            .await?,
-        UserControlResponse::Error { .. }
-    ));
+            .await?
+            .local_api_error_code(),
+        Some(LocalApiErrorCode::NotFound)
+    );
     assert_eq!(conn1_guest_rows(&control).await?, expected);
     let files = expected.iter_mut().find(|row| row.id == files_id).unwrap();
     assert_eq!(files.expires_at_unix_ms, expires_at_unix_ms);

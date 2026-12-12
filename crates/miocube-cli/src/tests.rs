@@ -1244,6 +1244,7 @@ fn formatted_output_and_exit_codes_are_stable() {
 
     for (code, expected) in [
         (LocalApiErrorCode::Internal, 1),
+        (LocalApiErrorCode::SavedApplyPending, 1),
         (LocalApiErrorCode::InvalidArgument, 2),
         (LocalApiErrorCode::ConfirmationRequired, 2),
         (LocalApiErrorCode::Unconfigured, 3),
@@ -2268,7 +2269,13 @@ async fn run_local_cli(server: &LocalApiServer, line: &str) -> (i32, String) {
     run_parsed_cli(server, parse(line).unwrap()).await
 }
 
-async fn run_parsed_cli(server: &LocalApiServer, mut cli: Cli) -> (i32, String) {
+async fn run_parsed_cli(server: &LocalApiServer, cli: Cli) -> (i32, String) {
+    let (exit, stdout, stderr) = run_cli_capture(server, cli).await;
+    assert!(stderr.is_empty(), "{stderr}");
+    (exit, stdout)
+}
+
+async fn run_cli_capture(server: &LocalApiServer, mut cli: Cli) -> (i32, String, String) {
     let scratch = Scratch::new();
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let mut out = Output::new(cli.json, &mut stdout, &mut stderr);
@@ -2319,8 +2326,85 @@ async fn run_parsed_cli(server: &LocalApiServer, mut cli: Cli) -> (i32, String) 
     })
     .await
     .expect("CLI request stalled");
-    assert!(stderr.is_empty());
-    (exit.unwrap(), String::from_utf8(stdout).unwrap())
+    let code = exit.unwrap_or_else(|error| {
+        out.error(&error);
+        error.exit as i32
+    });
+    (
+        code,
+        String::from_utf8(stdout).unwrap(),
+        String::from_utf8(stderr).unwrap(),
+    )
+}
+
+#[cfg(unix)]
+miocube_native::with_native_test_hooks! {
+    #[tokio::test]
+    async fn vnet_cli_reads_saved_switch_over_uds_and_recovers_without_rewriting() {
+        use miocube_native::{
+            native_client::NativeClient,
+            resources::{ResourceConfig, ResourceTable},
+            virtual_network::tun::{InMemoryTun, TunConfig, TunDriver},
+        };
+        use std::{net::Ipv4Addr, sync::Arc};
+
+        let dir = Scratch::new();
+        let client = Arc::new(
+            NativeClient::create_with_resources(
+                dir.path().join("node"),
+                Ipv4Addr::LOCALHOST,
+                ResourceConfig::with_defaults(ResourceTable {
+                    revision: 1,
+                    resources: vec![],
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        client
+            .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
+            .await
+            .unwrap();
+        client.acknowledge_recovery_saved().await.unwrap();
+        let (closed, _) = InMemoryTun::new(TunConfig::default());
+        closed.close().await.unwrap();
+        client
+            .install_test_virtual_network_tun(Arc::new(closed), false)
+            .await;
+        let server = LocalApiServer::new_with_client(
+            client.clone(),
+            dir.path().to_owned(),
+            LocalApiHostMode::UnixDaemon,
+            None,
+            Default::default(),
+        );
+        let (exit, stdout, stderr) =
+            run_cli_capture(&server, parse("--json set --vnet on").unwrap()).await;
+        assert_eq!(exit, 1);
+        assert!(stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_str(&stderr).unwrap();
+        assert_eq!(error["status"], "error");
+        assert_eq!(error["code"], "saved_apply_pending");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("saved") && message.contains("Re-read status"));
+        assert!(!message.contains("TUN"));
+
+        let read = async |running: bool| {
+            let (exit, text) = run_local_cli(&server, "--json route status").await;
+            assert_eq!(exit, 0);
+            let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(reply["network_status"]["enabled"], true);
+            assert_eq!(reply["network_status"]["running"], running);
+        };
+        read(false).await;
+        let (driver, _host) = InMemoryTun::new(TunConfig::default());
+        client
+            .install_test_virtual_network_tun(Arc::new(driver), false)
+            .await;
+        read(true).await;
+        drop(client);
+        server.shutdown().await;
+    }
 }
 
 mod archives {

@@ -1115,7 +1115,7 @@ fn virtual_network_failure(err: ClientError) -> Failure {
             "the signed virtual-network policy rejected the operation",
         );
     }
-    failed("virtual-network operation failed")(err)
+    policy_failure("virtual-network operation failed")(err)
 }
 
 async fn acl_get(client: &NativeClient) -> ApiResult {
@@ -1160,7 +1160,7 @@ async fn set_service(
         client
             .set_forwarding_master(protocol, enabled)
             .await
-            .map_err(failed("could not change the forwarding service"))?;
+            .map_err(policy_failure("could not change the forwarding service"))?;
         return Ok(Response::Ok);
     }
 
@@ -1393,7 +1393,7 @@ fn serve_failure(message: &'static str) -> impl FnOnce(ClientError) -> Failure {
         Some(ServeRuleError::InvalidRule | ServeRuleError::TooManyRules) => {
             invalid("invalid serve target or whitelist is full")
         }
-        None => failed(message)(err),
+        None => policy_failure(message)(err),
     }
 }
 

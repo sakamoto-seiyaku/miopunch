@@ -603,6 +603,19 @@ pub enum UserControlResponse {
     },
 }
 
+impl UserControlResponse {
+    /// Conn #1 also carries operation-specific codes. Only decode known LocalAPI
+    /// codes, leaving legacy and newer hosts' other errors intact.
+    pub fn local_api_error_code(&self) -> Option<LocalApiErrorCode> {
+        use serde::de::value::{Error, StrDeserializer};
+
+        let Self::CodedError { code, .. } = self else {
+            return None;
+        };
+        LocalApiErrorCode::deserialize(StrDeserializer::<Error>::new(code)).ok()
+    }
+}
+
 /// Service identities in the host ACL matrix. TCP and UDP are independent.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

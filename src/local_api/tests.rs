@@ -1609,7 +1609,7 @@ async fn concurrent_serve_edits_merge_with_protocol_replacement() -> Result<(), 
 }
 
 #[tokio::test]
-async fn serve_rules_and_master_switches_survive_down_up_and_host_restart() {
+async fn serve_restart_keeps_only_committed_rules_and_master_switches() {
     let profile = tempfile::tempdir().unwrap();
     let (native, peer) = native_fixture(profile.path()).await;
     let node_dir = profile.path().join("node");
@@ -1621,24 +1621,57 @@ async fn serve_rules_and_master_switches_survive_down_up_and_host_restart() {
         None,
         LeaseRegistry::new(),
     ));
+    let add = async |target: &str, label: &str| {
+        server
+            .handle_request(
+                &admin,
+                Request::ServeAdd {
+                    target: target.to_owned(),
+                    label: Some(label.to_owned()),
+                    allowed_peers: vec![peer.to_string()],
+                },
+            )
+            .await
+    };
+    // A directory at the destination prevents the staged file from replacing it.
+    let path = node_dir.join("serve.json");
+    fs::create_dir(&path).unwrap();
+    assert!(matches!(
+        add("127.0.0.1:8999", "not committed").await,
+        Response::Error {
+            code: Code::Internal,
+            ..
+        }
+    ));
+    fs::remove_dir(&path).unwrap();
+    assert!(native.serve_whitelist().rules().is_empty());
+
+    // The directory flush follows rename; the rule must survive that failure.
+    #[cfg(unix)]
+    let sync = crate::native_files::faults::Fault::DirectorySync.inject(&node_dir);
+    let first = add("127.0.0.1:8001", "active TCP").await;
+    #[cfg(unix)]
+    {
+        drop(sync);
+        assert!(matches!(
+            first,
+            Response::Error { code: Code::SavedApplyPending, message }
+                if message.contains("saved") && !message.contains("injected")
+        ));
+    }
+    #[cfg(not(unix))]
+    assert!(matches!(first, Response::Ok));
+    assert_eq!(native.serve_whitelist().rules().len(), 1);
+    assert!(
+        crate::native_forwarding::ServeConfig::load(&node_dir)
+            .unwrap()
+            .provider_enabled(crate::forwarding::Protocol::Tcp)
+    );
     for (target, label) in [
-        ("127.0.0.1:8001", "active TCP"),
         ("127.0.0.1:8002", "disabled TCP"),
         ("udp://[::1]:8003", "UDP behind master gate"),
     ] {
-        assert!(matches!(
-            server
-                .handle_request(
-                    &admin,
-                    Request::ServeAdd {
-                        target: target.to_owned(),
-                        label: Some(label.to_owned()),
-                        allowed_peers: vec![peer.to_string()],
-                    }
-                )
-                .await,
-            Response::Ok
-        ));
+        assert!(matches!(add(target, label).await, Response::Ok));
     }
     let mut expected = native.serve_whitelist();
     let disabled_id = expected.rules()[1].id.clone();
@@ -1651,18 +1684,34 @@ async fn serve_rules_and_master_switches_survive_down_up_and_host_restart() {
         (AclService::TcpForward, true),
         (AclService::UdpForward, false),
     ] {
-        assert!(matches!(
-            server
-                .handle_request(
-                    &admin,
-                    Request::AclSetService {
-                        service: service.as_str().to_owned(),
-                        enabled,
-                    }
-                )
-                .await,
-            Response::Ok
-        ));
+        let records = node_dir.join("services.records");
+        let previous = node_dir.join("previous.records");
+        // The last switch must survive restart even if publishing the signed
+        // declaration fails after serve.json is replaced.
+        if service == AclService::UdpForward {
+            fs::rename(&records, &previous).unwrap();
+            fs::create_dir(&records).unwrap();
+        }
+        let reply = server
+            .handle_request(
+                &admin,
+                Request::AclSetService {
+                    service: service.as_str().to_owned(),
+                    enabled,
+                },
+            )
+            .await;
+        if service == AclService::UdpForward {
+            fs::remove_dir(&records).unwrap();
+            fs::rename(&previous, &records).unwrap();
+            assert!(matches!(
+                reply,
+                Response::Error { code: Code::SavedApplyPending, message }
+                    if !message.contains("services.records")
+            ));
+        } else {
+            assert!(matches!(reply, Response::Ok));
+        }
         assert_eq!(native.serve_whitelist(), expected);
         assert!(matches!(
             server.handle_request(&admin, Request::AclGet).await,
@@ -1858,23 +1907,17 @@ async fn acl_switches_and_host_activity_describe_the_same_providers() {
         assert_eq!(snapshot.active_services, expected);
         status.unsupported_reason
     };
-    let enable = async || {
-        server
-            .handle_request(&admin, Request::SetVirtualNetworkEnabled { enabled: true })
-            .await
-    };
-
     let (closed, _) = InMemoryTun::new(TunConfig::default());
     closed.close().await.unwrap();
     native
         .install_test_virtual_network_tun(Arc::new(closed), false)
         .await;
     assert!(matches!(
-        enable().await,
-        Response::Error {
-            code: Code::Internal,
-            ..
-        }
+        server
+            .handle_request(&admin, Request::SetVirtualNetworkEnabled { enabled: true })
+            .await,
+        Response::Error { code: Code::SavedApplyPending, message }
+            if message.contains("saved") && !message.contains("TUN")
     ));
     assert!(
         assert_activity(false)
@@ -1882,22 +1925,43 @@ async fn acl_switches_and_host_activity_describe_the_same_providers() {
             .is_some_and(|reason| !reason.is_empty())
     );
 
-    // Only the explicit retry should apply the saved preference.
-    let (driver, _) = InMemoryTun::new(TunConfig::default());
-    let driver = Arc::new(driver);
+    // A signed pool change also commits before local activation. Stage a
+    // second closed device so the new pool cannot open a platform TUN.
+    let (closed, _) = InMemoryTun::new(TunConfig::default());
+    closed.close().await.unwrap();
     runtime
         .virtual_network
-        .stage_test_tun_for_retry(driver.clone());
+        .stage_test_tun_for_retry(Arc::new(closed));
     assert!(
         assert_activity(false)
             .await
             .unwrap()
             .contains("MioCube TUN is closed")
     );
+    let reply = call_virtual_network(
+        &native,
+        Admin,
+        UserControlRequest::SetVirtualNetworkPool {
+            ipv4_cidr: "100.80.0.0/16".into(),
+            ula_prefix: None,
+        },
+    )
+    .await
+    .unwrap_or_else(Into::into);
     assert!(matches!(
-        enable().await,
-        Response::VirtualNetworkStatus { status } if status.running
+        reply,
+        UserControlResponse::CodedError { code, message }
+            if code == "saved_apply_pending" && !message.contains("TUN")
     ));
+    assert_eq!(
+        native.virtual_network_status().await.pool.ipv4_cidr,
+        "100.80.0.0/16"
+    );
+    let (driver, _) = InMemoryTun::new(TunConfig::default());
+    let driver = Arc::new(driver);
+    native
+        .install_test_virtual_network_tun(driver.clone(), false)
+        .await;
     assert_eq!(assert_activity(true).await, None);
 
     driver.close().await.unwrap();

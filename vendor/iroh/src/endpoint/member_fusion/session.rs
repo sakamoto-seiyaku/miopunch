@@ -1,5 +1,5 @@
-//! Shared member acquisition, selection and simultaneous-dial arbitration.
-use std::sync::atomic::Ordering;
+//! Shared member acquisition, selection, delivery and simultaneous-dial arbitration.
+use std::{collections::VecDeque, sync::atomic::Ordering};
 
 use super::*;
 
@@ -48,6 +48,78 @@ impl Fusion {
             .expect("member peers lock")
             .get(&id)?
             .upgrade()
+    }
+}
+
+/// One pending delivery per peer, in first-publication order. Only the session
+/// owner retains idle connections; a slow acceptor must not keep them alive.
+#[derive(Debug, Default)]
+pub(super) struct SelectedQueue {
+    pending: Mutex<PendingSelections>,
+    notify: tokio::sync::Notify,
+}
+
+#[derive(Debug, Default)]
+struct PendingSelections {
+    order: VecDeque<EndpointId>,
+    latest: HashMap<EndpointId, Weak<Live>>,
+}
+
+impl PendingSelections {
+    fn live(entry: &Weak<Live>) -> Option<MemberConnection> {
+        let live = MemberConnection(entry.upgrade()?);
+        live.close_reason().is_none().then_some(live)
+    }
+
+    fn push(&mut self, live: &MemberConnection) {
+        // This is a cleanup threshold, not a limit on distinct live peers.
+        const PRUNE_AT: usize = 128;
+        let peer = live.remote_id();
+        if !self.latest.contains_key(&peer) {
+            if self.latest.len() >= PRUNE_AT {
+                self.latest.retain(|_, entry| Self::live(entry).is_some());
+                self.order.retain(|id| self.latest.contains_key(id));
+            }
+            self.order.push_back(peer);
+        }
+        self.latest.insert(peer, Arc::downgrade(&live.0));
+    }
+
+    fn pop(&mut self) -> Option<MemberConnection> {
+        while let Some(peer) = self.order.pop_front() {
+            if let Some(entry) = self.latest.remove(&peer)
+                && let Some(live) = Self::live(&entry)
+            {
+                return Some(live);
+            }
+        }
+        None
+    }
+}
+
+impl SelectedQueue {
+    fn push(&self, live: &MemberConnection) {
+        self.pending.lock().expect("selected queue lock").push(live);
+        self.notify.notify_waiters();
+    }
+
+    pub(super) async fn recv(&self, shutdown: &CancellationToken) -> Option<MemberConnection> {
+        loop {
+            // Register before checking the queue so a concurrent push cannot be missed.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if shutdown.is_cancelled() {
+                return None;
+            }
+            if let Some(live) = self.pending.lock().expect("selected queue lock").pop() {
+                return Some(live);
+            }
+            tokio::select! { biased;
+                _ = shutdown.cancelled() => return None,
+                _ = notified => {}
+            }
+        }
     }
 }
 
@@ -1166,7 +1238,11 @@ pub(in crate::endpoint) struct Selection {
 }
 
 impl Selection {
-    pub(super) fn install(&self, live: &MemberConnection) -> Option<usize> {
+    pub(super) fn install(
+        &self,
+        live: &MemberConnection,
+        selected: Option<&SelectedQueue>,
+    ) -> Option<usize> {
         let previous = {
             let mut state = self.peer.state.lock().expect("member peer lock");
             let previous = state.live.replace(live.clone());
@@ -1180,7 +1256,14 @@ impl Selection {
             previous
         };
         // Only the new selection is visible before closing the original.
-        previous.and_then(|original| original.retire_superseded())
+        let replaced = previous.and_then(|original| original.retire_superseded());
+        live.0.activity.offer_standby();
+        // Publish before dropping the reservation: an older notification must
+        // never overwrite a replacement installed by the next selector.
+        if let Some(selected) = selected {
+            selected.push(live);
+        }
+        replaced
     }
 }
 
@@ -1211,6 +1294,152 @@ mod tests {
     impl Wake for Scheduled {
         fn wake(self: Arc<Self>) {
             self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(all(not(wasm_browser), with_crypto_provider))]
+    mod shared_accept {
+        use std::net::Ipv4Addr;
+
+        use super::*;
+        use crate::endpoint::{EndpointAdmission, MEMBER_BUILD_LIMIT, PortmapperConfig, presets};
+
+        const ALPN: &[u8] = b"test/member-delivery";
+        const IDLE: Duration = Duration::from_secs(60);
+
+        #[derive(Debug)]
+        struct Loopback;
+
+        impl EndpointAdmission for Loopback {
+            fn is_current(&self, _: &ControlConnection) -> bool {
+                false // No other protocol is admitted.
+            }
+        }
+
+        impl MemberFusionAdmission for Loopback {
+            async fn authorize(&self, _: &ControlConnection) -> io::Result<ControlConfirmation> {
+                Ok(ControlConfirmation::new(async { Ok(()) }))
+            }
+
+            fn is_current(&self, control: &ControlConnection) -> bool {
+                control.alpn() == ALPN
+            }
+
+            fn permits_data_path(&self, remote: &TransportAddr) -> bool {
+                matches!(remote, TransportAddr::Ip(addr) if addr.ip().is_loopback())
+            }
+        }
+
+        fn builder() -> Builder {
+            Endpoint::builder(presets::Minimal)
+                .portmapper_config(PortmapperConfig::Disabled)
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+        }
+
+        struct Pair {
+            peer: MemberFusionEndpoint,
+            local: MemberConnection,
+            remote: MemberConnection,
+        }
+
+        async fn connect_peer(members: &MemberFusionEndpoint) -> Pair {
+            let peer = builder()
+                .member_fusion(ALPN, Loopback)
+                .bind(IDLE)
+                .await
+                .unwrap();
+            let (local, remote) = tokio::join!(members.connect(peer.addr()), peer.accept());
+            Pair {
+                peer,
+                local: local.unwrap(),
+                remote: remote.unwrap().unwrap(),
+            }
+        }
+
+        #[tokio::test]
+        async fn delayed_accept_delivers_each_latest_live_session_once_and_wakes_on_close() {
+            time::timeout(IDLE, delayed_accept())
+                .await
+                .expect("member delivery stalled");
+        }
+
+        async fn delayed_accept() {
+            let (endpoint, members) = builder()
+                .restricted(Loopback)
+                .bind_with_member_fusion(ALPN, Loopback, IDLE)
+                .await
+                .unwrap();
+            let queue = members.inner.fusion.selected.as_ref().unwrap();
+            let scheduled = Arc::new(Scheduled(AtomicBool::new(false)));
+            let waker = Waker::from(scheduled.clone());
+            let mut cx = Context::from_waker(&waker);
+            let mut first = std::pin::pin!(members.accept());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+
+            // Leave a closed notification for pruning, then park the consumer
+            // across a burst larger than the former browser channel.
+            let stale = connect_peer(&members).await;
+            stale.local.connection().close(0u32.into(), b"expired");
+            let mut peers = futures_util::stream::iter(0..129)
+                .map(|_| connect_peer(&members))
+                .buffer_unordered(MEMBER_BUILD_LIMIT)
+                .collect::<Vec<_>>()
+                .await;
+            assert!(scheduled.0.swap(false, Ordering::Relaxed));
+            let order = queue.pending.lock().unwrap().order.clone();
+            assert_eq!(order.len(), 129);
+            assert!(!order.contains(&stale.peer.id()));
+
+            // Redial twice in the opposite direction. Drive restricted admission
+            // to completion without consuming the shared member notification.
+            let pair = &mut peers[0];
+            for _ in 0..2 {
+                pair.local.connection().close(0u32.into(), b"redial");
+                pair.remote.closed().await;
+                let (remote, incoming) = tokio::join!(pair.peer.connect(endpoint.addr()), async {
+                    endpoint.accept().await.unwrap().await
+                });
+                pair.remote = remote.unwrap();
+                let current = members.selected_connection(pair.peer.id()).unwrap();
+                assert_eq!(current.stable_id(), incoming.unwrap().stable_id());
+                assert!(!Arc::ptr_eq(&pair.local.0, &current.0));
+                pair.local = current;
+            }
+            assert_eq!(queue.pending.lock().unwrap().order, order);
+            let closed = peers.pop().unwrap();
+            closed.local.connection().close(0u32.into(), b"closed");
+
+            let mut expected: HashMap<_, _> =
+                peers.iter().map(|p| (p.peer.id(), &p.local)).collect();
+            assert_eq!(expected.len(), 128);
+            for i in 0..expected.len() {
+                let next = if i == 0 {
+                    first.as_mut().await
+                } else {
+                    members.accept().await
+                };
+                let live = next.unwrap().unwrap();
+                let latest = expected
+                    .remove(&live.remote_id())
+                    .expect("duplicate or closed peer");
+                assert!(Arc::ptr_eq(&live.0, &latest.0));
+                assert!(live.close_reason().is_none());
+            }
+            assert!(expected.is_empty());
+
+            // Check the actual wake, not just readiness after a manual repoll.
+            let mut idle = std::pin::pin!(members.accept());
+            scheduled.0.store(false, Ordering::Relaxed);
+            assert!(idle.as_mut().poll(&mut cx).is_pending());
+            let mut close = std::pin::pin!(members.close());
+            let closing = futures_util::poll!(close.as_mut());
+            assert!(scheduled.0.load(Ordering::Relaxed));
+            assert!(matches!(idle.as_mut().poll(&mut cx), Poll::Ready(None)));
+            if closing.is_pending() {
+                close.await;
+            }
         }
     }
 

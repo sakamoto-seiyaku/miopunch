@@ -44,21 +44,41 @@ def p95(values):
     return values[math.ceil(0.95 * len(values)) - 1]
 
 
+class AttemptPair:
+    """Join viewer access units to enqueued frames and source captures, independent of paints."""
+
+    def __init__(self, viewer, sender):
+        self.receives = points(viewer, "decoded.json", (
+            "sequence", "sender_capture_us", "viewer_received_us", "decode_us", "encoded_bytes", "output_pictures",
+        ))
+        captures = points(sender, "captured.json", ("sender_capture_us", "acquire_wait_us", "encode_call_us"))
+        queue = points(sender, "queued.json", (
+            "video_sequence", "sender_capture_us", "encoded_bytes", "occupied_slots_before", "enqueue_wait_us",
+        ))
+        ordered(self.receives, "sequence", unique=True)
+        ordered(self.receives, "viewer_received_us")
+        ordered(queue, "video_sequence", unique=True)
+        ordered(captures, "sender_capture_us")
+        self.queued = {row["video_sequence"]: row for row in queue}
+        self.captures = {row["sender_capture_us"]: row for row in captures}
+
+    def match(self, row):
+        queued = self.queued.get(row["sequence"])
+        if (not queued or queued.get("enqueued") is not True
+                or queued["sender_capture_us"] != row["sender_capture_us"]
+                or queued["encoded_bytes"] != row["encoded_bytes"]):
+            raise ValueError(f"sender and viewer evidence disagree for frame {row['sequence']}")
+        if row["sender_capture_us"] not in self.captures:
+            raise ValueError(f"missing sender capture for frame {row['sequence']}")
+        return queued
+
+
 def summarize(viewer, sender):
-    receives = points(viewer, "decoded.json", (
-        "sequence", "sender_capture_us", "viewer_received_us", "decode_us", "encoded_bytes", "output_pictures",
-    ))
+    pair = AttemptPair(viewer, sender)
+    receives = pair.receives
     paints = points(viewer, "painted.json", ("sequence", "viewer_paint_us"))
-    captures = points(sender, "captured.json", ("sender_capture_us", "acquire_wait_us", "encode_call_us"))
-    queue = points(sender, "queued.json", (
-        "video_sequence", "sender_capture_us", "encoded_bytes", "occupied_slots_before", "enqueue_wait_us",
-    ))
-    ordered(receives, "sequence", unique=True)
-    ordered(receives, "viewer_received_us")
     ordered(paints, "sequence", unique=True)
     ordered(paints, "viewer_paint_us")
-    ordered(queue, "video_sequence", unique=True)
-    ordered(captures, "sender_capture_us")
 
     start = paints[0]["viewer_paint_us"]
     end = start + WINDOW_US
@@ -68,16 +88,6 @@ def summarize(viewer, sender):
     displayed = [row for row in paints if start <= row["viewer_paint_us"] < end]
     receives_in_window = [row for row in receives if start <= row["viewer_received_us"] < end]
     received_by_sequence = {row["sequence"]: row for row in receives}
-    queued_by_sequence = {row["video_sequence"]: row for row in queue}
-    capture_by_timestamp = {row["sender_capture_us"]: row for row in captures}
-
-    def matching(row):
-        queued = queued_by_sequence.get(row["sequence"])
-        if (not queued or queued.get("enqueued") is not True
-                or queued["sender_capture_us"] != row["sender_capture_us"]
-                or queued["encoded_bytes"] != row["encoded_bytes"]):
-            raise ValueError(f"sender and viewer evidence disagree for frame {row['sequence']}")
-        return queued
 
     wait_to_paint = []
     frames_per_second = [0] * (WINDOW_US // 1_000_000)
@@ -85,15 +95,13 @@ def summarize(viewer, sender):
         received = received_by_sequence.get(row["sequence"])
         if not received or row["viewer_paint_us"] < received["viewer_received_us"]:
             raise ValueError(f"no preceding receive for painted frame {row['sequence']}")
-        matching(received)
+        pair.match(received)
         wait_to_paint.append(row["viewer_paint_us"] - received["viewer_received_us"])
         frames_per_second[(row["viewer_paint_us"] - start) // 1_000_000] += 1
 
-    sent_packets = [matching(row) for row in receives_in_window]
+    sent_packets = [pair.match(row) for row in receives_in_window]
     matched_capture_times = {row["sender_capture_us"] for row in sent_packets}
-    if not matched_capture_times <= capture_by_timestamp.keys():
-        raise ValueError("sender evidence is missing the source captures for packets received in the measurement window")
-    measured_captures = [capture_by_timestamp[stamp] for stamp in matched_capture_times]
+    measured_captures = [pair.captures[stamp] for stamp in matched_capture_times]
     if any(row["occupied_slots_before"] > 1 for row in sent_packets):
         raise ValueError("recorded sender queue exceeds the single pending frame limit")
 

@@ -192,6 +192,16 @@ pub fn first_open_failure(error: ChannelFailure) -> ChannelFailure {
     }
 }
 
+fn open_failure(opening: bool, error: ChannelFailure) -> ChannelFailure {
+    if opening {
+        first_open_failure(error)
+    } else if error.is::<OpenOutcomeUnknown>() {
+        "original business channel ended".into()
+    } else {
+        error
+    }
+}
+
 #[derive(Debug)]
 pub struct OpenBusy;
 impl std::fmt::Display for OpenBusy {
@@ -210,36 +220,53 @@ impl std::fmt::Display for OpenReceiptLost {
 }
 impl std::error::Error for OpenReceiptLost {}
 
+fn retryable_io(error: &io::Error, end: &FlowEnd) -> bool {
+    if *end == FlowEnd::AdmissionDenied
+        || *end == FlowEnd::PeerStop(u64::from(END_CHANNEL))
+        || *end == FlowEnd::PeerStop(u64::from(RECOVERY_EXPIRED))
+    {
+        return false;
+    }
+    !matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::InvalidData
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::Unsupported
+    )
+}
+
 pub(crate) fn opening_io(error: io::Error) -> ChannelFailure {
     let end = classify_error(&error);
     if end == FlowEnd::PeerStop(u64::from(RECOVERY_EXPIRED)) {
-        return RecoveryExpired.into();
-    }
-    if end == FlowEnd::AdmissionDenied
-        || end == FlowEnd::PeerStop(u64::from(END_CHANNEL))
-        || matches!(
-            error.kind(),
-            io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
-        )
-    {
-        error.into()
-    } else {
+        RecoveryExpired.into()
+    } else if retryable_io(&error, &end) {
         OpenReceiptLost(error).into()
+    } else {
+        error.into()
     }
 }
 
 pub fn retryable(error: &ChannelFailure) -> bool {
     error.is::<n0_future::time::Elapsed>()
-        || error.downcast_ref::<io::Error>().is_some_and(|e| {
-            classify_error(e) != FlowEnd::AdmissionDenied
-                && !matches!(
-                    e.kind(),
-                    io::ErrorKind::PermissionDenied
-                        | io::ErrorKind::InvalidData
-                        | io::ErrorKind::InvalidInput
-                        | io::ErrorKind::Unsupported
-                )
-        })
+        || error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| retryable_io(e, &classify_error(e)))
+}
+
+async fn within_recovery<T>(
+    deadline: n0_future::time::Instant,
+    work: impl Future<Output = Result<T, ChannelFailure>>,
+) -> Result<T, ChannelFailure> {
+    if n0_future::time::Instant::now() >= deadline {
+        return Err(RecoveryExpired.into());
+    }
+    // Let a timed open fence its own streams with RECOVERY_EXPIRED.
+    tokio::select! {
+        biased;
+        result = work => result,
+        _ = n0_future::time::sleep_until(deadline) => Err(RecoveryExpired.into()),
+    }
 }
 
 #[derive(Debug)]
@@ -762,8 +789,14 @@ mod tests {
 
     #[test]
     fn opening_distinguishes_denial_expiry_and_lost_receipt() {
-        let denied = opening_io(io::Error::other(FlowEnd::AdmissionDenied));
-        assert!(!denied.is::<OpenReceiptLost>() && !retryable(&denied));
+        for error in [
+            io::Error::other(FlowEnd::AdmissionDenied),
+            io::Error::from(io::ErrorKind::PermissionDenied),
+            io::Error::other(FlowEnd::PeerStop(u64::from(END_CHANNEL))),
+        ] {
+            let denied = opening_io(error);
+            assert!(!denied.is::<OpenReceiptLost>() && !retryable(&denied));
+        }
         let expired = FlowEnd::PeerStop(u64::from(RECOVERY_EXPIRED));
         assert!(opening_io(io::Error::other(expired)).is::<RecoveryExpired>());
         for end in [
@@ -773,6 +806,55 @@ mod tests {
         ] {
             assert!(opening_io(io::Error::other(end)).is::<OpenReceiptLost>());
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn lost_ready_replays_share_one_deadline_and_stop_at_contact_refusal() {
+        use crate::member_service::{MemberService, tests::pair_with_receive_window};
+
+        let (client, server, local, _remote) = pair_with_receive_window(None).await;
+        let service = MemberService::FileChannel;
+        let (_, stream, first) = ChannelStream::open_member(&local, service, None)
+            .await
+            .unwrap();
+        let channel =
+            BusinessChannel::file_transfer(ChannelContext::new(Default::default()).unwrap());
+        let mut dials = Vec::new();
+        let mut opens = Vec::new();
+        let network = channel.carry_with_recovery(
+            (NoopTransport, stream, first.clone()),
+            |_, request, at| {
+                assert_eq!(request.origin, first.origin);
+                assert_eq!(request.id, first.id);
+                opens.push((request.generation, at));
+                std::future::ready(Err(opening_io(io::Error::other(FlowEnd::Lost))))
+            },
+            |at, previous| {
+                dials.push((previous.generation, at));
+                let local = &local;
+                async move {
+                    if previous.resume {
+                        return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+                    }
+                    let (_, stream, next) =
+                        ChannelStream::open_member(local, service, Some(&previous)).await?;
+                    Ok((NoopTransport, stream, next))
+                }
+            },
+        );
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), network)
+            .await
+            .expect("a refused contact must not wait for recovery expiry")
+            .unwrap_err();
+        assert_eq!(
+            error.downcast::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let deadline = channel.recovery_deadline().unwrap();
+        assert_eq!(opens, [(0, None), (1, Some(deadline))]);
+        assert_eq!(dials, [(0, deadline), (1, deadline)]);
+        tokio::join!(client.close(), server.close());
     }
 
     #[tokio::test]
@@ -1225,23 +1307,27 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_expired_drains_buffered_bytes_then_errors_without_forging_fin() {
-        let context = ChannelContext::new(Default::default()).unwrap();
+        let context =
+            ChannelContext::new(crate::forwarding::ChannelPolicy { recovery_ms: 20 }).unwrap();
+        let sibling = Arc::new(BusinessChannel::file_transfer(context.clone()));
+        let (_writer, mut sibling_reader) = BusinessChannel::direct_io(sibling.clone());
         let channel = Arc::new(BusinessChannel::new(context, ChannelClass::File));
         let payload = b"already-accepted-prefix";
-        {
-            let mut usage = channel.budget.usage.lock().unwrap();
-            usage.receive += payload.len();
-            usage.file_receive += payload.len();
-        }
-        {
-            let mut state = channel.state.lock().unwrap();
-            state.received.push(Bytes::from_static(payload));
-            state.progress.accepted = payload.len() as u64;
-        }
+        channel.test_push_received(Bytes::from_static(payload), false);
+        let deadline = channel.begin_recovery();
         let outcome = channel
-            .run_direct(async { Err(RecoveryExpired.into()) })
+            .run_direct(within_recovery(deadline, std::future::pending()))
             .await;
         assert!(outcome.unwrap_err().is::<RecoveryExpired>());
+        assert!(n0_future::time::Instant::now() >= deadline);
+        assert_eq!(sibling.recovery_deadline(), None);
+        assert!(!sibling.signals.send_abort.is_cancelled());
+        sibling.test_push_received(Bytes::from_static(b"still live"), true);
+        assert_eq!(
+            sibling_reader.read_ready(64).await.unwrap().unwrap(),
+            b"still live"
+        );
+        assert_eq!(sibling_reader.read_ready(64).await.unwrap(), None);
         {
             let state = channel.state.lock().unwrap();
             assert!(
@@ -1620,59 +1706,90 @@ impl BusinessChannel {
             })
     }
 
+    /// Open and carry one application object. Only a lost Ready or an interrupted
+    /// carrier warrants another pair. The contact owner handles transient dial
+    /// failures and backoff; a failure it returns is final.
+    ///
+    /// Replacements advance the wire attempt, not the recovery clock. Only
+    /// successful reconciliation in `carry` ends the current interruption.
+    pub async fn carry_with_recovery<T: ChannelTransport, Open, F>(
+        &self,
+        (mut transport, mut stream, mut request): (T, ChannelStream, ChannelRequest),
+        mut open: impl FnMut(ChannelStream, ChannelRequest, Option<n0_future::time::Instant>) -> Open,
+        mut reconnect: impl FnMut(n0_future::time::Instant, ChannelRequest) -> F,
+    ) -> Result<(), ChannelFailure>
+    where
+        Open: Future<Output = Result<ChannelStream, ChannelFailure>>,
+        F: Future<Output = Result<(T, ChannelStream, ChannelRequest), ChannelFailure>>,
+    {
+        let mut opening = true;
+        loop {
+            stream.attempt.matches(&request)?;
+            let deadline = self.recovery_deadline();
+            let handshake = open(stream, request.clone(), deadline);
+            let result = match deadline {
+                Some(at) => within_recovery(at, handshake).await,
+                None => handshake.await,
+            };
+            let at = match result {
+                Ok(pair) => {
+                    opening = false;
+                    let Err(error) = self.carry(pair, &transport).await else {
+                        return Ok(());
+                    };
+                    self.recovery_after(error)?
+                }
+                Err(error) => {
+                    let lost = error
+                        .downcast::<OpenReceiptLost>()
+                        .map_err(|error| open_failure(opening, error))?
+                        .0;
+                    let end = classify_error(&lost);
+                    if !retryable_io(&lost, &end)
+                        || matches!(end, FlowEnd::PeerStop(code) if transport.application_stop(code))
+                    {
+                        return Err(lost.into());
+                    }
+                    self.begin_recovery()
+                }
+            };
+            let (next, pair, attempt) =
+                within_recovery(at, async { reconnect(at, request.clone()).await })
+                    .await
+                    .map_err(|error| open_failure(opening, error))?;
+            // Contact setup can consume attempts before returning a pair.
+            if attempt.origin != request.origin
+                || attempt.id != request.id
+                || attempt.generation <= request.generation
+            {
+                return Err(invalid().into());
+            }
+            (transport, stream, request) = (next, pair, attempt);
+        }
+    }
+
     /// Reopen only this TCP channel, retaining the original target and caller
     /// on either host. A lost first receipt must never create a second target.
     pub async fn carry_tcp<T: ChannelTransport, F>(
         &self,
         target: std::net::SocketAddr,
         mode: TcpMode,
-        mut transport: T,
-        mut stream: ChannelStream,
-        mut request: ChannelRequest,
-        mut reconnect: impl FnMut(n0_future::time::Instant, ChannelRequest) -> F,
+        transport: T,
+        stream: ChannelStream,
+        request: ChannelRequest,
+        reconnect: impl FnMut(n0_future::time::Instant, ChannelRequest) -> F,
     ) -> Result<(), ChannelFailure>
     where
         F: Future<Output = Result<(T, ChannelStream, ChannelRequest), ChannelFailure>>,
     {
-        let mut opening = true;
-        loop {
-            let result = stream
-                .open_tcp(target, mode, &request, self.recovery_deadline())
-                .await;
-            match result {
-                Ok(pair) => {
-                    opening = false;
-                    match self.carry(pair, &transport).await {
-                        Ok(()) => return Ok(()),
-                        Err(ChannelError::Business(error)) => return Err(error.into()),
-                        Err(ChannelError::RecoveryExpired) => return Err(RecoveryExpired.into()),
-                        Err(ChannelError::NetworkInterrupted) => {}
-                    }
-                }
-                Err(error) if error.is::<OpenReceiptLost>() => {}
-                Err(error) if opening && error.is::<RecoveryExpired>() => {
-                    return Err(OpenOutcomeUnknown.into());
-                }
-                Err(error) if !opening && error.is::<OpenOutcomeUnknown>() => {
-                    return Err("original business channel ended".into());
-                }
-                Err(error) => return Err(error),
-            }
-            let at = self.begin_recovery();
-            (transport, stream, request) = n0_future::time::timeout(
-                at.saturating_duration_since(n0_future::time::Instant::now()),
-                reconnect(at, request),
-            )
-            .await
-            .unwrap_or_else(|_| Err(RecoveryExpired.into()))
-            .map_err(|error| {
-                if opening {
-                    first_open_failure(error)
-                } else {
-                    error
-                }
-            })?;
-        }
+        self.carry_with_recovery(
+            (transport, stream, request),
+            |stream, request, deadline| async move {
+                stream.open_tcp(target, mode, &request, deadline).await
+            },
+            reconnect,
+        )
+        .await
     }
 
     /// One public bounded request/response. Keep the write half open while

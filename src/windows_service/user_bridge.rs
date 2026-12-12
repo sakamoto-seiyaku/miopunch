@@ -116,7 +116,7 @@ const VIEWER_SUSPEND_TIMEOUT: Duration = Duration::from_secs(5);
 const VIEWER_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const VIEWER_CLOSE_ROUND_TRIP_TIMEOUT: Duration = Duration::from_secs(1);
 const SERVICE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-const CONTROL_URGENT_CAPACITY: usize = 16;
+pub(super) const CONTROL_URGENT_CAPACITY: usize = 16;
 const MAX_VIEWER_CONNECTIONS: usize = 8;
 const MAX_CONTROL_HANDSHAKES: usize = 2;
 const ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -3668,10 +3668,7 @@ impl UserControlBackend for ServiceNodeHost {
                     self.set_desktop_stream_access(&peer.to_string(), allowed)
                         .await,
                 ),
-                request @ (UserControlRequest::CreateGuestInvitation { .. }
-                | UserControlRequest::ListGuests
-                | UserControlRequest::RevokeGuest { .. }
-                | UserControlRequest::SetRemoteProviderPolicy { .. }) => {
+                request @ UserControlRequest::SetRemoteProviderPolicy { .. } => {
                     // Preserve the error shape used by existing companions.
                     match self.call_live_feature(request).await {
                         UserControlResponse::CodedError { message, .. } => {
@@ -3682,6 +3679,9 @@ impl UserControlBackend for ServiceNodeHost {
                 }
                 request @ (UserControlRequest::SetLocalServiceEnabled { .. }
                 | UserControlRequest::SetLocalServicePeerRule { .. }
+                | UserControlRequest::CreateGuestInvitation { .. }
+                | UserControlRequest::ListGuests
+                | UserControlRequest::RevokeGuest { .. }
                 | UserControlRequest::QueryRemoteProviderPolicies
                 | UserControlRequest::AddServeRule { .. }
                 | UserControlRequest::SetServeRuleEnabled { .. }
@@ -3778,6 +3778,38 @@ pub struct UserBridgeHub {
     control_permits: Arc<tokio::sync::Semaphore>,
     viewer_permits: Arc<tokio::sync::Semaphore>,
     collab_permits: Arc<tokio::sync::Semaphore>,
+}
+
+/// Conn #1 cannot wait for reply capacity on the request loop: the next
+/// request may need to release input immediately. Losing a reply instead
+/// invalidates this connection, including any partially written archive.
+struct UrgentReplies<'a> {
+    tx: mpsc::Sender<UserControlServerMessage>,
+    connection: &'a CancellationToken,
+}
+
+impl<'a> UrgentReplies<'a> {
+    fn new(connection: &'a CancellationToken) -> (Self, mpsc::Receiver<UserControlServerMessage>) {
+        let (tx, rx) = mpsc::channel(CONTROL_URGENT_CAPACITY);
+        (Self { tx, connection }, rx)
+    }
+
+    fn reply(&self, request_id: u64, result: UserControlResponse) {
+        let message = UserControlServerMessage::Response { request_id, result };
+        if let Err(err) = self.tx.try_send(message) {
+            self.connection.cancel();
+            debug!(request_id, %err, "closing Conn #1: urgent reply unavailable");
+        }
+    }
+
+    fn overloaded(&self, request_id: u64) {
+        self.reply(
+            request_id,
+            UserControlResponse::Error {
+                message: "too many concurrent control RPC requests".to_owned(),
+            },
+        );
+    }
 }
 
 struct CompanionRegistration {
@@ -4342,8 +4374,7 @@ impl UserBridgeHub {
             "User Companion Conn #1 (Control RPC) attached"
         );
 
-        let (urgent_tx, mut urgent_rx) =
-            mpsc::channel::<UserControlServerMessage>(CONTROL_URGENT_CAPACITY);
+        let (urgent, mut urgent_rx) = UrgentReplies::new(&conn_cancel);
         let (out_tx, mut out_rx) =
             mpsc::channel::<UserControlServerMessage>(USER_CONTROL_EVENT_CAPACITY);
         // Reserve before snapshotting. A stalled reader cannot fill the ordinary
@@ -4451,24 +4482,14 @@ impl UserBridgeHub {
                 }
             };
             let Some(tier) = permitted else {
-                let denied = UserControlServerMessage::Response {
-                    request_id: envelope.request_id,
-                    result: local_api::error(
+                urgent.reply(
+                    envelope.request_id,
+                    local_api::error(
                         LocalApiErrorCode::PermissionDenied,
                         "this operation is not permitted for the authenticated caller",
                     )
                     .into(),
-                };
-                tokio::select! {
-                    biased;
-                    _ = conn_cancel.cancelled() => break Ok(()),
-                    _ = session_cancel.cancelled() => break Ok(()),
-                    sent = urgent_tx.send(denied) => {
-                        if sent.is_err() {
-                            break Ok(());
-                        }
-                    }
-                }
+                );
                 continue;
             };
 
@@ -4479,10 +4500,7 @@ impl UserBridgeHub {
                 UserControlRequest::ForceReleaseDesktopInput
             ) {
                 self.control_backend.force_release_desktop_input();
-                let _ = urgent_tx.try_send(UserControlServerMessage::Response {
-                    request_id: envelope.request_id,
-                    result: UserControlResponse::Ok,
-                });
+                urgent.reply(envelope.request_id, UserControlResponse::Ok);
                 continue;
             }
 
@@ -4508,12 +4526,7 @@ impl UserBridgeHub {
                 };
                 if let Err(mpsc::error::TrySendError::Full(msg)) = out_tx.try_send(msg) {
                     let Ok(permit) = Arc::clone(&inflight_permits).try_acquire_owned() else {
-                        let _ = urgent_tx.try_send(UserControlServerMessage::Response {
-                            request_id: envelope.request_id,
-                            result: UserControlResponse::Error {
-                                message: "too many concurrent control RPC requests".to_owned(),
-                            },
-                        });
+                        urgent.overloaded(envelope.request_id);
                         continue;
                     };
                     let tx = out_tx.clone();
@@ -4531,12 +4544,7 @@ impl UserBridgeHub {
             }
 
             let Ok(permit) = Arc::clone(&inflight_permits).try_acquire_owned() else {
-                let _ = urgent_tx.try_send(UserControlServerMessage::Response {
-                    request_id: envelope.request_id,
-                    result: UserControlResponse::Error {
-                        message: "too many concurrent control RPC requests".to_owned(),
-                    },
-                });
+                urgent.overloaded(envelope.request_id);
                 continue;
             };
 
@@ -4547,14 +4555,14 @@ impl UserBridgeHub {
                 match archive_tx.clone().try_reserve_owned() {
                     Ok(slot) => Some(slot),
                     Err(_) => {
-                        let _ = urgent_tx.try_send(UserControlServerMessage::Response {
-                            request_id: envelope.request_id,
-                            result: local_api::error(
+                        urgent.reply(
+                            envelope.request_id,
+                            local_api::error(
                                 LocalApiErrorCode::Busy,
                                 "another backup is in progress",
                             )
                             .into(),
-                        });
+                        );
                         continue;
                     }
                 }
@@ -4651,6 +4659,10 @@ impl UserBridgeHub {
         }
         let _ = lease_guard.release_now();
         drop(control_permit);
+        // Both split halves must drop for the peer to see EOF. Do not retain
+        // the pipe for the RPC drain, which can outlast the urgent deadline.
+        drop(read_half);
+        drop(urgent);
 
         let _ = tokio::time::timeout(Duration::from_secs(2), async {
             while rpc_tasks.join_next().await.is_some() {}
@@ -4662,7 +4674,6 @@ impl UserBridgeHub {
         })
         .await;
 
-        drop(urgent_tx);
         drop(out_tx);
         if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
             .await
@@ -5616,6 +5627,8 @@ async fn write_control_reply(
     Ok(())
 }
 
+// Keep waiters connection-local, but never restart IDs on a companion reconnect.
+static NEXT_CONTROL_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 type ControlWaiters = Mutex<HashMap<u64, oneshot::Sender<UserControlResponse>>>;
 
 /// Retire the ID on cancellation or timeout. The reader may already have
@@ -5718,7 +5731,6 @@ pub struct UserControlClient {
     service_name: String,
     service_pid: u32,
     encrypted_recovery_export: bool,
-    next_id: Arc<AtomicU64>,
     urgent_tx: mpsc::Sender<UserControlEnvelope>,
     tx: mpsc::Sender<UserControlEnvelope>,
     pending: Arc<ControlWaiters>,
@@ -5932,7 +5944,6 @@ impl UserControlClient {
             service_name,
             service_pid,
             encrypted_recovery_export,
-            next_id: Arc::new(AtomicU64::new(1)),
             urgent_tx,
             tx,
             pending,
@@ -6018,7 +6029,7 @@ impl UserControlClient {
         if self.is_closed() {
             return false;
         }
-        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let request_id = NEXT_CONTROL_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
         self.urgent_tx
             .try_send(UserControlEnvelope {
                 request_id,
@@ -6070,7 +6081,7 @@ impl UserControlClient {
                     "user control pipe writer closed",
                 ))
             })?;
-            let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let request_id = NEXT_CONTROL_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
             let (reply_tx, reply_rx) = oneshot::channel();
             {
                 let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -6096,7 +6107,7 @@ impl UserControlClient {
             reply_rx.await.map_err(|_| {
                 IpcError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "user control pipe disconnected before response",
+                    "user control pipe disconnected before response; outcome unknown",
                 ))
             })
         })
@@ -6118,7 +6129,7 @@ impl UserControlClient {
         .map_err(|_| IpcError::Timeout("viewer input release reservation"))?
         .map_err(|_| IpcError::Io(io::ErrorKind::BrokenPipe.into()))?;
         // The reserved release request ID also identifies this window on Conn #1.
-        let token = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let token = NEXT_CONTROL_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
         let lease = ViewerInputLease {
             token,
             release: Some(release),

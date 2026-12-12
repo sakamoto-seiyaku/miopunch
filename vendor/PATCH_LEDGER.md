@@ -39,6 +39,7 @@
   - `src/portmapper.rs`（`+22 / -2`）：增加 `PortmapperConfig::NatPmp` 仅 UDP NAT-PMP 模式、`Client: Clone` 及受限关闭等待 `Client::deactivate_and_wait`。
   - `src/tls.rs`（`+28 / -2`）、`src/tls/misc.rs`（`+1 / -1`）：提供 `make_{client,server}_config_with_early_data`（受限端点禁用 0-RTT/early-data）、服务端优先 ChaCha20 套件协商，以及 `RustlsTokenKey` 显式筛选 32 字节 AEAD 密钥长度的 TLS 1.3 套件。
 - **Endpoint、Connection、Hooks、QUIC 与路由注册（5 个原文件）**：
+  - **R19-03**：原生与浏览器共享端点在 [`member_fusion/session.rs`](iroh/src/endpoint/member_fusion/session.rs) 按成员合并尚未交付的选择，仅弱引用最新连接。128 是清理失效项的阈值，不限制存活成员数；独立端点仍按有界队列背压。回归：`member_fusion::session::tests::shared_accept`、`scripts/verify.py` 的浏览器双向 Ping。
   - **R11-W3**：[`member_fusion/session.rs`](iroh/src/endpoint/member_fusion/session.rs) 统一管理共享首拨、加入与取消、候选计数、完成清槽和唤醒。入站候选未决时，原生端立即返回 `PermissionDenied`，浏览器等待入站结果或调用期限。回归：`member_fusion::session::tests`、`transport_it::member_building`、`signaling_it::member_standby`。
   - **R8-W2**：[`src/endpoint/restricted.rs`](iroh/src/endpoint/restricted.rs) 在准入前记录 `ControlConnection::initial_carrier`，不拿后续选路替代初始联系载体。`ControlHandle::qualify_permitted_data_path` 在端点内选择获准路径并绑定地址确认；仅原连接存活且已观察的路径消失时报告退役。成员准入复核原资格后才能在同一截止时间内重选并取得新 ACK。地址改变、许可拒绝和连接关闭不触发重选；控制专用分支不交付业务句柄。
   - `src/endpoint.rs`（`+115 / -24`）、`src/endpoint/connection.rs`（`+96 / -40`）：挂载 `RestrictedEndpoint`（禁 TLS 0-RTT、准入前拦截业务流暴露）、`AttemptContext`（每次拨号独立的 bootstrap 路由、绝对截止时钟与取消令牌）与 `close-on-drop` 准入守卫，并委托扩展方法至 `src/endpoint_miocube.rs` / `src/connection_miocube.rs`。

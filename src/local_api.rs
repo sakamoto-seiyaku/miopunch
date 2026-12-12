@@ -49,6 +49,24 @@ pub(crate) use streams::sweep_file_staging;
 #[cfg(test)]
 pub(crate) mod tests;
 
+// Only the native crate knows whether the workspace enabled its test drivers.
+// CLI-only builds must not require those drivers in the production dependency.
+#[cfg(feature = "miocube-test-hooks")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! with_native_test_hooks {
+    ($test:item) => {
+        $test
+    };
+}
+
+#[cfg(not(feature = "miocube-test-hooks"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! with_native_test_hooks {
+    ($test:item) => {};
+}
+
 /// Native operations shared by the standalone UI and the Session 0 adapter.
 pub mod host_features {
     pub(crate) use super::commands::list_host_guests;
@@ -390,6 +408,15 @@ impl LocalApiError {
         Self(code, message.into())
     }
 
+    /// Standalone hosts can receive the native commit markers directly.
+    pub fn is_saved_apply_pending(err: &(dyn std::error::Error + 'static)) -> bool {
+        err.is::<crate::virtual_network::CommittedPolicyApplyError>()
+            || err.is::<crate::native_services::ApplyPending>()
+            || err
+                .downcast_ref::<Self>()
+                .is_some_and(|failure| failure.code() == Code::SavedApplyPending)
+    }
+
     pub fn recovery_save(err: ClientError) -> Self {
         use crate::native_client::RecoverySaveConflict;
 
@@ -439,6 +466,18 @@ pub(crate) fn error(code: Code, message: impl Into<String>) -> Failure {
 
 fn invalid(message: &'static str) -> Failure {
     error(Code::InvalidArgument, message)
+}
+
+fn policy_failure(message: &'static str) -> impl FnOnce(ClientError) -> Failure {
+    move |err| {
+        if LocalApiError::is_saved_apply_pending(err.as_ref()) {
+            return error(
+                Code::SavedApplyPending,
+                "Settings saved, but runtime activation is pending. Re-read status instead of repeating the write.",
+            );
+        }
+        failed(message)(err)
+    }
 }
 
 pub(crate) fn failed(message: &'static str) -> impl FnOnce(ClientError) -> Failure {

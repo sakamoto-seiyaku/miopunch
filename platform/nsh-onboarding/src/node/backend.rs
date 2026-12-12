@@ -20,7 +20,7 @@ use miocube_native::native_client::ClientStatus;
 use miocube_native::{
     client_host::HostLease,
     invitation_pairing::PairingInfo,
-    local_api::{host_features, read_recovery_card_file, verify_recovery_card},
+    local_api::{LocalApiError, host_features, read_recovery_card_file, verify_recovery_card},
     manual_admission::{AdmissionRequest, AdmissionStage},
     native_client::{ClientError, ClientInvitation, DeviceAlias, NativeClient, ViewScope},
     native_pairing::{NativePairing, PairingProfile},
@@ -129,21 +129,47 @@ impl Worker {
     }
 }
 
+const SAVED_APPLY_PENDING: &str =
+    "设置已保存，但运行时激活暂未生效。请查看最新状态，无需重复提交。";
+
+fn pending_activation() -> ClientError {
+    LocalApiError::new(Code::SavedApplyPending, SAVED_APPLY_PENDING).into()
+}
+
 async fn rpc(
     control: &dyn HostControl,
     request: UserControlRequest,
 ) -> Result<UserControlResponse, ClientError> {
-    match control
+    let guest = matches!(
+        request,
+        UserControlRequest::CreateGuestInvitation { .. }
+            | UserControlRequest::ListGuests
+            | UserControlRequest::RevokeGuest { .. }
+    );
+    let response = control
         .call(request)
         .await
-        .map_err(|error| error.to_string())?
-    {
+        .map_err(|error| error.to_string())?;
+    let api_code = response.local_api_error_code();
+    match response {
         UserControlResponse::Error { message } => Err(message.into()),
-        UserControlResponse::CodedError { code, message } => {
-            Err(format!("{code}: {message}").into())
-        }
+        UserControlResponse::CodedError { code, message } => match api_code {
+            Some(Code::SavedApplyPending) => Err(pending_activation()),
+            Some(kind) if guest => Err(LocalApiError::new(kind, message).into()),
+            _ => Err(format!("{code}: {message}").into()),
+        },
         response => Ok(response),
     }
+}
+
+fn guest_error(error: ClientError) -> ClientError {
+    if let Some(failure) = error.downcast_ref::<LocalApiError>()
+        && let Some(message) = crate::network_v3::guest_error_message(failure.code())
+    {
+        return LocalApiError::new(failure.code(), message).into();
+    }
+    // Keep host details, including the grant ID if compensation failed.
+    error
 }
 
 async fn rpc_ok(control: &dyn HostControl, request: UserControlRequest) -> Result<(), ClientError> {
@@ -207,8 +233,19 @@ async fn apply_peer_rules<F>(
 where
     F: Future<Output = Result<(), ClientError>>,
 {
+    let total = peers.len();
     for (index, peer) in peers.into_iter().enumerate() {
         if let Err(error) = apply(peer).await {
+            if total > 1 && LocalApiError::is_saved_apply_pending(error.as_ref()) {
+                let saved = index + 1;
+                return Err(LocalApiError::new(
+                    Code::SavedApplyPending,
+                    format!(
+                        "已保存 {saved}/{total} 条规则，第 {saved} 条尚未生效。请查看最新状态。"
+                    ),
+                )
+                .into());
+            }
             return Err(if index == 0 {
                 error
             } else {
@@ -1271,7 +1308,12 @@ impl JobHost {
                             .await?;
                     }
                     request => {
-                        return Ok(Box::pin(host_features::call(client, &path, request)).await?);
+                        return match Box::pin(host_features::call(client, &path, request)).await {
+                            Err(error) if error.code() == Code::SavedApplyPending => {
+                                Err(pending_activation())
+                            }
+                            result => Ok(result?),
+                        };
                     }
                 }
             }
@@ -2175,86 +2217,6 @@ impl Controller {
         Ok(())
     }
 
-    #[cfg(target_os = "android")]
-    async fn create_android_guest(
-        &mut self,
-        alias: Option<String>,
-        service: super::AclService,
-        ttl_secs: u64,
-    ) -> Result<(), ClientError> {
-        let service = match service {
-            super::AclService::Files => Service::Files,
-            super::AclService::Clipboard => Service::Clipboard,
-            super::AclService::TcpForward => Service::TcpForward,
-            super::AclService::UdpForward => Service::UdpForward,
-            super::AclService::Web => Service::Web,
-            super::AclService::Terminal => Service::Terminal,
-            _ => return Err("此服务不支持访客邀请。".into()),
-        };
-        let alias = alias
-            .as_deref()
-            .map(str::trim)
-            .filter(|alias| !alias.is_empty());
-        if let Some(alias) = alias {
-            DeviceAlias::new(alias)?;
-        }
-        let expires = miocube_native::service_policy::now()
-            .checked_add(ttl_secs)
-            .filter(|_| ttl_secs > 0)
-            .ok_or("访客链接有效期无效。")?;
-        expires.checked_mul(1000).ok_or("访客链接有效期无效。")?;
-        let client = self.client()?;
-        let invitation = client
-            .issue_service_guest(client.address(), service, expires)
-            .await
-            .map_err(|error| crate::network_v3::guest_issue_error(&error.to_string()))?;
-        let guest = invitation.id();
-        if let Some(alias) = alias {
-            // Same private note and rollback contract as host_features::call.
-            let note = self.path.join(format!("guest-alias-{guest}.txt"));
-            let alias = alias.to_owned();
-            let saved = tokio::task::spawn_blocking(move || {
-                use std::{io::Write, os::unix::fs::OpenOptionsExt};
-                let staged = crate::recovery_staging::next_staging_path(
-                    note.parent().expect("profile directory"),
-                );
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&staged)?;
-                let result = file
-                    .write_all(alias.as_bytes())
-                    .and_then(|_| file.sync_all());
-                drop(file);
-                let result = result.and_then(|_| std::fs::hard_link(&staged, &note));
-                let _ = std::fs::remove_file(staged);
-                result
-            })
-            .await;
-            if !matches!(saved, Ok(Ok(()))) {
-                client
-                    .revoke_guest(guest)
-                    .await
-                    .map_err(|error| format!("无法保存备注，且撤销访客邀请失败：{error}"))?;
-                return Err("无法保存访客备注，已撤销此次邀请。".into());
-            }
-        }
-        let id: DigestId = guest
-            .to_string()
-            .parse()
-            .map_err(|_| "节点返回了无效的访客标识。")?;
-        let text = invitation.text().map_err(|_| "无法编码访客链接。")?;
-        self.change(|state| {
-            state.one_shot_secret = Some(OneShotSecret::new(
-                OneShotSecretKind::Guest,
-                id,
-                text.into(),
-            ));
-        });
-        Ok(())
-    }
-
     async fn perform_network_lifecycle(&mut self, resume: bool) -> Result<(), ClientError> {
         if self.is_service_attached() {
             let request = if resume {
@@ -2418,21 +2380,18 @@ impl Controller {
                 ttl_secs,
             } => {
                 self.clear_one_shot();
-                #[cfg(target_os = "android")]
-                if !self.is_service_attached() {
-                    return self.create_android_guest(alias, service, ttl_secs).await;
-                }
-                let services = vec![service.as_str().to_owned()];
                 self.perform_live_feature(UserControlRequest::CreateGuestInvitation {
                     alias,
-                    services,
+                    services: vec![service.as_str().to_owned()],
                     ttl_secs,
                 })
-                .await?;
+                .await
+                .map_err(guest_error)?;
             }
             Action::RevokeGuest { id } => {
                 self.perform_live_feature(UserControlRequest::RevokeGuest { id })
-                    .await?;
+                    .await
+                    .map_err(guest_error)?;
                 self.change(|state| {
                     if state
                         .one_shot_secret
@@ -2920,12 +2879,31 @@ impl VirtualOutcome {
             read,
         } = self;
         let mut state = snapshot.lock().expect("onboarding view state");
-        if state.provider_acl.remote != read.provider {
-            return result.map_err(|error| format!("{operation}失败：{error}").into());
+        let current = state.provider_acl.remote == read.provider;
+        let refresh = if current {
+            apply_virtual_network_read(&mut state, Some(read))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result {
+            if !LocalApiError::is_saved_apply_pending(error.as_ref()) {
+                return Err(format!("{operation}失败：{error}").into());
+            }
+            // Only RPC and batch errors have already been localized.
+            let notice = if error.is::<LocalApiError>() {
+                error
+            } else {
+                pending_activation()
+            };
+            if refresh.is_err() {
+                return Err(format!("{notice}本次刷新失败，请稍后重新读取状态。").into());
+            }
+            return Err(notice);
         }
-        let refresh_error = apply_virtual_network_read(&mut state, Some(read)).err();
-        result.map_err(|error| format!("{operation}失败：{error}"))?;
-        if let Some(error) = refresh_error {
+        if !current {
+            return Ok(());
+        }
+        if let Err(error) = refresh {
             return Err(if updating {
                 format!("已{operation}，但重新读取虚拟组网状态失败：{error}")
             } else {
@@ -4405,7 +4383,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn virtual_network_ipc_edits_only_the_named_offer_and_selector() {
+    async fn virtual_network_ipc_targets_edits_and_rereads_pending_changes() {
         use miocube_types::{
             host_ipc::HostControlCall,
             virtual_network::{VirtualNetworkProto, VirtualNetworkSelectorDto},
@@ -4417,8 +4395,21 @@ mod tests {
 
         impl HostControl for RecordingControl {
             fn call(&self, request: UserControlRequest) -> HostControlCall<'_> {
+                let reply = match &request {
+                    UserControlRequest::SetVirtualNetworkPool { .. } => {
+                        UserControlResponse::CodedError {
+                            code: "saved_apply_pending".into(),
+                            message: "private driver detail".into(),
+                        }
+                    }
+                    UserControlRequest::VirtualNetworkStatus
+                    | UserControlRequest::VirtualNetworkAcl { .. } => UserControlResponse::Error {
+                        message: "read interrupted".into(),
+                    },
+                    _ => UserControlResponse::Ok,
+                };
                 self.0.lock().unwrap().push(request);
-                Box::pin(async { Ok(UserControlResponse::Ok) })
+                Box::pin(async move { Ok(reply) })
             }
 
             fn try_force_release_desktop_input(&self) -> bool {
@@ -4459,10 +4450,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let requests: Vec<_> = control
-            .0
-            .into_inner()
-            .unwrap()
+        let requests: Vec<_> = std::mem::take(&mut *control.0.lock().unwrap())
             .into_iter()
             .map(|request| serde_json::to_value(request).unwrap())
             .collect();
@@ -4474,6 +4462,43 @@ mod tests {
                 "peer": peer, "sub_prefix": "192.168.10.0/25", "selector": selector, "effect": null}),
                 json!({"op": "accept_subnet_route", "route_id": "office", "enabled": true, "via6": true}),
             ]
+        );
+
+        let state = Mutex::new(Snapshot {
+            stage: Stage::Ready,
+            devices: vec![Device {
+                id: provider.to_string(),
+                display_name: None,
+                own: true,
+                administrator: true,
+            }],
+            ..Default::default()
+        });
+        let error = NodeBackend::Service(&control)
+            .perform_virtual_network(
+                &state,
+                Action::SetVirtualNetworkPool {
+                    ipv4_cidr: "100.80.0.0/16".into(),
+                    ipv6_ula: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with(SAVED_APPLY_PENDING));
+        assert!(!error.contains("private driver detail"));
+        let state = state.lock().unwrap();
+        assert!(state.virtual_network_stale);
+        assert!(state.provider_acl.freshness == AclFreshness::Stale);
+        use UserControlRequest::{SetVirtualNetworkPool, VirtualNetworkAcl, VirtualNetworkStatus};
+        let calls = control.0.into_inner().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(matches!(calls[0], SetVirtualNetworkPool { .. }));
+        assert!(calls.iter().any(|r| matches!(r, VirtualNetworkStatus)));
+        assert!(
+            calls
+                .iter()
+                .any(|r| matches!(r, VirtualNetworkAcl { provider: None }))
         );
     }
 
@@ -4693,6 +4718,114 @@ mod tests {
             ActiveClient::default(),
             tokio::sync::mpsc::unbounded_channel().0,
         )
+    }
+
+    #[tokio::test]
+    async fn standalone_guest_keeps_the_local_note_and_rolls_back_a_failed_save()
+    -> Result<(), ClientError> {
+        use miocube_native::{
+            resources::ResourceConfig,
+            service_policy::{GuestInvitation, now},
+        };
+        use std::fs;
+
+        const NOTE: &str = "Visiting laptop";
+        let base = std::env::temp_dir().join(format!("miocube-guest-{}", std::process::id()));
+        fs::create_dir(&base)?;
+        let path = base.join("node");
+        let client = NativeClient::create_with_resources(
+            &path,
+            Ipv4Addr::LOCALHOST,
+            ResourceConfig {
+                replacement: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        client.export_recovery_card(Some("test passphrase")).await?;
+        client.acknowledge_recovery_saved().await?;
+        client
+            .set_service_rule(
+                client.status().await.node.node_id,
+                Service::Files,
+                None,
+                ServiceRule {
+                    guests: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        // Qualify the Android shell fixture in the actual note directory.
+        #[cfg(target_os = "android")]
+        {
+            let source = path.join("link-probe");
+            let target = path.join("rename-probe");
+            fs::write(&source, b"probe")?;
+            assert_eq!(
+                fs::hard_link(&source, &target).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            fs::rename(source, &target)?;
+            fs::remove_file(target)?;
+        }
+
+        let mut node = unopened_controller();
+        node.path = path.clone();
+        node.attach_client(Arc::new(client));
+        let create = || Action::CreateGuest {
+            alias: Some(NOTE.into()),
+            service: AclService::Files,
+            ttl_secs: 300,
+        };
+        let before = now();
+        node.perform_action(create()).await?;
+        let receipt = node.state.lock().unwrap().one_shot_secret.clone().unwrap();
+        assert_eq!(receipt.kind, OneShotSecretKind::Guest);
+        let link = receipt.take().unwrap();
+        let invitation = GuestInvitation::decode(link.as_str().as_bytes())?;
+        let details = invitation.details()?;
+        assert_eq!(invitation.id().to_string(), receipt.id.to_string());
+        assert_eq!(details.service, Service::Files);
+        assert!((before + 300..=now() + 300).contains(&details.expires));
+        assert!(!String::from_utf8(invitation.encode()?)?.contains(NOTE));
+        assert!(
+            !invitation
+                .record
+                .windows(NOTE.len())
+                .any(|w| w == NOTE.as_bytes())
+        );
+
+        // Only block note publication. The live node can still commit the grant
+        // and its compensating revocation in its real profile.
+        node.path = base.join("not-a-directory");
+        fs::write(&node.path, b"occupied")?;
+        let error = node.perform_action(create()).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<LocalApiError>().unwrap().code(),
+            Code::Internal
+        );
+        assert!(node.state.lock().unwrap().one_shot_secret.is_none());
+        Arc::into_inner(node.take_standalone_client().unwrap())
+            .expect("sole client owner")
+            .close()
+            .await?;
+
+        let reopened = NativeClient::open(&path, Ipv4Addr::LOCALHOST).await?;
+        let guests = host_features::read_host_features(&reopened, &path, false, false)
+            .await
+            .guests
+            .unwrap();
+        assert_eq!(guests.len(), 2);
+        let saved = guests.iter().find(|row| row.id == receipt.id).unwrap();
+        assert!(!saved.ended);
+        assert_eq!(saved.alias.as_deref(), Some(NOTE));
+        assert_eq!(saved.expires_at_unix_ms, details.expires * 1000);
+        let revoked = guests.iter().find(|row| row.id != receipt.id).unwrap();
+        assert!(revoked.ended && !revoked.active && revoked.alias.is_none());
+        reopened.close().await?;
+        fs::remove_dir_all(base)?;
+        Ok(())
     }
 
     #[cfg(not(target_os = "android"))]

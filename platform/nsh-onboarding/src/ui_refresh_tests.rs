@@ -6739,19 +6739,35 @@ fn android_guest_inbound_prompt_uses_the_waiting_task_id() {
 }
 
 #[test]
-fn android_export_and_guest_errors_keep_the_actionable_diagnosis() {
+fn android_export_error_keeps_the_actionable_diagnosis() {
     let error = recovery_v3::android_export_failure(
         "保存文档与原恢复卡内容不一致。文档为空、损坏或不完整，不可用作恢复卡备份；请手动删除：content://example/document/1",
     );
     assert!(error.contains("内容不一致"));
     assert!(error.contains("请勿使用未完成的文档恢复私有网"));
     assert!(error.contains("请手动删除"));
+}
+
+#[test]
+fn guest_diagnosis_uses_host_codes_and_preserves_compensation_details() {
+    use miocube_types::host_ipc::LocalApiErrorCode as Code;
+
     assert_eq!(
-        network_v3::guest_issue_error("guest sharing disabled by effective rule"),
-        "当前有效规则未允许访客共享",
+        network_v3::guest_error_message(Code::PermissionDenied),
+        Some("无权管理访客邀请，请检查本机权限和服务的访客共享规则。"),
     );
-    assert!(
-        network_v3::guest_issue_error("guest deadline must be in the future").contains("deadline")
+    assert_eq!(
+        network_v3::guest_error_message(Code::InvalidArgument),
+        Some("访客邀请参数无效，请检查备注、服务和有效期。"),
+    );
+    assert_eq!(
+        network_v3::guest_error_message(Code::NotFound),
+        Some("找不到这份访客邀请，请刷新访客列表。"),
+    );
+    assert_eq!(network_v3::guest_error_message(Code::Internal), None);
+    assert_eq!(
+        network_v3::guest_error_message(Code::SavedApplyPending),
+        None
     );
 }
 
